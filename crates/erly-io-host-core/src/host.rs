@@ -11,12 +11,19 @@
 //! Reference: `stdlib/src/io.erl:1668-1671` (`execute_request`) and
 //! `kernel/src/group.erl` (the group-leader recv loop).
 
+use std::sync::LazyLock;
+
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::IoHostError;
 use crate::protocol::{IoEnvelope, IoRequest, try_decode_envelope};
+
+static IO_REPLY_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("io_reply"));
+static OK_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("ok"));
+static ERROR_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("error"));
+static REQUEST_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("request"));
 
 // ---------------------------------------------------------------------------
 // IoSink
@@ -241,9 +248,8 @@ impl<M, S: IoSink> IoHost<M, S> {
         reply_as: Term,
         io_reply: IoReply,
     ) -> Result<(), SubErr<Sub>> {
-        let io_reply_atom = Atom::from_utf8(b"io_reply").expect("static atom");
         let reply = Term::Tuple(vec![
-            Term::Atom(io_reply_atom),
+            Term::Atom(IO_REPLY_ATOM.clone()),
             reply_as,
             io_reply.into_term(),
         ]);
@@ -297,14 +303,13 @@ impl IoReply {
     }
 
     fn into_term(self) -> Term {
-        let error_atom = || Atom::from_utf8(b"error").expect("static atom");
         match self {
-            IoReply::Ok => Term::Atom(Atom::from_utf8(b"ok").expect("static atom")),
+            IoReply::Ok => Term::Atom(OK_ATOM.clone()),
             IoReply::ErrorRequest => Term::Tuple(vec![
-                Term::Atom(error_atom()),
-                Term::Atom(Atom::from_utf8(b"request").expect("static atom")),
+                Term::Atom(ERROR_ATOM.clone()),
+                Term::Atom(REQUEST_ATOM.clone()),
             ]),
-            IoReply::ErrorTerm(reason) => Term::Tuple(vec![Term::Atom(error_atom()), reason]),
+            IoReply::ErrorTerm(reason) => Term::Tuple(vec![Term::Atom(ERROR_ATOM.clone()), reason]),
         }
     }
 }

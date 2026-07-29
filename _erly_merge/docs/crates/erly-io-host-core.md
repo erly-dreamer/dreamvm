@@ -199,9 +199,11 @@ v0.1 ships:
 
 **Workload.** Hot logging path: many `io:format/2` calls per second from a
 peer application. **Budget:** "don't be embarrassing" -- the bottleneck is
-the network, not the host plumbing. No benchmark required at v0.1 (ADR 0015
-deferred-with-trigger: a caller reporting measurable overhead from io_protocol
-dispatch in a high-throughput logging scenario).
+the network, not the host plumbing. Reply construction reuses cached protocol
+atoms (`io_reply`, `ok`, `error`, and `request`) and only clones their shared
+handles; it does not allocate fresh atom text for each response. No benchmark
+required at v0.1 (ADR 0015 deferred-with-trigger: a caller reporting measurable
+overhead from io_protocol dispatch in a high-throughput logging scenario).
 
 ## Runtime stance
 
