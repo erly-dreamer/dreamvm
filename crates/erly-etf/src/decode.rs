@@ -4,7 +4,9 @@
 //! 131 version byte; [`decode_term`] decodes one term with no prefix
 //! and returns the unread tail (used by the distribution layer).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::{Entry, RandomState};
+use std::hash::BuildHasher as _;
 use std::io::Read as _;
 
 use erly_symbols::{ConstructionError, Pid, Port, Ref};
@@ -161,7 +163,7 @@ enum BuildFrame {
     },
     Map {
         pairs: Vec<(Term, Term)>,
-        seen_keys: HashSet<Term>,
+        seen_keys: SeenMapKeys,
         pending_key: Option<Term>,
         remaining_pairs: usize,
     },
@@ -185,6 +187,70 @@ enum BuildFrame {
         free_vars: Vec<Term>,
         remaining_free_vars: usize,
     },
+}
+
+enum SeenKeyIndices {
+    One(usize),
+    Collisions(Vec<usize>),
+}
+
+/// Duplicate-key index for a map while its pairs are decoded.
+///
+/// Buckets retain indices into the already-owned `pairs` vector instead of
+/// cloning each key into a temporary set. Hash collisions still compare the
+/// complete terms, so they cannot cause a false duplicate.
+struct SeenMapKeys {
+    buckets: HashMap<u64, SeenKeyIndices>,
+    hash_state: RandomState,
+}
+
+impl SeenMapKeys {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buckets: HashMap::with_capacity(capacity),
+            hash_state: RandomState::new(),
+        }
+    }
+
+    /// Return `true` and record `key_index` when `key` has not appeared.
+    fn insert(&mut self, key: &Term, pairs: &[(Term, Term)], key_index: usize) -> bool {
+        self.insert_hashed(self.hash_state.hash_one(key), key, pairs, key_index)
+    }
+
+    fn insert_hashed(
+        &mut self,
+        hash: u64,
+        key: &Term,
+        pairs: &[(Term, Term)],
+        key_index: usize,
+    ) -> bool {
+        match self.buckets.entry(hash) {
+            Entry::Vacant(entry) => {
+                entry.insert(SeenKeyIndices::One(key_index));
+                true
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                SeenKeyIndices::One(existing_index) => {
+                    if pairs[*existing_index].0 == *key {
+                        return false;
+                    }
+                    let existing_index = *existing_index;
+                    *entry.get_mut() = SeenKeyIndices::Collisions(vec![existing_index, key_index]);
+                    true
+                }
+                SeenKeyIndices::Collisions(indices) => {
+                    if indices
+                        .iter()
+                        .any(|&existing_index| pairs[existing_index].0 == *key)
+                    {
+                        return false;
+                    }
+                    indices.push(key_index);
+                    true
+                }
+            },
+        }
+    }
 }
 
 impl<'a, 'b> Decoder<'a, 'b> {
@@ -654,7 +720,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Ok(DecodeStep::Descend {
             frame: BuildFrame::Map {
                 pairs: Vec::with_capacity(arity.min(16)),
-                seen_keys: HashSet::with_capacity(arity.min(16)),
+                seen_keys: SeenMapKeys::with_capacity(arity.min(16)),
                 pending_key: None,
                 remaining_pairs: arity,
             },
@@ -1011,7 +1077,7 @@ impl BuildFrame {
                         Ok(FrameStep::Descend(Request::Term))
                     }
                 } else {
-                    if !seen_keys.insert(term.clone()) {
+                    if !seen_keys.insert(&term, pairs, pairs.len()) {
                         return Err(DecodeError::DuplicateMapKey);
                     }
                     *pending_key = Some(term);
@@ -1107,4 +1173,26 @@ fn map_construction<T>(r: Result<T, ConstructionError>) -> Result<T, DecodeError
     r.map_err(|e| match e {
         ConstructionError::InvalidRefLen => DecodeError::RefTooManyIds,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seen_map_keys_resolves_hash_collisions_by_exact_term() {
+        let mut seen = SeenMapKeys::with_capacity(2);
+        let mut pairs = Vec::new();
+
+        let first = Term::Binary(vec![1, 2, 3]);
+        assert!(seen.insert_hashed(7, &first, &pairs, pairs.len()));
+        pairs.push((first, Term::Nil));
+
+        let second = Term::Binary(vec![4, 5, 6]);
+        assert!(seen.insert_hashed(7, &second, &pairs, pairs.len()));
+        pairs.push((second, Term::Nil));
+
+        let duplicate = Term::Binary(vec![1, 2, 3]);
+        assert!(!seen.insert_hashed(7, &duplicate, &pairs, pairs.len()));
+    }
 }

@@ -175,6 +175,9 @@ The decoder materializes compound terms with an explicit build-frame
 stack as well. Tuple elements, list elements and tail, map keys and
 values, native-record values, and new-fun environment values are read in
 wire order without recursive Rust calls. There is no nesting-depth ceiling.
+Map duplicate-key detection hashes each owned key and retains indices into the
+eventual pair vector instead of cloning key subtrees into a temporary set;
+hash collisions still use exact term equality before reporting a duplicate.
 An outer compressed wrapper is inflated under the 32 MiB declared-size
 policy. Inflation capacity follows produced output instead of the
 untrusted size declaration. The result is decoded with a fresh inner
