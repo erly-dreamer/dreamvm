@@ -252,23 +252,67 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             // Preserve the stored position of an existing key. A retained
             // identity can make the flat map's visible order stale after a
             // node-incarnation change, and OTP preserves that enumeration.
-            let mut merged: Vec<(Term, Term)> = sm.as_slice().to_vec();
+            let entries = sm.as_slice();
+            let mut replacements: SmallVec<[Option<Term>; 32]> = std::iter::repeat_with(|| None)
+                .take(entries.len())
+                .collect();
+            let mut insertions: SmallVec<[(Term, Term); 8]> = SmallVec::with_capacity(pairs.len());
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
-                match flat_map_position(&merged, &k) {
-                    Some(idx) => merged[idx].1 = v,
-                    None => {
-                        // Absence is known only after the exact fallback. Insert
-                        // against current order without moving existing keys.
-                        let idx = merged
-                            .iter()
-                            .position(|(candidate, _)| candidate > &k)
-                            .unwrap_or(merged.len());
-                        merged.insert(idx, (k, v));
-                    }
+                if let Some(index) = flat_map_position(entries, &k) {
+                    replacements[index] = Some(v);
+                } else {
+                    insertions.push((k, v));
                 }
             }
+
+            // Stable sorting groups duplicate inserted keys in source order, so
+            // replacing the prior value below retains the final update.
+            insertions.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let mut unique_insertions: SmallVec<[(Term, Term); 8]> =
+                SmallVec::with_capacity(insertions.len());
+            for (key, value) in insertions {
+                if let Some((prior_key, prior_value)) = unique_insertions.last_mut()
+                    && prior_key == &key
+                {
+                    *prior_value = value;
+                } else {
+                    unique_insertions.push((key, value));
+                }
+            }
+
+            // Locate each absent key against the original stored order. The
+            // bounded scan preserves lifecycle-stale enumeration; carrying the
+            // positions into one final pass avoids shifting the output for each
+            // insertion.
+            let mut positioned: SmallVec<[(usize, Term, Term); 8]> =
+                SmallVec::with_capacity(unique_insertions.len());
+            for (key, value) in unique_insertions {
+                let index = entries
+                    .iter()
+                    .position(|(candidate, _)| candidate > &key)
+                    .unwrap_or(entries.len());
+                positioned.push((index, key, value));
+            }
+
+            let mut merged = Vec::with_capacity(entries.len() + positioned.len());
+            let mut positioned = positioned.into_iter().peekable();
+            for (index, (key, value)) in entries.iter().enumerate() {
+                while positioned
+                    .peek()
+                    .is_some_and(|(insert_at, _, _)| *insert_at == index)
+                {
+                    let (_, key, value) = positioned.next().expect("peeked insertion");
+                    merged.push((key, value));
+                }
+                merged.push((
+                    key.clone(),
+                    replacements[index].take().unwrap_or_else(|| value.clone()),
+                ));
+            }
+            merged.extend(positioned.map(|(_, key, value)| (key, value)));
+
             let new_map = Term::map_from_preserved_pairs(merged);
             store_register(dst, new_map, process)?;
             process.ip += 1;
@@ -660,6 +704,48 @@ mod tests {
             assert_eq!(h.get(&Term::int(5)), Some(&Term::int(555)));
             assert_eq!(h.len(), 50); // size unchanged
         }
+    }
+
+    #[test]
+    fn flat_put_assoc_merges_multiple_keys_with_last_value_winning() {
+        let src = Term::map_from_pairs(vec![
+            (Term::int(2), Term::int(20)),
+            (Term::int(6), Term::int(60)),
+        ]);
+        let pairs = vec![
+            (lit!(Term::int(5)), lit!(Term::int(50))),
+            (lit!(Term::int(1)), lit!(Term::int(10))),
+            (lit!(Term::int(3)), lit!(Term::int(30))),
+            (lit!(Term::int(5)), lit!(Term::int(55))),
+            (lit!(Term::int(2)), lit!(Term::int(22))),
+        ];
+        let src_op = lit!(src);
+        let mut proc = make_proc();
+        let module = empty_module();
+
+        put_map_assoc(
+            &mut proc,
+            &module,
+            Label::NO_FAIL,
+            &src_op,
+            Register::X(0),
+            &pairs,
+        )
+        .expect("flat-map update should succeed");
+
+        let ReprView::Map(result) = proc.x_regs[0].view() else {
+            panic!("expected flat map");
+        };
+        assert_eq!(
+            result.as_slice(),
+            &[
+                (Term::int(1), Term::int(10)),
+                (Term::int(2), Term::int(22)),
+                (Term::int(3), Term::int(30)),
+                (Term::int(5), Term::int(55)),
+                (Term::int(6), Term::int(60)),
+            ]
+        );
     }
 
     // --- put_map_exact ----------------------------------------------------------
