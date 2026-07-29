@@ -1809,6 +1809,7 @@ dependencies = [
 name = "erly-erldist-blocking"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-etf",
