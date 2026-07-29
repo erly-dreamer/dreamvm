@@ -4292,7 +4292,7 @@ fn one_line_module(
         op: opcode("line", 153, 1),
         args: vec![DisasmOperand::U(1)],
         location: Some(SourceLocation {
-            file: file.to_string(),
+            file: file.into(),
             line,
         }),
     };
