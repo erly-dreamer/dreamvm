@@ -61,9 +61,10 @@
 //! resume. CA-store loading and deep certificate decoding use the same seam
 //! because filesystem access and ASN.1 decoding are unbounded at the BIF
 //! boundary. OTP keeps modular exponentiation, RSA encrypt/decrypt, ordinary
-//! signing, and verification direct; DREAM does the same instead of adding
-//! worker handoff to common public-key calls. The crate owns no async runtime
-//! of its own.
+//! signing, verification, and every ML-KEM/ML-DSA operation direct; DREAM does
+//! the same instead of adding worker handoff to calls OTP leaves on an ordinary
+//! scheduler. ML-DSA is not OTP's heavy signing case: that separate entry is
+//! selected only for SLH-DSA. The crate owns no async runtime of its own.
 //!
 //! The crate forbids unsafe Rust. The default build links no C and needs no C
 //! toolchain: every algorithm it advertises is backed by `ring` or a

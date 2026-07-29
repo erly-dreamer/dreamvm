@@ -26,6 +26,23 @@
 //!   anchor: DREAM's RustCrypto `ml-kem` decapsulation reproduces the exact
 //!   shared-secret bytes OTP/OpenSSL produced for the same `(dk, ct)` pair.
 //!
+//! ## Scheduling
+//!
+//! OTP 29.0.1 registers `evp_generate_key_nif`, `encapsulate_key_nif`, and
+//! `decapsulate_key_nif` as ordinary NIFs (flags `0`). None of their EVP
+//! implementations reschedules itself onto a dirty CPU scheduler. DREAM keeps
+//! the same split: binary-shape and fixed-width key decoding, key generation,
+//! encapsulation, and decapsulation all finish in the calling scheduler slot.
+//! They never consume blocking-pool admission and have no trap-cancellation
+//! boundary. The `200` reduction descriptor is an admission charge, not an
+//! interruptible continuation.
+//!
+//! This differs from RSA prime generation and thresholded PBKDF2, for which OTP
+//! explicitly schedules dirty CPU work and DREAM parks the process on its
+//! bounded worker pool. If OTP changes the ML-KEM entry flags or introduces an
+//! internal threshold, this scheduling choice must be reviewed against that
+//! pinned source rather than inferred from the algorithm family.
+//!
 //! ## Byte layout (verified against OTP 29.0.1)
 //!
 //! OTP emits the *raw FIPS 203 byte encodings* (no DER/PKCS#8 wrapper):

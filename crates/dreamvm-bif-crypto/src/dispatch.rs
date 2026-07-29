@@ -119,15 +119,17 @@ const CRYPTO_MOD_POW_COST: u32 = 50;
 /// Baseline for OTP-direct RSA encrypt/decrypt.
 const CRYPTO_RSA_CRYPT_COST: u32 = 100;
 
-/// Baseline for ordinary OTP-direct sign algorithms. OTP's separate heavy
-/// entry currently covers only SLH-DSA, which DREAM does not yet implement.
+/// Baseline for ordinary OTP-direct sign algorithms, including ML-DSA. OTP's
+/// separate heavy entry currently covers only SLH-DSA, which DREAM does not
+/// yet implement.
 const CRYPTO_SIGN_COST: u32 = 100;
 
-/// Baseline for OTP-direct public-key verification.
+/// Baseline for OTP-direct public-key verification, including ML-DSA.
 const CRYPTO_VERIFY_COST: u32 = 80;
 
-/// Admission cost for `generate_key/{2,3}`. OTP keeps curve and DH generation
-/// direct, while RSA parks on the bounded blocking pool for its prime search.
+/// Admission cost for `generate_key/{2,3}`. OTP keeps curve, DH, ML-KEM, and
+/// ML-DSA generation direct, while RSA parks on the bounded blocking pool for
+/// its prime search.
 const CRYPTO_GENERATE_KEY_COST: u32 = 200;
 
 /// Baseline cost for `exor/2`. Pure byte-level XOR; cost scales linearly with
@@ -505,7 +507,9 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // ML-KEM (FIPS 203 post-quantum KEM): encapsulate_key/2 + decapsulate_key/3.
     // generate_key(mlkem*, []) is served by the generate_key/{2,3} entries above
     // (dispatched to crate::mlkem). OTP source: lib/crypto/src/crypto.erl:
-    // encapsulate_key/2, decapsulate_key/3.
+    // encapsulate_key/2, decapsulate_key/3. OTP registers all three underlying
+    // EVP NIF entries with flags 0, so these are deliberately direct rather
+    // than blocking traps.
     // ---------------------------------------------------------------------------
     BifEntry {
         module: "crypto",

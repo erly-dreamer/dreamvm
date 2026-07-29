@@ -28,6 +28,22 @@
 //!   bytes; the differential anchor is cross-*verification* (below).
 //! - `verify(Type, DigestType, Msg, Sig, PublicKey)` returns `true`/`false`.
 //!
+//! ## Scheduling
+//!
+//! OTP 29.0.1 keeps ML-DSA key generation, signing, and verification on the
+//! ordinary scheduler. `evp_generate_key_nif`, `pkey_sign_nif`, and
+//! `pkey_verify_nif` are registered with flags `0`. OTP's Erlang wrapper has a
+//! separate dirty-CPU `pkey_sign_heavy_nif`, but its `is_heavy/1` table selects
+//! only the twelve SLH-DSA variants, never `mldsa44`, `mldsa65`, or `mldsa87`;
+//! verification has no heavy entry at all.
+//!
+//! DREAM preserves that split. Message/key/signature decoding and the FIPS 204
+//! primitive return directly, consume no blocking-pool admission, and provide
+//! no trap-cancellation boundary. The operation's reduction descriptor records
+//! a baseline charge but cannot preempt work already in progress. A future
+//! change to OTP's entry flags or heavy-algorithm table is the trigger to
+//! reconsider this choice; the cost of lattice arithmetic alone is not.
+//!
 //! ## Byte layout (verified against OTP 29.0.1)
 //!
 //! | Variant   | pk (pub) | sk (priv) | sig  |

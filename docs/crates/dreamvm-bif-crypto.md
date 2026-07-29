@@ -196,6 +196,19 @@ five- or eight-component private-key form avoids that reconstruction. Keep this
 case visible in the same cost audit; do not classify every RSA sign or decrypt
 as dirty work because of it.
 
+The same source-level rule applies to the post-quantum families. OTP registers
+ML-KEM key generation, encapsulation, and decapsulation as ordinary NIFs, with
+no internal rescheduling threshold. ML-DSA key generation, signing, and
+verification are ordinary too: OTP's `is_heavy/1` selects only SLH-DSA signing,
+and verification has no heavy entry. DREAM therefore keeps fixed-width
+post-quantum key decoding and every supported FIPS 203/204 primitive direct.
+These calls do not reserve blocking-pool capacity and cannot be cooperatively
+cancelled in the middle of a primitive; their descriptor costs are baseline
+charges rather than continuations. This remains true with `c-openssl`, because
+that additive feature does not replace the ML-KEM or ML-DSA RustCrypto
+backends. Revisit the choice if the pinned OTP entry flags or heavy-algorithm
+table changes, not merely because the algorithms use lattice arithmetic.
+
 SRP is available with `c-openssl` through the public `generate_key` and
 `compute_key` functions. It accepts OTP's `{user, [...]}` and `{host, [...]}`
 parameter shapes for SRP-3, SRP-6, and SRP-6a. OTP marks private and derived
@@ -268,11 +281,13 @@ wrappers catch one shape and let another escape.
 
 Most bounded crypto work is synchronous CPU work. RSA key generation, PBKDF2
 requests above OTP's direct-call threshold, CA-store loading, and cached
-certificate reconstruction use the shared blocking-trap seam because their
-CPU, filesystem, or deep decoding work is unbounded at the BIF boundary. The
-crate does not own an async runtime. Other large cryptographic workloads must be
-charged honestly enough that a BEAM process cannot monopolize a scheduler
-unnoticed.
+certificate reconstruction use the shared blocking-trap seam because OTP
+explicitly schedules them or their filesystem/deep-decoding work is unbounded
+at the BIF boundary. The crate does not own an async runtime. Operations OTP
+keeps direct, including ML-KEM and ML-DSA, retain ordinary-scheduler semantics;
+their directness and baseline reduction charges are pinned by scheduler-class
+tests so a future change is deliberate rather than an inference from perceived
+algorithm cost.
 
 The crate forbids unsafe Rust. The optional OpenSSL crate contains its FFI
 behind its safe public API. Secret-bearing resources should avoid accidental
@@ -321,8 +336,8 @@ The most useful focused suites are:
   utility operations;
 - `generate_key`, `key_agreement_oracle`, `pss`, `oaep_padding`,
   `sign_digest`, and the ECDSA/EdDSA suites for public keys;
-- `mlkem_kat`, `mldsa_kat`, and `c_openssl_backend` for optional and
-  post-quantum families;
+- `mlkem_kat`, `mldsa_kat`, `pqc_scheduler`, and `c_openssl_backend` for
+  optional and post-quantum families;
 - `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`, `cacerts`,
   `ssh_key_format`, and PEM/PKCS#8 suites for `public_key` integration.
 
