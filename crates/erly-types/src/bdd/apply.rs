@@ -493,6 +493,11 @@ fn bdd_and_inner(
                 && ctx.is_false(out_b)
                 && let Some(merged) = merge_same_kind_atoms(ctx, &atom_a, &atom_b)
             {
+                let merged = match merged {
+                    AtomMerge::Left => a,
+                    AtomMerge::Right => b,
+                    AtomMerge::Resolved(merged) => merged,
+                };
                 cache.insert(key, merged);
                 return merged;
             }
@@ -560,91 +565,109 @@ fn order_pair(a: Type, b: Type) -> (Type, Type) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
+/// A same-kind intersection result relative to the two positive-atom
+/// operands that `bdd_and_inner` already validated.
+///
+/// Selecting an operand here, then resolving it in the caller, makes it
+/// impossible for the atom-level merge logic to return an unrelated branch
+/// handle. Independently resolved results carry their canonical type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomMerge {
+    Left,
+    Right,
+    Resolved(Type),
+}
+
 /// Per-kind merge for two same-kind positive single-atom branches.
-fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Type> {
+fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<AtomMerge> {
     use AtomKind as A;
+    use AtomMerge::{Left, Resolved, Right};
     match (a, b) {
-        (x, y) if atoms_equal(x, y) => Some(ctx.positive_atom(x.clone())),
+        (x, y) if atoms_equal(x, y) => Some(Left),
 
         (A::AtomLit(x), A::AtomLit(y)) => {
             if x == y {
-                Some(ctx.positive_atom(a.clone()))
+                Some(Left)
             } else {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             }
         }
-        (A::AtomAny, A::AtomLit(_)) => Some(ctx.positive_atom(b.clone())),
-        (A::AtomLit(_), A::AtomAny) => Some(ctx.positive_atom(a.clone())),
+        (A::AtomAny, A::AtomLit(_)) => Some(Right),
+        (A::AtomLit(_), A::AtomAny) => Some(Left),
 
         (A::IntRange(x), A::IntRange(y)) => {
             if int_range_disjoint(*x, *y) {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             } else {
                 let lo = max_bound(x.low, y.low);
                 let hi = min_bound(x.high, y.high);
                 if bound_le(lo, hi) {
-                    Some(ctx.int_range(IntRange { low: lo, high: hi }))
+                    Some(Resolved(ctx.int_range(IntRange { low: lo, high: hi })))
                 } else {
-                    Some(ctx.none())
+                    Some(Resolved(ctx.none()))
                 }
             }
         }
 
-        (A::Float, A::Float) => Some(ctx.float()),
+        (A::Float, A::Float) => Some(Left),
         (A::FloatLit(x), A::FloatLit(y)) => {
             if x == y {
-                Some(ctx.positive_atom(a.clone()))
+                Some(Left)
             } else {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             }
         }
-        (A::Float, A::FloatLit(_)) => Some(ctx.positive_atom(b.clone())),
-        (A::FloatLit(_), A::Float) => Some(ctx.positive_atom(a.clone())),
+        (A::Float, A::FloatLit(_)) => Some(Right),
+        (A::FloatLit(_), A::Float) => Some(Left),
 
         (A::Tuple(xs), A::Tuple(ys)) => {
             if xs.len() != ys.len() {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             } else {
                 let mut merged: Vec<Type> = Vec::with_capacity(xs.len());
                 for (x, y) in xs.iter().zip(ys.iter()) {
                     let m = bdd_and(ctx, *x, *y);
                     if ctx.is_false(m) {
-                        return Some(ctx.none());
+                        return Some(Resolved(ctx.none()));
                     }
                     merged.push(m);
                 }
-                Some(ctx.tuple(merged))
+                Some(Resolved(ctx.tuple(merged)))
             }
         }
-        (A::TupleAny, A::Tuple(_)) => Some(ctx.positive_atom(b.clone())),
-        (A::Tuple(_), A::TupleAny) => Some(ctx.positive_atom(a.clone())),
-        (A::TupleAny, A::TupleAny) => Some(ctx.tuple_any()),
+        (A::TupleAny, A::Tuple(_)) => Some(Right),
+        (A::Tuple(_), A::TupleAny) => Some(Left),
+        (A::TupleAny, A::TupleAny) => Some(Left),
 
-        (A::EmptyList, A::EmptyList) => Some(ctx.empty_list()),
+        (A::EmptyList, A::EmptyList) => Some(Left),
 
         (A::Cons(h1, t1), A::Cons(h2, t2)) => {
             let h = bdd_and(ctx, *h1, *h2);
             let t = bdd_and(ctx, *t1, *t2);
             if ctx.is_false(h) || ctx.is_false(t) {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             } else {
-                Some(ctx.cons(h, t))
+                Some(Resolved(ctx.cons(h, t)))
             }
         }
 
         (A::ProperList(e1), A::ProperList(e2)) => {
             let merged = bdd_and(ctx, *e1, *e2);
-            Some(ctx.proper_list(merged))
+            Some(Resolved(ctx.proper_list(merged)))
         }
 
         // EmptyList ∩ ProperList(_) = EmptyList (the empty list is a
         // vacuous member of every proper-list type).
         (A::EmptyList, A::ProperList(_)) | (A::ProperList(_), A::EmptyList) => {
-            Some(ctx.empty_list())
+            Some(if matches!(a, A::EmptyList) {
+                Left
+            } else {
+                Right
+            })
         }
 
         // EmptyList ∩ Cons(_, _) = none() (mutually exclusive shapes).
-        (A::EmptyList, A::Cons(_, _)) | (A::Cons(_, _), A::EmptyList) => Some(ctx.none()),
+        (A::EmptyList, A::Cons(_, _)) | (A::Cons(_, _), A::EmptyList) => Some(Resolved(ctx.none())),
 
         // Cons(H, T) ∩ ProperList(E) = Cons(H ∩ E, T ∩ ProperList(E)).
         (A::Cons(h, t), A::ProperList(e)) | (A::ProperList(e), A::Cons(h, t)) => {
@@ -652,9 +675,9 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
             let pl_e = ctx.proper_list(*e);
             let new_t = bdd_and(ctx, *t, pl_e);
             if ctx.is_false(new_h) || ctx.is_false(new_t) {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             } else {
-                Some(ctx.cons(new_h, new_t))
+                Some(Resolved(ctx.cons(new_h, new_t)))
             }
         }
 
@@ -675,31 +698,31 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
         | (A::ImproperList(_), A::ProperList(_))
         | (A::ProperList(_), A::ImproperList(_)) => None,
 
-        (A::Pid, A::Pid) => Some(ctx.pid()),
-        (A::Port, A::Port) => Some(ctx.port()),
-        (A::Reference, A::Reference) => Some(ctx.reference()),
+        (A::Pid, A::Pid) => Some(Left),
+        (A::Port, A::Port) => Some(Left),
+        (A::Reference, A::Reference) => Some(Left),
 
-        (A::Param(p1), A::Param(p2)) if p1 == p2 => Some(ctx.positive_atom(a.clone())),
+        (A::Param(p1), A::Param(p2)) if p1 == p2 => Some(Left),
         (A::Param(_), A::Param(_)) => None,
 
-        (A::Map(m1), A::Map(m2)) => merge_maps(ctx, m1, m2),
+        (A::Map(m1), A::Map(m2)) => merge_maps(m1, m2),
 
         (A::Function(d1, _), A::Function(d2, _)) => {
             // Distinct arities are disjoint; equal arities are left as a
             // two-level branch so the Frisch tally rule sees the original
             // arrows in the line.
             if d1.len() != d2.len() {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             } else {
                 None
             }
         }
-        (A::FunctionAny, A::FunctionAny) => Some(ctx.function_any()),
-        (A::FunctionAny, A::Function(_, _)) => Some(ctx.positive_atom(b.clone())),
-        (A::Function(_, _), A::FunctionAny) => Some(ctx.positive_atom(a.clone())),
+        (A::FunctionAny, A::FunctionAny) => Some(Left),
+        (A::FunctionAny, A::Function(_, _)) => Some(Right),
+        (A::Function(_, _), A::FunctionAny) => Some(Left),
         // FunctionAnyArity ∩ FunctionAny = FunctionAnyArity (more specific).
-        (A::FunctionAny, A::FunctionAnyArity(_)) => Some(ctx.positive_atom(b.clone())),
-        (A::FunctionAnyArity(_), A::FunctionAny) => Some(ctx.positive_atom(a.clone())),
+        (A::FunctionAny, A::FunctionAnyArity(_)) => Some(Right),
+        (A::FunctionAnyArity(_), A::FunctionAny) => Some(Left),
         // FunctionAnyArity(R1) ∩ FunctionAnyArity(R2) = FunctionAnyArity(R1 ∩ R2).
         // Safe to collapse here: both atoms are FunctionAnyArity, no
         // concrete arrows in play, so there is no Frisch-canonicalization
@@ -713,9 +736,9 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
         (A::FunctionAnyArity(r1), A::FunctionAnyArity(r2)) => {
             let r = bdd_and(ctx, *r1, *r2);
             if ctx.is_false(r) {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             } else {
-                Some(ctx.function_any_arity(r))
+                Some(Resolved(ctx.function_any_arity(r)))
             }
         }
         // Function ∩ FunctionAnyArity: defer to the line / Frisch, mirroring
@@ -732,7 +755,7 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
 
         (A::UserType(r1, args1), A::UserType(r2, args2)) => {
             if r1 != r2 || args1.len() != args2.len() {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             } else {
                 None
             }
@@ -740,7 +763,7 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
 
         (A::Opaque(r1, args1), A::Opaque(r2, args2)) => {
             if r1 != r2 || args1.len() != args2.len() {
-                Some(ctx.none())
+                Some(Resolved(ctx.none()))
             } else {
                 None
             }
@@ -750,15 +773,11 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
     }
 }
 
-fn merge_maps(ctx: &TypeCtx, a: &MapShape, b: &MapShape) -> Option<Type> {
+fn merge_maps(a: &MapShape, b: &MapShape) -> Option<AtomMerge> {
     // Conservative merge: only collapse when both shapes are
     // structurally identical. Anything more complex falls back to the
     // recursive BDD intersection, which preserves correctness.
-    if a == b {
-        Some(ctx.positive_atom(AtomKind::Map(a.clone())))
-    } else {
-        None
-    }
+    if a == b { Some(AtomMerge::Left) } else { None }
 }
 
 fn max_bound(a: IntBound, b: IntBound) -> IntBound {
@@ -781,9 +800,11 @@ fn min_bound(a: IntBound, b: IntBound) -> IntBound {
 
 #[cfg(test)]
 mod tests {
+    use erly_symbols::Atom;
     use proptest::prelude::*;
 
     use super::*;
+    use crate::kind::FloatLit;
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
@@ -816,6 +837,33 @@ mod tests {
                 nodes.push(actual);
             }
         }
+
+        #[test]
+        fn operand_reuse_matches_former_reinterning_for_both_orders(
+            selector in 0_u8..7,
+            width in 1_usize..96,
+            reverse in any::<bool>(),
+        ) {
+            let ctx = TypeCtx::new();
+            let (mut left, mut right) = representative_merge_pair(&ctx, selector, width);
+            if reverse {
+                std::mem::swap(&mut left, &mut right);
+            }
+            let left_atom = bare_positive_atom(&ctx, left);
+            let right_atom = bare_positive_atom(&ctx, right);
+
+            let expected =
+                merge_existing_operand_reference(&ctx, &left_atom, &right_atom)
+                    .expect("representative pair must merge");
+            let actual = resolve_atom_merge(
+                merge_same_kind_atoms(&ctx, &left_atom, &right_atom)
+                    .expect("representative pair must merge"),
+                left,
+                right,
+            );
+
+            prop_assert_eq!(actual, expected);
+        }
     }
 
     #[test]
@@ -847,6 +895,113 @@ mod tests {
         for _ in 0..128 {
             reducer.mk_branch(&ctx, AtomKind::AtomAny, child, child);
             assert_eq!(reducer.restrict_cache.capacity(), initial_capacity);
+        }
+    }
+
+    #[test]
+    fn compound_specificity_intersections_reuse_operand_handles() {
+        let ctx = TypeCtx::new();
+        let tuple = ctx.tuple(vec![ctx.integer(); 256]);
+        let tuple_any = ctx.tuple_any();
+        assert_eq!(bdd_and(&ctx, tuple_any, tuple), tuple);
+        assert_eq!(bdd_and(&ctx, tuple, tuple_any), tuple);
+
+        let function = ctx.function(vec![ctx.integer(); 64], ctx.atom_any());
+        let function_any = ctx.function_any();
+        assert_eq!(bdd_and(&ctx, function_any, function), function);
+        assert_eq!(bdd_and(&ctx, function, function_any), function);
+
+        let any_arity = ctx.function_any_arity(ctx.integer());
+        assert_eq!(bdd_and(&ctx, function_any, any_arity), any_arity);
+        assert_eq!(bdd_and(&ctx, any_arity, function_any), any_arity);
+    }
+
+    #[test]
+    fn operand_reuse_requires_bare_positive_branch_children() {
+        let ctx = TypeCtx::new();
+        let atom_any = ctx.atom_any();
+        let ok = ctx.atom_lit(Atom::known("ok"));
+        let constrained = ctx.intern(BddNode::Branch {
+            atom: AtomKind::AtomAny,
+            if_in: ok,
+            if_out: ctx.none(),
+        });
+
+        assert_eq!(bdd_and(&ctx, atom_any, constrained), ok);
+        assert_eq!(bdd_and(&ctx, constrained, atom_any), ok);
+        assert_ne!(constrained, atom_any);
+    }
+
+    fn representative_merge_pair(ctx: &TypeCtx, selector: u8, width: usize) -> (Type, Type) {
+        match selector % 7 {
+            0 => (ctx.atom_any(), ctx.atom_lit(Atom::known("specific"))),
+            1 => (
+                ctx.float(),
+                ctx.positive_atom(AtomKind::FloatLit(FloatLit(1.25))),
+            ),
+            2 => (ctx.tuple_any(), ctx.tuple(vec![ctx.integer(); width])),
+            3 => (
+                ctx.function_any(),
+                ctx.function(vec![ctx.integer(); width], ctx.atom_any()),
+            ),
+            4 => (ctx.function_any(), ctx.function_any_arity(ctx.integer())),
+            5 => (ctx.empty_list(), ctx.proper_list(ctx.integer())),
+            _ => {
+                let map = ctx.map_with_shape(MapShape {
+                    required: vec![(ctx.atom_lit(Atom::known("key")), ctx.integer())],
+                    optional: Vec::new(),
+                    rest: None,
+                });
+                (map, map)
+            }
+        }
+    }
+
+    fn bare_positive_atom(ctx: &TypeCtx, ty: Type) -> AtomKind {
+        match ctx.node(ty) {
+            BddNode::Branch {
+                atom,
+                if_in,
+                if_out,
+            } if ctx.is_true(if_in) && ctx.is_false(if_out) => atom,
+            node => panic!("expected bare positive atom, got {node:?}"),
+        }
+    }
+
+    fn resolve_atom_merge(merge: AtomMerge, left: Type, right: Type) -> Type {
+        match merge {
+            AtomMerge::Left => left,
+            AtomMerge::Right => right,
+            AtomMerge::Resolved(merged) => merged,
+        }
+    }
+
+    /// The former implementation for every path now selecting an existing
+    /// operand: clone the selected atom and re-intern its positive branch.
+    fn merge_existing_operand_reference(
+        ctx: &TypeCtx,
+        left: &AtomKind,
+        right: &AtomKind,
+    ) -> Option<Type> {
+        use AtomKind as A;
+        match (left, right) {
+            (x, y) if atoms_equal(x, y) => Some(ctx.positive_atom(x.clone())),
+            (A::AtomAny, A::AtomLit(_)) => Some(ctx.positive_atom(right.clone())),
+            (A::AtomLit(_), A::AtomAny) => Some(ctx.positive_atom(left.clone())),
+            (A::Float, A::FloatLit(_)) => Some(ctx.positive_atom(right.clone())),
+            (A::FloatLit(_), A::Float) => Some(ctx.positive_atom(left.clone())),
+            (A::TupleAny, A::Tuple(_)) => Some(ctx.positive_atom(right.clone())),
+            (A::Tuple(_), A::TupleAny) => Some(ctx.positive_atom(left.clone())),
+            (A::EmptyList, A::ProperList(_)) | (A::ProperList(_), A::EmptyList) => {
+                Some(ctx.empty_list())
+            }
+            (A::FunctionAny, A::Function(_, _)) | (A::FunctionAny, A::FunctionAnyArity(_)) => {
+                Some(ctx.positive_atom(right.clone()))
+            }
+            (A::Function(_, _), A::FunctionAny) | (A::FunctionAnyArity(_), A::FunctionAny) => {
+                Some(ctx.positive_atom(left.clone()))
+            }
+            _ => None,
         }
     }
 

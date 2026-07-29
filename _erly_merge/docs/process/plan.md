@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Copy-on-change type substitution.** `erly-types` now rebuilds
-compound atom payloads only after an embedded type changes and returns
-the original interned branch for unaffected substitutions. Generated
-tests compare every embedded-type atom variant and shared BDDs with the
-former always-rebuilding walker; focused identity/order regressions and
-a sparse named-type benchmark pin the optimized path.
+**Intersection operand reuse.** `erly-types` same-kind bare-positive
+intersection merging now selects the exact left/right operand when it
+already is the result, avoiding a second compound-atom clone and
+unique-table lookup. Both-order generated comparisons with the former
+re-interning path, large tuple/function identity tests, a non-positive
+guard regression, and a cold compound benchmark pin the seam.
 
 ## Recent discoveries
 

@@ -13,7 +13,8 @@
 //!   30-atom workload, with computed BDD pairs warm so reduction overhead
 //!   remains visible.
 //! - `bdd_intersection`: pairwise `inf` over atom-literal unions (guard
-//!   narrowing).
+//!   narrowing), plus a cold tuple-specificity intersection that should
+//!   return the existing concrete operand.
 //! - `bdd_negation`: `negate` on a union (a subtype-check intermediate).
 //! - `emptiness_check`: `is_empty` on cross-kind-disjoint and self-negation
 //!   intersections (always empty; exercises the emptiness walker).
@@ -22,7 +23,7 @@
 //! - `substitution_sparse_compound`: one changed parameter among many
 //!   unaffected named-type atoms (the copy-on-change workload).
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use erly_symbols::{Atom, ModuleRef, TypeRef};
 use erly_types::{IntRange, ParamId, Type, TypeCtx, ops, substitute_params};
 use std::collections::HashMap;
@@ -84,6 +85,24 @@ fn bench_bdd_intersection(c: &mut Criterion) {
 
     c.bench_function("bdd_intersection_atom_unions", |b| {
         b.iter(|| ops::inf(&ctx, lhs, rhs));
+    });
+}
+
+fn bench_bdd_intersection_reuses_compound_operand(c: &mut Criterion) {
+    c.bench_function("bdd_intersection_tuple_any_with_128_tuple", |b| {
+        b.iter_batched_ref(
+            || {
+                let ctx = TypeCtx::new();
+                let concrete = ctx.tuple(vec![ctx.integer(); 128]);
+                let tuple_any = ctx.tuple_any();
+                (ctx, tuple_any, concrete)
+            },
+            |(ctx, tuple_any, concrete)| {
+                let merged = ops::inf(ctx, *tuple_any, *concrete);
+                black_box((merged, *concrete))
+            },
+            BatchSize::SmallInput,
+        );
     });
 }
 
@@ -197,6 +216,7 @@ criterion_group!(
     bench_bdd_union_atoms,
     bench_ctx_balanced_union_atoms,
     bench_bdd_intersection,
+    bench_bdd_intersection_reuses_compound_operand,
     bench_bdd_negation,
     bench_emptiness_check_always_empty,
     bench_emptiness_check_self_negation,

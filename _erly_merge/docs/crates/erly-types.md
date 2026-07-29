@@ -348,6 +348,16 @@ leak across reductions, while its allocation is retained across every
 table entirely. Standalone branch construction gets an operation-local
 table with the same no-stale-cache boundary.
 
+Same-kind intersections of two bare positive atoms can sometimes select
+an existing operand exactly: `tuple() & {A, B}` is the concrete tuple,
+and `function() & fun((A) -> B)` is the concrete function. The atom merge
+returns a left/right selection to `bdd_and` in these cases, so the caller
+reuses the already-validated operand handle instead of cloning the
+compound atom payload and looking it up in the unique table again.
+Independently resolved intersections still go through the ordinary
+constructors. The selection seam cannot manufacture an unrelated
+handle, and non-positive branch children bypass it.
+
 N-ary union and intersection consume their caller-owned input vector
 and compact every balanced pair round into that same allocation. Pair
 order, odd-tail carry, and the `O(log N)` tree are unchanged; the
@@ -419,9 +429,15 @@ separate.
   any-arity-function, user-type, and opaque atoms and compared exactly
   with the former always-rebuilding walker; focused cases pin both
   unchanged interned identity and changed-child ordering.
+- **Same-kind intersection reuse:** generated representative atom pairs
+  compare both operand orders with the former clone-and-re-intern
+  algorithm for exact canonical handles. Large tuple/function cases pin
+  left/right identity, while a non-positive child regression proves the
+  operand-selection seam stays behind the bare-positive guard.
 - **Benchmarks:** `benches/bdd.rs` (see Performance budget), including
   sparse substitution through a realistic named-type-heavy body where
-  one parameter changes and the remaining compound atoms do not.
+  one parameter changes and the remaining compound atoms do not, plus a
+  cold 128-element concrete-tuple intersection with `tuple()`.
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.
 
 ## Runtime stance
