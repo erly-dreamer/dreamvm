@@ -107,8 +107,11 @@ impl Uninstrument {
         func: &FunctionRef,
         clause_anno: &erly_erl_ast::Anno,
     ) -> Result<Vec<Expr>, RewriteError> {
-        // Pass 1: filter out the bump-call expressions at this body level.
-        let kept: Vec<Expr> = body.into_iter().filter(|e| !self.is_bump_call(e)).collect();
+        let kept = body
+            .into_iter()
+            .filter(|expr| !self.is_bump_call(expr))
+            .map(|expr| self.uninstrument_expr(expr, func))
+            .collect::<Result<Vec<_>, _>>()?;
 
         if kept.is_empty() {
             return Err(RewriteError::BumpCallCollision {
@@ -117,11 +120,7 @@ impl Uninstrument {
             });
         }
 
-        // Pass 2: descend into surviving sub-expressions that may carry
-        // their own clause bodies. Any inner collision propagates up.
-        kept.into_iter()
-            .map(|e| self.uninstrument_expr(e, func))
-            .collect()
+        Ok(kept)
     }
 
     fn uninstrument_expr(&self, expr: Expr, func: &FunctionRef) -> Result<Expr, RewriteError> {

@@ -828,7 +828,8 @@ deferred for a concrete engineering reason.
   - `Instrument` on a small module: O(microseconds). Walk +
     per-site `Call` allocation.
   - `Uninstrument` on a small module: O(microseconds). Walk +
-    structural-match per `Call`.
+    structural-match per `Call`; each body filters bump calls and
+    transforms surviving expressions into one output allocation.
   - `RenameFunction` checks non-local target capture during its
     rewrite traversal, so the capture-sensitive path rebuilds
     expression bodies once.
