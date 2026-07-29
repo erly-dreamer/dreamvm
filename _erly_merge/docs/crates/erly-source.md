@@ -312,6 +312,9 @@ hardening per ADR's foundation-tier trust posture.
 - Error collection follows tree-sitter's `has_error` summary bit
   and skips clean subtrees. Clean inputs therefore do not incur a
   second full-tree walk just to prove that no recovery nodes exist.
+- Line-map construction reserves a conservative line-count estimate from
+  source byte length, then fills the table in one pass. Newline-dense input
+  retains geometric growth without imposing a second source scan.
 - `benches/parse.rs` covers 2,000-declaration Erlang, Elixir,
   and Gleam inputs so CST allocation changes have a realistic
   multi-language measurement.

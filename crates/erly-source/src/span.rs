@@ -73,7 +73,13 @@ impl LineMap {
     /// Cost: O(n) over the source bytes. The resulting map answers queries in
     /// O(log n).
     pub fn new(source: &str) -> Self {
-        let mut line_starts = vec![0u32];
+        // Keep construction single-pass while avoiding growth from capacity
+        // one for ordinary source files. Newline-dense generated input can
+        // still grow geometrically beyond this conservative estimate.
+        const ESTIMATED_BYTES_PER_LINE: usize = 64;
+        let estimated_lines = source.len() / ESTIMATED_BYTES_PER_LINE + 1;
+        let mut line_starts = Vec::with_capacity(estimated_lines);
+        line_starts.push(0u32);
         for (i, b) in source.bytes().enumerate() {
             if b == b'\n' {
                 line_starts.push((i + 1) as u32);
