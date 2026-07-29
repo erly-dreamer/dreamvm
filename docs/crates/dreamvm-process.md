@@ -276,6 +276,13 @@ longer did. Scheduler wake hints are separate from delivery: an entry may be
 staged from any thread, but only the owning scheduler changes lifecycle state
 and publishes runnable work. See ADR 0022.
 
+An operation that promises to scrub a process signal must likewise fold the
+outer producer before scanning the scheduler-owned inbox.
+`demonitor(Ref, [flush])` relies on this rule so a `DOWN` already staged by a
+sibling cannot evade the flush and reappear on the observer's next receive.
+This mirrors OTP's zero-time flush receive fetching its public signal queue
+before it decides that no matching message exists.
+
 Cross-scheduler relationship admission is serialized with target exit through
 the inbox producer. An operation admitted first is handled by exit cleanup in
 arrival order; if exit closes admission first, link reports `noproc` and

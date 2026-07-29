@@ -7536,6 +7536,9 @@ impl ProcessTable {
         let Some(observer_key) = self.packed_local_pid_key(observer_pid) else {
             return false;
         };
+        if flush {
+            self.ingest_staged_for_down_scrub(observer_pid);
+        }
 
         let Some(target_key) = self.packed_local_pid_key(target_pid) else {
             let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
@@ -7597,6 +7600,9 @@ impl ProcessTable {
         let Some(observer_key) = self.packed_local_pid_key(observer_pid) else {
             return false;
         };
+        if flush {
+            self.ingest_staged_for_down_scrub(observer_pid);
+        }
         let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
             return false;
         };
@@ -7648,6 +7654,18 @@ impl ProcessTable {
         observer.inbox.flush_down_signal(monitor_ref);
     }
 
+    /// Fold the observer's outer producer before scanning its inner queues for
+    /// a monitor `DOWN`.
+    ///
+    /// OTP's `demonitor(Ref, [flush])` traps to a zero-time receive, whose
+    /// receive path fetches the public signal queue before deciding no matching
+    /// message exists. DREAM's migration-stable producer is that outer queue:
+    /// scanning only the scheduler-owned inbox would let an already-staged
+    /// sibling `DOWN` reappear after the flush returns.
+    fn ingest_staged_for_down_scrub(&mut self, observer_pid: &Pid) {
+        self.ingest(observer_pid);
+    }
+
     /// Flush any DOWN carrying `monitor_ref` from `observer`'s mailbox and
     /// signal queue, without touching monitor bookkeeping.
     ///
@@ -7665,6 +7683,7 @@ impl ProcessTable {
         if monitor_ref.local_parts(&self.identity_domain).is_none() {
             return;
         }
+        self.ingest_staged_for_down_scrub(observer_pid);
         if let Some(observer) = self.get_mut(observer_pid) {
             Self::scrub_down(observer, monitor_ref);
         }
