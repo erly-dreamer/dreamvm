@@ -123,7 +123,7 @@ impl PartitionView {
         let mut consensus_set: BTreeSet<NodeName> =
             iter.next().cloned().expect("non-empty map: checked above");
         for view in iter {
-            consensus_set = consensus_set.intersection(view).cloned().collect();
+            consensus_set.retain(|node| view.contains(node));
         }
 
         // all_views_union: every node that appears in any normalised view.
