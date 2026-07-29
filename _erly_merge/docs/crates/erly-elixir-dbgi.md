@@ -223,15 +223,15 @@ pub enum DbgiError {
     UnknownVersion { version: Atom, raw: Box<Term> },
     UnexpectedShape { reason: &'static str, payload: TermDescription },
     MissingKey { key: &'static str },
-    InvalidUtf8 { context: &'static str, source: std::string::FromUtf8Error },
+    InvalidUtf8 { context: &'static str, source: std::str::Utf8Error },
 }
 ```
 
 `Atom`, `Term`, `TermDescription` are
 `erly_symbols::Atom`, `erly_etf::Term`,
 `erly_etf::TermDescription`. `InvalidUtf8` preserves the typed
-`FromUtf8Error` source (resilience: never stringify a typed
-source at the format boundary).
+`Utf8Error` source (resilience: never stringify a typed source
+at the format boundary).
 
 ### Error handling
 
@@ -360,7 +360,8 @@ existing caps provide.
   10-100 KB compressed, decompressed by `erly-beam-format`
   before reaching us.
 - **Budget.** Linear in the metadata term size. Dominated by
-  Term walking; no quadratic structure.
+  Term walking; no quadratic structure. Binary strings validate
+  borrowed bytes before allocating their owned result.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that processes hundreds of modules per second.
 

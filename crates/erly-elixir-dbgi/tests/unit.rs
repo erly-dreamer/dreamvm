@@ -966,10 +966,10 @@ fn deprecated_reason_with_invalid_utf8_returns_invalid_utf8() {
     assert!(
         matches!(
             result,
-            Err(DbgiError::InvalidUtf8 { context, .. })
-                if context == "deprecated entry: reason"
+            Err(DbgiError::InvalidUtf8 { context, source })
+                if context == "deprecated entry: reason" && source.valid_up_to() == 0
         ),
-        "invalid-UTF-8 deprecated reason should return InvalidUtf8, got {result:?}"
+        "invalid-UTF-8 deprecated reason should preserve its error offset, got {result:?}"
     );
 }
 
@@ -989,10 +989,10 @@ fn file_path_with_invalid_utf8_returns_invalid_utf8() {
     assert!(
         matches!(
             result,
-            Err(DbgiError::InvalidUtf8 { context, .. })
-                if context == "metadata:file"
+            Err(DbgiError::InvalidUtf8 { context, source })
+                if context == "metadata:file" && source.valid_up_to() == 0
         ),
-        "invalid-UTF-8 :file binary should return InvalidUtf8, got {result:?}"
+        "invalid-UTF-8 :file binary should preserve its error offset, got {result:?}"
     );
 }
 

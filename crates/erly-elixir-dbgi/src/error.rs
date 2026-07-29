@@ -48,14 +48,14 @@ pub enum DbgiError {
         key: &'static str,
     },
 
-    /// A binary (or charlist codepoint sequence) at a specific position was
-    /// not valid UTF-8. The original conversion error is preserved.
+    /// A binary at a specific position was not valid UTF-8. The validation
+    /// error is preserved.
     InvalidUtf8 {
         /// Human-readable description of where in the decode the failure occurred.
         context: &'static str,
-        /// The underlying conversion error from `String::from_utf8`. Preserved
-        /// for source-chain inspection; never stringified at the boundary.
-        source: std::string::FromUtf8Error,
+        /// The underlying borrowed-slice validation error. Preserved for
+        /// source-chain inspection; never stringified at the boundary.
+        source: std::str::Utf8Error,
     },
 }
 

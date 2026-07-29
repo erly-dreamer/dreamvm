@@ -5,7 +5,7 @@ use erly_symbols::Atom;
 
 use crate::decode_helpers::{
     describe, expect_atom, expect_list, expect_map, expect_tuple, expect_u32, map_get, map_require,
-    meta_file, meta_line,
+    meta_file, meta_line, utf8_string,
 };
 use crate::error::{DbgiError, TermDescription};
 use crate::types::{
@@ -635,11 +635,7 @@ fn decode_binary_or_charlist_path(
     context: &'static str,
 ) -> Result<Option<String>, DbgiError> {
     match term {
-        Term::Binary(bytes) => {
-            let s = String::from_utf8(bytes.clone())
-                .map_err(|source| DbgiError::InvalidUtf8 { context, source })?;
-            Ok(Some(s))
-        }
+        Term::Binary(bytes) => utf8_string(bytes, context).map(Some),
         Term::Nil => Ok(None), // empty list = no path
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
             // Charlist: list of codepoint integers.
@@ -723,12 +719,7 @@ fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError>
                 };
                 // Second element: reason binary
                 let reason = match &elems[1] {
-                    Term::Binary(bytes) => String::from_utf8(bytes.clone()).map_err(|source| {
-                        DbgiError::InvalidUtf8 {
-                            context: "deprecated entry: reason",
-                            source,
-                        }
-                    })?,
+                    Term::Binary(bytes) => utf8_string(bytes, "deprecated entry: reason")?,
                     other => {
                         return Err(DbgiError::UnexpectedShape {
                             reason: "deprecated entry: reason not a binary",

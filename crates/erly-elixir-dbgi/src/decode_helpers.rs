@@ -51,6 +51,13 @@ pub(crate) fn expect_u32(term: Term, context: &'static str) -> Result<u32, DbgiE
     }
 }
 
+/// Validate borrowed binary bytes and copy them into an owned UTF-8 string.
+pub(crate) fn utf8_string(bytes: &[u8], context: &'static str) -> Result<String, DbgiError> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|source| DbgiError::InvalidUtf8 { context, source })
+}
+
 /// Consume a proper list term and return the elements.
 ///
 /// Accepts `Term::Nil` (empty list) or `Term::List { tail: Nil }` (proper list).
@@ -193,22 +200,12 @@ pub(crate) fn meta_file(meta: &[Term]) -> Result<Option<String>, DbgiError> {
             // just a binary. Both shapes appear in practice.
             match &kv[1] {
                 Term::Binary(bytes) => {
-                    let s = String::from_utf8(bytes.clone()).map_err(|source| {
-                        DbgiError::InvalidUtf8 {
-                            context: "meta :file binary",
-                            source,
-                        }
-                    })?;
+                    let s = utf8_string(bytes, "meta :file binary")?;
                     return Ok(Some(s));
                 }
                 Term::Tuple(ft) if ft.len() == 2 => match &ft[0] {
                     Term::Binary(bytes) => {
-                        let s = String::from_utf8(bytes.clone()).map_err(|source| {
-                            DbgiError::InvalidUtf8 {
-                                context: "meta :file {binary, line} first element",
-                                source,
-                            }
-                        })?;
+                        let s = utf8_string(bytes, "meta :file {binary, line} first element")?;
                         return Ok(Some(s));
                     }
                     other => {
