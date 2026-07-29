@@ -39,11 +39,13 @@
 //! Sort: modules with the highest caller-count first (biggest blockers),
 //! then by name. Within a module, MFAs are sorted alphabetically.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use erly_beam_format::ParsedBeam;
+
+use crate::mfa_set::MfaSet;
 
 /// `erlang:*` MFAs DREAM serves correctly that the registry-only filter
 /// cannot see, so the sweep over-reports them as gaps.
@@ -172,7 +174,7 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
     // can autoload at run time. Without this filter the tool drowns in
     // `lists:reverse/1`-style false positives where the function lives in
     // a regular `.beam` we already autoload.
-    let mut exports: HashSet<(String, String, u32)> = HashSet::new();
+    let mut exports = MfaSet::default();
 
     // Two-pass walk: collect exports first so the gap test (pass 2) can
     // filter against them. The ebin set is the same in both passes.
@@ -198,11 +200,7 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
             };
             if let Ok(exps) = parsed.exports() {
                 for exp in exps {
-                    exports.insert((
-                        caller_module.clone(),
-                        exp.name.as_str().to_owned(),
-                        exp.arity,
-                    ));
+                    exports.insert(&caller_module, exp.name.as_str(), exp.arity);
                 }
             }
         }
@@ -238,13 +236,13 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
             };
             for imp in imports {
                 import_count += 1;
-                let m = imp.module.as_str().to_owned();
-                let f = imp.name.as_str().to_owned();
+                let m = imp.module.as_str();
+                let f = imp.name.as_str();
                 let a = imp.arity;
-                if known.contains(&(m.clone(), f.clone(), a)) {
+                if known.contains(m, f, a) {
                     continue;
                 }
-                if is_reference_otp_unresolved_import(&m, &f, a) {
+                if is_reference_otp_unresolved_import(m, f, a) {
                     continue;
                 }
                 // Skip self-references: `mod:fn/n` listed inside `mod.beam`
@@ -260,10 +258,10 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
                 // exports stubs whose bodies are `nif_error(undef)`,
                 // so an autoload "succeeds" but the dispatch then
                 // crashes -- those ARE real gaps DREAM must intercept.
-                if m != "erlang" && exports.contains(&(m.clone(), f.clone(), a)) {
+                if m != "erlang" && exports.contains(m, f, a) {
                     continue;
                 }
-                gaps.entry((m, f, a))
+                gaps.entry((m.to_owned(), f.to_owned(), a))
                     .or_default()
                     .insert(caller_module.clone());
             }
@@ -378,35 +376,35 @@ fn unique_callers(mfas: &ModuleMfaCallers) -> BTreeSet<String> {
 /// `dreamvm::build_bif_table`. Iterating each registry directly here
 /// avoids constructing a runtime `BifTable` (which would pull in
 /// scheduling / atom-table state we don't need for a static report).
-fn known_bifs() -> HashSet<(String, String, u32)> {
-    let mut set: HashSet<(String, String, u32)> = HashSet::new();
+fn known_bifs() -> MfaSet {
+    let mut set = MfaSet::default();
 
     for e in BIF_REGISTRY.iter() {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     for e in dreamvm_bif_lists::BIF_REGISTRY {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     for e in dreamvm_bif_maps::BIF_REGISTRY {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     for e in dreamvm_bif_crypto::BIF_REGISTRY {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     for e in dreamvm_persistent_term::BIF_REGISTRY {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     for e in dreamvm_bif_asn1::BIF_REGISTRY {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     for e in dreamvm_bif_inet::BIF_REGISTRY {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     for e in dreamvm_bif_ssl::BIF_REGISTRY {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     for e in dreamvm_bif_file::BIF_REGISTRY {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     // `dreamvm-bif-pg` uses a different dispatch shape (host-process
     // style) that doesn't expose a flat `BIF_REGISTRY` slice; pg's
@@ -424,18 +422,18 @@ fn known_bifs() -> HashSet<(String, String, u32)> {
         ("pg", "get_local_members", 2),
         ("pg", "which_groups", 1),
     ] {
-        set.insert((m.into(), f.into(), a));
+        set.insert(m, f, a);
     }
     // Process BIFs (handle_call-style; collected from the shared
     // `ProcessBifRegistration` inventory rather than the stateless table). The
     // tool only needs the MFA identity.
     for e in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY.iter() {
-        set.insert((e.module.into(), e.function.into(), e.arity));
+        set.insert(e.module, e.function, e.arity);
     }
     // `erlang:*` MFAs served by interp dispatch / opcodes / erts_internal-backed
     // wrappers rather than a flat BIF registry. See `INTERP_DISPATCH_BIFS`.
     for (m, f, a) in INTERP_DISPATCH_BIFS {
-        set.insert(((*m).into(), (*f).into(), *a));
+        set.insert(*m, *f, *a);
     }
 
     set
@@ -464,6 +462,7 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn reference_otp_unresolved_import_excludes_only_known_wx_mismatch() {
@@ -536,22 +535,19 @@ mod tests {
 
         // erlang:* from BIF_REGISTRY -- self_0 is a stable, always-present BIF.
         assert!(
-            known.contains(&("erlang".to_string(), "self".to_string(), 0)),
+            known.contains("erlang", "self", 0),
             "erlang:self/0 (BIF_REGISTRY) must be known"
         );
         // lists:reverse/1 from dreamvm-bif-lists.
         assert!(
-            known.contains(&("lists".to_string(), "reverse".to_string(), 1)),
+            known.contains("lists", "reverse", 1),
             "lists:reverse/1 must be known"
         );
         // maps:get/2 from dreamvm-bif-maps.
-        assert!(
-            known.contains(&("maps".to_string(), "get".to_string(), 2)),
-            "maps:get/2 must be known"
-        );
+        assert!(known.contains("maps", "get", 2), "maps:get/2 must be known");
         // pg:get_members/2 -- hard-coded host-dispatch mirror.
         assert!(
-            known.contains(&("pg".to_string(), "get_members".to_string(), 2)),
+            known.contains("pg", "get_members", 2),
             "pg:get_members/2 must be known"
         );
     }
@@ -574,7 +570,7 @@ mod tests {
             ("erlang", "hibernate", 0),       // try_intercept_hibernate
         ] {
             assert!(
-                known.contains(&(m.to_string(), f.to_string(), a)),
+                known.contains(m, f, a),
                 "{m}:{f}/{a} must be absorbed from INTERP_DISPATCH_BIFS"
             );
         }
@@ -634,7 +630,7 @@ mod tests {
             ("pg", "which_groups", 1),
         ] {
             assert!(
-                known.contains(&(m.to_string(), f.to_string(), a)),
+                known.contains(m, f, a),
                 "{m}:{f}/{a} must be in the pg host-dispatch mirror"
             );
         }

@@ -209,6 +209,7 @@ mod check_process_exit_callers;
 mod check_shim_callers;
 mod fixtures;
 mod install;
+mod mfa_set;
 mod oracle;
 mod preflight;
 mod prune_worktrees;

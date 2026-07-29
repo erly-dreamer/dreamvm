@@ -58,6 +58,8 @@ use std::process::Command;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, PROCESS_BIF_REGISTRY};
 
+use crate::mfa_set::MfaSet;
+
 /// Entry point for `cargo xtask check-bif-duplicates`.
 pub fn cmd_check_bif_duplicates() -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
@@ -186,7 +188,7 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 /// informational `Err` (not a silent pass) so the missing tool is surfaced.
 fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(), String> {
     // Build the PROCESS_BIF_REGISTRY lookup set: (module, function, arity).
-    let registry_set: std::collections::HashSet<(String, String, u32)> = PROCESS_BIF_REGISTRY
+    let registry_set: MfaSet = PROCESS_BIF_REGISTRY
         .iter()
         .map(|e| (e.module.to_string(), e.function.to_string(), e.arity))
         .collect();
@@ -231,7 +233,7 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
     declared.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
 
     for (module, name, arity, path) in &declared {
-        if !registry_set.contains(&(module.clone(), name.clone(), *arity)) {
+        if !registry_set.contains(module, name, *arity) {
             errors.push(format!(
                 "check-bif-duplicates: {module}:{name}/{arity} declared \
                  wants_process = true but is missing from PROCESS_BIF_REGISTRY \
@@ -243,7 +245,7 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
 
     let covered = declared
         .iter()
-        .filter(|(m, f, a, _)| registry_set.contains(&(m.clone(), f.clone(), *a)))
+        .filter(|(m, f, a, _)| registry_set.contains(m, f, *a))
         .count();
     let total = declared.len();
     eprintln!(
@@ -527,7 +529,7 @@ fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
     let interp_mfas = extract_interp_intercept_mfas(&interp_source);
 
     // Step 2: build the BIF_REGISTRY lookup set.
-    let bif_registry_set: std::collections::HashSet<(String, String, u32)> = BIF_REGISTRY
+    let bif_registry_set: MfaSet = BIF_REGISTRY
         .iter()
         .map(|e| (e.module.to_string(), e.function.to_string(), e.arity))
         .collect();
@@ -535,7 +537,7 @@ fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
     // Step 3: find overlapping MFAs.
     let mut overlaps: Vec<(String, String, u32)> = interp_mfas
         .into_iter()
-        .filter(|(m, f, a)| bif_registry_set.contains(&(m.clone(), f.clone(), *a)))
+        .filter(|(m, f, a)| bif_registry_set.contains(m, f, *a))
         .collect();
     overlaps.sort();
 
@@ -551,7 +553,7 @@ fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
 
     let mut reported = 0usize;
     for (module, function, arity) in &overlaps {
-        if !acknowledged.contains(&(module.clone(), function.clone(), *arity)) {
+        if !acknowledged.contains(module, function, *arity) {
             errors.push(format!(
                 "check-bif-duplicates: {module}:{function}/{arity} is intercepted \
                  by the interp dispatch AND registered in BIF_REGISTRY -- the BIF \
@@ -753,10 +755,8 @@ fn extract_port_intercept_mfas(source: &str) -> Vec<(String, String, u32)> {
 /// `wants_process` coverage check.
 ///
 /// Uses `rg` to find candidate files (those containing `#[interp_override_ok`).
-fn collect_interp_override_ok_mfas(
-    crates_dir: &Path,
-) -> Result<std::collections::HashSet<(String, String, u32)>, String> {
-    let mut result = std::collections::HashSet::new();
+fn collect_interp_override_ok_mfas(crates_dir: &Path) -> Result<MfaSet, String> {
+    let mut result = MfaSet::default();
 
     // Find files that contain `#[interp_override_ok`.
     let output = Command::new("rg")
@@ -800,7 +800,7 @@ fn collect_interp_override_ok_mfas(
             .map_err(|e| format!("could not read {}: {e}", file_path.display()))?;
 
         for triple in extract_interp_override_ok_mfas(&source) {
-            result.insert(triple);
+            result.insert(triple.0, triple.1, triple.2);
         }
     }
 
