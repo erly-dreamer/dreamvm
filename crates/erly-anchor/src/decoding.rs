@@ -61,13 +61,13 @@ pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32
 
 /// Decode the reply from `erlang:system_info(otp_release)`.
 ///
-/// OTP returns a charlist (list of codepoints). Parse it into a `String`
-/// then parse the OTP major version integer. A non-charlist reply or a
-/// charlist that does not parse as `u32` surfaces as `UnexpectedReply`
-/// with the original term; we surface the actual shape we got rather than
-/// fabricate a `PeerOtpUnsupported { saw: 0 }`, because a future OTP shape
-/// like `"27.1"` or `"rc-28"` is something we have not seen and the
-/// caller deserves the real term, not a fabricated zero.
+/// OTP returns the ASCII decimal major release as a charlist. Accumulate its
+/// digits directly into a `u32`, without allocating an intermediate string.
+/// A non-charlist reply or a charlist that is not a decimal `u32` surfaces as
+/// `UnexpectedReply` with the original term; we surface the actual shape we
+/// got rather than fabricate a `PeerOtpUnsupported { saw: 0 }`, because a
+/// future OTP shape like `"27.1"` or `"rc-28"` is something we have not seen
+/// and the caller deserves the real term, not a fabricated zero.
 /// `PeerOtpUnsupported` is reserved for the case where the parsed major
 /// is genuinely outside the bundled `for_otp_major` matrix: that check
 /// lives in the caller (`Anchor::install`), not here.
@@ -76,13 +76,11 @@ pub fn decode_otp_release<E: std::error::Error + 'static>(
     _supported_range: (u32, u32),
 ) -> Result<u32, AnchorError<E>> {
     check_badrpc(&reply, "erlang:system_info(otp_release)")?;
-    let s = charlist_to_string(&reply).ok_or_else(|| AnchorError::UnexpectedReply {
-        context: "erlang:system_info(otp_release)",
-        term: describe_term(&reply),
-    })?;
-
-    s.parse::<u32>().map_err(|_| AnchorError::UnexpectedReply {
-        context: "erlang:system_info(otp_release) integer parse",
+    parse_otp_release_major(&reply).map_err(|error| AnchorError::UnexpectedReply {
+        context: match error {
+            OtpReleaseParseError::NotCharlist => "erlang:system_info(otp_release)",
+            OtpReleaseParseError::NotInteger => "erlang:system_info(otp_release) integer parse",
+        },
         term: describe_term(&reply),
     })
 }
@@ -367,29 +365,42 @@ fn atom_eq(t: &Term, name: &str) -> bool {
     matches!(t, Term::Atom(a) if a.as_str() == name)
 }
 
-/// Convert a charlist (list of integer codepoints) into a `String`.
-/// Returns `None` if the term is not a charlist.
-fn charlist_to_string(t: &Term) -> Option<String> {
-    match t {
-        Term::Nil => Some(String::new()),
-        Term::List { elements, tail } => {
-            if !matches!(**tail, Term::Nil) {
-                return None;
-            }
-            let mut s = String::with_capacity(elements.len());
-            for e in elements {
-                let cp = match e {
-                    Term::SmallInteger(n) => *n as u32,
-                    Term::Integer(n) if *n >= 0 => *n as u32,
-                    _ => return None,
-                };
-                let c = char::from_u32(cp)?;
-                s.push(c);
-            }
-            Some(s)
-        }
-        _ => None,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OtpReleaseParseError {
+    NotCharlist,
+    NotInteger,
+}
+
+fn parse_otp_release_major(t: &Term) -> Result<u32, OtpReleaseParseError> {
+    let elements = match t {
+        Term::Nil => &[][..],
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements.as_slice(),
+        _ => return Err(OtpReleaseParseError::NotCharlist),
+    };
+    if elements.is_empty() {
+        return Err(OtpReleaseParseError::NotInteger);
     }
+
+    let mut major = 0_u32;
+    for element in elements {
+        let codepoint = match element {
+            Term::SmallInteger(value) => u32::from(*value),
+            Term::Integer(value) if *value >= 0 => *value as u32,
+            _ => return Err(OtpReleaseParseError::NotCharlist),
+        };
+        if char::from_u32(codepoint).is_none() {
+            return Err(OtpReleaseParseError::NotCharlist);
+        }
+        let digit = codepoint
+            .checked_sub(u32::from(b'0'))
+            .filter(|digit| *digit <= 9)
+            .ok_or(OtpReleaseParseError::NotInteger)?;
+        major = major
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or(OtpReleaseParseError::NotInteger)?;
+    }
+    Ok(major)
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +483,32 @@ mod tests {
         // major version.
         let result: Result<u32, AnchorError<std::io::Error>> =
             decode_otp_release(charlist("27.1"), (26, 28));
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "erlang:system_info(otp_release) integer parse",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_otp_release_empty_charlist() {
+        let result: Result<u32, AnchorError<std::io::Error>> =
+            decode_otp_release(Term::Nil, (26, 28));
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "erlang:system_info(otp_release) integer parse",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_otp_release_overflow() {
+        let result: Result<u32, AnchorError<std::io::Error>> =
+            decode_otp_release(charlist("4294967296"), (26, 28));
         assert!(matches!(
             result.unwrap_err(),
             AnchorError::UnexpectedReply {
@@ -868,19 +905,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    // --- charlist_to_string ---
-
-    #[test]
-    fn charlist_to_string_empty() {
-        assert_eq!(charlist_to_string(&Term::Nil), Some(String::new()));
-    }
-
-    #[test]
-    fn charlist_to_string_ascii() {
-        let t = charlist("27");
-        assert_eq!(charlist_to_string(&t), Some("27".to_owned()));
     }
 
     // helper

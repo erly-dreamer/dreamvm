@@ -964,6 +964,9 @@ scope.
   no Rust-side cost.
 - **"Don't be embarrassing".** The crate adds no work
   beyond what the underlying RPC demands.
+  The OTP-release probe accumulates the peer's ASCII decimal
+  charlist directly into `u32` without allocating a temporary
+  string.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
   Trigger: a workload that installs and tears down
   hundreds of anchors per second (a fan-out tool

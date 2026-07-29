@@ -206,6 +206,8 @@ inline rather than inherited by reference.
   underlying `AsyncClient` and RPC encoding demand. p99 install
   round-trip should be under 100ms on loopback with a healthy peer;
   any crate-local overhead above that is a regression.
+  OTP-release decoding delegates to `erly-anchor`'s direct decimal
+  charlist accumulator and does not allocate a temporary string.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger: first
   caller reports unacceptable install/update latency, OR another
   `-tokio` capability crate gains a real bench harness we can mirror
