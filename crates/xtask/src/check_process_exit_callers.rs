@@ -3,6 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const DIRECT_EXIT_PATTERNS: &[&str] = &[
+    ".table.exit_process(",
+    ".table.remove_process_halted(",
+    ".process_table_mut().exit_process(",
+];
+
 /// Reject direct process-table removals in scheduler-owned runtime layers.
 ///
 /// `ProcessKernel` revokes every VM-scoped resource-owner lease immediately
@@ -25,10 +31,9 @@ pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
         }
         let source = fs::read_to_string(&path)
             .map_err(|error| format!("read {}: {error}", path.display()))?;
-        let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
-        if compact.contains(".table.exit_process(")
-            || compact.contains(".table.remove_process_halted(")
-            || compact.contains(".process_table_mut().exit_process(")
+        if DIRECT_EXIT_PATTERNS
+            .iter()
+            .any(|pattern| contains_ignoring_whitespace(&source, pattern))
         {
             violations.push(path);
         }
@@ -53,6 +58,29 @@ pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
     ))
 }
 
+fn contains_ignoring_whitespace(source: &str, pattern: &str) -> bool {
+    let Some(first) = pattern.chars().next() else {
+        return true;
+    };
+    let pattern_tail = &pattern[first.len_utf8()..];
+    let mut source_chars = source.chars().filter(|ch| !ch.is_whitespace());
+
+    while let Some(ch) = source_chars.next() {
+        if ch != first {
+            continue;
+        }
+        let mut candidate = source_chars.clone();
+        if pattern_tail
+            .chars()
+            .all(|expected| candidate.next() == Some(expected))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
     for entry in
         fs::read_dir(dir).map_err(|error| format!("read directory {}: {error}", dir.display()))?
@@ -66,4 +94,22 @@ fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_ignoring_whitespace;
+
+    #[test]
+    fn whitespace_insensitive_matcher_preserves_compacted_source_behavior() {
+        assert!(contains_ignoring_whitespace(
+            "kernel\n  . table\u{2003}.exit_process \t(",
+            ".table.exit_process("
+        ));
+        assert!(!contains_ignoring_whitespace(
+            "kernel.table.other.exit_process(",
+            ".table.exit_process("
+        ));
+        assert!(contains_ignoring_whitespace("anything", ""));
+    }
 }
