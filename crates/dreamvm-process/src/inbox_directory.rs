@@ -7,8 +7,8 @@
 //!
 //! Entries are published synchronously at spawn and migration installation,
 //! updated when ownership moves, and removed at process exit. The map is
-//! sharded by pid. An atomic empty check avoids taking a shard lock in the
-//! single-scheduler case, where the directory is never populated.
+//! sharded by pid. A single-scheduler VM does not install the directory, so it
+//! never pays a lookup or shard-lock cost.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,10 +51,9 @@ pub struct InboxDirectory {
     // OTP decodes it back to the same internal pid. Keeping node/creation out
     // of this local-only index preserves that identity across the wire seam.
     shards: Vec<RwLock<HashMap<u64, DirectoryEntry>>>,
-    /// Total live entries across all shards. The `is_empty()` fast-path guard:
-    /// [`Self::get`] reads this one atomic and skips the shard lock entirely when
-    /// it is zero, so the no-cross-scheduler case pays one relaxed load, never a
-    /// lock.
+    /// Total live entries across all shards, used for diagnostics and the
+    /// removal fast path. Lookup always consults its shard because insertion
+    /// publishes the map entry immediately before incrementing this count.
     len: AtomicUsize,
 }
 
@@ -83,9 +82,10 @@ impl InboxDirectory {
         Some((id as u64) | ((serial as u64) << 32))
     }
 
-    /// `true` when no producer entry exists -- the resident `&mut` delivery path
-    /// is authoritative. One relaxed atomic load; no shard lock. This is the
-    /// N=1-byte-identical fast-path guard.
+    /// `true` when the aggregate entry count is zero.
+    ///
+    /// This is diagnostic and supports the owner-serialized removal fast path;
+    /// callers must not use it as a concurrent lookup publication barrier.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len.load(Ordering::Acquire) == 0
@@ -97,15 +97,14 @@ impl InboxDirectory {
     }
 
     /// The receiver's `(home, producer)`, or `None` when no entry exists (the
-    /// resident path applies, or the pid is gone). Short-circuits on the
-    /// `is_empty` guard so the no-cross-scheduler path never takes a shard lock.
-    /// Clones the entry out so the caller stages + posts the `Wake` without
-    /// holding the shard lock.
+    /// resident path applies, or the pid is gone). Clones the entry out so the
+    /// caller stages + posts the `Wake` without holding the shard lock.
+    ///
+    /// This deliberately does not speculate from [`Self::is_empty`]. A setter
+    /// inserts under the shard write lock before incrementing the diagnostic
+    /// count, so the shard lock is the publication boundary.
     #[inline]
     pub fn get(&self, pid: &Pid) -> Option<DirectoryEntry> {
-        if self.is_empty() {
-            return None;
-        }
         let key = self.local_key(pid)?;
         let shard = &self.shards[Self::shard_index(pid)];
         let guard = shard.read().expect("inbox directory shard poisoned");
@@ -175,9 +174,30 @@ mod tests {
         let domain = VmIdentityDomain::new();
         let dir = InboxDirectory::new(domain.clone());
         assert!(dir.is_empty());
-        // get short-circuits to None without ever touching a shard lock.
         assert!(dir.get(&pid(&domain, 1)).is_none());
         assert_eq!(dir.len(), 0);
+    }
+
+    #[test]
+    fn lookup_does_not_treat_the_entry_count_as_a_publication_barrier() {
+        let domain = VmIdentityDomain::new();
+        let dir = InboxDirectory::new(domain.clone());
+        let target = pid(&domain, 17);
+        let key = dir.local_key(&target).expect("local pid");
+        let shard = &dir.shards[InboxDirectory::shard_index(&target)];
+        let producer = crate::inbox::Inbox::new().producer();
+
+        // Reproduce set's short window after the map insert and before the
+        // diagnostic count increment. A lookup must consult the shard rather
+        // than incorrectly reporting the published target absent.
+        shard
+            .write()
+            .expect("inbox directory shard poisoned")
+            .insert(key, (3, Arc::clone(&producer)));
+        assert_eq!(dir.len(), 0, "the simulated setter has not counted yet");
+        let (home, found) = dir.get(&target).expect("map entry is authoritative");
+        assert_eq!(home, 3);
+        assert!(Arc::ptr_eq(&found, &producer));
     }
 
     #[test]

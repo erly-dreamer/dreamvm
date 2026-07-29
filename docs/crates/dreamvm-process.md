@@ -226,6 +226,12 @@ installed only for a scheduler set that needs cross-scheduler addressing. A
 process that never publishes a producer avoids the allocation; an allocated but
 empty producer avoids its staging lock.
 
+Directory lookup synchronizes through the pid's shard lock. Its aggregate entry
+count is diagnostic rather than a publication barrier: insertion places the
+producer in the shard immediately before incrementing that count, so a
+concurrent sender cannot skip the authoritative map during that window. A
+single-scheduler VM avoids the directory altogether.
+
 `Inbox::pending_message_len` and `pending_signal_len` include entries still in
 that outer staging buffer. A native process may also attach a generation-local
 bridge tracker to its rare state. `Process::pending_*_len` combines these stores
