@@ -27,7 +27,7 @@ fn minimal_header() -> Vec<u8> {
     put_u32(&mut h, 12, 1);
     // version = 9.
     put_u32(&mut h, 16, 9);
-    // m = 0 -- no slots, iterator yields nothing.
+    // next = 0 -- no allocated slots, iterator yields nothing.
     put_u32(&mut h, 20, 0);
     // keypos = 1.
     put_u32(&mut h, 28, 1);
@@ -37,7 +37,7 @@ fn minimal_header() -> Vec<u8> {
 
     // Append 1024 bytes for SegmentArray Pointers (HEADEND=312, SEGARRSZ*4=1024)
     // so the slice is at least 312+1024 = 1336 bytes; values are zero, meaning
-    // every part is unallocated, which is fine for an m=0 table.
+    // every part is unallocated, which is fine when next=0.
     h.extend(vec![0u8; 1024]);
 
     // Trailer: file_size = total_len - fl_base. fl_base is 0 here.
@@ -187,6 +187,7 @@ fn fixture_path(name: &str) -> PathBuf {
 fn verify_header_md5_real_fixtures_ok() {
     for name in &[
         "set-typical.dets",
+        "set-grown.dets",
         "bag-typical.dets",
         "duplicate-bag-typical.dets",
     ] {
@@ -195,6 +196,28 @@ fn verify_header_md5_real_fixtures_ok() {
         dets.verify_header_md5()
             .unwrap_or_else(|e| panic!("{name}: expected Ok(()), got {e:?}"));
     }
+}
+
+/// OTP grows DETS with linear hashing. During a split round, `m`
+/// remains the base modulus while `next = m + n` is the number of
+/// allocated slots. The committed fixture has objects in those
+/// split slots, so stopping iteration at `m` loses valid rows.
+#[test]
+fn grown_table_traverses_every_allocated_slot() {
+    let bytes = fs::read(fixture_path("set-grown.dets")).expect("read fixture");
+    let dets = parse(&bytes).expect("parse fixture");
+
+    assert_eq!(dets.header().m, 512);
+    assert_eq!(dets.header().n, 256);
+    assert_eq!(dets.header().next, 768);
+    assert!(dets.header().next > dets.header().m);
+
+    let objects = dets
+        .objects()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("decode every object");
+    assert_eq!(objects.len(), 600);
+    assert_eq!(objects.len(), dets.header().no_objects as usize);
 }
 
 /// v9(a)/v9(b) short-circuit: a header with all-zero MD5 must return

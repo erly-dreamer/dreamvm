@@ -34,6 +34,13 @@ scenario(set_typical) ->
         {0, omicron, []}
     ]};
 
+%% Six hundred distinct keys force OTP's linear hash table past its
+%% first split boundary with the default 256-slot floor. The resulting
+%% header has next > m, so readers must traverse 0..next rather than
+%% stopping at the current hash modulus m.
+scenario(set_grown) ->
+    {set, [{I, I * 2} || I <- lists:seq(1, 600)]};
+
 scenario(bag_typical) ->
     {bag, [
         {one, alpha},

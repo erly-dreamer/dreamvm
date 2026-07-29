@@ -157,9 +157,10 @@ pub struct DetsHeader {
     /// File-format version. Always `9`; any other value is
     /// rejected as `BadVersion`.
     pub version: u32,
-    /// Current hash-table size (slot count).
+    /// Current base modulus for linear hashing.
     pub m: u32,
-    /// Linear-hashing growth boundary.
+    /// Number of allocated hash slots and exclusive traversal
+    /// bound. During a split round this is greater than `m`.
     pub next: u32,
     /// 1-based position of the key within stored tuples.
     pub keypos: u32,
@@ -495,18 +496,26 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
 - **Hash-slot-narrowed lookup (optional optimization).**
   [`DetsFile::lookup`] ships as a linear scan over `objects()`,
   which is correct for every table type and adequate for a
-  forensic reader. It does *not* reproduce `erlang:phash2` and
-  the `slot_position` slot derivation (`n`/`m` split semantics
-  from `dets_v9.erl:2439`) to consult only the target key's
-  slot. *Engineering reason:* narrowing is a pure performance
-  optimization, not a correctness or surface gap -- the public
-  API and its results are identical either way. DETS reads are
-  a cold path (see the *Performance budget* deferred-benchmark
-  reasoning); a linear scan over a cold-path file is well
-  inside the "don't be embarrassing" bar. The optimization
-  waits for a caller whose read pattern (many point lookups
-  over one large file) makes the hash reproduction pay for its
-  differential-test cost against OTP's mixing constants.
+  forensic reader. Indexed lookup first requires a reusable,
+  OTP-exact portable-term hash: `erlang:phash2/1` for current
+  files and deprecated `erlang:phash/2` for v9 files upgraded
+  from older releases. Rust's `Hash` and a hash of ETF bytes
+  are not substitutes; either can select the wrong slot for a
+  valid key.
+
+  Once that primitive exists, this crate already retains the
+  segment-array, segment, and slot pointers needed for a bounded
+  implementation. Derive the linear-hash slot using OTP's `m` /
+  `n` split rule, decode only that slot's single object
+  collection, and retain exact-key filtering for collisions.
+  Corruption in the selected slot is an error; corruption in an
+  unrelated slot is not consulted, matching OTP point lookup.
+  Differential coverage must include hit and miss, bag ordering,
+  same-slot collisions, a grown table where `next > m`,
+  compound and identity keys, and target-versus-unrelated-slot
+  corruption. Until the complete term domain is supported,
+  `lookup` remains the exact linear fallback rather than
+  silently narrowing only familiar key shapes.
 
 ## Definition of done for v0.1
 
@@ -518,10 +527,13 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   (in strict mode) `NotProperlyClosed`.
 - Slot-table walk + collection decode for `set`, `bag`, and
   `duplicate_bag`.
-- Real-fixture corpus: at minimum three committed binary
+- Real-fixture corpus: four committed binary
   files under `crates/erly-dets/tests/fixtures/`:
-  - **set-typical.dets**: a `set` table with ~30 entries
+  - **set-typical.dets**: a `set` table with 15 entries
     using a mix of tuple sizes and value shapes.
+  - **set-grown.dets**: a `set` table large enough to enter a
+    linear-hash split round (`next > m`), proving traversal
+    includes slots beyond the current base modulus.
   - **bag-typical.dets**: a `bag` table with multiple objects
     per key.
   - **duplicate-bag-typical.dets**: a `duplicate_bag` table
@@ -634,11 +646,13 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
    ergonomic default.
 3. **Linear hashing's `n`/`m`/`next` exposure.** v0.1
    surfaces all three on `DetsHeader` since they're free
-   information callers may want for correctness checks
-   (e.g. "does this file's slot count match the configured
-   minimum?"). If a future API takes a higher-level
-   `slot_count() -> u32` accessor, we keep the raw fields
-   for compatibility.
+   information callers may want for correctness checks.
+   `m` is the base modulus for the current split round,
+   `n` is the number of completed splits, and `next` is the
+   allocated slot count and exclusive traversal bound. A grown
+   table can therefore have `next > m`. If a future API takes
+   a higher-level `slot_count() -> u32` accessor, it returns
+   `next`; the raw fields remain available for hash diagnostics.
 
 ## Notes on design choices
 

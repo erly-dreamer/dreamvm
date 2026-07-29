@@ -2,8 +2,8 @@
 //!
 //! Two commands, one consumer-facing flow:
 //!
-//!   gen-dets-fixtures -- runs `erl -noshell` to produce three .dets files
-//!                         (set, bag, duplicate_bag) under
+//!   gen-dets-fixtures -- runs `erl -noshell` to produce four .dets files
+//!                         (two set shapes, bag, duplicate_bag) under
 //!                         crates/erly-dets/tests/fixtures/.
 //!   gen-dets-oracle   -- runs oracles/dets/probe.erl over those fixtures
 //!                         and writes dets_oracle.toml.
@@ -28,15 +28,16 @@ const DETS_PROBE_REL: &str = "oracles/dets/probe.erl";
 const DETS_ORACLE_REL: &str = "../erly-dets/tests/fixtures/dets_oracle.toml";
 const DETS_FIXTURE_NAMES: &[&str] = &[
     "set-typical.dets",
+    "set-grown.dets",
     "bag-typical.dets",
     "duplicate-bag-typical.dets",
 ];
 
-/// Erlang escript source that produces one fixture .dets file per
+/// Erlang escript source that produces one fixture `.dets` file per
 /// invocation. `argv[0]` selects the scenario; `argv[1]` is the output path.
 const DETS_GEN_ERL: &str = include_str!("../../oracles/dets/gen.erl");
 
-/// Generate all three DETS fixture files.
+/// Generate all four DETS fixture files.
 pub fn gen_dets_fixtures() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -60,6 +61,7 @@ pub fn gen_dets_fixtures() -> Result<(), String> {
 
     let scenarios: &[(&str, &str)] = &[
         ("set_typical", "set-typical.dets"),
+        ("set_grown", "set-grown.dets"),
         ("bag_typical", "bag-typical.dets"),
         ("duplicate_bag_typical", "duplicate-bag-typical.dets"),
     ];
@@ -117,9 +119,9 @@ struct DetsOracleEntry {
     closed_properly: u32,
     /// File-format version (always 9).
     version: u32,
-    /// Current hash-table size (slot count).
+    /// Current base modulus for linear hashing.
     m: u32,
-    /// Linear-hashing growth boundary.
+    /// Number of allocated hash slots and exclusive traversal bound.
     next: u32,
     /// Configured slot floor.
     min_no_slots: u32,
@@ -219,8 +221,8 @@ pub fn gen_dets_oracle() -> Result<(), String> {
          #   cookie          -- magic cookie (0x00abcdef = 11259375 for valid v9)\n\
          #   closed_properly -- 1 = closed cleanly, 0 = not properly closed\n\
          #   version         -- file-format version (always 9)\n\
-         #   m               -- current hash-table size (slot count)\n\
-         #   next            -- linear-hashing growth boundary\n\
+         #   m               -- current base modulus for linear hashing\n\
+         #   next            -- allocated slot count / exclusive traversal bound\n\
          #   min_no_slots    -- configured slot floor\n\
          #   max_no_slots    -- configured slot ceiling\n\
          #   hash_method     -- hash function code (0 = phash, 1 = phash2)\n\

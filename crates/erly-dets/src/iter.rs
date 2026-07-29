@@ -27,7 +27,7 @@ pub(crate) struct ObjectIter<'a> {
     bytes: &'a [u8],
     table_type: TableType,
     keypos: u32,
-    m: u32,
+    slot_count: u32,
     next_slot: u32,
     /// Pending objects from the last decoded collection. Each
     /// collection may yield multiple objects (set: one per key;
@@ -49,7 +49,7 @@ impl<'a> ObjectIter<'a> {
             bytes: file.bytes,
             table_type: file.header.table_type,
             keypos: file.header.keypos,
-            m: file.header.m,
+            slot_count: file.header.next,
             next_slot: 0,
             pending: Vec::new().into_iter(),
             cached_part: None,
@@ -166,7 +166,7 @@ impl<'a> Iterator for ObjectIter<'a> {
             if let Some(item) = self.pending.next() {
                 return Some(item);
             }
-            if self.next_slot >= self.m {
+            if self.next_slot >= self.slot_count {
                 return None;
             }
             let slot = self.next_slot;

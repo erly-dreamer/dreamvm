@@ -74,9 +74,9 @@ pub struct DetsHeader {
     pub table_type: TableType,
     /// File-format version. Always `9`.
     pub version: u32,
-    /// Current hash-table size (slot count).
+    /// Current base modulus for linear hashing.
     pub m: u32,
-    /// Linear-hashing growth boundary.
+    /// Number of allocated hash slots and exclusive traversal bound.
     pub next: u32,
     /// 1-based position of the key within stored tuples.
     pub keypos: u32,

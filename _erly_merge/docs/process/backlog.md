@@ -236,8 +236,8 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
 - **Additional Known gaps from full scope-doc audit.** Found during
   per-doc deep audit of all 155 scope docs. Grouped by crate.
 
-  **Closed in the post-arc wave:** `erly-dets` lookup;
-  `erly-erl-term` utf16/32 + signed + little/native + sub-byte
+  **Closed in the post-arc wave:** `erly-erl-term` utf16/32 +
+  signed + little/native + sub-byte
   segments (only the exotic `little`/`native` sub-byte-multiple
   >8-bit case remains, honestly deferred); `erly-erl-rewrite`
   RenameModule / RenameFunction / ConstantFold (spec-aware,
@@ -249,7 +249,11 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   `erly-net-kernel` `setopts`. Remaining below.
 
   **Format parsers:**
-  - `erly-dets`: `lookup/2` by-key read (bounded work, not a blocker).
+  - `erly-dets`: the by-key `lookup` surface ships as an exact
+    linear scan. Hash-slot narrowing is queued behind the reusable
+    OTP-exact `erly-phash2` roadmap item and deprecated `phash`
+    handling; detail and the differential completion boundary live
+    in `docs/crates/erly-dets.md`.
   - `erly-erl-term`: utf16/utf32, non-byte-aligned binary sizes,
     signed/little/native segment specifiers (one deferral reason
     was factually wrong; BitBinary already models sub-byte bits).

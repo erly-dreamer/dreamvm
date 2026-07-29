@@ -16,8 +16,8 @@
 //!     b[off..off + 4].copy_from_slice(&v.to_be_bytes());
 //! }
 //!
-//! // Smallest valid v9 file: a 312-byte header with m = 0 (no
-//! // slots, no objects), the segment-array region, and a 4-byte
+//! // Smallest valid v9 file: a 312-byte header with next = 0 (no
+//! // allocated slots or objects), the segment-array region, and a 4-byte
 //! // trailer. Real files come from dets:open_file/2 or mnesia.
 //! let mut bytes = vec![0u8; 312 + 1024 + 4];
 //! put(&mut bytes, 4, 0x00ab_cdef);   // cookie (DETS magic value)

@@ -304,9 +304,14 @@ additions to existing crates rather than new ones.
   build.
 - **`erly-phash2`** (or a module in `erly-etf`) -- portable,
   spec-stable `erlang:phash2/1,2` term hash; pure mixer core,
-  oracle-testable against OTP. Consumer: dreamvm-bif-erlang; also
-  anyone hashing terms for ETS/routing. **Trigger:** near-satisfied
-  (dreamvm) -- decide crate-vs-erly-etf-module.
+  oracle-testable against OTP. Consumers: dreamvm-bif-erlang and
+  `erly-dets` hash-slot-narrowed lookup; also anyone hashing terms
+  for ETS/routing. DETS additionally needs the deprecated
+  `erlang:phash/2` method for upgraded v9 files, or must retain an
+  exact linear fallback for those files. **Trigger:** satisfied
+  (two consumers) -- decide crate-vs-erly-etf-module, then cover the
+  complete `erly_etf::Term` domain rather than a caller-specific
+  subset.
 - **`erly-rand`** -- OTP-sequence-exact PRNGs (exsss/exrop/exsplus/
   exs64/exs1024/exro928 + jump polynomials), sequence-compatibility
   differential-testable. Consumer: dreamvm-bif-erlang's `rand`
