@@ -44,11 +44,17 @@ impl Ctxt {
     }
 }
 
+const INDENT_CHUNK: &str = "                                                                ";
+
 fn nl_indent(out: &mut String, ctxt: Ctxt) {
+    out.reserve(1 + ctxt.indent);
     out.push('\n');
-    for _ in 0..ctxt.indent {
-        out.push(' ');
+    let mut remaining = ctxt.indent;
+    while remaining >= INDENT_CHUNK.len() {
+        out.push_str(INDENT_CHUNK);
+        remaining -= INDENT_CHUNK.len();
     }
+    out.push_str(&INDENT_CHUNK[..remaining]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,6 +1192,22 @@ mod tests {
         let mut out = String::new();
         format_term_as_literal(term, &mut out, Ctxt::new());
         out
+    }
+
+    #[test]
+    fn newline_indentation_handles_multiple_chunks() {
+        let mut out = String::from("prefix");
+        nl_indent(
+            &mut out,
+            Ctxt {
+                indent: INDENT_CHUNK.len() * 2 + 3,
+                ..Ctxt::new()
+            },
+        );
+
+        assert_eq!(out.len(), "prefix\n".len() + INDENT_CHUNK.len() * 2 + 3);
+        assert!(out.starts_with("prefix\n"));
+        assert!(out["prefix\n".len()..].bytes().all(|byte| byte == b' '));
     }
 
     #[test]

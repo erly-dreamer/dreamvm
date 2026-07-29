@@ -446,6 +446,9 @@ but are not tuned to defeat attackers.
   highly nested for non-trivial modules).
 - Budget: under 5 milliseconds per `from_term` call on a typical
   module-sized cerl tree (kernel.beam's largest module).
+- Pretty-print indentation reserves each newline's complete output
+  width and appends spaces from fixed slices without per-space pushes
+  or temporary strings.
 - Benchmarks: not earned at v0.1. The budget number above is a
   workload-described target, not a measurement. Same posture as
   the phase-6 view crates: the budget is defended with a
