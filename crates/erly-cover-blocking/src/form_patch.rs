@@ -408,10 +408,10 @@ fn map_function_snapshot(
 
     // Group SiteInfos by (function, arity) in emission order. Using BTreeMap
     // keeps function order deterministic.
-    let mut groups: BTreeMap<(String, u32), Vec<&SiteInfo>> = BTreeMap::new();
+    let mut groups: BTreeMap<(Atom, u32), Vec<&SiteInfo>> = BTreeMap::new();
     for info in site_table {
         groups
-            .entry((info.function.as_str().to_owned(), info.arity))
+            .entry((info.function.clone(), info.arity))
             .or_default()
             .push(info);
     }
@@ -479,10 +479,10 @@ fn map_branch_snapshot(
     // emitting a ClauseCoverage per arm would give a function with two branch
     // nodes duplicate clause indices (`[0, 1, 0, 1]`), which misrepresents the
     // function-clause roster ClauseCoverage is meant to be.
-    let mut groups: BTreeMap<(String, u32), Vec<&SiteInfo>> = BTreeMap::new();
+    let mut groups: BTreeMap<(Atom, u32), Vec<&SiteInfo>> = BTreeMap::new();
     for info in site_table {
         groups
-            .entry((info.function.as_str().to_owned(), info.arity))
+            .entry((info.function.clone(), info.arity))
             .or_default()
             .push(info);
     }
@@ -555,10 +555,10 @@ fn map_line_snapshot(
     // Multiple sites can share the same line number when the line appears in
     // more than one body sequence (e.g. a line inside a case clause AND the
     // surrounding function clause body); we merge them by summing counts.
-    let mut groups: BTreeMap<(String, u32), Vec<&SiteInfo>> = BTreeMap::new();
+    let mut groups: BTreeMap<(Atom, u32), Vec<&SiteInfo>> = BTreeMap::new();
     for info in site_table {
         groups
-            .entry((info.function.as_str().to_owned(), info.arity))
+            .entry((info.function.clone(), info.arity))
             .or_default()
             .push(info);
     }
