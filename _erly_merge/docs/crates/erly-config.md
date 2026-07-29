@@ -385,16 +385,17 @@ convention):
   recursion. *Engineering reason:* recursion requires I/O
   (sans-io violation); the include-resolver pattern from
   sys.config applies here too and lands in the same follow-on.
-- **`SysConfig` merge cost optimisation.** `merged_env` walks
-  `entries` once and clones values. Per-app merging uses first-match
-  removal, matching OTP's list-recursive `merge_app_env` /
-  `get_env_key` shape, so worst-case duplicate-key-heavy merges are
-  quadratic in one app's env length. For a 1MB config with thousands
-  of entries the clone and search cost is real. v0.1 ships the
-  obvious shape; a borrowing iterator
+- **Borrowed `SysConfig` merged view.** `merged_env` walks
+  `entries` once and allocates the owned result its return type
+  requires. Per-app merging uses one capacity-sized work vector and
+  in-place first-match removal, rotation, and reversal to match OTP's
+  list-recursive `merge_app_env` / `get_env_key` shape. The matching
+  remains quadratic for duplicate-key-heavy environments. A borrowing
+  iterator
   (`merged_env_borrowed(&self) -> impl Iterator<Item = (&Atom, &Atom, &Term)>`)
-  lands when measured. *Engineering reason:* the workload (a
-  typical sys.config is sub-100KB) does not surface the cost.
+  could avoid cloning the surviving values, but must retain their
+  merge provenance across repeated app entries. It lands when a
+  measured consumer justifies that more complex API.
 - **Per-app proplist `proplists:get_value/2` semantics.** OTP's
   `proplists` module treats `{Key, Value}` and bare `Key`
   (boolean true) interchangeably. v0.1 only accepts
@@ -522,7 +523,9 @@ Sans-io per ADR 0002. Pure data + pure parser. No salsa
 1. **Resolved.** `merged_env` within-entry duplicate keys now use
    first-wins (`entry().or_insert_with()`), matching OTP's
    `application_controller.erl::merge_app_env` chain:
-   `merge_app_env` reverses the env into `Res` (lines ~1747-1754),
+   `get_env_key` removes the first matching override as
+   `Tail ++ reverse(Prefix)`, `merge_app_env` reverses the first
+   environment into `Res` (lines ~1744-1762),
    `add_env` inserts each pair via `ets:insert` (overwrite-by-key,
    line ~1364), and `get_env` retrieves via `ets:lookup_element` +
    `proplists:get_value` which returns the first match. The prior

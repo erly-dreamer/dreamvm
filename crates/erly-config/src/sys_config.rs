@@ -430,7 +430,9 @@ fn parse_env_list(term: &Term) -> Result<Vec<(Atom, Term)>, SysConfigError> {
 ///
 /// For each `{Key, Val}` in `env1`:
 /// - If `Key` is present in `env2`, take `env2`'s value (and remove that entry
-///   from `env2` via `get_env_key/2`'s first-match removal semantics).
+///   from `env2` via `get_env_key/2`'s first-match removal semantics). OTP
+///   orders the remainder as the matched element's tail followed by the
+///   reversed prefix.
 /// - Otherwise carry `Val` from `env1`.
 ///
 /// The result is `remaining_env2 ++ reversed(res)`, matching the Erlang
@@ -438,23 +440,33 @@ fn parse_env_list(term: &Term) -> Result<Vec<(Atom, Term)>, SysConfigError> {
 /// the first occurrence, which is the semantics the caller's final
 /// `view.entry(k).or_insert(v)` loop relies on.
 fn merge_app_env(env1: &[(Atom, Term)], env2: &[(Atom, Term)]) -> Vec<(Atom, Term)> {
-    let mut env2: Vec<(Atom, Term)> = env2.to_vec();
-    let mut res: Vec<(Atom, Term)> = Vec::with_capacity(env1.len() + env2.len());
+    let mut merged = Vec::with_capacity(env1.len() + env2.len());
+    merged.extend(env2.iter().cloned());
+    let mut remaining_len = merged.len();
+
     for (key, val) in env1 {
-        if let Some(pos) = env2.iter().position(|(k, _)| k == key) {
-            let (_, new_val) = env2.remove(pos);
-            res.push((key.clone(), new_val));
+        if let Some(pos) = merged[..remaining_len]
+            .iter()
+            .position(|(candidate, _)| candidate == key)
+        {
+            let (_, new_val) = merged.remove(pos);
+            remaining_len -= 1;
+
+            // OTP's get_env_key/2 accumulates the prefix in reverse, then
+            // returns Tail ++ ReversedPrefix. Reorder the unmatched prefix
+            // in place before appending the selected value to Res.
+            merged[..remaining_len].rotate_left(pos);
+            merged[remaining_len - pos..remaining_len].reverse();
+            merged.push((key.clone(), new_val));
         } else {
-            res.push((key.clone(), val.clone()));
+            merged.push((key.clone(), val.clone()));
         }
     }
-    // OTP returns `Env2 ++ Res` where Res was built by prepending (reverse order).
-    // We built Res by appending (forward order), so reverse it first.
-    res.reverse();
-    let mut out = Vec::with_capacity(env2.len() + res.len());
-    out.extend(env2);
-    out.extend(res);
-    out
+
+    // OTP prepends each env1 result to Res. Entries were appended here, so
+    // reverse only that suffix while retaining the remaining env2 order.
+    merged[remaining_len..].reverse();
+    merged
 }
 
 /// If `term` is a proper list, return its elements. Otherwise `None`.
@@ -797,6 +809,29 @@ mod tests {
             Some(&Term::SmallInteger(2)),
             "duplicate-key merge: first occurrence in merged proplist must win (2, not 3)"
         );
+    }
+
+    #[test]
+    fn merged_env_reverses_prefix_before_matched_override_like_otp() {
+        // OTP's get_env_key/2 removes k from env2 and returns the tail
+        // followed by the reversed prefix:
+        //
+        // [{a,1},{b,2},{k,3},{a,4}] -> [{a,4},{b,2},{a,1}]
+        //
+        // The first a therefore resolves to 4 after merge_app_env/2.
+        let cfg = parse(
+            "[{app, [{k, 0}]}, \
+              {app, [{a, 1}, {b, 2}, {k, 3}, {a, 4}]}].",
+        )
+        .expect("parses");
+        let merged = cfg.merged_env();
+        let app: Atom = "app".parse().unwrap();
+        let a: Atom = "a".parse().unwrap();
+        let k: Atom = "k".parse().unwrap();
+        let env = merged.get(&app).expect("app present");
+
+        assert_eq!(env.get(&a), Some(&Term::SmallInteger(4)));
+        assert_eq!(env.get(&k), Some(&Term::SmallInteger(3)));
     }
 
     #[test]
