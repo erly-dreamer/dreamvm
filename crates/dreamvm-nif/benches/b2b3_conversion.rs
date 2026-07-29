@@ -12,6 +12,8 @@
 //          the NIF-2 invariant that a borrow aliases the term's backing;
 //        - the owned decodes (`Vec<u8>`, `String`) allocate EXACTLY ONE (the
 //          single owning copy), no hidden second buffer;
+//        - flat empty iodata allocates no traversal stack, while shallow
+//          nesting allocates one deferred-tail stack;
 //        - the encodes hold a FIXED, pinned count (a regression net, not a perf
 //          claim: an intentional term-model change re-pins them, an accidental
 //          extra allocation trips them).
@@ -35,7 +37,7 @@ use std::alloc::System;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput};
-use dreamvm_nif::{Bytes, Decode, DecodeRef, EncodeExt, TermRef};
+use dreamvm_nif::{Bytes, Decode, DecodeRef, EncodeExt, IoData, TermRef};
 use dreamvm_term::Term;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -76,6 +78,10 @@ fn bool_term() -> Term {
 fn float_term() -> Term {
     Term::float(12_345.5)
 }
+fn shallow_nested_empty_iodata() -> Term {
+    let inner = Term::cons(Term::nil(), Term::nil());
+    Term::cons(inner, Term::nil())
+}
 
 // --- the allocation-count regression net -----------------------------------
 
@@ -89,6 +95,8 @@ fn alloc_asserts() {
         let i = int_term();
         let bl = bool_term();
         let fl = float_term();
+        let empty_iodata = Term::nil();
+        let nested_iodata = shallow_nested_empty_iodata();
         black_box(<&[u8]>::decode_ref(TermRef::new(&b)).unwrap());
         black_box(<&str>::decode_ref(TermRef::new(&s)).unwrap());
         black_box(Bytes::decode(TermRef::new(&b)).unwrap());
@@ -97,6 +105,8 @@ fn alloc_asserts() {
         black_box(i64::decode(TermRef::new(&i)).unwrap());
         black_box(bool::decode(TermRef::new(&bl)).unwrap());
         black_box(f64::decode(TermRef::new(&fl)).unwrap());
+        black_box(IoData::decode(TermRef::new(&empty_iodata)).unwrap());
+        black_box(IoData::decode(TermRef::new(&nested_iodata)).unwrap());
         black_box(Bytes::from(vec![1u8, 2, 3]).to_term());
         black_box(Bytes::from(vec![1u8, 2, 3]).into_term());
         black_box(1_234_567_i64.to_term());
@@ -144,6 +154,25 @@ fn alloc_asserts() {
     assert_eq!(
         n, 1,
         "decode String must be exactly 1 alloc (the copy), got {n}"
+    );
+    black_box(v);
+
+    // --- iodata traversal scratch: flat needs none; nesting pays once ---
+    // The output is empty in both fixtures, isolating traversal scratch from
+    // the flattened byte buffer's own necessary allocation.
+    let empty_iodata = Term::nil();
+    let (n, v) = count_allocs(|| IoData::decode(TermRef::new(&empty_iodata)).unwrap());
+    assert_eq!(
+        n, 0,
+        "decode flat empty iodata must not allocate traversal scratch, got {n}"
+    );
+    black_box(v);
+
+    let nested_iodata = shallow_nested_empty_iodata();
+    let (n, v) = count_allocs(|| IoData::decode(TermRef::new(&nested_iodata)).unwrap());
+    assert_eq!(
+        n, 1,
+        "shallow nested iodata must allocate one deferred-tail stack, got {n}"
     );
     black_box(v);
 

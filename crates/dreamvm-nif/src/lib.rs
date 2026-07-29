@@ -1807,50 +1807,52 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), ConvError> {
         ReprView::Nil | ReprView::Cons(_, _) => {}
         _ => return Err(ConvError::wrong_type("iodata", TermRef::new(term))),
     }
-    // Each stack entry is a term still to be walked as a list spine. Popping
-    // resumes a deferred tail after its sibling head subtree has drained, so
-    // bytes land in list order.
-    let mut stack: Vec<&Term> = vec![term];
-    while let Some(mut cursor) = stack.pop() {
-        loop {
-            match cursor.view() {
-                ReprView::Nil => break,
-                // A binary in TAIL position is a permitted improper iolist tail.
-                ReprView::Binary(bytes) => {
-                    out.extend_from_slice(bytes);
-                    break;
-                }
-                ReprView::Cons(head, tail) => {
-                    match head.view() {
-                        ReprView::Int(n) if (0..=255).contains(&n) => out.push(n as u8),
-                        ReprView::Binary(bytes) => out.extend_from_slice(bytes),
-                        // A nested iolist element: defer this tail, descend.
-                        ReprView::Nil | ReprView::Cons(_, _) => {
-                            stack.push(tail);
-                            cursor = head;
-                            continue;
-                        }
-                        _ => {
-                            return Err(ConvError::wrong_type(
-                                "iodata byte, binary, or nested list",
-                                TermRef::new(head),
-                            ));
-                        }
+    // Keep the current list cursor outside the work stack. A flat list never
+    // pushes a continuation and therefore needs no traversal allocation; only
+    // nested heads defer their sibling tails. Popping resumes those tails
+    // after each head subtree drains, so bytes remain in list order.
+    let mut cursor = term;
+    let mut stack: Vec<&Term> = Vec::new();
+    loop {
+        match cursor.view() {
+            ReprView::Nil => {}
+            // A binary in TAIL position is a permitted improper iolist tail.
+            ReprView::Binary(bytes) => out.extend_from_slice(bytes),
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => out.push(n as u8),
+                    ReprView::Binary(bytes) => out.extend_from_slice(bytes),
+                    // A nested iolist element: defer this tail, descend.
+                    ReprView::Nil | ReprView::Cons(_, _) => {
+                        stack.push(tail);
+                        cursor = head;
+                        continue;
                     }
-                    cursor = tail;
+                    _ => {
+                        return Err(ConvError::wrong_type(
+                            "iodata byte, binary, or nested list",
+                            TermRef::new(head),
+                        ));
+                    }
                 }
-                // A non-binary, non-nil tail is an invalid (truncating) improper
-                // iolist -- rejected, matching OTP's badarg.
-                _ => {
-                    return Err(ConvError::wrong_type(
-                        "iodata list tail or binary",
-                        TermRef::new(cursor),
-                    ));
-                }
+                cursor = tail;
+                continue;
+            }
+            // A non-binary, non-nil tail is an invalid (truncating) improper
+            // iolist -- rejected, matching OTP's badarg.
+            _ => {
+                return Err(ConvError::wrong_type(
+                    "iodata list tail or binary",
+                    TermRef::new(cursor),
+                ));
             }
         }
+
+        match stack.pop() {
+            Some(tail) => cursor = tail,
+            None => return Ok(()),
+        }
     }
-    Ok(())
 }
 
 // --- resource handles -------------------------------------------------------
