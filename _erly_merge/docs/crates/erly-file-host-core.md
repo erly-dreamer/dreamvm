@@ -480,12 +480,16 @@ v0.1 ships:
 **Workload.** Boot-path file reads (one `.app` per application, `.beam` reads
 on demand), occasional `list_dir` / `read_file_info`. Realistic N:
 tens-to-hundreds per boot. **Budget:** "don't be embarrassing" -- file I/O is
-dominated by the OS, not the host plumbing. Streaming reads append directly
-into the device's retained buffer so repeated fills reuse capacity rather than
-allocating and copying through a temporary chunk. `get_until` streaming uses
-that same buffer as scratch after consuming its semantic bytes, including
-in-place UTF-8 carry recombination, and retains at most 16 KiB of capacity.
-No benchmark at v0.1 (ADR 0015 cold-path deferral).
+dominated by the OS, not the host plumbing. Fixed response atoms (including
+the known POSIX errno set) are allocated lazily once and then share their
+`Arc<str>` backing across replies; only the forward-compatible
+`PosixError::Other` and `FileType::Unknown` escape hatches allocate dynamic
+atom text. Streaming reads append directly into the device's retained buffer
+so repeated fills reuse capacity rather than allocating and copying through a
+temporary chunk. `get_until` streaming uses that same buffer as scratch after
+consuming its semantic bytes, including in-place UTF-8 carry recombination,
+and retains at most 16 KiB of capacity. No benchmark at v0.1 (ADR 0015
+cold-path deferral).
 
 ## Runtime stance
 

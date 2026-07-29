@@ -24,10 +24,100 @@
 //!   Same logic applies to ctime (i64 from `MetadataExt::ctime()`).
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 use erly_symbols::Atom;
+
+macro_rules! cached_atom {
+    ($name:ident, $value:literal) => {
+        static $name: LazyLock<Atom> = LazyLock::new(|| Atom::known($value));
+    };
+}
+
+cached_atom!(OK_ATOM, "ok");
+cached_atom!(ERROR_ATOM, "error");
+cached_atom!(FILE_INFO_ATOM, "file_info");
+cached_atom!(UNDEFINED_ATOM, "undefined");
+cached_atom!(BADARG_ATOM, "badarg");
+cached_atom!(REGULAR_ATOM, "regular");
+cached_atom!(DIRECTORY_ATOM, "directory");
+cached_atom!(SYMLINK_ATOM, "symlink");
+cached_atom!(DEVICE_ATOM, "device");
+cached_atom!(OTHER_ATOM, "other");
+cached_atom!(READ_ATOM, "read");
+cached_atom!(WRITE_ATOM, "write");
+cached_atom!(READ_WRITE_ATOM, "read_write");
+cached_atom!(NONE_ATOM, "none");
+
+macro_rules! cached_posix_atoms {
+    ($( $variant:ident => $name:ident = $value:literal ),+ $(,)?) => {
+        $(cached_atom!($name, $value);)+
+
+        fn posix_atom(reason: &PosixError) -> Atom {
+            match reason {
+                $(PosixError::$variant => clone_cached(&$name),)+
+                PosixError::Other(value) => Atom::from_utf8(value.as_bytes())
+                    .expect("PosixError::Other contains valid UTF-8 within the OTP atom cap"),
+            }
+        }
+    };
+}
+
+cached_posix_atoms! {
+    Eacces => EACCES_ATOM = "eacces",
+    Eagain => EAGAIN_ATOM = "eagain",
+    Ebadf => EBADF_ATOM = "ebadf",
+    Ebadmsg => EBADMSG_ATOM = "ebadmsg",
+    Ebusy => EBUSY_ATOM = "ebusy",
+    Edeadlk => EDEADLK_ATOM = "edeadlk",
+    Edeadlock => EDEADLOCK_ATOM = "edeadlock",
+    Edquot => EDQUOT_ATOM = "edquot",
+    Eexist => EEXIST_ATOM = "eexist",
+    Efault => EFAULT_ATOM = "efault",
+    Efbig => EFBIG_ATOM = "efbig",
+    Eftype => EFTYPE_ATOM = "eftype",
+    Eintr => EINTR_ATOM = "eintr",
+    Einval => EINVAL_ATOM = "einval",
+    Eio => EIO_ATOM = "eio",
+    Eisdir => EISDIR_ATOM = "eisdir",
+    Eloop => ELOOP_ATOM = "eloop",
+    Emfile => EMFILE_ATOM = "emfile",
+    Emlink => EMLINK_ATOM = "emlink",
+    Emultihop => EMULTIHOP_ATOM = "emultihop",
+    Enametoolong => ENAMETOOLONG_ATOM = "enametoolong",
+    Enfile => ENFILE_ATOM = "enfile",
+    Enobufs => ENOBUFS_ATOM = "enobufs",
+    Enodev => ENODEV_ATOM = "enodev",
+    Enolck => ENOLCK_ATOM = "enolck",
+    Enolink => ENOLINK_ATOM = "enolink",
+    Enoent => ENOENT_ATOM = "enoent",
+    Enomem => ENOMEM_ATOM = "enomem",
+    Enospc => ENOSPC_ATOM = "enospc",
+    Enosr => ENOSR_ATOM = "enosr",
+    Enostr => ENOSTR_ATOM = "enostr",
+    Enosys => ENOSYS_ATOM = "enosys",
+    Enotblk => ENOTBLK_ATOM = "enotblk",
+    Enotdir => ENOTDIR_ATOM = "enotdir",
+    Enotsup => ENOTSUP_ATOM = "enotsup",
+    Enxio => ENXIO_ATOM = "enxio",
+    Eopnotsupp => EOPNOTSUPP_ATOM = "eopnotsupp",
+    Eoverflow => EOVERFLOW_ATOM = "eoverflow",
+    Eperm => EPERM_ATOM = "eperm",
+    Epipe => EPIPE_ATOM = "epipe",
+    Erange => ERANGE_ATOM = "erange",
+    Erofs => EROFS_ATOM = "erofs",
+    Espipe => ESPIPE_ATOM = "espipe",
+    Esrch => ESRCH_ATOM = "esrch",
+    Estale => ESTALE_ATOM = "estale",
+    Etxtbsy => ETXTBSY_ATOM = "etxtbsy",
+    Exdev => EXDEV_ATOM = "exdev",
+}
+
+fn clone_cached(atom: &LazyLock<Atom>) -> Atom {
+    LazyLock::force(atom).clone()
+}
 
 // ---------------------------------------------------------------------------
 // Non-UTF-8 name handling
@@ -47,19 +137,15 @@ fn decode_name_utf8(bytes: &[u8]) -> Option<Term> {
 }
 
 // ---------------------------------------------------------------------------
-// ok / error atoms
+// Cached response atoms
 // ---------------------------------------------------------------------------
 
-fn atom(s: &'static [u8]) -> Atom {
-    Atom::from_utf8(s).expect("static atom")
-}
-
 fn ok_atom() -> Term {
-    Term::Atom(atom(b"ok"))
+    Term::Atom(clone_cached(&OK_ATOM))
 }
 
 fn error_atom() -> Term {
-    Term::Atom(atom(b"error"))
+    Term::Atom(clone_cached(&ERROR_ATOM))
 }
 
 // ---------------------------------------------------------------------------
@@ -131,7 +217,7 @@ pub fn encode_list_dir_all_ok(raw_names: &[Vec<u8>]) -> Term {
 /// Times are POSIX integer seconds (`prim_file_nif.c` uses `enif_make_int64`).
 /// The calendar conversion is `file.erl`'s client-side job.
 pub fn encode_file_info_ok(info: &FileInfo) -> Term {
-    let file_info_atom = Term::Atom(atom(b"file_info"));
+    let file_info_atom = Term::Atom(clone_cached(&FILE_INFO_ATOM));
     let size = encode_optional(info.size.as_ref(), |value| encode_u64(*value));
     let ftype = encode_optional(info.file_type.as_ref(), encode_file_type);
     let access = encode_optional(info.access.as_ref(), encode_access);
@@ -165,7 +251,7 @@ pub fn encode_file_info_ok(info: &FileInfo) -> Term {
 }
 
 fn encode_optional<T>(value: Option<&T>, encode: impl FnOnce(&T) -> Term) -> Term {
-    value.map_or_else(|| Term::Atom(atom(b"undefined")), encode)
+    value.map_or_else(|| Term::Atom(clone_cached(&UNDEFINED_ATOM)), encode)
 }
 
 // ---------------------------------------------------------------------------
@@ -225,10 +311,7 @@ pub fn encode_ok() -> Term {
 /// inverse of the decoder's `PosixError::from_atom_str`. The round-trip is
 /// guaranteed by the `posix_to_atom_str_round_trips` test in `erly-file`.
 pub fn encode_posix_error(reason: &PosixError) -> Term {
-    let atom_str = reason.to_atom_str();
-    let reason_atom =
-        Atom::from_utf8(atom_str.as_bytes()).expect("PosixError atom str is valid UTF-8");
-    Term::Tuple(vec![error_atom(), Term::Atom(reason_atom)])
+    Term::Tuple(vec![error_atom(), Term::Atom(posix_atom(reason))])
 }
 
 /// Encode the `{error, badarg}` reply.
@@ -241,7 +324,7 @@ pub fn encode_posix_error(reason: &PosixError) -> Term {
 /// Reference: `erts/preloaded/src/prim_file.erl` `read_info_1/3`
 /// (lines 657-668).
 pub fn encode_badarg() -> Term {
-    Term::Tuple(vec![error_atom(), Term::Atom(atom(b"badarg"))])
+    Term::Tuple(vec![error_atom(), Term::Atom(clone_cached(&BADARG_ATOM))])
 }
 
 // ---------------------------------------------------------------------------
@@ -250,12 +333,12 @@ pub fn encode_badarg() -> Term {
 
 /// Encode a `FileType` as its OTP atom.
 fn encode_file_type(ft: &FileType) -> Term {
-    let s: &[u8] = match ft {
-        FileType::Regular => b"regular",
-        FileType::Directory => b"directory",
-        FileType::Symlink => b"symlink",
-        FileType::Device => b"device",
-        FileType::Other => b"other",
+    let atom = match ft {
+        FileType::Regular => clone_cached(&REGULAR_ATOM),
+        FileType::Directory => clone_cached(&DIRECTORY_ATOM),
+        FileType::Symlink => clone_cached(&SYMLINK_ATOM),
+        FileType::Device => clone_cached(&DEVICE_ATOM),
+        FileType::Other => clone_cached(&OTHER_ATOM),
         FileType::Unknown(s) => {
             // Unknown atoms are preserved as-is so the round-trip reconstructs
             // the same FileType::Unknown variant. A Rust `String` is always
@@ -267,18 +350,18 @@ fn encode_file_type(ft: &FileType) -> Term {
             );
         }
     };
-    Term::Atom(atom(s))
+    Term::Atom(atom)
 }
 
 /// Encode an `Access` as its OTP atom.
 fn encode_access(a: &Access) -> Term {
-    let s: &[u8] = match a {
-        Access::Read => b"read",
-        Access::Write => b"write",
-        Access::ReadWrite => b"read_write",
-        Access::None => b"none",
+    let atom = match a {
+        Access::Read => clone_cached(&READ_ATOM),
+        Access::Write => clone_cached(&WRITE_ATOM),
+        Access::ReadWrite => clone_cached(&READ_WRITE_ATOM),
+        Access::None => clone_cached(&NONE_ATOM),
     };
-    Term::Atom(atom(s))
+    Term::Atom(atom)
 }
 
 /// Encode a `FileTime` as a Term.
@@ -483,6 +566,29 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn fixed_response_atoms_reuse_their_backing_text() {
+        let first_ok = encode_ok();
+        let second_ok = encode_ok();
+        let (Term::Atom(first_ok), Term::Atom(second_ok)) = (&first_ok, &second_ok) else {
+            panic!("encode_ok must return an atom");
+        };
+        assert!(std::ptr::eq(first_ok.as_str(), second_ok.as_str()));
+
+        let first_error = encode_posix_error(&PosixError::Enoent);
+        let second_error = encode_posix_error(&PosixError::Enoent);
+        let (Term::Tuple(first_error), Term::Tuple(second_error)) = (&first_error, &second_error)
+        else {
+            panic!("encode_posix_error must return a tuple");
+        };
+        let (Term::Atom(first_reason), Term::Atom(second_reason)) =
+            (&first_error[1], &second_error[1])
+        else {
+            panic!("the POSIX reason must be an atom");
+        };
+        assert!(std::ptr::eq(first_reason.as_str(), second_reason.as_str()));
     }
 
     #[test]
