@@ -94,7 +94,8 @@ fn fold_expr(expr: Expr) -> Expr {
         return rebuild_case(subject, clauses, anno);
     };
 
-    for clause in &clauses {
+    let mut matching_clause = None;
+    for (index, clause) in clauses.iter().enumerate() {
         // A guarded clause is undecidable: give up on this case.
         if !clause.guards.is_empty() {
             return rebuild_case(subject, clauses, anno);
@@ -106,8 +107,9 @@ fn fold_expr(expr: Expr) -> Expr {
         };
         match match_result(&lit, pattern) {
             MatchResult::Definitely => {
-                // First definite match wins: fold to this clause body.
-                return fold_to_body(clause, anno);
+                // First definite match wins.
+                matching_clause = Some(index);
+                break;
             }
             MatchResult::Never => {
                 // This clause cannot match a literal subject; skip it
@@ -120,6 +122,14 @@ fn fold_expr(expr: Expr) -> Expr {
                 return rebuild_case(subject, clauses, anno);
             }
         }
+    }
+
+    if let Some(index) = matching_clause {
+        let clause = clauses
+            .into_iter()
+            .nth(index)
+            .expect("matching clause index comes from this vector");
+        return fold_to_body(clause, anno);
     }
 
     // No clause definitely matches (the case would raise `case_clause`
@@ -139,8 +149,8 @@ fn rebuild_case(subject: Box<Expr>, clauses: Vec<Clause>, anno: Anno) -> Expr {
 /// expression; a multi-expression body is wrapped in a `begin ... end`
 /// block so the "evaluate in sequence, result is last" semantics are
 /// preserved as a single expression.
-fn fold_to_body(clause: &Clause, case_anno: Anno) -> Expr {
-    let mut body = clause.body.clone();
+fn fold_to_body(clause: Clause, case_anno: Anno) -> Expr {
+    let mut body = clause.body;
     if body.len() == 1 {
         body.pop().expect("length checked")
     } else {

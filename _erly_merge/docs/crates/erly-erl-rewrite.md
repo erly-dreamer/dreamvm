@@ -832,6 +832,8 @@ deferred for a concrete engineering reason.
   - `RenameFunction` checks non-local target capture during its
     rewrite traversal, so the capture-sensitive path rebuilds
     expression bodies once.
+  - `ConstantFold` moves the selected clause body into its replacement
+    expression; it does not clone the retained AST subtree.
   - Large stdlib-shaped module (~2000 forms): milliseconds
     per pass, linear in form count.
   - Allocation: bounded by rewrite count. Pass-through nodes
