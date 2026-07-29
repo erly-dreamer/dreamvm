@@ -326,6 +326,12 @@ drains every request, answers reply-bearing requests with `false`, and clears
 the auto-connect deduplication set before identity reset. The overload counter
 remains monotonic across later restarts.
 
+The connect queue and its peer-deduplication set recover their plain container
+state after mutex poisoning. Their critical sections never invoke reply
+callbacks or expose a guard, so an unrelated contained panic cannot silently
+disable future dialing; replies still run only after the queue lock is
+released.
+
 Production code reaches these stores through an explicitly installed current-VM
 context or a captured `Arc`. Some stores retain thread-local fallbacks for
 focused BIF tests that do not construct a scheduler; they are not a

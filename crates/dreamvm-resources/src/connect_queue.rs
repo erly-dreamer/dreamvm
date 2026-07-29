@@ -33,8 +33,8 @@
 
 use erly_symbols::NodeName;
 use std::collections::HashSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Hard cap on the number of BEAM-triggered connect requests that may sit
 /// undrained in the queue at once.
@@ -94,6 +94,16 @@ impl Default for ConnectState {
 }
 
 impl ConnectState {
+    fn queue(&self) -> MutexGuard<'_, Vec<ConnectReq>> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pending_nodes(&self) -> MutexGuard<'_, HashSet<NodeName>> {
+        self.pending_nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Construct empty state for one VM.
     #[must_use]
     pub fn new() -> Self {
@@ -137,20 +147,19 @@ impl ConnectState {
     /// cross-thread, so this cannot deadlock regardless of whether the caller
     /// runs under the multi-thread daemon or the synchronous no-runtime path.
     pub fn push(&self, req: ConnectReq) {
-        if let Ok(mut q) = self.queue.lock() {
-            if q.len() >= CONNECT_QUEUE_CAP {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                // Drop `req` (below). For an auto-connect, clear the pending mark so
-                // the dedup set does not wedge; a reply-bearing request needs no
-                // cleanup -- dropping its closure closes the caller's oneshot.
-                if req.reply.is_none() {
-                    drop(q); // release the queue lock before taking the pending lock
-                    self.clear_pending(&req.node);
-                }
-                return;
+        let mut q = self.queue();
+        if q.len() >= CONNECT_QUEUE_CAP {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            // Drop `req` (below). For an auto-connect, clear the pending mark so
+            // the dedup set does not wedge; a reply-bearing request needs no
+            // cleanup -- dropping its closure closes the caller's oneshot.
+            if req.reply.is_none() {
+                drop(q); // release the queue lock before taking the pending lock
+                self.clear_pending(&req.node);
             }
-            q.push(req);
+            return;
         }
+        q.push(req);
     }
 
     /// The number of connect requests dropped because the queue was at
@@ -162,7 +171,7 @@ impl ConnectState {
 
     /// The current number of undrained connect requests. Always `<= CONNECT_QUEUE_CAP`.
     pub fn depth(&self) -> usize {
-        self.queue.lock().map(|q| q.len()).unwrap_or(0)
+        self.queue().len()
     }
 
     /// Drain all pending connect requests for the daemon serve loop to process.
@@ -170,39 +179,26 @@ impl ConnectState {
     /// Returns the drained requests; the daemon dials each via `DreamNode::connect`
     /// and invokes any `reply` callback with the outcome.
     pub fn drain(&self) -> Vec<ConnectReq> {
-        if let Ok(mut q) = self.queue.lock() {
-            std::mem::take(&mut *q)
-        } else {
-            Vec::new()
-        }
+        std::mem::take(&mut *self.queue())
     }
 
     /// Mark an auto-connect to `node` pending. Returns `true` if it was newly
     /// inserted (the caller should enqueue the dial), `false` if one is already in
-    /// flight (dedupe) or the lock is poisoned.
+    /// flight (dedupe).
     pub fn mark_pending(&self, node: &NodeName) -> bool {
-        if let Ok(mut pending) = self.pending_nodes.lock() {
-            pending.insert(node.clone())
-        } else {
-            false
-        }
+        self.pending_nodes().insert(node.clone())
     }
 
     /// Whether an auto-connect to `node` is currently in flight (the node is in the
     /// pending set). Drives `erlang:send/3 [noconnect]`'s buffer-vs-drop decision.
     pub fn is_pending(&self, node: &NodeName) -> bool {
-        self.pending_nodes
-            .lock()
-            .map(|s| s.contains(node))
-            .unwrap_or(false)
+        self.pending_nodes().contains(node)
     }
 
     /// Clear `node` from the pending-auto-connect set (the daemon calls this once a
     /// dial resolves, success or failure).
     pub fn clear_pending(&self, node: &NodeName) {
-        if let Ok(mut pending) = self.pending_nodes.lock() {
-            pending.remove(node);
-        }
+        self.pending_nodes().remove(node);
     }
 
     /// Retire every request and deduplication mark owned by one distribution
@@ -215,9 +211,7 @@ impl ConnectState {
     pub fn reset_distribution_incarnation(&self) -> usize {
         let requests = self.drain();
         let count = requests.len();
-        if let Ok(mut pending) = self.pending_nodes.lock() {
-            pending.clear();
-        }
+        self.pending_nodes().clear();
         for request in requests {
             if let Some(reply) = request.reply {
                 reply(false);
@@ -365,6 +359,50 @@ mod tests {
             "after clear, a fresh mark inserts again"
         );
         state.clear_pending(&node);
+    }
+
+    #[test]
+    fn poisoned_container_locks_do_not_disable_connect_state() {
+        let state = Arc::new(ConnectState::new());
+
+        let queue_owner = Arc::clone(&state);
+        assert!(
+            std::thread::spawn(move || {
+                let _queue = queue_owner.queue.lock().expect("queue lock");
+                panic!("poison queue lock");
+            })
+            .join()
+            .is_err()
+        );
+
+        state.push(ConnectReq {
+            node: node_name("queue-recovery@host"),
+            reply: None,
+        });
+        assert_eq!(state.depth(), 1);
+        assert_eq!(
+            state.drain().pop().expect("recovered queued request").node,
+            node_name("queue-recovery@host")
+        );
+
+        let pending_owner = Arc::clone(&state);
+        assert!(
+            std::thread::spawn(move || {
+                let _pending = pending_owner
+                    .pending_nodes
+                    .lock()
+                    .expect("pending-node lock");
+                panic!("poison pending-node lock");
+            })
+            .join()
+            .is_err()
+        );
+
+        let peer = node_name("pending-recovery@host");
+        assert!(state.mark_pending(&peer));
+        assert!(state.is_pending(&peer));
+        state.clear_pending(&peer);
+        assert!(!state.is_pending(&peer));
     }
 
     /// A reply closure captures this guard; its `Drop` counts how many reply
