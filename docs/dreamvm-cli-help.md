@@ -422,7 +422,8 @@ peers over Erlang distribution. It does not need a local DREAM daemon.
 
 Probes accept `--name`, `--cookie`, and `--epmd-address`. RPC arguments use
 repeatable `--arg TERM` options and currently accept integers, quoted strings,
-and atoms.
+and atoms. The `MODULE` and `FUNCTION` names must each fit OTP's 255-character
+atom limit; invalid names fail as argument errors before DREAM connects.
 
 ```console
 $ dreamvm cluster ping api@127.0.0.1 --cookie local-dev

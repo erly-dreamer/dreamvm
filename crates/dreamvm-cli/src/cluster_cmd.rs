@@ -311,6 +311,13 @@ async fn probe_nodes(args: ProbeArgs) -> u8 {
 /// Pattern mirrors `erly-code-tokio::CodeTokioClientError`.
 #[derive(Debug, thiserror::Error)]
 enum StatusRpcError {
+    #[error("invalid RPC {role} {value:?}: {source}")]
+    InvalidAtom {
+        role: &'static str,
+        value: String,
+        #[source]
+        source: erly_symbols::AtomError,
+    },
     #[error("rpc round-trip timed out for {call}")]
     Timeout { call: &'static str },
     #[error("dist channel went down before {call} completed")]
@@ -335,6 +342,14 @@ impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for Statu
     }
 }
 
+fn rpc_atom(value: &str, role: &'static str) -> Result<Atom, StatusRpcError> {
+    Atom::from_utf8(value.as_bytes()).map_err(|source| StatusRpcError::InvalidAtom {
+        role,
+        value: value.to_owned(),
+        source,
+    })
+}
+
 /// Issue one `rpc:call` and return the raw ETF reply term.
 async fn rpc_call(
     client: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
@@ -343,8 +358,18 @@ async fn rpc_call(
     args: Term,
     label: &'static str,
 ) -> Result<Term, StatusRpcError> {
-    let module = Atom::from_utf8(module.as_bytes()).expect("module atom is valid ASCII");
-    let function = Atom::from_utf8(function.as_bytes()).expect("function atom is valid ASCII");
+    let module = rpc_atom(module, "module")?;
+    let function = rpc_atom(function, "function")?;
+    rpc_call_atoms(client, module, function, args, label).await
+}
+
+async fn rpc_call_atoms(
+    client: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
+    module: Atom,
+    function: Atom,
+    args: Term,
+    label: &'static str,
+) -> Result<Term, StatusRpcError> {
     let env = RpcEnvelope {
         module,
         function,
@@ -420,6 +445,21 @@ fn int_term(n: i64) -> Term {
 /// render the other RPC verbs use for their diagnostics. The reusable building
 /// block the fixed verbs specialise; the ClusterLab harness shells out to it.
 async fn probe_rpc(args: RpcArgs) -> u8 {
+    let module = match rpc_atom(&args.module, "module") {
+        Ok(module) => module,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_USAGE;
+        }
+    };
+    let function = match rpc_atom(&args.function, "function") {
+        Ok(function) => function,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_USAGE;
+        }
+    };
+
     let mut call_args = Vec::with_capacity(args.args.len());
     for token in &args.args {
         match parse_simple_term(token) {
@@ -446,10 +486,10 @@ async fn probe_rpc(args: RpcArgs) -> u8 {
 
     // `label` wants a `&'static str`; the call is fully described by the printed
     // term + stderr, so a fixed label is fine here.
-    let outcome = rpc_call(
+    let outcome = rpc_call_atoms(
         &client,
-        &args.module,
-        &args.function,
+        module,
+        function,
         arg_list(call_args),
         "cluster rpc",
     )
@@ -1241,5 +1281,21 @@ mod tests {
         // Out-of-i32-range is a clear error (big integers are a follow-up), not
         // a silent truncation.
         assert!(parse_simple_term("9999999999999").is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_rpc_rejects_overlong_module_before_dial() {
+        let args = RpcArgs {
+            node: "unreachable@127.0.0.1".to_owned(),
+            module: "m".repeat(256),
+            function: "run".to_owned(),
+            args: Vec::new(),
+            name: "dream_probe@127.0.0.1".to_owned(),
+            cookie: "cookie".to_owned(),
+            epmd_address: None,
+            timeout_ms: 1,
+        };
+
+        assert_eq!(probe_rpc(args).await, EXIT_USAGE);
     }
 }
