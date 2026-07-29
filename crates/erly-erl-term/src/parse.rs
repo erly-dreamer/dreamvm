@@ -11,6 +11,8 @@
 //! Reference grammar: `lib/stdlib/src/erl_parse.yrl` term/atomic productions.
 
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher as _;
 
 use erly_etf::{BigInt, BitBinary, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
@@ -885,13 +887,14 @@ impl<'a> Parser<'a> {
         }
 
         let mut pairs: Vec<(Term, Term)> = Vec::new();
-        let mut seen_keys: HashSet<Term> = HashSet::new();
+        let mut seen_key_hashes: HashSet<u64> = HashSet::new();
+        let key_hash_state = RandomState::new();
 
         loop {
             let key = self.parse_term_expr()?;
 
             // Detect duplicate keys.
-            if !seen_keys.insert(key.clone()) {
+            if map_key_is_duplicate(&mut seen_key_hashes, &key_hash_state, &pairs, &key) {
                 let (line, col) = match self.peek() {
                     Some(t) => (t.line, t.col),
                     None => (self.last_line(), self.last_col()),
@@ -978,6 +981,24 @@ impl<'a> Parser<'a> {
 
         Ok(Term::Map(pairs))
     }
+}
+
+fn map_key_is_duplicate(
+    seen_hashes: &mut HashSet<u64>,
+    hash_state: &RandomState,
+    pairs: &[(Term, Term)],
+    key: &Term,
+) -> bool {
+    map_key_is_duplicate_with_hash(seen_hashes, pairs, key, hash_state.hash_one(key))
+}
+
+fn map_key_is_duplicate_with_hash(
+    seen_hashes: &mut HashSet<u64>,
+    pairs: &[(Term, Term)],
+    key: &Term,
+    hash: u64,
+) -> bool {
+    !seen_hashes.insert(hash) && pairs.iter().any(|(existing, _)| existing == key)
 }
 
 // ---------------------------------------------------------------------------
@@ -1782,6 +1803,47 @@ pub(crate) fn codepoints_to_term(codepoints: Vec<u32>) -> Term {
     Term::List {
         elements,
         tail: Box::new(Term::Nil),
+    }
+}
+
+#[cfg(test)]
+mod map_key_tests {
+    use std::collections::HashSet;
+
+    use erly_etf::Term;
+
+    use super::map_key_is_duplicate_with_hash;
+
+    #[test]
+    fn exact_terms_decide_duplicate_keys_after_a_hash_collision() {
+        let mut hashes = HashSet::new();
+        let mut pairs = Vec::new();
+
+        let first = Term::Binary(vec![1, 2, 3]);
+        assert!(!map_key_is_duplicate_with_hash(
+            &mut hashes,
+            &pairs,
+            &first,
+            7
+        ));
+        pairs.push((first, Term::Nil));
+
+        let second = Term::Binary(vec![4, 5, 6]);
+        assert!(!map_key_is_duplicate_with_hash(
+            &mut hashes,
+            &pairs,
+            &second,
+            7
+        ));
+        pairs.push((second, Term::Nil));
+
+        let duplicate = Term::Binary(vec![1, 2, 3]);
+        assert!(map_key_is_duplicate_with_hash(
+            &mut hashes,
+            &pairs,
+            &duplicate,
+            7
+        ));
     }
 }
 

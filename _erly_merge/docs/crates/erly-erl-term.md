@@ -416,7 +416,10 @@ boundary.
 - Budget: under 500 microseconds per typical `.appup` /
   `.rel` file on a warm cache. Tokenizer is a single linear
   pass over bytes; parser is a recursive-descent walk over
-  tokens; both are `O(n)` in input size.
+  tokens; both are `O(n)` in input size. Map duplicate detection
+  retains fingerprints while exact equality reads keys from the
+  eventual pair vector, avoiding a temporary deep clone of every
+  map key.
 - Benchmarks: deferred at v0.1. The crate is not in any
   hot loop; callers parse one source file per artefact per
   analysis pass. If a future incremental analyzer or LSP-
