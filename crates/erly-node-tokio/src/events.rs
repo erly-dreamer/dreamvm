@@ -37,7 +37,9 @@ pub enum NodeEvent {
     /// The node stashed a reply slot keyed by `request.ref_`; the caller MUST
     /// reply (accept or refuse) via
     /// [`crate::Node::reply_spawn_request`] (from the drive loop), or the
-    /// requesting peer's spawn monitor stays pending. Every inbound request
+    /// requesting peer's spawn monitor stays pending. A configured
+    /// [`NodeConfig::spawn_defer_timeout`](crate::NodeConfig::spawn_defer_timeout)
+    /// auto-refuses an unanswered request instead. Every inbound request
     /// surfaces here; there is no synchronous spawn-handler callback.
     SpawnRequest {
         /// The fully-decoded request; reply by `request.ref_`. Boxed to keep

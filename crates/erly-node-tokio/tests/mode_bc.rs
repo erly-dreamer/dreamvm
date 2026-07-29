@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use erly_erldist::MonitorTarget;
 use erly_erldist::{
-    AltactTarget, DFlags, DistMessage, HandshakeIdentity, HandshakeRole, SpawnOption,
+    AltactTarget, AsyncAdapter, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole,
+    MonitorTarget, SpawnOption, SpawnResult,
 };
-use erly_erldist_tokio::{ConnectOptions, connect};
+use erly_erldist_tokio::{ConnectOptions, connect, connect_at};
 use erly_node_tokio::{
     LinkTarget, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeEvent,
     NodeMode, PeerDirection, SendTarget,
@@ -250,6 +250,66 @@ async fn mode_b_spawn_request_consumer_replies_via_reply_spawn_request() {
         }
         _ => panic!("expected SpawnRequest event, got unexpected event"),
     }
+}
+
+#[tokio::test]
+async fn mode_b_spawn_defer_timeout_refuses_unanswered_request() {
+    let mut config = test_config("erly-mode-b-spawn-timeout@127.0.0.1");
+    config.spawn_defer_timeout = Some(Duration::from_millis(20));
+    let server = Node::start_no_epmd(config)
+        .await
+        .expect("server start_no_epmd");
+    let client_name = "erly-mode-b-spawn-timeout-client@127.0.0.1";
+    let identity = HandshakeIdentity::new(
+        NodeName::parse(client_name).expect("valid client name"),
+        1,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let mut connection = connect_at(
+        server.listen_addr().expect("server listen addr"),
+        &identity,
+        server.name(),
+        "test-cookie",
+        &ConnectOptions {
+            net_ticktime: Duration::from_secs(5),
+            ..ConnectOptions::default()
+        },
+    )
+    .await
+    .expect("raw client connect");
+    wait_for_peer(&server, &identity.node_name).await;
+    server.take_pending_events().await;
+
+    let request_id = test_ref(client_name, 12);
+    connection
+        .send(spawn_request(client_name, request_id.clone()))
+        .await
+        .expect("send spawn request");
+
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            for event in connection.poll().await.expect("poll reply") {
+                if let DistEvent::Message(message) = event
+                    && let DistMessage::SpawnReply {
+                        request_id: actual,
+                        flags,
+                        result,
+                        ..
+                    } = *message
+                    && actual == request_id
+                {
+                    return (flags, result);
+                }
+            }
+        }
+    })
+    .await
+    .expect("spawn defer timeout reply");
+
+    assert!(!result.0.link_setup);
+    assert!(!result.0.monitor_setup);
+    assert!(matches!(result.1, SpawnResult::Error(reason) if reason.as_str() == "system_limit"));
 }
 
 #[tokio::test]

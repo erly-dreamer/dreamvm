@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use erly_erldist::{DFlag, DFlags, DistMessage, MonitorTarget, SpawnReplyFlags, SpawnResult};
 use erly_etf::Term;
@@ -26,6 +27,7 @@ struct MonitorEntry {
     target: MonitorTarget,
 }
 
+use crate::config::spawn_defer_sweep_period;
 use crate::error::NodeError;
 use crate::events::{NodeDownCause, NodeEvent, PeerDirection};
 use crate::identity::ProcessRegistry;
@@ -166,8 +168,14 @@ pub(crate) struct NodeCore {
     name_target_pid_by_ref: HashMap<Ref, Pid>,
     /// Stashed reply contexts for inbound `SPAWN_REQUEST`s, keyed by the
     /// request ref. Populated in `dispatch_spawn_request`; consumed in
-    /// `reply_spawn_request`. Pruned when the owning peer disconnects.
+    /// `reply_spawn_request`. Pruned when the owning peer disconnects or its
+    /// configured defer timeout expires.
     pending_spawn_requests: HashMap<Ref, SpawnRequestHandle>,
+    /// Optional maximum age for a stashed spawn request.
+    spawn_defer_timeout: Option<Duration>,
+    /// Coalesces the timers in each peer task so only one task scans the
+    /// shared pending map per sweep interval.
+    next_spawn_defer_sweep: Option<Instant>,
     /// Link registry: symmetrically tracks `(a, b)` links between local pids
     /// and between local and remote pids.
     links: LinkRegistry,
@@ -184,6 +192,7 @@ impl NodeCore {
         name: NodeName,
         creation: u32,
         mailbox_overflow_default: MailboxOverflowPolicy,
+        spawn_defer_timeout: Option<Duration>,
         events_notify: Arc<tokio::sync::Notify>,
     ) -> Self {
         let node_atom =
@@ -205,6 +214,8 @@ impl NodeCore {
             name_targeted_by_pid: HashMap::new(),
             name_target_pid_by_ref: HashMap::new(),
             pending_spawn_requests: HashMap::new(),
+            spawn_defer_timeout,
+            next_spawn_defer_sweep: None,
             links: LinkRegistry::new(),
             outbound_capture: None,
         }
@@ -849,9 +860,9 @@ impl NodeCore {
         // request to the caller's event loop. There is no synchronous spawn
         // handler: the caller decides accept / refuse / dispatch and replies
         // via `reply_spawn_request` (with `&mut NodeSubstrateGuard`, from the
-        // drive loop). Until it replies, the requesting peer's spawn monitor
-        // stays pending -- which is exactly OTP's behaviour for an unanswered
-        // spawn_request.
+        // drive loop). With the default `None` defer timeout, the requesting
+        // peer's spawn monitor stays pending, matching OTP's behavior for an
+        // unanswered spawn_request. A configured timeout auto-refuses it.
         self.pending_spawn_requests.insert(
             request_id.clone(),
             SpawnRequestHandle {
@@ -860,6 +871,7 @@ impl NodeCore {
                 to: from,
                 link,
                 monitor,
+                stashed_at: Instant::now(),
             },
         );
         self.pending_events.push_back(NodeEvent::SpawnRequest {
@@ -923,6 +935,42 @@ impl NodeCore {
             trace_token: None,
         };
         let _ = self.send_to_peer_tx(&handle.peer, msg);
+    }
+
+    /// Interval used by each peer task's stale-spawn timer.
+    ///
+    /// The core-level deadline in [`sweep_stale_spawn_requests_if_due`]
+    /// coalesces simultaneous peer timers into one actual map scan.
+    pub(crate) fn spawn_defer_sweep_interval(&self) -> Option<Duration> {
+        self.spawn_defer_timeout.map(spawn_defer_sweep_period)
+    }
+
+    /// Sweep stale spawn requests when the shared sweep deadline has elapsed.
+    pub(crate) fn sweep_stale_spawn_requests_if_due(&mut self) {
+        let Some(timeout) = self.spawn_defer_timeout else {
+            return;
+        };
+        let now = Instant::now();
+        if self.next_spawn_defer_sweep.is_some_and(|next| now < next) {
+            return;
+        }
+        self.sweep_stale_spawn_requests_at(timeout, now);
+        self.next_spawn_defer_sweep = now.checked_add(spawn_defer_sweep_period(timeout));
+    }
+
+    fn sweep_stale_spawn_requests_at(&mut self, timeout: Duration, now: Instant) {
+        let stale_refs: Vec<Ref> = self
+            .pending_spawn_requests
+            .iter()
+            .filter(|(_, handle)| now.duration_since(handle.stashed_at) >= timeout)
+            .map(|(ref_, _)| ref_.clone())
+            .collect();
+
+        for ref_ in stale_refs {
+            if let Some(handle) = self.pending_spawn_requests.remove(&ref_) {
+                self.send_spawn_reply(&handle, SpawnResponse::refused_system_limit());
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1804,6 +1852,7 @@ mod tests {
             node_name("local@127.0.0.1"),
             1,
             MailboxOverflowPolicy::Unbounded,
+            None,
             Arc::new(tokio::sync::Notify::new()),
         )
     }
@@ -2060,6 +2109,7 @@ mod tests {
             to: to.clone(),
             link: true,
             monitor: true,
+            stashed_at: Instant::now(),
         };
 
         core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() });
@@ -2103,6 +2153,7 @@ mod tests {
             to: to.clone(),
             link: false,
             monitor: true,
+            stashed_at: Instant::now(),
         };
 
         core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() });
@@ -2520,6 +2571,7 @@ mod tests {
                 to: to.clone(),
                 link: false,
                 monitor: false,
+                stashed_at: Instant::now(),
             },
         );
 
@@ -2548,6 +2600,91 @@ mod tests {
             core.pending_spawn_requests.is_empty(),
             "slot must be consumed after reply"
         );
+    }
+
+    #[test]
+    fn spawn_defer_timeout_refuses_stale_request() {
+        let mut core = NodeCore::new(
+            node_name("local@127.0.0.1"),
+            1,
+            MailboxOverflowPolicy::Unbounded,
+            Some(Duration::from_millis(20)),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+        let peer_atom = Atom::known("peer@127.0.0.1");
+        let request_id = Ref::new(peer_atom.clone(), 1, &[3, 0, 0]).expect("valid ref");
+        core.pending_spawn_requests.insert(
+            request_id.clone(),
+            SpawnRequestHandle {
+                peer,
+                request_id: request_id.clone(),
+                to: Pid::new(peer_atom, 3, 0, 1),
+                link: true,
+                monitor: true,
+                stashed_at: Instant::now() - Duration::from_millis(21),
+            },
+        );
+
+        core.sweep_stale_spawn_requests_if_due();
+
+        assert!(core.pending_spawn_requests.is_empty());
+        match rx.try_recv().expect("stale request refused") {
+            DistMessage::SpawnReply {
+                request_id: actual,
+                flags,
+                result,
+                ..
+            } => {
+                assert_eq!(actual, request_id);
+                assert!(!flags.link_setup);
+                assert!(!flags.monitor_setup);
+                assert!(
+                    matches!(result, SpawnResult::Error(reason) if reason.as_str() == "system_limit")
+                );
+            }
+            other => panic!("expected SpawnReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_defer_timeout_keeps_fresh_request() {
+        let mut core = NodeCore::new(
+            node_name("local@127.0.0.1"),
+            1,
+            MailboxOverflowPolicy::Unbounded,
+            Some(Duration::from_secs(1)),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+        let peer_atom = Atom::known("peer@127.0.0.1");
+        let request_id = Ref::new(peer_atom.clone(), 1, &[4, 0, 0]).expect("valid ref");
+        core.pending_spawn_requests.insert(
+            request_id.clone(),
+            SpawnRequestHandle {
+                peer,
+                request_id,
+                to: Pid::new(peer_atom, 4, 0, 1),
+                link: false,
+                monitor: false,
+                stashed_at: Instant::now(),
+            },
+        );
+
+        core.sweep_stale_spawn_requests_if_due();
+
+        assert_eq!(core.pending_spawn_requests.len(), 1);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

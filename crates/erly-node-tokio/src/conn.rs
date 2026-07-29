@@ -19,6 +19,7 @@ use erly_etf::Term;
 use erly_node_substrate::{classify_system_message, try_decode_system_message};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::{self, MissedTickBehavior};
 
 use crate::core::NodeCore;
 use crate::events::{NodeDownCause, NodeEvent};
@@ -62,6 +63,17 @@ pub(crate) async fn run_peer_task<A>(
 ) where
     A: AsyncAdapter + Send + 'static,
 {
+    let sweep_interval = match core.upgrade() {
+        Some(core) => core.lock().await.spawn_defer_sweep_interval(),
+        None => return,
+    };
+    let mut spawn_defer_sweep = sweep_interval.and_then(|interval| {
+        let start = time::Instant::now().checked_add(interval)?;
+        let mut timer = time::interval_at(start, interval);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        Some(timer)
+    });
+
     loop {
         tokio::select! {
             // Drain outbound messages from NodeCore.
@@ -116,6 +128,24 @@ pub(crate) async fn run_peer_task<A>(
                         route_events(&peer_name, events, &mut core);
                     }
                 }
+            }
+
+            _ = async {
+                match spawn_defer_sweep.as_mut() {
+                    Some(timer) => {
+                        timer.tick().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(core) = core.upgrade() else {
+                    return;
+                };
+                let mut core = core.lock().await;
+                if !core.is_peer_current(&peer_name, peer_token) {
+                    return;
+                }
+                core.sweep_stale_spawn_requests_if_due();
             }
         }
     }
@@ -477,6 +507,7 @@ mod decode_hook_tests {
             node_name,
             1,
             MailboxOverflowPolicy::Unbounded,
+            None,
             std::sync::Arc::new(tokio::sync::Notify::new()),
         )
     }

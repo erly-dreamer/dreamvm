@@ -33,6 +33,9 @@ loop.
   binds a listener and accepts inbound peers without EPMD.
 - `NodeConfig::default()` supplies structural defaults only; callers must set
   `cookie` explicitly before constructing a node.
+- `NodeConfig::spawn_defer_timeout: Option<Duration>` bounds retained inbound
+  spawn-request reply state when configured. Stale requests are refused with
+  `system_limit`; `None` preserves OTP's unanswered-request behavior.
 - `Node::connect_to(peer)` -- EPMD lookup + async dist handshake +
   spawned per-peer drive task. Returns a `NodePeerHandle`.
 - `Node::connect_to_addr(peer, addr)` -- direct address variant
@@ -301,6 +304,17 @@ remote pid as a monitor of the accepted local pid. `Node::exit` on that pid
 emits `MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT`, which is the result path
 used by OTP `erpc:call/4`.
 
+`NodeConfig::spawn_defer_timeout` optionally bounds reply-slot retention when
+a caller fails to answer a surfaced request. Each peer task parks on a sweep
+timer at `timeout / 4` (with a 1 ms floor), while a core-level deadline
+coalesces timers from multiple peers into one pending-map scan. Expired slots
+use the normal refusal path with OTP's `system_limit` reason and zero reply
+flags. The default is `None`, matching OTP's behavior for an unanswered
+request; peer disconnect cleanup remains unconditional. `NodeConfig::validate`
+rejects durations that cannot form platform timer deadlines with
+`NodeError::InvalidConfig`, and both timer sites use checked deadline
+arithmetic.
+
 ### `NodeSubstrate` implementation
 
 `NodeSubstrate` is implemented on `NodeSubstrateGuard<'a>`, which wraps
@@ -364,6 +378,10 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   `reply_spawn_request` dispatches the matching `SPAWN_REPLY`.
   Covered by `mode_b_surfaces_spawn_request_without_handler` and
   `mode_b_spawn_request_consumer_replies_via_reply_spawn_request`.
+  Core regressions cover stale auto-refusal and preservation of fresh slots
+  when `spawn_defer_timeout` is configured; the raw-peer
+  `mode_b_spawn_defer_timeout_refuses_unanswered_request` test proves the
+  async timer emits the refusal while the connection is otherwise idle.
 - `NodeEvent::IncomingGroupLeader` surfaces inbound `GROUP_LEADER`;
   covered by `mode_b_group_leader_surfaces_as_event`.
 - `substrate.rs` drives the full `NodeSubstrate` surface
@@ -376,7 +394,8 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   covered by `mode_b_routes_altact_sig_send_message_to_local_pid`
   and `mode_b_routes_altact_sig_send_exit_to_local_pid`.
 - `NodeError` variants reachable from the public API exercised:
-  `InvalidConfig` (creation=0 and empty cookie), `AlreadySubscribed`,
+  `InvalidConfig` (creation=0, empty cookie, and an unrepresentable
+  spawn-defer timeout), `AlreadySubscribed`,
   `NameAlreadyRegistered` / `NameNotRegistered`,
   `PidNotLocal`, `ProcessNotAlive`, `PidAlreadyRegistered`
   all covered in `mode_a.rs`; `InvalidReplyPeerNode` is covered
@@ -437,9 +456,13 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   Outbound peer tasks check a per-connection atomic liveness flag
   before writing; they do not reacquire this mutex for every message.
 - **Warm path -- per-peer task.** Each peer drive task parks in
-  `tokio::select!` between the outbound MPSC channel and
-  `AsyncAdapter::poll().await`. Idle CPU is proportional to
-  tick rate only; the scheduler parks the task between ticks.
+  `tokio::select!` between the outbound MPSC channel,
+  `AsyncAdapter::poll().await`, and the optional spawn-defer sweep
+  timer. With the default `spawn_defer_timeout = None`, the timer
+  branch is disabled. When configured, tasks wake at `timeout / 4`,
+  but a shared deadline permits only one pending-map scan per
+  interval. Idle CPU is otherwise proportional to tick rate only;
+  the scheduler parks the task between ticks.
   Target: idle CPU near zero (matching the blocking pool's
   stewardship-level Pi-class constraint, per
   `docs/stewardship/performance-bar.md`).
@@ -482,13 +505,14 @@ tokio.
   (monotonic Pid + Reference); peer registry add / remove;
   name registry insert / collision / unregister / whereis;
   mailbox enqueue / drain; `spawn_local` / `spawn_local_named`
-  atomic allocation; outbound-capture enable / drain; exit
-  semantics (`trap_exit`, `kill`, `normal` filter).
+  atomic allocation; outbound-capture enable / drain; stale and
+  fresh deferred-spawn request sweeps; exit semantics (`trap_exit`,
+  `kill`, `normal` filter).
 - **Mock-driven / inter-node tests (no OTP).** `mode_bc.rs`:
   two tokio nodes talking to each other over loopback without
   a real OTP fixture. Covers inbound accept, reg-send delivery,
-  spawn-request surface, monitor disconnect DOWN, AltactSigSend
-  routing, gen_call decode.
+  spawn-request surface and deferred timeout, monitor disconnect
+  DOWN, AltactSigSend routing, gen_call decode.
 - **NodeSubstrate conformance.** `conformance.rs` runs
   `erly-node-substrate-conformance::run_all` against a real
   `NodeSubstrateGuard`, proving the async node satisfies the

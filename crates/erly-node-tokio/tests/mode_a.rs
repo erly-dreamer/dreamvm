@@ -15,6 +15,8 @@
 //!   - Synthetic from-pid is stable across calls (F-0001/F-0003).
 //!   - `MonitorTarget::Name` monitor-down target is `{Name, Node}` (F-0004).
 
+use std::time::Duration;
+
 use erly_node_tokio::{
     MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeError, NodeMode,
     SendTarget,
@@ -64,6 +66,19 @@ async fn node_empty_cookie_rejected() {
         matches!(result.unwrap_err(), NodeError::InvalidConfig { .. }),
         "expected InvalidConfig"
     );
+}
+
+#[tokio::test]
+async fn unrepresentable_spawn_defer_timeout_is_rejected() {
+    let mut cfg = test_config("erly-test@127.0.0.1");
+    cfg.spawn_defer_timeout = Some(Duration::MAX);
+
+    match Node::new(cfg) {
+        Err(NodeError::InvalidConfig { reason }) => {
+            assert!(reason.contains("spawn_defer_timeout"));
+        }
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

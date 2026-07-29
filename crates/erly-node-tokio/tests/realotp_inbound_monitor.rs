@@ -57,6 +57,7 @@ fn node_config(short: &str, cookie: &str, epmd_port: u16) -> NodeConfig {
         net_ticktime: Duration::from_secs(120),
         epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], epmd_port)),
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        spawn_defer_timeout: None,
     }
 }
 

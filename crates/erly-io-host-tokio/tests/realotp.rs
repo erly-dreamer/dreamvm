@@ -73,6 +73,7 @@ fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture) -> NodeConfig
         epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], fixture.epmd_port())),
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: Duration::from_secs(60),
+        spawn_defer_timeout: None,
     }
 }
 

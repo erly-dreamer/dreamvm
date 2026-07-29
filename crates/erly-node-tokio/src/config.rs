@@ -27,6 +27,13 @@ pub struct NodeConfig {
     /// Net tick time: the inactivity period after which a peer is considered
     /// dead. Default: 60 s (matching OTP's `net_ticktime` default).
     pub net_ticktime: Duration,
+    /// Auto-refuse stale inbound `SPAWN_REQUEST`s after this duration.
+    ///
+    /// `None` (the default) preserves OTP's unanswered-request behavior. With
+    /// `Some(d)`, the peer drive tasks periodically refuse requests older than
+    /// `d` with `system_limit`, bounding deferred reply state when a host fails
+    /// to answer a surfaced spawn request.
+    pub spawn_defer_timeout: Option<Duration>,
 }
 
 impl NodeConfig {
@@ -44,8 +51,20 @@ impl NodeConfig {
                 reason: "cookie must be explicitly configured".to_string(),
             });
         }
+        if let Some(timeout) = self.spawn_defer_timeout
+            && (std::time::Instant::now().checked_add(timeout).is_none()
+                || tokio::time::Instant::now().checked_add(timeout).is_none())
+        {
+            return Err(NodeError::InvalidConfig {
+                reason: "spawn_defer_timeout is too large for platform timer deadlines".to_string(),
+            });
+        }
         Ok(())
     }
+}
+
+pub(crate) fn spawn_defer_sweep_period(timeout: Duration) -> Duration {
+    (timeout / 4).max(Duration::from_millis(1))
 }
 
 impl Default for NodeConfig {
@@ -59,6 +78,7 @@ impl Default for NodeConfig {
             epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
             mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
             net_ticktime: Duration::from_secs(60),
+            spawn_defer_timeout: None,
         }
     }
 }

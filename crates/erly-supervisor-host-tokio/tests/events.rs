@@ -34,6 +34,7 @@ async fn test_node_for_node_events() -> (Node, SupervisorHost) {
         epmd_address: "127.0.0.1:4369".parse::<SocketAddr>().expect("valid addr"),
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: Duration::from_secs(60),
+        spawn_defer_timeout: None,
     };
     let node = Node::new(config).expect("node builds");
     let sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)

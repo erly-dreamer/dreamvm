@@ -94,6 +94,7 @@ impl Node {
             config.name.clone(),
             config.creation,
             config.mailbox_overflow_default,
+            config.spawn_defer_timeout,
             Arc::clone(&events_notify),
         );
         Ok(Self {
@@ -697,6 +698,7 @@ impl Node {
             config.name.clone(),
             config.creation,
             config.mailbox_overflow_default,
+            config.spawn_defer_timeout,
             Arc::clone(&events_notify),
         )));
         let pending_outbounds = Arc::new(StdMutex::new(std::collections::HashMap::new()));
