@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use erly_anchor::{Anchor, AnchorError, CleanupAction};
 use erly_erldist::{Adapter, DistMessage};
 use erly_etf::{Term, TermDescription};
-use erly_rpc::{PendingId, Rpc, is_badrpc};
+use erly_rpc::{PendingId, Rpc, Status, is_badrpc};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverClientError;
@@ -42,6 +42,16 @@ fn drive_pending<A: Adapter>(
     timeout: Duration,
     context: &'static str,
 ) -> Result<Term, CoverClientError> {
+    match rpc.poll(pending_id) {
+        Status::Ready(reply) => return Ok(reply),
+        Status::Unknown => {
+            return Err(CoverClientError::UnexpectedReply {
+                context,
+                term: TermDescription::OtherShape,
+            });
+        }
+        Status::Pending => {}
+    }
     erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
         erly_rpc_blocking::DriveError::Timeout => CoverClientError::UnexpectedReply {
             context,
@@ -55,6 +65,80 @@ fn drive_pending<A: Adapter>(
             source: Box::new(e),
         },
     })
+}
+
+/// Bound the pending-call state retained while removing per-module
+/// round-trip serialization. This matches the tokio sibling's window.
+const MAX_IN_FLIGHT_MODULE_RPCS: usize = 64;
+
+pub(crate) struct ModuleRpcSpec {
+    module: Atom,
+    function: Atom,
+    context: &'static str,
+}
+
+impl ModuleRpcSpec {
+    pub(crate) fn code(function: &'static str, context: &'static str) -> Self {
+        Self {
+            module: Atom::known("code"),
+            function: Atom::known(function),
+            context,
+        }
+    }
+}
+
+/// Issue independent module RPCs in bounded batches, then consume their
+/// replies in module order.
+///
+/// Any unconsumed calls in the current batch are cancelled before an error is
+/// returned, so pipelining does not leave pending state in the caller's
+/// reusable [`Rpc`].
+pub(crate) fn pipeline_module_rpcs<A, MakeArgs, HandleReply>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    modules: &[Atom],
+    request: ModuleRpcSpec,
+    timeout: Duration,
+    make_args: MakeArgs,
+    mut handle_reply: HandleReply,
+) -> Result<(), CoverClientError>
+where
+    A: Adapter,
+    MakeArgs: Fn(&Atom) -> Term,
+    HandleReply: FnMut(&Atom, Term) -> Result<(), CoverClientError>,
+{
+    for batch in modules.chunks(MAX_IN_FLIGHT_MODULE_RPCS) {
+        let mut pending = Vec::with_capacity(batch.len());
+        for module in batch {
+            let (pending_id, msg) = rpc.call(
+                request.module.clone(),
+                request.function.clone(),
+                make_args(module),
+            );
+            if let Err(error) = send_msg(adapter, msg) {
+                rpc.cancel(pending_id);
+                for (_, pending_id) in pending {
+                    rpc.cancel(pending_id);
+                }
+                return Err(error);
+            }
+            pending.push((module, pending_id));
+        }
+
+        let mut pending = pending.into_iter();
+        while let Some((module, pending_id)) = pending.next() {
+            let result = drive_pending(adapter, rpc, pending_id, timeout, request.context)
+                .and_then(|reply| handle_reply(module, reply));
+            if let Err(error) = result {
+                rpc.cancel(pending_id);
+                for (_, pending_id) in pending {
+                    rpc.cancel(pending_id);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Map an [`AnchorError`] to [`CoverClientError::AnchorRequired`].
@@ -469,8 +553,9 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         }
     }
 
-    /// Snapshot + reset in one logical operation (two sequential RPCs per
-    /// module; not atomic across the module set).
+    /// Snapshot + reset in one logical operation. Each phase pipelines a
+    /// bounded number of per-module RPCs; the snapshot phase completes before
+    /// reset begins, so the operation is not atomic across the module set.
     pub fn snapshot_and_reset(
         &mut self,
         timeout: Duration,
@@ -645,25 +730,27 @@ fn native_snapshot<A: Adapter>(
         path_used: CoverPath::Native,
         at: SystemTime::now(),
     };
-    for module in modules {
-        let (pending_id, msg) = rpc.call(
-            Atom::known("code"),
-            Atom::known("get_coverage"),
-            args_get_coverage(mode, module),
-        );
-        send_msg(adapter, msg)?;
-        let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_coverage/2")?;
-        // Best-effort per module: a module that returns NotCovered (was loaded
-        // before set_coverage_mode, or is sticky stdlib) is skipped -- not a
-        // hard failure. Only a transport or genuinely unexpected reply aborts.
-        match parse_get_coverage(mode, module.clone(), reply, &mut snap) {
-            Ok(()) => {}
-            Err(CoverClientError::NotCovered { .. }) => {
-                // Module not instrumented; skip it and continue the survey.
+    pipeline_module_rpcs(
+        rpc,
+        adapter,
+        modules,
+        ModuleRpcSpec::code("get_coverage", "code:get_coverage/2"),
+        timeout,
+        |module| args_get_coverage(mode, module),
+        |module, reply| {
+            // Best-effort per module: a module that returns NotCovered (was loaded
+            // before set_coverage_mode, or is sticky stdlib) is skipped. This is
+            // not a hard failure. Only transport or unexpected replies abort.
+            match parse_get_coverage(mode, module.clone(), reply, &mut snap) {
+                Ok(()) => Ok(()),
+                Err(CoverClientError::NotCovered { .. }) => {
+                    // Module not instrumented; skip it and continue the survey.
+                    Ok(())
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => return Err(e),
-        }
-    }
+        },
+    )?;
     Ok(snap)
 }
 
@@ -673,17 +760,15 @@ fn native_reset<A: Adapter>(
     modules: &[Atom],
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
-    for module in modules {
-        let (pending_id, msg) = rpc.call(
-            Atom::known("code"),
-            Atom::known("reset_coverage"),
-            args_reset_coverage(module),
-        );
-        send_msg(adapter, msg)?;
-        let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:reset_coverage/1")?;
-        parse_reset_coverage(reply)?;
-    }
-    Ok(())
+    pipeline_module_rpcs(
+        rpc,
+        adapter,
+        modules,
+        ModuleRpcSpec::code("reset_coverage", "code:reset_coverage/1"),
+        timeout,
+        args_reset_coverage,
+        |_module, reply| parse_reset_coverage(reply),
+    )
 }
 
 fn update_anchor_actions<A: Adapter>(
@@ -752,7 +837,88 @@ fn cleanup_anchor_now<A: Adapter>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
+    use erly_erldist::{DFlags, DistEvent};
+    use erly_otp_harness::mock::{MockError, MockWaker, extract_alias, mock_rpc};
+    use erly_symbols::Ref;
+
     use super::*;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum PipelineAction {
+        Send,
+        Poll,
+    }
+
+    struct PipelineAdapter {
+        actions: Vec<PipelineAction>,
+        aliases: VecDeque<(Ref, Pid)>,
+        fail_send_at: Option<usize>,
+        sends: usize,
+    }
+
+    impl PipelineAdapter {
+        fn replying() -> Self {
+            Self {
+                actions: Vec::new(),
+                aliases: VecDeque::new(),
+                fail_send_at: None,
+                sends: 0,
+            }
+        }
+
+        fn failing_send_at(send_index: usize) -> Self {
+            Self {
+                fail_send_at: Some(send_index),
+                ..Self::replying()
+            }
+        }
+    }
+
+    impl Adapter for PipelineAdapter {
+        type Error = MockError;
+        type Waker = MockWaker;
+
+        fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+            self.actions.push(PipelineAction::Send);
+            let send_index = self.sends;
+            self.sends += 1;
+            if self.fail_send_at == Some(send_index) {
+                return Err(MockError("scripted send failure"));
+            }
+            let alias = extract_alias(&msg).expect("rpc call carries a reply alias");
+            self.aliases.push_back(alias);
+            Ok(())
+        }
+
+        fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+            self.actions.push(PipelineAction::Poll);
+            let mut events = Vec::with_capacity(self.aliases.len());
+            while let Some((alias, from)) = self.aliases.pop_front() {
+                let tag = Term::List {
+                    elements: vec![Term::Atom(Atom::known("alias"))],
+                    tail: Box::new(Term::Reference(alias.clone())),
+                };
+                let message = Term::Tuple(vec![tag, Term::Atom(Atom::known("ok"))]);
+                events.push(DistEvent::Message(Box::new(DistMessage::AliasSend {
+                    from,
+                    alias,
+                    message,
+                    trace_token: None,
+                })));
+            }
+            Ok(events)
+        }
+
+        fn waker(&self) -> Self::Waker {
+            MockWaker
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
 
     fn a(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).expect("fits OTP cap")
@@ -760,6 +926,124 @@ mod tests {
 
     fn loaded(names: &[&str]) -> Vec<Atom> {
         names.iter().map(|s| a(s)).collect()
+    }
+
+    // Bounded native RPC pipelining
+
+    #[test]
+    fn module_rpcs_send_one_bounded_batch_before_polling_replies() {
+        let modules = (0..=MAX_IN_FLIGHT_MODULE_RPCS)
+            .map(|index| a(&format!("module_{index}")))
+            .collect::<Vec<_>>();
+        let mut rpc = mock_rpc();
+        let mut adapter = PipelineAdapter::replying();
+
+        pipeline_module_rpcs(
+            &mut rpc,
+            &mut adapter,
+            &modules,
+            ModuleRpcSpec::code("reset_coverage", "code:reset_coverage/1"),
+            Duration::from_millis(20),
+            |_| Term::Nil,
+            |_module, _reply| Ok(()),
+        )
+        .expect("all pipelined replies succeed");
+
+        let first_poll = adapter
+            .actions
+            .iter()
+            .position(|action| *action == PipelineAction::Poll)
+            .expect("the batch is polled");
+        assert_eq!(first_poll, MAX_IN_FLIGHT_MODULE_RPCS);
+        let largest_send_run = adapter
+            .actions
+            .split(|action| *action == PipelineAction::Poll)
+            .map(<[PipelineAction]>::len)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(largest_send_run, MAX_IN_FLIGHT_MODULE_RPCS);
+        assert_eq!(
+            adapter
+                .actions
+                .iter()
+                .filter(|action| **action == PipelineAction::Send)
+                .count(),
+            modules.len()
+        );
+        assert_eq!(
+            adapter
+                .actions
+                .iter()
+                .filter(|action| **action == PipelineAction::Poll)
+                .count(),
+            2
+        );
+        assert_eq!(rpc._test_pending_count(), 0);
+    }
+
+    #[test]
+    fn module_rpc_send_failure_cancels_every_pending_call() {
+        let modules = loaded(&["first", "second", "third", "fourth"]);
+        let mut rpc = mock_rpc();
+        let mut adapter = PipelineAdapter::failing_send_at(2);
+
+        let error = pipeline_module_rpcs(
+            &mut rpc,
+            &mut adapter,
+            &modules,
+            ModuleRpcSpec::code("reset_coverage", "code:reset_coverage/1"),
+            Duration::from_millis(20),
+            |_| Term::Nil,
+            |_module, _reply| Ok(()),
+        )
+        .expect_err("the third send fails");
+
+        assert!(matches!(error, CoverClientError::Adapter { .. }));
+        assert_eq!(
+            adapter.actions,
+            vec![
+                PipelineAction::Send,
+                PipelineAction::Send,
+                PipelineAction::Send,
+            ]
+        );
+        assert_eq!(rpc._test_pending_count(), 0);
+    }
+
+    #[test]
+    fn module_rpc_reply_failure_cancels_every_remaining_pending_call() {
+        let modules = loaded(&["first", "second", "third", "fourth"]);
+        let mut rpc = mock_rpc();
+        let mut adapter = PipelineAdapter::replying();
+
+        let error = pipeline_module_rpcs(
+            &mut rpc,
+            &mut adapter,
+            &modules,
+            ModuleRpcSpec::code("get_coverage", "code:get_coverage/2"),
+            Duration::from_millis(20),
+            |_| Term::Nil,
+            |_module, _reply| {
+                Err(CoverClientError::UnexpectedReply {
+                    context: "code:get_coverage/2",
+                    term: TermDescription::OtherShape,
+                })
+            },
+        )
+        .expect_err("the first reply is rejected");
+
+        assert!(matches!(error, CoverClientError::UnexpectedReply { .. }));
+        assert_eq!(
+            adapter.actions,
+            vec![
+                PipelineAction::Send,
+                PipelineAction::Send,
+                PipelineAction::Send,
+                PipelineAction::Send,
+                PipelineAction::Poll,
+            ]
+        );
+        assert_eq!(rpc._test_pending_count(), 0);
     }
 
     // ---- ModuleFilter::Exclude resolution ----

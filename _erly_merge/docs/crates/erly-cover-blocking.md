@@ -66,15 +66,19 @@ Tool builders reach for this crate when they need:
 References:
 
 - `~/github/erlang/otp/lib/kernel/src/code.erl`:
-  `coverage_support/0` (line 2358-2359),
-  `set_coverage_mode/1` (line 2318-2322),
-  `get_coverage/2` (line 2220-2232),
-  `reset_coverage/1` (line 2347-2350),
+  `coverage_support/0` (lines 2358-2361),
+  `set_coverage_mode/1` (lines 2318-2322),
+  `get_coverage/2` (lines 2218-2232),
+  `reset_coverage/1` (lines 2347-2350),
   `get_coverage_mode/0,1` (line 2245-2268). The four BIFs the
   native path drives plus the capability probe.
 - `~/github/erlang/otp/erts/emulator/beam/erl_bif_coverage.c`:
   the BIF implementations (`code_coverage_support_0` at line
-  40, `code_set_coverage_mode_1` at line 50).
+  40, `code_set_coverage_mode_1` at line 50,
+  `code_get_coverage_2` at lines 408-441, and
+  `code_reset_coverage_1` at lines 444-483). The get and reset
+  BIFs resolve the supplied module to its active code header
+  and touch only that module's coverage storage.
 - `~/github/erlang/otp/lib/tools/src/cover.erl`: the
   traditional form-patch path's reference implementation
   (`compile_beam/1`, `patch_code1/2`, the `#bump{}` record
@@ -210,11 +214,10 @@ impl<'a, A: erly_erldist::Adapter> CoverSession<'a, A> {
         timeout: Duration,
     ) -> Result<(), CoverClientError>;
 
-    /// Snapshot + reset in one round trip. The snapshot reflects
-    /// counters up to the reset; the reset takes effect for
-    /// subsequent counting. Per-module operations are not atomic
-    /// across the module set; see *Snapshot atomicity* in
-    /// Behavioural guarantees.
+    /// Snapshot + reset with bounded per-phase pipelining. The
+    /// snapshot phase completes before reset begins. Per-module
+    /// operations are not atomic across the module set; see
+    /// *Snapshot atomicity* in Behavioural guarantees.
     pub fn snapshot_and_reset(
         &mut self,
         timeout: Duration,
@@ -540,13 +543,13 @@ links. The Elixir debug-info backend conversion and the
    anchor's `{nodedown, _}` cleanup runs best-effort on the
    peer side.
 2. **Per-module survey is best-effort, not atomic across
-   modules.** `snapshot()` reads counters module-by-module via
-   `get_coverage/2` (native) or per-module `counters:get`
-   (form-patch). Traffic during the survey can move counters
-   on already-read modules; counts are accurate per-module but
-   the survey as a whole is not a single-instant view. Callers
-   that need cross-module atomicity stop traffic externally for
-   the duration of the survey -- not this crate's job.
+   modules.** `snapshot()` reads counters in module order via
+   `get_coverage/2` (native, with at most 64 requests in flight)
+   or per-module `counters:get` (form-patch). Traffic during the
+   survey can move counters on already-read modules; counts are
+   accurate per-module but the survey as a whole is not a
+   single-instant view. Callers that need cross-module atomicity
+   stop traffic externally for the duration of the survey.
 3. **Multi-tenancy: detect existing cover state, fail clean.**
    Form-patch path checks for an existing `cover_server` on the
    peer before attempting to instrument; if one is present and
@@ -855,6 +858,11 @@ crate does.
   `coverage_support()` + module-feature combinations;
   `CoverageSnapshot` decoding from constructed reply terms;
   `BranchLabel` propagation through the snapshot shape.
+- **Bounded-pipeline unit tests** (`src/session.rs`): requests
+  for a 65-module set send one 64-request batch before reply
+  polling, then send the remaining request; scripted send and
+  rejected-reply failures leave no pending IDs in the reusable
+  `Rpc`.
 - **Mock-adapter lifecycle tests** (`tests/lifecycle.rs`,
   `tests/reply_unwrapping.rs`): scripted `MockAdapter`
   replies for each native BIF and each cover-RPC; one test
@@ -916,11 +924,16 @@ scope.
 - **Native path.** Per-counter read is a `persistent_term`
   lookup plus an atomic load -- microseconds per module.
   A snapshot of 1000 modules on a single peer completes in
-  well under one second. The RPC round trip dominates;
-  crate-local work is microseconds per call. Single-peer and
-  cluster reply decoding consume the owned ETF term and move
-  list, tuple, and remote-error payloads into typed results,
-  without cloning the reply tree.
+  well under one second. Snapshot and reset keep at most 64
+  module RPCs in flight per peer. OTP's `code:get_coverage/2`
+  and `code:reset_coverage/1` each resolve one module to that
+  module's active code header, so the requests have no
+  cross-module dependency. The client processes replies in
+  request order without serializing network round trips.
+  Crate-local work is microseconds per call.
+  Single-peer and cluster reply decoding consume the owned ETF
+  term and move list, tuple, and remote-error payloads into typed
+  results, without cloning the reply tree.
 - **Form-patch path.** Setup is expensive: module recompile
   + hot-load runs roughly 10ms-100ms per instrumented
   module depending on module size and BEAM-side compile

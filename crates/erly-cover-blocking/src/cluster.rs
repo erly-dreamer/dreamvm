@@ -32,7 +32,9 @@ use crate::native::{
     parse_set_coverage_mode,
 };
 use crate::path::resolve_path;
-use crate::session::{anchor_err_to_cover, probe_companion_present};
+use crate::session::{
+    ModuleRpcSpec, anchor_err_to_cover, pipeline_module_rpcs, probe_companion_present,
+};
 use crate::types::{
     AnchorPolicy, CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter,
 };
@@ -565,20 +567,18 @@ fn native_snapshot<A: Adapter>(
         path_used: cs.resolved_path,
         at: std::time::SystemTime::now(),
     };
-    for module in &cs.instrumented {
-        let (pending_id, msg) = rpc.call(
-            Atom::known("code"),
-            Atom::known("get_coverage"),
-            args_get_coverage(cs.mode, module),
-        );
-        send_msg(adapter, msg)?;
-        let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_coverage/2")?;
-        match parse_get_coverage(cs.mode, module.clone(), reply, &mut snap) {
-            Ok(()) => {}
-            Err(CoverClientError::NotCovered { .. }) => {}
-            Err(e) => return Err(e),
-        }
-    }
+    pipeline_module_rpcs(
+        rpc,
+        adapter,
+        &cs.instrumented,
+        ModuleRpcSpec::code("get_coverage", "code:get_coverage/2"),
+        timeout,
+        |module| args_get_coverage(cs.mode, module),
+        |module, reply| match parse_get_coverage(cs.mode, module.clone(), reply, &mut snap) {
+            Ok(()) | Err(CoverClientError::NotCovered { .. }) => Ok(()),
+            Err(e) => Err(e),
+        },
+    )?;
     Ok(snap)
 }
 
@@ -588,17 +588,15 @@ fn native_reset<A: Adapter>(
     cs: &PeerCoverState,
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
-    for module in &cs.instrumented {
-        let (pending_id, msg) = rpc.call(
-            Atom::known("code"),
-            Atom::known("reset_coverage"),
-            args_reset_coverage(module),
-        );
-        send_msg(adapter, msg)?;
-        let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:reset_coverage/1")?;
-        parse_reset_coverage(reply)?;
-    }
-    Ok(())
+    pipeline_module_rpcs(
+        rpc,
+        adapter,
+        &cs.instrumented,
+        ModuleRpcSpec::code("reset_coverage", "code:reset_coverage/1"),
+        timeout,
+        args_reset_coverage,
+        |_module, reply| parse_reset_coverage(reply),
+    )
 }
 
 fn cleanup_anchor<A: Adapter>(
