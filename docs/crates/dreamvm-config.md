@@ -113,6 +113,9 @@ The filename warning gap has a durable owner in the repository backlog.
 
 `load_sys_config` parses a real `sys.config` term and expands recursive
 `{config, Path}` and string includes with cycle and depth checks.
+The top-level empty configuration `[].` is valid. An empty list inside the
+configuration, `[[]].`, is instead an empty filename include and fails startup,
+matching `application_controller:check_conf_sys/4`.
 `collect_env_tuples_from_sys_config` and `collect_env_tuples_from_app` convert
 configuration values into the `{{env, App, Key}, Value}` tuples inserted into
 `ac_tab` during boot. The CLI adds `-Application Key Value` entries after

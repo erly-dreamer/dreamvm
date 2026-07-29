@@ -550,6 +550,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_list_entry_is_an_invalid_empty_string_include() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "sys.config", b"[[]].");
+        let err = load_sys_config(&dir.path().join("sys.config")).unwrap_err();
+        assert!(
+            matches!(err, SysConfigIncludeError::IncludeNotFound { .. }),
+            "an empty list entry must be treated as an empty filename include, got: {err}"
+        );
+    }
+
+    #[test]
     fn sibling_includes_do_not_trigger_false_cycle() {
         // a.config: [{config, "b.config"}, {config, "b.config"}].
         // This should NOT cycle -- re-including a sibling is odd but legal.
