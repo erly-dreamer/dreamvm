@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use erly_etf::Term;
 use erly_symbols::Atom;
-use md5::{Digest as _, Md5};
 
 /// A parsed ETS snapshot.
 ///
@@ -24,15 +23,10 @@ pub struct EtsSnapshot {
     pub(crate) objects: Vec<Term>,
     /// Trailer parsed from the last item when `extended_info` was non-empty.
     pub(crate) trailer: Option<EtsTrailer>,
-    /// Raw input bytes, retained for MD5 verification. Stored as `Vec<u8>` so
-    /// `EtsSnapshot` is self-contained; the copy is bounded by the file size,
-    /// which is typically small for ETS snapshots.
-    pub(crate) raw_bytes: Vec<u8>,
-    /// (payload_offset, payload_size) for the header item followed by each
-    /// object item, in file order. Used by `verify_md5` to reconstruct the
-    /// byte ranges that OTP feeds to md5/1 when computing the trailer digest.
-    /// The trailer item itself is excluded.
-    pub(crate) item_ranges: Vec<(u64, u32)>,
+    /// Digest of the header and object payload bytes, computed while the
+    /// parser still borrows the input. Present only when the trailer carries
+    /// an MD5 value.
+    pub(crate) computed_md5: Option<[u8; 16]>,
 }
 
 impl EtsSnapshot {
@@ -85,17 +79,7 @@ impl EtsSnapshot {
     ///   all, or `md5sum` was not in `extended_info`).
     pub fn verify_md5(&self) -> Option<bool> {
         let stored = self.trailer.as_ref()?.md5?;
-        let mut hasher = Md5::new();
-        for &(offset, size) in &self.item_ranges {
-            let start = offset as usize;
-            let end = start + size as usize;
-            // Bounds are recorded at parse time from the segment's byte
-            // slice. The raw_bytes copy is identical in length; the slice
-            // is always valid.
-            hasher.update(&self.raw_bytes[start..end]);
-        }
-        let computed: [u8; 16] = hasher.finalize().into();
-        Some(computed == stored)
+        Some(self.computed_md5? == stored)
     }
 }
 

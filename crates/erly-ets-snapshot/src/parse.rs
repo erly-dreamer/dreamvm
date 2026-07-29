@@ -16,6 +16,7 @@
 use erly_disk_log::parse_segment;
 use erly_etf::{Term, term_to_u64};
 use erly_symbols::Atom;
+use md5::{Digest as _, Md5};
 
 use crate::error::EtsSnapshotError;
 use crate::types::{EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection, EtsSnapshot, EtsTrailer};
@@ -101,14 +102,30 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
         });
     }
 
+    let computed_md5 = trailer
+        .as_ref()
+        .and_then(|value| value.md5)
+        .map(|_| digest_item_ranges(bytes, &item_ranges));
+
     Ok(EtsSnapshot {
         path: None,
         header,
         objects,
         trailer,
-        raw_bytes: bytes.to_vec(),
-        item_ranges,
+        computed_md5,
     })
+}
+
+fn digest_item_ranges(bytes: &[u8], ranges: &[(u64, u32)]) -> [u8; 16] {
+    let mut hasher = Md5::new();
+    for &(offset, size) in ranges {
+        let start = offset as usize;
+        let end = start + size as usize;
+        // Disk-log parsing validates each recorded payload range against the
+        // same borrowed byte slice.
+        hasher.update(&bytes[start..end]);
+    }
+    hasher.finalize().into()
 }
 
 fn declared_object_capacity(declared: u64, input_len: usize) -> usize {

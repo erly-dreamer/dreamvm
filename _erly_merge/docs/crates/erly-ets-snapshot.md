@@ -386,6 +386,9 @@ surface as typed `EtsSnapshotError` without panicking.
   Snapshot encoding frames items incrementally and reuses one
   ETF payload buffer across the header, objects, and trailer;
   it does not retain a payload vector per object.
+  Parsing never retains a copy of the complete input file. When
+  a trailer carries MD5, the parser computes and stores only the
+  16-byte digest while it still borrows the input.
 - "Don't be embarrassing": a 100MB snapshot with 1M
   objects parses in well under 30 seconds on a modern
   host. Cold path; benchmarks deferred per the
@@ -465,8 +468,8 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
 - **MD5 verified via `verify_md5`.** The trailer's md5
   digest is exposed as a `[u8; 16]` value via
   `EtsTrailer::md5` and verified on demand via
-  `EtsSnapshot::verify_md5`. The crate stores a copy of
-  the raw input bytes alongside the (payload_offset,
-  payload_size) ranges for header + object items so
-  verification does not need external state from the
-  caller. Uses `md-5 = "0.10"` per ADR 0013.
+  `EtsSnapshot::verify_md5`. Parsing computes the digest from
+  borrowed payload ranges only when the trailer carries MD5 and
+  stores that fixed-size result, so verification needs neither
+  external caller state nor a retained copy of the file. Uses
+  `md-5 = "0.10"` per ADR 0013.
