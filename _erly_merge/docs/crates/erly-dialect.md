@@ -264,8 +264,9 @@ Notes:
   formatter when quoting is unnecessary. BEAM-atom quoting still uses one
   capacity-sized joined string plus atom-quoting scratch. Large-BigInt decimal
   conversion allocates the arbitrary-precision value and its output digit
-  vector, but does not construct an intermediate decimal `String`. The
-  `Display` target's own buffer is always externally supplied. "Don't be
+  vector, but does not construct an intermediate decimal `String`. Export
+  terms stream both canonically quoted atom names directly into the formatter.
+  The `Display` target's own buffer is always externally supplied. "Don't be
   embarrassing" is the v0.1 bar per ADR 0015.
 - Benchmarks: deferred per ADR 0015; trigger is a hot-path profile from a
   caller workload. No benchmark authoring required before v0.1 ships.

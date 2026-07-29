@@ -414,11 +414,11 @@ fn erlang_term_export_uses_canonical_atom_quoting() {
     // `fun M:F/A` must canonical-quote both atoms; bare `Atom` Display would
     // emit `fun lists:odd name/0` for a name that needs quoting.
     let e = Term::Export(Export {
-        module: Atom::known("lists"),
+        module: Atom::known("Odd Module"),
         function: Atom::known("odd name"),
         arity: 0,
     });
-    assert_eq!(erl().term(&e).to_string(), "fun lists:'odd name'/0");
+    assert_eq!(erl().term(&e).to_string(), "fun 'Odd Module':'odd name'/0");
 }
 
 #[test]

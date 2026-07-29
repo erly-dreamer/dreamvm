@@ -3,7 +3,7 @@
 use std::fmt;
 
 use erly_etf::Term;
-use erly_symbols::push_atom_name;
+use erly_symbols::write_atom_name;
 use num_bigint::BigUint;
 
 use crate::{Dialect, MAX_TERM_DEPTH, atom_fmt, node_fmt};
@@ -141,21 +141,21 @@ pub(crate) fn fmt_term(
         Term::Reference(r) => node_fmt::fmt_ref(f, dialect, r, None),
         Term::Export(e) => {
             // `fun M:F/A` reference -- always Erlang-canonical form, with
-            // canonical `push_atom_name` quoting on both module and function
+            // canonical atom quoting on both module and function
             // atoms (matches the Erlang MFA path's contract; bare `Atom`
             // Display would bypass quoting for names that need it).
-            let mut m = String::new();
-            push_atom_name(&mut m, e.module.as_str());
-            let mut fun = String::new();
-            push_atom_name(&mut fun, e.function.as_str());
-            write!(f, "fun {}:{}/{}", m, fun, e.arity)
+            f.write_str("fun ")?;
+            write_atom_name(f, e.module.as_str())?;
+            f.write_str(":")?;
+            write_atom_name(f, e.function.as_str())?;
+            write!(f, "/{}", e.arity)
         }
         Term::NewFun(nf) => {
             // Compiled fun -- `#Fun<Module.old_index.old_uniq>`.
             //
             // OTP writes the module atom raw (no quoting): erl_printf_term.c:683
             // uses `erts_atom_get_name(ap)` + `PRINT_BUF`, not `print_atom_name`.
-            // The export arm above uses `push_atom_name` quoting (correct for
+            // The export arm above uses canonical atom quoting (correct for
             // `fun M:F/A` source-text form); this arm must NOT.
             //
             // The two numeric slots are old_index and old_uniq (not index and
