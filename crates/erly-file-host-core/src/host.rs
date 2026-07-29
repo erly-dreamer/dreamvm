@@ -15,6 +15,7 @@
 //! (the `{time, T}` calendar/posix rendering).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use erly_etf::Term;
 use erly_file::{FileInfo, FileTimeFormat, PosixError};
@@ -45,9 +46,10 @@ use crate::request::{FileRequest, TimeOption, decode_request};
 /// handles inbound [`SubstrateEvent::GenCall`] envelopes for the
 /// `prim_file` / `file_server_2` request surface.
 ///
-/// Filesystem I/O is synchronous (`std::fs`) on the drive thread. This is
-/// acceptable for the boot-path workload (whole-file reads, infrequent
-/// `list_dir`).
+/// [`FileHost::handle_event`] performs filesystem I/O synchronously on the
+/// caller's chosen thread. Runtime bridges that cannot block that thread use
+/// [`FileHost::prepare_event`], [`PreparedFileEvent::execute`], and
+/// [`FileHost::complete_event`] to move only the filesystem step.
 ///
 /// Unrecognised request shapes produce **no reply**, matching OTP's
 /// `file_server_2` catch-all (`{noreply, State}` in `file_server.erl`).
@@ -70,7 +72,7 @@ use crate::request::{FileRequest, TimeOption, decode_request};
 pub struct FileHost<M> {
     pid: Pid,
     mailbox: M,
-    root: FileRoot,
+    root: Arc<FileRoot>,
     config: FileHostConfig,
     /// Live `file_io_server` streaming devices, keyed by the device pid.
     ///
@@ -100,6 +102,61 @@ struct DeviceEntry {
     /// going down tears the device down (OTP `file_io_server.erl:84` monitors
     /// the owner; the DOWN clause at line 216 stops the device).
     owner_mref: DeviceRef,
+}
+
+/// A decoded file-server event ready for substrate-free execution.
+///
+/// Runtime bridges call [`PreparedFileEvent::execute`] on the thread or task
+/// class appropriate for blocking filesystem work, then hand the result back
+/// to [`FileHost::complete_event`]. The blocking bridge can continue to use
+/// [`FileHost::handle_event`], which composes all three steps synchronously.
+pub struct PreparedFileEvent {
+    envelope: erly_node_substrate::GenCallEnvelope,
+    root: Arc<FileRoot>,
+    config: FileHostConfig,
+    request: FileRequest,
+}
+
+/// A file-server event whose filesystem work has completed.
+///
+/// This value owns the original gen-call envelope and the prepared reply (or
+/// opened device). It performs no substrate operation until passed to
+/// [`FileHost::complete_event`].
+pub struct CompletedFileEvent {
+    envelope: erly_node_substrate::GenCallEnvelope,
+    outcome: CompletedOutcome,
+}
+
+enum CompletedOutcome {
+    Reply(Term),
+    Opened {
+        owner: Pid,
+        device: Box<FileIoDevice>,
+    },
+}
+
+impl PreparedFileEvent {
+    /// Execute the filesystem portion of this request.
+    ///
+    /// This method performs synchronous `std::fs` work and never touches a
+    /// [`NodeSubstrate`]. Tokio callers run it with
+    /// `tokio::task::spawn_blocking`; blocking and custom runtimes may call it
+    /// directly on their designated drive or worker thread.
+    pub fn execute(self) -> CompletedFileEvent {
+        let Self {
+            envelope,
+            root,
+            config,
+            request,
+        } = self;
+        let outcome = match request {
+            FileRequest::Open { path, modes } => {
+                execute_open(&root, &config, envelope.from_pid.clone(), path, modes)
+            }
+            other => CompletedOutcome::Reply(dispatch(&root, &config, other)),
+        };
+        CompletedFileEvent { envelope, outcome }
+    }
 }
 
 impl<M> FileHost<M> {
@@ -134,7 +191,7 @@ impl<M> FileHost<M> {
         Ok(Self {
             pid,
             mailbox,
-            root,
+            root: Arc::new(root),
             config,
             devices: HashMap::new(),
             next_token: 0,
@@ -176,29 +233,53 @@ impl<M> FileHost<M> {
         substrate: &mut S,
         event: SubstrateEvent,
     ) -> Result<(), FileHostError<S::Error>> {
+        let Some(prepared) = self.prepare_event(event) else {
+            return Ok(());
+        };
+        self.complete_event(substrate, prepared.execute())
+    }
+
+    /// Decode one driver-fed event and capture the state needed to execute it.
+    ///
+    /// Returns `None` for non-gen-call events and unrecognised requests,
+    /// matching OTP's no-reply catch-all. The returned value owns everything
+    /// needed for its substrate-free filesystem step.
+    pub fn prepare_event(&self, event: SubstrateEvent) -> Option<PreparedFileEvent> {
         let SubstrateEvent::GenCall { envelope } = event else {
-            // Not a gen_call -- silently ignore.
-            return Ok(());
+            return None;
         };
 
-        let Some(request) = decode_request(&envelope.request) else {
-            // Unrecognised request: OTP file_server_2 returns {noreply, State}.
-            // Send no reply; return Ok.
-            return Ok(());
-        };
+        let request = decode_request(&envelope.request)?;
 
-        // `{open, ...}` is the one request that needs the substrate (it spawns
-        // a device pid and monitors the owner), so it is served here rather
-        // than in the substrate-free `dispatch`. The owner is the gen_call
-        // caller (`envelope.from_pid`); OTP's `file_io_server` is owned by and
-        // monitors exactly that caller (`file.erl:open/2` ->
-        // `file_server_2 ! {open, ...}` -> the device is spawned with the
-        // caller as owner).
-        let reply = match request {
-            FileRequest::Open { path, modes } => {
-                self.open_device(substrate, &envelope.from_pid, path, modes)?
+        Some(PreparedFileEvent {
+            envelope,
+            root: Arc::clone(&self.root),
+            config: self.config,
+            request,
+        })
+    }
+
+    /// Apply one completed event to host and substrate state, then reply.
+    ///
+    /// This step performs no filesystem I/O. For an `open` request it allocates
+    /// and monitors the device only after the OS handle has opened; every other
+    /// request already carries its encoded reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileHostError::Substrate`] when device setup or
+    /// `reply_gen_call` fails.
+    pub fn complete_event<S: NodeSubstrate<Mailbox = M>>(
+        &mut self,
+        substrate: &mut S,
+        completed: CompletedFileEvent,
+    ) -> Result<(), FileHostError<S::Error>> {
+        let CompletedFileEvent { envelope, outcome } = completed;
+        let reply = match outcome {
+            CompletedOutcome::Reply(reply) => reply,
+            CompletedOutcome::Opened { owner, device } => {
+                self.complete_open_device(substrate, &owner, *device)?
             }
-            other => self.dispatch(other),
         };
         substrate
             .reply_gen_call(&envelope, reply)
@@ -209,73 +290,19 @@ impl<M> FileHost<M> {
     // Streaming device: open + per-device event routing
     // -----------------------------------------------------------------------
 
-    /// Serve `{open, Name, ModeList}`: spawn a `file_io_server` device, open
-    /// the file, monitor the owner, and return the `{ok, DevicePid}` /
-    /// `{error, Reason}` reply.
-    ///
-    /// Mode-list outcomes follow OTP faithfully:
-    /// - [`OpenModes::NotAList`] -> `{error, einval}` (`file_server.erl:105`,
-    ///   the `{open, _Name, _Mode}` non-list clause).
-    /// - [`OpenModes::BadEncoding`] -> `{error, badarg}`
-    ///   (`file_io_server.erl` `valid_enc(_) -> {error, badarg}`).
-    /// - [`OpenModes::Parsed`] -> resolve the path against the sandbox root,
-    ///   `std::fs`-open the handle; on success spawn the device pid, monitor
-    ///   the owner, stash the [`DeviceEntry`], and reply `{ok, DevicePid}`; on
-    ///   an OS open error reply `{error, Posix}` (no device is spawned).
+    /// Finish a successful `{open, Name, ModeList}` filesystem step by
+    /// spawning the `file_io_server` device and monitoring its owner.
     ///
     /// # Errors
     ///
     /// Returns `FileHostError::Substrate` only if a substrate op (`spawn_local`
-    /// / `monitor`) fails; the device-open filesystem error is an
-    /// `{error, Posix}` reply term, not a host error.
-    fn open_device<S: NodeSubstrate<Mailbox = M>>(
+    /// / `monitor`) fails.
+    fn complete_open_device<S: NodeSubstrate<Mailbox = M>>(
         &mut self,
         substrate: &mut S,
         owner: &Pid,
-        path: std::path::PathBuf,
-        modes: OpenModes,
+        device: FileIoDevice,
     ) -> Result<Term, FileHostError<S::Error>> {
-        let (read_mode, unic, read, write, append) = match modes {
-            OpenModes::NotAList => {
-                return Ok(open_error_reply(atom_term("einval")));
-            }
-            OpenModes::BadEncoding => {
-                return Ok(open_error_reply(atom_term("badarg")));
-            }
-            OpenModes::Parsed {
-                read_mode,
-                unic,
-                read,
-                write,
-                append,
-            } => (read_mode, unic, read, write, append),
-        };
-
-        // Sandbox-resolve before opening (same correctness bound the whole-file
-        // read surface uses). A traversal outside the root surfaces as a posix
-        // error reply, never a real escape. `encode_posix_error` already emits
-        // the full `{error, Posix}` tuple OTP's `file:open` returns.
-        let abs = match self.root.resolve(&path) {
-            Ok(p) => p,
-            Err(e) => return Ok(encode_posix_error(&e)),
-        };
-
-        // A write open is a write op: gate it behind the read-only config the
-        // same way the whole-file write surface is gated. OTP's `file:open`
-        // with a write mode against a read-only mount gets `eacces`; we apply
-        // the same answer for the host's read-only stance.
-        if (write || append) && self.config.read_only {
-            return Ok(encode_posix_error(&PosixError::Eacces));
-        }
-
-        let device = match FileIoDevice::open(&abs, read_mode, unic, read, write, append) {
-            Ok(d) => d,
-            Err(e) => {
-                let posix = crate::posix::io_error_to_posix(&e);
-                return Ok(encode_posix_error(&posix));
-            }
-        };
-
         // The file opened: now allocate the device pid and monitor the owner.
         // Order matters -- spawn first so a spawn failure leaves no orphan
         // monitor, monitor second so the owner-DOWN teardown is wired before
@@ -451,196 +478,237 @@ impl<M> FileHost<M> {
     // -----------------------------------------------------------------------
     // Internal dispatch
     // -----------------------------------------------------------------------
+}
 
-    /// Dispatch a decoded `FileRequest` to the appropriate `std::fs` handler
-    /// and encode the reply term.
-    fn dispatch(&mut self, request: FileRequest) -> Term {
-        match request {
-            // `Open` needs the substrate (it spawns a device pid and monitors
-            // the owner), so `handle_event` intercepts it before reaching here.
-            // It can never arrive at the substrate-free `dispatch`.
-            FileRequest::Open { .. } => {
-                unreachable!("FileRequest::Open is served in handle_event, not dispatch")
-            }
-            // --- Read surface ---
-            FileRequest::ReadFile(path) => match self.root.resolve(&path) {
-                Err(e) => encode_posix_error(&e),
-                Ok(abs) => match fs_ops::read_file(&abs) {
-                    Ok(bytes) => encode_read_file_ok(bytes),
-                    Err(e) => encode_posix_error(&e),
-                },
-            },
-            FileRequest::ReadFileInfo { path, time } => match self.root.resolve(&path) {
-                Err(e) => encode_posix_error(&e),
-                Ok(abs) => read_info_reply(time, |fmt| fs_ops::read_file_info(&abs, fmt)),
-            },
-            FileRequest::ReadLinkInfo { path, time } => match self.root.resolve(&path) {
-                Err(e) => encode_posix_error(&e),
-                Ok(abs) => read_info_reply(time, |fmt| fs_ops::read_link_info(&abs, fmt)),
-            },
-            FileRequest::ReadLink(path) => match self.root.resolve(&path) {
-                Err(e) => encode_posix_error(&e),
-                Ok(abs) => match fs_ops::read_link(&abs) {
-                    // Filesystem errors (enoent, einval-not-a-symlink) from the
-                    // OS are posix errors. The encoding-level einval (undecodable
-                    // UTF-8 target) is handled inside encode_read_link_reply.
-                    Ok(raw) => encode_read_link_reply(&raw),
-                    Err(e) => encode_posix_error(&e),
-                },
-            },
-            FileRequest::ReadLinkAll(path) => match self.root.resolve(&path) {
-                Err(e) => encode_posix_error(&e),
-                Ok(abs) => match fs_ops::read_link(&abs) {
-                    Ok(raw) => encode_read_link_all_reply(&raw),
-                    Err(e) => encode_posix_error(&e),
-                },
-            },
-            FileRequest::ListDir(path) => match self.root.resolve(&path) {
-                Err(e) => encode_posix_error(&e),
-                Ok(abs) => match fs_ops::list_dir(&abs) {
-                    Ok(raw_names) => encode_list_dir_ok(&raw_names),
-                    Err(e) => encode_posix_error(&e),
-                },
-            },
-            FileRequest::ListDirAll(path) => match self.root.resolve(&path) {
-                Err(e) => encode_posix_error(&e),
-                Ok(abs) => match fs_ops::list_dir(&abs) {
-                    Ok(raw_names) => encode_list_dir_all_ok(&raw_names),
-                    Err(e) => encode_posix_error(&e),
-                },
-            },
-            FileRequest::GetCwd => {
-                // Return the effective root as a charlist.
-                let charlist = path_to_charlist(self.root.path());
-                Term::Tuple(vec![
-                    Term::Atom(Atom::from_utf8(b"ok").expect("static atom")),
-                    charlist,
-                ])
-            }
-
-            // --- Write surface ---
-            FileRequest::WriteFile { path, data } => {
-                self.write_op(path, |abs| fs_ops::write_file(&abs, &data))
-            }
-            FileRequest::MakeDir(path) => self.write_op(path, |abs| fs_ops::make_dir(&abs)),
-            FileRequest::DelDir(path) => self.write_op(path, |abs| fs_ops::del_dir(&abs)),
-            FileRequest::Delete(path) => self.write_op(path, |abs| fs_ops::delete(&abs)),
-            FileRequest::Rename { from, to } => {
-                if self.config.read_only {
-                    return encode_posix_error(&PosixError::Eacces);
-                }
-                let abs_from = match self.root.resolve(&from) {
-                    Ok(p) => p,
-                    Err(e) => return encode_posix_error(&e),
-                };
-                let abs_to = match self.root.resolve(&to) {
-                    Ok(p) => p,
-                    Err(e) => return encode_posix_error(&e),
-                };
-                match fs_ops::rename(&abs_from, &abs_to) {
-                    Ok(()) => encode_ok(),
-                    Err(e) => encode_posix_error(&e),
-                }
-            }
-            FileRequest::MakeSymlink { existing, new } => {
-                if self.config.read_only {
-                    return encode_posix_error(&PosixError::Eacces);
-                }
-                // `existing` (the link target) is intentionally NOT
-                // sandbox-resolved: it is stored literally so the OS creates
-                // the link from `new` pointing to `existing` as supplied.
-                // The trust-model section of the scope doc covers why this is
-                // correct: the host is a correctness bound, not a security
-                // sandbox; `existing` may legitimately point outside the root.
-                let abs_new = match self.root.resolve(&new) {
-                    Ok(p) => p,
-                    Err(e) => return encode_posix_error(&e),
-                };
-                match fs_ops::make_symlink(&existing, &abs_new) {
-                    Ok(()) => encode_ok(),
-                    Err(e) => encode_posix_error(&e),
-                }
-            }
-            FileRequest::MakeLink { existing, new } => {
-                if self.config.read_only {
-                    return encode_posix_error(&PosixError::Eacces);
-                }
-                let abs_existing = match self.root.resolve(&existing) {
-                    Ok(p) => p,
-                    Err(e) => return encode_posix_error(&e),
-                };
-                let abs_new = match self.root.resolve(&new) {
-                    Ok(p) => p,
-                    Err(e) => return encode_posix_error(&e),
-                };
-                match fs_ops::make_link(&abs_existing, &abs_new) {
-                    Ok(()) => encode_ok(),
-                    Err(e) => encode_posix_error(&e),
-                }
-            }
-            // `set_cwd` is answered `{error, enotsup}` (deferred), not served.
-            // A faithful `set_cwd` needs a *cwd* distinct from the immovable
-            // sandbox *root*: relative paths would resolve against the cwd while
-            // the root stays the escape boundary. Collapsing cwd into root (the
-            // obvious shortcut) has broken semantics -- it irreversibly narrows
-            // the sandbox (you could never reach a sibling or climb back, since
-            // `..` would escape the new, smaller root). The boot path never sets
-            // cwd, so rather than ship the broken rebind we answer `enotsup`
-            // (so a `gen_server:call` peer fails fast instead of hanging) and
-            // defer the cwd/root split. See the scope doc Out-of-scope section.
-            FileRequest::SetCwd => encode_posix_error(&PosixError::Enotsup),
-
-            // write_file_info: set `mode` (chmod), `uid`/`gid` (chown), and
-            // `atime`/`mtime` (utime) from the inbound `#file_info{}` record.
-            // The write gate applies first (erly's read-only stance); a
-            // badarg-shaped record (`info: None`, decoded by `decode_request`)
-            // answers `{error, badarg}` before touching the filesystem, matching
-            // OTP's `write_file_info_1/3` `catch`. Reference:
-            // `erts/preloaded/src/prim_file.erl` `write_file_info_1/3`.
-            FileRequest::WriteFileInfo { path, info } => {
-                if self.config.read_only {
-                    return encode_posix_error(&PosixError::Eacces);
-                }
-                let Some(args) = info else {
-                    return encode_badarg();
-                };
-                match self.root.resolve(&path) {
-                    Err(e) => encode_posix_error(&e),
-                    Ok(abs) => match fs_ops::write_file_info(&abs, &args) {
-                        Ok(()) => encode_ok(),
-                        Err(e) => encode_posix_error(&e),
-                    },
-                }
-            }
-
-            // altname: faithful {error, enotsup} on non-Windows platforms,
-            // matching OTP's unix_prim_file.c `efile_altname` which
-            // unconditionally returns ENOTSUP on Linux/macOS. On Windows,
-            // altname returns the 8.3 short name; that platform is out of
-            // domain for this host.
-            FileRequest::Altname => encode_posix_error(&PosixError::Enotsup),
+/// Execute an `open` request without touching the process substrate.
+fn execute_open(
+    root: &FileRoot,
+    config: &FileHostConfig,
+    owner: Pid,
+    path: std::path::PathBuf,
+    modes: OpenModes,
+) -> CompletedOutcome {
+    let (read_mode, unic, read, write, append) = match modes {
+        OpenModes::NotAList => {
+            return CompletedOutcome::Reply(open_error_reply(atom_term("einval")));
         }
+        OpenModes::BadEncoding => {
+            return CompletedOutcome::Reply(open_error_reply(atom_term("badarg")));
+        }
+        OpenModes::Parsed {
+            read_mode,
+            unic,
+            read,
+            write,
+            append,
+        } => (read_mode, unic, read, write, append),
+    };
+
+    let abs = match root.resolve(&path) {
+        Ok(path) => path,
+        Err(error) => return CompletedOutcome::Reply(encode_posix_error(&error)),
+    };
+    if (write || append) && config.read_only {
+        return CompletedOutcome::Reply(encode_posix_error(&PosixError::Eacces));
     }
 
-    /// Gate a write operation behind `config.read_only`.
-    ///
-    /// Resolves `path` relative to root, then calls `op(abs_path)`.
-    /// Returns `{error, eacces}` without calling `op` when read-only.
-    fn write_op(
-        &self,
-        path: std::path::PathBuf,
-        op: impl FnOnce(std::path::PathBuf) -> Result<(), PosixError>,
-    ) -> Term {
-        if self.config.read_only {
-            return encode_posix_error(&PosixError::Eacces);
+    match FileIoDevice::open(&abs, read_mode, unic, read, write, append) {
+        Ok(device) => CompletedOutcome::Opened {
+            owner,
+            device: Box::new(device),
+        },
+        Err(error) => {
+            CompletedOutcome::Reply(encode_posix_error(&crate::posix::io_error_to_posix(&error)))
         }
-        match self.root.resolve(&path) {
+    }
+}
+
+/// Dispatch a decoded `FileRequest` to the appropriate `std::fs` handler and
+/// encode the reply term.
+fn dispatch(root: &FileRoot, config: &FileHostConfig, request: FileRequest) -> Term {
+    match request {
+        // `Open` needs the substrate (it spawns a device pid and monitors
+        // the owner), so `handle_event` intercepts it before reaching here.
+        // It can never arrive at the substrate-free `dispatch`.
+        FileRequest::Open { .. } => {
+            unreachable!("FileRequest::Open is served in handle_event, not dispatch")
+        }
+        // --- Read surface ---
+        FileRequest::ReadFile(path) => match root.resolve(&path) {
             Err(e) => encode_posix_error(&e),
-            Ok(abs) => match op(abs) {
-                Ok(()) => encode_ok(),
+            Ok(abs) => match fs_ops::read_file(&abs) {
+                Ok(bytes) => encode_read_file_ok(bytes),
                 Err(e) => encode_posix_error(&e),
             },
+        },
+        FileRequest::ReadFileInfo { path, time } => match root.resolve(&path) {
+            Err(e) => encode_posix_error(&e),
+            Ok(abs) => read_info_reply(time, |fmt| fs_ops::read_file_info(&abs, fmt)),
+        },
+        FileRequest::ReadLinkInfo { path, time } => match root.resolve(&path) {
+            Err(e) => encode_posix_error(&e),
+            Ok(abs) => read_info_reply(time, |fmt| fs_ops::read_link_info(&abs, fmt)),
+        },
+        FileRequest::ReadLink(path) => match root.resolve(&path) {
+            Err(e) => encode_posix_error(&e),
+            Ok(abs) => match fs_ops::read_link(&abs) {
+                // Filesystem errors (enoent, einval-not-a-symlink) from the
+                // OS are posix errors. The encoding-level einval (undecodable
+                // UTF-8 target) is handled inside encode_read_link_reply.
+                Ok(raw) => encode_read_link_reply(&raw),
+                Err(e) => encode_posix_error(&e),
+            },
+        },
+        FileRequest::ReadLinkAll(path) => match root.resolve(&path) {
+            Err(e) => encode_posix_error(&e),
+            Ok(abs) => match fs_ops::read_link(&abs) {
+                Ok(raw) => encode_read_link_all_reply(&raw),
+                Err(e) => encode_posix_error(&e),
+            },
+        },
+        FileRequest::ListDir(path) => match root.resolve(&path) {
+            Err(e) => encode_posix_error(&e),
+            Ok(abs) => match fs_ops::list_dir(&abs) {
+                Ok(raw_names) => encode_list_dir_ok(&raw_names),
+                Err(e) => encode_posix_error(&e),
+            },
+        },
+        FileRequest::ListDirAll(path) => match root.resolve(&path) {
+            Err(e) => encode_posix_error(&e),
+            Ok(abs) => match fs_ops::list_dir(&abs) {
+                Ok(raw_names) => encode_list_dir_all_ok(&raw_names),
+                Err(e) => encode_posix_error(&e),
+            },
+        },
+        FileRequest::GetCwd => {
+            // Return the effective root as a charlist.
+            let charlist = path_to_charlist(root.path());
+            Term::Tuple(vec![
+                Term::Atom(Atom::from_utf8(b"ok").expect("static atom")),
+                charlist,
+            ])
         }
+
+        // --- Write surface ---
+        FileRequest::WriteFile { path, data } => {
+            write_op(config, root, path, |abs| fs_ops::write_file(&abs, &data))
+        }
+        FileRequest::MakeDir(path) => write_op(config, root, path, |abs| fs_ops::make_dir(&abs)),
+        FileRequest::DelDir(path) => write_op(config, root, path, |abs| fs_ops::del_dir(&abs)),
+        FileRequest::Delete(path) => write_op(config, root, path, |abs| fs_ops::delete(&abs)),
+        FileRequest::Rename { from, to } => {
+            if config.read_only {
+                return encode_posix_error(&PosixError::Eacces);
+            }
+            let abs_from = match root.resolve(&from) {
+                Ok(p) => p,
+                Err(e) => return encode_posix_error(&e),
+            };
+            let abs_to = match root.resolve(&to) {
+                Ok(p) => p,
+                Err(e) => return encode_posix_error(&e),
+            };
+            match fs_ops::rename(&abs_from, &abs_to) {
+                Ok(()) => encode_ok(),
+                Err(e) => encode_posix_error(&e),
+            }
+        }
+        FileRequest::MakeSymlink { existing, new } => {
+            if config.read_only {
+                return encode_posix_error(&PosixError::Eacces);
+            }
+            // `existing` (the link target) is intentionally NOT
+            // sandbox-resolved: it is stored literally so the OS creates
+            // the link from `new` pointing to `existing` as supplied.
+            // The trust-model section of the scope doc covers why this is
+            // correct: the host is a correctness bound, not a security
+            // sandbox; `existing` may legitimately point outside the root.
+            let abs_new = match root.resolve(&new) {
+                Ok(p) => p,
+                Err(e) => return encode_posix_error(&e),
+            };
+            match fs_ops::make_symlink(&existing, &abs_new) {
+                Ok(()) => encode_ok(),
+                Err(e) => encode_posix_error(&e),
+            }
+        }
+        FileRequest::MakeLink { existing, new } => {
+            if config.read_only {
+                return encode_posix_error(&PosixError::Eacces);
+            }
+            let abs_existing = match root.resolve(&existing) {
+                Ok(p) => p,
+                Err(e) => return encode_posix_error(&e),
+            };
+            let abs_new = match root.resolve(&new) {
+                Ok(p) => p,
+                Err(e) => return encode_posix_error(&e),
+            };
+            match fs_ops::make_link(&abs_existing, &abs_new) {
+                Ok(()) => encode_ok(),
+                Err(e) => encode_posix_error(&e),
+            }
+        }
+        // `set_cwd` is answered `{error, enotsup}` (deferred), not served.
+        // A faithful `set_cwd` needs a *cwd* distinct from the immovable
+        // sandbox *root*: relative paths would resolve against the cwd while
+        // the root stays the escape boundary. Collapsing cwd into root (the
+        // obvious shortcut) has broken semantics -- it irreversibly narrows
+        // the sandbox (you could never reach a sibling or climb back, since
+        // `..` would escape the new, smaller root). The boot path never sets
+        // cwd, so rather than ship the broken rebind we answer `enotsup`
+        // (so a `gen_server:call` peer fails fast instead of hanging) and
+        // defer the cwd/root split. See the scope doc Out-of-scope section.
+        FileRequest::SetCwd => encode_posix_error(&PosixError::Enotsup),
+
+        // write_file_info: set `mode` (chmod), `uid`/`gid` (chown), and
+        // `atime`/`mtime` (utime) from the inbound `#file_info{}` record.
+        // The write gate applies first (erly's read-only stance); a
+        // badarg-shaped record (`info: None`, decoded by `decode_request`)
+        // answers `{error, badarg}` before touching the filesystem, matching
+        // OTP's `write_file_info_1/3` `catch`. Reference:
+        // `erts/preloaded/src/prim_file.erl` `write_file_info_1/3`.
+        FileRequest::WriteFileInfo { path, info } => {
+            if config.read_only {
+                return encode_posix_error(&PosixError::Eacces);
+            }
+            let Some(args) = info else {
+                return encode_badarg();
+            };
+            match root.resolve(&path) {
+                Err(e) => encode_posix_error(&e),
+                Ok(abs) => match fs_ops::write_file_info(&abs, &args) {
+                    Ok(()) => encode_ok(),
+                    Err(e) => encode_posix_error(&e),
+                },
+            }
+        }
+
+        // altname: faithful {error, enotsup} on non-Windows platforms,
+        // matching OTP's unix_prim_file.c `efile_altname` which
+        // unconditionally returns ENOTSUP on Linux/macOS. On Windows,
+        // altname returns the 8.3 short name; that platform is out of
+        // domain for this host.
+        FileRequest::Altname => encode_posix_error(&PosixError::Enotsup),
+    }
+}
+
+/// Gate a write operation behind `config.read_only`.
+fn write_op(
+    config: &FileHostConfig,
+    root: &FileRoot,
+    path: std::path::PathBuf,
+    op: impl FnOnce(std::path::PathBuf) -> Result<(), PosixError>,
+) -> Term {
+    if config.read_only {
+        return encode_posix_error(&PosixError::Eacces);
+    }
+    match root.resolve(&path) {
+        Err(e) => encode_posix_error(&e),
+        Ok(abs) => match op(abs) {
+            Ok(()) => encode_ok(),
+            Err(e) => encode_posix_error(&e),
+        },
     }
 }
 

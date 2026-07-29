@@ -52,6 +52,17 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
+use std::process::Command;
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::thread;
+
 use erly_etf::Term;
 use erly_node_substrate::GenCallEnvelope;
 use erly_node_tokio::{
@@ -99,6 +110,18 @@ fn gen_call_event(from_pid: Pid, tag_ref: Ref, request: Term) -> MailboxEvent {
     let term = Term::Tuple(vec![gen_call_atom, from_tuple, request]);
     let envelope = GenCallEnvelope::try_from_term(&term).expect("valid gen_call term");
     MailboxEvent::GenCall { envelope }
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    assert!(
+        Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo")
+            .success(),
+        "mkfifo succeeds"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -375,5 +398,106 @@ async fn handle_mailbox_event_get_cwd_returns_ok() {
     assert!(
         result.is_ok(),
         "get_cwd dispatch should succeed; got {result:?}"
+    );
+}
+
+/// A FIFO read stays blocked until its writer opens. While that filesystem
+/// work is stalled, allocating a node reference must still acquire the node
+/// substrate promptly; the file host may not hold its mutex.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrelated_substrate_operation_progresses_while_file_io_is_stalled() {
+    let node = test_node().await;
+    let dir = TempDir::new().expect("tempdir");
+    let fifo = dir.path().join("stalled");
+    make_fifo(&fifo);
+
+    let mut host = {
+        let mut sub = node.substrate().await;
+        FileHost::with_substrate(
+            &mut sub,
+            FileRoot::new(dir.path().to_path_buf()),
+            FileHostConfig::default(),
+        )
+        .expect("host")
+    };
+    let event = gen_call_event(
+        node.local_pid().await,
+        node.local_ref().await,
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("read_file")),
+            Term::Binary(b"stalled".to_vec()),
+        ]),
+    );
+
+    let (release_tx, release_rx) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        // On the broken implementation the Tokio task blocks before it can
+        // release us. The timeout keeps the regression bounded and unblocks
+        // the FIFO so the test can report its assertion instead of hanging.
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        let mut fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(fifo)
+            .expect("open FIFO writer");
+        fifo.write_all(b"ready").expect("write FIFO");
+    });
+
+    // Construct the timeout before `join!`: if the file future blocks the
+    // executor and substrate lock, its deadline expires before it is polled.
+    let unrelated = tokio::time::timeout(Duration::from_millis(500), node.local_ref());
+    let release_after_progress = async {
+        let result = unrelated.await;
+        release_tx.send(()).expect("release FIFO writer");
+        result
+    };
+    let (file_result, unrelated_result) = tokio::join!(
+        handle_mailbox_event(&mut host, &node, event),
+        release_after_progress
+    );
+
+    assert!(
+        unrelated_result.is_ok(),
+        "an unrelated substrate operation was blocked by filesystem I/O"
+    );
+    file_result.expect("file request completes");
+    writer.join().expect("FIFO writer exits");
+}
+
+/// The mutable host drive API preserves `file_server_2` mailbox order: a
+/// later write observes and replaces the result of the earlier write.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_requests_complete_in_drive_order() {
+    let node = test_node().await;
+    let dir = TempDir::new().expect("tempdir");
+    let mut host = {
+        let mut sub = node.substrate().await;
+        FileHost::with_substrate(
+            &mut sub,
+            FileRoot::new(dir.path().to_path_buf()),
+            FileHostConfig { read_only: false },
+        )
+        .expect("host")
+    };
+    let from = node.local_pid().await;
+
+    for (contents, tag) in [(b"first".as_slice(), 1), (b"second".as_slice(), 2)] {
+        let event = gen_call_event(
+            from.clone(),
+            Ref::new(from.node().clone(), 1, &[tag]).expect("valid ref"),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("write_file")),
+                Term::Binary(b"ordered.txt".to_vec()),
+                Term::Binary(contents.to_vec()),
+            ]),
+        );
+        handle_mailbox_event(&mut host, &node, event)
+            .await
+            .expect("ordered write");
+    }
+
+    assert_eq!(
+        std::fs::read(dir.path().join("ordered.txt")).expect("read result"),
+        b"second"
     );
 }

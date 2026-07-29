@@ -3,145 +3,164 @@
 Status: ready
 Release: v0.1
 Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
-`erly-file-host-core` (8), `erly-node-tokio` (7), and `erly-node-substrate`
-(6).
+`erly-file-host-core` (8), `erly-node-tokio` (7), and
+`erly-node-substrate` (6).
 
-**Dependencies:** `erly-file-host-core` (the host machinery), `erly-node-tokio`
-(concrete async `Node`, `AsyncMailbox`, and `decode_gen_call`),
-`erly-node-substrate` (`SubstrateEvent`).
+**Dependencies:** `erly-file-host-core` (host semantics and the split
+execution seam), `erly-node-tokio` (`Node`, `AsyncMailbox`, and
+`MailboxEvent`), `erly-node-substrate` (`SubstrateEvent`), `erly-symbols`
+(`Pid`).
 
 ## What this crate is
 
-`erly-file-host-tokio` is a thin convenience layer. It provides:
+`erly-file-host-tokio` lets a Tokio-driven Rust node answer BEAM
+`file_server_2` requests without running synchronous filesystem calls on a
+Tokio worker or holding the node substrate mutex over disk I/O. It provides:
 
-- A concrete **`FileHost` type alias** over
-  `erly_file_host_core::FileHost<erly_node_tokio::AsyncMailbox>`, hiding the
-  mailbox type parameter from callers.
-- An async **`handle_mailbox_event`** helper that decodes inbound messages,
-  acquires the node's `NodeSubstrateGuard`, and dispatches to
-  [`FileHost::handle_event`].
-- Re-exports of `FileHostConfig`, `FileHostError`, and `FileRoot` from
-  `erly-file-host-core`.
+- a concrete **`FileHost` wrapper** around
+  `erly_file_host_core::FileHost<erly_node_tokio::AsyncMailbox>`;
+- async **`handle_mailbox_event`**, which prepares a request, executes its
+  filesystem work on Tokio's blocking pool, and briefly reacquires the node
+  substrate to update host state and send the reply;
+- **`TokioFileHostError`**, which distinguishes a core/substrate failure from
+  failure of the blocking task; and
+- re-exports of `FileHostConfig`, `FileHostError`, and `FileRoot`.
 
-## Relationship to the blocking bridge
+The core crate remains the authority for request shapes, path policy,
+filesystem semantics, reply encoding, and the streaming-device state machine.
 
-The two bridges are structurally identical -- both lift a node `MailboxEvent`
-to a `SubstrateEvent` via the node crate's `From<MailboxEvent>` impl and
-dispatch to `FileHost::handle_event`. Both nodes pre-decode inbound
-`'$gen_call'` wire messages into `MailboxEvent::GenCall { envelope }` for
-subscribed pids (see `erly-node-tokio` `conn.rs::route_pid_message` and the
-mirroring path in `erly-node-blocking`), so neither bridge has to re-parse
-the envelope.
-
-The deltas are runtime-shape, not semantic:
-
-- **Async dispatch.** `handle_mailbox_event` is `async`; the blocking sibling
-  is sync.
-- **`NodeSubstrateGuard` acquire.** The tokio node's `NodeSubstrate`
-  implementation lives on a transient guard returned by `node.substrate().await`.
-  The bridge acquires the guard inside `handle_mailbox_event` and drops it
-  before returning; the blocking sibling passes `&mut Node` directly because
-  the blocking node implements `NodeSubstrate` inherently.
-
-Non-gen_call events are silently ignored by the host (OTP `gen_server`
-default clause), matching the blocking bridge.
-
-## `with_substrate` construction pattern
-
-The tokio `Node`'s `NodeSubstrate` implementation is on the transient
-`NodeSubstrateGuard`. Construction must hold a guard only during the call:
+## Smallest useful example
 
 ```rust
 let mut host = {
-    let mut sub = node.substrate().await;
-    FileHost::with_substrate(&mut sub, root, config)?
+    let mut substrate = node.substrate().await;
+    FileHost::with_substrate(&mut substrate, root, config)?
 };
-// Guard dropped; host persists as FileHost<AsyncMailbox>.
+
+while let Ok(event) = host.mailbox().recv().await {
+    handle_mailbox_event(&mut host, &node, event).await?;
+}
 ```
+
+Construction holds a `NodeSubstrateGuard` only long enough to spawn and
+register `file_server_2`; the host owns its async mailbox after the guard is
+dropped.
+
+## Execution, ordering, and cancellation
+
+`handle_mailbox_event` uses the core's three-step seam:
+
+1. **Prepare** decodes and owns the request while no filesystem operation is
+   running.
+2. **Execute** performs synchronous `std::fs` work in `spawn_blocking`. This
+   step cannot access the node substrate.
+3. **Complete** briefly acquires the node substrate to install any newly
+   opened device state and reply to the caller.
+
+The wrapper retains at most one `Running` or `Ready` operation. Combined with
+the mutable drive API, that preserves the request order of OTP's single
+`file_server_2` gen_server: a later request cannot pass an earlier one.
+Unrelated node operations can acquire the substrate while disk I/O is
+stalled.
+
+Dropping the future returned by `handle_mailbox_event` cannot cancel an OS
+filesystem call already running on Tokio's blocking pool. The operation
+therefore remains owned by `FileHost`. The next drive call finishes and
+completes it before preparing a later event. Cancellation while waiting for
+the substrate similarly retains the completed result for the next call.
+
+`TokioFileHostError::Host` reports a core/substrate completion failure.
+`TokioFileHostError::BlockingTask` reports that Tokio could not complete the
+worker task. Ordinary filesystem errors remain BEAM reply values such as
+`{error, enoent}`; they are not Rust errors from the drive helper.
+
+## Relationship to the blocking bridge
+
+Both runtime bridges use the same core semantics and lift a node
+`MailboxEvent` to `SubstrateEvent`. The blocking bridge composes prepare,
+execute, and complete synchronously. The Tokio bridge offloads only execute,
+because `std::fs` is blocking, then completes under the transient
+`NodeSubstrateGuard`.
+
+Both node implementations pre-decode inbound `'$gen_call'` wire messages into
+`MailboxEvent::GenCall` for subscribed pids. Non-gen_call events are ignored,
+matching OTP's `gen_server` default clause.
 
 ## Reply path
 
-`reply_gen_call` on `erly-node-tokio` routes via the dist peer sender. For a
-local caller pid (same node, no peer connection), the reply is silently
-dropped -- correct tokio-node behaviour; a real OTP peer receives the reply
-over a dist connection. Wire-shape correctness of the reply encoding is
-covered by `erly-file-host-core`'s round-trip tests.
+`reply_gen_call` on `erly-node-tokio` routes through the distribution peer
+sender. A local caller pid with no peer connection does not receive that
+reply; a real OTP peer does. Core round-trip tests cover the exact reply term,
+while this crate's integration tests cover the Tokio scheduling and dispatch
+boundary.
+
+## Streaming-device boundary
+
+This bridge currently drives only the registered `file_server_2` mailbox. A
+successful `{open, ...}` request creates a `file_io_server` device pid and
+mailbox in the core, but this public wrapper does not expose its inner core or
+a device-event drive method. Streaming `file:open` device driving is therefore
+not yet available through `erly_file_host_tokio::FileHost`. A caller that needs
+it today must compose `erly_file_host_core::FileHost` directly, drain the
+device mailbox, and call its `handle_device_event`.
+
+The wrapper intentionally does not expose a synchronous device-event shortcut:
+device operations also perform filesystem I/O and would recreate the Tokio
+worker-blocking problem fixed for `file_server_2`. A Tokio-native device drive
+path is a bridge-tier follow-on when an `erly-node-tokio` caller needs
+streaming files. BYO-substrate runtimes can already drive the core device path
+according to their own scheduling model.
 
 ## Definition of done
 
 v0.1 ships:
 
-- **`FileHost` type alias** bound to `erly_node_tokio::AsyncMailbox`.
-- **`handle_mailbox_event`**: acquires `NodeSubstrateGuard`, converts the
-  pre-decoded `MailboxEvent` to a `SubstrateEvent`, and dispatches via
-  `FileHost::handle_event`. The tokio node pre-decodes `'$gen_call'` wire
-  envelopes into `MailboxEvent::GenCall` upstream of mailbox delivery, so
-  the bridge never re-parses the term; non-gen_call messages flow through
-  the same path and are ignored by the host (no reply produced).
-- **Re-exports**: `FileHostConfig`, `FileHostError`, `FileRoot` from
-  `erly-file-host-core`.
-- **Integration tests** against a real `erly-node-tokio` `Node`, exercising
-  async dispatch and registration correctness. Tests assert `Ok` returns and
-  that requests reach the correct handler; reply wire-shape correctness is
-  covered by `erly-file-host-core`'s round-trip tests (replies routed via a
-  local caller pid are silently dropped, as documented in `Reply path`
-  above).
-- **Deferred carried**: `spawn_blocking` offload deferred-with-trigger per
-  Open question 2.
+- a concrete `FileHost` wrapper bound to `AsyncMailbox`;
+- blocking-pool execution with no node substrate lock held over filesystem
+  I/O;
+- one retained in-flight operation per host, including cancellation-safe FIFO
+  completion;
+- `TokioFileHostError` plus the core configuration/error/root re-exports;
+- registration, dispatch, filesystem-error, non-gen_call, ordering,
+  cancellation, and stalled-I/O concurrency tests against a real
+  `erly-node-tokio::Node`; and
+- explicit documentation of the still-undriven streaming-device boundary.
 
 ## Test strategy
 
-**Integration tests** (`tests/tokio_host.rs`, 8 `#[tokio::test]` functions)
-drive the bridge with a real `erly-node-tokio::Node`; no live OTP peer
-required.
+The integration suite drives a real `Node::start_no_epmd` node and covers:
 
-- `with_substrate_registers_file_server_2`: construction registers the
-  host pid under `file_server_2` in the node.
-- `with_substrate_fails_on_double_registration`: a second
-  `FileHost::with_substrate` call on the same node returns an error.
-- `handle_mailbox_event_read_file_ok_returns_ok`: a synthesised
-  gen_call requesting a file that exists produces an ok reply.
-- `handle_mailbox_event_read_file_enoent_returns_ok`: a request for a
-  missing file produces an `{error, enoent}` reply (not a Rust error).
-- `handle_mailbox_event_non_gen_call_message_is_noop`: a raw
-  `MailboxEvent::Message` that is not a `'$gen_call'` envelope is
-  silently ignored; no reply produced.
-- `send_to_named_host_delivers_message_to_host_mailbox`: local
-  `Node::send(file_server_2, msg)` reaches the host's async mailbox.
-- `handle_mailbox_event_list_dir_returns_ok`: a `list_dir` gen_call
-  returns an `{ok, [filenames]}` reply.
-- `handle_mailbox_event_get_cwd_returns_ok`: a `get_cwd` gen_call
-  returns an `{ok, path}` reply.
+- construction and double-registration failure;
+- successful and missing-file reads, `list_dir`, and `get_cwd`;
+- raw-message ignore and local named-message routing;
+- ordered writes; and
+- on Unix, a stalled FIFO read while an unrelated substrate operation
+  continues promptly.
 
-No live OTP dependency; no `OtpFixture` self-skip needed. ADR 0036
-oracle posture inherited from `erly-file-host-core`.
+A Unix-only unit test polls and drops an in-progress FIFO request, then proves
+that the next drive call completes the retained operation first. Core tests
+remain responsible for OTP request/reply semantics; no live OTP peer is needed
+for this runtime seam.
 
 ## Performance budget
 
-Inherits `erly-file-host-core`'s budget; same workload (boot-path file reads,
-hundreds per boot) and "don't be embarrassing" framing per ADR 0015.
+Synchronous filesystem calls must never run on a Tokio worker and must never
+hold the node substrate mutex. The wrapper admits at most one filesystem task
+per host, bounding per-host blocking-pool work and preserving mailbox order.
+Request preparation shares the configured `FileRoot` through `Arc`, avoiding
+a full root-path clone per request.
 
 ## Runtime stance
 
-Tokio-runtime bridge over `erly-file-host-core`. Currently inherits sync
-`std::fs`; `spawn_blocking` offload deferred-with-trigger per Open question 2.
+Tokio. Filesystem execution uses `spawn_blocking`; host state and replies use
+the node substrate only after execution completes.
 
 ## Out of scope
 
-### Deferred (with engineering reason)
-
-- **`spawn_blocking` file-I/O offload** -- deferred-with-trigger: a
-  performance optimization (offloading synchronous `std::fs` to a blocking
-  thread pool behind a `FileHostConfig` knob) that waits for a caller
-  profile where drive-thread file I/O is measurable. Lands here when
-  triggered. See Open question 2 in `erly-file-host-core.md`.
-
-### Out of domain
-
-Everything in `erly-file-host-core`'s Out of domain section applies here:
-`file:consult/1` term scan, VM-side BIF wiring, Windows-specific surface,
-Salsa.
+Everything in `erly-file-host-core`'s Out of domain section applies here.
+Additionally, the Tokio drive loop for streaming device mailboxes is a
+bridge-tier follow-on described above, not part of the current wrapper.
 
 ## Open questions
 
-None beyond those tracked in `erly-file-host-core.md`.
+None.

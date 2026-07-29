@@ -15,10 +15,12 @@ description = "Local file-server host for erly-node-tokio: serves prim_file / fi
 erly-file-host-core = { path = "../erly-file-host-core", version = "0.1.0" }
 erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 erly-file = { path = "../erly-file", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-etf = { path = "../erly-etf", version = "0.1.0" }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

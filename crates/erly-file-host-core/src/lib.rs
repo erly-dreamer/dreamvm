@@ -54,6 +54,9 @@
 //! - [`FileHost`] - the host handle. Construct via
 //!   [`FileHost::with_substrate`]. Drive via
 //!   [`FileHost::handle_event`] in your event loop.
+//! - [`PreparedFileEvent`] / [`CompletedFileEvent`] - the split execution
+//!   seam for runtime bridges that must move synchronous filesystem work to
+//!   a designated worker and return to the substrate only to reply.
 //! - [`FileHostConfig`] - controls whether writes are allowed and
 //!   other policy. Default is read-only.
 //! - [`FileRoot`] - the filesystem root that all requests are resolved
@@ -77,9 +80,11 @@
 //!
 //! ## Runtime stance
 //!
-//! Substrate-generic. No direct runtime dependency; the host calls
-//! `NodeSubstrate` methods for mailbox delivery, process spawning,
-//! and VM-apply. The only audited `unsafe` is the libc FFI in `fs_ops`:
+//! Substrate-generic. No direct runtime dependency; the synchronous
+//! [`FileHost::handle_event`] path composes prepare, filesystem execution,
+//! and substrate completion on the caller's chosen thread. Async bridges can
+//! run the middle step elsewhere without moving the substrate. The only
+//! audited `unsafe` is the libc FFI in `fs_ops`:
 //! `gmtime_r` / `localtime_r` for reading OTP-faithful calendar tuples, and
 //! `chown` / `chmod` / `utime` / `timegm` / `mktime` for the
 //! `write_file_info` set path (see the `#[allow(unsafe_code)]` blocks in
@@ -106,4 +111,4 @@ mod request;
 pub use config::{FileHostConfig, FileRoot};
 pub use device::apply_result_message;
 pub use error::FileHostError;
-pub use host::FileHost;
+pub use host::{CompletedFileEvent, FileHost, PreparedFileEvent};

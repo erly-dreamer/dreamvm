@@ -1571,6 +1571,7 @@ dependencies = [
  "erly-node-tokio",
  "erly-symbols",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 

@@ -13,14 +13,17 @@ the per-crate scope docs are authoritative:
   `erly-node-blocking` drive-loop bridge + blocking-runtime tests.
 - **[`erly-file-host-tokio`](erly-file-host-tokio.md)** -- the thin
   `erly-node-tokio` (`NodeSubstrateGuard`) drive-loop bridge + tokio-runtime
-  tests; `spawn_blocking` offload deferred-with-trigger (Open question 2).
+  tests. Filesystem execution runs on Tokio's blocking pool without holding
+  the node substrate mutex; the wrapper retains one operation to preserve
+  `file_server_2` ordering across cancellation.
 
 The three-crate split (the first `-host-core` in the fleet) is justified in
-`erly-file-host-core.md` ("Why a `-core` crate"): file-host has no runtime-
-divergent dispatch (so duplicating the body across two runtime crates would
-be pure copy-paste), and the BYO-runtime caller must depend on a
-node-agnostic crate. ADR 0031 provides for `-host-core` "if the seam is
-load-bearing"; here it is.
+`erly-file-host-core.md` ("Why a `-core` crate"): request semantics are shared
+while execution differs at the runtime boundary. The blocking bridge composes
+the core synchronously; the Tokio bridge offloads the substrate-free
+filesystem step. The BYO-runtime caller must also depend on a node-agnostic
+crate. ADR 0031 provides for `-host-core` "if the seam is load-bearing"; here
+it is.
 
 **Why this family matters.** The file host is on the critical path for
 booting a real OTP application: `application:load` -> `prim_consult` ->

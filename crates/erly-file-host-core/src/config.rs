@@ -104,7 +104,7 @@ fn strip_leading_root(p: &Path) -> PathBuf {
 ///
 /// Controls optional behaviour. The host is read-only by default; write
 /// operations require explicit opt-in.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct FileHostConfig {
     /// Whether the host is read-only.
     ///

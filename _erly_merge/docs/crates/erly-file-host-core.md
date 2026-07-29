@@ -32,22 +32,23 @@ The `erly-file-host` family ships as **three** crates, not the usual two:
 - **`erly-file-host-blocking`** -- a thin bridge: the `MailboxEvent` ->
   `SubstrateEvent` adaptor for `erly-node-blocking`'s drive loop, plus
   blocking-runtime tests.
-- **`erly-file-host-tokio`** -- the same bridge for `erly-node-tokio`'s
-  `NodeSubstrateGuard` drive loop, plus tokio-runtime tests. The future
-  `spawn_blocking` offload (Open question 2) would ship here.
+- **`erly-file-host-tokio`** -- the bridge for `erly-node-tokio`'s
+  `NodeSubstrateGuard` drive loop. It runs the substrate-free filesystem
+  step on Tokio's blocking pool and returns to the node lock only to
+  apply host state and reply.
 
 This is the first `-host-core` in the fleet, and the split is deliberate.
 ADR 0031 provides for `erly-<capability>-host-core` "if the seam is
 load-bearing"; for file-host it is, for two reasons the existing hosts
 (`erpc`, `pg`, `code`) did not face:
 
-1. **No runtime-divergent dispatch.** `erpc-host` splits `-blocking` /
-   `-tokio` because its handler dispatch genuinely differs (a thread pool
-   vs `tokio::spawn`). file-host's "handler" is a synchronous `std::fs` call
-   run inline through the (synchronous) `NodeSubstrate` trait; there is no
-   per-runtime dispatch at all at v0.x. Duplicating the entire host body
-   across two runtime crates would be pure copy-paste against the simplicity
-   discipline.
+1. **One semantic core, narrow runtime-divergent execution.**
+   Request decoding, path policy, filesystem semantics, reply encoding,
+   and device state live once. The core exposes prepare / execute /
+   complete steps: blocking and BYO runtimes compose them synchronously,
+   while Tokio offloads only `execute`. Duplicating the full host body
+   across runtime crates would fork OTP behavior for one scheduling
+   decision.
 2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term caller is a
    BYO cooperative scheduler that implements `NodeSubstrate` on its own VM
    process table (ADR 0034). It must consume the host machinery *without*
@@ -348,6 +349,23 @@ The two modules are intentional API surface; their evolution follows the
 same pre-1.0 rename-freely posture as the rest of the crate. See the
 `code-host-core` `code_ops` module for the sibling pattern.
 
+### Runtime execution seam
+
+`FileHost::handle_event` remains the convenient synchronous entry
+point. It composes:
+
+1. `prepare_event` -- decode the event and capture immutable root /
+   configuration state;
+2. `PreparedFileEvent::execute` -- perform `std::fs` work with no
+   substrate reference;
+3. `complete_event` -- briefly use the substrate to install an opened
+   device, update host state, and send the reply.
+
+Runtime bridges choose where step 2 runs without copying request
+dispatch or extending `NodeSubstrate` with a waiting operation.
+`PreparedFileEvent` and `CompletedFileEvent` are opaque carriers;
+callers cannot alter the decoded request or reply.
+
 ## Out of scope
 
 ### Deferred (with engineering reason)
@@ -454,6 +472,9 @@ v0.1 ships:
   `std::io::Error` -> `PosixError` -> `{error, Atom}` mapping; no
   stringification at format boundaries.
 - **No-reply on unrecognised requests**: faithful to `file_server` catch-all.
+- **Split execution seam**: prepare and completion perform no
+  filesystem I/O; execution performs no substrate operation. The
+  synchronous handler composes all three for blocking / BYO callers.
 - **Unit tests via `StubSubstrate`**: each request shape exercised against a
   `tempfile`-backed root; reply term asserted without any concrete-Node
   dependency.
@@ -489,13 +510,17 @@ so repeated fills reuse capacity rather than allocating and copying through a
 temporary chunk. `get_until` streaming uses that same buffer as scratch after
 consuming its semantic bytes, including in-place UTF-8 carry recombination,
 and retains at most 16 KiB of capacity. No benchmark at v0.1 (ADR 0015
-cold-path deferral).
+cold-path deferral). Runtime bridges must not compound OS latency by
+holding unrelated runtime-global state across the filesystem step;
+the split execution seam exists to make that enforceable.
 
 ## Runtime stance
 
-Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034). Performs
-synchronous `std::fs` calls on the caller's drive thread (per-crate
-decision documented in Design notes).
+Substrate-generic via `NodeSubstrate` (ADR 0034), with no runtime
+dependency. `handle_event` performs synchronous `std::fs` on the
+caller's chosen thread. Runtime bridges may move the owned
+`PreparedFileEvent::execute` step to a worker and return its
+`CompletedFileEvent` to the substrate-owning thread.
 
 ## Trust model
 
@@ -549,33 +574,26 @@ replies (`reply_gen_call`) entirely through the substrate's coarse operation
 surface. A BYO-runtime  implements `NodeSubstrate` once and gets this
 host for free. See ADR 0034.
 
-### Blocking file I/O on the drive thread (a per-crate decision)
+### Split blocking execution from substrate completion
 
-A fresh decision for this crate, not a citation. The host performs `std::fs`
-calls synchronously on the thread the caller drives it from. **This crate
-decides a brief blocking `std::fs` read on the drive thread is acceptable at
-v0.x:** the boot-path workload (a `.app` read, on-demand `.beam` reads) is
-whole-file and infrequent, the host is single-threaded on the owning thread
-anyway (matching the `NodeSubstrate` model), and a non-blocking file backend
-is a sizable addition the boot path does not need. `erly-file-host-tokio` can
-later offload to `spawn_blocking` behind a config knob (Open question 2,
-deferred: no caller has surfaced a profile where drive-thread file I/O is a
-measurable problem).
+`NodeSubstrate` remains synchronous and non-blocking. File operations
+do not belong on that trait: blocking runtimes deliberately execute
+them on their drive thread, cooperative runtimes choose their own
+worker/yield policy, and Tokio uses `spawn_blocking`. The owned
+prepare / execute / complete pipeline lets each runtime make that
+choice while preserving one request implementation and returning
+replies on the substrate-owning thread.
 
 ## Open questions
 
 1. **Write opt-in shape** -- a `FileHostConfig::read_only` flag (chosen
    default) vs a separate `FileHostWriter` capability type. Settled at v0.1 as
    the flag; revisit only if a caller needs finer per-op write gating.
-2. **`-tokio` `spawn_blocking` offload** -- whether the async flavour offloads
-   `std::fs` by default or only under a config knob. Deferred: no caller has
-   surfaced a profile where slot-blocking is measurable (would ship in
-   `erly-file-host-tokio`).
-3. **`set_cwd` semantics under a sandbox** -- *resolved*: deferred, answered
+2. **`set_cwd` semantics under a sandbox** -- *resolved*: deferred, answered
    `{error, enotsup}` (see Out of scope). The rebind-within-root model
    considered at draft time is broken (irreversible sandbox narrowing); a
    faithful impl needs a cwd tracked separately from the root.
-4. **Differential oracle** -- deferred per ADR 0036 (host-crate oracle
+3. **Differential oracle** -- deferred per ADR 0036 (host-crate oracle
    carve-out): the real-OTP-as-client host harness shape
    (`docs/design/06-concurrency-direction.md`) is not yet built. Codec
    round-trip + `StubSubstrate` unit tests pin the wire shape in the

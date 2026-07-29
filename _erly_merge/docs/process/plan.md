@@ -89,12 +89,14 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**OTP-indexed DETS lookup.** `erly-dets` now reproduces both v9
-hash methods and the `m` / `n` split schedule, decodes only the
-selected collection, and filters collisions by exact equality.
-Real OTP fixtures cover current and legacy hashes, grown tables,
-compound and identity keys, native-record fallback, and
-target-versus-unrelated corruption locality.
+**Tokio file-host I/O offload.** `erly-file-host-core` now splits
+request preparation, substrate-free filesystem execution, and
+completion. `erly-file-host-tokio` executes the filesystem step on
+Tokio's blocking pool, retains one operation across cancellation,
+and holds no node substrate lock over disk I/O. FIFO regressions
+cover unrelated substrate progress and cancellation-safe ordering;
+the public docs identify the still-undriven streaming-device
+boundary.
 
 ## Recent discoveries
 
