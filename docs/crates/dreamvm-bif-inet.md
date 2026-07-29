@@ -469,6 +469,17 @@ operations. Relevant test files live under `crates/dreamvm-cli/tests/` with
 `dream_inet_*`,
 `dream_socket_*`, and `dream_net_*` names.
 
+These are direct pinned-OTP oracles even though they do not live in a
+crate-local `tests/oracles/` directory. Each differential runs the same BEAM
+driver through OTP and DREAM on the same host and compares the observable
+result. That placement is deliberate: socket descriptors, selected ports,
+interface tables, kernel option normalization, and readiness transitions
+cannot be represented honestly by one portable frozen output. Deterministic
+sub-surfaces also pin stable OTP baseline values inside their differential
+tests. `just preflight` requires the pinned OTP installation before running
+the normal, non-ignored CLI test binaries, so required coverage does not
+silently shrink when the reference runtime is absent.
+
 When adding an operation:
 
 1. Check the pinned OTP source and confirm the public and internal call path.
