@@ -372,20 +372,27 @@ fn home_dependent_entry_points() {
         assert_eq!(atom_value(&cookie), "xdgonly", "phase 5");
     }
 
-    // Phase 6: HOME unset, XDG_CONFIG_HOME set, missing -> ensure_default
-    // creates at XDG path.
+    // Phase 6: HOME unset, XDG_CONFIG_HOME set, missing directory and
+    // cookie -> ensure_default creates both at the XDG path.
     {
         let xdg_dir = tempfile::tempdir().expect("create xdg temp dir");
         let xdg_erlang_dir = xdg_dir.path().join("erlang");
-        std::fs::create_dir_all(&xdg_erlang_dir).expect("create erlang subdir");
         let xdg_cookie = xdg_erlang_dir.join(".erlang.cookie");
         unsafe {
             std::env::remove_var("HOME");
             std::env::set_var("XDG_CONFIG_HOME", xdg_dir.path());
         }
+        assert!(
+            !xdg_erlang_dir.exists(),
+            "phase 6 sanity: XDG erlang directory absent"
+        );
         assert!(!xdg_cookie.exists(), "phase 6 sanity: XDG cookie absent");
         let cookie =
             ensure_default().expect("phase 6: ensure_default with HOME unset should create at XDG");
+        assert!(
+            xdg_erlang_dir.is_dir(),
+            "phase 6: XDG erlang directory created"
+        );
         assert!(xdg_cookie.exists(), "phase 6: cookie created at XDG path");
         let value = atom_value(&cookie);
         assert_eq!(value.len(), 20, "phase 6: 20 chars");
@@ -534,6 +541,23 @@ fn create_at_path_file_is_readable_after_create() {
     let value = atom_value(&cookie);
     assert_eq!(value.len(), 20);
     assert!(value.chars().all(|c| c.is_ascii_uppercase()));
+}
+
+#[test]
+fn create_at_path_creates_missing_parent_directories() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let parent = dir.path().join("config").join("erlang");
+    let path = parent.join(".erlang.cookie");
+
+    assert!(!parent.exists(), "nested parent should start absent");
+    let cookie = create_at_path(&path).expect("create cookie under missing parents");
+
+    assert!(
+        parent.is_dir(),
+        "missing parent directories should be created"
+    );
+    let read_back = read_from_path(&path).expect("read nested cookie");
+    assert_eq!(cookie, read_back);
 }
 
 #[cfg(unix)]

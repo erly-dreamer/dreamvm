@@ -67,8 +67,9 @@
 //!   cookie, writes it with mode `0o400`, and returns it. Mirrors
 //!   OTP's `auth:read_cookie/0`.
 //! - [`create_at_path`] - unconditionally write a fresh cookie to a
-//!   given path. Building block for [`ensure_default`]; also useful
-//!   for tooling that provisions nodes.
+//!   given path, creating missing parent directories first. Building
+//!   block for [`ensure_default`]; also useful for tooling that
+//!   provisions nodes.
 //! - [`CookieError`] / [`FileKind`] - typed error variants for each
 //!   OTP-equivalent reject path (missing file, wrong type, bad
 //!   permissions, empty body, non-printable byte, no resolvable home

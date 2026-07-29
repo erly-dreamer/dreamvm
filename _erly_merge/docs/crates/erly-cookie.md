@@ -56,14 +56,17 @@ A `Cookie` newtype wrapping `Atom`, plus four entry points:
   neither path can be derived. Matches OTP's `auth:read_cookie/0`
   read-or-create semantics. Generated cookies are 20 uppercase
   ASCII letters (`A-Z`), produced by the thread-local CSPRNG
-  (`rand::rng()`). File mode is set to `0o400` (owner read-only),
-  matching OTP's `make_info/1`.
+  (`rand::rng()`). Missing parent directories are created before
+  the cookie is written. File mode is set to `0o400` (owner
+  read-only), matching OTP's `make_info/1`. Parent creation is a
+  resilience extension over OTP's direct `file:open/2` call so a
+  clean XDG configuration path works without prior setup.
 - `pub fn create_at_path(path: &Path) -> Result<Cookie, CookieError>`
   -- generates a fresh cookie and writes it to the given path with
-  mode `0o400`. Used by `ensure_default` and directly by callers
-  with a known target path. Does not check whether the file already
-  exists; callers wanting read-or-create semantics should use
-  `ensure_default`.
+  mode `0o400`, creating missing parent directories first. Used by
+  `ensure_default` and directly by callers with a known target path.
+  Does not check whether the file already exists; callers wanting
+  read-or-create semantics should use `ensure_default`.
 - `Cookie` provides `as_atom() -> &Atom` and `into_atom() -> Atom`
   plus `Display` / `Debug` impls. Construction is private to
   this crate; callers always go through one of the entry points
@@ -227,9 +230,10 @@ pulling in a full `std::fs::FileType` re-export. There is no
   Windows.
 - **Creation tests.** `create_at_path` produces a 20-char
   uppercase string, file mode `0o400` on Unix, and the created
-  file round-trips through `read_from_path`. `ensure_default`
-  creates when absent and returns the existing cookie when
-  present.
+  file round-trips through `read_from_path`. Missing parent
+  directories are created for explicit and XDG paths.
+  `ensure_default` creates when absent and returns the existing
+  cookie when present.
 - **Differential oracle (ADR 0008).** `cargo xtask gen-cookie-oracle`
   drives `oracles/cookie/probe.erl` against curated cookie
   contents (passed via stdin or by writing temp files to a

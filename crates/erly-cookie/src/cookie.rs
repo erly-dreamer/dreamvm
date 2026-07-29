@@ -277,6 +277,8 @@ pub fn ensure_default() -> Result<Cookie, CookieError> {
 /// thread-local CSPRNG. This is OTP's `create_cookie/1` output alphabet
 /// but with a cryptographically strong RNG instead of OTP's LCG.
 ///
+/// Unlike OTP's direct `file:open/2` call, creates missing parent
+/// directories before writing the cookie so clean XDG paths work.
 /// Errors on any filesystem failure. Does not check whether `path`
 /// already exists; callers that want read-or-create semantics should
 /// use [`ensure_default`].
@@ -300,6 +302,12 @@ fn gen_cookie_string() -> String {
 
 /// Write `content` to `path` and set Unix mode `0o400`.
 fn write_cookie_file(path: &Path, content: &[u8]) -> Result<(), CookieError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|e| CookieError::Io { source: e })?;
+    }
     std::fs::write(path, content).map_err(|e| CookieError::Io { source: e })?;
     #[cfg(unix)]
     {
