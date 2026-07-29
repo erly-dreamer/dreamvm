@@ -1146,7 +1146,9 @@ deferred for concrete engineering reasons.
     `erly-erldist` budget) plus the syscall pair
     (write + read).
 - **Allocation.** Read buffer is reused across `poll`
-  calls. Write buffer reused across `send` calls. The
+  calls. The write buffer is reused across `send` calls,
+  and successful partial writes advance its prefix without
+  shifting the queued suffix. The
   `Vec<DistEvent>` returned by `poll` is fresh per call
   -- the iterator-return shape is speculative ergonomics
   (see Out of scope) revisited if profiling shows the

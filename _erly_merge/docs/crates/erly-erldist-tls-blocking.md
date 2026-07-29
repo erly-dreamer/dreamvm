@@ -1003,9 +1003,10 @@ testing-only.
     traffic. Per-message overhead is bounded by the
     state-machine encode/decode cost plus rustls's AES-GCM
     encryption (microseconds for typical message sizes).
-- **Allocation.** Read buffer reused across `poll`; write
-  buffer reused across `send`. rustls's record buffers are
-  reused per its own internal management. The
+- **Allocation.** Read buffer reused across `poll`; the shared
+  blocking write buffer advances successful partial writes
+  without shifting the queued suffix. rustls's record buffers
+  are reused per its own internal management. The
   `Vec<DistEvent>` returned by `poll` is fresh per call --
   the iterator-return shape is speculative ergonomics (see
   Out of scope).

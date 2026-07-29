@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::{Buf, BytesMut};
 use erly_erldist::{
     AtomCacheStats, Connection, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo,
     TrafficObserver,
@@ -168,7 +169,10 @@ pub struct BlockingDistState {
     /// Pre-allocated read buffer; reused across `poll` calls.
     pub(crate) read_buf: Vec<u8>,
     /// Write coalescing buffer; bytes queued for transmission.
-    pub(crate) write_buf: Vec<u8>,
+    ///
+    /// Successfully written prefixes advance without shifting the queued
+    /// suffix after each partial transport write.
+    pub(crate) write_buf: BytesMut,
     pub(crate) tick: TickConfig,
     /// Bumped after any successful flush of non-tick bytes (or after a tick).
     pub(crate) last_write_at: Instant,
@@ -236,7 +240,7 @@ impl BlockingDistState {
             peer_info,
             negotiated_flags,
             read_buf: vec![0u8; 4096],
-            write_buf: Vec::new(),
+            write_buf: BytesMut::new(),
             tick,
             last_write_at: now,
             last_read_at: now,
@@ -502,17 +506,17 @@ fn maybe_hexdump_send(bytes: &[u8]) {
 
 /// Write as much of `buf` as the transport accepts without blocking.
 ///
-/// Successfully written bytes are drained from `buf`. Returns `Ok(())` when
+/// Successfully written bytes are consumed from `buf`. Returns `Ok(())` when
 /// `buf` is empty, or the I/O error if the write fails.
 fn try_flush_write_buf<T: BlockingTransport>(
-    buf: &mut Vec<u8>,
+    buf: &mut BytesMut,
     transport: &mut T,
 ) -> io::Result<()> {
     while !buf.is_empty() {
         match transport.write(buf) {
             Ok(0) => break,
             Ok(n) => {
-                buf.drain(..n);
+                buf.advance(n);
             }
             Err(e) => return Err(e),
         }
@@ -1385,10 +1389,14 @@ pub fn close<T: BlockingTransport>(
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockingDistState, close, health_reply_term, poll, probe_identity, send_blocking};
+    use super::{
+        BlockingDistState, close, health_reply_term, poll, probe_identity, send_blocking,
+        try_flush_write_buf,
+    };
     use crate::clock::ClockSource;
     use crate::tick::TickConfig;
     use crate::transport::BlockingTransport;
+    use bytes::BytesMut;
     use erly_erldist::{Connection, DFlag, DFlags, DistEvent, DistMessage, PeerInfo};
     use erly_etf::Term;
     use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -1513,6 +1521,9 @@ mod tests {
         write_fail: bool,
         /// Whether `write` calls (try_flush) should timeout.
         write_timeout_all: bool,
+        /// When set, accept at most this many bytes before one timeout.
+        max_write_len: Option<usize>,
+        write_ready: bool,
         saved_write_timeout: Cell<Option<Duration>>,
         /// Pre-signaled pipe so select(2) immediately sees the socket as ready.
         fake_fd: FakeSocketFd,
@@ -1526,6 +1537,8 @@ mod tests {
                 written: RefCell::new(Vec::new()),
                 write_fail: false,
                 write_timeout_all: false,
+                max_write_len: None,
+                write_ready: true,
                 saved_write_timeout: Cell::new(None),
                 fake_fd: FakeSocketFd::new(),
             }
@@ -1541,8 +1554,17 @@ mod tests {
                 written: RefCell::new(Vec::new()),
                 write_fail: false,
                 write_timeout_all: false,
+                max_write_len: None,
+                write_ready: true,
                 saved_write_timeout: Cell::new(None),
                 fake_fd: FakeSocketFd::new(),
+            }
+        }
+
+        fn partial_writes(max_write_len: usize) -> Self {
+            Self {
+                max_write_len: Some(max_write_len),
+                ..Self::idle()
             }
         }
     }
@@ -1574,8 +1596,18 @@ mod tests {
             if self.write_timeout_all {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
-            self.written.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
+            if !self.write_ready {
+                self.write_ready = true;
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            let len = self
+                .max_write_len
+                .map_or(buf.len(), |limit| buf.len().min(limit));
+            if self.max_write_len.is_some() {
+                self.write_ready = false;
+            }
+            self.written.borrow_mut().extend_from_slice(&buf[..len]);
+            Ok(len)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -1633,6 +1665,32 @@ mod tests {
             NodeName::parse("local@127.0.0.1").expect("valid"),
             1,
         )
+    }
+
+    #[test]
+    fn repeated_partial_flushes_preserve_the_exact_unwritten_suffix() {
+        let payload = (0_u8..17).collect::<Vec<_>>();
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&payload);
+        let mut transport = ScriptedTransport::partial_writes(3);
+
+        let mut consumed = 0;
+        while !buf.is_empty() {
+            let result = try_flush_write_buf(&mut buf, &mut transport);
+            let flushed = (payload.len() - consumed).min(3);
+            consumed += flushed;
+            assert_eq!(&buf[..], &payload[consumed..]);
+            if buf.is_empty() {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.expect_err("partial flush pauses on timeout").kind(),
+                    io::ErrorKind::TimedOut
+                );
+            }
+        }
+
+        assert_eq!(&*transport.written.borrow(), &payload);
     }
 
     // -----------------------------------------------------------------------
