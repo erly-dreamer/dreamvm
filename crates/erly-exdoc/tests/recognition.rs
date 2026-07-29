@@ -158,3 +158,9 @@ fn probe_returns_false_for_unrecognised_only() {
 fn probe_returns_true_when_recognised_among_unrecognised() {
     assert!(probe("@behaviour GenServer\n@doc \"hello\""));
 }
+
+#[test]
+fn probe_rejects_candidate_spellings_in_comments_and_strings() {
+    assert!(!probe("# @doc \"comment\"\nvalue = :ok"));
+    assert!(!probe(r#"value = "@moduledoc in a string""#));
+}

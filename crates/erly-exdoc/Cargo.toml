@@ -18,3 +18,4 @@ description = "Scanner for ExDoc module attributes in Elixir source."
 [dependencies]
 erly-source = { path = "../erly-source", version = "0.1.0" }
 tree-sitter = { workspace = true }
+tree-sitter-elixir = { workspace = true }

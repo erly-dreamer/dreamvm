@@ -1507,6 +1507,7 @@ version = "0.1.0"
 dependencies = [
  "erly-source",
  "tree-sitter",
+ "tree-sitter-elixir",
 ]
 
 [[package]]

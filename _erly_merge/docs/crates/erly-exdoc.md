@@ -314,10 +314,14 @@ recovers from syntax errors; the scanner trusts that recovery.
 - **Workload.** Per-source-file. Typical sizes range from
   <100 lines (a small module) to several thousand lines
   (a generated module or large feature module).
-- **Budget.** Dominated by `erly-source`'s tree-sitter
-  parse, which is ~1ms for a ~1000-line Elixir file. The
-  exdoc walk itself is linear in the total named AST nodes
-  visited and adds negligible overhead.
+- **Budget.** `probe` first performs a zero-allocation byte scan;
+  files without both `@` and a recognised name skip parsing.
+  Candidate files build only a tree-sitter tree and stop walking
+  at the first match, without constructing the `erly-source`
+  green tree, diagnostics, or kind-string table. Full extraction
+  remains dominated by `erly-source` parsing, which is ~1ms for
+  a ~1000-line Elixir file. Both walks are linear in visited
+  named AST nodes.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that scans hundreds of source files per second.
 

@@ -44,10 +44,24 @@ pub fn extract_docs(source: &str) -> DocAttributes {
 /// Returns `true` if `source` contains at least one recognised ExDoc
 /// module-attribute call (`@doc`, `@moduledoc`, `@typedoc`, or `@spec`).
 ///
-/// Implemented as an early-return walk; does not allocate the full result.
+/// A byte prefilter rejects files without candidate spellings. Candidate
+/// files use a bare tree-sitter parse and early-return walk, avoiding the
+/// green tree, parse diagnostics, and kind-string storage built by
+/// [`extract_docs`].
 pub fn probe(source: &str) -> bool {
-    let parsed = parse(Language::Elixir, source);
-    probe_node(parsed.tree.root_node(), source)
+    if !has_probe_candidate(source) {
+        return false;
+    }
+
+    let mut parser = tree_sitter::Parser::new();
+    let language = tree_sitter_elixir::LANGUAGE.into();
+    parser
+        .set_language(&language)
+        .expect("tree-sitter-elixir language must load");
+    let Some(tree) = parser.parse(source, None) else {
+        return false;
+    };
+    probe_node(tree.root_node(), source)
 }
 
 // ---------------------------------------------------------------------------
@@ -72,6 +86,13 @@ fn walk_node(node: tree_sitter::Node<'_>, source: &str, out: &mut Vec<DocAttribu
 // ---------------------------------------------------------------------------
 // Internal walk -- probe (early exit)
 // ---------------------------------------------------------------------------
+
+fn has_probe_candidate(source: &str) -> bool {
+    source.as_bytes().contains(&b'@')
+        && ["doc", "moduledoc", "typedoc", "spec"]
+            .iter()
+            .any(|name| source.contains(name))
+}
 
 fn probe_node(node: tree_sitter::Node<'_>, source: &str) -> bool {
     if node.kind() == "unary_operator" && is_recognised_attribute(node, source) {
