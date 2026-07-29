@@ -3169,11 +3169,10 @@ fn projected_vm_args(
 ///
 /// ## Path resolution
 ///
-/// A relative `-args_file` path is resolved relative to the *parent file's
-/// directory* (the OTP behaviour: `erlexec.c::read_args_file` uses the cwd at
-/// the time `erl` is invoked, not the parent file's directory, but resolving
-/// relative to the parent is the safer and more useful choice for nested
-/// includes). An absolute path is used as-is.
+/// A relative `-args_file` path is resolved from the launcher's current
+/// working directory. OTP passes every nested filename directly to
+/// `read_args_file`, whose file open uses that process working directory.
+/// An absolute path is used as-is.
 fn read_vm_args(path: &Path) -> Result<erly_config::VmArgs, DaemonError> {
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     read_vm_args_recursive(path, &mut seen)
@@ -3204,7 +3203,6 @@ fn read_vm_args_recursive(
         .map_err(|e| DaemonError::usage(format!("{}: {e}", path.display())))?;
 
     // Splice in any nested -args_file directives at the point they appear.
-    let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut flags: Vec<VmFlag> = Vec::new();
 
     for flag in parsed.flags {
@@ -3217,12 +3215,7 @@ fn read_vm_args_recursive(
                     flag.line
                 ))
             })?;
-            // Resolve relative to the parent file's directory.
-            let nested_path: PathBuf = if Path::new(nested_path_str.as_str()).is_absolute() {
-                nested_path_str.into()
-            } else {
-                parent_dir.join(nested_path_str.as_str())
-            };
+            let nested_path = PathBuf::from(nested_path_str);
 
             let nested = read_vm_args_recursive(&nested_path, seen)?;
             flags.extend(nested.flags);
@@ -14002,6 +13995,28 @@ mod tests {
         // -name, -setcookie (from child), -mode -- in that order.
         assert_eq!(names, ["-name", "-setcookie", "-mode"]);
         assert_eq!(parsed.flags[1].args, vec!["child_cookie".to_string()]);
+    }
+
+    #[test]
+    fn args_file_relative_nested_path_uses_process_working_directory() {
+        let cwd = std::env::current_dir().expect("current directory");
+        let dir = tempfile::Builder::new()
+            .prefix("dreamvm-cli-args-cwd-")
+            .tempdir_in(&cwd)
+            .expect("tempdir in cwd");
+        let child = dir.path().join("child.args");
+        std::fs::write(&child, "-setcookie cwd_cookie\n").unwrap();
+        let nested_dir = dir.path().join("nested");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let root = nested_dir.join("root.args");
+        let relative_child = child.strip_prefix(&cwd).expect("child below cwd");
+        std::fs::write(&root, format!("-args_file {}\n", relative_child.display())).unwrap();
+
+        let parsed =
+            read_vm_args(&root).unwrap_or_else(|error| panic!("read failed: {}", error.message));
+        assert_eq!(parsed.flags.len(), 1);
+        assert_eq!(parsed.flags[0].name, "-setcookie");
+        assert_eq!(parsed.flags[0].args, ["cwd_cookie"]);
     }
 
     #[test]

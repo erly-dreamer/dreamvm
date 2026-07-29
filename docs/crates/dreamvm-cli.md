@@ -404,12 +404,13 @@ Before classifying flags, both the `erl` compatibility entry and `dreamvm erl`
 merge the documented erlexec sources in OTP order: `ERL_AFLAGS`, the explicit
 command line, `ERL_FLAGS`, then `ERL_ZFLAGS`. Source separators keep a trailing
 flag from borrowing a value from the next source. `-args_file` works in any
-source, including nested files, and every source's `-extra` tail joins the final
-plain-argument list in encounter order. Only an explicit command-line `-S` is
-terminal; the same token in an environment source or args file remains an init
-flag because erlexec places a separator after it. Known unsupported options in
-an environment source go through the same loud compatibility check as
-command-line options.
+source, including nested files. Relative include names use the launcher process
+working directory, including when they appear in a nested file. Every source's
+`-extra` tail joins the final plain-argument list in encounter order. Only an
+explicit command-line `-S` is terminal; the same token in an environment source
+or args file remains an init flag because erlexec places a separator after it.
+Known unsupported options in an environment source go through the same loud
+compatibility check as command-line options.
 `-connect_all false` remains an init argument. OTP's `global:init/1` consumes
 that argument, writes `kernel.connect_all = false`, and disables its automatic
 full-mesh connection policy.
