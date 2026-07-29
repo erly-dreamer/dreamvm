@@ -615,7 +615,7 @@ maintainer action, never an agent one.
   line 1014-1016 confirms the wire reality:
   `flgsp[ERTS_DIST_HDR_ATOM_CACHE_FLAG_BYTE_IX(no_atoms)]` is the
   LongAtoms byte, where `BYTE_IX(N) = N >> 1`.
-- **Mitigation:** `crates/erly-erldist/src/atom_cache.rs::encode_dist_header`
+- **Mitigation:** `crates/erly-erldist/src/atom_cache.rs::encode_dist_header_into`
   and `decode_dist_header` document the flag-nibble layout inline
   and place LongAtoms at the post-ref nibble position; PM-level
   source-reading at commit message time is the safety net that

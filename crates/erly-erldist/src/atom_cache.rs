@@ -375,21 +375,11 @@ impl std::error::Error for AtomCacheError {}
 // Wire-format encoder / decoder helpers
 // ---------------------------------------------------------------------------
 
-/// Output of [`encode_dist_header`]: the header bytes plus a mapping from
-/// per-message internal reference index to cache slot for body encoding.
-pub struct EncodedHeader {
-    /// The raw distribution header bytes (including the `'D'` tag byte and
-    /// everything through the last flag nibble byte and all per-ref entries).
-    pub bytes: Vec<u8>,
-    /// Per-message atom translation table: `attab[tix]` is the `Atom` whose
-    /// body occurrences should be replaced with `ATOM_CACHE_REF tix`.
-    pub attab: Vec<Atom>,
-}
-
 /// Build a distribution header for `atoms`, updating the outbound cache in
 /// `cache`.
 ///
-/// Returns the header bytes and the per-message attab (tix -> Atom).
+/// Appends the header bytes to `out` and returns the per-message attab
+/// (tix -> Atom).
 ///
 /// `atoms` must contain at most `MAX_ENTRIES_PER_MSG` (255) distinct entries;
 /// duplicates in the slice are silently deduplicated (same atom appearing twice
@@ -408,7 +398,11 @@ pub struct EncodedHeader {
 /// atom's slot in a per-message `cix[]` array using the per-slot `iix` field
 /// as a claimed sentinel; the second atom hitting the same slot finds `iix >= 0`
 /// and is silently skipped.
-pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHeader {
+pub fn encode_dist_header_into(
+    atoms: Vec<Atom>,
+    cache: &mut AtomCache,
+    out: &mut Vec<u8>,
+) -> Vec<Atom> {
     // Deduplicate while preserving the first-seen order.  OTP assigns tix by
     // insertion order, so we must be deterministic.
     let mut seen: std::collections::HashSet<Atom> = std::collections::HashSet::new();
@@ -469,6 +463,14 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
     }
 
     let n = entries.len() as u8; // 0..=255; may be less than ordered.len()
+    let flag_bytes = if n == 0 { 0 } else { (n as usize / 2) + 1 };
+    let ref_data_len = entries
+        .iter()
+        .map(|(_, is_new, atom)| {
+            1 + usize::from(*is_new) * ((if long_atoms { 2 } else { 1 }) + atom.as_bytes().len())
+        })
+        .sum::<usize>();
+    out.reserve(3 + flag_bytes + ref_data_len);
 
     // Assemble the full header:
     //   [0] VERSION_MAGIC (131)
@@ -476,23 +478,22 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
     //   [2] N (number of refs)
     //   [3..3+flag_bytes] flag bytes (omitted when N = 0)
     //   per-ref data (omitted when N = 0)
-    let mut header = Vec::new();
-    header.push(131u8); // VERSION_MAGIC
-    header.push(b'D'); // DIST_HEADER
-    header.push(n);
+    out.push(131u8); // VERSION_MAGIC
+    out.push(b'D'); // DIST_HEADER
+    out.push(n);
 
     if n > 0 {
         // Flag-byte field size: floor(N/2) + 1 bytes per OTP's macro:
         //   ERTS_DIST_HDR_ATOM_CACHE_FLAG_BYTES(N) = ((N >> 1) & 0x7fffffff) + 1
-        let flag_bytes = (n as usize / 2) + 1;
-
-        // Build the flag-byte buffer.
+        //
+        // Build the flag bytes on the stack. The entry cap bounds this to
+        // 128 bytes, so the per-message header needs no flags allocation.
         // Nibble for ref i lives at byte floor(i/2):
         //   low nibble (i even, bit_shift = 0) or high nibble (i odd, bit_shift = 4).
         //   nibble = NewCacheEntryFlag (bit 3) | upper_3_bits_of_cix (bits 0-2).
         // LongAtoms nibble lives at position N (the nibble immediately after the
         // last atom nibble), bit 0 of that nibble.
-        let mut flags: Vec<u8> = vec![0u8; flag_bytes];
+        let mut flags = [0u8; (MAX_ENTRIES_PER_MSG / 2) + 1];
         for (tix, (cix, is_new, _atom)) in entries.iter().enumerate() {
             let mut nibble: u8 = (cix >> 8) as u8 & 0x07;
             if *is_new {
@@ -508,27 +509,25 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
             flags[long_byte_idx] |= 0x01 << long_bit_shift;
         }
 
-        // Build per-ref entries.  For each ref in order:
+        out.extend_from_slice(&flags[..flag_bytes]);
+
+        // Append per-ref entries. For each ref in order:
         //   InternalSegmentIndex (u8) = low 8 bits of cix
         //   [if new] AtomLength (u8 or u16 BE)
         //   [if new] AtomText (UTF-8 bytes)
-        let mut ref_data: Vec<u8> = Vec::new();
         for (cix, is_new, atom) in &entries {
-            ref_data.push((cix & 0xFF) as u8); // InternalSegmentIndex
+            out.push((cix & 0xFF) as u8); // InternalSegmentIndex
             if *is_new {
                 let text = atom.as_bytes();
                 if long_atoms {
                     let len = text.len() as u16;
-                    ref_data.extend_from_slice(&len.to_be_bytes());
+                    out.extend_from_slice(&len.to_be_bytes());
                 } else {
-                    ref_data.push(text.len() as u8);
+                    out.push(text.len() as u8);
                 }
-                ref_data.extend_from_slice(text);
+                out.extend_from_slice(text);
             }
         }
-
-        header.extend_from_slice(&flags);
-        header.extend_from_slice(&ref_data);
 
         // Commit new entries to the outbound cache.
         for (cix, is_new, atom) in &entries {
@@ -538,10 +537,7 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
         }
     }
 
-    EncodedHeader {
-        bytes: header,
-        attab,
-    }
+    attab
 }
 
 /// Cursor over the wire bytes of a distribution header.  Every short read
@@ -935,21 +931,10 @@ fn push_unique_atom(out: &mut Vec<Atom>, atom: &Atom) {
 // Replace atoms in an encoded term body with ATOM_CACHE_REF bytes
 // ---------------------------------------------------------------------------
 
-/// Encode a term tree, substituting atoms that appear in `attab` with
-/// `ATOM_CACHE_REF` (tag 82, single payload byte = tix).
-///
-/// `attab[tix]` is the atom at internal reference index `tix`.
-///
-/// Terms not containing any atoms from `attab` are encoded normally via
-/// `erly_etf::encode_term`.
-pub fn encode_term_with_refs(term: &erly_etf::Term, attab: &[Atom]) -> Vec<u8> {
-    let mut out = Vec::new();
-    CacheRefEncoder {
-        out: &mut out,
-        attab,
-    }
-    .write_term(term);
-    out
+/// Append a term to `out`, substituting atoms present in `attab` with
+/// `ATOM_CACHE_REF` bytes.
+pub fn encode_term_with_refs_into(term: &erly_etf::Term, attab: &[Atom], out: &mut Vec<u8>) {
+    CacheRefEncoder { out, attab }.write_term(term);
 }
 
 struct CacheRefEncoder<'a> {
@@ -1307,6 +1292,51 @@ mod tests {
     use super::*;
     use erly_etf::{Export, NewFun, Term};
     use erly_symbols::{Atom, Pid, Port, Ref};
+
+    struct EncodedHeader {
+        bytes: Vec<u8>,
+        attab: Vec<Atom>,
+    }
+
+    fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHeader {
+        let mut bytes = Vec::new();
+        let attab = encode_dist_header_into(atoms, cache, &mut bytes);
+        EncodedHeader { bytes, attab }
+    }
+
+    fn encode_term_with_refs(term: &Term, attab: &[Atom]) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_term_with_refs_into(term, attab, &mut out);
+        out
+    }
+
+    #[test]
+    fn header_encoder_appends_without_touching_existing_frame_prefix() {
+        let atoms = vec![Atom::from_utf8(b"hello").expect("valid atom")];
+        let mut expected_cache = AtomCache::default();
+        let expected = encode_dist_header(atoms.clone(), &mut expected_cache);
+
+        let mut actual_cache = AtomCache::default();
+        let mut out = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        let attab = encode_dist_header_into(atoms, &mut actual_cache, &mut out);
+
+        assert_eq!(&out[..4], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(&out[4..], expected.bytes);
+        assert_eq!(attab, expected.attab);
+    }
+
+    #[test]
+    fn cache_ref_encoder_appends_without_touching_existing_frame_bytes() {
+        let atom = Atom::from_utf8(b"cached").expect("valid atom");
+        let term = Term::Tuple(vec![Term::Atom(atom.clone()), Term::SmallInteger(7)]);
+        let expected = encode_term_with_refs(&term, std::slice::from_ref(&atom));
+
+        let mut out = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        encode_term_with_refs_into(&term, std::slice::from_ref(&atom), &mut out);
+
+        assert_eq!(&out[..4], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(&out[4..], expected);
+    }
 
     /// OTP's `insert_acache_map` (external.c:283-295) only inserts an atom when
     /// the target slot is empty (`cache[ix].iix < 0`).  When the slot is already
@@ -1710,6 +1740,11 @@ mod tests {
         expected.extend_from_slice(&8u32.to_be_bytes());
         expected.extend_from_slice(&[82, 4, 82, 5]);
         assert_eq!(encoded, expected);
+
+        let mut prefixed = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        encode_term_with_refs_into(&outer, &attab, &mut prefixed);
+        assert_eq!(&prefixed[..4], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(&prefixed[4..], encoded);
 
         let outer_size = u32::from_be_bytes(encoded[1..5].try_into().unwrap());
         let inner_tag = encoded[1..]

@@ -1370,8 +1370,13 @@ crate does.
   single internal buffer. Complete frame bodies borrow from that
   buffer, and a batch of frames advances a cursor before compacting
   any unread suffix once, rather than allocating and shifting the
-  accumulator per frame. Per-message allocation is bounded by the
-  `Term` allocations `erly-etf` does at decode. We
+  accumulator per frame. `Connection::send` appends the length
+  prefix, distribution header, control term, and payload directly
+  into the returned wire buffer; fragmented messages use one
+  concatenated output buffer rather than a temporary vector per
+  fragment. Encoder traversal and atom-cache tables remain bounded
+  scratch allocations. Per-message decode allocation is bounded by
+  the `Term` allocations `erly-etf` does. We
   do *not* allocate a `Vec<DistEvent>` per call when only a
   single event surfaces -- the return shape is `Vec<DistEvent>`
   for ergonomic parity with `erly-epmd`'s decoder, and an

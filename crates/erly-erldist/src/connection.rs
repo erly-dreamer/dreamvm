@@ -7,14 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use erly_etf::{
-    Term, decode_term, decode_term_resolving_cache_refs, describe_term, encode_with_prefix,
-};
+use erly_etf::{Term, decode_term, decode_term_resolving_cache_refs, describe_term, encode_term};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::atom_cache::{
-    AtomCache, AtomCacheStats, collect_atoms, decode_dist_header, encode_dist_header,
-    encode_term_with_refs,
+    AtomCache, AtomCacheStats, collect_atoms, decode_dist_header, encode_dist_header_into,
+    encode_term_with_refs_into,
 };
 use crate::message::{AltactTarget, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind, TrafficObserver};
@@ -701,7 +699,7 @@ impl Connection {
             });
         }
 
-        let frames = if let Some(ref mut cache) = self.atom_cache {
+        let out = if let Some(ref mut cache) = self.atom_cache {
             // Atom-cache path: collect atoms from control + payload, build
             // the distribution header, encode the body with ATOM_CACHE_REF.
 
@@ -711,23 +709,19 @@ impl Connection {
                 collect_atoms(p, &mut atoms);
             }
 
-            // encode_dist_header may deduplicate and cap at 255 entries.
-            let header_out = encode_dist_header(atoms, cache);
-            let attab = &header_out.attab;
+            // Reserve the frame-length prefix and append the distribution
+            // header plus both terms into the same output allocation.
+            // encode_dist_header_into may deduplicate and cap at 255 entries.
+            let mut out = vec![0; 4];
+            let attab = encode_dist_header_into(atoms, cache, &mut out);
 
-            // Encode body: control term with ATOM_CACHE_REF substitutions.
+            // Encode body with ATOM_CACHE_REF substitutions.
             // Per OTP external.c:500 the wire format is:
             //   VERSION_MAGIC, DIST_HEADER, ..., CtrlTerm [, MsgTerm]
             // The CtrlTerm and MsgTerm are NOT preceded by a VERSION_MAGIC byte.
-            let ctrl_bytes = encode_term_with_refs(&control_tuple, attab);
-            let payload_bytes: Option<Vec<u8>> =
-                payload.as_ref().map(|p| encode_term_with_refs(p, attab));
-
-            // Assemble: header_bytes ++ ctrl_bytes ++ payload_bytes
-            let mut body = header_out.bytes;
-            body.extend_from_slice(&ctrl_bytes);
-            if let Some(ref pb) = payload_bytes {
-                body.extend_from_slice(pb);
+            encode_term_with_refs_into(&control_tuple, &attab, &mut out);
+            if let Some(ref payload) = payload {
+                encode_term_with_refs_into(payload, &attab, &mut out);
             }
 
             // Fragment if negotiated and body exceeds the threshold.
@@ -736,15 +730,14 @@ impl Connection {
             // the control tuple MUST both fit in the first fragment. Our 64 KiB
             // fragment size is large enough that this is always satisfied for
             // realistic control tuples (which are at most a few hundred bytes).
-            if self.negotiated_flags.contains(DFlag::Fragments) && body.len() > FRAGMENT_SIZE {
-                self.encode_fragmented(body)?
+            let body_len = out.len() - 4;
+            if self.negotiated_flags.contains(DFlag::Fragments) && body_len > FRAGMENT_SIZE {
+                self.encode_fragmented(&out[4..])?
             } else {
-                let len = u32::try_from(body.len())
-                    .map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
-                let mut frame = Vec::with_capacity(4 + body.len());
-                frame.extend_from_slice(&len.to_be_bytes());
-                frame.extend_from_slice(&body);
-                vec![frame]
+                let len = u32::try_from(body_len)
+                    .map_err(|_| DistError::FrameTooLarge { len: body_len })?;
+                out[..4].copy_from_slice(&len.to_be_bytes());
+                out
             }
         } else {
             // Pass-through path: no atom cache.
@@ -755,31 +748,21 @@ impl Connection {
             // fragments are negotiated. The decoder side (`feed_bytes`) accepts
             // both shapes for forward-compat; the encoder always emits `'p'`
             // on the no-cache path.
-            let control_bytes = encode_with_prefix(&control_tuple);
-            let payload_bytes: Option<Vec<u8>> = payload.map(|p| encode_with_prefix(&p));
-
-            let body_capacity =
-                1 + control_bytes.len() + payload_bytes.as_ref().map_or(0, Vec::len);
-            let mut body = Vec::with_capacity(body_capacity);
-            body.push(TAG_PASSTHROUGH);
-            body.extend_from_slice(&control_bytes);
-            if let Some(ref pb) = payload_bytes {
-                body.extend_from_slice(pb);
+            let mut out = vec![0; 4];
+            out.push(TAG_PASSTHROUGH);
+            out.push(ETF_VERSION);
+            encode_term(&control_tuple, &mut out);
+            if let Some(ref payload) = payload {
+                out.push(ETF_VERSION);
+                encode_term(payload, &mut out);
             }
 
-            let len = u32::try_from(body.len())
-                .map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
-            let mut frame = Vec::with_capacity(4 + body.len());
-            frame.extend_from_slice(&len.to_be_bytes());
-            frame.extend_from_slice(&body);
-            vec![frame]
+            let body_len = out.len() - 4;
+            let len =
+                u32::try_from(body_len).map_err(|_| DistError::FrameTooLarge { len: body_len })?;
+            out[..4].copy_from_slice(&len.to_be_bytes());
+            out
         };
-
-        // Concatenate all frames into one output buffer.
-        let mut out = Vec::new();
-        for f in &frames {
-            out.extend_from_slice(f);
-        }
 
         if let (Some(obs), Some(m)) = (self.observer.as_ref(), observed_msg.as_ref()) {
             obs.on_outbound(&out, m);
@@ -788,10 +771,11 @@ impl Connection {
     }
 
     /// Split `body` (assembled atom-cache-path distribution frame body, without
-    /// the 4-byte length prefix) into length-prefixed fragment frames.
+    /// the 4-byte length prefix) into one buffer of concatenated
+    /// length-prefixed fragment frames.
     ///
     /// `body` arrives prefixed with the non-fragmented distribution-header tag
-    /// from `encode_dist_header`: `[VERSION_MAGIC(131), DIST_HEADER('D'=68),
+    /// from `encode_dist_header_into`: `[VERSION_MAGIC(131), DIST_HEADER('D'=68),
     /// NumberOfAtomCacheRefs, ...]`. In OTP's fragmented framing the START
     /// fragment's `DIST_FRAG_HEADER('E')` tag *replaces* both the `VERSION_MAGIC`
     /// and the `DIST_HEADER('D')` tag -- the `'E'` and `'D'` branches are
@@ -825,15 +809,14 @@ impl Connection {
     /// the dist-header tag) and `external.c:465-479`
     /// (`erts_encode_ext_dist_header_fragment` -- the continuation header).
     /// Header size: `dist.h:211 ERTS_DIST_FRAGMENT_HEADER_SIZE (1+1+8+8)`.
-    fn encode_fragmented(&mut self, body: Vec<u8>) -> Result<Vec<Vec<u8>>, DistError> {
+    fn encode_fragmented(&mut self, body: &[u8]) -> Result<Vec<u8>, DistError> {
         // VERSION_MAGIC(1) + tag(1) + seq_id(8) + frag_id(8) = 18 bytes overhead
         // per fragment (dist.h:211 ERTS_DIST_FRAGMENT_HEADER_SIZE).
         const FRAG_HDR_OVERHEAD: usize = 18;
 
         // Strip the non-fragmented `[VERSION_MAGIC, DIST_HEADER]` prefix: the
         // FRAG_HEADER tag carries the version magic and replaces the dist-header
-        // tag (external.c:456-460). What remains -- the atom-cache header
-        // onward -- is what each fragment frame carries as its payload.
+        // tag (external.c:456-460).
         debug_assert!(
             body.len() >= 2 && body[0] == ETF_VERSION && body[1] == TAG_DIST_HEADER,
             "encode_fragmented expects an atom-cache-path body prefixed with \
@@ -852,7 +835,12 @@ impl Connection {
         let n_frags_u64 =
             u64::try_from(n_frags).map_err(|_| DistError::FrameTooLarge { len: payload.len() })?;
 
-        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(n_frags);
+        let frame_overhead = 4 + FRAG_HDR_OVERHEAD;
+        let output_len = n_frags
+            .checked_mul(frame_overhead)
+            .and_then(|overhead| payload.len().checked_add(overhead))
+            .ok_or(DistError::FrameTooLarge { len: payload.len() })?;
+        let mut out = Vec::with_capacity(output_len);
 
         for (idx, chunk) in payload.chunks(FRAGMENT_SIZE).enumerate() {
             let is_first = idx == 0;
@@ -867,17 +855,15 @@ impl Connection {
             let len = u32::try_from(frag_body_len)
                 .map_err(|_| DistError::FrameTooLarge { len: frag_body_len })?;
 
-            let mut frame = Vec::with_capacity(4 + frag_body_len);
-            frame.extend_from_slice(&len.to_be_bytes());
-            frame.push(ETF_VERSION);
-            frame.push(tag);
-            frame.extend_from_slice(&seq_id.to_be_bytes());
-            frame.extend_from_slice(&frag_id.to_be_bytes());
-            frame.extend_from_slice(chunk);
-            frames.push(frame);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.push(ETF_VERSION);
+            out.push(tag);
+            out.extend_from_slice(&seq_id.to_be_bytes());
+            out.extend_from_slice(&frag_id.to_be_bytes());
+            out.extend_from_slice(chunk);
         }
 
-        Ok(frames)
+        Ok(out)
     }
 
     /// Decode a fully-reassembled fragmented message body.
