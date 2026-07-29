@@ -588,6 +588,9 @@ adversarial-input expectations.
   work each; live callers serialize many calls per session
   but the BIF round-trip dominates total cost.
 - **Budget.** "Don't be embarrassing." No bench earned.
+  Decoders consume owned replies and drain tuple/list containers
+  so arbitrary `Term` payloads move into typed results and errors
+  without deep-cloning their trees.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger
   is a workload that issues thousands of application-runtime
   queries per second.
@@ -598,7 +601,7 @@ adversarial-input expectations.
   reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
   Sans-io; no `Adapter`, no `AppRuntimeClient`.
-- **Unit tests of encoders** (`tests/encoding.rs`, 55 tests): call
+- **Unit tests of encoders** (`tests/encoding.rs`, 56 tests): call
   `encode_*_call` and assert the `(module, function, args)`
   shape directly, including the mutation encoders' `RestartType`
   / `StartMode` / `AppsArg` bare-atom-vs-list / `SetEnvOpts`
@@ -619,7 +622,7 @@ adversarial-input expectations.
   (Some(Atom) and None / undefined paths), and
   `parse_ensure_all_started_reply` (arbitrary `Vec<Atom>` Started
   list).
-- **Inline decoder tests** (`src/decoding.rs`, 26 tests): per-`parse_*_reply`
+- **Inline decoder tests** (`src/decoding.rs`, 34 tests): per-`parse_*_reply`
   function unit cases, including the `None`-from-`undefined` return path,
   the `Option<Option<T>>` shape for `mod_callback` / `start_phases`, and
   the mutation decoders' ok / `MutationFailed` / `EnsureAllStartedFailed` /

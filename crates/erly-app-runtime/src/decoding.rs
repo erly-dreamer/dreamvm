@@ -22,6 +22,36 @@ use crate::types::{
     AppKeys, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback, StartPhase,
 };
 
+fn take_tuple_fields(term: &mut Term) -> Vec<Term> {
+    let Term::Tuple(fields) = term else {
+        unreachable!("term shape was validated as a tuple");
+    };
+    std::mem::take(fields)
+}
+
+fn take_list_elements(term: &mut Term) -> Vec<Term> {
+    match term {
+        Term::Nil => Vec::new(),
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => unreachable!("term shape was validated as a proper list"),
+    }
+}
+
+fn reject_badrpc(mut term: Term, call: &'static str) -> Result<Term, AppRuntimeError> {
+    if is_badrpc(&term).is_none() {
+        return Ok(term);
+    }
+
+    let mut fields = take_tuple_fields(&mut term);
+    let reason = fields
+        .pop()
+        .expect("is_badrpc accepted a tuple without a reason");
+    Err(AppRuntimeError::BadRpc {
+        call,
+        reason: Box::new(reason),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // which_applications
 // ---------------------------------------------------------------------------
@@ -41,12 +71,7 @@ pub fn parse_which_applications_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Vec<ApplicationEntry>, AppRuntimeError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(AppRuntimeError::BadRpc {
-            call,
-            reason: Box::new(reason.clone()),
-        });
-    }
+    let term = reject_badrpc(term, call)?;
     let map_err = |got| AppRuntimeError::DecodeKey {
         call,
         key: ErrorKey::WhichApplications,
@@ -107,23 +132,21 @@ pub fn parse_get_all_env_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Vec<(Atom, Term)>, AppRuntimeError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(AppRuntimeError::BadRpc {
-            call,
-            reason: Box::new(reason.clone()),
-        });
-    }
+    let mut term = reject_badrpc(term, call)?;
     let map_err = |got| AppRuntimeError::DecodeKey {
         call,
         key: ErrorKey::GetAllEnv,
         got,
     };
-    let elems = expect_list_ref(&term).map_err(map_err)?;
+    expect_list_ref(&term).map_err(map_err)?;
+    let elems = take_list_elements(&mut term);
     let mut pairs = Vec::with_capacity(elems.len());
-    for e in elems {
-        let tup = expect_tuple_ref(e, 2).map_err(map_err)?;
-        let key = expect_atom(&tup[0]).map_err(map_err)?;
-        let val = tup[1].clone();
+    for mut e in elems {
+        expect_tuple_ref(&e, 2).map_err(map_err)?;
+        let mut tup = take_tuple_fields(&mut e);
+        let val = tup.pop().expect("validated tuple/2 has a value");
+        let key_term = tup.pop().expect("validated tuple/2 has a key");
+        let key = expect_atom(&key_term).map_err(map_err)?;
         pairs.push((key, val));
     }
     Ok(pairs)
@@ -151,67 +174,49 @@ pub fn parse_get_all_key_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Option<AppKeys>, AppRuntimeError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(AppRuntimeError::BadRpc {
-            call,
-            reason: Box::new(reason.clone()),
-        });
-    }
-    match &term {
-        Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
-        _ => {}
+    let mut term = reject_badrpc(term, call)?;
+    if matches!(&term, Term::Atom(a) if a.as_str() == "undefined") {
+        return Ok(None);
     }
     // Expect {ok, [{Key, Val}, ...]}
-    let tup = match &term {
-        Term::Tuple(t) if t.len() == 2 => t,
-        other => {
-            return Err(AppRuntimeError::DecodeKey {
-                call,
-                key: ErrorKey::GetAllKeyShape,
-                got: describe_term(other),
-            });
-        }
-    };
-    match &tup[0] {
-        Term::Atom(a) if a.as_str() == "ok" => {}
-        other => {
-            return Err(AppRuntimeError::DecodeKey {
-                call,
-                key: ErrorKey::GetAllKeyShape,
-                got: describe_term(other),
-            });
-        }
+    expect_tuple_ref(&term, 2).map_err(|got| AppRuntimeError::DecodeKey {
+        call,
+        key: ErrorKey::GetAllKeyShape,
+        got,
+    })?;
+    let mut tup = take_tuple_fields(&mut term);
+    let kv_term = tup.pop().expect("validated tuple/2 has a value");
+    let tag = tup.pop().expect("validated tuple/2 has a tag");
+    if !matches!(&tag, Term::Atom(a) if a.as_str() == "ok") {
+        return Err(AppRuntimeError::DecodeKey {
+            call,
+            key: ErrorKey::GetAllKeyShape,
+            got: describe_term(&tag),
+        });
     }
     // Now tup[1] should be the key-value list.
-    let kv_list = match &tup[1] {
-        Term::List { elements, .. } => elements.as_slice(),
-        Term::Nil => &[],
-        other => {
-            return Err(AppRuntimeError::DecodeKey {
-                call,
-                key: ErrorKey::GetAllKeyShape,
-                got: describe_term(other),
-            });
-        }
-    };
+    let mut kv_term = kv_term;
+    expect_list_ref(&kv_term).map_err(|got| AppRuntimeError::DecodeKey {
+        call,
+        key: ErrorKey::GetAllKeyShape,
+        got,
+    })?;
+    let kv_list = take_list_elements(&mut kv_term);
     let mut keys = AppKeys::default();
-    for entry in kv_list {
-        let pair = expect_tuple_ref(entry, 2).map_err(|got| AppRuntimeError::DecodeKey {
+    for mut entry in kv_list {
+        expect_tuple_ref(&entry, 2).map_err(|got| AppRuntimeError::DecodeKey {
             call,
             key: ErrorKey::GetAllKeyShape,
             got,
         })?;
-        let key_atom = match &pair[0] {
-            Term::Atom(a) => a.clone(),
-            other => {
-                return Err(AppRuntimeError::DecodeKey {
-                    call,
-                    key: ErrorKey::GetAllKeyShape,
-                    got: describe_term(other),
-                });
-            }
-        };
-        let val = pair[1].clone();
+        let mut pair = take_tuple_fields(&mut entry);
+        let val = pair.pop().expect("validated tuple/2 has a value");
+        let key_term = pair.pop().expect("validated tuple/2 has a key");
+        let key_atom = expect_atom(&key_term).map_err(|got| AppRuntimeError::DecodeKey {
+            call,
+            key: ErrorKey::GetAllKeyShape,
+            got,
+        })?;
         match key_atom.as_str() {
             "description" => {
                 let s = decode_string(&val).map_err(|got| AppRuntimeError::DecodeKey {
@@ -239,7 +244,7 @@ pub fn parse_get_all_key_reply(
             }
             "modules" => {
                 let atoms =
-                    decode_atom_list(&val, ErrorKey::GetAllKey(ApplicationKey::Modules), call)?;
+                    decode_atom_list(val, ErrorKey::GetAllKey(ApplicationKey::Modules), call)?;
                 keys.modules = Some(atoms);
             }
             "maxP" => {
@@ -260,12 +265,12 @@ pub fn parse_get_all_key_reply(
             }
             "registered" => {
                 let atoms =
-                    decode_atom_list(&val, ErrorKey::GetAllKey(ApplicationKey::Registered), call)?;
+                    decode_atom_list(val, ErrorKey::GetAllKey(ApplicationKey::Registered), call)?;
                 keys.registered = Some(atoms);
             }
             "included_applications" => {
                 let atoms = decode_atom_list(
-                    &val,
+                    val,
                     ErrorKey::GetAllKey(ApplicationKey::IncludedApplications),
                     call,
                 )?;
@@ -273,32 +278,29 @@ pub fn parse_get_all_key_reply(
             }
             "optional_applications" => {
                 let atoms = decode_atom_list(
-                    &val,
+                    val,
                     ErrorKey::GetAllKey(ApplicationKey::OptionalApplications),
                     call,
                 )?;
                 keys.optional_applications = Some(atoms);
             }
             "applications" => {
-                let atoms = decode_atom_list(
-                    &val,
-                    ErrorKey::GetAllKey(ApplicationKey::Applications),
-                    call,
-                )?;
+                let atoms =
+                    decode_atom_list(val, ErrorKey::GetAllKey(ApplicationKey::Applications), call)?;
                 keys.applications = Some(atoms);
             }
             "env" => {
                 let pairs =
-                    decode_env_proplist(&val, ErrorKey::GetAllKey(ApplicationKey::Env), call)?;
+                    decode_env_proplist(val, ErrorKey::GetAllKey(ApplicationKey::Env), call)?;
                 keys.env = Some(pairs);
             }
             "mod" => {
-                let cb = decode_mod_callback(&val, ErrorKey::GetAllKey(ApplicationKey::Mod), call)?;
+                let cb = decode_mod_callback(val, ErrorKey::GetAllKey(ApplicationKey::Mod), call)?;
                 keys.mod_callback = Some(cb);
             }
             "start_phases" => {
                 let sp = decode_start_phases(
-                    &val,
+                    val,
                     ErrorKey::GetAllKey(ApplicationKey::StartPhases),
                     call,
                 )?;
@@ -333,36 +335,29 @@ pub fn parse_get_application_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Option<Atom>, AppRuntimeError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(AppRuntimeError::BadRpc {
-            call,
-            reason: Box::new(reason.clone()),
-        });
+    let mut term = reject_badrpc(term, call)?;
+    if matches!(&term, Term::Atom(a) if a.as_str() == "undefined") {
+        return Ok(None);
     }
-    match &term {
-        Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
-        _ => {}
-    }
-    match &term {
-        Term::Tuple(t) if t.len() == 2 => {
-            if !matches!(&t[0], Term::Atom(a) if a.as_str() == "ok") {
-                return Err(AppRuntimeError::UnexpectedReply {
-                    call,
-                    term: Box::new(term),
-                });
-            }
-            match &t[1] {
-                Term::Atom(a) => Ok(Some(a.clone())),
-                other => Err(AppRuntimeError::DecodeKey {
-                    call,
-                    key: ErrorKey::GetApplication,
-                    got: describe_term(other),
-                }),
-            }
-        }
-        _ => Err(AppRuntimeError::UnexpectedReply {
+    if !matches!(
+        &term,
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(a) if a.as_str() == "ok")
+    ) {
+        return Err(AppRuntimeError::UnexpectedReply {
             call,
             term: Box::new(term),
+        });
+    }
+    let mut fields = take_tuple_fields(&mut term);
+    let value = fields.pop().expect("validated tuple/2 has a value");
+    match expect_atom(&value) {
+        Ok(atom) => Ok(Some(atom)),
+        Err(got) => Err(AppRuntimeError::DecodeKey {
+            call,
+            key: ErrorKey::GetApplication,
+            got,
         }),
     }
 }
@@ -388,34 +383,24 @@ pub fn parse_get_key_reply(
     key: ApplicationKey,
     call: &'static str,
 ) -> Result<Option<ApplicationKeyValue>, AppRuntimeError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(AppRuntimeError::BadRpc {
-            call,
-            reason: Box::new(reason.clone()),
-        });
-    }
-    match &term {
-        Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
-        _ => {}
+    let mut term = reject_badrpc(term, call)?;
+    if matches!(&term, Term::Atom(a) if a.as_str() == "undefined") {
+        return Ok(None);
     }
     // Expect {ok, Value}
-    let inner = match &term {
-        Term::Tuple(t) if t.len() == 2 => {
-            if !matches!(&t[0], Term::Atom(a) if a.as_str() == "ok") {
-                return Err(AppRuntimeError::UnexpectedReply {
-                    call,
-                    term: Box::new(term),
-                });
-            }
-            t[1].clone()
-        }
-        _ => {
-            return Err(AppRuntimeError::UnexpectedReply {
-                call,
-                term: Box::new(term),
-            });
-        }
-    };
+    if !matches!(
+        &term,
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(a) if a.as_str() == "ok")
+    ) {
+        return Err(AppRuntimeError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        });
+    }
+    let mut fields = take_tuple_fields(&mut term);
+    let inner = fields.pop().expect("validated tuple/2 has a value");
     let val = decode_key_value(inner, key, call)?;
     Ok(Some(val))
 }
@@ -438,29 +423,26 @@ pub fn parse_get_key_reply(
 /// Shared by `load/1`, `unload/1`, `start/1,2`, `stop/1`,
 /// `ensure_started/1,2`, `permit/2`.
 pub fn parse_mutation_reply(term: Term, call: &'static str) -> Result<(), AppRuntimeError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(AppRuntimeError::BadRpc {
+    let mut term = reject_badrpc(term, call)?;
+    if matches!(&term, Term::Atom(a) if a.as_str() == "ok") {
+        return Ok(());
+    }
+    if matches!(
+        &term,
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(a) if a.as_str() == "error")
+    ) {
+        let mut fields = take_tuple_fields(&mut term);
+        return Err(AppRuntimeError::MutationFailed {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(fields.pop().expect("validated tuple/2 has a reason")),
         });
     }
-    match &term {
-        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "error" => Err(AppRuntimeError::MutationFailed {
-                call,
-                reason: Box::new(fields[1].clone()),
-            }),
-            _ => Err(AppRuntimeError::UnexpectedReply {
-                call,
-                term: Box::new(term.clone()),
-            }),
-        },
-        _ => Err(AppRuntimeError::UnexpectedReply {
-            call,
-            term: Box::new(term.clone()),
-        }),
-    }
+    Err(AppRuntimeError::UnexpectedReply {
+        call,
+        term: Box::new(term),
+    })
 }
 
 /// Parse the reply from a mutation BIF whose OTP spec is a bare `'ok'`
@@ -475,18 +457,14 @@ pub fn parse_mutation_reply(term: Term, call: &'static str) -> Result<(), AppRun
 ///
 /// Shared by `set_env/1,2,3,4` and `unset_env/2,3`.
 pub fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), AppRuntimeError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(AppRuntimeError::BadRpc {
+    let term = reject_badrpc(term, call)?;
+    if matches!(&term, Term::Atom(a) if a.as_str() == "ok") {
+        Ok(())
+    } else {
+        Err(AppRuntimeError::UnexpectedReply {
             call,
-            reason: Box::new(reason.clone()),
-        });
-    }
-    match &term {
-        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        _ => Err(AppRuntimeError::UnexpectedReply {
-            call,
-            term: Box::new(term.clone()),
-        }),
+            term: Box::new(term),
+        })
     }
 }
 
@@ -516,32 +494,38 @@ pub fn parse_ensure_all_started_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Vec<Atom>, AppRuntimeError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(AppRuntimeError::BadRpc {
+    let mut term = reject_badrpc(term, call)?;
+    let valid_shape = match &term {
+        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
+            Term::Atom(a) if a.as_str() == "ok" => true,
+            Term::Atom(a) if a.as_str() == "error" => {
+                matches!(&fields[1], Term::Tuple(inner) if inner.len() == 2)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !valid_shape {
+        return Err(AppRuntimeError::UnexpectedReply {
             call,
-            reason: Box::new(reason.clone()),
+            term: Box::new(term),
         });
     }
-    let unexpected = || AppRuntimeError::UnexpectedReply {
-        call,
-        term: Box::new(term.clone()),
-    };
-    let Term::Tuple(fields) = &term else {
-        return Err(unexpected());
-    };
-    if fields.len() != 2 {
-        return Err(unexpected());
-    }
-    match &fields[0] {
+    let mut fields = take_tuple_fields(&mut term);
+    let payload = fields.pop().expect("validated tuple/2 has a payload");
+    let tag = fields.pop().expect("validated tuple/2 has a tag");
+    match &tag {
         Term::Atom(a) if a.as_str() == "ok" => {
-            let elems = expect_list_ref(&fields[1]).map_err(|got| AppRuntimeError::DecodeKey {
+            let mut payload = payload;
+            expect_list_ref(&payload).map_err(|got| AppRuntimeError::DecodeKey {
                 call,
                 key: ErrorKey::EnsureAllStarted,
                 got,
             })?;
+            let elems = take_list_elements(&mut payload);
             let mut started = Vec::with_capacity(elems.len());
             for e in elems {
-                started.push(expect_atom(e).map_err(|got| AppRuntimeError::DecodeKey {
+                started.push(expect_atom(&e).map_err(|got| AppRuntimeError::DecodeKey {
                     call,
                     key: ErrorKey::EnsureAllStarted,
                     got,
@@ -549,22 +533,23 @@ pub fn parse_ensure_all_started_reply(
             }
             Ok(started)
         }
-        Term::Atom(a) if a.as_str() == "error" => match &fields[1] {
-            Term::Tuple(inner) if inner.len() == 2 => {
-                let app = expect_atom(&inner[0]).map_err(|got| AppRuntimeError::DecodeKey {
-                    call,
-                    key: ErrorKey::EnsureAllStarted,
-                    got,
-                })?;
-                Err(AppRuntimeError::EnsureAllStartedFailed {
-                    call,
-                    app,
-                    reason: Box::new(inner[1].clone()),
-                })
-            }
-            _ => Err(unexpected()),
-        },
-        _ => Err(unexpected()),
+        Term::Atom(a) if a.as_str() == "error" => {
+            let mut payload = payload;
+            let mut inner = take_tuple_fields(&mut payload);
+            let reason = inner.pop().expect("validated tuple/2 has a reason");
+            let app_term = inner.pop().expect("validated tuple/2 has an app");
+            let app = expect_atom(&app_term).map_err(|got| AppRuntimeError::DecodeKey {
+                call,
+                key: ErrorKey::EnsureAllStarted,
+                got,
+            })?;
+            Err(AppRuntimeError::EnsureAllStartedFailed {
+                call,
+                app,
+                reason: Box::new(reason),
+            })
+        }
+        _ => unreachable!("validated ensure_all_started tag"),
     }
 }
 
@@ -593,7 +578,7 @@ pub(crate) fn decode_key_value(
         | ApplicationKey::IncludedApplications
         | ApplicationKey::OptionalApplications
         | ApplicationKey::Applications => {
-            let atoms = decode_atom_list(&val, err_key, call)?;
+            let atoms = decode_atom_list(val, err_key, call)?;
             Ok(ApplicationKeyValue::AtomList(atoms))
         }
         ApplicationKey::MaxP | ApplicationKey::MaxT => {
@@ -601,15 +586,15 @@ pub(crate) fn decode_key_value(
             Ok(ApplicationKeyValue::IntegerOrInfinity(ioi))
         }
         ApplicationKey::Env => {
-            let pairs = decode_env_proplist(&val, err_key, call)?;
+            let pairs = decode_env_proplist(val, err_key, call)?;
             Ok(ApplicationKeyValue::Env(pairs))
         }
         ApplicationKey::Mod => {
-            let cb = decode_mod_callback(&val, err_key, call)?;
+            let cb = decode_mod_callback(val, err_key, call)?;
             Ok(ApplicationKeyValue::Mod(cb))
         }
         ApplicationKey::StartPhases => {
-            let sp = decode_start_phases(&val, err_key, call)?;
+            let sp = decode_start_phases(val, err_key, call)?;
             Ok(ApplicationKeyValue::StartPhases(sp))
         }
     }
@@ -621,7 +606,7 @@ pub(crate) fn decode_key_value(
 
 /// Decode an atom list: `[atom()]`.
 fn decode_atom_list(
-    t: &Term,
+    mut t: Term,
     key: ErrorKey,
     call: &'static str,
 ) -> Result<Vec<Atom>, AppRuntimeError> {
@@ -630,10 +615,11 @@ fn decode_atom_list(
         key: key.clone(),
         got,
     };
-    let elems = expect_list_ref(t).map_err(map_err)?;
+    expect_list_ref(&t).map_err(map_err)?;
+    let elems = take_list_elements(&mut t);
     let mut atoms = Vec::with_capacity(elems.len());
     for e in elems {
-        atoms.push(expect_atom(e).map_err(|got| AppRuntimeError::DecodeKey {
+        atoms.push(expect_atom(&e).map_err(|got| AppRuntimeError::DecodeKey {
             call,
             key: key.clone(),
             got,
@@ -677,7 +663,7 @@ fn decode_integer_or_infinity(
 
 /// Decode an env proplist: `[{atom(), term()}]`.
 fn decode_env_proplist(
-    t: &Term,
+    mut t: Term,
     key: ErrorKey,
     call: &'static str,
 ) -> Result<Vec<(Atom, Term)>, AppRuntimeError> {
@@ -686,20 +672,23 @@ fn decode_env_proplist(
         key: key.clone(),
         got,
     };
-    let elems = expect_list_ref(t).map_err(map_err)?;
+    expect_list_ref(&t).map_err(map_err)?;
+    let elems = take_list_elements(&mut t);
     let mut pairs = Vec::with_capacity(elems.len());
-    for e in elems {
-        let tup = expect_tuple_ref(e, 2).map_err(|got| AppRuntimeError::DecodeKey {
+    for mut e in elems {
+        expect_tuple_ref(&e, 2).map_err(|got| AppRuntimeError::DecodeKey {
             call,
             key: key.clone(),
             got,
         })?;
-        let k = expect_atom(&tup[0]).map_err(|got| AppRuntimeError::DecodeKey {
+        let mut tuple = take_tuple_fields(&mut e);
+        let v = tuple.pop().expect("validated tuple/2 has a value");
+        let key_term = tuple.pop().expect("validated tuple/2 has a key");
+        let k = expect_atom(&key_term).map_err(|got| AppRuntimeError::DecodeKey {
             call,
             key: key.clone(),
             got,
         })?;
-        let v = tup[1].clone();
         pairs.push((k, v));
     }
     Ok(pairs)
@@ -714,27 +703,24 @@ fn decode_env_proplist(
 /// verbatim by `application_controller.erl:make_appl_i/1` with no list
 /// validation. Accepting any term here matches OTP's own behaviour.
 fn decode_mod_callback(
-    t: &Term,
+    mut t: Term,
     key: ErrorKey,
     call: &'static str,
 ) -> Result<Option<ModCallback>, AppRuntimeError> {
-    match t {
-        Term::Nil => Ok(None),
-        Term::Tuple(elems) if elems.len() == 2 => {
-            let module = expect_atom(&elems[0]).map_err(|got| AppRuntimeError::DecodeKey {
-                call,
-                key: key.clone(),
-                got,
-            })?;
-            let args = elems[1].clone();
-            Ok(Some(ModCallback { module, args }))
-        }
-        other => Err(AppRuntimeError::DecodeKey {
-            call,
-            key,
-            got: describe_term(other),
-        }),
+    if matches!(t, Term::Nil) {
+        return Ok(None);
     }
+    expect_tuple_ref(&t, 2).map_err(|got| AppRuntimeError::DecodeKey {
+        call,
+        key: key.clone(),
+        got,
+    })?;
+    let mut elems = take_tuple_fields(&mut t);
+    let args = elems.pop().expect("validated tuple/2 has arguments");
+    let module_term = elems.pop().expect("validated tuple/2 has a module");
+    let module =
+        expect_atom(&module_term).map_err(|got| AppRuntimeError::DecodeKey { call, key, got })?;
+    Ok(Some(ModCallback { module, args }))
 }
 
 /// Decode the `start_phases` spec key: `undefined | [{atom(), term()}]`.
@@ -746,32 +732,34 @@ fn decode_mod_callback(
 /// verbatim by `application_controller.erl:make_appl_i/1` with no list
 /// validation. Accepting any term here matches OTP's own behaviour.
 fn decode_start_phases(
-    t: &Term,
+    mut t: Term,
     key: ErrorKey,
     call: &'static str,
 ) -> Result<Option<Vec<StartPhase>>, AppRuntimeError> {
-    match t {
-        Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
-        _ => {}
+    if matches!(&t, Term::Atom(a) if a.as_str() == "undefined") {
+        return Ok(None);
     }
-    let elems = expect_list_ref(t).map_err(|got| AppRuntimeError::DecodeKey {
+    expect_list_ref(&t).map_err(|got| AppRuntimeError::DecodeKey {
         call,
         key: key.clone(),
         got,
     })?;
+    let elems = take_list_elements(&mut t);
     let mut phases = Vec::with_capacity(elems.len());
-    for e in elems {
-        let tup = expect_tuple_ref(e, 2).map_err(|got| AppRuntimeError::DecodeKey {
+    for mut e in elems {
+        expect_tuple_ref(&e, 2).map_err(|got| AppRuntimeError::DecodeKey {
             call,
             key: key.clone(),
             got,
         })?;
-        let phase = expect_atom(&tup[0]).map_err(|got| AppRuntimeError::DecodeKey {
+        let mut tuple = take_tuple_fields(&mut e);
+        let args = tuple.pop().expect("validated tuple/2 has arguments");
+        let phase_term = tuple.pop().expect("validated tuple/2 has a phase");
+        let phase = expect_atom(&phase_term).map_err(|got| AppRuntimeError::DecodeKey {
             call,
             key: key.clone(),
             got,
         })?;
-        let args = tup[1].clone();
         phases.push(StartPhase { phase, args });
     }
     Ok(Some(phases))
@@ -796,6 +784,19 @@ mod tests {
 
     fn exit_tuple(reason: Term) -> Term {
         Term::Tuple(vec![atom_term("EXIT"), reason])
+    }
+
+    fn binary_term(fill: u8) -> (Term, *const u8) {
+        let bytes = vec![fill; 1024];
+        let allocation = bytes.as_ptr();
+        (Term::Binary(bytes), allocation)
+    }
+
+    fn assert_binary_allocation(term: &Term, allocation: *const u8) {
+        let Term::Binary(bytes) = term else {
+            panic!("expected binary term");
+        };
+        assert_eq!(bytes.as_ptr(), allocation);
     }
 
     // ---- parse_which_applications_reply ----
@@ -828,6 +829,17 @@ mod tests {
         assert_eq!(*got, reason);
     }
 
+    #[test]
+    fn badrpc_decoder_moves_reason_term() {
+        let (reason, allocation) = binary_term(1);
+        let Err(AppRuntimeError::BadRpc { reason, .. }) =
+            parse_which_applications_reply(badrpc(reason), "application:which_applications")
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_binary_allocation(&reason, allocation);
+    }
+
     // ---- parse_get_all_env_reply ----
 
     #[test]
@@ -852,6 +864,17 @@ mod tests {
         assert_eq!(*got, reason);
     }
 
+    #[test]
+    fn get_all_env_moves_nested_value() {
+        let (value, allocation) = binary_term(2);
+        let reply = Term::List {
+            elements: vec![Term::Tuple(vec![atom_term("payload"), value])],
+            tail: Box::new(Term::Nil),
+        };
+        let pairs = parse_get_all_env_reply(reply, "application:get_all_env").expect("decode env");
+        assert_binary_allocation(&pairs[0].1, allocation);
+    }
+
     // ---- parse_get_all_key_reply ----
 
     #[test]
@@ -874,6 +897,56 @@ mod tests {
             panic!("expected BadRpc");
         };
         assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn get_all_key_moves_unknown_value() {
+        let (value, allocation) = binary_term(3);
+        let entries = Term::List {
+            elements: vec![Term::Tuple(vec![atom_term("vendor_key"), value])],
+            tail: Box::new(Term::Nil),
+        };
+        let reply = Term::Tuple(vec![atom_term("ok"), entries]);
+        let keys = parse_get_all_key_reply(reply, "application:get_all_key")
+            .expect("decode keys")
+            .expect("present keys");
+        assert_binary_allocation(&keys.other[0].1, allocation);
+    }
+
+    #[test]
+    fn get_all_key_moves_nested_environment_value() {
+        let (value, allocation) = binary_term(7);
+        let environment = Term::List {
+            elements: vec![Term::Tuple(vec![atom_term("payload"), value])],
+            tail: Box::new(Term::Nil),
+        };
+        let entries = Term::List {
+            elements: vec![Term::Tuple(vec![atom_term("env"), environment])],
+            tail: Box::new(Term::Nil),
+        };
+        let reply = Term::Tuple(vec![atom_term("ok"), entries]);
+        let keys = parse_get_all_key_reply(reply, "application:get_all_key")
+            .expect("decode keys")
+            .expect("present keys");
+        let environment = keys.env.expect("environment key");
+        assert_binary_allocation(&environment[0].1, allocation);
+    }
+
+    #[test]
+    fn get_all_key_rejects_improper_key_list() {
+        let entries = Term::List {
+            elements: vec![Term::Tuple(vec![atom_term("description"), Term::Nil])],
+            tail: Box::new(atom_term("trailing")),
+        };
+        let reply = Term::Tuple(vec![atom_term("ok"), entries]);
+        let result = parse_get_all_key_reply(reply, "application:get_all_key");
+        assert!(matches!(
+            result,
+            Err(AppRuntimeError::DecodeKey {
+                key: ErrorKey::GetAllKeyShape,
+                ..
+            })
+        ));
     }
 
     // ---- parse_get_application_reply ----
@@ -928,6 +1001,20 @@ mod tests {
             panic!("expected BadRpc");
         };
         assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn get_key_moves_mod_arguments() {
+        let (args, allocation) = binary_term(4);
+        let value = Term::Tuple(vec![atom_term("application"), args]);
+        let reply = Term::Tuple(vec![atom_term("ok"), value]);
+        let decoded = parse_get_key_reply(reply, ApplicationKey::Mod, "application:get_key")
+            .expect("decode mod")
+            .expect("present mod");
+        let ApplicationKeyValue::Mod(Some(callback)) = decoded else {
+            panic!("expected callback module");
+        };
+        assert_binary_allocation(&callback.args, allocation);
     }
 
     // ---- decode_integer_or_infinity BigInt arm (F-0003) ----
@@ -1022,6 +1109,18 @@ mod tests {
     }
 
     #[test]
+    fn mutation_reply_moves_error_reason() {
+        let (reason, allocation) = binary_term(5);
+        let term = Term::Tuple(vec![atom_term("error"), reason]);
+        let Err(AppRuntimeError::MutationFailed { reason, .. }) =
+            parse_mutation_reply(term, "application:start")
+        else {
+            panic!("expected MutationFailed");
+        };
+        assert_binary_allocation(&reason, allocation);
+    }
+
+    #[test]
     fn mutation_reply_badrpc_returns_bad_rpc() {
         let term = badrpc(atom_term("nodedown"));
         let result = parse_mutation_reply(term, "application:load");
@@ -1108,6 +1207,19 @@ mod tests {
             }
             other => panic!("expected EnsureAllStartedFailed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ensure_all_started_moves_error_reason() {
+        let (reason, allocation) = binary_term(6);
+        let inner = Term::Tuple(vec![atom_term("crypto"), reason]);
+        let term = Term::Tuple(vec![atom_term("error"), inner]);
+        let Err(AppRuntimeError::EnsureAllStartedFailed { reason, .. }) =
+            parse_ensure_all_started_reply(term, "application:ensure_all_started")
+        else {
+            panic!("expected EnsureAllStartedFailed");
+        };
+        assert_binary_allocation(&reason, allocation);
     }
 
     #[test]
