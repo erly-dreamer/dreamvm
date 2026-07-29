@@ -506,18 +506,60 @@ fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
             context: call,
             got: map_td(got),
         },
-        // A remote `{error, Reason}` from a lifecycle mutation. Funnelled
-        // through the same channel as `BadRpc`: the reason term is
-        // summarised to cluster's `TermDescription` (the `app` field of
-        // `EnsureAllStartedFailed` has no slot in `ReplyParseError` and is
-        // dropped -- the reason is the load-bearing diagnostic).
+        // A remote `{error, Reason}` from a lifecycle mutation is a
+        // documented failure envelope, not a malformed reply. The reason
+        // term is summarised to cluster's `TermDescription`; the `app` field
+        // of `EnsureAllStartedFailed` has no slot in `ReplyParseError`, so the
+        // reason remains the load-bearing diagnostic.
         AppRuntimeError::MutationFailed { call, reason }
         | AppRuntimeError::EnsureAllStartedFailed { call, reason, .. } => {
-            ReplyParseError::UnexpectedShape {
+            ReplyParseError::RemoteError {
                 context: call,
-                got: crate::error::describe_term(&reason),
+                reason: crate::error::describe_term(&reason),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+    use crate::error::TermDescription;
+
+    #[test]
+    fn mutation_failure_is_a_remote_error() {
+        let error = AppRuntimeError::MutationFailed {
+            call: "application:start",
+            reason: Box::new(Term::Atom(Atom::known("not_loaded"))),
+        };
+
+        assert_eq!(
+            reply_parse_error_from_app_runtime(error),
+            ReplyParseError::RemoteError {
+                context: "application:start",
+                reason: TermDescription::Atom("not_loaded".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn ensure_all_started_failure_is_a_remote_error() {
+        let error = AppRuntimeError::EnsureAllStartedFailed {
+            call: "application:ensure_all_started",
+            app: Atom::known("missing_app"),
+            reason: Box::new(Term::Tuple(vec![
+                Term::Atom(Atom::known("missing_dependency")),
+                Term::Atom(Atom::known("dependency")),
+            ])),
+        };
+
+        assert_eq!(
+            reply_parse_error_from_app_runtime(error),
+            ReplyParseError::RemoteError {
+                context: "application:ensure_all_started",
+                reason: TermDescription::Tuple { arity: 2 },
+            }
+        );
     }
 }
 
