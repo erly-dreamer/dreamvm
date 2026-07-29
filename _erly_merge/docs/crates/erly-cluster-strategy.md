@@ -413,6 +413,7 @@ all sources is the desired cluster view.
 pub struct CombinedStrategy {
     inner: Vec<Box<dyn DiscoveryStrategy>>,
     // per-inner last-known state; reconstructed from diffs
+    // reporter count per node; updated from the same diffs
 }
 
 impl CombinedStrategy {
@@ -531,8 +532,9 @@ succeeds and every inner returns `steady = true`.
   **additive-union** semantics: a node reported by any inner is
   present; a node is `removed` only once no inner still reports
   it. It reconstructs each inner's absolute membership from its
-  diffs, unions them, and diffs the union against its own
-  baseline. A single inner poll failure retains that inner's
+  diffs and maintains per-node reporter counts, deriving the
+  combined diff only from changed nodes. A single inner poll
+  failure retains that inner's
   last-known set (anti-flap); `poll` errors only when every
   inner fails. `steady` requires all inners successful and
   steady; `poll_interval` is the minimum inner interval.
@@ -623,9 +625,12 @@ Concretely:
 - `CombinedStrategy` adds one heap allocation per inner strategy
   (the `Box<dyn DiscoveryStrategy>`) at construction plus dynamic
   dispatch per inner poll, and holds one `HashSet` per inner to
-  reconstruct absolute membership. All cold-path (discovery polls
-  are seconds-to-minutes apart); the per-poll union is `O(total
-  nodes)`. Not benchmarked, same rationale as above.
+  reconstruct absolute membership. A reporter-count map updates
+  the combined union from each inner diff, so unchanged polls do
+  no full-union allocation or traversal and membership work is
+  proportional to changed nodes. All cold-path (discovery polls
+  are seconds-to-minutes apart). Not benchmarked, same rationale
+  as above.
 - Benchmarks: not earned. If a workload surfaces where a
   strategy is polled at sub-second rates against a wide-cluster
   source, reconsider; the measurement target would be diff

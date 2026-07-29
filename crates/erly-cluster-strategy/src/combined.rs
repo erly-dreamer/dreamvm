@@ -1,11 +1,11 @@
 //! `CombinedStrategy`: additive union of several discovery strategies.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::time::Duration;
 
 use erly_symbols::NodeName;
 
-use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate, diff_sets};
+use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate};
 
 /// Combine several discovery strategies under **additive-union** semantics:
 /// a node reported by *any* inner strategy is present, and a node is
@@ -20,10 +20,10 @@ use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate, diff_sets};
 ///
 /// Each inner strategy reports a *diff* against its own baseline, so the
 /// combined strategy reconstructs each inner's absolute membership by
-/// applying its `added` / `removed` across polls, unions those sets, and
-/// diffs the union against its own previous union. A node leaves the
-/// combined `removed` set only once it has fallen out of *every* inner's
-/// set; it cannot flap while one strategy still sees it.
+/// applying its `added` / `removed` across polls. Reporter counts maintain
+/// the union incrementally, so a node leaves the combined `removed` set only
+/// once it has fallen out of *every* inner's set; it cannot flap while one
+/// strategy still sees it.
 ///
 /// # Failure handling
 ///
@@ -48,8 +48,8 @@ pub struct CombinedStrategy {
     /// Per-inner absolute membership, reconstructed by applying each
     /// inner's diffs. Indexed in lockstep with `inner`.
     inner_sets: Vec<HashSet<NodeName>>,
-    /// The combined baseline: the union of `inner_sets` as of the last poll.
-    known: HashSet<NodeName>,
+    /// Number of inner sets currently reporting each union member.
+    reporter_counts: HashMap<NodeName, usize>,
 }
 
 impl CombinedStrategy {
@@ -61,7 +61,7 @@ impl CombinedStrategy {
         Self {
             inner,
             inner_sets,
-            known: HashSet::new(),
+            reporter_counts: HashMap::new(),
         }
     }
 
@@ -81,15 +81,34 @@ impl DiscoveryStrategy for CombinedStrategy {
         let mut all_steady = true;
         let mut failures = 0usize;
         let mut first_err: Option<DiscoveryError> = None;
+        let mut prior_presence = HashMap::new();
 
         for (set, strat) in self.inner_sets.iter_mut().zip(self.inner.iter_mut()) {
             match strat.poll() {
                 Ok(update) => {
                     for node in update.added {
-                        set.insert(node);
+                        if set.insert(node.clone()) {
+                            let was_present = self.reporter_counts.contains_key(&node);
+                            prior_presence.entry(node.clone()).or_insert(was_present);
+                            *self.reporter_counts.entry(node).or_insert(0) += 1;
+                        }
                     }
-                    for node in &update.removed {
-                        set.remove(node);
+                    for node in update.removed {
+                        if set.remove(&node) {
+                            let was_present = self.reporter_counts.contains_key(&node);
+                            prior_presence.entry(node.clone()).or_insert(was_present);
+                            match self.reporter_counts.entry(node) {
+                                Entry::Occupied(mut entry) if *entry.get() > 1 => {
+                                    *entry.get_mut() -= 1;
+                                }
+                                Entry::Occupied(entry) => {
+                                    entry.remove();
+                                }
+                                Entry::Vacant(_) => {
+                                    unreachable!("inner membership has a reporter count");
+                                }
+                            }
+                        }
                     }
                     all_steady &= update.steady;
                 }
@@ -105,14 +124,23 @@ impl DiscoveryStrategy for CombinedStrategy {
         }
 
         // Fail loud only when every inner failed -- there is nothing usable
-        // to report and the baseline is left untouched so the next
+        // to report and the membership counts are left untouched so the next
         // successful poll diffs against the correct prior union.
         if !self.inner.is_empty() && failures == self.inner.len() {
             return Err(first_err.expect("a failure was recorded when all inners failed"));
         }
 
-        let union: HashSet<NodeName> = self.inner_sets.iter().flatten().cloned().collect();
-        let (added, removed) = diff_sets(&mut self.known, union);
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        for (node, was_present) in prior_presence {
+            match (was_present, self.reporter_counts.contains_key(&node)) {
+                (false, true) => added.push(node),
+                (true, false) => removed.push(node),
+                _ => {}
+            }
+        }
+        added.sort();
+        removed.sort();
         Ok(DiscoveryUpdate {
             added,
             removed,
@@ -235,6 +263,7 @@ mod tests {
             "x added once despite two reporters"
         );
         assert!(p1.removed.is_empty());
+        assert_eq!(c.reporter_counts.get(&node("x@h")), Some(&2));
 
         // Poll 2: A drops x, B still has x -> x stays (not removed).
         let p2 = c.poll().expect("ok");
@@ -243,6 +272,7 @@ mod tests {
             p2.removed.is_empty(),
             "x must stay while B still reports it"
         );
+        assert_eq!(c.reporter_counts.get(&node("x@h")), Some(&1));
     }
 
     #[test]
