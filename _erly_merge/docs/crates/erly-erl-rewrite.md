@@ -829,6 +829,9 @@ deferred for a concrete engineering reason.
     per-site `Call` allocation.
   - `Uninstrument` on a small module: O(microseconds). Walk +
     structural-match per `Call`.
+  - `RenameFunction` checks non-local target capture during its
+    rewrite traversal, so the capture-sensitive path rebuilds
+    expression bodies once.
   - Large stdlib-shaped module (~2000 forms): milliseconds
     per pass, linear in form count.
   - Allocation: bounded by rewrite count. Pass-through nodes

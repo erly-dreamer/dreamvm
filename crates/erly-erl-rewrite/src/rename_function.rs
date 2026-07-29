@@ -112,48 +112,22 @@ impl Pass for RenameFunction {
                 )
             }) || crate::bif::is_auto_imported_bif(&self.to, self.from.arity);
 
-        if to_resolves_nonlocal {
-            let mut captures = false;
-            let module = walk_module_bodies_no_guards(module, &mut |expr| {
-                if let Expr::Call { callee, args, .. } = &expr
-                    && args.len() as u32 == self.from.arity
-                    && let Expr::Atom { value, .. } = callee.as_ref()
-                    && *value == self.to
-                {
-                    captures = true;
-                }
-                Ok(expr)
-            })?;
-            if captures {
-                return Err(RewriteError::RenameConflict {
-                    pass: "RenameFunction",
-                    reason: format!(
-                        "renaming {}/{} to {}/{} would recapture unqualified call(s) to \
-                         {}/{} that currently resolve to a non-local binding (an \
-                         auto-imported BIF or an `-import`ed function); the rename would \
-                         silently redirect them to the renamed local function",
-                        self.from.name,
-                        self.from.arity,
-                        self.to,
-                        self.from.arity,
-                        self.to,
-                        self.from.arity
-                    ),
-                });
-            }
-            // No capture: fall through with the module the walk returned
-            // (unchanged -- the detection closure is a no-op rewrite).
-            return self.apply_rename(module);
-        }
-
-        self.apply_rename(module)
+        self.apply_rename(module, to_resolves_nonlocal)
     }
 }
 
 impl RenameFunction {
-    /// Perform the definition-, attribute-, and expression-level rename
-    /// once all capture checks have passed.
-    fn apply_rename(&self, module: Module) -> Result<Module, RewriteError> {
+    /// Perform the definition-, attribute-, and expression-level rename.
+    ///
+    /// When the target resolves to a non-local binding, the expression walk
+    /// rejects a capturing call before rewriting that node. Detection shares
+    /// the rename traversal instead of rebuilding the module once to inspect
+    /// it and again to apply the rename.
+    fn apply_rename(
+        &self,
+        module: Module,
+        reject_nonlocal_capture: bool,
+    ) -> Result<Module, RewriteError> {
         let self_name = module.name.clone();
 
         // Attribute / definition-level rename.
@@ -168,7 +142,37 @@ impl RenameFunction {
         };
 
         // Expression-level rename of call and fun-reference sites.
-        walk_module_bodies_no_guards(module, &mut |expr| Ok(self.rename_expr(expr, &self_name)))
+        walk_module_bodies_no_guards(module, &mut |expr| {
+            if reject_nonlocal_capture && self.is_unqualified_target_call(&expr) {
+                return Err(self.nonlocal_capture_error());
+            }
+            Ok(self.rename_expr(expr, &self_name))
+        })
+    }
+
+    fn is_unqualified_target_call(&self, expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Call { callee, args, .. }
+                if args.len() as u32 == self.from.arity
+                    && matches!(
+                        callee.as_ref(),
+                        Expr::Atom { value, .. } if *value == self.to
+                    )
+        )
+    }
+
+    fn nonlocal_capture_error(&self) -> RewriteError {
+        RewriteError::RenameConflict {
+            pass: "RenameFunction",
+            reason: format!(
+                "renaming {}/{} to {}/{} would recapture unqualified call(s) to \
+                 {}/{} that currently resolve to a non-local binding (an \
+                 auto-imported BIF or an `-import`ed function); the rename would \
+                 silently redirect them to the renamed local function",
+                self.from.name, self.from.arity, self.to, self.from.arity, self.to, self.from.arity
+            ),
+        }
     }
 
     fn is_from_definition(&self, form: &Form) -> bool {
