@@ -6,7 +6,7 @@
 //! guards.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use erly_erl_ast::{Anno, Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter};
 use erly_symbols::{Atom, FunctionRef, ModuleRef};
@@ -15,6 +15,10 @@ use crate::branch::BranchKind;
 use crate::error::RewriteError;
 use crate::pass::Pass;
 use crate::walk::walk_expr_bottom_up;
+
+static COVER_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("cover"));
+static PERSISTENT_TERM_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("persistent_term"));
+static GET_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("get"));
 
 /// Describes the call to emit at each instrumentation site.
 pub struct BumpCall {
@@ -355,7 +359,7 @@ fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, ann
             let cover_key = Expr::Tuple {
                 elements: vec![
                     Expr::Atom {
-                        value: "cover".parse().expect("static atom"),
+                        value: LazyLock::force(&COVER_ATOM).clone(),
                         anno: anno.clone(),
                     },
                     Expr::Atom {
@@ -368,11 +372,11 @@ fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, ann
             let get_cref = Expr::Call {
                 callee: Box::new(Expr::Remote {
                     module: Box::new(Expr::Atom {
-                        value: "persistent_term".parse().expect("static atom"),
+                        value: LazyLock::force(&PERSISTENT_TERM_ATOM).clone(),
                         anno: anno.clone(),
                     }),
                     function: Box::new(Expr::Atom {
-                        value: "get".parse().expect("static atom"),
+                        value: LazyLock::force(&GET_ATOM).clone(),
                         anno: anno.clone(),
                     }),
                     anno: anno.clone(),

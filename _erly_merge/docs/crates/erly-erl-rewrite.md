@@ -834,7 +834,9 @@ deferred for a concrete engineering reason.
   - Allocation: bounded by rewrite count. Pass-through nodes
     move; rewritten nodes allocate fresh `Vec`s for compound
     shapes. Cloned annotations share immutable file-path and
-    source-text storage through `Anno`'s `Arc<str>` fields.
+    source-text storage through `Anno`'s `Arc<str>` fields. Fixed
+    atoms in the `CounterAdd` template are cached once and cloned
+    into each generated call.
 - Benchmarks: deferred-with-trigger per ADR 0015. The bullet
   shapes above describe what the budget *will* assert against
   once `crates/erly-erl-rewrite/benches/rewrite.rs` lands. The
