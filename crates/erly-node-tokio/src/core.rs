@@ -154,9 +154,16 @@ pub(crate) struct NodeCore {
     /// also fire for name-targeted monitors when their resolved pid exits.
     ///
     /// Mirrors `erly-node-blocking`'s `MonitorRegistry::by_target_pid` for
-    /// the name-targeted case. Populated by `record_name_targeted_monitor`;
-    /// pruned by `remove_inbound_monitor` and `on_peer_disconnect`.
+    /// the name-targeted case. Populated by `record_name_targeted_monitor`
+    /// and pruned by `remove_monitor`.
     name_targeted_by_pid: HashMap<Pid, Vec<Ref>>,
+    /// Resolved pid for each name-targeted monitor reference.
+    ///
+    /// `MonitorEntry` retains the registered name because OTP reports that
+    /// name in `DOWN`, so removal needs this companion index to find the
+    /// corresponding `name_targeted_by_pid` bucket without scanning all
+    /// monitored pids.
+    name_target_pid_by_ref: HashMap<Ref, Pid>,
     /// Stashed reply contexts for inbound `SPAWN_REQUEST`s, keyed by the
     /// request ref. Populated in `dispatch_spawn_request`; consumed in
     /// `reply_spawn_request`. Pruned when the owning peer disconnects.
@@ -196,6 +203,7 @@ impl NodeCore {
             monitors_by_source_pid: HashMap::new(),
             named_target_node: HashMap::new(),
             name_targeted_by_pid: HashMap::new(),
+            name_target_pid_by_ref: HashMap::new(),
             pending_spawn_requests: HashMap::new(),
             links: LinkRegistry::new(),
             outbound_capture: None,
@@ -461,6 +469,17 @@ impl NodeCore {
                 self.pid_targeted_by_pid.remove(target);
             }
         }
+        if let Some(target) = self.name_target_pid_by_ref.remove(ref_) {
+            let remove_bucket = if let Some(refs) = self.name_targeted_by_pid.get_mut(&target) {
+                refs.retain(|candidate| candidate != ref_);
+                refs.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.name_targeted_by_pid.remove(&target);
+            }
+        }
         Some(entry)
     }
 
@@ -536,9 +555,10 @@ impl NodeCore {
         resolved: Pid,
     ) {
         self.name_targeted_by_pid
-            .entry(resolved)
+            .entry(resolved.clone())
             .or_default()
             .push(ref_.clone());
+        self.name_target_pid_by_ref.insert(ref_.clone(), resolved);
         self.record_monitor(
             ref_,
             MonitorEntry {
@@ -554,15 +574,7 @@ impl NodeCore {
     /// `name_targeted_by_pid` (for named entries). Mirrors
     /// `erly-node-blocking`'s `MonitorRegistry::remove`.
     pub(crate) fn remove_inbound_monitor(&mut self, ref_: &Ref) {
-        if let Some(entry) = self.remove_monitor(ref_)
-            && matches!(entry.target, MonitorTarget::Name(_))
-        {
-            // Scan the reverse index for this ref and evict it.
-            self.name_targeted_by_pid.retain(|_, refs| {
-                refs.retain(|r| r != ref_);
-                !refs.is_empty()
-            });
-        }
+        self.remove_monitor(ref_);
     }
 
     /// Deliver EXIT and DOWN signals when a peer node disconnects.
@@ -679,14 +691,8 @@ impl NodeCore {
                         }
                     } else if entry.from.node().as_str() == peer.as_str() {
                         // Case 3: inbound named monitor; clean up silently.
-                        // Also evict from the name_targeted_by_pid reverse index.
                         self.named_target_node.remove(&ref_);
                         self.remove_monitor(&ref_);
-                        let r = &ref_;
-                        self.name_targeted_by_pid.retain(|_, refs| {
-                            refs.retain(|x| x != r);
-                            !refs.is_empty()
-                        });
                     }
                 }
             }
@@ -1160,19 +1166,7 @@ impl NodeCore {
         // Read the recorded target node for named-remote monitors BEFORE
         // removing named_target_node (remove clears it).
         let named_node = self.named_target_node.remove(&ref_);
-        // The removed entry's target tells us whether the reverse index needs
-        // sweeping: pid-targeted monitors never enter `name_targeted_by_pid`,
-        // only the locally-resolved name-targeted form does (see
-        // `record_name_targeted_monitor`). The inner `refs.retain` evicts only
-        // the specific globally-unique ref; sibling refs in the same bucket
-        // (other watchers monitoring the same resolved pid by name) survive.
         if let Some(entry) = self.remove_monitor(&ref_) {
-            if matches!(entry.target, MonitorTarget::Name(_)) {
-                self.name_targeted_by_pid.retain(|_, refs| {
-                    refs.retain(|r| r != &ref_);
-                    !refs.is_empty()
-                });
-            }
             // Send DemonitorP to the peer if the monitor was remote.
             let target_node = match &entry.target {
                 MonitorTarget::Pid(to_pid) => pid_node_name(to_pid),
@@ -2302,6 +2296,64 @@ mod tests {
             core.monitor_registry.len(),
             1,
             "the local-name monitor must remain registered after the disconnect"
+        );
+    }
+
+    #[test]
+    fn peer_disconnect_removes_only_its_named_monitor_buckets() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let peer_atom = Atom::known("peer@127.0.0.1");
+        let other_atom = Atom::known("other@127.0.0.1");
+        let peer_watcher_a = Pid::new(peer_atom.clone(), 1, 0, 1);
+        let peer_watcher_b = Pid::new(peer_atom.clone(), 2, 0, 1);
+        let other_watcher = Pid::new(other_atom.clone(), 1, 0, 1);
+        let target_a = core.local_pid();
+        let target_b = core.local_pid();
+        let target_other = core.local_pid();
+        let ref_a = Ref::new(peer_atom.clone(), 1, &[1, 0, 0]).expect("valid ref");
+        let ref_b = Ref::new(peer_atom, 1, &[2, 0, 0]).expect("valid ref");
+        let ref_other = Ref::new(other_atom, 1, &[1, 0, 0]).expect("valid ref");
+
+        core.record_name_targeted_monitor(
+            ref_a.clone(),
+            peer_watcher_a,
+            Atom::known("service_a"),
+            target_a,
+        );
+        core.record_name_targeted_monitor(
+            ref_b.clone(),
+            peer_watcher_b,
+            Atom::known("service_b"),
+            target_b,
+        );
+        core.record_name_targeted_monitor(
+            ref_other.clone(),
+            other_watcher,
+            Atom::known("other_service"),
+            target_other.clone(),
+        );
+
+        assert_eq!(core.name_targeted_by_pid.len(), 3);
+        assert_eq!(core.name_target_pid_by_ref.len(), 3);
+
+        core.on_peer_disconnect(&peer);
+
+        assert!(!core.monitor_registry.contains_key(&ref_a));
+        assert!(!core.monitor_registry.contains_key(&ref_b));
+        assert_eq!(
+            core.monitor_registry.get(&ref_other).map(|e| &e.target),
+            Some(&MonitorTarget::Name(Atom::known("other_service")))
+        );
+        assert_eq!(core.name_targeted_by_pid.len(), 1);
+        assert_eq!(
+            core.name_targeted_by_pid.get(&target_other),
+            Some(&vec![ref_other.clone()])
+        );
+        assert_eq!(core.name_target_pid_by_ref.len(), 1);
+        assert_eq!(
+            core.name_target_pid_by_ref.get(&ref_other),
+            Some(&target_other)
         );
     }
 

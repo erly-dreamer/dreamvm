@@ -426,6 +426,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   exit visits only monitors that can fire rather than scanning the
   full registry. Monitors are reverse-indexed by source pid as well,
   so terminating a watcher visits only monitors that process created.
+  Name-targeted monitors retain both a resolved-pid index for process
+  exit and a ref-to-pid index for removal, so demonitor and peer
+  disconnect update only the affected target bucket.
   Peer-disconnect cleanup compares each tracked pid's canonical node
   atom directly with the disconnected node name; it does not parse
   and allocate a `NodeName` per link or monitor.
