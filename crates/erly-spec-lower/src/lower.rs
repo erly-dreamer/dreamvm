@@ -201,8 +201,7 @@ fn lower(
 /// its bound [`erly_types::ParamId`] if in scope, else `any()` (a stray
 /// variable in a type body is malformed but does not panic the lowerer).
 fn lower_var(ctx: &TypeCtx, name: &Atom, scope: &TypeParamScope) -> Type {
-    let name = name.as_str();
-    if name == "_" {
+    if name.as_str() == "_" {
         return ctx.any();
     }
     match scope.lookup(name) {
@@ -1236,8 +1235,8 @@ mod tests {
         // contradicts OTP's `#{K => V}` semantics.
         let ctx = TypeCtx::new();
         let mut scope = TypeParamScope::new();
-        let key_id = scope.bind("Key");
-        let val_id = scope.bind("Value");
+        let key_id = scope.bind(&Atom::known("Key"));
+        let val_id = scope.bind(&Atom::known("Value"));
         let m = TypeExpr::Map {
             entries: vec![MapTypeEntry {
                 kind: MapEntryKind::Assoc,
@@ -1360,7 +1359,7 @@ mod tests {
 
         let ctx = TypeCtx::new();
         let mut scope = TypeParamScope::new();
-        let id = scope.bind("A");
+        let id = scope.bind(&Atom::known("A"));
         let got = lower_type_expr(&ctx, &var("A"), &scope);
         assert!(
             same(&ctx, got, ctx.param(id.0)),

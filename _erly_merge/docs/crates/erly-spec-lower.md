@@ -100,7 +100,12 @@ pub struct LoweredTypeBody {
     pub opaque: bool,
 }
 
-pub struct TypeParamScope { /* name -> ParamId bindings */ }
+pub struct TypeParamScope { /* small ordered Atom -> ParamId bindings */ }
+
+impl TypeParamScope {
+    pub fn bind(&mut self, name: &Atom) -> ParamId;
+    pub fn lookup(&self, name: &Atom) -> Option<ParamId>;
+}
 ```
 
 The `type_bodies` field is an additive surface for re-emitting callers;
@@ -250,6 +255,9 @@ lattice types in a caller-supplied `TypeCtx`. Cold path relative to the
 inference inner loop (a spec is lowered once, then the lattice does the
 hot work). Clauses without concrete `when` bounds finish after lowering;
 they do not traverse the resulting BDDs for a no-op parameter substitution.
+Type-parameter scopes retain cheap clones of the AST's `Atom` names in a
+small ordered vector, avoiding hash-table setup and owned string keys for
+the typical one-to-four-parameter signature.
 Local declaration resolution indexes `(name, arity)` within the enclosing
 module and borrows the AST call's atom for lookup; it constructs an owned
 `TypeRef` only when the resulting nominal lattice node needs one. The

@@ -141,7 +141,7 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
         let mut scope = TypeParamScope::new();
         let mut param_names: Vec<Atom> = Vec::with_capacity(decl.params.len());
         for param in &decl.params {
-            scope.bind(param.as_str());
+            scope.bind(param);
             param_names.push(param.clone());
         }
         let body = lower_type_expr_in(ctx, &decl.body, &scope, &local);
@@ -382,9 +382,9 @@ fn substitute_to_fixpoint(
 /// The variable name on the LHS of a `when` constraint
 /// (`is_subtype(Var, Bound)` / `Var :: Bound`). The first argument is the
 /// constrained variable.
-fn constraint_var_name(constraint: &TypeConstraint) -> Option<&str> {
+fn constraint_var_name(constraint: &TypeConstraint) -> Option<&Atom> {
     match constraint.args.first() {
-        Some(TypeExpr::Var { name, .. }) => Some(name.as_str()),
+        Some(TypeExpr::Var { name, .. }) => Some(name),
         _ => None,
     }
 }
@@ -404,7 +404,7 @@ fn bind_free_vars(expr: &TypeExpr, scope: &mut TypeParamScope) {
     match expr {
         TypeExpr::Var { name, .. } => {
             if name.as_str() != "_" {
-                scope.bind(name.as_str());
+                scope.bind(name);
             }
         }
         TypeExpr::Atom { .. }
