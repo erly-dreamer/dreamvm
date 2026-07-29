@@ -918,7 +918,9 @@ total over input shape, never panic.
     while lookup, record-key extraction, and the ordered-set
     comparator borrow the existing term. Replay is near-linear in
     snapshot records plus log operations, apart from per-key
-    multiplicity and the final ordered-set sort.
+    multiplicity and the final ordered-set sort. Counter values
+    outside the `i32` range reserve the fixed `i64` byte width
+    once for their base-256 magnitude.
   - Memory: `MnesiaDirectory` holds the schema and state
     report only; per-table reads return an owned `TableView`.
     Current-state replay uses one tombstoned slot per snapshot /

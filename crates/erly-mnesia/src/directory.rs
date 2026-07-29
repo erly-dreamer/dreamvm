@@ -504,7 +504,7 @@ fn i64_to_term(n: i64) -> Term {
             Sign::Positive
         };
         let mut mag = i128::from(n).unsigned_abs();
-        let mut digits = Vec::new();
+        let mut digits = Vec::with_capacity(std::mem::size_of::<i64>());
         while mag > 0 {
             digits.push((mag & 0xff) as u8);
             mag >>= 8;
