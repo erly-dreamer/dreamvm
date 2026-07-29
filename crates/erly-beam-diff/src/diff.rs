@@ -115,17 +115,21 @@ fn diff_imports(
 // Attributes
 // ---------------------------------------------------------------------------
 
-/// Group a proplist into a `BTreeMap<Atom, Vec<Term>>` so multiset
+/// Group a proplist into a `BTreeMap<&Atom, Vec<&Term>>` so multiset
 /// comparison can run per-key.
 ///
 /// Order under each key preserves source order; the diff compares
 /// value vectors as ordered sequences.
-fn group_proplist(entries: &[(Atom, Term)]) -> BTreeMap<Atom, Vec<Term>> {
-    let mut out: BTreeMap<Atom, Vec<Term>> = BTreeMap::new();
+fn group_proplist(entries: &[(Atom, Term)]) -> BTreeMap<&Atom, Vec<&Term>> {
+    let mut out: BTreeMap<&Atom, Vec<&Term>> = BTreeMap::new();
     for (k, v) in entries {
-        out.entry(k.clone()).or_default().push(v.clone());
+        out.entry(k).or_default().push(v);
     }
     out
+}
+
+fn clone_terms(terms: &[&Term]) -> Vec<Term> {
+    terms.iter().map(|term| (*term).clone()).collect()
 }
 
 fn diff_attributes(left: &[(Atom, Term)], right: &[(Atom, Term)]) -> AttributesDiff {
@@ -138,21 +142,21 @@ fn diff_attributes(left: &[(Atom, Term)], right: &[(Atom, Term)]) -> AttributesD
             Some(rv) if rv == lv => {}
             Some(rv) => {
                 diff.changed.insert(
-                    k.clone(),
+                    (*k).clone(),
                     AttributeValueDiff {
-                        left: lv.clone(),
-                        right: rv.clone(),
+                        left: clone_terms(lv),
+                        right: clone_terms(rv),
                     },
                 );
             }
             None => {
-                diff.removed.insert(k.clone(), lv.clone());
+                diff.removed.insert((*k).clone(), clone_terms(lv));
             }
         }
     }
     for (k, rv) in &r {
         if !l.contains_key(k) {
-            diff.added.insert(k.clone(), rv.clone());
+            diff.added.insert((*k).clone(), clone_terms(rv));
         }
     }
     diff
@@ -214,14 +218,14 @@ fn diff_compile_info(left: &CompiledModule, right: &CompiledModule) -> CompileIn
                 // `source_changed` for the string keys.
                 "version" | "source" => {}
                 "options" => {
-                    diff.options_changed = Some((lv.clone(), rv.clone()));
+                    diff.options_changed = Some((clone_terms(lv), clone_terms(rv)));
                 }
                 _ => {
                     diff.other.insert(
-                        k.clone(),
+                        (*k).clone(),
                         AttributeValueDiff {
-                            left: lv.clone(),
-                            right: rv.clone(),
+                            left: clone_terms(lv),
+                            right: clone_terms(rv),
                         },
                     );
                 }
@@ -230,9 +234,9 @@ fn diff_compile_info(left: &CompiledModule, right: &CompiledModule) -> CompileIn
                 // One-sided: every key (including the named ones) flows
                 // into `other` so the loss is visible.
                 diff.other.insert(
-                    k.clone(),
+                    (*k).clone(),
                     AttributeValueDiff {
-                        left: lv.clone(),
+                        left: clone_terms(lv),
                         right: Vec::new(),
                     },
                 );
@@ -242,10 +246,10 @@ fn diff_compile_info(left: &CompiledModule, right: &CompiledModule) -> CompileIn
     for (k, rv) in &r {
         if !l.contains_key(k) {
             diff.other.insert(
-                k.clone(),
+                (*k).clone(),
                 AttributeValueDiff {
                     left: Vec::new(),
-                    right: rv.clone(),
+                    right: clone_terms(rv),
                 },
             );
         }

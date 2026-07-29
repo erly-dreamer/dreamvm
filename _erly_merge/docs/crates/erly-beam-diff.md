@@ -389,7 +389,9 @@ user diffing their own modules.
 - Budget: under 5 ms per typical pair; sub-100 ms on
   worst-case OTP-internals pairs. Diff is O(n + m) per axis
   via `BTreeMap` insertion + lookup; the log-factor is
-  invisible against decode cost upstream.
+  invisible against decode cost upstream. Attribute and
+  compile-info grouping borrows decoded terms, cloning only
+  values that appear in the owned diff result.
 - Benchmarks: not earned at v0.1. The crate is downstream of
   expensive decode work; callers measure end-to-end (decode
   + diff) and the diff layer is rarely the bottleneck. Adding
