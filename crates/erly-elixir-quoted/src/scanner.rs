@@ -631,8 +631,7 @@ fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
             continue;
         }
         let suffix_text = &source[alias_node.start_byte()..alias_node.end_byte()];
-        let mut parts = prefix_parts.clone();
-        parts.extend(suffix_text.split('.').map(|s| s.to_owned()));
+        let parts = expanded_module_parts(&prefix_parts, suffix_text);
         // Span for each entry: the identifier within the tuple.
         let entry_span = byte_range(alias_node);
         result.push(AliasCall {
@@ -675,8 +674,7 @@ fn expand_multi_import(dot: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCa
             continue;
         }
         let suffix_text = &source[alias_node.start_byte()..alias_node.end_byte()];
-        let mut parts = prefix_parts.clone();
-        parts.extend(suffix_text.split('.').map(|s| s.to_owned()));
+        let parts = expanded_module_parts(&prefix_parts, suffix_text);
         result.push(ImportCall {
             module: ModuleName { parts },
             span: byte_range(alias_node),
@@ -712,8 +710,7 @@ fn expand_multi_require(dot: tree_sitter::Node<'_>, source: &str) -> Vec<Require
             continue;
         }
         let suffix_text = &source[alias_node.start_byte()..alias_node.end_byte()];
-        let mut parts = prefix_parts.clone();
-        parts.extend(suffix_text.split('.').map(|s| s.to_owned()));
+        let parts = expanded_module_parts(&prefix_parts, suffix_text);
         result.push(RequireCall {
             module: ModuleName { parts },
             as_alias: None,
@@ -722,6 +719,14 @@ fn expand_multi_require(dot: tree_sitter::Node<'_>, source: &str) -> Vec<Require
         });
     }
     result
+}
+
+fn expanded_module_parts(prefix_parts: &[String], suffix_text: &str) -> Vec<String> {
+    let suffix_parts = suffix_text.split('.');
+    let mut parts = Vec::with_capacity(prefix_parts.len() + suffix_parts.clone().count());
+    parts.extend(prefix_parts.iter().cloned());
+    parts.extend(suffix_parts.map(str::to_owned));
+    parts
 }
 
 /// Extract require calls from a `require` call node.

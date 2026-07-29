@@ -380,7 +380,9 @@ recovers from syntax errors; the scanner trusts that recovery.
   module/function/relationship calls. `probe` rejects files
   without a `defmodule` spelling before parsing. Candidates use
   a bare tree-sitter tree without Rowan nodes, diagnostics, or
-  kind-string allocation.
+  kind-string allocation. Brace-expanded module paths reserve
+  their complete prefix and suffix capacity before cloning the
+  owned path segments required by each result.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that scans hundreds of source files per second.
 
