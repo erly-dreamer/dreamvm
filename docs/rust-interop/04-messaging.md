@@ -118,7 +118,7 @@ when possible and recognizes the standard OTP envelopes around it:
 | `Call { msg, from }` | `{'$gen_call', From, Msg}` |
 | `Cast(msg)` | `{'$gen_cast', Msg}` |
 | `Info(msg)` | an unwrapped term that decodes as `T` |
-| `Down { mref, pid, reason }` | `{'DOWN', Ref, process, Pid, Reason}` |
+| `Down { mref, object, reason }` | `{'DOWN', Ref, process, Pid \| {Name, Node}, Reason}` |
 | `Exit { pid, reason }` | `{'EXIT', Pid, Reason}` for a process trapping exits |
 | `Signal`, `NodeUp`, `NodeDown` | subscribed kernel events |
 | `PgJoin { subscription, group, pids }`, `PgLeave { .. }` | group changes after a fiber calls `pg_monitor` |
@@ -134,6 +134,12 @@ storage, so a delivery may be held while a fiber suspends. It can also move to
 another task when `T` is `Send`. `Delivery::as_foreign_term()` returns a
 `TermRef` only for `Foreign`; reasons are available from their own owned
 fields.
+
+The `object` in `Delivery::Down` is the target originally passed to the
+monitor. Match `DownObject::Pid(pid)` for a direct pid monitor or
+`DownObject::NameOnNode { name, node }` for a registered-name monitor. Keeping
+the name and node matters because that name may have been unregistered or
+rebound before the `DOWN` arrives.
 
 Kernel event variants are only classified after the corresponding source has
 been enabled. Fibers can enable pg membership events with `Fiber::pg_monitor`,

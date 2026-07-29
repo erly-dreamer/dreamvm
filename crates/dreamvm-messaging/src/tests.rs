@@ -15,8 +15,8 @@ use dreamvm_term::{Pid as TermPid, Ref as TermRef, ReprView, Term};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::{
-    Delivery, Dest, DestError, GenCallError, IntoDest, KernelMask, NodeDownReason, NodeType,
-    Request, Sig, classify, classify_scoped, gen_call_send,
+    Delivery, Dest, DestError, DownObject, GenCallError, IntoDest, KernelMask, NodeDownReason,
+    NodeType, Request, Sig, classify, classify_scoped, gen_call_send,
 };
 
 // ---------------------------------------------------------------------------
@@ -187,7 +187,7 @@ fn classify_gen_cast_is_a_cast() {
 }
 
 #[test]
-fn classify_down_carries_ref_pid_reason() {
+fn classify_down_carries_ref_pid_object_and_reason() {
     // {'DOWN', Ref, process, Pid, Reason}
     let term = Term::tuple(vec![
         atom_term("DOWN"),
@@ -197,7 +197,11 @@ fn classify_down_carries_ref_pid_reason() {
         atom_term("boom"),
     ]);
     match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
-        Delivery::Down { mref, pid, reason } => {
+        Delivery::Down {
+            mref,
+            object: DownObject::Pid(pid),
+            reason,
+        } => {
             assert_eq!(mref, dream_ref(11));
             assert_eq!(pid, dream_pid(9));
             assert!(
@@ -205,6 +209,34 @@ fn classify_down_carries_ref_pid_reason() {
             );
         }
         _ => panic!("a process DOWN must classify as Down"),
+    }
+}
+
+#[test]
+fn classify_down_preserves_a_registered_name_and_node_object() {
+    // {'DOWN', Ref, process, {Name, Node}, Reason}
+    let object = Term::tuple2(atom_term("worker"), atom_term("remote@host"));
+    let term = Term::tuple(vec![
+        atom_term("DOWN"),
+        ref_term(12),
+        atom_term("process"),
+        object,
+        atom_term("noconnection"),
+    ]);
+    match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
+        Delivery::Down {
+            mref,
+            object: DownObject::NameOnNode { name, node },
+            reason,
+        } => {
+            assert_eq!(mref, dream_ref(12));
+            assert_eq!(name.as_str(), "worker");
+            assert_eq!(node.as_str(), "remote@host");
+            assert!(
+                matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection")
+            );
+        }
+        other => panic!("a named process DOWN must retain its object, got {other:?}"),
     }
 }
 

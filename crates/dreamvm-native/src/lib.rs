@@ -289,8 +289,8 @@ pub mod messaging {
     //! [`NodeDest`](crate::process::NodeDest) values instead.
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
-        Delivery, Dest, DestError, IntoDest, KernelMask, NodeDownReason, NodeInfo, NodeType,
-        ReplyError, ReplyScopeError, ReplyTo, Sig, classify,
+        Delivery, Dest, DestError, DownObject, IntoDest, KernelMask, NodeDownReason, NodeInfo,
+        NodeType, ReplyError, ReplyScopeError, ReplyTo, Sig, classify,
     };
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
@@ -964,7 +964,7 @@ pub mod prelude {
     #[cfg(feature = "beam")]
     pub use crate::embed::DistributedSpawnCleanupLimit;
     pub use crate::embed::{AtomLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig};
-    pub use crate::messaging::{Delivery, Request};
+    pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
         Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, NodeName, PendingWorkLimits,
         Pid, ProcessHandle, ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction,

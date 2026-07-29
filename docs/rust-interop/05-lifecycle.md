@@ -332,7 +332,8 @@ An abnormal post-start exit follows the ordinary BEAM process rules:
 
 - Linked processes exit too unless they trap exits.
 - A process with `trap_exit` receives `Delivery::Exit { pid, reason }`.
-- A monitor receives `Delivery::Down { mref, pid, reason }`.
+- A monitor receives `Delivery::Down { mref, object, reason }`; `object` is a
+  `DownObject::Pid` or the original `DownObject::NameOnNode`.
 - A supervisor applies the child's configured `RestartType` and restart
   intensity.
 

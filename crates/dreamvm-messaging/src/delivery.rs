@@ -3,10 +3,28 @@
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{Decode, OwnedTerm, TermRef};
 use dreamvm_term::{Pid, Ref, ReprView, Term};
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
 
 use crate::kernel::NodeInfo;
 use crate::reply::{ReplyScope, ReplyTo};
+
+/// The object reported by an OTP process monitor's `DOWN` message.
+///
+/// A monitor created from a pid reports that pid. A monitor created from a
+/// registered-name target reports the original `{Name, Node}` pair, even if
+/// the name was later unregistered or rebound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownObject {
+    /// A process monitored directly by pid.
+    Pid(Pid),
+    /// A registered process name monitored on a specific node.
+    NameOnNode {
+        /// The registered name from the original monitor target.
+        name: Atom,
+        /// The node from the original monitor target.
+        node: NodeName,
+    },
+}
 
 /// A received message after classifying its OTP envelope.
 ///
@@ -36,12 +54,12 @@ pub enum Delivery<T> {
     /// A plain message that decoded as your protocol `T` but carried no OTP
     /// envelope.
     Info(T),
-    /// A `{'DOWN', Ref, process, Pid, Reason}` monitor down.
+    /// A `{'DOWN', Ref, process, Object, Reason}` monitor down.
     Down {
         /// The monitor ref that fired.
         mref: Ref,
-        /// The pid that went down.
-        pid: Pid,
+        /// The original monitor object: a pid or registered `{Name, Node}`.
+        object: DownObject,
         /// The complete exit reason.
         reason: OwnedTerm,
     },
@@ -121,7 +139,8 @@ impl<T> Delivery<T> {
 ///   not decode as `T`, the complete envelope becomes
 ///   [`Foreign`](Delivery::Foreign) and no reply capability is extracted.
 /// - `{'$gen_cast', Msg}` -> [`Cast`](Delivery::Cast).
-/// - `{'DOWN', Ref, process, Pid, Reason}` -> [`Down`](Delivery::Down).
+/// - `{'DOWN', Ref, process, Pid | {Name, Node}, Reason}` ->
+///   [`Down`](Delivery::Down).
 /// - `{'EXIT', Pid, Reason}` -> [`Exit`](Delivery::Exit).
 /// - anything else: `Msg` decodes as `T` -> [`Info`](Delivery::Info); a decode
 ///   miss -> [`Foreign`](Delivery::Foreign) with the complete original term.
@@ -157,7 +176,15 @@ pub fn classify<T: Decode>(msg: OwnedTerm, mask: KernelMask) -> Delivery<T> {
         Decision::Call { msg: m, from } => Delivery::Call { msg: m, from },
         Decision::Cast(m) => Delivery::Cast(m),
         Decision::Info(m) => Delivery::Info(m),
-        Decision::Down { mref, pid, reason } => Delivery::Down { mref, pid, reason },
+        Decision::Down {
+            mref,
+            object,
+            reason,
+        } => Delivery::Down {
+            mref,
+            object,
+            reason,
+        },
         Decision::Exit { pid, reason } => Delivery::Exit { pid, reason },
         Decision::Foreign => Delivery::Foreign(msg),
     }
@@ -279,7 +306,7 @@ enum Decision<T> {
     Info(T),
     Down {
         mref: Ref,
-        pid: Pid,
+        object: DownObject,
         reason: OwnedTerm,
     },
     Exit {
@@ -309,14 +336,14 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
             Ok(m) => Decision::Cast(m),
             Err(_) => Decision::Foreign,
         },
-        // {'DOWN', Ref, process, Pid, Reason}: process monitors only (a port
-        // Port DOWN messages have no dedicated Delivery arm and fall through
-        // to Info or Foreign.
+        // {'DOWN', Ref, process, Pid | {Name, Node}, Reason}: process monitors
+        // only. Port DOWN messages have no dedicated Delivery arm and fall
+        // through to Info or Foreign.
         (5, Some("DOWN")) if tag_name(&elems[2]) == Some("process") => {
-            match (elems[1].as_reference(), elems[3].as_pid()) {
-                (Some(mref), Some(pid)) => Decision::Down {
+            match (elems[1].as_reference(), decode_down_object(&elems[3])) {
+                (Some(mref), Some(object)) => Decision::Down {
                     mref: mref.clone(),
-                    pid: pid.clone(),
+                    object,
                     reason: OwnedTerm::from_raw(&elems[4]),
                 },
                 _ => info_or_foreign::<T>(term),
@@ -332,6 +359,23 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
         },
         _ => info_or_foreign::<T>(term),
     }
+}
+
+/// Decode the fourth element of a process `DOWN` message.
+fn decode_down_object(term: &Term) -> Option<DownObject> {
+    if let Some(pid) = term.as_pid() {
+        return Some(DownObject::Pid(pid.clone()));
+    }
+
+    let ReprView::Tuple(parts) = term.view() else {
+        return None;
+    };
+    if parts.len() != 2 {
+        return None;
+    }
+    let name = parts[0].as_atom()?.atom().clone();
+    let node = NodeName::parse(parts[1].as_atom()?.atom().as_str()).ok()?;
+    Some(DownObject::NameOnNode { name, node })
 }
 
 /// A term carrying no recognised OTP envelope: decode it as the protocol `T`

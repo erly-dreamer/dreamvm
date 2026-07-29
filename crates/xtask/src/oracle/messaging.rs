@@ -1,9 +1,10 @@
 //! Pinned-OTP producer for the `dreamvm-messaging` wire transcript.
 //!
-//! The escript captures actual messages from `gen`, `gen_server`, `pg`, and
-//! `net_kernel`, plus an `undef` exception stack. Opaque identities vary on
-//! every run, so verification compares a stable protocol projection rather
-//! than requiring byte-identical pids, refs, and connection ids.
+//! The escript captures actual messages from `gen`, process monitors,
+//! `gen_server`, `pg`, and `net_kernel`, plus an `undef` exception stack.
+//! Opaque identities vary on every run, so verification compares a stable
+//! protocol projection rather than requiring byte-identical pids, refs, and
+//! connection ids.
 
 use std::process::Command;
 

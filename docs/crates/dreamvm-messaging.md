@@ -23,6 +23,8 @@ For application examples, see
   native process: pids, registered names, `{name, node}`, `global`, and `via`.
 - `gen_call_send` constructs the in-scheduler client request and returns the
   monitor ref used to match either its reply or its `DOWN`.
+- `DownObject` preserves whether a process monitor targeted a pid or a
+  registered `{Name, Node}` pair.
 - `ProcessMonitor` and `ProcessEffectError` provide the common vocabulary for
   links and monitors across fiber, async, and thread process homes.
 
@@ -62,6 +64,11 @@ runtime, where a timed-out call can cancel its alias and safely discard a late
 reply. Like OTP, an in-scheduler synchronous call to the caller's own pid is
 rejected as `calling_self` before DREAM creates a monitor or sends a message;
 the caller maps that typed error to an exit.
+
+Process-monitor `DOWN` messages expose their fourth element as `DownObject`.
+Direct pid monitors produce `DownObject::Pid`; registered-name monitors produce
+`DownObject::NameOnNode`, retaining both the name and node from the original
+monitor target.
 
 ## Ownership and suspension
 

@@ -778,7 +778,11 @@ fn async_context_reports_dead_link_and_delivers_dead_monitor_down() {
             .await
             .expect("monitoring a dead pid still returns its ref");
         match ctx.recv::<i64>().await {
-            Some(Delivery::Down { mref, pid, reason }) => {
+            Some(Delivery::Down {
+                mref,
+                object: dreamvm_messaging::DownObject::Pid(pid),
+                reason,
+            }) => {
                 assert_eq!(mref, *monitor.as_ref());
                 assert_eq!(pid, absent_for_body);
                 assert!(format!("{:?}", reason.borrow()).contains("noproc"));

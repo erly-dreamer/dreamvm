@@ -50,16 +50,16 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:rust/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (201 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (202 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 34 common-path items.
+`use dreamvm_native::prelude::*` names 35 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (34 items)
+### Curated prelude (35 items)
 
 - `Atom`
 - `AtomLimit`
@@ -69,6 +69,7 @@ The named modules below remain the complete facade.
 - `DecodeRef`
 - `Delivery`
 - `DistributedSpawnCleanupLimit`
+- `DownObject`
 - `Encode`
 - `ExitReason`
 - `ExitReasonExt`
@@ -117,13 +118,14 @@ The named modules below remain the complete facade.
 | `TermBuilder` | `dreamvm-nif` |
 | `TermRef` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` -- tier `experimental` (14 items)
+### `dreamvm_native::messaging` -- tier `experimental` (15 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `Delivery` | `dreamvm-messaging` |
 | `Dest` | `dreamvm-messaging` |
 | `DestError` | `dreamvm-messaging` |
+| `DownObject` | `dreamvm-messaging` |
 | `IntoDest` | `dreamvm-messaging` |
 | `KernelMask` | `dreamvm-messaging` |
 | `NodeDownReason` | `dreamvm-messaging` |

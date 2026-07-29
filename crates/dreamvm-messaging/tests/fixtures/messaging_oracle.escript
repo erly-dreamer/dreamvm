@@ -6,6 +6,7 @@
 %% - lib/stdlib/src/gen_server.erl:2007-2073
 %% - lib/kernel/src/pg.erl:272-352, 639-645
 %% - lib/kernel/src/net_kernel.erl:468-676
+%% - erts/emulator/beam/erl_proc_sig_queue.c:4910-5036
 
 main(["--verify", Existing]) ->
     {ok, Bytes} = file:read_file(Existing),
@@ -34,6 +35,7 @@ capture_transcript() ->
         end
     ),
     MultiCall = capture_multi_call(Parent),
+    NamedDown = capture_named_down(),
     {PgJoin, PgLeave} = capture_pg_deltas(),
     {NodeUp, NodeDown} = capture_node_events(),
     Undef = capture_undef(),
@@ -41,6 +43,7 @@ capture_transcript() ->
         {plain_gen_call, Plain},
         {alias_gen_call, Alias},
         {multi_call_gen_call, MultiCall},
+        {named_down, NamedDown},
         {pg_join, PgJoin},
         {pg_leave, PgLeave},
         {nodeup, NodeUp},
@@ -96,6 +99,16 @@ capture_multi_call(Parent) ->
         {caller_result, multi_call, _Result} -> Message
     after 5000 ->
         error(multi_call_caller_timeout)
+    end.
+
+capture_named_down() ->
+    Name = dreamvm_messaging_oracle_missing,
+    Node = node(),
+    Ref = erlang:monitor(process, {Name, Node}),
+    receive
+        Down = {'DOWN', Ref, process, {Name, Node}, noproc} -> Down
+    after 5000 ->
+        error(named_down_timeout)
     end.
 
 capture_pg_deltas() ->
@@ -163,6 +176,7 @@ project(Transcript) ->
     {plain_gen_call, Plain} = lists:keyfind(plain_gen_call, 1, Transcript),
     {alias_gen_call, Alias} = lists:keyfind(alias_gen_call, 1, Transcript),
     {multi_call_gen_call, MultiCall} = lists:keyfind(multi_call_gen_call, 1, Transcript),
+    {named_down, NamedDown} = lists:keyfind(named_down, 1, Transcript),
     {pg_join, PgJoin} = lists:keyfind(pg_join, 1, Transcript),
     {pg_leave, PgLeave} = lists:keyfind(pg_leave, 1, Transcript),
     {nodeup, NodeUp} = lists:keyfind(nodeup, 1, Transcript),
@@ -172,6 +186,7 @@ project(Transcript) ->
         project_gen_call(Plain),
         project_gen_call(Alias),
         project_gen_call(MultiCall),
+        project_named_down(NamedDown),
         project_pg(PgJoin, PgLeave),
         project_nodes(NodeUp, NodeDown),
         project_undef(Undef)
@@ -187,6 +202,9 @@ project_reply_tag([alias | Ref]) when is_reference(Ref) ->
 project_reply_tag([[alias | Alias] | Monitor])
         when is_reference(Alias), is_reference(Monitor) ->
     multi_call_alias_ref.
+
+project_named_down({'DOWN', Ref, process, {Name, Node}, Reason}) ->
+    {named_down, is_reference(Ref), Name, is_atom(Node), Reason}.
 
 project_pg(
     {JoinRef, join, Group, JoinPids},

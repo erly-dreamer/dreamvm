@@ -104,7 +104,7 @@ mod request;
 #[cfg(test)]
 mod tests;
 
-pub use delivery::{Delivery, classify, classify_scoped};
+pub use delivery::{Delivery, DownObject, classify, classify_scoped};
 pub use dest::{Dest, DestError, IntoDest};
 pub use env_import::EnvImportHost;
 pub use gen_call::{GenCallError, GenCallRef, gen_call_send};
