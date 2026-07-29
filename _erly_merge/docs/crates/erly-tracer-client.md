@@ -190,15 +190,13 @@ pub enum TracerError {
   without a concrete caller.
 - **Direct async-`Read` adapter (no `spawn_blocking`).** The
   tokio-side wrapper `erly-trace-tokio` already drives this
-  crate inside `tokio::task::spawn_blocking`, satisfying the
-  public async contract. A native async-`Read` rewrite would
+  crate from one persistent blocking reader per session,
+  satisfying the public async contract without allocating a
+  task for each event. A native async-`Read` rewrite would
   duplicate the framing logic this crate owns and add an
-  `AsyncRead` dependency. *Engineering reason:* the
-  `spawn_blocking` path is observably async to the caller
-  (`erly-trace-tokio::TraceTokioSession::next_event().await`
-  does not block the runtime); the thread-pool hop is
-  measurable only when the blocking pool saturates, which has
-  not been demonstrated on the realistic per-event workload.
+  `AsyncRead` dependency. *Engineering reason:* the persistent
+  reader removes the hot-path scheduling cost. A second framing
+  implementation is not justified.
 - **Live integration test against a running BEAM node.** v0.1
   ships unit tests that drive a `TcpListener` in a thread
   and feed bytes from existing erly-trace-events fixtures
@@ -316,8 +314,8 @@ panics on user input or socket bytes.
    captures the wire bytes via a small client.
 3. **Async wrapper crate.** Resolved in favour of tokio: the
    async wrapper is `erly-trace-tokio`, which drives this
-   crate inside `tokio::task::spawn_blocking`. A native
-   async-`Read` adapter (no `spawn_blocking`) remains
+   crate from one persistent blocking reader per session. A
+   native async-`Read` adapter (no `spawn_blocking`) remains
    deferred; see *Out of scope*.
 
 ## Notes on design choices

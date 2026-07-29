@@ -9,9 +9,10 @@ description = "Async tokio client for the OTP dbg tracer: recipe-driven, async-s
 
 # Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # erly-erldist-tokio (also layer 5) per ADR 0009. Tokio only; no blocking
-# I/O on the control plane per ADR 0002. The tracer data stream (TCP) is
-# driven via tokio::task::spawn_blocking since erly-tracer-client is
-# built on std::io::Read; the control-plane RPC loop is fully async.
+# I/O on the control plane per ADR 0002. One persistent
+# tokio::task::spawn_blocking reader drives each tracer data stream since
+# erly-tracer-client is built on std::io::Read; the control-plane RPC loop
+# is fully async.
 # See docs/crates/erly-trace-tokio.md for scope and design notes.
 
 [dependencies]

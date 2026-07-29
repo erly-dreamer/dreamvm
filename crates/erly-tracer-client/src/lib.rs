@@ -67,7 +67,7 @@
 //!
 //! Blocking. [`TracerClient`] blocks on the source's `read` call; there is no
 //! async surface at this layer. For async tracing use `erly-trace-tokio`,
-//! which drives this crate through `spawn_blocking`.
+//! which drives this crate from one persistent blocking task per session.
 //!
 //! The framing has no resync: an unknown Op byte or a truncated header is
 //! fatal and the reader stops. Declared frame bodies are capped at 64 MiB so

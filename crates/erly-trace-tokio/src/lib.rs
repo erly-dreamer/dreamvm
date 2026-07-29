@@ -98,9 +98,9 @@
 //! ## Runtime stance and limitations
 //!
 //! Tokio. The client drives a per-peer background task for the control
-//! plane. The tracer TCP data stream is a blocking `std::net::TcpStream`
-//! read inside `tokio::task::spawn_blocking`, so the async runtime is
-//! not blocked while waiting for the next event.
+//! plane. One persistent `tokio::task::spawn_blocking` reader drives the
+//! blocking tracer TCP stream for each session and feeds a bounded channel,
+//! so the async runtime is not blocked and no task is allocated per event.
 //!
 //! At most one [`TraceTokioSession`] may be alive per [`TraceTokioClient`]
 //! at a time; the `&mut self` borrow on [`TraceTokioClient::trace`]

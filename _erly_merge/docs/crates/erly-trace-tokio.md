@@ -17,10 +17,12 @@ drives it by calling `session.next_event().await` in a loop.
 The async counterpart of `erly-trace-blocking`. Control-plane RPCs
 (setup and teardown) use `AsyncClient` from `erly-rpc-tokio`. The
 tracer data stream is a buffered blocking `std::net::TcpStream` driven
-inside `tokio::task::spawn_blocking`; both the initial tracer-port
-connection and subsequent blocking reads are offloaded so neither can
-stall a Tokio worker. `erly-tracer-client` is built on
-`std::io::Read` and does not require an async `Read` adapter for v0.1.
+by one persistent `tokio::task::spawn_blocking` reader per session.
+The reader feeds a bounded channel, so neither the initial tracer-port
+connection nor subsequent reads can stall a Tokio worker, and event
+delivery does not allocate a new task for each frame.
+`erly-tracer-client` is built on `std::io::Read` and does not require
+an async `Read` adapter for v0.1.
 
 The component pieces:
 
@@ -83,11 +85,11 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> { /* private */ }
 
 impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
-    /// Pull the next typed event. Awaits on a spawn_blocking-driven
-    /// buffered TcpStream. Returns `Ok(None)` on clean stop (`max_events` /
-    /// `max_duration` reached, remote tracer closed, or `stop()`
-    /// called). Cancellation-safe: dropping this future retains its
-    /// in-flight read, and the next call resumes awaiting that read.
+    /// Pull the next typed event. Awaits a bounded channel fed by one
+    /// persistent blocking reader. Returns `Ok(None)` on clean stop
+    /// (`max_events` / `max_duration` reached, remote tracer closed,
+    /// or `stop()` called). Cancellation-safe: dropping this future
+    /// leaves any queued message and in-flight read intact.
     pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError>;
 
     /// Stop early. Issues `dbg:stop()` RPC and closes the
@@ -124,12 +126,12 @@ question.
 
 ### Cancellation safety
 
-`TraceTokioSession::next_event` keeps its `spawn_blocking` join handle in
-the session before awaiting it. If a timeout or `tokio::select!` branch
-drops the future, the blocking socket read continues in the background;
-the next `next_event` call resumes that same read. Cancellation therefore
-does not discard the tracer stream, fabricate `RemoteClosed`, or skip the
-event that was already in flight.
+`TraceTokioSession::next_event` awaits the receiver side of a bounded
+channel. Tokio's channel receive is cancellation-safe, and the persistent
+blocking reader owns the socket for the session. If a timeout or
+`tokio::select!` branch drops the future, any queued message remains queued
+and the socket read continues. The next `next_event` call therefore yields
+the same event or error without fabricating `RemoteClosed`.
 
 ### Error type
 
@@ -189,17 +191,14 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
 
 ### Deferred (with engineering reason)
 
-- **Async `Read` adapter for the tracer stream.** The tracer
-  TCP stream is driven inside `tokio::task::spawn_blocking`
-  using the synchronous `erly-tracer-client::TracerClient`.
-  A native async-`Read` rewrite would duplicate the framing
-  logic `erly-tracer-client` owns and add an `AsyncRead`
-  dependency to this crate. *Engineering reason:* the
-  `spawn_blocking` path satisfies the public async contract
-  (`next_event().await` does not block the runtime); the
-  thread-pool hop is observable only under workloads that
-  saturate the blocking pool, which has not been demonstrated
-  on the realistic per-event workload (ETF decode dominates).
+- **Async `Read` adapter for the tracer stream.** One persistent
+  `spawn_blocking` task drives the synchronous
+  `erly-tracer-client::TracerClient` for the whole session. A native
+  async-`Read` rewrite would duplicate the framing logic
+  `erly-tracer-client` owns and add an `AsyncRead` dependency to this
+  crate. *Engineering reason:* the persistent reader removes per-event
+  task allocation while preserving the tested blocking framing
+  implementation. A second framing implementation is not justified.
 - **`TraceSummary` / `StopReason` type unification with the
   blocking sibling.** Both sessions now own a `LimitTracker` and
   enforce the same budget, and `StopReason` is now structurally
@@ -216,19 +215,21 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
 
 - `TraceTokioClient::connect`, `trace`, `peer`, `close`,
   `rpc_timeout`, `set_rpc_timeout` implemented as documented.
-- `TraceTokioSession::next_event` (spawn_blocking-driven buffered TcpStream)
-  and `stop` implemented. `next_event` enforces `Limits`
-  (`max_events` / `max_duration`) client-side via the shared
-  `LimitTracker`, matching the blocking sibling.
+- `TraceTokioSession::next_event` and `stop` implemented. One persistent
+  blocking reader drives the buffered `TcpStream` and feeds a bounded
+  channel. The reader enforces `Limits` (`max_events` /
+  `max_duration`) via the shared `LimitTracker`, matching the blocking
+  sibling without reading past `max_events`.
 - `TraceSummary`, `StopReason` (including `MaxEvents` /
   `MaxDuration`), `TraceTokioClientError` defined.
 - `with_adapter` constructor (ADR-0024) for sharing an existing
   adapter across BIF families or wiring a non-default transport.
 - Mock-adapter unit tests: control-plane reply shapes (tracer-setup
   RPCs), `BadRpc` detection, `RemoteRefused`, `UnexpectedReply`,
-  and `NodeDown` paths, plus a `max_duration` limit-enforcement
-  test and configured socket read-timeout coverage. Test count:
-  21 (16 inline in `session.rs`, 5 in `tests/reply_unwrapping.rs`).
+  and `NodeDown` paths, plus persistent-reader streaming, limit
+  enforcement, and configured socket read-timeout coverage. Test
+  count: 23 (18 inline in `session.rs`, 5 in
+  `tests/reply_unwrapping.rs`).
 - No oracle file per ADR 0016 (adapter-crate oracle carve-out; wire-format
   oracle is `erly-trace-events` / `erly-etf`).
 - All five workspace gates green.
@@ -239,8 +240,10 @@ Cold-path "don't be embarrassing". Bottleneck is the network round trip
 for setup and the tracer TCP stream bandwidth. Per-event overhead is
 dominated by the inherited `erly-tracer-client` / `erly-trace-events`
 framing. The stream is buffered so the 5-byte header and frame body
-reads do not each force a socket syscall. Benchmarks are deferred per
-ADR 0015.
+reads do not each force a socket syscall. One persistent blocking task
+serves the session, and a one-event channel bounds read-ahead and
+backpressure; the hot path does not allocate or schedule a Tokio task
+per event. Benchmarks are deferred per ADR 0015.
 
 ## Test strategy
 
@@ -249,28 +252,26 @@ ADR 0015.
   `BadRpc`, `RemoteRefused`, `UnexpectedReply`, `NodeDown` paths.
 - **Limit-enforcement test** (`session.rs` inline): the
   `max_duration` short-circuit fires in `check_duration` before any
-  tracer read, so it is testable without a live peer. The
-  `max_events` path needs an event delivered over a real tracer TCP
-  stream, so it is deferred to the realotp gate (same strategy as
-  the blocking sibling, whose `max_events` enforcement is only
-  exercised in its integration suite). The shared `LimitTracker`
-  decision logic itself is unit-tested in `erly-trace-blocking`.
+  tracer read, so it is testable without a live peer. An in-memory
+  `TracerClient` test drives several frames through the persistent
+  reader and verifies that `max_events` stops before the next frame is
+  consumed. The shared `LimitTracker` decision logic itself is
+  unit-tested in `erly-trace-blocking`.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out);
   inherits oracle from `erly-trace-events` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the tokio path; the TCP
-  stream runs inside `spawn_blocking` over the synchronous
-  `erly-tracer-client::TracerClient`, and that exact code path is
-  exercised end-to-end by the blocking sibling's integration suite.
-  The tokio-only delta (the `spawn_blocking` orchestration and the
-  async control-plane RPCs) is covered by the mock-async-adapter
-  tests above. A tokio-path live-OTP integration test lands if the
-  spawn_blocking path ever surfaces an orchestration bug the
-  blocking suite cannot catch.
+  stream uses the synchronous `erly-tracer-client::TracerClient`, and
+  that framing path is exercised end-to-end by the blocking sibling's
+  integration suite. The tokio-only delta (persistent reader,
+  bounded-channel orchestration, cancellation, and the async
+  control-plane RPCs) is covered by the unit and mock-async-adapter
+  tests above. A tokio-path live-OTP integration test lands if this
+  orchestration surfaces a bug the blocking suite cannot catch.
 
 ## Runtime stance
 
 Async (tokio). Layer 5, same-layer edge to `erly-erldist-tokio` per
-ADR 0009. No salsa. The tracer data stream runs inside
-`tokio::task::spawn_blocking`; the control plane uses `AsyncClient`
-from `erly-rpc-tokio`. `Send + 'static` bounds on the adapter generic
-are required by `AsyncClient::spawn`.
+ADR 0009. No salsa. One persistent `tokio::task::spawn_blocking`
+reader drives the tracer data stream for each session; the control
+plane uses `AsyncClient` from `erly-rpc-tokio`. `Send + 'static`
+bounds on the adapter generic are required by `AsyncClient::spawn`.

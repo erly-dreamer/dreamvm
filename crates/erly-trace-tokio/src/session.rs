@@ -1,6 +1,6 @@
 //! `TraceTokioClient` and `TraceTokioSession` runtime.
 
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -14,12 +14,90 @@ use erly_tracer_client::{TraceEvent, TracerClient, TracerError};
 
 use crate::error::TraceTokioClientError;
 
-type TraceReadResult = (
-    TracerClient<TraceStream>,
-    Result<Option<TraceEvent>, TracerError>,
-);
-type TraceReadTask = tokio::task::JoinHandle<TraceReadResult>;
 type TraceStream = BufReader<TcpStream>;
+
+struct TraceReadMessage {
+    result: Result<Option<TraceEvent>, TracerError>,
+    stop_reason: Option<StopReason>,
+}
+
+struct TraceReader {
+    messages: tokio::sync::mpsc::Receiver<TraceReadMessage>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TraceReader {
+    fn spawn<R>(mut tracer: TracerClient<R>, mut limits: recipe::LimitTracker) -> Self
+    where
+        R: Read + Send + 'static,
+    {
+        // A single queued event bounds read-ahead while keeping the blocking
+        // reader independent of the async caller's polling cadence.
+        let (sender, messages) = tokio::sync::mpsc::channel(1);
+        let task = tokio::task::spawn_blocking(move || {
+            loop {
+                if let recipe::LimitDecision::StopMaxDuration = limits.check_duration() {
+                    let _ = sender.blocking_send(TraceReadMessage {
+                        result: Ok(None),
+                        stop_reason: Some(StopReason::MaxDuration),
+                    });
+                    break;
+                }
+
+                let message = match tracer.next_event() {
+                    Ok(Some(event)) => {
+                        let stop_reason = match limits.record_event() {
+                            recipe::LimitDecision::Continue => None,
+                            recipe::LimitDecision::StopMaxEvents => Some(StopReason::MaxEvents),
+                            recipe::LimitDecision::StopMaxDuration => Some(StopReason::MaxDuration),
+                        };
+                        TraceReadMessage {
+                            result: Ok(Some(event)),
+                            stop_reason,
+                        }
+                    }
+                    Ok(None) => TraceReadMessage {
+                        result: Ok(None),
+                        stop_reason: Some(StopReason::RemoteClosed),
+                    },
+                    Err(error) => TraceReadMessage {
+                        result: Err(error),
+                        stop_reason: Some(StopReason::Error),
+                    },
+                };
+                let finished = message.stop_reason.is_some();
+
+                if sender.blocking_send(message).is_err() || finished {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            messages,
+            task: Some(task),
+        }
+    }
+
+    async fn next_message(&mut self) -> Result<TraceReadMessage, TraceTokioClientError> {
+        if let Some(message) = self.messages.recv().await {
+            return Ok(message);
+        }
+
+        let task = self
+            .task
+            .take()
+            .expect("trace reader task is only awaited after its channel closes");
+        match task.await {
+            Ok(()) => Err(TraceTokioClientError::TraceStream(TracerError::Io(
+                std::io::Error::other("trace reader exited without a terminal message"),
+            ))),
+            Err(error) => Err(TraceTokioClientError::TraceStream(TracerError::Io(
+                std::io::Error::other(error),
+            ))),
+        }
+    }
+}
 
 /// Map a `TraceClientError` from the blocking recipe encoders into the
 /// equivalent `TraceTokioClientError`.
@@ -176,8 +254,8 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             Ok(tracer_client) => Ok(TraceTokioSession {
                 client: &self.inner,
                 tracer: Some(tracer_client),
-                read_task: None,
-                limits: recipe::LimitTracker::new(recipe_cfg.limits),
+                reader: None,
+                limits: Some(recipe::LimitTracker::new(recipe_cfg.limits)),
                 stopped: false,
                 stop_reason: StopReason::UserStop,
                 cleanup_done: false,
@@ -234,8 +312,8 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 ///
 /// Yields typed events from the remote tracer port until the caller calls
 /// [`TraceTokioSession::stop`] or the remote closes. The tracer TCP stream is
-/// driven via `tokio::task::spawn_blocking` so the async runtime is not
-/// blocked on the read.
+/// driven by one persistent `tokio::task::spawn_blocking` reader so the async
+/// runtime is not blocked on reads and per-event task allocation is avoided.
 ///
 /// **Cleanup**: call [`stop`](TraceTokioSession::stop) for a clean shutdown
 /// with `dbg:stop()`. Dropping the session without calling `stop`
@@ -245,8 +323,8 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
     client: &'a AsyncClient<A, TraceTokioClientError>,
     tracer: Option<TracerClient<TraceStream>>,
-    read_task: Option<TraceReadTask>,
-    limits: recipe::LimitTracker,
+    reader: Option<TraceReader>,
+    limits: Option<recipe::LimitTracker>,
     stopped: bool,
     stop_reason: StopReason,
     cleanup_done: bool,
@@ -255,27 +333,30 @@ pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
 impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     /// Pull the next typed event asynchronously.
     ///
-    /// The tracer stream is driven via `tokio::task::spawn_blocking` so the
-    /// async runtime is not blocked on the TCP read. Returns `Ok(None)` on
-    /// clean stop (limit reached, remote closed, or session stopped);
-    /// `Err(_)` on framing, transport, or RPC failure.
+    /// The tracer stream is driven by one persistent blocking reader and a
+    /// bounded channel, so the async runtime is not blocked on the TCP read
+    /// and no task is allocated per event. Returns `Ok(None)` on clean stop
+    /// (limit reached, remote closed, or session stopped); `Err(_)` on
+    /// framing, transport, or RPC failure.
     ///
-    /// Cancellation-safe: if this future is dropped while the blocking read
-    /// is in flight, the session retains the task. The next call resumes
-    /// awaiting the same read and yields its event or error.
+    /// Cancellation-safe: cancelling this future does not remove a message
+    /// from the channel. The persistent reader retains the in-flight socket
+    /// read, and the next call yields that event or error.
     pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError> {
         if self.stopped {
             return Ok(None);
         }
 
-        if self.read_task.is_none() {
+        if self.reader.is_none() {
             // Enforce the wall-clock cap before starting each read. Mirrors
             // the blocking sibling (`erly-trace-blocking` session.rs): a
             // quiet stream that has already exceeded `max_duration` stops
-            // here rather than blocking on another read. An in-flight read
-            // from a cancelled caller is resumed before checking a new
-            // operation's budget.
-            if let recipe::LimitDecision::StopMaxDuration = self.limits.check_duration() {
+            // here rather than starting the persistent reader.
+            let limits = self
+                .limits
+                .as_ref()
+                .expect("limits remain in the session until the reader starts");
+            if let recipe::LimitDecision::StopMaxDuration = limits.check_duration() {
                 self.stopped = true;
                 self.stop_reason = StopReason::MaxDuration;
                 return Ok(None);
@@ -290,64 +371,48 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
                 }
             };
 
-            // Keep the join handle in the session before awaiting it. If the
-            // caller cancels `next_event`, the blocking read continues and a
-            // later call resumes awaiting this same task instead of losing
-            // the tracer stream.
-            self.read_task = Some(tokio::task::spawn_blocking(move || {
-                let mut t = tracer;
-                let event = t.next_event();
-                (t, event)
-            }));
+            let limits = self
+                .limits
+                .take()
+                .expect("limits remain in the session until the reader starts");
+            self.reader = Some(TraceReader::spawn(tracer, limits));
         }
 
-        let task_result = self
-            .read_task
+        let message_result = self
+            .reader
             .as_mut()
-            .expect("read task installed above")
+            .expect("trace reader installed above")
+            .next_message()
             .await;
-        self.read_task.take();
-
-        let (tracer_back, event_result) = match task_result {
-            Ok(result) => result,
-            Err(e) => {
+        let message = match message_result {
+            Ok(message) => message,
+            Err(error) => {
                 self.stopped = true;
                 self.stop_reason = StopReason::Error;
-                return Err(TraceTokioClientError::TraceStream(TracerError::Io(
-                    std::io::Error::other(e),
-                )));
+                return Err(error);
             }
         };
 
-        match event_result {
+        match message.result {
             Ok(Some(event)) => {
-                self.tracer = Some(tracer_back);
-                // Account for the delivered event and honour the budget.
-                // The event is still returned to the caller; the session
-                // simply refuses to read again once the budget is
-                // exhausted -- identical semantics to the blocking sibling.
-                match self.limits.record_event() {
-                    recipe::LimitDecision::Continue => {}
-                    recipe::LimitDecision::StopMaxEvents => {
-                        self.stopped = true;
-                        self.stop_reason = StopReason::MaxEvents;
-                    }
-                    recipe::LimitDecision::StopMaxDuration => {
-                        self.stopped = true;
-                        self.stop_reason = StopReason::MaxDuration;
-                    }
+                if let Some(reason) = message.stop_reason {
+                    self.stopped = true;
+                    self.stop_reason = reason;
                 }
                 Ok(Some(event))
             }
             Ok(None) => {
+                let reason = message
+                    .stop_reason
+                    .expect("terminal reader message carries a stop reason");
                 self.stopped = true;
-                self.stop_reason = StopReason::RemoteClosed;
+                self.stop_reason = reason;
                 Ok(None)
             }
-            Err(e) => {
+            Err(error) => {
                 self.stopped = true;
-                self.stop_reason = StopReason::Error;
-                Err(TraceTokioClientError::TraceStream(e))
+                self.stop_reason = message.stop_reason.unwrap_or(StopReason::Error);
+                Err(TraceTokioClientError::TraceStream(error))
             }
         }
     }
@@ -363,6 +428,7 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
         let result = self.run_cleanup_rpc().await;
         self.cleanup_done = true;
         drop(self.tracer.take());
+        drop(self.reader.take());
         let summary = TraceSummary {
             stop_reason: self.stop_reason,
         };
@@ -571,6 +637,12 @@ fn is_pid(t: &Term) -> bool {
 mod tests {
     use super::*;
 
+    fn drop_frame(count: u32) -> Vec<u8> {
+        let mut frame = vec![1];
+        frame.extend_from_slice(&count.to_be_bytes());
+        frame
+    }
+
     async fn connected_tracer_stream(read_timeout: Option<Duration>) -> TraceStream {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let port = listener.local_addr().expect("listener address").port();
@@ -617,14 +689,109 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn trace_reader_pump_streams_multiple_events() {
+        let mut frames = drop_frame(3);
+        frames.extend_from_slice(&drop_frame(5));
+        let tracer = TracerClient::new(std::io::Cursor::new(frames));
+        let limits = recipe::LimitTracker::new(erly_trace_blocking::Limits::default());
+        let mut reader = TraceReader::spawn(tracer, limits);
+
+        let first = reader.next_message().await.expect("first reader message");
+        assert!(matches!(
+            first,
+            TraceReadMessage {
+                result: Ok(Some(TraceEvent::Drop(3))),
+                stop_reason: None,
+            }
+        ));
+
+        let second = reader.next_message().await.expect("second reader message");
+        assert!(matches!(
+            second,
+            TraceReadMessage {
+                result: Ok(Some(TraceEvent::Drop(5))),
+                stop_reason: None,
+            }
+        ));
+
+        let terminal = reader
+            .next_message()
+            .await
+            .expect("terminal reader message");
+        assert!(matches!(
+            terminal,
+            TraceReadMessage {
+                result: Ok(None),
+                stop_reason: Some(StopReason::RemoteClosed),
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn trace_reader_stops_before_reading_past_max_events() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingReader {
+            inner: std::io::Cursor<Vec<u8>>,
+            bytes_read: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.inner.read(buf)?;
+                self.bytes_read.fetch_add(read, Ordering::Relaxed);
+                Ok(read)
+            }
+        }
+
+        let mut frames = drop_frame(1);
+        frames.extend_from_slice(&drop_frame(2));
+        frames.extend_from_slice(&drop_frame(3));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let tracer = TracerClient::new(CountingReader {
+            inner: std::io::Cursor::new(frames),
+            bytes_read: Arc::clone(&bytes_read),
+        });
+        let limits = recipe::LimitTracker::new(erly_trace_blocking::Limits {
+            max_events: Some(2),
+            max_duration: None,
+            read_timeout: None,
+        });
+        let mut reader = TraceReader::spawn(tracer, limits);
+
+        let first = reader.next_message().await.expect("first reader message");
+        assert!(matches!(
+            first,
+            TraceReadMessage {
+                result: Ok(Some(TraceEvent::Drop(1))),
+                stop_reason: None,
+            }
+        ));
+
+        let second = reader.next_message().await.expect("second reader message");
+        assert!(matches!(
+            second,
+            TraceReadMessage {
+                result: Ok(Some(TraceEvent::Drop(2))),
+                stop_reason: Some(StopReason::MaxEvents),
+            }
+        ));
+        assert_eq!(
+            bytes_read.load(Ordering::Relaxed),
+            10,
+            "reader must not consume the third frame after reaching max_events"
+        );
+    }
+
     // Session-level limit enforcement.
     //
-    // `max_events` needs an event delivered over a real tracer TCP
-    // stream, so that path is covered in the realotp gate (same test
-    // strategy as the blocking sibling). The `max_duration` short-
-    // circuit fires in `check_duration` before any read, so it is
-    // testable here without a live peer: once the wall-clock budget is
-    // spent, `next_event` returns `Ok(None)` with `StopReason::MaxDuration`.
+    // The persistent-reader tests above exercise `max_events` with
+    // in-memory frames. The `max_duration` short-circuit fires in
+    // `check_duration` before any read, so it is testable here without
+    // a live peer: once the wall-clock budget is spent, `next_event`
+    // returns `Ok(None)` with `StopReason::MaxDuration`.
     #[tokio::test]
     async fn next_event_stops_on_max_duration() {
         use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
@@ -635,12 +802,12 @@ mod tests {
         let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
             client: &client,
             tracer: None,
-            read_task: None,
-            limits: recipe::LimitTracker::new(Limits {
+            reader: None,
+            limits: Some(recipe::LimitTracker::new(Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_millis(1)),
                 read_timeout: None,
-            }),
+            })),
             stopped: false,
             stop_reason: StopReason::UserStop,
             cleanup_done: true,
@@ -672,9 +839,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept tracer client");
             std::thread::sleep(Duration::from_millis(100));
-            let mut frame = vec![1];
-            frame.extend_from_slice(&7u32.to_be_bytes());
-            stream.write_all(&frame).expect("write drop frame");
+            stream.write_all(&drop_frame(7)).expect("write drop frame");
         });
         let stream = TcpStream::connect(addr).expect("connect tracer stream");
 
@@ -683,8 +848,8 @@ mod tests {
         let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
             client: &client,
             tracer: Some(TracerClient::new(BufReader::new(stream))),
-            read_task: None,
-            limits: recipe::LimitTracker::new(Limits::default()),
+            reader: None,
+            limits: Some(recipe::LimitTracker::new(Limits::default())),
             stopped: false,
             stop_reason: StopReason::UserStop,
             cleanup_done: true,
