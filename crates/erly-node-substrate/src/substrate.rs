@@ -159,6 +159,10 @@ pub trait NodeSubstrate {
     fn is_local_pid(&self, pid: &Pid) -> bool;
 
     /// Reply to a decoded `'$gen_call'` envelope.
+    ///
+    /// Alias-routed replies use the alias reference for the distribution route
+    /// and echo the complete reply tag unchanged in `{Tag, Reply}`. This
+    /// distinction is required by `gen_server:multi_call/4`.
     fn reply_gen_call(
         &mut self,
         envelope: &GenCallEnvelope,

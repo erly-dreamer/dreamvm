@@ -1001,11 +1001,13 @@ fn gen_call_try_from_term_alias_path() {
         tail: Box::new(Term::Reference(mref.clone())),
     };
     let request = Term::Atom(Atom::known("get_state"));
-    let term = make_gen_call_term(pid.clone(), alias_tag, request.clone());
+    let term = make_gen_call_term(pid.clone(), alias_tag.clone(), request.clone());
 
     let env = GenCallEnvelope::try_from_term(&term).expect("should decode");
     assert_eq!(env.from_pid, pid);
-    assert!(matches!(env.tag, GenCallTag::Alias(r) if r == mref));
+    assert!(
+        matches!(env.tag, GenCallTag::Alias { alias_ref, reply_tag } if alias_ref == mref && reply_tag == alias_tag)
+    );
     assert_eq!(env.request, request);
 }
 
@@ -5459,7 +5461,7 @@ fn inbound_gen_call_reply_round_trips_through_node() {
     };
     let gen_call_term = Term::Tuple(vec![
         Term::Atom(Atom::known("$gen_call")),
-        Term::Tuple(vec![Term::Pid(caller_pid.clone()), alias_tag]),
+        Term::Tuple(vec![Term::Pid(caller_pid.clone()), alias_tag.clone()]),
         Term::Atom(Atom::known("ping")),
     ]);
 
@@ -5497,7 +5499,7 @@ fn inbound_gen_call_reply_round_trips_through_node() {
         "envelope request must be 'ping'"
     );
     assert!(
-        matches!(&envelope.tag, GenCallTag::Alias(r) if *r == alias_ref),
+        matches!(&envelope.tag, GenCallTag::Alias { alias_ref: actual, reply_tag } if *actual == alias_ref && *reply_tag == alias_tag),
         "envelope tag must be Alias(alias_ref); got {:?}",
         envelope.tag
     );
@@ -5532,10 +5534,10 @@ fn inbound_gen_call_reply_round_trips_through_node() {
         "AliasSend alias must be the tag ref from the $gen_call"
     );
 
-    // OTP gen.erl:549-550 wraps the reply in {[alias|AliasRef], Reply}, so
-    // the message field is a 2-tuple whose second element is our reply payload.
+    // OTP gen.erl:549-550 echoes the complete tag in {Tag, Reply}.
     match reply_message {
         Term::Tuple(ref parts) if parts.len() == 2 => {
+            assert_eq!(parts[0], alias_tag, "reply must echo the inbound tag");
             assert_eq!(
                 parts[1],
                 Term::Atom(Atom::known("pong")),
@@ -5708,21 +5710,28 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
     node.register_name(svc_name.clone(), service.clone())
         .expect("register_name should succeed");
 
-    // Build a $gen_call envelope with the alias tag shape:
-    //   {'$gen_call', {FromPid, [alias | AliasRef]}, Request}
-    // The peer pid and alias ref are peer-side identities.
+    // Build the gen_server:multi_call/4 tag shape:
+    //   {'$gen_call', {FromPid, [[alias | AliasRef] | MonitorRef]}, Request}
+    // The inner AliasRef routes DOP_ALIAS_SEND, while the complete outer tag
+    // must be echoed in the reply.
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let alias_ref = make_ref_for_peer(peer_name_str);
+    let monitor_ref =
+        Ref::new(Atom::known(peer_name_str), 1, &[4, 5, 6]).expect("valid monitor ref");
     let alias_atom_val = Atom::known("alias");
-    let alias_tag = Term::List {
+    let inner_alias_tag = Term::List {
         elements: vec![Term::Atom(alias_atom_val)],
         tail: Box::new(Term::Reference(alias_ref.clone())),
+    };
+    let alias_tag = Term::List {
+        elements: vec![inner_alias_tag],
+        tail: Box::new(Term::Reference(monitor_ref)),
     };
     let gen_call_atom = Atom::known("$gen_call");
     let request = Term::Atom(Atom::known("ping"));
     let envelope_term = Term::Tuple(vec![
         Term::Atom(gen_call_atom),
-        Term::Tuple(vec![Term::Pid(from_pid.clone()), alias_tag]),
+        Term::Tuple(vec![Term::Pid(from_pid.clone()), alias_tag.clone()]),
         request.clone(),
     ]);
 
@@ -5759,7 +5768,16 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
     );
     // The alias extracted from the envelope must match what the peer sent.
     let envelope_alias = match &gen_call_envelope.tag {
-        GenCallTag::Alias(r) => r.clone(),
+        GenCallTag::Alias {
+            alias_ref,
+            reply_tag,
+        } => {
+            assert_eq!(
+                reply_tag, &alias_tag,
+                "envelope must retain the complete multi_call tag"
+            );
+            alias_ref.clone()
+        }
         other => panic!("expected Alias tag in envelope, got {other:?}"),
     };
     assert_eq!(
@@ -5799,7 +5817,7 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
         "AliasSend alias must match the inbound call's alias ref; got {got_alias:?}"
     );
 
-    // Message shape: {[alias | AliasRef], Reply}
+    // Message shape: {[[alias | AliasRef] | MonitorRef], Reply}
     let Term::Tuple(parts) = &got_message else {
         panic!("AliasSend message must be a 2-tuple; got {got_message:?}");
     };
@@ -5807,6 +5825,10 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
         parts.len(),
         2,
         "AliasSend message must be a 2-element tuple; got {got_message:?}"
+    );
+    assert_eq!(
+        parts[0], alias_tag,
+        "AliasSend reply must echo the complete inbound multi_call tag"
     );
     // parts[1] is the reply payload.
     assert_eq!(

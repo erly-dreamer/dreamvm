@@ -40,7 +40,9 @@ fn test_envelope() -> GenCallEnvelope {
 fn assert_mref_tag(tag: &GenCallTag, expected: &Ref) {
     match tag {
         GenCallTag::Mref(actual) => assert_eq!(actual, expected),
-        GenCallTag::Alias(actual) => panic!("expected Mref tag, got Alias({actual:?})"),
+        GenCallTag::Alias { alias_ref, .. } => {
+            panic!("expected Mref tag, got Alias({alias_ref:?})")
+        }
     }
 }
 

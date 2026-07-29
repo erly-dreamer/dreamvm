@@ -58,6 +58,9 @@ loop.
 - `Node::reply_gen_call(envelope, reply)` -- reply to a decoded
   `'$gen_call'` message. Legacy mref replies follow the same
   `DFLAG_SEND_SENDER` envelope selection as ordinary pid sends.
+  Alias-routed replies route by the nested alias reference while echoing the
+  complete received tag, including `gen_server:multi_call/4`'s outer monitor
+  reference.
 - Structured inbound decode: `'$gen_call'` and `{system, ...}` messages
   addressed to a subscribed local pid are decoded at the dist boundary into
   `MailboxEvent::GenCall { envelope }` / `MailboxEvent::SysCall { from_pid,

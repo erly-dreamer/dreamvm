@@ -1023,13 +1023,11 @@ impl NodeCore {
                 // Fire-and-forget if peer gone.
                 let _ = self.send_pid_to_peer(&from_node, envelope.from_pid.clone(), reply_msg);
             }
-            crate::gen_call::GenCallTag::Alias(alias_ref) => {
-                let alias_atom = crate::gen_call::alias_atom();
-                let alias_term = Term::List {
-                    elements: vec![Term::Atom(alias_atom)],
-                    tail: Box::new(Term::Reference(alias_ref.clone())),
-                };
-                let reply_msg = Term::Tuple(vec![alias_term, reply]);
+            crate::gen_call::GenCallTag::Alias {
+                alias_ref,
+                reply_tag,
+            } => {
+                let reply_msg = Term::Tuple(vec![reply_tag.clone(), reply]);
                 let self_pid = self.process_registry.peek_or_synthetic_pid();
                 let msg = DistMessage::AliasSend {
                     from: self_pid,
@@ -1951,6 +1949,50 @@ mod tests {
                 assert_eq!(message, Term::Tuple(vec![Term::Reference(mref), reply]));
             }
             other => panic!("expected SendSender, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gen_call_multi_call_reply_routes_by_alias_and_echoes_complete_tag() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(matches!(
+            core.register_peer(peer, sender),
+            RegisterPeer::Inserted
+        ));
+
+        let peer_atom = Atom::known("peer@127.0.0.1");
+        let remote_pid = Pid::new(peer_atom.clone(), 7, 0, 1);
+        let alias_ref = Ref::new(peer_atom.clone(), 1, &[1, 0, 0]).expect("valid alias ref");
+        let monitor_ref = Ref::new(peer_atom, 1, &[2, 0, 0]).expect("valid monitor ref");
+        let inner_alias_tag = Term::List {
+            elements: vec![Term::Atom(Atom::known("alias"))],
+            tail: Box::new(Term::Reference(alias_ref.clone())),
+        };
+        let reply_tag = Term::List {
+            elements: vec![inner_alias_tag],
+            tail: Box::new(Term::Reference(monitor_ref)),
+        };
+        let envelope = crate::gen_call::GenCallEnvelope {
+            from_pid: remote_pid,
+            tag: crate::gen_call::GenCallTag::Alias {
+                alias_ref: alias_ref.clone(),
+                reply_tag: reply_tag.clone(),
+            },
+            request: Term::Atom(Atom::known("status")),
+        };
+        let reply = Term::Atom(Atom::known("ok"));
+
+        core.reply_gen_call(&envelope, reply.clone())
+            .expect("reply");
+
+        match rx.try_recv().expect("gen call reply queued") {
+            DistMessage::AliasSend { alias, message, .. } => {
+                assert_eq!(alias, alias_ref);
+                assert_eq!(message, Term::Tuple(vec![reply_tag, reply]));
+            }
+            other => panic!("expected AliasSend, got {other:?}"),
         }
     }
 

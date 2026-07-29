@@ -33,8 +33,9 @@ use std::time::{Duration, Instant};
 use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
-    NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection, SendTarget, SpawnResponse,
+    GenCallTag, GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
+    NetKernelStrategy, Node, NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection,
+    SendTarget, SpawnResponse,
 };
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
@@ -1209,12 +1210,13 @@ wait(ErlyPid, Ref, GotExit0, GotDown0) ->
     node.shutdown().ok();
 }
 
-/// Inbound gen_server:call decode and reply: OTP issues
-/// `gen_server:call({erly_target, OurNode}, ping)` from a temporary process;
-/// erly-node-blocking decodes the `'$gen_call'` envelope and replies `pong` via
-/// `Node::reply_gen_call`; the fixture's gen_server:call returns `pong`.
+/// Inbound `gen_server:multi_call/4` decode and reply: OTP issues a call to
+/// `erly_gc_svc` on this node with the nested
+/// `[[alias | AliasRef] | MonitorRef]` tag; erly-node-blocking retains that
+/// complete tag and replies `pong` through its inner alias. The fixture's
+/// `multi_call` returns this node's reply and no bad nodes.
 #[test]
-fn inbound_gen_call_decode_and_reply() {
+fn inbound_gen_server_multi_call_decode_and_reply() {
     if !epmd_available() || !erl_available() {
         return;
     }
@@ -1249,8 +1251,10 @@ fn inbound_gen_call_decode_and_reply() {
     assert!(connected, "timed out waiting for inbound PeerConnected");
     drain_node(&mut node, Duration::from_millis(300));
 
-    // Load a module that calls gen_server:call and registers a sentinel.
-    // Uses try/catch so we can distinguish success from gen_server:call errors.
+    // Load a module that calls gen_server:multi_call/4 and registers a
+    // sentinel. OTP itself validates that the complete nested reply tag is
+    // echoed: a reconstructed [alias | AliasRef] does not match multi_call's
+    // receive clause.
     let result_sentinel = "erly_gc_call_result";
     let error_sentinel = "erly_gc_call_error";
     let our_name_str = our_name.as_str();
@@ -1258,8 +1262,8 @@ fn inbound_gen_call_decode_and_reply() {
         r#"-module(erly_gc_caller).
 -export([run/0]).
 run() ->
-    case (catch gen_server:call({{erly_gc_svc, '{our_name_str}'}}, ping)) of
-        pong ->
+    case (catch gen_server:multi_call(['{our_name_str}'], erly_gc_svc, ping, 5000)) of
+        {{[{{'{our_name_str}', pong}}], []}} ->
             register('{result_sentinel}', self()),
             receive _ -> ok after 60000 -> ok end;
         _Other ->
@@ -1314,13 +1318,27 @@ run() ->
         Term::Atom(Atom::known("ping")),
         "gen_call request should be 'ping'"
     );
+    assert!(
+        matches!(
+            &envelope.tag,
+            GenCallTag::Alias {
+                reply_tag: Term::List { elements, tail },
+                ..
+            } if elements.len() == 1
+                && matches!(elements.first(), Some(Term::List { .. }))
+                && matches!(tail.as_ref(), Term::Reference(_))
+        ),
+        "multi_call must arrive with its complete nested alias/monitor tag; got {:?}",
+        envelope.tag
+    );
 
     node.reply_gen_call(&envelope, Term::Atom(Atom::known("pong")))
         .expect("reply_gen_call failed");
 
     // Drive the node while polling for the sentinel.
-    // The pong reply must flush through TCP to OTP, then OTP's gen_server unblocks,
-    // then the OTP process runs register/2. Keep polling node throughout this window.
+    // The pong reply must flush through TCP to OTP, then OTP's multi_call
+    // receive matches the complete echoed tag and the process registers the
+    // sentinel. Keep polling the node throughout this window.
     let deadline = Instant::now() + TIMEOUT;
     let mut ok_seen = false;
     while Instant::now() < deadline {
@@ -1333,8 +1351,8 @@ run() ->
     let err_seen = fixture.wait_for_registered_name(error_sentinel, Duration::from_millis(100));
     assert!(
         ok_seen,
-        "gen_server:call result sentinel never registered; \
-         error sentinel seen (gen_server:call failed, not pong): {err_seen}"
+        "gen_server:multi_call result sentinel never registered; \
+         error sentinel seen (multi_call failed or did not receive pong): {err_seen}"
     );
 
     node.shutdown().ok();

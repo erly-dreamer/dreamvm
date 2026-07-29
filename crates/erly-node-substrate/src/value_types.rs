@@ -47,7 +47,9 @@ pub enum LinkTarget {
 ///
 /// Wire shape per `gen.erl:240-282`:
 /// `{'$gen_call', {FromPid, Tag}, Request}` where `Tag` is either a bare
-/// monitor `Reference` (local path) or `[alias | Mref]` (remote path, OTP 24+).
+/// monitor `Reference` (local path), `[alias | AliasRef]` (remote path, OTP
+/// 24+), or the `gen_server:multi_call/4` tag
+/// `[[alias | AliasRef] | MonitorRef]`.
 #[derive(Debug, Clone)]
 pub struct GenCallEnvelope {
     /// The caller's pid.
@@ -63,9 +65,18 @@ pub struct GenCallEnvelope {
 pub enum GenCallTag {
     /// Local path: bare monitor reference.
     Mref(Ref),
-    /// Remote path (OTP 24+): `[alias | Mref]` cons cell. Reply routes via
-    /// `DOP_ALIAS_SEND` so it survives a timed-out monitor.
-    Alias(Ref),
+    /// Alias-routed path (OTP 24+).
+    ///
+    /// `alias_ref` selects the `DOP_ALIAS_SEND` route. `reply_tag` is the
+    /// complete tag received in the call and must be echoed unchanged in
+    /// `{Tag, Reply}`. Keeping both matters for `gen_server:multi_call/4`,
+    /// whose tag is `[[alias | AliasRef] | MonitorRef]`.
+    Alias {
+        /// The alias reference used for distribution routing.
+        alias_ref: Ref,
+        /// The complete original tag term used in the reply tuple.
+        reply_tag: Term,
+    },
 }
 
 impl GenCallEnvelope {
@@ -77,6 +88,8 @@ impl GenCallEnvelope {
     /// - `{'$gen_call', {FromPid, Mref}, Request}`: bare monitor ref (local)
     /// - `{'$gen_call', {FromPid, [alias | Mref]}, Request}`: alias cons cell
     ///   (remote, OTP 24+)
+    /// - `{'$gen_call', {FromPid, [[alias | Alias] | Mon]}, Request}`:
+    ///   `gen_server:multi_call/4`
     pub fn try_from_term(term: &Term) -> Option<GenCallEnvelope> {
         let elements = match term {
             Term::Tuple(e) if e.len() == 3 => e,
@@ -178,29 +191,39 @@ pub fn try_strip_gen_cast(message: &Term) -> Option<Term> {
 
 /// Decode the `Tag` field of a `'$gen_call'` envelope.
 ///
-/// Returns `Some(GenCallTag::Mref(r))` for a bare `Reference`, or
-/// `Some(GenCallTag::Alias(r))` for the improper list `[alias | Mref]`.
+/// Returns `Some(GenCallTag::Mref(r))` for a bare `Reference`, or an
+/// alias-routed tag retaining both its routing reference and complete
+/// original term.
 pub(crate) fn decode_gen_call_tag(tag: &Term) -> Option<GenCallTag> {
     match tag {
         Term::Reference(r) => Some(GenCallTag::Mref(r.clone())),
-        Term::List { elements, tail } => {
-            // Shape: [alias | Mref] -- exactly one element in the list body,
-            // with an improper tail that is the Mref.
-            if elements.len() != 1 {
-                return None;
-            }
-            let head_is_alias = match &elements[0] {
-                Term::Atom(a) => a.as_str() == "alias",
-                _ => false,
-            };
-            if !head_is_alias {
-                return None;
-            }
-            match tail.as_ref() {
-                Term::Reference(r) => Some(GenCallTag::Alias(r.clone())),
-                _ => None,
-            }
+        Term::List { elements, tail } if elements.len() == 1 => {
+            let alias_ref = decode_alias_cons(tag).or_else(|| {
+                // gen_server:multi_call/4:
+                // [[alias | AliasRef] | MonitorRef]
+                matches!(tail.as_ref(), Term::Reference(_))
+                    .then(|| decode_alias_cons(&elements[0]))
+                    .flatten()
+            })?;
+            Some(GenCallTag::Alias {
+                alias_ref,
+                reply_tag: tag.clone(),
+            })
         }
+        _ => None,
+    }
+}
+
+fn decode_alias_cons(tag: &Term) -> Option<Ref> {
+    let Term::List { elements, tail } = tag else {
+        return None;
+    };
+    if elements.len() != 1 || !matches!(&elements[0], Term::Atom(atom) if atom.as_str() == "alias")
+    {
+        return None;
+    }
+    match tail.as_ref() {
+        Term::Reference(alias_ref) => Some(alias_ref.clone()),
         _ => None,
     }
 }
@@ -245,12 +268,47 @@ mod tests {
         };
         let term = Term::Tuple(vec![
             Term::Atom(Atom::from_utf8(b"$gen_call").unwrap()),
-            Term::Tuple(vec![Term::Pid(pid.clone()), alias_tag]),
+            Term::Tuple(vec![Term::Pid(pid.clone()), alias_tag.clone()]),
             Term::SmallInteger(42),
         ]);
         let env = GenCallEnvelope::try_from_term(&term).unwrap();
         assert_eq!(env.from_pid, pid);
-        assert!(matches!(env.tag, GenCallTag::Alias(r) if r == mref));
+        assert!(
+            matches!(env.tag, GenCallTag::Alias { alias_ref, reply_tag } if alias_ref == mref && reply_tag == alias_tag)
+        );
+    }
+
+    #[test]
+    fn decode_multi_call_tag_retains_alias_route_and_original_tag() {
+        let pid = test_pid();
+        let alias_ref = test_ref();
+        let monitor_ref =
+            Ref::new(Atom::known("test@host"), 1, &[2, 0, 0]).expect("valid monitor ref");
+        let alias_tag = Term::List {
+            elements: vec![Term::Atom(Atom::known("alias"))],
+            tail: Box::new(Term::Reference(alias_ref.clone())),
+        };
+        let multi_call_tag = Term::List {
+            elements: vec![alias_tag],
+            tail: Box::new(Term::Reference(monitor_ref)),
+        };
+        let term = Term::Tuple(vec![
+            Term::Atom(Atom::known("$gen_call")),
+            Term::Tuple(vec![Term::Pid(pid), multi_call_tag.clone()]),
+            Term::Atom(Atom::known("hello")),
+        ]);
+
+        let envelope = GenCallEnvelope::try_from_term(&term).expect("multi_call tag decodes");
+        match envelope.tag {
+            GenCallTag::Alias {
+                alias_ref: actual,
+                reply_tag,
+            } => {
+                assert_eq!(actual, alias_ref);
+                assert_eq!(reply_tag, multi_call_tag);
+            }
+            GenCallTag::Mref(_) => panic!("expected alias-routed multi_call tag"),
+        }
     }
 
     #[test]

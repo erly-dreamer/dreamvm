@@ -599,10 +599,11 @@ implementors and the de-risking spike (ADR 0034):
 - **Compile-time guarantees**: a doc-test on `NodeSubstrate` pins the trait
   shape (the synchronous signatures) so a future edit that sneaks a `recv` /
   `async fn` onto the trait fails the doc-test, not just review.
-- **Inline `decode_gen_call_tag` tests** (`src/value_types.rs`, 5 tests):
-  `GenCallTag` bare mref and alias cons-cell encoding shapes;
+- **Inline `decode_gen_call_tag` tests** (`src/value_types.rs`):
+  `GenCallTag` bare mref, alias cons-cell, and
+  `gen_server:multi_call/4` nested alias/monitor encoding shapes;
   non-matching atom, wrong-arity tuple, and improper-list rejection.
-  These are the load-bearing coverage for the two distinct OTP encoding
+  These are the load-bearing coverage for the distinct OTP encoding
   shapes that `GenCallEnvelope::try_from_term` (and every substrate host
   handling `$gen_call`) relies on.
 - No ADR-0008 differential oracle: this crate has no wire or format

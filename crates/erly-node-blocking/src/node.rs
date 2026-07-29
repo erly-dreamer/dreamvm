@@ -45,7 +45,7 @@ use crate::error::NodeError;
 use crate::events::{
     HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownCause, NodeEvent, PeerDirection,
 };
-use crate::gen_call::{GenCallEnvelope, GenCallTag, alias_atom};
+use crate::gen_call::{GenCallEnvelope, GenCallTag};
 use crate::global::{GlobalHandler, GlobalPhase, GlobalPhaseKind, GlobalResponse, GlobalStrategy};
 use crate::handler::invoke_handler;
 use crate::identity::ProcessRegistry;
@@ -1119,13 +1119,14 @@ impl NodeCore {
                 }
                 Ok(())
             }
-            GenCallTag::Alias(alias_ref) => {
-                // Alias path: AliasSend { alias: alias_ref, message: {[alias|alias_ref], reply} }
-                let alias_term = Term::List {
-                    elements: vec![Term::Atom(alias_atom())],
-                    tail: Box::new(Term::Reference(alias_ref.clone())),
-                };
-                let reply_msg = Term::Tuple(vec![alias_term, reply]);
+            GenCallTag::Alias {
+                alias_ref,
+                reply_tag,
+            } => {
+                // Alias path: route by the nested alias ref and echo the
+                // complete received tag. The latter differs for
+                // gen_server:multi_call/4.
+                let reply_msg = Term::Tuple(vec![reply_tag.clone(), reply]);
                 if let Some(entry) = self.peer_registry.get_mut(&from_node) {
                     let self_pid = self.process_registry.peek_or_synthetic_pid();
                     let msg = DistMessage::AliasSend {

@@ -921,9 +921,16 @@ pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
 
     // Alias path (OTP 24+ remote gen_call, `gen.erl:549-552`).
     let alias_ref = Ref::new(caller_node, 1, &[2, 0, 0]).expect("valid ref");
+    let reply_tag = Term::List {
+        elements: vec![Term::Atom(Atom::known("alias"))],
+        tail: Box::new(Term::Reference(alias_ref.clone())),
+    };
     let alias_envelope = GenCallEnvelope {
         from_pid,
-        tag: GenCallTag::Alias(alias_ref),
+        tag: GenCallTag::Alias {
+            alias_ref,
+            reply_tag,
+        },
         request: Term::Atom(Atom::known("conformance_request_alias")),
     };
     assert!(

@@ -996,8 +996,10 @@ impl SpawnResponse {
 /// `gen.erl:231-281`, is
 /// `{'$gen_call', {FromPid, Tag}, Request}` where `Tag` is
 /// either a bare monitor `Ref` (local path, no alias) or the
-/// cons cell `[alias | Mref]` (remote path, OTP 24+).
-/// `try_from_term` recognises both shapes; `reply_gen_call`
+/// cons cell `[alias | AliasRef]` (remote path, OTP 24+), including
+/// `gen_server:multi_call/4`'s
+/// `[[alias | AliasRef] | MonitorRef]` wrapper.
+/// `try_from_term` recognises all shapes; `reply_gen_call`
 /// dispatches based on which tag is present.
 pub struct GenCallEnvelope {
     pub from_pid: Pid,
@@ -1008,10 +1010,11 @@ pub struct GenCallEnvelope {
 pub enum GenCallTag {
     /// Local path: bare monitor reference.
     Mref(Ref),
-    /// Remote path (OTP 24+): `[alias | Mref]` cons cell.
-    /// Reply routes via `DOP_ALIAS_SEND` so it survives a
-    /// timed-out monitor.
-    Alias(Ref),
+    /// Alias-routed path (OTP 24+).
+    ///
+    /// `alias_ref` routes `DOP_ALIAS_SEND`; `reply_tag` is the
+    /// complete tag echoed in `{Tag, Reply}`.
+    Alias { alias_ref: Ref, reply_tag: Term },
 }
 
 impl GenCallEnvelope {
@@ -2223,15 +2226,17 @@ deferred for concrete engineering reasons.
 - Inbound RPC pattern: the peer's
   `gen_server:call({my_service, OurNode}, Request)` lands in
   the named pid's mailbox as a `'$gen_call'` envelope;
-  `GenCallEnvelope::try_from_term` decodes both the legacy
-  Mref shape and the OTP-24+ `[alias | Mref]` shape. The
-  reply path (`Node::reply_gen_call`) is wired for both shapes.
+  `GenCallEnvelope::try_from_term` decodes the legacy Mref shape,
+  the OTP-24+ `[alias | AliasRef]` shape, and
+  `gen_server:multi_call/4`'s nested
+  `[[alias | AliasRef] | MonitorRef]` tag. The reply path
+  (`Node::reply_gen_call`) routes by `AliasRef` while echoing the complete tag.
   The alias-path round-trip is validated in two places: the
-  `inbound_gen_call_decode_and_reply` realotp test drives a
-  real OTP `gen_server:call` end-to-end; the unit test
+  `inbound_gen_server_multi_call_decode_and_reply` realotp test drives a
+  real OTP `gen_server:multi_call/4` end-to-end; the unit test
   `reply_gen_call_emits_aliassend_for_inbound_call` verifies
-  the outbound `AliasSend` carries the correct alias and
-  reply term without an OTP peer.
+  the outbound `AliasSend` carries the correct alias, complete tag, and reply
+  term without an OTP peer.
 - `process_info` responder: implementation responds to a
   peer's `process_info(OurPid, Item | ItemList)` per the
   *`process_info` responder semantics* section (supported
@@ -2944,8 +2949,9 @@ special-case us. The end-to-end flow:
    `node.reply_gen_call(&envelope, reply_term)?;`
    For the remote path (`GenCallTag::Alias`), erly-node-blocking
    encodes the reply as `DOP_ALIAS_SEND` (op 33) addressed
-   to the alias reference -- the same shape OTP itself uses
-   for the OTP-24+ alias-tagged remote reply path.
+   to the nested alias reference and echoes the complete received tag in
+   `{Tag, Reply}`. Retaining the complete tag is required by
+   `gen_server:multi_call/4`, whose tag also carries a monitor reference.
 
 The pattern composes with `trap_exit` for clean shutdown:
 when the calling peer dies, the alias-creating monitor fires
