@@ -203,23 +203,21 @@ fn run(opts: &PruneOpts) -> Result<(), String> {
             continue;
         }
 
+        let branch = wt.branch.as_deref().unwrap_or("");
+        let unmerged_count = match opts.strategy {
+            Strategy::Merged => Some(unmerged_commit_count(branch)?),
+            Strategy::Ttl | Strategy::Both => None,
+        };
+
         // Evaluate against the chosen strategy.
         let should_prune = match opts.strategy {
-            Strategy::Merged => is_fully_merged(wt.branch.as_deref().unwrap_or(""), &wt.path)?,
-            Strategy::Ttl => is_older_than_ttl(
-                wt.branch.as_deref().unwrap_or(""),
-                &wt.path,
-                now_secs,
-                opts.ttl_days.unwrap_or(0),
-            )?,
+            Strategy::Merged => unmerged_count == Some(0),
+            Strategy::Ttl => {
+                is_older_than_ttl(branch, &wt.path, now_secs, opts.ttl_days.unwrap_or(0))?
+            }
             Strategy::Both => {
-                is_fully_merged(wt.branch.as_deref().unwrap_or(""), &wt.path)?
-                    || is_older_than_ttl(
-                        wt.branch.as_deref().unwrap_or(""),
-                        &wt.path,
-                        now_secs,
-                        opts.ttl_days.unwrap_or(0),
-                    )?
+                is_fully_merged(branch, &wt.path)?
+                    || is_older_than_ttl(branch, &wt.path, now_secs, opts.ttl_days.unwrap_or(0))?
             }
         };
 
@@ -260,7 +258,7 @@ fn run(opts: &PruneOpts) -> Result<(), String> {
             }
         } else {
             // Report why we kept it.
-            let reason = kept_reason(opts, wt.branch.as_deref().unwrap_or(""), &wt.path)?;
+            let reason = kept_reason(opts, &wt.path, unmerged_count)?;
             eprintln!("kept   {}  ({})", wt.path.display(), reason);
         }
     }
@@ -294,8 +292,12 @@ fn run(opts: &PruneOpts) -> Result<(), String> {
 /// "main" is the baseline.  If the branch ref does not exist (e.g. already
 /// deleted), treats it as fully merged (safe to clean up the worktree dir).
 pub fn is_fully_merged(branch: &str, _worktree_path: &Path) -> Result<bool, String> {
+    unmerged_commit_count(branch).map(|count| count == 0)
+}
+
+fn unmerged_commit_count(branch: &str) -> Result<u64, String> {
     if branch.is_empty() {
-        return Ok(false);
+        return Ok(1);
     }
 
     let output = Command::new("git")
@@ -307,7 +309,7 @@ pub fn is_fully_merged(branch: &str, _worktree_path: &Path) -> Result<bool, Stri
         // Branch may not exist -- treat as merged (the worktree dir is orphaned).
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("unknown revision") || stderr.contains("not a valid") {
-            return Ok(true);
+            return Ok(0);
         }
         return Err(format!(
             "git rev-list main..{branch} failed: {}",
@@ -316,8 +318,7 @@ pub fn is_fully_merged(branch: &str, _worktree_path: &Path) -> Result<bool, Stri
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let count: u64 = stdout.trim().parse().unwrap_or(1);
-    Ok(count == 0)
+    Ok(stdout.trim().parse().unwrap_or(1))
 }
 
 /// Return true if the branch's most recent commit is older than `ttl_days`.
@@ -534,15 +535,15 @@ fn current_worktree_path() -> Option<PathBuf> {
 }
 
 /// Build a human-readable reason string for a worktree that was kept.
-fn kept_reason(opts: &PruneOpts, branch: &str, path: &Path) -> Result<String, String> {
+fn kept_reason(
+    opts: &PruneOpts,
+    path: &Path,
+    unmerged_count: Option<u64>,
+) -> Result<String, String> {
     match opts.strategy {
         Strategy::Merged => {
-            let output = Command::new("git")
-                .args(["rev-list", "--count", &format!("main..{branch}")])
-                .output()
-                .map_err(|e| format!("git rev-list failed: {e}"))?;
-            let count_str = String::from_utf8_lossy(&output.stdout);
-            let count: u64 = count_str.trim().parse().unwrap_or(0);
+            let count = unmerged_count
+                .ok_or("merged strategy kept reason requires the cached commit count")?;
             Ok(format!("{count} unmerged commit(s)"))
         }
         Strategy::Ttl => {
@@ -804,5 +805,19 @@ detached
                 eprintln!("skipping live git test: {e}");
             }
         }
+    }
+
+    #[test]
+    fn merged_kept_reason_uses_cached_unmerged_count() {
+        let opts = PruneOpts {
+            dry_run: true,
+            strategy: Strategy::Merged,
+            ttl_days: None,
+        };
+
+        assert_eq!(
+            kept_reason(&opts, Path::new("."), Some(7)).expect("cached count is present"),
+            "7 unmerged commit(s)"
+        );
     }
 }
