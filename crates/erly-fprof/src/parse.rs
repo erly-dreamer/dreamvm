@@ -19,9 +19,16 @@ use crate::event::{FprofEvent, FprofMfaArgs, GcKind};
 /// readable when one frame happens to carry a tag we do not
 /// model.
 pub(crate) fn parse_event(term: Term, frame_index: usize) -> Result<FprofEvent, FprofError> {
-    let tuple = match &term {
+    match parse_event_inner(&term, frame_index)? {
+        Some(event) => Ok(event),
+        None => Ok(FprofEvent::Unknown { term }),
+    }
+}
+
+fn parse_event_inner(term: &Term, frame_index: usize) -> Result<Option<FprofEvent>, FprofError> {
+    let tuple = match term {
         Term::Tuple(els) => els,
-        _ => return Ok(FprofEvent::Unknown { term }),
+        _ => return Ok(None),
     };
     if tuple.is_empty() {
         return Err(FprofError::FrameShape {
@@ -40,10 +47,10 @@ pub(crate) fn parse_event(term: Term, frame_index: usize) -> Result<FprofEvent, 
     };
 
     match tag {
-        "trace" => parse_trace(&term, tuple, frame_index, false),
-        "trace_ts" => parse_trace(&term, tuple, frame_index, true),
-        "drop" => parse_drop_term(&term, tuple, frame_index),
-        _ => Ok(FprofEvent::Unknown { term }),
+        "trace" => parse_trace(term, tuple, frame_index, false),
+        "trace_ts" => parse_trace(term, tuple, frame_index, true),
+        "drop" => parse_drop_term(term, tuple, frame_index).map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -69,7 +76,7 @@ fn parse_trace(
     tuple: &[Term],
     frame_index: usize,
     has_ts: bool,
-) -> Result<FprofEvent, FprofError> {
+) -> Result<Option<FprofEvent>, FprofError> {
     // Minimum payload: {trace[_ts], Pid, Tag, ...} = 3 + at least
     // one payload slot. With `_ts`, timestamp is the last element.
     if tuple.len() < 4 {
@@ -84,7 +91,7 @@ fn parse_trace(
         _ => {
             // Not a pid -- might be a port-related event we
             // do not model. Surface as Unknown.
-            return Ok(FprofEvent::Unknown { term: term.clone() });
+            return Ok(None);
         }
     };
     let inner_tag = match &tuple[2] {
@@ -117,7 +124,7 @@ fn parse_trace(
     let payload_end = tuple.len() - 1;
     let payload = &tuple[3..payload_end];
 
-    match inner_tag {
+    let event = match inner_tag {
         "call" => parse_call(pid, payload, timestamp, frame_index, term),
         "return_to" => {
             parse_single_mfa_or_undefined("return_to", payload, frame_index, term, |target| {
@@ -178,8 +185,9 @@ fn parse_trace(
         ),
         "exception_from" => parse_exception_from(pid, payload, timestamp, frame_index, term),
         "exit" => parse_exit(pid, payload, timestamp, frame_index, term),
-        _ => Ok(FprofEvent::Unknown { term: term.clone() }),
-    }
+        _ => return Ok(None),
+    }?;
+    Ok(Some(event))
 }
 
 fn parse_call(
@@ -1058,6 +1066,55 @@ mod tests {
         ]);
         match parse_event(term, 0).unwrap() {
             FprofEvent::Unknown { .. } => {}
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_tag_moves_original_term() {
+        let bytes = vec![7; 4096];
+        let original_ptr = bytes.as_ptr();
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("send"),
+            Term::Binary(bytes),
+            ts(),
+        ]);
+
+        let event = parse_event(term, 0).unwrap();
+        match &event {
+            FprofEvent::Unknown {
+                term: Term::Tuple(elements),
+            } => match &elements[3] {
+                Term::Binary(bytes) => assert_eq!(bytes.as_ptr(), original_ptr),
+                other => panic!("expected binary payload, got {other:?}"),
+            },
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_pid_trace_moves_original_term() {
+        let bytes = vec![7; 4096];
+        let original_ptr = bytes.as_ptr();
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            Term::Binary(bytes),
+            atom("call"),
+            mfa("m", "f", 0),
+            Term::Tuple(vec![atom("cp"), atom("undefined")]),
+            ts(),
+        ]);
+
+        let event = parse_event(term, 0).unwrap();
+        match &event {
+            FprofEvent::Unknown {
+                term: Term::Tuple(elements),
+            } => match &elements[1] {
+                Term::Binary(bytes) => assert_eq!(bytes.as_ptr(), original_ptr),
+                other => panic!("expected binary pid slot, got {other:?}"),
+            },
             other => panic!("expected Unknown, got {other:?}"),
         }
     }
