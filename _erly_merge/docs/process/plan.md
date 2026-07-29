@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Indexed TTB pid resolution.** `TtbSession` now builds one
-immutable last-wins pid-to-metadata-location index when it opens.
-Repeated event enrichment is expected O(1) without copying retained
-`PidInfo` values; generated old-vs-new precedence tests, an ownership
-regression, the OTP oracle, and a realistic comparison benchmark
-cover the change.
+**Iterative fprof unwind.** `FprofAnalysis` now locates a return
+target before changing state, then charges unique frames
+rear-to-front with borrowed expected-O(1) membership. Missing
+targets reuse the original stack without clock mutation; undefined
+targets unwind heap-safely. A recursive OTP reference property,
+100,000-entry regression, oracle, and deep benchmark cover it.
 
 ## Recent discoveries
 

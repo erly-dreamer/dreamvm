@@ -541,8 +541,9 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   `erly-disk-log`'s `.idx` reader and per-segment
   threading. Lands when a caller with a multi-segment
   fprof recording surfaces.
-- **Criterion benchmarks.** Per the deferred-benchmark
-  pattern.
+- **Parse Criterion benchmarks.** Deep analysis unwind is covered
+  by `benches/deep_unwind.rs`. Wider parsing benchmarks remain
+  deferred per the deferred-benchmark pattern.
 - **Trace metadata sidecar (deferred, not declined).**
   The trace file itself carries no active trace-flag set, OTP
   version, or host details -- that gap is on the OTP side, not
@@ -616,13 +617,14 @@ model.
     the pid's existing map entry into owned local state, mutate
     its nested Vecs in place, and reinsert it. The pid key and
     stack buffers are therefore reused instead of deep-cloned
-    on every event. Stack-unwind code may still allocate when
-    preserving the original stack is required by OTP's
-    target-not-found semantics.
+    on every event. Unwind locates the target before changing
+    state, then charges frames rear-to-front with a borrowed
+    membership set in expected O(stack depth). It is iterative,
+    does not clone the stack for a missing-target rollback, and
+    does not consume the Rust call stack.
 - "Don't be embarrassing": a 100MB trace with ~500K events
-  parses in well under 30 seconds on a modern host. Cold
-  path; benchmarks deferred per the deferred-benchmark
-  pattern.
+  parses in well under 30 seconds on a modern host. Cold path;
+  deep analysis unwind has dedicated benchmark coverage.
 
 ## Test strategy
 
@@ -649,9 +651,16 @@ model.
   checked against independent CNT / ACC / OWN formulas. An
   internal buffer-identity regression also verifies that taking
   and replacing an existing process stack preserves the outer
-  and nested Vec allocations. Covers the DoD requirement that
+  and nested Vec allocations. A separate 256-case recursive OTP
+  reference covers multi-level unwind with duplicates, missing
+  and undefined targets, and both pseudo frames; a 100,000-entry
+  regression pins heap-safe iteration and a missing-target test
+  pins no-clock-mutation plus buffer reuse. Covers the DoD
+  requirement that
   `FprofAnalysis::compute` reproduces `fprof:analyse/1`
   numbers exactly.
+- **Criterion benchmark.** `benches/deep_unwind.rs` measures
+  complete analysis of 64- and 2,048-frame nested traces.
 - **Error-path tests.** `tests/error_paths.rs` (3 tests):
   per-`FprofError` variant reachability via hand-crafted
   corrupt bytes.

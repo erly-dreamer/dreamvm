@@ -22,3 +22,8 @@ thiserror = { workspace = true }
 proptest = "1"
 toml = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "deep_unwind"
+harness = false

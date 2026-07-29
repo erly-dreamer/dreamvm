@@ -21,6 +21,10 @@
 //!   function appears recursively on the stack, the outermost
 //!   (longest-span) instance is charged.
 //!
+//! Stack unwind is iterative. Deeply nested or tail-recursive trace
+//! data does not consume the Rust call stack, while duplicate frames
+//! retain OTP's rear-to-front, longest-span attribution.
+//!
 //! ## Pseudo-functions
 //!
 //! fprof inserts two pseudo-functions into the table:
@@ -48,7 +52,7 @@
 //! this error; it surfaces for trace streams that mix fprof events
 //! with shapes from another tracer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use erly_symbols::{Mfa, Pid};
 use erly_trace_events::Timestamp;
@@ -165,19 +169,6 @@ struct StackSlot {
     key: Pid,
     stack: Stack,
     was_present: bool,
-}
-
-/// Return type for the `rtt2` / `unwind_to` helpers.
-///
-/// Mirrors the `{undefined, Charged}` / `{Stack, Charged}` return from
-/// OTP's `trace_return_to_1` and `trace_return_to_2`.  We fold the Charged
-/// set into mutable state on `self` instead of threading it as a return
-/// value, but we still need to distinguish "target found" from "not found"
-/// so that `trace_return_to_2`'s `{undefined, _} -> R` short-circuit is
-/// preserved.
-enum UnwindResult {
-    Found(Stack),
-    NotFound,
 }
 
 /// Mutable aggregation state for a single pass through the event stream.
@@ -849,153 +840,92 @@ impl AnalysisState {
     /// in fprof.erl:2790-2860.
     ///
     /// Critical ordering (from OTP source): each level's entries are processed
-    /// from REAR to FRONT via recursive descent through `trace_return_to_2`.
+    /// from REAR to FRONT by `trace_return_to_2`.
     /// For a multi-entry level `[(F, T_last), (F, T_start)]`, `(F, T_start)`
     /// is encountered and charged first; when the front `(F, T_last)` is then
     /// checked, F is already in the Charged set and skipped. The "highest
     /// duration wins" (outermost instance) rule is the result.
     ///
-    /// **Only functions on the path to the target get ACC charged.** If the
-    /// recursive descent does not reach the target, we must not charge any
-    /// function above that point. This matches OTP's `{undefined, _}` short-
-    /// circuit in `trace_return_to_2`.
-    fn unwind_to(&mut self, ts: &Timestamp, stack: Stack, target: Option<&StackEntry>) -> Stack {
-        // `rtt2` consumes `stack` during its recursive descent, so snapshot the
-        // original first: OTP's `{undefined, _}` branch prepends the target on
-        // top of the ORIGINAL, unmodified stack -- it does not discard the
-        // deeper levels.
-        let original = stack.clone();
-        let mut charged: Vec<StackEntry> = Vec::new();
-        match self.rtt2(ts, stack, target, &mut charged) {
-            UnwindResult::Found(new_stack) => new_stack,
-            UnwindResult::NotFound => {
-                // Target not on the stack (fprof.erl:2795-2796,
-                // `{undefined, _} -> [[{Func, TS}] | Stack]`): prepend a fresh
-                // level for the target ON TOP of the original stack. The
-                // pre-fix behaviour replaced the whole stack with a single
-                // target entry, truncating every deeper level and corrupting
-                // ACC/OWN for all later events on this pid.
-                match target {
-                    Some(t) => {
-                        let mut result = original;
-                        result.insert(0, vec![(t.clone(), ts.clone())]);
-                        result
-                    }
-                    // Unreachable: a `None` target resolves to `Found` at the
-                    // empty-stack base of `rtt2`. Preserve the stack regardless.
-                    None => original,
-                }
-            }
-        }
-    }
-
-    /// Mirrors `trace_return_to_2` + `trace_return_to_1` from fprof.erl:2814-2860.
-    ///
-    /// Returns `Found(stack)` if the target was located and ACC was charged to
-    /// all traversed entries; `NotFound` if the target was not in this subtree
-    /// (in which case NO entries were charged — the target check in
-    /// `trace_return_to_2` prevents charging on the `{undefined, _}` branch).
-    fn rtt2(
+    /// **Only functions on the path to the target get ACC charged.** A missing
+    /// target must not mutate clocks or the original stack before the target is
+    /// prepended. This matches OTP's `{undefined, _}` short-circuit.
+    fn unwind_to(
         &mut self,
         ts: &Timestamp,
         mut stack: Stack,
         target: Option<&StackEntry>,
-        charged: &mut Vec<StackEntry>,
-    ) -> UnwindResult {
-        // Normalise: skip empty levels (mirrors `trace_return_to_2`'s empty-level clause).
-        while !stack.is_empty() && stack[0].is_empty() {
-            stack.remove(0);
+    ) -> Stack {
+        // Locate first without touching clocks or the owned stack. This makes
+        // target-not-found rollback free: the original allocation is intact.
+        let target_position = target.and_then(|target| {
+            stack.iter().enumerate().find_map(|(level_index, level)| {
+                level
+                    .iter()
+                    .position(|(entry, _)| entry == target)
+                    .map(|entry_index| (level_index, entry_index))
+            })
+        });
+
+        if let Some(target) = target
+            && target_position.is_none()
+        {
+            stack.insert(0, vec![(target.clone(), ts.clone())]);
+            return stack;
         }
 
-        if stack.is_empty() {
-            // Stack exhausted: target not found here.
-            // But for `undefined` target ("return to nowhere"), this is "found" (fprof:2814).
-            return if target.is_none() {
-                UnwindResult::Found(vec![])
-            } else {
-                UnwindResult::NotFound
-            };
-        }
-
-        // `trace_return_to_1`: check if target is at the front of the current level.
-        let front_entry = stack[0][0].0.clone();
-        let front_ts = stack[0][0].1.clone();
-        let is_target = target.map(|t| &front_entry == t).unwrap_or(false);
-
-        if is_target {
-            // Target found at front of this level (fprof.erl:2819-2829).
-            //
-            // OTP builds `Charged = trace_return_to_3([Level0_tail | Stack1], [])`,
-            // a flat list of every function in the REST of the stack (the tail of
-            // the current level + all deeper levels).  If `Func ∈ Charged`, the
-            // front instance is NOT charged -- a deeper (older) instance carries
-            // the longer span and will be charged when the unwind eventually
-            // reaches it ("highest duration wins").  We replicate this by scanning
-            // the rest before committing to a charge.
-            let rest_contains_target = {
-                let level_tail = &stack[0][1..];
-                let deeper = &stack[1..];
-                level_tail.iter().any(|(e, _)| e == &front_entry)
-                    || deeper
-                        .iter()
-                        .any(|level| level.iter().any(|(e, _)| e == &front_entry))
-            };
-            // Populate `charged` with all entries in the rest so that the outer
-            // `trace_return_to_2` loop correctly skips them (fprof.erl:2826).
-            {
-                let level_tail = stack[0][1..].to_vec();
-                for (e, _) in &level_tail {
-                    if !charged.contains(e) {
-                        charged.push(e.clone());
-                    }
+        // OTP seeds Charged with every function deeper than the target, then
+        // walks the removed prefix rear-to-front. Borrowed entries make
+        // membership expected O(1) without cloning keys into the set.
+        let mut charged = HashSet::new();
+        if let Some((target_level, target_entry)) = target_position {
+            for (entry, _) in &stack[target_level][target_entry + 1..] {
+                charged.insert(entry);
+            }
+            for level in &stack[target_level + 1..] {
+                for (entry, _) in level {
+                    charged.insert(entry);
                 }
-                for level in &stack[1..] {
-                    for (e, _) in level {
-                        if !charged.contains(e) {
-                            charged.push(e.clone());
-                        }
+            }
+
+            let (entry, started_at) = &stack[target_level][target_entry];
+            if charged.insert(entry) {
+                let delta = started_at.delta_to(ts).unwrap_or(0).max(0);
+                self.clocks.entry(entry.clone()).or_default().acc += delta;
+            }
+
+            for level_index in (0..=target_level).rev() {
+                let end = if level_index == target_level {
+                    target_entry
+                } else {
+                    stack[level_index].len()
+                };
+                for (entry, started_at) in stack[level_index][..end].iter().rev() {
+                    if charged.insert(entry) {
+                        let delta = started_at.delta_to(ts).unwrap_or(0).max(0);
+                        self.clocks.entry(entry.clone()).or_default().acc += delta;
                     }
                 }
             }
-            if !rest_contains_target {
-                // No deeper instance: charge the front (fprof.erl:2825).
-                let delta = front_ts.delta_to(ts).unwrap_or(0).max(0);
-                self.clocks.entry(front_entry.clone()).or_default().acc += delta;
-                if !charged.contains(&front_entry) {
-                    charged.push(front_entry);
+        } else {
+            // `undefined` is found only after the stack is exhausted.
+            for level in stack.iter().rev() {
+                for (entry, started_at) in level.iter().rev() {
+                    if charged.insert(entry) {
+                        let delta = started_at.delta_to(ts).unwrap_or(0).max(0);
+                        self.clocks.entry(entry.clone()).or_default().acc += delta;
+                    }
                 }
             }
-            // Update front timestamp to `ts` (fprof.erl:2800).
-            stack[0][0].1 = ts.clone();
-            return UnwindResult::Found(stack);
+            return Vec::new();
         }
+        drop(charged);
 
-        // `trace_return_to_2`: target not at front.  Process the level's tail
-        // and deeper levels first (rear-to-front), then charge the front entry.
-
-        // Build the "rest" view: the tail of the current level followed by
-        // the rest of the stack, mirroring `[Level1 | Stack1]`.
-        let level_tail: Level = stack[0][1..].to_vec();
-        let rest: Stack = {
-            let mut r = Vec::with_capacity(stack.len());
-            r.push(level_tail);
-            r.extend(stack[1..].iter().cloned());
-            r
-        };
-
-        // Recurse into the tail subtree.
-        match self.rtt2(ts, rest, target, charged) {
-            UnwindResult::NotFound => UnwindResult::NotFound, // propagate unchanged
-            UnwindResult::Found(new_stack) => {
-                // Inner recursion found the target.  Now charge the front entry.
-                if !charged.contains(&front_entry) {
-                    let delta = front_ts.delta_to(ts).unwrap_or(0).max(0);
-                    self.clocks.entry(front_entry.clone()).or_default().acc += delta;
-                    charged.push(front_entry);
-                }
-                UnwindResult::Found(new_stack)
-            }
-        }
+        let (target_level, target_entry) =
+            target_position.expect("target position exists after missing-target return");
+        stack.drain(..target_level);
+        stack[0].drain(..target_entry);
+        stack[0][0].1 = ts.clone();
+        stack
     }
 
     // ------------------------------------------------------------------
@@ -1367,8 +1297,195 @@ impl LevelExt for Level {
 #[cfg(test)]
 mod tests {
     use erly_symbols::Atom;
+    use proptest::prelude::*;
 
     use super::*;
+
+    enum ReferenceResult {
+        Found(Stack),
+        NotFound,
+    }
+
+    fn timestamp(micro_seconds: u32) -> Timestamp {
+        Timestamp::NowStyle {
+            mega_seconds: 0,
+            seconds: 0,
+            micro_seconds,
+        }
+    }
+
+    fn entry(kind: u8) -> StackEntry {
+        match kind {
+            0 => StackEntry::Suspend,
+            1 => StackEntry::GarbageCollect,
+            _ => StackEntry::Mfa(Mfa {
+                module: Atom::known("generated"),
+                function: format!("f{kind}")
+                    .parse()
+                    .expect("generated function atom is valid"),
+                arity: 0,
+            }),
+        }
+    }
+
+    fn reference_unwind(
+        ts: &Timestamp,
+        stack: Stack,
+        target: Option<&StackEntry>,
+    ) -> (Stack, HashMap<StackEntry, i64>) {
+        let original = stack.clone();
+        let mut charged = Vec::new();
+        let mut clocks = HashMap::new();
+        let result = reference_rtt2(ts, stack, target, &mut charged, &mut clocks);
+        let stack = match result {
+            ReferenceResult::Found(stack) => stack,
+            ReferenceResult::NotFound => match target {
+                Some(target) => {
+                    let mut stack = original;
+                    stack.insert(0, vec![(target.clone(), ts.clone())]);
+                    stack
+                }
+                None => original,
+            },
+        };
+        (stack, clocks)
+    }
+
+    /// Direct transliteration of OTP's recursive trace_return_to_1/2.
+    /// This intentionally retains Vec membership and reconstruction so
+    /// generated tests compare the iterative implementation with a
+    /// structurally independent reference.
+    fn reference_rtt2(
+        ts: &Timestamp,
+        mut stack: Stack,
+        target: Option<&StackEntry>,
+        charged: &mut Vec<StackEntry>,
+        clocks: &mut HashMap<StackEntry, i64>,
+    ) -> ReferenceResult {
+        while stack.first().is_some_and(Vec::is_empty) {
+            stack.remove(0);
+        }
+        if stack.is_empty() {
+            return if target.is_none() {
+                ReferenceResult::Found(Vec::new())
+            } else {
+                ReferenceResult::NotFound
+            };
+        }
+
+        let front_entry = stack[0][0].0.clone();
+        let front_ts = stack[0][0].1.clone();
+        if target == Some(&front_entry) {
+            for level in std::iter::once(&stack[0][1..])
+                .chain(stack[1..].iter().map(|level| level.as_slice()))
+            {
+                for (entry, _) in level {
+                    if !charged.contains(entry) {
+                        charged.push(entry.clone());
+                    }
+                }
+            }
+            if !charged.contains(&front_entry) {
+                let delta = front_ts.delta_to(ts).unwrap_or(0).max(0);
+                *clocks.entry(front_entry.clone()).or_default() += delta;
+                charged.push(front_entry);
+            }
+            stack[0][0].1 = ts.clone();
+            return ReferenceResult::Found(stack);
+        }
+
+        let mut rest = Vec::with_capacity(stack.len());
+        rest.push(stack[0][1..].to_vec());
+        rest.extend(stack[1..].iter().cloned());
+        match reference_rtt2(ts, rest, target, charged, clocks) {
+            ReferenceResult::NotFound => ReferenceResult::NotFound,
+            ReferenceResult::Found(new_stack) => {
+                if !charged.contains(&front_entry) {
+                    let delta = front_ts.delta_to(ts).unwrap_or(0).max(0);
+                    *clocks.entry(front_entry.clone()).or_default() += delta;
+                    charged.push(front_entry);
+                }
+                ReferenceResult::Found(new_stack)
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn iterative_unwind_matches_recursive_otp_reference(
+            raw_stack in prop::collection::vec(
+                prop::collection::vec((0u8..8, 0u16..900), 0..12),
+                0..8,
+            ),
+            raw_target in prop::option::of(0u8..10),
+        ) {
+            let stack: Stack = raw_stack
+                .into_iter()
+                .map(|level| {
+                    level
+                        .into_iter()
+                        .map(|(kind, started_at)| (entry(kind), timestamp(u32::from(started_at))))
+                        .collect()
+                })
+                .collect();
+            let target = raw_target.map(entry);
+            let end = timestamp(1_000);
+            let (expected_stack, expected_clocks) =
+                reference_unwind(&end, stack.clone(), target.as_ref());
+
+            let mut state = AnalysisState::default();
+            let actual_stack = state.unwind_to(&end, stack, target.as_ref());
+            let actual_clocks: HashMap<_, _> = state
+                .clocks
+                .into_iter()
+                .map(|(entry, clocks)| (entry, clocks.acc))
+                .collect();
+
+            prop_assert_eq!(actual_stack, expected_stack);
+            prop_assert_eq!(actual_clocks, expected_clocks);
+        }
+    }
+
+    #[test]
+    fn undefined_target_unwinds_very_deep_stack_without_recursion() {
+        let level: Level = (0..100_000)
+            .map(|index| {
+                let entry = if index % 2 == 0 {
+                    StackEntry::Suspend
+                } else {
+                    StackEntry::GarbageCollect
+                };
+                (entry, timestamp(1))
+            })
+            .collect();
+        let mut state = AnalysisState::default();
+
+        let stack = state.unwind_to(&timestamp(10), vec![level], None);
+
+        assert!(stack.is_empty());
+        assert_eq!(state.clocks.len(), 2);
+    }
+
+    #[test]
+    fn missing_target_reuses_original_stack_allocations_without_charging() {
+        let mut level = Vec::with_capacity(8);
+        level.push((entry(2), timestamp(1)));
+        let level_ptr = level.as_ptr();
+        let mut stack = Vec::with_capacity(4);
+        stack.push(level);
+        let stack_ptr = stack.as_ptr();
+        let target = entry(9);
+        let mut state = AnalysisState::default();
+
+        let result = state.unwind_to(&timestamp(10), stack, Some(&target));
+
+        assert!(state.clocks.is_empty());
+        assert_eq!(result.as_ptr(), stack_ptr);
+        assert_eq!(result[1].as_ptr(), level_ptr);
+        assert_eq!(result[0][0].0, target);
+    }
 
     #[test]
     fn stack_slot_moves_existing_nested_allocations_without_cloning() {
