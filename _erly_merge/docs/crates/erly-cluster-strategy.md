@@ -613,6 +613,10 @@ Concretely:
 - Budget: "don't be embarrassing." Diff computation is
   `O(n)` set intersection plus `O(n log n)` final sort; for
   clusters in the hundreds this is negligible.
+- `EpmdLocalStrategy` pre-sizes and reuses one scratch string
+  while composing EPMD entry names with the configured host.
+  Each accepted entry allocates only its retained `NodeName`
+  identity rather than another temporary formatting string.
 - `CombinedStrategy` adds one heap allocation per inner strategy
   (the `Box<dyn DiscoveryStrategy>`) at construction plus dynamic
   dispatch per inner poll, and holds one `HashSet` per inner to

@@ -89,10 +89,23 @@ impl EpmdLocalStrategy {
     ) -> Result<DiscoveryUpdate, DiscoveryError> {
         self.validate_config()?;
         let node_host = self.node_host();
+        let scratch_capacity = response
+            .entries
+            .iter()
+            .map(|entry| entry.name.len())
+            .max()
+            .map_or(0, |name_len| name_len + 1 + node_host.len());
+        let mut scratch = String::with_capacity(scratch_capacity);
         let current: HashSet<NodeName> = response
             .entries
             .iter()
-            .filter_map(|entry| NodeName::parse(&format!("{}@{node_host}", entry.name)).ok())
+            .filter_map(|entry| {
+                scratch.clear();
+                scratch.push_str(&entry.name);
+                scratch.push('@');
+                scratch.push_str(node_host);
+                NodeName::parse(&scratch).ok()
+            })
             .collect();
         let (added, removed) = diff_sets(&mut self.known, current);
         Ok(DiscoveryUpdate {
