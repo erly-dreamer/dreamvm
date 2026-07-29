@@ -109,25 +109,29 @@ impl PartitionView {
         // Self-normalised per-observer views: each observer is treated as
         // present in its own view (`erlang:nodes(connected)` omits self by OTP
         // contract).
-        let normalised: HashMap<NodeName, BTreeSet<NodeName>> = views_by_node
+        let normalised: HashMap<&NodeName, BTreeSet<&NodeName>> = views_by_node
             .iter()
             .map(|(observer, view)| {
-                let mut set: BTreeSet<NodeName> = view.iter().cloned().collect();
-                set.insert(observer.clone());
-                (observer.clone(), set)
+                let mut set: BTreeSet<&NodeName> = view.iter().collect();
+                set.insert(observer);
+                (observer, set)
             })
             .collect();
 
         // consensus_set = intersection of all normalised views.
         let mut iter = normalised.values();
-        let mut consensus_set: BTreeSet<NodeName> =
+        let mut consensus_refs: BTreeSet<&NodeName> =
             iter.next().cloned().expect("non-empty map: checked above");
         for view in iter {
-            consensus_set.retain(|node| view.contains(node));
+            consensus_refs.retain(|node| view.contains(node));
         }
+        let consensus_set = consensus_refs.into_iter().cloned().collect();
 
         // all_views_union: every node that appears in any normalised view.
-        let all_views_union: BTreeSet<&NodeName> = normalised.values().flatten().collect();
+        let all_views_union: BTreeSet<&NodeName> = normalised
+            .values()
+            .flat_map(|view| view.iter().copied())
+            .collect();
 
         // disagreement: for each (observer, normalised view), for each n in
         // all_views_union absent from view, push (n, observer). Self-pairs
@@ -136,7 +140,7 @@ impl PartitionView {
         for (observer, view) in &normalised {
             for &n in &all_views_union {
                 if !view.contains(n) {
-                    disagreement.push((n.clone(), observer.clone()));
+                    disagreement.push((n.clone(), (*observer).clone()));
                 }
             }
         }
