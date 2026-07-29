@@ -97,16 +97,16 @@ pub(crate) fn parse_dcl_for(bytes: &[u8], table: &Atom) -> Result<Vec<DclOp>, Mn
             table: table.clone(),
             source,
         })?;
-        let op = decode_op(&entry.term, table)?;
+        let op = decode_op(entry.term, table)?;
         ops.push(op);
     }
     Ok(ops)
 }
 
-fn decode_op(term: &Term, table: &Atom) -> Result<DclOp, MnesiaError> {
+fn decode_op(mut term: Term, table: &Atom) -> Result<DclOp, MnesiaError> {
     // Op tuples are `{{Tab, Key}, Value, Op}` per `mnesia_log.erl:1002-1033`.
-    let fields = match term {
-        Term::Tuple(fields) if fields.len() == 3 => fields,
+    let fields = match &mut term {
+        Term::Tuple(fields) if fields.len() == 3 => std::mem::take(fields),
         _ => {
             return Err(MnesiaError::DclOpShape {
                 table: table.clone(),
@@ -114,8 +114,9 @@ fn decode_op(term: &Term, table: &Atom) -> Result<DclOp, MnesiaError> {
             });
         }
     };
-    let key_pair = match &fields[0] {
-        Term::Tuple(pair) if pair.len() == 2 => pair,
+    let [mut key_pair, value, op] = fields.try_into().expect("tuple length checked");
+    let key_pair = match &mut key_pair {
+        Term::Tuple(pair) if pair.len() == 2 => std::mem::take(pair),
         _ => {
             return Err(MnesiaError::DclOpShape {
                 table: table.clone(),
@@ -123,7 +124,8 @@ fn decode_op(term: &Term, table: &Atom) -> Result<DclOp, MnesiaError> {
             });
         }
     };
-    let tab = match &key_pair[0] {
+    let [tab, key] = key_pair.try_into().expect("tuple length checked");
+    let tab = match &tab {
         Term::Atom(a) => a.clone(),
         _ => {
             return Err(MnesiaError::DclOpShape {
@@ -132,9 +134,7 @@ fn decode_op(term: &Term, table: &Atom) -> Result<DclOp, MnesiaError> {
             });
         }
     };
-    let key = key_pair[1].clone();
-    let value = fields[1].clone();
-    let op_atom = match &fields[2] {
+    let op_atom = match &op {
         Term::Atom(a) => a.clone(),
         _ => {
             return Err(MnesiaError::DclOpShape {
@@ -150,7 +150,7 @@ fn decode_op(term: &Term, table: &Atom) -> Result<DclOp, MnesiaError> {
         "delete_object" => DclOp::DeleteObject { tab, key, value },
         "update_counter" => {
             // Value is `{RecName, Incr}` per `mnesia_log.erl:1011-1014`.
-            let (record_name, increment) = decode_update_counter_value(&value, table)?;
+            let (record_name, increment) = decode_update_counter_value(value, table)?;
             DclOp::UpdateCounter {
                 tab,
                 key,
@@ -171,9 +171,9 @@ fn decode_op(term: &Term, table: &Atom) -> Result<DclOp, MnesiaError> {
 /// Destructure the `{RecName, Incr}` 2-tuple that mnesia writes as
 /// the value field of an `update_counter` op per
 /// `mnesia_log.erl:1011-1014`. Returns `(record_name, increment)`.
-fn decode_update_counter_value(term: &Term, table: &Atom) -> Result<(Atom, i64), MnesiaError> {
-    let fields = match term {
-        Term::Tuple(fields) if fields.len() == 2 => fields,
+fn decode_update_counter_value(mut term: Term, table: &Atom) -> Result<(Atom, i64), MnesiaError> {
+    let fields = match &mut term {
+        Term::Tuple(fields) if fields.len() == 2 => std::mem::take(fields),
         _ => {
             return Err(MnesiaError::DclOpShape {
                 table: table.clone(),
@@ -181,7 +181,8 @@ fn decode_update_counter_value(term: &Term, table: &Atom) -> Result<(Atom, i64),
             });
         }
     };
-    let record_name = match &fields[0] {
+    let [record_name, increment] = fields.try_into().expect("tuple length checked");
+    let record_name = match &record_name {
         Term::Atom(a) => a.clone(),
         _ => {
             return Err(MnesiaError::DclOpShape {
@@ -190,7 +191,7 @@ fn decode_update_counter_value(term: &Term, table: &Atom) -> Result<(Atom, i64),
             });
         }
     };
-    let increment = match &fields[1] {
+    let increment = match &increment {
         Term::SmallInteger(n) => i64::from(*n),
         Term::Integer(n) => i64::from(*n),
         Term::BigInt(_) => {

@@ -907,7 +907,9 @@ total over input shape, never panic.
     Schema parse cost is dominated by `erly-dets`'s
     iteration cost over the schema table.
   - `MnesiaDirectory::read_table`: O(file size) for the table
-    being read; no whole-directory scan.
+    being read; no whole-directory scan. DCL parsing moves keys,
+    values, and operation atoms from each decoded entry into the
+    typed operation without cloning their term trees.
   - `TableView::current_state` builds one key-to-live-slots index
     over the DCD snapshot and maintains it while replaying the DCL.
     Set / ordered-set writes and counter updates use a keyed
