@@ -4,6 +4,8 @@
 //! Mirrors `beam_disasm.erl`'s `beam_disasm_code` / `disasm_code` /
 //! `get_function_chunks` / `resolve_names` pipeline.
 
+use std::sync::Arc;
+
 use erly_beam_format::{BeamError, LineTable, ParsedBeam};
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -69,8 +71,9 @@ pub struct Instruction {
 /// A resolved source location for a `line` instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLocation {
-    /// Source file name.
-    pub file: String,
+    /// Source file name, shared by every instruction that resolves to the
+    /// same module source or Line-table file entry.
+    pub file: Arc<str>,
     /// 1-based line number.
     pub line: u32,
 }
@@ -151,13 +154,24 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         None => None,
     };
 
-    let source = cinf_source(beam);
+    let source = Arc::<str>::from(cinf_source(beam).unwrap_or_default());
+    let line_files: Vec<Arc<str>> = lines
+        .as_ref()
+        .map(|table| {
+            table
+                .files
+                .iter()
+                .map(|file| Arc::<str>::from(file.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
     let table = FunctionTable {
         imports: &imports,
         strt,
         lambdas: &lambdas,
         lines: lines.as_ref(),
-        source: source.as_deref(),
+        source: &source,
+        line_files: &line_files,
     };
 
     let functions = chunks

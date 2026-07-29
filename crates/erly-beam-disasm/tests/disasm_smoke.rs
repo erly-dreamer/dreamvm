@@ -9,6 +9,8 @@
 //! it asserts the structural shape a reader would expect from
 //! `beam_disasm:file/1` on the same module.
 
+use std::sync::Arc;
+
 use erly_beam_disasm::{Operand, disassemble};
 use erly_beam_format::ParsedBeam;
 
@@ -116,4 +118,27 @@ fn classify_case_lowers_to_select_val_with_a_list_operand() {
     );
     // Each pair is (value, fail-label); the count is even.
     assert_eq!(list.len() % 2, 0, "select_val list is value/label pairs");
+}
+
+#[test]
+fn repeated_source_locations_share_one_filename_allocation() {
+    let beam = ParsedBeam::parse(SMOKE).unwrap();
+    let dis = disassemble(&beam).unwrap();
+    let locations: Vec<_> = dis
+        .functions
+        .iter()
+        .flat_map(|function| &function.instructions)
+        .filter_map(|instruction| instruction.location.as_ref())
+        .collect();
+    assert!(locations.len() > 1, "fixture needs repeated line locations");
+    assert!(
+        locations
+            .iter()
+            .all(|location| location.file.as_ref() == locations[0].file.as_ref())
+    );
+    assert!(
+        locations
+            .iter()
+            .all(|location| Arc::ptr_eq(&location.file, &locations[0].file))
+    );
 }

@@ -89,12 +89,11 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Direct supervisor monitor ownership.** Each running `ChildEntry`
-now owns its monitor Ref; the map remains only for constant-time DOWN
-dispatch, eliminating reverse scans without disturbing OTP child
-order. Randomized lifecycle invariants, a 64-child mixed group
-restart, stale-DOWN handling, and monitor-missing pump coverage pin
-both directions. Ordered Vec removal and its index shift remain O(n).
+**Shared disassembly filenames.** `SourceLocation` now shares one
+`Arc<str>` per module source or Line-table filename instead of
+allocating per instruction. Real-BEAM identity tests, the full
+structural OTP oracle, source/named-file resolution corpus, and a
+line-bearing disassembly benchmark pin text and ownership.
 
 ## Recent discoveries
 

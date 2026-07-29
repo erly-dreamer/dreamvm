@@ -22,3 +22,8 @@ erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "disassemble"
+harness = false

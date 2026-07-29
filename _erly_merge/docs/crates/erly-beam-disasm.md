@@ -90,7 +90,8 @@ pub struct SourceLocation {
     /// which the `Line` chunk cannot name on its own); for a line in an
     /// `-include`d / `-file` file it is the named entry from the `Line`
     /// chunk's file list.
-    pub file: String,
+    /// Shared across every location resolving to this module/table file.
+    pub file: Arc<str>,
     /// 1-based line number.
     pub line: u32,
 }
@@ -300,8 +301,11 @@ Workload: disassemble one module's `Code` chunk. Cold path (a tool
 runs over a release's worth of `.beam` files once). Budget:
 "don't be embarrassing" -- linear single pass over the byte stream,
 operands resolved by direct table indexing, no quadratic rescans. No
-benchmark gate at v0.1; the named trigger for one is a tool builder
-disassembling a whole release tree in a latency-sensitive loop.
+per-instruction filename allocation: module source and Line-table
+file names are each allocated once as `Arc<str>` and shared by all
+resolved locations. `benches/disassemble.rs` measures a committed
+line-bearing real BEAM module; no release-wide benchmark gate is
+required at v0.1.
 
 ## Test strategy
 
@@ -321,9 +325,12 @@ disassembling a whole release tree in a latency-sensitive loop.
   `+/-2^64` argument -> `Operand::BigInteger`), and a module with
   a `Line` chunk. A decode-only oracle is correct here because
   there is no encode direction (see Out of domain).
-- **Smoke tests** (`tests/disasm_smoke.rs`, 3 tests): basic smoke
+- **Smoke tests** (`tests/disasm_smoke.rs`, 4 tests): basic smoke
   over committed fixtures -- module decoded, instruction count > 0,
-  function defs listed.
+  function defs listed. Repeated line locations additionally assert
+  exact filename text and `Arc` allocation identity.
+- **Criterion benchmark.** `benches/disassemble.rs` repeatedly
+  disassembles the line-bearing `disasm_corpus_core.beam` fixture.
 - **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 20 tests):
   one test per typed error: truncated operand, opcode past table,
   arity overrun, out-of-range string/literal/lambda index,

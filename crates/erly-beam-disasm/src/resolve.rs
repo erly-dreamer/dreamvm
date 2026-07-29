@@ -7,6 +7,8 @@
 //! carries an import / string / lambda index. Those positions follow
 //! `beam_disasm.erl`'s `resolve_inst` clauses.
 
+use std::sync::Arc;
+
 use erly_beam_format::{Import, LineFile, LineTable, ParsedBeam};
 use erly_symbols::Atom;
 
@@ -24,7 +26,8 @@ pub(crate) struct FunctionTable<'a> {
     /// key. Used to name [`LineFile::Source`] entries (wire index 0),
     /// which the `Line` chunk itself cannot name. `None` when `CInf` is
     /// absent or carries no `source`.
-    pub(crate) source: Option<&'a str>,
+    pub(crate) source: &'a Arc<str>,
+    pub(crate) line_files: &'a [Arc<str>],
 }
 
 /// Decode the `FunT` (lambda) chunk and resolve each entry's name atom
@@ -154,7 +157,7 @@ fn resolve_instruction(
         // location; otherwise array index Index-1.
         "line" => {
             if let Some(Operand::U(index)) = args.first() {
-                location = resolve_location(*index, table.lines, table.source);
+                location = resolve_location(*index, table.lines, table.source, table.line_files);
             }
         }
         _ => {}
@@ -292,7 +295,8 @@ fn upgrade_lambda(
 fn resolve_location(
     index: u64,
     lines: Option<&LineTable>,
-    source: Option<&str>,
+    source: &Arc<str>,
+    line_files: &[Arc<str>],
 ) -> Option<SourceLocation> {
     if index == 0 {
         return None;
@@ -300,8 +304,8 @@ fn resolve_location(
     let table = lines?;
     let entry = table.entries.get((index - 1) as usize)?;
     let file = match &entry.file {
-        LineFile::Source => source.unwrap_or("").to_string(),
-        LineFile::Named(i) => table.files.get(*i as usize)?.clone(),
+        LineFile::Source => Arc::clone(source),
+        LineFile::Named(i) => Arc::clone(line_files.get(*i as usize)?),
     };
     Some(SourceLocation {
         file,
