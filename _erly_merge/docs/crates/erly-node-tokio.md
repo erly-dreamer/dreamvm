@@ -426,6 +426,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   exit visits only monitors that can fire rather than scanning the
   full registry. Monitors are reverse-indexed by source pid as well,
   so terminating a watcher visits only monitors that process created.
+  Peer-disconnect cleanup compares each tracked pid's canonical node
+  atom directly with the disconnected node name; it does not parse
+  and allocate a `NodeName` per link or monitor.
   Outbound peer tasks check a per-connection atomic liveness flag
   before writing; they do not reacquire this mutex for every message.
 - **Warm path -- per-peer task.** Each peer drive task parks in

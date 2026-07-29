@@ -623,7 +623,7 @@ impl NodeCore {
             // Snapshot the linked-to set before mutating.
             let linked: Vec<Pid> = self.links.linked_to(local_pid);
             for remote_pid in linked {
-                if NodeName::parse(remote_pid.node().as_str()).is_ok_and(|n| n == *peer) {
+                if remote_pid.node().as_str() == peer.as_str() {
                     self.links.remove(local_pid, &remote_pid);
                     // Deliver the nodedown EXIT using the full OTP exit-signal
                     // rule (`noconnection` is not `normal`, so non-trapping pids
@@ -644,7 +644,7 @@ impl NodeCore {
             match &entry.target {
                 // Case 1: outbound pid monitor whose target lives on `peer`.
                 MonitorTarget::Pid(p) => {
-                    if NodeName::parse(p.node().as_str()).is_ok_and(|node| node == *peer) {
+                    if p.node().as_str() == peer.as_str() {
                         let from = entry.from.clone();
                         self.named_target_node.remove(&ref_);
                         if let Some(entry) = self.remove_monitor(&ref_)
@@ -677,9 +677,7 @@ impl NodeCore {
                                 noconnection.clone(),
                             );
                         }
-                    } else if NodeName::parse(entry.from.node().as_str())
-                        .is_ok_and(|node| node == *peer)
-                    {
+                    } else if entry.from.node().as_str() == peer.as_str() {
                         // Case 3: inbound named monitor; clean up silently.
                         // Also evict from the name_targeted_by_pid reverse index.
                         self.named_target_node.remove(&ref_);
