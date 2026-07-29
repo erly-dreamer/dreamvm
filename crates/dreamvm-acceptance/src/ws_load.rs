@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -1037,13 +1037,15 @@ async fn http_client(
     work_size: u64,
 ) -> (Vec<u64>, u64) {
     let path = format!("/api/work?n={work_n}&size={work_size}");
+    let request = https_get_request(&path);
+    let mut response = Vec::with_capacity(16 * 1024);
     let mut samples = Vec::new();
     let mut errors: u64 = 0;
     let deadline = Instant::now() + cfg.duration;
     while Instant::now() < deadline {
         let t0 = Instant::now();
-        match https_get_body(cfg.port, &path, tls.clone()).await {
-            Ok(body) if body.contains("\"ok\":true") => {
+        match https_get_into(cfg.port, request.as_bytes(), tls.clone(), &mut response).await {
+            Ok(body) if contains_bytes(body, b"\"ok\":true") => {
                 samples.push(t0.elapsed().as_micros() as u64);
             }
             Ok(_) | Err(_) => errors += 1,
@@ -1607,6 +1609,29 @@ fn percentile_fn(sorted: &[u64]) -> impl Fn(f64) -> f64 + '_ {
 /// Minimal HTTPS GET over TLS, returning the response body. Mirrors the test
 /// harness's `tls_client::https_get` (Connection: close, read-to-end framing).
 async fn https_get_body(port: u16, path: &str, tls: Arc<ClientConfig>) -> Result<String, String> {
+    let request = https_get_request(path);
+    let mut response = Vec::with_capacity(16 * 1024);
+    let body = https_get_into(port, request.as_bytes(), tls, &mut response).await?;
+    Ok(String::from_utf8_lossy(body).into_owned())
+}
+
+fn https_get_request(path: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         User-Agent: dreamvm-ws-load/0.1\r\n\
+         Accept: */*\r\n\
+         Connection: close\r\n\
+         \r\n"
+    )
+}
+
+async fn https_get_into<'a>(
+    port: u16,
+    request: &[u8],
+    tls: Arc<ClientConfig>,
+    response: &'a mut Vec<u8>,
+) -> Result<&'a [u8], String> {
     let attempt = async {
         let connector = TlsConnector::from(tls);
         let server_name =
@@ -1618,34 +1643,25 @@ async fn https_get_body(port: u16, path: &str, tls: Arc<ClientConfig>) -> Result
             .connect(server_name, tcp)
             .await
             .map_err(|e| format!("tls handshake: {e}"))?;
-        let request = format!(
-            "GET {path} HTTP/1.1\r\n\
-             Host: localhost\r\n\
-             User-Agent: dreamvm-ws-load/0.1\r\n\
-             Accept: */*\r\n\
-             Connection: close\r\n\
-             \r\n"
-        );
         stream
-            .write_all(request.as_bytes())
+            .write_all(request)
             .await
             .map_err(|e| format!("write request: {e}"))?;
         stream
             .flush()
             .await
             .map_err(|e| format!("flush request: {e}"))?;
-        let mut buf = Vec::with_capacity(16384);
+        response.clear();
         stream
-            .read_to_end(&mut buf)
+            .read_to_end(response)
             .await
             .map_err(|e| format!("read response: {e}"))?;
-        if buf.is_empty() {
+        if response.is_empty() {
             return Err("server closed TLS stream without writing any bytes".to_string());
         }
-        let s = String::from_utf8_lossy(&buf);
         // Body is everything after the header terminator (Connection: close).
-        match s.find("\r\n\r\n") {
-            Some(i) => Ok(s[i + 4..].to_string()),
+        match response.windows(4).position(|window| window == b"\r\n\r\n") {
+            Some(i) => Ok(&response[i + 4..]),
             None => Err("no header terminator in HTTP response".to_string()),
         }
     };
@@ -1653,6 +1669,13 @@ async fn https_get_body(port: u16, path: &str, tls: Arc<ClientConfig>) -> Result
         Ok(res) => res,
         Err(_) => Err("timed out on HTTPS GET".to_string()),
     }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,7 +1762,7 @@ fn contains_quoted_u64(text: &str, expected: u64) -> bool {
 }
 
 struct WsClient {
-    stream: TlsStream<tokio::net::TcpStream>,
+    stream: BufReader<TlsStream<tokio::net::TcpStream>>,
     masked_payload: Vec<u8>,
 }
 
@@ -1904,6 +1927,7 @@ async fn ws_connect(
             .await
             .map_err(|e| format!("ws upgrade flush: {e}"))?;
 
+        let mut stream = BufReader::new(stream);
         let header = read_until_double_crlf(&mut stream).await?;
         let header_str = std::str::from_utf8(&header)
             .map_err(|e| format!("ws upgrade non-utf8 headers: {e}"))?;
@@ -1923,22 +1947,34 @@ async fn ws_connect(
 }
 
 async fn read_until_double_crlf(
-    stream: &mut TlsStream<tokio::net::TcpStream>,
+    stream: &mut BufReader<TlsStream<tokio::net::TcpStream>>,
 ) -> Result<Vec<u8>, String> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
     loop {
-        stream
-            .read_exact(&mut byte)
+        let available = stream
+            .fill_buf()
             .await
             .map_err(|e| format!("ws upgrade header read: {e}"))?;
-        buf.push(byte[0]);
-        if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+        if available.is_empty() {
+            return Err("server closed TLS stream during WS upgrade".to_string());
+        }
+        let mut consumed = 0;
+        let mut complete = false;
+        for byte in available {
+            buf.push(*byte);
+            consumed += 1;
+            if buf.ends_with(b"\r\n\r\n") {
+                complete = true;
+                break;
+            }
+            if buf.len() > 16 * 1024 {
+                return Err("ws upgrade headers too large".to_string());
+            }
+        }
+        stream.consume(consumed);
+        if complete {
             buf.truncate(buf.len() - 4);
             return Ok(buf);
-        }
-        if buf.len() > 16 * 1024 {
-            return Err("ws upgrade headers too large".to_string());
         }
     }
 }
@@ -1978,6 +2014,20 @@ mod tests {
             payload: b"hello".to_vec(),
         };
         assert!(matches!(frame.text(), Cow::Borrowed("hello")));
+    }
+
+    #[test]
+    fn byte_search_matches_only_complete_needles() {
+        assert!(contains_bytes(b"{\"ok\":true}", b"\"ok\":true"));
+        assert!(!contains_bytes(b"{\"ok\":false}", b"\"ok\":true"));
+        assert!(!contains_bytes(b"anything", b""));
+    }
+
+    #[test]
+    fn https_request_keeps_the_path_and_connection_framing() {
+        let request = https_get_request("/api/work?n=3&size=4");
+        assert!(request.starts_with("GET /api/work?n=3&size=4 HTTP/1.1\r\n"));
+        assert!(request.ends_with("Connection: close\r\n\r\n"));
     }
 
     #[test]
