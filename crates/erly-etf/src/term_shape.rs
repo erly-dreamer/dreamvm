@@ -357,7 +357,9 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 /// proper prefix.
 pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
     match t {
-        Term::Binary(bytes) => String::from_utf8(bytes.clone()).map_err(|_| describe_term(t)),
+        Term::Binary(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| describe_term(t)),
         Term::List { elements, tail } => {
             // A string must be a proper charlist; an improper list (non-Nil
             // tail) is malformed string data -- fail loud rather than decode

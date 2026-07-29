@@ -421,9 +421,10 @@ sites `.map_err` to their own error type. Helpers:
     virtual bit shifts rather than allocating temporary normalization
     buffers. List ordering walks compact segments and list-valued tails with
     borrowed cursors rather than cloning suffixes. Atoms reuse `Arc<str>` from
-    `erly-symbols`. Rare native-record and compiled-fun payloads are boxed so
-    their fields do not inflate every `Term`; the 64-bit layout is pinned at
-    56 bytes.
+    `erly-symbols`. String extraction validates borrowed binary bytes before
+    allocating its owned `String`, so malformed UTF-8 has no discarded payload
+    allocation. Rare native-record and compiled-fun payloads are boxed so their
+    fields do not inflate every `Term`; the 64-bit layout is pinned at 56 bytes.
 - Benchmarks: Criterion target in `crates/erly-etf/benches/etf.rs`,
   three input sizes (small term, 1 KB, 1 MB) for both decode and
   encode, a maximum-size 64 KB `STRING_EXT` decode workload, plus an
