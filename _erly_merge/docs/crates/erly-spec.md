@@ -224,7 +224,9 @@ inhabitation. `ill_founded_types` does NOT use `erly-types`.
 Start every local type-ref as UNKNOWN. Each iteration marks a type
 inhabited when its body is inhabited under current knowledge (using the
 rules below). Repeat until stable. Any type still not inhabited is
-ill-founded.
+ill-founded. The fixpoint state is indexed by borrowed `(name, arity)`
+identities, so resolving a local `Call` is a direct hash lookup rather
+than a scan across declarations.
 
 **Inhabitation rules (selected precision boundary):**
 

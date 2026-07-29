@@ -65,18 +65,23 @@ pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef> {
     // Map from TypeRef to current inhabitance belief: `false` = unknown /
     // not yet known inhabited, `true` = known inhabited.  We start all
     // local types at `false` and iterate to a least fixpoint.
-    let mut inhabited: HashMap<&TypeRef, bool> = db.types.keys().map(|tr| (tr, false)).collect();
+    let mut inhabited: HashMap<(&str, u8), bool> = db
+        .types
+        .keys()
+        .map(|tr| ((tr.name().as_str(), tr.arity()), false))
+        .collect();
 
     // Iterate until stable.
     loop {
         let mut changed = false;
         for (tr, decl) in &db.types {
-            if inhabited[tr] {
+            let key = (tr.name().as_str(), tr.arity());
+            if inhabited[&key] {
                 // Already known inhabited; nothing to do.
                 continue;
             }
             if expr_inhabited(&decl.body, &inhabited) {
-                *inhabited.get_mut(tr).unwrap() = true;
+                *inhabited.get_mut(&key).unwrap() = true;
                 changed = true;
             }
         }
@@ -86,9 +91,11 @@ pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef> {
     }
 
     // Collect type-refs that are NOT inhabited at fixpoint.
-    let mut result: Vec<TypeRef> = inhabited
-        .into_iter()
-        .filter_map(|(tr, inh)| if !inh { Some(tr.clone()) } else { None })
+    let mut result: Vec<TypeRef> = db
+        .types
+        .keys()
+        .filter(|tr| !inhabited[&(tr.name().as_str(), tr.arity())])
+        .cloned()
         .collect();
     result.sort();
     result
@@ -96,10 +103,10 @@ pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef> {
 
 /// Return `true` iff `expr` is inhabited under the current `known` map.
 ///
-/// `known` maps each local `TypeRef` to whether it is currently believed
-/// inhabited.  Types not in `known` are remote (or built-in aliases not
+/// `known` maps each local `(name, arity)` to whether it is currently believed
+/// inhabited. Types not in `known` are remote (or built-in aliases not
 /// declared locally) and are conservatively treated as inhabited.
-fn expr_inhabited(expr: &TypeExpr, known: &HashMap<&TypeRef, bool>) -> bool {
+fn expr_inhabited(expr: &TypeExpr, known: &HashMap<(&str, u8), bool>) -> bool {
     match expr {
         // ------------------------------------------------------------------
         // Type variables: a parameter can always be instantiated to something
@@ -212,19 +219,13 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<&TypeRef, bool>) -> bool {
                     // Could be a builtin or a locally-declared type.
                     let name_str = name.as_str();
 
-                    // Resolve whether this name is a locally-declared type.
-                    // Every key in `known` shares the SpecDb's single module,
-                    // so a (name, arity) pair uniquely identifies at most one
-                    // local `TypeRef`. We scan by (name, arity) rather than
-                    // reconstructing the `TypeRef`: the type-decl set is small
-                    // and this is a cold validation path, so the linear scan
-                    // is the right shape (no profile justifies a by-name index).
-                    let arity = args.len();
-                    let local_match = known.iter().find(|(tr, _)| {
-                        tr.name().as_str() == name_str && usize::from(tr.arity()) == arity
-                    });
+                    // Every key shares the SpecDb's single module, so name and
+                    // arity uniquely identify a local declaration.
+                    let local_match = u8::try_from(args.len())
+                        .ok()
+                        .and_then(|arity| known.get(&(name_str, arity)));
 
-                    if let Some((_, &inh)) = local_match {
+                    if let Some(&inh) = local_match {
                         // This call refers to a locally-declared type.
                         inh
                     } else {
@@ -369,6 +370,26 @@ mod tests {
         // -type e() :: none().
         let db = db_with_types(vec![(tref("e"), builtin("none"))]);
         assert_eq!(ill_founded_types(&db), vec![tref("e")]);
+    }
+
+    #[test]
+    fn local_lookup_distinguishes_same_name_by_arity() {
+        let zero_arity = tref("t");
+        let one_arity = tref_arity("t", 1);
+        let caller = tref("caller");
+        let db = db_with_types(vec![
+            (zero_arity.clone(), local_call("t", 0)),
+            (
+                one_arity,
+                TypeExpr::Atom {
+                    value: Atom::known("inhabited"),
+                    anno: Anno::default(),
+                },
+            ),
+            (caller, local_call("t", 1)),
+        ]);
+
+        assert_eq!(ill_founded_types(&db), vec![zero_arity]);
     }
 
     #[test]
