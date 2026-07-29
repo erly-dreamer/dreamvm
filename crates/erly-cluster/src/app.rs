@@ -253,16 +253,29 @@ pub fn supervision_tree(
 }
 
 fn parse_which_children(
-    t: Term,
+    mut t: Term,
     supervisor: SupervisorRef,
 ) -> Result<SupervisionTree, ReplyParseError> {
-    let items = expect_list(&t, "which_children reply")?;
+    expect_list(&t, "which_children reply")?;
+    let items = match &mut t {
+        Term::Nil => Vec::new(),
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => unreachable!("expect_list accepted a non-list term"),
+    };
     let mut children = Vec::with_capacity(items.len());
-    for item in items {
-        let elems = expect_tuple(item, 4, "which_children entry")?;
-        let id = elems[0].clone();
+    for mut item in items {
+        expect_tuple(&item, 4, "which_children entry")?;
+        let mut elems = match &mut item {
+            Term::Tuple(elements) => std::mem::take(elements),
+            _ => unreachable!("expect_tuple accepted a non-tuple term"),
+        };
+        let modules_term = elems.pop().expect("validated tuple/4 has modules");
+        let kind_term = elems.pop().expect("validated tuple/4 has type");
+        let state_term = elems.pop().expect("validated tuple/4 has child");
+        let id = elems.pop().expect("validated tuple/4 has id");
+
         // Child is pid | 'restarting' | 'undefined'.
-        let state = match &elems[1] {
+        let state = match &state_term {
             Term::Pid(p) => ChildState::Running(p.clone()),
             Term::Atom(a) if a.as_str() == "restarting" => ChildState::Restarting,
             Term::Atom(a) if a.as_str() == "undefined" => ChildState::Undefined,
@@ -273,7 +286,7 @@ fn parse_which_children(
                 });
             }
         };
-        let kind_atom = expect_atom(&elems[2], "which_children type")?;
+        let kind_atom = expect_atom(&kind_term, "which_children type")?;
         let kind = match kind_atom.as_str() {
             "worker" => ChildKind::Worker,
             "supervisor" => ChildKind::Supervisor,
@@ -286,7 +299,7 @@ fn parse_which_children(
         };
         // Modules is a list of atoms or the atom 'dynamic'
         // (supervisor.erl `modules() :: [module()] | 'dynamic'`).
-        let modules = match &elems[3] {
+        let modules = match &modules_term {
             Term::Atom(a) if a.as_str() == "dynamic" => ChildModules::Dynamic,
             t => {
                 let items = expect_list(t, "which_children modules")?;
