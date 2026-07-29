@@ -142,17 +142,19 @@ mode. The filename-policy tests compare these cases with the pinned OTP.
 ## Scheduler behavior
 
 Short path operations and frequent raw-handle operations run synchronously.
-This includes ordinary stat and whole-file calls, handle reads, line reads,
-seeks, and truncation. They never call `Handle::block_on` from a scheduler
-thread.
+This includes ordinary stat and whole-file calls, bounded handle reads, seeks,
+and truncation. They never call `Handle::block_on` from a scheduler thread.
 
 Operations that may hold a thread for a long time use DREAM's dirty-I/O trap
-path. `pread`, `pwrite`, `sync`, `datasync`, `advise`, `allocate`, `copy`, and
-`sendfile` move their blocking work off the scheduler and park the BEAM process
-until the result is ready. For `file:copy/2,3`, the interpreter performs only
-the pure filename-shape check; opening both paths and transferring their bytes
-run together on the worker. Open-handle `prim_file:copy/3` uses the same
-offload boundary. Tokio-backed drives use Tokio's blocking pool.
+path. `read_line`, `pread`, `pwrite`, `sync`, `datasync`, `advise`, `allocate`,
+`copy`, and `sendfile` move their blocking work off the scheduler and park the
+BEAM process until the result is ready. `prim_file:read_line/1` keeps scanning
+until newline or EOF with no fixed line-size cap, so the complete scan runs on
+the worker and checks cancellation between reads. For `file:copy/2,3`, the
+interpreter performs only the pure filename-shape check; opening both paths and
+transferring their bytes run together on the worker. Open-handle
+`prim_file:copy/3` uses the same offload boundary. Tokio-backed drives use
+Tokio's blocking pool.
 No-runtime drives share four reusable standard workers per VM and a bounded
 waiting queue; saturation raises `error:system_limit` instead of creating an
 unbounded number of host threads. Both runtime flavors share cancellation,

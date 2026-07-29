@@ -20,6 +20,12 @@
 //! - `{ok, <<"hello">>}` for end-of-file before a newline.
 //! - `eof` when already at end of file.
 //!
+//! A line has no fixed size bound and may require many blocking reads. Under a
+//! scheduler slot the complete scan therefore runs on DREAM's bounded
+//! dirty-I/O pool and parks only the calling BEAM process. Direct calls outside
+//! a scheduler slot retain the synchronous behavior used by native re-entry and
+//! focused tests.
+//!
 //! ## `prim_file:read_handle_info/1,2`
 //!
 //! Call `fstat(2)` on the open file handle and render the result as a
@@ -82,21 +88,25 @@ pub(crate) fn read_line(fd_term: &Term) -> Result<NativeOutcome, Exception> {
         }
     };
 
-    Ok(NativeOutcome::Return(blocking_read_line(file)))
+    crate::trap::trap_io_cancellable(move |token| blocking_read_line(file, &token))
 }
 
 /// Blocking read-line loop: reads one byte at a time until `\n` or EOF.
 ///
 /// OTP's `prim_file:read_line/1` uses a `prim_buffer` read-ahead cache and
-/// calls `read_nif` in larger chunks.  DREAM's BIF surface intercepts before
-/// that buffer exists, so we use a simpler byte-by-byte scan.  This is
-/// correct at the NIF-contract level (the NIF contract is "read to next `\n`
-/// or EOF") and adequate for the log-processing use-case this BIF unblocks.
+/// calls `read_nif` in larger chunks. DREAM does not retain a read-ahead
+/// buffer at this boundary, so it scans one byte at a time to avoid consuming
+/// data beyond the returned line.
 ///
-/// Byte-at-a-time reads are fine here: the underlying kernel buffers the
-/// data; the main overhead is system-call count, not memcpy.  A larger
-/// read-ahead could be a future optimisation if profiling shows it necessary.
-fn blocking_read_line(file: std::fs::File) -> Term {
+/// Byte-at-a-time reads preserve the exact shared file position without
+/// reading past the newline (important for pipes and for alternating
+/// `read_line` / `read` calls). The whole scan runs off-slot, and the loop
+/// checks cancellation between syscalls so an abandoned long line releases
+/// its worker promptly once the current syscall returns.
+fn blocking_read_line(
+    file: std::fs::File,
+    cancel: &dreamvm_resources::cancel::CancelToken,
+) -> Term {
     use rustix::io::{Errno, read as rustix_read};
     use std::os::unix::io::AsFd;
 
@@ -104,6 +114,9 @@ fn blocking_read_line(file: std::fs::File) -> Term {
     let mut byte = [0u8; 1];
 
     loop {
+        if cancel.is_cancelled() {
+            return error_term(Atom::from_utf8(b"closed").expect("static atom"));
+        }
         match rustix_read(file.as_fd(), &mut byte[..]) {
             Ok(0) => {
                 // EOF.
@@ -248,5 +261,99 @@ fn errno_to_str(e: rustix::io::Errno) -> &'static str {
         Errno::PERM => "eperm",
         Errno::PIPE => "epipe",
         _ => "eio",
+    }
+}
+
+#[cfg(test)]
+mod read_line_tests {
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use dreamvm_resources::{async_bif, blocking_pool};
+    use dreamvm_term::ReprView;
+
+    use super::*;
+
+    fn atom(name: &[u8]) -> Term {
+        Term::atom(Atom::from_utf8(name).expect("static atom"))
+    }
+
+    fn list(items: impl IntoIterator<Item = Term>) -> Term {
+        items
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+    }
+
+    fn test_pid() -> dreamvm_term::Pid {
+        let node = Atom::from_utf8(b"nonode@nohost").expect("static atom");
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
+    }
+
+    fn open_for_read(path: &std::path::Path) -> Term {
+        let modes = list([atom(b"read"), atom(b"binary")]);
+        let reply = crate::handles::open(path, &modes).expect("open fixture");
+        let ReprView::Tuple(fields) = reply.view() else {
+            panic!("expected open reply, got {reply:?}");
+        };
+        assert!(
+            matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "expected successful open, got {reply:?}"
+        );
+        fields[1].clone()
+    }
+
+    /// A scheduler-attributed scan traps for a line well beyond OTP's minimum
+    /// read-line chunk, returns its complete value, and leaves the shared
+    /// offset at the byte immediately after the newline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attributed_long_line_traps_and_preserves_position() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("long-line");
+        let mut first_line = vec![b'x'; 64 * 1024];
+        first_line.push(b'\n');
+        let mut contents = first_line.clone();
+        contents.extend_from_slice(b"tail\n");
+        std::fs::write(&path, contents).expect("write fixture");
+        let fd = open_for_read(&path);
+
+        let accounting = std::sync::Arc::new(
+            blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+        );
+        blocking_pool::set_current(std::sync::Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+        let outcome = read_line(&fd).expect("read-line admission");
+        async_bif::clear_current_pid();
+        blocking_pool::clear_current();
+
+        let NativeOutcome::Trap(mut trap) = outcome else {
+            panic!("scheduler-attributed read_line must trap, got {outcome:?}");
+        };
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = loop {
+            match trap.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.expect("read-line completion"),
+                Poll::Pending if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Poll::Pending => panic!("read-line trap did not complete"),
+            }
+        };
+        assert_eq!(first, ok_binary(first_line));
+        assert_eq!(
+            accounting.in_flight(),
+            0,
+            "blocking-pool accounting must drain after completion"
+        );
+
+        let second = read_line(&fd).expect("direct read-line");
+        let NativeOutcome::Return(second) = second else {
+            panic!("off-slot read_line must remain synchronous, got {second:?}");
+        };
+        assert_eq!(second, ok_binary(b"tail\n".to_vec()));
     }
 }

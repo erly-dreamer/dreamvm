@@ -23,9 +23,11 @@ use tempfile::TempDir;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the `Term` from a `NativeOutcome::Return`, panicking on `Trap`.
+/// Extract the `Term` from a direct, off-slot BIF call, panicking on `Trap`.
 ///
-/// prim_file BIFs are synchronous-only and never return `NativeOutcome::Trap`.
+/// Dirty-I/O BIFs deliberately stay synchronous outside a scheduler slot, so
+/// this detached adapter suite receives `NativeOutcome::Return` from both the
+/// inline and trapping production paths.
 fn expect_term(br: NativeOutcome) -> Term {
     match br {
         NativeOutcome::Return(t) => t,

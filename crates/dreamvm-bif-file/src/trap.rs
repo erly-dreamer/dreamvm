@@ -2,13 +2,13 @@
 //!
 //! Two shapes, chosen by op cost:
 //!
-//! - **Long-blocking ops** (`sync`, `datasync`, `advise`, `allocate`, and
-//!   `pread`/`pwrite`) offload to a worker and park the process on a trap
-//!   ([`trap_io_cancellable`]); freeing the scheduler thread pays for the
-//!   park. Tokio supplies its blocking pool when present; a no-runtime
+//! - **Long-blocking ops** (`sync`, `datasync`, `advise`, `allocate`,
+//!   `read_line`, and `pread`/`pwrite`) offload to a worker and park the process
+//!   on a trap ([`trap_io_cancellable`]); freeing the scheduler thread pays for
+//!   the park. Tokio supplies its blocking pool when present; a no-runtime
 //!   scheduler drive uses the VM's bounded standard-worker fallback.
-//!   `sync_datasync`, `advise_allocate`, and `pread_pwrite` share this
-//!   cancellable helper.
+//!   `sync_datasync`, `advise_allocate`, `read_line`, and `pread_pwrite` share
+//!   this cancellable helper.
 //! - **Cheap, high-frequency ops** (`read_pos`'s `seek`/`truncate`) run inline
 //!   and do not park ([`run_io_inline`]). Parking these calls regressed DETS:
 //!   thousands of small seeks paid the trap handoff cost and yielded in the
@@ -23,9 +23,11 @@
 //! which flips the token, so a *checkpointing* closure bails promptly instead
 //! of occupying a worker until natural completion (see
 //! `dreamvm_resources::cancel` for the full lifecycle and the cooperative-only
-//! limit). The prim_file closures are single, uninterruptible syscalls, so they
-//! ignore the token. Checkpointable native work uses the same cancellation
-//! primitive for longer closures.
+//! limit). Most prim_file closures are single, uninterruptible syscalls and
+//! therefore ignore the token. Checkpointable native work uses the same
+//! cancellation primitive for longer closures. `read_line` checks between its
+//! repeated syscalls, so cancellation releases its worker after the current
+//! read returns.
 //!
 //! ## Exit interruption behavior
 //!

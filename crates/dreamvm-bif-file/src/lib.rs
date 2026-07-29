@@ -61,13 +61,13 @@
 //! Short path operations and frequent raw-handle operations (`read`,
 //! `position`, `truncate`, stat, whole-file read and write) run synchronously
 //! on the scheduler thread and never park. Operations that may hold a thread
-//! for a long time (`pread`, `pwrite`, `sync`, `datasync`, `advise`,
-//! `allocate`, filename and open-handle `copy`, and `sendfile`) trap to DREAM's
-//! dirty-I/O path: the calling BEAM process parks, the work runs on a blocking
-//! pool, and the scheduler keeps running other work. Tokio-backed drives use
-//! Tokio's blocking pool; drives without Tokio share a bounded set of standard
-//! workers, and saturation raises `error:system_limit` instead of spawning
-//! unbounded host threads.
+//! for a long time (`read_line`, `pread`, `pwrite`, `sync`, `datasync`,
+//! `advise`, `allocate`, filename and open-handle `copy`, and `sendfile`) trap
+//! to DREAM's dirty-I/O path: the calling BEAM process parks, the work runs on
+//! a blocking pool, and the scheduler keeps running other work. Tokio-backed
+//! drives use Tokio's blocking pool; drives without Tokio share a bounded set
+//! of standard workers, and saturation raises `error:system_limit` instead of
+//! spawning unbounded host threads.
 //!
 //! This crate owns no process-table state. It maps terms to typed filesystem
 //! results and back.
