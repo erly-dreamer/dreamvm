@@ -203,7 +203,9 @@ same content the emulator would have written.
 
 - Workload: per-crash-dump emit, once per VM termination. Cold path by
   definition -- the VM is already crashing. "Don't be embarrassing" is
-  the bar: linear in the snapshot size, single `String` grown in place.
+  the bar: linear in the snapshot size, one preallocated `String` grown
+  in place. Process call histories, link lists, and port PID lists stream
+  directly into that output without temporary joined collections.
 - No criterion bench earned at v0.1: the emit happens once, on the
   crash path, and is dominated by the disk write the caller does
   afterward.

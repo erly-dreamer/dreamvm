@@ -110,7 +110,7 @@ use erly_symbols::{MonitorTarget, Pid, Port};
 ///
 /// This function never panics; it renders any [`CrashDump`] value.
 pub fn encode(dump: &CrashDump<'_>) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(4096);
 
     encode_header(&mut out, dump);
     encode_memory(&mut out, &dump.memory);
@@ -208,13 +208,19 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
         let _ = writeln!(out, "Name: {}", name.as_str());
     }
     if let Some(mfa) = &proc.spawned_as {
-        let _ = writeln!(out, "Spawned as: {}", fmt_mfa(mfa));
+        out.push_str("Spawned as: ");
+        write_mfa(out, mfa);
+        out.push('\n');
     }
     if let Some(mfa) = &proc.last_scheduled_in_for {
-        let _ = writeln!(out, "Last scheduled in for: {}", fmt_mfa(mfa));
+        out.push_str("Last scheduled in for: ");
+        write_mfa(out, mfa);
+        out.push('\n');
     }
     if let Some(mfa) = &proc.current_call {
-        let _ = writeln!(out, "Current call: {}", fmt_mfa(mfa));
+        out.push_str("Current call: ");
+        write_mfa(out, mfa);
+        out.push('\n');
     }
     if let Some(spawned_by) = &proc.spawned_by {
         let _ = writeln!(out, "Spawned by: {spawned_by}");
@@ -227,13 +233,14 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
         let _ = writeln!(out, "Heap fragment data: {words}");
     }
     if !proc.last_calls.is_empty() {
-        let calls = proc
-            .last_calls
-            .iter()
-            .map(fmt_saved_call)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let _ = writeln!(out, "Last calls: {calls}");
+        out.push_str("Last calls: ");
+        for (index, call) in proc.last_calls.iter().enumerate() {
+            if index != 0 {
+                out.push(' ');
+            }
+            write_saved_call(out, call);
+        }
+        out.push('\n');
     }
     encode_link_list(out, &proc.links, &proc.monitors);
     let _ = writeln!(out, "Reductions: {}", proc.reductions);
@@ -270,23 +277,25 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
     }
 }
 
-fn fmt_mfa(mfa: &MfaArgs<'_>) -> String {
-    let args = match &mfa.args {
+fn write_mfa(out: &mut String, mfa: &MfaArgs<'_>) {
+    let _ = write!(out, "{}:{}", mfa.module.as_str(), mfa.function.as_str());
+    match &mfa.args {
         // OTP emits `mod:fun/arity`; the reader's `parse_mfa` recovers
         // `Arity` from `/N`.
-        MfaArgsKind::Arity(n) => format!("/{n}"),
-        MfaArgsKind::Source(s) => (*s).to_string(),
-    };
-    format!("{}:{}{}", mfa.module.as_str(), mfa.function.as_str(), args)
+        MfaArgsKind::Arity(n) => {
+            let _ = write!(out, "/{n}");
+        }
+        MfaArgsKind::Source(source) => out.push_str(source),
+    }
 }
 
-fn fmt_saved_call(call: &SavedCall<'_>) -> String {
+fn write_saved_call(out: &mut String, call: &SavedCall<'_>) {
     match call {
-        SavedCall::Send => "send".to_string(),
-        SavedCall::Receive => "'receive'".to_string(),
-        SavedCall::Timeout => "timeout".to_string(),
-        SavedCall::Mfa(mfa) => fmt_mfa(mfa),
-        SavedCall::Other(s) => (*s).to_string(),
+        SavedCall::Send => out.push_str("send"),
+        SavedCall::Receive => out.push_str("'receive'"),
+        SavedCall::Timeout => out.push_str("timeout"),
+        SavedCall::Mfa(mfa) => write_mfa(out, mfa),
+        SavedCall::Other(value) => out.push_str(value),
     }
 }
 
@@ -312,24 +321,30 @@ fn encode_link_list(out: &mut String, links: &[Pid], monitors: &[MonitorTarget])
     if links.is_empty() && monitors.is_empty() {
         return;
     }
-    let mut entries: Vec<String> = Vec::with_capacity(links.len() + monitors.len());
+    out.push_str("Link list: [");
+    let mut first = true;
     for pid in links {
-        entries.push(fmt_pid(pid));
+        write_separator(out, &mut first, ", ");
+        write_pid(out, pid);
     }
     for mon in monitors {
+        write_separator(out, &mut first, ", ");
         match mon {
             MonitorTarget::Pid(pid) => {
-                entries.push(format!("{{to,{},#Ref<0.0.0.0>}}", fmt_pid(pid)));
+                out.push_str("{to,");
+                write_pid(out, pid);
+                out.push_str(",#Ref<0.0.0.0>}");
             }
             MonitorTarget::Name(name) => {
-                entries.push(format!(
+                let _ = write!(
+                    out,
                     "{{to,{{{},nonode@nohost}},#Ref<0.0.0.0>}}",
                     name.as_str()
-                ));
+                );
             }
         }
     }
-    let _ = writeln!(out, "Link list: [{}]", entries.join(", "));
+    out.push_str("]\n");
 }
 
 /// Encode one `=port:<Id>` section.
@@ -346,7 +361,9 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>) {
         let _ = writeln!(out, "Connected: {}", fmt_pid(pid));
     }
     if !port.links.is_empty() {
-        let _ = writeln!(out, "Links: {}", fmt_pid_list_space(&port.links));
+        out.push_str("Links: ");
+        write_pid_list_space(out, &port.links);
+        out.push('\n');
     }
     if let Some(tf) = port.task_flags {
         let _ = writeln!(out, "Task Flags: {tf}");
@@ -355,10 +372,14 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>) {
         let _ = writeln!(out, "Slot: {slot}");
     }
     if !port.monitors.is_empty() {
-        let _ = writeln!(out, "Monitors: {}", fmt_pid_list_space(&port.monitors));
+        out.push_str("Monitors: ");
+        write_pid_list_space(out, &port.monitors);
+        out.push('\n');
     }
     if !port.suspended.is_empty() {
-        let _ = writeln!(out, "Suspended: {}", fmt_pid_list_space(&port.suspended));
+        out.push_str("Suspended: ");
+        write_pid_list_space(out, &port.suspended);
+        out.push('\n');
     }
     if let Some(name) = &port.registered_name {
         let _ = writeln!(out, "Registered as: {}", name.as_str());
@@ -619,8 +640,25 @@ fn fmt_port(port: &Port) -> String {
 
 /// Space-separated pid list, the shape the reader's port `Links:` /
 /// `Monitors:` / `Suspended:` parsers expect.
-fn fmt_pid_list_space(pids: &[Pid]) -> String {
-    pids.iter().map(fmt_pid).collect::<Vec<_>>().join(" ")
+fn write_pid_list_space(out: &mut String, pids: &[Pid]) {
+    for (index, pid) in pids.iter().enumerate() {
+        if index != 0 {
+            out.push(' ');
+        }
+        write_pid(out, pid);
+    }
+}
+
+fn write_pid(out: &mut String, pid: &Pid) {
+    let _ = write!(out, "<0.{}.{}>", pid.id(), pid.serial());
+}
+
+fn write_separator(out: &mut String, first: &mut bool, separator: &str) {
+    if *first {
+        *first = false;
+    } else {
+        out.push_str(separator);
+    }
 }
 
 /// Map a [`ProcessState`] back to OTP's `State:` token.
