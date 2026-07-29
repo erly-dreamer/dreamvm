@@ -720,7 +720,6 @@ impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
 /// domain. The host's self pid, mailboxes, monitors, and scope state are
 /// incarnation-bound and are never rewritten or rebound after construction.
 fn host_node_config(name: NodeName, creation: u32, cookie: String) -> NodeConfig {
-    // spawn_handler was removed from NodeConfig (erly-node-tokio/src/config.rs).
     NodeConfig {
         name,
         cookie,
@@ -730,5 +729,6 @@ fn host_node_config(name: NodeName, creation: u32, cookie: String) -> NodeConfig
         epmd_address: "127.0.0.1:4369".parse().expect("static placeholder addr"),
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: std::time::Duration::from_secs(60),
+        spawn_defer_timeout: None,
     }
 }
