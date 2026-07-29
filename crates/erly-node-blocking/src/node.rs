@@ -1012,9 +1012,7 @@ impl NodeCore {
                 Ok(())
             }
             SendTarget::RemotePid(pid) => {
-                if let Some(peer_node) = pid.node_as_node_name()
-                    && let Some(entry) = self.peer_registry.get_mut(&peer_node)
-                {
+                if let Some(entry) = self.peer_registry.get_mut_by_atom(pid.node()) {
                     // Mirror OTP `erts_dsig_send_msg` (dist.c:1683-1691): when
                     // the peer negotiated `DFLAG_SEND_SENDER`, emit
                     // `DOP_SEND_SENDER` (op 22) carrying the real sender pid;
@@ -1082,16 +1080,11 @@ impl NodeCore {
         envelope: &GenCallEnvelope,
         reply: Term,
     ) -> Result<(), NodeError> {
-        let from_node = match envelope.from_pid.node_as_node_name() {
-            Some(n) => n,
-            None => return Ok(()), // synthetic pid with no node: drop silently
-        };
-
         match &envelope.tag {
             GenCallTag::Mref(mref) => {
                 // Legacy path: Send { to: from_pid, message: {mref, reply} }
                 let reply_msg = Term::Tuple(vec![Term::Reference(mref.clone()), reply]);
-                if let Some(entry) = self.peer_registry.get_mut(&from_node) {
+                if let Some(entry) = self.peer_registry.get_mut_by_atom(envelope.from_pid.node()) {
                     // The Mref reply is a normal message send, so it honours
                     // `DFLAG_SEND_SENDER` just like `send` above (OTP
                     // erts_dsig_send_msg, dist.c:1683-1691). The sender is the
@@ -1127,7 +1120,7 @@ impl NodeCore {
                 // complete received tag. The latter differs for
                 // gen_server:multi_call/4.
                 let reply_msg = Term::Tuple(vec![reply_tag.clone(), reply]);
-                if let Some(entry) = self.peer_registry.get_mut(&from_node) {
+                if let Some(entry) = self.peer_registry.get_mut_by_atom(envelope.from_pid.node()) {
                     let self_pid = self.process_registry.peek_or_synthetic_pid();
                     let msg = DistMessage::AliasSend {
                         from: self_pid,
@@ -1158,12 +1151,7 @@ impl NodeCore {
                 Ok(())
             }
             LinkTarget::RemotePid(to_pid) => {
-                let node = to_pid
-                    .node_as_node_name()
-                    .ok_or_else(|| NodeError::PidNotLocal {
-                        pid: to_pid.clone(),
-                    })?;
-                if let Some(entry) = self.peer_registry.get_mut(&node) {
+                if let Some(entry) = self.peer_registry.get_mut_by_atom(to_pid.node()) {
                     let msg = DistMessage::Link {
                         from: from.clone(),
                         to: to_pid.clone(),
@@ -1172,6 +1160,10 @@ impl NodeCore {
                         .connection
                         .send(msg)
                         .map_err(|e| NodeError::DispatchFailed { reason: e })?;
+                } else if NodeName::parse(to_pid.node().as_str()).is_err() {
+                    return Err(NodeError::PidNotLocal {
+                        pid: to_pid.clone(),
+                    });
                 }
                 // Record symmetrically even if peer is absent so we track intent.
                 self.link_registry.add(from, to_pid);
@@ -1187,13 +1179,15 @@ impl NodeCore {
                 Ok(())
             }
             LinkTarget::RemotePid(to_pid) => {
-                let node = to_pid
-                    .node_as_node_name()
-                    .ok_or_else(|| NodeError::PidNotLocal {
+                let connected = self.peer_registry.contains_atom(to_pid.node());
+                if !connected && NodeName::parse(to_pid.node().as_str()).is_err() {
+                    return Err(NodeError::PidNotLocal {
                         pid: to_pid.clone(),
-                    })?;
+                    });
+                }
                 let id = self.process_registry.next_unlink_id();
-                if let Some(entry) = self.peer_registry.get_mut(&node) {
+                if connected && let Some(entry) = self.peer_registry.get_mut_by_atom(to_pid.node())
+                {
                     let msg = DistMessage::UnlinkId {
                         id,
                         from: from.clone(),
@@ -1220,9 +1214,7 @@ impl NodeCore {
         let ref_ = self.process_registry.allocate_ref();
         match target {
             MonitorTarget::Pid(to_pid) => {
-                if let Some(node) = to_pid.node_as_node_name()
-                    && let Some(entry) = self.peer_registry.get_mut(&node)
-                {
+                if let Some(entry) = self.peer_registry.get_mut_by_atom(to_pid.node()) {
                     let msg = DistMessage::MonitorP {
                         from: from.clone(),
                         to: MonitorTarget::Pid(to_pid.clone()),
@@ -1319,13 +1311,13 @@ impl NodeCore {
     pub(crate) fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
         let named_node = self.monitor_registry.named_target_node(&ref_).cloned();
         if let Some(entry) = self.monitor_registry.remove(&ref_) {
-            let target_node = match &entry.target {
-                MonitorTarget::Pid(to_pid) => to_pid.node_as_node_name(),
-                MonitorTarget::Name(_) => named_node,
+            let peer_entry = match &entry.target {
+                MonitorTarget::Pid(to_pid) => self.peer_registry.get_mut_by_atom(to_pid.node()),
+                MonitorTarget::Name(_) => named_node
+                    .as_ref()
+                    .and_then(|node| self.peer_registry.get_mut(node)),
             };
-            if let Some(node) = target_node
-                && let Some(peer_entry) = self.peer_registry.get_mut(&node)
-            {
+            if let Some(peer_entry) = peer_entry {
                 let msg = DistMessage::DemonitorP {
                     from,
                     to: entry.target,
@@ -1340,9 +1332,7 @@ impl NodeCore {
     pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
             self.dispatch_exit_to_local(&to, None, reason, false);
-        } else if let Some(node) = to.node_as_node_name()
-            && let Some(entry) = self.peer_registry.get_mut(&node)
-        {
+        } else if let Some(entry) = self.peer_registry.get_mut_by_atom(to.node()) {
             let synthetic_from = self.process_registry.peek_or_synthetic_pid();
             // Mirror `propagate_exit_from_kill` (and OTP `erts_dsig_send_exit2`,
             // dist.c:1786-1802): send the payload variant `DOP_PAYLOAD_EXIT2`
@@ -3781,9 +3771,7 @@ impl NodeCore {
                 // exits never set NORMAL_KILLS (only exit/2 self-suicide does,
                 // bif.c:1748-1763).
                 self.dispatch_exit_to_local(other, Some(killed_pid.clone()), reason.clone(), false);
-            } else if let Some(node) = other.node_as_node_name()
-                && let Some(entry) = self.peer_registry.get_mut(&node)
-            {
+            } else if let Some(entry) = self.peer_registry.get_mut_by_atom(other.node()) {
                 // Mirror `send_remote_monitor_down` (line 3190+): send the
                 // payload variant when the peer negotiated ExitPayload
                 // (DOP_PAYLOAD_EXIT, op 24), otherwise plain Exit (op 3).
@@ -3834,13 +3822,12 @@ impl NodeCore {
                         };
                         let _ = self.mailbox_manager.enqueue(&entry.from, event, None);
                     }
-                } else if let Some(peer) = entry.from.node_as_node_name() {
+                } else {
                     // The MONITOR_P_EXIT `watched` field carries the monitored
                     // entity: the pid for a pid-target monitor, the registered
                     // name for an inbound name-target monitor (dist.c:1496,
                     // erts_dsig_send_m_exit uses the monitor's stored entity).
                     self.send_remote_monitor_down(
-                        &peer,
                         entry.target,
                         entry.from,
                         ref_.clone(),
@@ -3856,18 +3843,11 @@ impl NodeCore {
     ///
     /// `from` is the monitored entity -- `MonitorTarget::Pid` for the
     /// accepted-spawn / pid-monitor case, `MonitorTarget::Name` for an
-    /// inbound name-target monitor; `to` is the remote watching pid;
-    /// `ref_` is the monitor reference. Mirrors
-    /// `erly-node-tokio::send_remote_monitor_down` (core.rs:781-808).
-    fn send_remote_monitor_down(
-        &mut self,
-        peer: &NodeName,
-        from: MonitorTarget,
-        to: Pid,
-        ref_: Ref,
-        reason: Term,
-    ) {
-        let Some(entry) = self.peer_registry.get_mut(peer) else {
+    /// inbound name-target monitor; `to` is the remote watching pid and its
+    /// node atom selects the peer connection; `ref_` is the monitor reference.
+    /// Mirrors `erly-node-tokio::send_remote_monitor_down` (core.rs:781-808).
+    fn send_remote_monitor_down(&mut self, from: MonitorTarget, to: Pid, ref_: Ref, reason: Term) {
+        let Some(entry) = self.peer_registry.get_mut_by_atom(to.node()) else {
             return;
         };
         let msg = if entry.dflags.contains(DFlag::ExitPayload) {
@@ -3917,7 +3897,7 @@ impl NodeCore {
         let pairs: Vec<(Pid, Pid)> = self
             .link_registry
             .all_pids()
-            .filter(|p| p.node_as_node_name().map(|n| n == *peer).unwrap_or(false))
+            .filter(|p| p.node().as_str() == peer.as_str())
             .flat_map(|remote_pid| {
                 self.link_registry
                     .linked_to(remote_pid)
@@ -3965,10 +3945,7 @@ impl NodeCore {
 
             match &entry.target {
                 MonitorTarget::Pid(to_pid) => {
-                    let Some(node) = to_pid.node_as_node_name() else {
-                        continue;
-                    };
-                    if node != *peer {
+                    if to_pid.node().as_str() != peer.as_str() {
                         continue;
                     }
                     let from = entry.from.clone();
@@ -4012,7 +3989,7 @@ impl NodeCore {
                             };
                             let _ = self.mailbox_manager.enqueue(&from, event, None);
                         }
-                    } else if entry.from.node_as_node_name().as_ref() == Some(peer) {
+                    } else if entry.from.node().as_str() == peer.as_str() {
                         // Inbound named monitor: the peer's pid was monitoring
                         // our local name. Clean up silently -- no DOWN needed
                         // (the peer is already disconnected).
@@ -4175,20 +4152,6 @@ fn map_bind_error(e: DistBlockingError) -> NodeError {
             source: Box::new(source),
         },
         other => NodeError::HandshakeFailed { source: other },
-    }
-}
-
-/// Trait extension: get the `NodeName` from a `Pid`'s node atom.
-///
-/// Returns `None` if the atom is not a valid node name (e.g. `nonode@nohost`
-/// or a synthetic atom that does not parse as `name@host`).
-trait PidNodeName {
-    fn node_as_node_name(&self) -> Option<NodeName>;
-}
-
-impl PidNodeName for Pid {
-    fn node_as_node_name(&self) -> Option<NodeName> {
-        NodeName::parse(self.node().as_str()).ok()
     }
 }
 

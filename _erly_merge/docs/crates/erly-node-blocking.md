@@ -2323,8 +2323,11 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   microseconds. Mailbox push is O(1) under the bounded queue.
   Node-originated synthetic sender pids clone the process registry's
   canonical atom rather than parsing and interning the node name for
-  each message. Named-process teardown uses the registry's reverse
-  index and is O(1); the registry enforces one name per pid.
+  each message. Remote-pid routing queries the peer registry with the
+  pid's canonical node atom directly; it does not parse or allocate a
+  `NodeName` per send, reply, link, monitor, or exit signal.
+  Named-process teardown uses the registry's reverse index and is
+  O(1); the registry enforces one name per pid.
   Monitor refs are reverse-indexed by source pid, so terminating a
   watcher visits only monitors that process created rather than
   scanning the full registry.

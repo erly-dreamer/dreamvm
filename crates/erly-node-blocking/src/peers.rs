@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use erly_erldist::DFlags;
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
 
 use crate::conn::PeerConn;
 use crate::events::PeerDirection;
@@ -55,6 +55,16 @@ impl PeerRegistry {
     /// Mutable reference to a peer's connection. Returns `None` if absent.
     pub(crate) fn get_mut(&mut self, name: &NodeName) -> Option<&mut PeerEntry> {
         self.peers.get_mut(name)
+    }
+
+    /// Whether a peer selected by its canonical node atom is connected.
+    pub(crate) fn contains_atom(&self, name: &Atom) -> bool {
+        self.peers.contains_key(name.as_str())
+    }
+
+    /// Mutable reference to a peer selected by its canonical node atom.
+    pub(crate) fn get_mut_by_atom(&mut self, name: &Atom) -> Option<&mut PeerEntry> {
+        self.peers.get_mut(name.as_str())
     }
 
     /// Sorted list of connected peer names.

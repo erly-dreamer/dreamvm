@@ -102,6 +102,9 @@ Identity types and their construction / conversion helpers:
   Host is permissive: IPv6 literals (`name@[::1]`) and IDN-style
   hostnames are accepted; structural host parsing is out of scope.
   Accessors: `name() -> &str`, `host() -> &str`, `as_str() -> &str`.
+  Implements `Borrow<str>`, so maps keyed by `NodeName` can be
+  queried with a canonical node atom's `&str` without parsing or
+  allocating another `NodeName`.
   `NodeNameError` variants: `BadAtCount`, `EmptyName`, `EmptyHost`,
   `Whitespace`.
 - **`FunctionRef`** -- an `M:F/A` triple naming an

@@ -1,6 +1,8 @@
 //! Validated `name@host` node identifier.
 
+use std::borrow::Borrow;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// A validated Erlang node name in the form `name@host`.
@@ -47,7 +49,7 @@ use std::sync::Arc;
 /// the `name@host` invariant is enforced on deserialize.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeName {
     raw: Arc<str>,
     /// Byte position of the `@` separator in `raw`.
@@ -173,8 +175,24 @@ impl fmt::Display for NodeName {
     }
 }
 
+impl Hash for NodeName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // `at` is derived uniquely from validated `raw`. Hash only the
+        // canonical string so `Borrow<str>` lookups obey HashMap's contract.
+        self.raw.hash(state);
+    }
+}
+
+impl Borrow<str> for NodeName {
+    fn borrow(&self) -> &str {
+        &self.raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn nn(s: &str) -> NodeName {
@@ -189,5 +207,14 @@ mod tests {
             names,
             vec![nn("alpha@aardvark"), nn("alpha@host"), nn("zebra@host")]
         );
+    }
+
+    #[test]
+    fn hashmap_lookup_borrows_the_canonical_string() {
+        let mut nodes = HashMap::new();
+        nodes.insert(nn("peer@host"), 42);
+
+        assert_eq!(nodes.get("peer@host"), Some(&42));
+        assert_eq!(nodes.get("other@host"), None);
     }
 }
