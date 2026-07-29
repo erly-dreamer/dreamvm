@@ -102,6 +102,38 @@ pub(crate) fn expect_u32_arity(term: Term, context: &'static str) -> Result<u32,
     u32::try_from(n).map_err(|_| ParseError::BadIntegerWidth { context })
 }
 
+/// Owning cursor over tuple fields whose total arity was already validated.
+pub(crate) struct TupleFields(std::vec::IntoIter<Term>);
+
+impl TupleFields {
+    pub(crate) fn from_iter(fields: std::vec::IntoIter<Term>) -> Self {
+        Self(fields)
+    }
+
+    /// Consume the next field.
+    ///
+    /// Tuple helpers validate exact arity before constructing this cursor, so
+    /// callers consume a statically known number of fields.
+    pub(crate) fn next_field(&mut self) -> Term {
+        self.next()
+            .expect("validated tuple contains the next field")
+    }
+}
+
+impl Iterator for TupleFields {
+    type Item = Term;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for TupleFields {}
+
 /// Consume an untagged tuple of a known arity, returning its elements.
 ///
 /// Distinguishes "not a tuple" (`ExpectedTuple`) from "tuple of the
@@ -111,7 +143,7 @@ pub(crate) fn expect_tuple_arity(
     mut term: Term,
     expected_arity: usize,
     form: &'static str,
-) -> Result<Vec<Term>, ParseError> {
+) -> Result<TupleFields, ParseError> {
     match &mut term {
         Term::Tuple(elems) => {
             if elems.len() != expected_arity {
@@ -121,7 +153,7 @@ pub(crate) fn expect_tuple_arity(
                     form,
                 })
             } else {
-                Ok(std::mem::take(elems))
+                Ok(TupleFields::from_iter(std::mem::take(elems).into_iter()))
             }
         }
         other => Err(ParseError::ExpectedTuple {
@@ -218,15 +250,15 @@ pub(crate) fn expect_list_proper(mut term: Term) -> Result<Vec<Term>, ParseError
 /// here; the `_` atom is returned unchanged.
 pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
     let mut elems = expect_tuple_arity(term, 3, "atom or var")?;
-    let tag = expect_atom(elems.remove(0))?;
+    let tag = expect_atom(elems.next_field())?;
     match tag.as_str() {
         "atom" => {
-            elems.remove(0); // discard ANNO
-            expect_atom(elems.remove(0))
+            elems.next_field(); // discard ANNO
+            expect_atom(elems.next_field())
         }
         "var" => {
-            elems.remove(0); // discard ANNO
-            let name = expect_atom(elems.remove(0))?;
+            elems.next_field(); // discard ANNO
+            let name = expect_atom(elems.next_field())?;
             if name.as_str() != "_" {
                 // Only the wildcard var is valid in a name position.
                 return Err(ParseError::UnknownFormTag { tag: name });
@@ -254,9 +286,9 @@ pub(crate) fn parse_record_name_term(mut term: Term) -> Result<RecordName, Parse
                     form: "record_name",
                 });
             }
-            let mut parts = std::mem::take(parts);
-            let module = expect_atom(parts.remove(0))?;
-            let name = expect_atom(parts.remove(0))?;
+            let mut parts = std::mem::take(parts).into_iter();
+            let module = expect_atom(parts.next().expect("record module field"))?;
+            let name = expect_atom(parts.next().expect("record name field"))?;
             Ok(RecordName::Remote { module, name })
         }
         Term::Nil => Ok(RecordName::Wildcard),
@@ -293,7 +325,7 @@ pub(crate) fn expect_tagged_tuple(
     mut term: Term,
     expected_tag: &'static str,
     expected_arity: usize,
-) -> Result<Vec<Term>, ParseError> {
+) -> Result<TupleFields, ParseError> {
     match &mut term {
         Term::Tuple(elems) => {
             match elems.first() {
@@ -320,8 +352,9 @@ pub(crate) fn expect_tagged_tuple(
                     form: expected_tag,
                 });
             }
-            elems.remove(0);
-            Ok(std::mem::take(elems))
+            let mut fields = std::mem::take(elems).into_iter();
+            let _ = fields.next();
+            Ok(TupleFields::from_iter(fields))
         }
         other => Err(ParseError::ExpectedTuple {
             got: describe(other),
@@ -485,8 +518,9 @@ fn decode_anno_proplist(pairs: Vec<Term>) -> Result<Anno, ParseError> {
 fn extract_proplist_pair(mut pair: Term) -> Result<(Atom, Term), ParseError> {
     match &mut pair {
         Term::Tuple(elems) if elems.len() == 2 => {
-            let val = elems.remove(1);
-            let key_term = elems.remove(0);
+            let mut fields = std::mem::take(elems).into_iter();
+            let key_term = fields.next().expect("property key field");
+            let val = fields.next().expect("property value field");
             let key = expect_atom(key_term).map_err(|_| ParseError::BadAnnotation {
                 source: AnnoError::UnrecognisedShape,
             })?;

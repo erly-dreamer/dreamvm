@@ -14,8 +14,8 @@ use erly_symbols::Atom;
 
 use crate::anno::Anno;
 use crate::decode_helpers::{
-    decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper, expect_tuple_arity,
-    expect_u32_arity, parse_atom_name_term, parse_record_name_term, tuple_tag,
+    TupleFields, decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper,
+    expect_tuple_arity, expect_u32_arity, parse_atom_name_term, parse_record_name_term, tuple_tag,
 };
 use crate::error::ParseError;
 use crate::expr::{
@@ -99,16 +99,16 @@ pub fn parse_clause(term: Term) -> Result<Clause, ParseError> {
     let mut elems = expect_tuple_arity(term, 5, "clause")?;
     // elems[0] is the tag; but expect_tuple_arity keeps it for untagged
     // tuples.  Here we verify the tag ourselves then strip it.
-    let tag = expect_atom(elems.remove(0))?;
+    let tag = expect_atom(elems.next_field())?;
     if tag.as_str() != "clause" {
         // Report the actual tag we got, not the literal "clause" string --
         // diagnostics should name what's wrong, not what we expected.
         return Err(ParseError::UnknownExpressionTag { tag });
     }
-    let anno = decode_anno(elems.remove(0))?;
-    let pat_terms = expect_list_proper(elems.remove(0))?;
-    let guard_terms = expect_list_proper(elems.remove(0))?;
-    let body_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let pat_terms = expect_list_proper(elems.next_field())?;
+    let guard_terms = expect_list_proper(elems.next_field())?;
+    let body_terms = expect_list_proper(elems.next_field())?;
 
     let patterns = parse_expr_list(pat_terms)?;
     let guards = parse_guard_sequences(guard_terms)?;
@@ -155,16 +155,16 @@ fn parse_clause_list(terms: Vec<Term>) -> Result<Vec<Clause>, ParseError> {
 fn parse_atom_expr(term: Term) -> Result<Expr, ParseError> {
     // {atom, ANNO, AtomValue}
     let mut elems = untagged(term, 3, "atom")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let value = expect_atom(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let value = expect_atom(elems.next_field())?;
     Ok(Expr::Atom { value, anno })
 }
 
 fn parse_integer_expr(term: Term) -> Result<Expr, ParseError> {
     // {integer, ANNO, N}
     let mut elems = untagged(term, 3, "integer")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let mut n_term = elems.remove(0);
+    let anno = decode_anno(elems.next_field())?;
+    let mut n_term = elems.next_field();
     // Check for BigInt before trying i64.
     match &mut n_term {
         Term::BigInt(big) => Ok(Expr::BigInteger {
@@ -184,8 +184,8 @@ fn parse_integer_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_float_expr(term: Term) -> Result<Expr, ParseError> {
     // {float, ANNO, F}
     let mut elems = untagged(term, 3, "float")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let f_term = elems.remove(0);
+    let anno = decode_anno(elems.next_field())?;
+    let f_term = elems.next_field();
     match f_term {
         Term::Float(f) => Ok(Expr::Float { value: f, anno }),
         other => Err(ParseError::ExpectedFloat {
@@ -197,16 +197,16 @@ fn parse_float_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_char_expr(term: Term) -> Result<Expr, ParseError> {
     // {char, ANNO, C}  -- C is a non-negative integer
     let mut elems = untagged(term, 3, "char")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let value = expect_u32_arity(elems.remove(0), "char_codepoint")?;
+    let anno = decode_anno(elems.next_field())?;
+    let value = expect_u32_arity(elems.next_field(), "char_codepoint")?;
     Ok(Expr::Char { value, anno })
 }
 
 fn parse_string_expr(term: Term) -> Result<Expr, ParseError> {
     // {string, ANNO, [C_1, ..., C_k]}  -- codepoints as integers
     let mut elems = untagged(term, 3, "string")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let chars_term = elems.remove(0);
+    let anno = decode_anno(elems.next_field())?;
+    let chars_term = elems.next_field();
     let codepoints = parse_codepoint_list(chars_term)?;
     Ok(Expr::String {
         value: codepoints,
@@ -253,17 +253,17 @@ fn parse_codepoint_list(term: Term) -> Result<Vec<u32>, ParseError> {
 fn parse_var_expr(term: Term) -> Result<Expr, ParseError> {
     // {var, ANNO, VarName}
     let mut elems = untagged(term, 3, "var")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let name = expect_atom(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let name = expect_atom(elems.next_field())?;
     Ok(Expr::Var { name, anno })
 }
 
 fn parse_match_expr(term: Term) -> Result<Expr, ParseError> {
     // {match, ANNO, Pattern, Expr}
     let mut elems = untagged(term, 4, "match")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let pattern = Box::new(parse_expr(elems.remove(0))?);
-    let expr = Box::new(parse_expr(elems.remove(0))?);
+    let anno = decode_anno(elems.next_field())?;
+    let pattern = Box::new(parse_expr(elems.next_field())?);
+    let expr = Box::new(parse_expr(elems.next_field())?);
     Ok(Expr::Match {
         pattern,
         expr,
@@ -274,9 +274,9 @@ fn parse_match_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_maybe_match_expr(term: Term) -> Result<Expr, ParseError> {
     // {maybe_match, ANNO, Pattern, Expr}
     let mut elems = untagged(term, 4, "maybe_match")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let pattern = Box::new(parse_expr(elems.remove(0))?);
-    let expr = Box::new(parse_expr(elems.remove(0))?);
+    let anno = decode_anno(elems.next_field())?;
+    let pattern = Box::new(parse_expr(elems.next_field())?);
+    let expr = Box::new(parse_expr(elems.next_field())?);
     Ok(Expr::MaybeMatch {
         pattern,
         expr,
@@ -287,7 +287,7 @@ fn parse_maybe_match_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_nil_expr(term: Term) -> Result<Expr, ParseError> {
     // {nil, ANNO}
     let mut elems = untagged(term, 2, "nil")?;
-    let anno = decode_anno(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
     Ok(Expr::Nil { anno })
 }
 
@@ -298,8 +298,8 @@ fn parse_nil_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_tuple_expr(term: Term) -> Result<Expr, ParseError> {
     // {tuple, ANNO, [E_1, ..., E_k]}
     let mut elems = untagged(term, 3, "tuple")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let elem_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let elem_terms = expect_list_proper(elems.next_field())?;
     let elements = parse_expr_list(elem_terms)?;
     Ok(Expr::Tuple { elements, anno })
 }
@@ -307,9 +307,9 @@ fn parse_tuple_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_cons_expr(term: Term) -> Result<Expr, ParseError> {
     // {cons, ANNO, Head, Tail}
     let mut elems = untagged(term, 4, "cons")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let head = Box::new(parse_expr(elems.remove(0))?);
-    let tail = Box::new(parse_expr(elems.remove(0))?);
+    let anno = decode_anno(elems.next_field())?;
+    let head = Box::new(parse_expr(elems.next_field())?);
+    let tail = Box::new(parse_expr(elems.next_field())?);
     Ok(Expr::Cons { head, tail, anno })
 }
 
@@ -321,17 +321,17 @@ fn parse_map_expr(term: Term) -> Result<Expr, ParseError> {
         Term::Tuple(ref elems) if elems.len() == 3 => {
             // Construction
             let mut elems = untagged(term, 3, "map")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let entry_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let entry_terms = expect_list_proper(elems.next_field())?;
             let entries = parse_map_entry_list(entry_terms)?;
             Ok(Expr::Map { entries, anno })
         }
         Term::Tuple(ref elems) if elems.len() == 4 => {
             // Update
             let mut elems = untagged(term, 4, "map")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let base = Box::new(parse_expr(elems.remove(0))?);
-            let entry_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let base = Box::new(parse_expr(elems.next_field())?);
+            let entry_terms = expect_list_proper(elems.next_field())?;
             let entries = parse_map_entry_list(entry_terms)?;
             Ok(Expr::MapUpdate {
                 base,
@@ -380,9 +380,9 @@ fn parse_map_entry(term: Term) -> Result<MapEntry, ParseError> {
         MapEntryKind::Exact => "map_field_exact",
     };
     let mut elems = untagged(term, 4, form)?;
-    let anno = decode_anno(elems.remove(0))?;
-    let key = parse_expr(elems.remove(0))?;
-    let value = parse_expr(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let key = parse_expr(elems.next_field())?;
+    let value = parse_expr(elems.next_field())?;
     Ok(MapEntry {
         kind,
         key,
@@ -394,8 +394,8 @@ fn parse_map_entry(term: Term) -> Result<MapEntry, ParseError> {
 fn parse_bin_expr(term: Term) -> Result<Expr, ParseError> {
     // {bin, ANNO, [BinElement, ...]}
     let mut elems = untagged(term, 3, "bin")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let elem_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let elem_terms = expect_list_proper(elems.next_field())?;
     let elements = elem_terms
         .into_iter()
         .map(parse_bin_element)
@@ -406,10 +406,10 @@ fn parse_bin_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_bin_element(term: Term) -> Result<BinElement, ParseError> {
     // {bin_element, ANNO, Value, Size, TypeSpecs}
     let mut elems = untagged(term, 5, "bin_element")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let value = Box::new(parse_expr(elems.remove(0))?);
-    let size_term = elems.remove(0);
-    let type_specs_term = elems.remove(0);
+    let anno = decode_anno(elems.next_field())?;
+    let value = Box::new(parse_expr(elems.next_field())?);
+    let size_term = elems.next_field();
+    let type_specs_term = elems.next_field();
 
     let size = match size_term {
         Term::Atom(ref a) if a.as_str() == "default" => None,
@@ -448,11 +448,11 @@ fn parse_bin_type_spec(term: Term) -> Result<BinTypeSpec, ParseError> {
         Term::Tuple(elems) if elems.len() == 2 => {
             // {unit, N}
             let mut e = expect_tuple_arity(term, 2, "bin_type_spec")?;
-            let tag_atom = expect_atom(e.remove(0))?;
+            let tag_atom = expect_atom(e.next_field())?;
             if tag_atom.as_str() != "unit" {
                 return Err(ParseError::UnknownExpressionTag { tag: tag_atom });
             }
-            let size = expect_u32_arity(e.remove(0), "bin_unit")?;
+            let size = expect_u32_arity(e.next_field(), "bin_unit")?;
             Ok(BinTypeSpec::Unit { size })
         }
         other => Err(ParseError::ExpectedAtom {
@@ -473,9 +473,9 @@ fn parse_record_expr(term: Term) -> Result<Expr, ParseError> {
         Term::Tuple(ref elems) if elems.len() == 4 => {
             // {record, ANNO, Name, [Fields]}
             let mut elems = untagged(term, 4, "record")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let name = parse_record_name_term(elems.remove(0))?;
-            let field_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let name = parse_record_name_term(elems.next_field())?;
+            let field_terms = expect_list_proper(elems.next_field())?;
             let fields = field_terms
                 .into_iter()
                 .map(parse_record_field_init)
@@ -490,10 +490,10 @@ fn parse_record_expr(term: Term) -> Result<Expr, ParseError> {
         Term::Tuple(ref elems) if elems.len() == 5 => {
             // {record, ANNO, BaseExpr, Name, [Fields]}
             let mut elems = untagged(term, 5, "record")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let base = Box::new(parse_expr(elems.remove(0))?);
-            let name = parse_record_name_term(elems.remove(0))?;
-            let field_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let base = Box::new(parse_expr(elems.next_field())?);
+            let name = parse_record_name_term(elems.next_field())?;
+            let field_terms = expect_list_proper(elems.next_field())?;
             let fields = field_terms
                 .into_iter()
                 .map(parse_record_field_init)
@@ -521,19 +521,19 @@ fn parse_record_field_init(term: Term) -> Result<RecordFieldInit, ParseError> {
     // {record_field, ANNO, {atom, ANNO, FieldName}, Value}
     // The field name is wrapped in an atom expression node by OTP's compiler.
     let mut elems = untagged(term, 4, "record_field")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let name = parse_atom_name_term(elems.remove(0))?;
-    let value = parse_expr(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let name = parse_atom_name_term(elems.next_field())?;
+    let value = parse_expr(elems.next_field())?;
     Ok(RecordFieldInit { name, value, anno })
 }
 
 fn parse_record_field_access(term: Term) -> Result<Expr, ParseError> {
     // {record_field, ANNO, BaseExpr, RecordName, {atom, ANNO, FieldName}}
     let mut elems = untagged(term, 5, "record_field")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let base = Box::new(parse_expr(elems.remove(0))?);
-    let name = parse_record_name_term(elems.remove(0))?;
-    let field = parse_atom_name_term(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let base = Box::new(parse_expr(elems.next_field())?);
+    let name = parse_record_name_term(elems.next_field())?;
+    let field = parse_atom_name_term(elems.next_field())?;
     Ok(Expr::RecordFieldAccess {
         base,
         name,
@@ -546,9 +546,9 @@ fn parse_record_index(term: Term) -> Result<Expr, ParseError> {
     // {record_index, ANNO, RecordName, {atom, ANNO, FieldName}}
     // RecordName is a bare atom; FieldName is wrapped in an atom node.
     let mut elems = untagged(term, 4, "record_index")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let name = expect_atom(elems.remove(0))?;
-    let field = parse_atom_name_term(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let name = expect_atom(elems.next_field())?;
+    let field = parse_atom_name_term(elems.next_field())?;
     Ok(Expr::RecordIndex { name, field, anno })
 }
 
@@ -563,11 +563,11 @@ fn parse_op_expr(term: Term) -> Result<Expr, ParseError> {
     match term {
         Term::Tuple(ref elems) if elems.len() == 5 => {
             let mut elems = untagged(term, 5, "op")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let op_atom = expect_atom(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let op_atom = expect_atom(elems.next_field())?;
             let op = parse_bin_op(op_atom)?;
-            let left = Box::new(parse_expr(elems.remove(0))?);
-            let right = Box::new(parse_expr(elems.remove(0))?);
+            let left = Box::new(parse_expr(elems.next_field())?);
+            let right = Box::new(parse_expr(elems.next_field())?);
             Ok(Expr::BinOp {
                 op,
                 left,
@@ -577,10 +577,10 @@ fn parse_op_expr(term: Term) -> Result<Expr, ParseError> {
         }
         Term::Tuple(ref elems) if elems.len() == 4 => {
             let mut elems = untagged(term, 4, "op")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let op_atom = expect_atom(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let op_atom = expect_atom(elems.next_field())?;
             let op = parse_unary_op(op_atom)?;
-            let operand = Box::new(parse_expr(elems.remove(0))?);
+            let operand = Box::new(parse_expr(elems.next_field())?);
             Ok(Expr::UnaryOp { op, operand, anno })
         }
         other => Err(ParseError::WrongArity {
@@ -645,9 +645,9 @@ fn parse_unary_op(atom: Atom) -> Result<UnaryOpKind, ParseError> {
 fn parse_call_expr(term: Term) -> Result<Expr, ParseError> {
     // {call, ANNO, Callee, [Args]}
     let mut elems = untagged(term, 4, "call")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let callee = Box::new(parse_expr(elems.remove(0))?);
-    let arg_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let callee = Box::new(parse_expr(elems.next_field())?);
+    let arg_terms = expect_list_proper(elems.next_field())?;
     let args = parse_expr_list(arg_terms)?;
     Ok(Expr::Call { callee, args, anno })
 }
@@ -655,9 +655,9 @@ fn parse_call_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_remote_expr(term: Term) -> Result<Expr, ParseError> {
     // {remote, ANNO, Module, Function}
     let mut elems = untagged(term, 4, "remote")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let module = Box::new(parse_expr(elems.remove(0))?);
-    let function = Box::new(parse_expr(elems.remove(0))?);
+    let anno = decode_anno(elems.next_field())?;
+    let module = Box::new(parse_expr(elems.next_field())?);
+    let function = Box::new(parse_expr(elems.next_field())?);
     Ok(Expr::Remote {
         module,
         function,
@@ -676,8 +676,8 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
     //   {clauses, [Clause, ...]}            -- fun(...) -> ... end
 
     let mut elems = untagged(term, 3, "fun")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let body = elems.remove(0);
+    let anno = decode_anno(elems.next_field())?;
+    let body = elems.next_field();
 
     let inner_len = match &body {
         Term::Tuple(inner) => inner.len(),
@@ -694,12 +694,12 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
             // two-position form, so we wrap them as Expr::Atom /
             // Expr::Integer to match the widened LocalFun shape.
             let mut inner_elems = expect_tuple_arity(body, 3, "fun_body")?;
-            let inner_tag = expect_atom(inner_elems.remove(0))?;
+            let inner_tag = expect_atom(inner_elems.next_field())?;
             if inner_tag.as_str() != "function" {
                 return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
             }
-            let name_atom = expect_atom(inner_elems.remove(0))?;
-            let arity_u32 = expect_u32_arity(inner_elems.remove(0), "fun_arity")?;
+            let name_atom = expect_atom(inner_elems.next_field())?;
+            let arity_u32 = expect_u32_arity(inner_elems.next_field(), "fun_arity")?;
             Ok(Expr::LocalFun {
                 module: None,
                 name: Box::new(Expr::Atom {
@@ -719,13 +719,13 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
             // node, so any position may be a variable (`fun Mod:f/3` is
             // valid Erlang when `Mod` is in scope).
             let mut inner_elems = expect_tuple_arity(body, 4, "fun_body")?;
-            let inner_tag = expect_atom(inner_elems.remove(0))?;
+            let inner_tag = expect_atom(inner_elems.next_field())?;
             if inner_tag.as_str() != "function" {
                 return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
             }
-            let module_expr = parse_expr(inner_elems.remove(0))?;
-            let name_expr = parse_expr(inner_elems.remove(0))?;
-            let arity_expr = parse_expr(inner_elems.remove(0))?;
+            let module_expr = parse_expr(inner_elems.next_field())?;
+            let name_expr = parse_expr(inner_elems.next_field())?;
+            let arity_expr = parse_expr(inner_elems.next_field())?;
             Ok(Expr::LocalFun {
                 module: Some(Box::new(module_expr)),
                 name: Box::new(name_expr),
@@ -736,11 +736,11 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
         2 => {
             // {clauses, [Clause, ...]}
             let mut inner_elems = expect_tuple_arity(body, 2, "fun_body")?;
-            let inner_tag = expect_atom(inner_elems.remove(0))?;
+            let inner_tag = expect_atom(inner_elems.next_field())?;
             if inner_tag.as_str() != "clauses" {
                 return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
             }
-            let clause_terms = expect_list_proper(inner_elems.remove(0))?;
+            let clause_terms = expect_list_proper(inner_elems.next_field())?;
             let clauses = parse_clause_list(clause_terms)?;
             Ok(Expr::LambdaFun { clauses, anno })
         }
@@ -755,9 +755,9 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_named_fun_expr(term: Term) -> Result<Expr, ParseError> {
     // {named_fun, ANNO, Name, [Clause, ...]}
     let mut elems = untagged(term, 4, "named_fun")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let name = expect_atom(elems.remove(0))?;
-    let clause_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let name = expect_atom(elems.next_field())?;
+    let clause_terms = expect_list_proper(elems.next_field())?;
     let clauses = parse_clause_list(clause_terms)?;
     Ok(Expr::NamedFun {
         name,
@@ -773,9 +773,9 @@ fn parse_named_fun_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_case_expr(term: Term) -> Result<Expr, ParseError> {
     // {'case', ANNO, Subject, [Clause, ...]}
     let mut elems = untagged(term, 4, "case")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let subject = Box::new(parse_expr(elems.remove(0))?);
-    let clause_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let subject = Box::new(parse_expr(elems.next_field())?);
+    let clause_terms = expect_list_proper(elems.next_field())?;
     let clauses = parse_clause_list(clause_terms)?;
     Ok(Expr::Case {
         subject,
@@ -787,8 +787,8 @@ fn parse_case_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_if_expr(term: Term) -> Result<Expr, ParseError> {
     // {'if', ANNO, [Clause, ...]}
     let mut elems = untagged(term, 3, "if")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let clause_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let clause_terms = expect_list_proper(elems.next_field())?;
     let clauses = parse_clause_list(clause_terms)?;
     Ok(Expr::If { clauses, anno })
 }
@@ -800,8 +800,8 @@ fn parse_receive_expr(term: Term) -> Result<Expr, ParseError> {
     match term {
         Term::Tuple(ref elems) if elems.len() == 3 => {
             let mut elems = untagged(term, 3, "receive")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let clause_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let clause_terms = expect_list_proper(elems.next_field())?;
             let clauses = parse_clause_list(clause_terms)?;
             Ok(Expr::Receive {
                 clauses,
@@ -811,11 +811,11 @@ fn parse_receive_expr(term: Term) -> Result<Expr, ParseError> {
         }
         Term::Tuple(ref elems) if elems.len() == 5 => {
             let mut elems = untagged(term, 5, "receive")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let clause_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let clause_terms = expect_list_proper(elems.next_field())?;
             let clauses = parse_clause_list(clause_terms)?;
-            let timeout = Box::new(parse_expr(elems.remove(0))?);
-            let body_terms = expect_list_proper(elems.remove(0))?;
+            let timeout = Box::new(parse_expr(elems.next_field())?);
+            let body_terms = expect_list_proper(elems.next_field())?;
             let body = parse_expr_list(body_terms)?;
             let after_anno = anno.clone();
             Ok(Expr::Receive {
@@ -843,14 +843,14 @@ fn parse_receive_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_try_expr(term: Term) -> Result<Expr, ParseError> {
     // {'try', ANNO, Body, OfClauses, CatchClauses, AfterBody}
     let mut elems = untagged(term, 6, "try")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let body_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let body_terms = expect_list_proper(elems.next_field())?;
     let body = parse_expr_list(body_terms)?;
-    let of_terms = expect_list_proper(elems.remove(0))?;
+    let of_terms = expect_list_proper(elems.next_field())?;
     let of_clauses = parse_clause_list(of_terms)?;
-    let catch_terms = expect_list_proper(elems.remove(0))?;
+    let catch_terms = expect_list_proper(elems.next_field())?;
     let catch_clauses = parse_clause_list(catch_terms)?;
-    let after_term = elems.remove(0);
+    let after_term = elems.next_field();
     // after_body is either [] (Nil) or a list of expressions
     let after_body = match after_term {
         Term::Nil => Vec::new(),
@@ -871,16 +871,16 @@ fn parse_try_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_catch_expr(term: Term) -> Result<Expr, ParseError> {
     // {'catch', ANNO, Expr}
     let mut elems = untagged(term, 3, "catch")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let expr = Box::new(parse_expr(elems.remove(0))?);
+    let anno = decode_anno(elems.next_field())?;
+    let expr = Box::new(parse_expr(elems.next_field())?);
     Ok(Expr::Catch { expr, anno })
 }
 
 fn parse_block_expr(term: Term) -> Result<Expr, ParseError> {
     // {'block', ANNO, [BodyExpr, ...]}
     let mut elems = untagged(term, 3, "block")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let body_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let body_terms = expect_list_proper(elems.next_field())?;
     let body = parse_expr_list(body_terms)?;
     Ok(Expr::Block { body, anno })
 }
@@ -892,8 +892,8 @@ fn parse_maybe_expr(term: Term) -> Result<Expr, ParseError> {
     match term {
         Term::Tuple(ref elems) if elems.len() == 3 => {
             let mut elems = untagged(term, 3, "maybe")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let body_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let body_terms = expect_list_proper(elems.next_field())?;
             let body = parse_expr_list(body_terms)?;
             Ok(Expr::Maybe {
                 body,
@@ -903,19 +903,19 @@ fn parse_maybe_expr(term: Term) -> Result<Expr, ParseError> {
         }
         Term::Tuple(ref elems) if elems.len() == 4 => {
             let mut elems = untagged(term, 4, "maybe")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let body_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let body_terms = expect_list_proper(elems.next_field())?;
             let body = parse_expr_list(body_terms)?;
-            let else_term = elems.remove(0);
+            let else_term = elems.next_field();
             // {'else', ANNO2, [Clause, ...]}
             let mut else_elems = expect_tuple_arity(else_term, 3, "else")?;
             // else_elems[0] is the tag atom -- consume and discard it
-            let else_tag = expect_atom(else_elems.remove(0))?;
+            let else_tag = expect_atom(else_elems.next_field())?;
             if else_tag.as_str() != "else" {
                 return Err(ParseError::UnknownExpressionTag { tag: else_tag });
             }
-            let _else_anno = decode_anno(else_elems.remove(0))?;
-            let else_clause_terms = expect_list_proper(else_elems.remove(0))?;
+            let _else_anno = decode_anno(else_elems.next_field())?;
+            let else_clause_terms = expect_list_proper(else_elems.next_field())?;
             let else_clauses = parse_clause_list(else_clause_terms)?;
             Ok(Expr::Maybe {
                 body,
@@ -944,9 +944,9 @@ fn parse_lc_expr(term: Term) -> Result<Expr, ParseError> {
     //   {lc, ANNO, E, [Q, ...]}          -- single element (OTP < 29)
     //   {lc, ANNO, [E, ...], [Q, ...]}   -- multi-valued (OTP 29+)
     let mut elems = untagged(term, 4, "lc")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let elem_or_list = elems.remove(0);
-    let qual_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let elem_or_list = elems.next_field();
+    let qual_terms = expect_list_proper(elems.next_field())?;
     let qualifiers = qual_terms
         .into_iter()
         .map(parse_qualifier)
@@ -977,9 +977,9 @@ fn parse_lc_expr(term: Term) -> Result<Expr, ParseError> {
 fn parse_bc_expr(term: Term) -> Result<Expr, ParseError> {
     // {bc, ANNO, E, [Q, ...]}
     let mut elems = untagged(term, 4, "bc")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let element = Box::new(parse_expr(elems.remove(0))?);
-    let qual_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let element = Box::new(parse_expr(elems.next_field())?);
+    let qual_terms = expect_list_proper(elems.next_field())?;
     let qualifiers = qual_terms
         .into_iter()
         .map(parse_qualifier)
@@ -996,9 +996,9 @@ fn parse_mc_expr(term: Term) -> Result<Expr, ParseError> {
     //   {mc, ANNO, MapEntry, [Q, ...]}          -- single (OTP < 29)
     //   {mc, ANNO, [MapEntry, ...], [Q, ...]}   -- multi-valued (OTP 29+)
     let mut elems = untagged(term, 4, "mc")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let entry_or_list = elems.remove(0);
-    let qual_terms = expect_list_proper(elems.remove(0))?;
+    let anno = decode_anno(elems.next_field())?;
+    let entry_or_list = elems.next_field();
+    let qual_terms = expect_list_proper(elems.next_field())?;
     let qualifiers = qual_terms
         .into_iter()
         .map(parse_qualifier)
@@ -1044,9 +1044,9 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
     match tag {
         "generate" => {
             let mut elems = untagged(term, 4, "generate")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let pattern = Box::new(parse_expr(elems.remove(0))?);
-            let expr = Box::new(parse_expr(elems.remove(0))?);
+            let anno = decode_anno(elems.next_field())?;
+            let pattern = Box::new(parse_expr(elems.next_field())?);
+            let expr = Box::new(parse_expr(elems.next_field())?);
             Ok(Qualifier::Generate {
                 strict: false,
                 pattern,
@@ -1056,9 +1056,9 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
         }
         "generate_strict" => {
             let mut elems = untagged(term, 4, "generate_strict")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let pattern = Box::new(parse_expr(elems.remove(0))?);
-            let expr = Box::new(parse_expr(elems.remove(0))?);
+            let anno = decode_anno(elems.next_field())?;
+            let pattern = Box::new(parse_expr(elems.next_field())?);
+            let expr = Box::new(parse_expr(elems.next_field())?);
             Ok(Qualifier::Generate {
                 strict: true,
                 pattern,
@@ -1068,9 +1068,9 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
         }
         "b_generate" => {
             let mut elems = untagged(term, 4, "b_generate")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let pattern = Box::new(parse_expr(elems.remove(0))?);
-            let expr = Box::new(parse_expr(elems.remove(0))?);
+            let anno = decode_anno(elems.next_field())?;
+            let pattern = Box::new(parse_expr(elems.next_field())?);
+            let expr = Box::new(parse_expr(elems.next_field())?);
             Ok(Qualifier::BinGenerate {
                 strict: false,
                 pattern,
@@ -1080,9 +1080,9 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
         }
         "b_generate_strict" => {
             let mut elems = untagged(term, 4, "b_generate_strict")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let pattern = Box::new(parse_expr(elems.remove(0))?);
-            let expr = Box::new(parse_expr(elems.remove(0))?);
+            let anno = decode_anno(elems.next_field())?;
+            let pattern = Box::new(parse_expr(elems.next_field())?);
+            let expr = Box::new(parse_expr(elems.next_field())?);
             Ok(Qualifier::BinGenerate {
                 strict: true,
                 pattern,
@@ -1092,9 +1092,9 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
         }
         "m_generate" => {
             let mut elems = untagged(term, 4, "m_generate")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let map_field = elems.remove(0);
-            let expr = Box::new(parse_expr(elems.remove(0))?);
+            let anno = decode_anno(elems.next_field())?;
+            let map_field = elems.next_field();
+            let expr = Box::new(parse_expr(elems.next_field())?);
             let (key_pattern, value_pattern, _field_anno) = parse_map_field_pattern(map_field)?;
             Ok(Qualifier::MapGenerate {
                 strict: false,
@@ -1106,9 +1106,9 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
         }
         "m_generate_strict" => {
             let mut elems = untagged(term, 4, "m_generate_strict")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let map_field = elems.remove(0);
-            let expr = Box::new(parse_expr(elems.remove(0))?);
+            let anno = decode_anno(elems.next_field())?;
+            let map_field = elems.next_field();
+            let expr = Box::new(parse_expr(elems.next_field())?);
             let (key_pattern, value_pattern, _field_anno) = parse_map_field_pattern(map_field)?;
             Ok(Qualifier::MapGenerate {
                 strict: true,
@@ -1120,8 +1120,8 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
         }
         "zip" => {
             let mut elems = untagged(term, 3, "zip")?;
-            let anno = decode_anno(elems.remove(0))?;
-            let sub_terms = expect_list_proper(elems.remove(0))?;
+            let anno = decode_anno(elems.next_field())?;
+            let sub_terms = expect_list_proper(elems.next_field())?;
             let qualifiers = sub_terms
                 .into_iter()
                 .map(parse_qualifier)
@@ -1146,18 +1146,17 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
 /// `(Box<Expr>, Box<Expr>, Anno)`.
 fn parse_map_field_pattern(term: Term) -> Result<(Box<Expr>, Box<Expr>, Anno), ParseError> {
     let mut elems = untagged(term, 4, "map_field_exact")?;
-    let anno = decode_anno(elems.remove(0))?;
-    let key = Box::new(parse_expr(elems.remove(0))?);
-    let value = Box::new(parse_expr(elems.remove(0))?);
+    let anno = decode_anno(elems.next_field())?;
+    let key = Box::new(parse_expr(elems.next_field())?);
+    let value = Box::new(parse_expr(elems.next_field())?);
     Ok((key, value, anno))
 }
 
 // ---------------------------------------------------------------------------
 // Utility: strip the tag from a tagged tuple and return remaining elements.
 //
-// `expect_tuple_arity` checks exact arity but does NOT strip the tag.
-// We call it for the shape check, then manually remove element 0 (the tag)
-// only after the check passes.
+// The tuple cursor advances past the tag only after the exact-arity check
+// passes.
 // ---------------------------------------------------------------------------
 
 /// Strip the tag atom from a tagged tuple and return the remaining elements.
@@ -1166,7 +1165,7 @@ fn untagged(
     mut term: Term,
     total_arity: usize,
     form: &'static str,
-) -> Result<Vec<Term>, ParseError> {
+) -> Result<TupleFields, ParseError> {
     match &mut term {
         Term::Tuple(elems) => {
             if elems.len() != total_arity {
@@ -1176,8 +1175,9 @@ fn untagged(
                     form,
                 });
             }
-            elems.remove(0); // consume the tag
-            Ok(std::mem::take(elems))
+            let mut fields = std::mem::take(elems).into_iter();
+            let _ = fields.next(); // consume the tag
+            Ok(TupleFields::from_iter(fields))
         }
         other => Err(ParseError::ExpectedTuple {
             got: describe(other),
