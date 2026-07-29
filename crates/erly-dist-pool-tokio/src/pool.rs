@@ -1302,85 +1302,69 @@ fn on_connect_failure_inner<A>(
     let now = Instant::now();
     let error_str = error.to_string();
 
-    let jitter_rand = {
-        let inner_g = inner.lock().unwrap();
-        sample_jitter_rand(inner_g.config.jitter_seed)
+    let mut inner_g = inner.lock().unwrap();
+    let jitter_rand = sample_jitter_rand(inner_g.config.jitter_seed);
+    let next_state = compute_next_state(reconnect, attempt, error_str.clone(), now, jitter_rand);
+    if !inner_g.peers.contains_key(node) {
+        return;
+    }
+
+    // Collect events to push before any peer.get_mut borrow.
+    let failed_event = PoolEvent::ReconnectFailed {
+        node: node.clone(),
+        attempt,
+        error: error_str.clone(),
+        at: now,
     };
 
-    let next_state = compute_next_state(reconnect, attempt, error_str.clone(), now, jitter_rand);
-
-    let retry_after = {
-        let mut inner_g = inner.lock().unwrap();
-        if inner_g.peers.contains_key(node) {
-            // Collect events to push before any peer.get_mut borrow.
-            let failed_event = PoolEvent::ReconnectFailed {
+    let (retry_after, extra_event) = match &next_state {
+        NextState::Reconnecting {
+            attempt: next_attempt,
+            next_try_at,
+            ..
+        } => {
+            let delay = next_try_at.saturating_duration_since(Instant::now());
+            let event = PoolEvent::ReconnectAttempt {
                 node: node.clone(),
-                attempt,
-                error: error_str.clone(),
+                attempt: *next_attempt,
                 at: now,
             };
-
-            let (delay_opt, extra_event) = match &next_state {
-                NextState::Reconnecting {
-                    attempt: next_attempt,
-                    next_try_at,
-                    last_error,
-                } => {
-                    let delay = next_try_at.saturating_duration_since(Instant::now());
-                    let event = PoolEvent::ReconnectAttempt {
-                        node: node.clone(),
-                        attempt: *next_attempt,
-                        at: now,
-                    };
-                    (
-                        Some((delay, *next_attempt, *next_try_at, last_error.clone())),
-                        Some(event),
-                    )
-                }
-                NextState::Failed => {
-                    let event = PoolEvent::ReconnectGaveUp {
-                        node: node.clone(),
-                        attempts: attempt,
-                        at: now,
-                    };
-                    (None, Some(event))
-                }
+            (Some(delay), event)
+        }
+        NextState::Failed => {
+            let event = PoolEvent::ReconnectGaveUp {
+                node: node.clone(),
+                attempts: attempt,
+                at: now,
             };
-
-            // Now mutate the entry (releases the contains_key borrow).
-            let entry = inner_g.peers.get_mut(node).unwrap();
-            entry.failure_count = entry.failure_count.saturating_add(1);
-            match &next_state {
-                NextState::Reconnecting {
-                    attempt: next_attempt,
-                    next_try_at,
-                    last_error,
-                } => {
-                    entry.state = PeerInternalState::Reconnecting {
-                        attempt: *next_attempt,
-                        next_try_at: *next_try_at,
-                        last_error: last_error.clone(),
-                    };
-                }
-                NextState::Failed => {
-                    entry.state = PeerInternalState::Failed {
-                        since: now,
-                        last_error: error_str.clone(),
-                    };
-                }
-            }
-
-            // Push events after the entry borrow is done.
-            inner_g.push_event(failed_event);
-            if let Some(ev) = extra_event {
-                inner_g.push_event(ev);
-            }
-
-            delay_opt.map(|(delay, ..)| delay)
-        } else {
-            None
+            (None, event)
         }
     };
+
+    let entry = inner_g.peers.get_mut(node).expect("peer presence checked");
+    entry.failure_count = entry.failure_count.saturating_add(1);
+    match &next_state {
+        NextState::Reconnecting {
+            attempt: next_attempt,
+            next_try_at,
+            last_error,
+        } => {
+            entry.state = PeerInternalState::Reconnecting {
+                attempt: *next_attempt,
+                next_try_at: *next_try_at,
+                last_error: last_error.clone(),
+            };
+        }
+        NextState::Failed => {
+            entry.state = PeerInternalState::Failed {
+                since: now,
+                last_error: error_str,
+            };
+        }
+    }
+
+    inner_g.push_event(failed_event);
+    inner_g.push_event(extra_event);
 
     if let Some(delay) = retry_after {
         let inner_clone = Arc::clone(inner);
@@ -1389,10 +1373,9 @@ fn on_connect_failure_inner<A>(
             tokio::time::sleep(delay).await;
             connect_peer_inner(&inner_clone, node).await;
         });
-        // Track the timer so `Pool::drop` / `Pool::shutdown` can abort it
-        // and release the `Arc<Mutex<Inner<A>>>` clone it holds. See
-        // `Inner::reconnect_timers` and `Pool::drop` for the rationale.
-        inner.lock().unwrap().track_reconnect_timer(join);
+        // Register while the transition guard is still held. `spawn` only
+        // schedules the timer; it does not synchronously poll it.
+        inner_g.track_reconnect_timer(join);
     }
 }
 
@@ -1419,76 +1402,68 @@ fn on_peer_exit_inner<A>(
     let now = Instant::now();
     let reason_str = reason.to_string();
 
-    let jitter_rand = {
-        let inner_g = inner.lock().unwrap();
-        sample_jitter_rand(inner_g.config.jitter_seed)
+    let mut inner_g = inner.lock().unwrap();
+    let jitter_rand = sample_jitter_rand(inner_g.config.jitter_seed);
+    let Some(entry) = inner_g.peers.get_mut(&node) else {
+        return;
     };
+    // Only transition if the entry is still `Up` AND the notice's epoch
+    // matches the current generation. If the entry was removed and
+    // re-added (or transitioned by a sibling supervisor pass), the
+    // notice is stale and must be ignored -- otherwise we would tear
+    // down a freshly-healthy peer with a spurious `PeerDown`.
+    match &entry.state {
+        PeerInternalState::Up { epoch, .. } if *epoch == notice_epoch => {}
+        _ => return,
+    }
 
-    let retry_after = {
-        let mut inner_g = inner.lock().unwrap();
-        let Some(entry) = inner_g.peers.get_mut(&node) else {
-            return;
-        };
-        // Only transition if the entry is still `Up` AND the notice's epoch
-        // matches the current generation. If the entry was removed and
-        // re-added (or transitioned by a sibling supervisor pass), the
-        // notice is stale and must be ignored -- otherwise we would tear
-        // down a freshly-healthy peer with a spurious `PeerDown`.
-        match &entry.state {
-            PeerInternalState::Up { epoch, .. } if *epoch == notice_epoch => {}
-            _ => return,
-        }
+    let reconnect = entry.reconnect.clone();
+    entry.failure_count = entry.failure_count.saturating_add(1);
+    let next_state = compute_next_state(&reconnect, 1, reason_str.clone(), now, jitter_rand);
 
-        let reconnect = entry.reconnect.clone();
-        entry.failure_count = entry.failure_count.saturating_add(1);
-        let next_state = compute_next_state(&reconnect, 1, reason_str.clone(), now, jitter_rand);
-
-        let (new_state, retry, follow_event) = match &next_state {
-            NextState::Reconnecting {
-                attempt,
-                next_try_at,
-                last_error,
-            } => {
-                let delay = next_try_at.saturating_duration_since(Instant::now());
-                (
-                    PeerInternalState::Reconnecting {
-                        attempt: *attempt,
-                        next_try_at: *next_try_at,
-                        last_error: last_error.clone(),
-                    },
-                    Some(delay),
-                    PoolEvent::ReconnectAttempt {
-                        node: node.clone(),
-                        attempt: *attempt,
-                        at: now,
-                    },
-                )
-            }
-            NextState::Failed => (
-                PeerInternalState::Failed {
-                    since: now,
-                    last_error: reason_str.clone(),
+    let (new_state, retry_after, follow_event) = match &next_state {
+        NextState::Reconnecting {
+            attempt,
+            next_try_at,
+            last_error,
+        } => {
+            let delay = next_try_at.saturating_duration_since(Instant::now());
+            (
+                PeerInternalState::Reconnecting {
+                    attempt: *attempt,
+                    next_try_at: *next_try_at,
+                    last_error: last_error.clone(),
                 },
-                None,
-                PoolEvent::ReconnectGaveUp {
+                Some(delay),
+                PoolEvent::ReconnectAttempt {
                     node: node.clone(),
-                    attempts: 1,
+                    attempt: *attempt,
                     at: now,
                 },
-            ),
-        };
-        entry.state = new_state;
-
-        // Push events after the entry mutation completes.
-        inner_g.push_event(PoolEvent::PeerDown {
-            node: node.clone(),
-            reason,
-            at: now,
-        });
-        inner_g.push_event(follow_event);
-
-        retry
+            )
+        }
+        NextState::Failed => (
+            PeerInternalState::Failed {
+                since: now,
+                last_error: reason_str,
+            },
+            None,
+            PoolEvent::ReconnectGaveUp {
+                node: node.clone(),
+                attempts: 1,
+                at: now,
+            },
+        ),
     };
+    entry.state = new_state;
+
+    // Push events after the entry mutation completes.
+    inner_g.push_event(PoolEvent::PeerDown {
+        node: node.clone(),
+        reason,
+        at: now,
+    });
+    inner_g.push_event(follow_event);
 
     if let Some(delay) = retry_after {
         let inner_clone = Arc::clone(inner);
@@ -1496,10 +1471,9 @@ fn on_peer_exit_inner<A>(
             tokio::time::sleep(delay).await;
             connect_peer_inner(&inner_clone, node).await;
         });
-        // Track the timer so `Pool::drop` / `Pool::shutdown` can abort it
-        // and release the `Arc<Mutex<Inner<A>>>` clone it holds. See
-        // `Inner::reconnect_timers` and `Pool::drop` for the rationale.
-        inner.lock().unwrap().track_reconnect_timer(join);
+        // Register while the transition guard is still held. `spawn` only
+        // schedules the timer; it does not synchronously poll it.
+        inner_g.track_reconnect_timer(join);
     }
 }
 
