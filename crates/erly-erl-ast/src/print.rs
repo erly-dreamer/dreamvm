@@ -8,6 +8,8 @@
 //! (anno-erased AST with literal canonicalisation; parenthesisation
 //! differences ignored).
 
+use std::fmt::{self, Write as _};
+
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 use num_bigint::BigUint;
@@ -58,6 +60,16 @@ impl Printer {
 
     fn push_char(&mut self, c: char) {
         self.buf.push(c);
+    }
+
+    fn push_display(&mut self, value: impl fmt::Display) {
+        write!(&mut self.buf, "{value}").expect("writing to String is infallible");
+    }
+
+    fn push_fmt(&mut self, args: fmt::Arguments<'_>) {
+        self.buf
+            .write_fmt(args)
+            .expect("writing to String is infallible");
     }
 }
 
@@ -117,7 +129,7 @@ fn print_integer_list(p: &mut Printer, codepoints: &[u32]) {
         if i > 0 {
             p.push(", ");
         }
-        p.push(&cp.to_string());
+        p.push_display(cp);
     }
     p.push_char(']');
 }
@@ -198,7 +210,7 @@ impl Printer {
                     }
                 }
                 self.push("\", ");
-                self.push(&line.to_string());
+                self.push_display(line);
                 self.push(").\n");
             }
             Form::Behaviour {
@@ -324,7 +336,7 @@ impl Printer {
             }
             print_atom(self, &fr.name);
             self.push_char('/');
-            self.push(&fr.arity.to_string());
+            self.push_display(fr.arity);
         }
     }
 
@@ -430,13 +442,13 @@ impl Printer {
 
     fn print_term(&mut self, term: &Term) {
         match term {
-            Term::SmallInteger(n) => self.push(&n.to_string()),
-            Term::Integer(n) => self.push(&n.to_string()),
+            Term::SmallInteger(n) => self.push_display(n),
+            Term::Integer(n) => self.push_display(n),
             Term::BigInt(big) => print_bigint(self, big),
             Term::Float(f) => {
                 let v = f.value();
                 // Rust's Display for f64 always includes a decimal point.
-                self.push(&format!("{v}"));
+                self.push_display(v);
             }
             Term::Atom(a) => print_atom(self, a),
             Term::Nil => self.push("[]"),
@@ -474,7 +486,7 @@ impl Printer {
                     if i > 0 {
                         self.push(", ");
                     }
-                    self.push(&b.to_string());
+                    self.push_display(b);
                 }
                 self.push(">>");
             }
@@ -523,7 +535,7 @@ impl Printer {
                 self.push_char(':');
                 print_atom(self, &e.function);
                 self.push_char('/');
-                self.push(&e.arity.to_string());
+                self.push_display(e.arity);
             }
             Term::NewFun(_) => self.push("<fun>"),
             Term::BitBinary(bb) => {
@@ -535,9 +547,9 @@ impl Printer {
                         self.push(", ");
                     }
                     if i == bytes.len() - 1 {
-                        self.push(&format!("{}:{bits_in_last_byte}", b));
+                        self.push_fmt(format_args!("{b}:{bits_in_last_byte}"));
                     } else {
-                        self.push(&b.to_string());
+                        self.push_display(b);
                     }
                 }
                 self.push(">>");
@@ -555,20 +567,20 @@ impl Printer {
         match expr {
             Expr::Atom { value, .. } => print_atom(self, value),
             Expr::Integer { value, .. } => {
-                self.push(&value.to_string());
+                self.push_display(value);
             }
             Expr::BigInteger { value, .. } => {
                 print_bigint(self, value);
             }
             Expr::Float { value, .. } => {
                 let v = value.value();
-                self.push(&format!("{v}"));
+                self.push_display(v);
             }
             Expr::Char { value, .. } => {
                 // Print chars as integers -- erl_pp emits the integer
                 // form for non-printable codepoints, and the equivalence
                 // relation equates Char{10} to Integer{10}.
-                self.push(&value.to_string());
+                self.push_display(value);
             }
             Expr::String { value, .. } => {
                 print_string(self, value);
@@ -950,7 +962,7 @@ impl Printer {
             BinTypeSpec::Sign { name } => print_atom(self, name),
             BinTypeSpec::Unit { size } => {
                 self.push("unit:");
-                self.push(&size.to_string());
+                self.push_display(size);
             }
         }
     }
@@ -1180,7 +1192,7 @@ impl Printer {
                 print_atom(self, value);
             }
             TypeExpr::Integer { value, .. } => {
-                self.push(&value.to_string());
+                self.push_display(value);
             }
             TypeExpr::BigInteger { value, .. } => {
                 print_bigint(self, value);
@@ -1189,7 +1201,7 @@ impl Printer {
                 // Print as the integer value -- erl_pp normalises char
                 // literals to their integer form, and the equivalence
                 // relation in the scope doc equates Char{97} to Integer{97}.
-                self.push(&value.to_string());
+                self.push_display(value);
             }
             TypeExpr::Range { low, high, .. } => {
                 self.print_type_expr(low);

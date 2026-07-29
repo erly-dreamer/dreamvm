@@ -639,7 +639,9 @@ or carry explicit engineering-bounded deferral:
   - Pretty-print of the parsed module: within a small factor
     of parse cost. Large integer literals use the workspace
     `num-bigint` radix conversion and append one ASCII digit
-    vector without repeated whole-byte zero scans.
+    vector without repeated whole-byte zero scans. Other scalar
+    values format directly into the printer buffer without
+    allocating temporary strings.
   - Structural equivalence consumes each direct cons spine once
     and completes in linear time. Proper integer suffixes collapse
     to strings without rescanning every remaining tail.
