@@ -998,6 +998,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "inventory",
+ "libc",
  "ml-kem",
  "rustls",
  "rustls-pemfile",
