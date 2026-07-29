@@ -45,12 +45,26 @@
 //! `[E, N, D, P1, P2, E1, E2, C]` (all big-endian binaries). The Erlang
 //! wrapper then splits to `{[E,N], [E,N,D,P1,P2,E1,E2,C]}`.
 //!
+//! OTP always schedules RSA generation as dirty CPU work because prime search
+//! can take seconds for large moduli. DREAM likewise parks an attributed BEAM
+//! process and runs RSA generation on the VM's bounded blocking-worker pool.
+//! The worker returns detached component bytes; the resumed process constructs
+//! the public and private key terms.
+//!
 //! DREAM follows the same split: Public = `[E, N]`, Private = the full 8-elem
-//! list when CRT precomputation succeeds, 3-elem list otherwise.
+//! list. Failure to produce any CRT component is a low-level generation error,
+//! never a shorter or silently invalid private key.
 //!
 //! OTP source: `lib/crypto/src/crypto.erl:generate_key/3` (rsa arm),
 //!             `lib/crypto/c_src/rsa.c:put_rsa_private_key`.
 //! Backend: `rsa::RsaPrivateKey::new_with_exp(rng, bits, exp)`.
+//!
+//! The pinned OpenSSL 3 NIF raises a structured
+//! `error:{error,{"rsa.c",Line},Message}` when parameter setup or generation
+//! fails. It does not return the legacy bare `error` value that the Erlang
+//! wrapper translates to `computation_failed`. DREAM follows the crate-wide
+//! native-error convention and raises the same `error` class with bare reason
+//! atom `error`.
 //!
 //! ## DH
 //!
@@ -131,9 +145,11 @@
 
 use std::sync::OnceLock;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::CancelToken;
 use dreamvm_term::{ReprView, Term};
 use num_bigint::BigUint;
+use num_traits::ToPrimitive;
 
 use crate::hash::{atom_badarg, atom_notsup};
 use crate::pubkey::{key_integer_to_biguint, to_rsa_biguint};
@@ -619,73 +635,167 @@ fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
 // RSA key generation
 // ---------------------------------------------------------------------------
 
-fn rsa_generate(params: &Term) -> Result<Term, Exception> {
-    // params = {ModulusSizeBits, PublicExponent}
-    let (modulus_bits, pub_exp_bn) = match params.view() {
-        ReprView::Tuple(parts) if parts.len() == 2 => {
-            let bits = match parts[0].view() {
-                ReprView::Int(i) if i > 0 => i as usize,
-                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-            };
-            let exp_bn = key_integer_to_biguint(&parts[1])?;
-            (bits, exp_bn)
+#[derive(Debug)]
+struct RsaRequest {
+    modulus_bits: usize,
+    public_exponent: rsa::BigUint,
+}
+
+#[derive(Debug)]
+struct RsaKeyBytes {
+    components: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RsaWorkError {
+    LowLevel,
+    Cancelled,
+}
+
+type RsaWorkResult = Result<RsaKeyBytes, RsaWorkError>;
+
+fn bare_error_exception() -> Exception {
+    let atom = erly_symbols::Atom::from_utf8(b"error").expect("static atom");
+    Exception::error(Term::atom(atom))
+}
+
+fn rust_panic_exception() -> Exception {
+    let atom = erly_symbols::Atom::from_utf8(b"rust_panic").expect("static atom");
+    Exception::error(Term::atom(atom))
+}
+
+fn rsa_dead_worker() -> Result<Term, Exception> {
+    Err(rust_panic_exception())
+}
+
+/// Match the Erlang wrapper clause and the OpenSSL 3 NIF's validation order.
+///
+/// The wrapper accepts RSA only as `{ModulusBits, PublicExponent}` with an
+/// `undefined` private input. The NIF then decodes an unsigned C integer and
+/// checks the 256-bit floor before it inspects the exponent binary.
+fn parse_rsa_request(params: &Term, priv_in: &Term) -> Result<RsaRequest, Exception> {
+    if !is_undefined(priv_in) {
+        return Err(Exception::function_clause_no_interner());
+    }
+    let parts = match params.view() {
+        ReprView::Tuple(parts) if parts.len() == 2 => parts,
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+
+    let modulus_bits = match parts[0].view() {
+        ReprView::Int(value) => u32::try_from(value).ok(),
+        ReprView::BigInt(value) => value.to_u32(),
+        _ => None,
+    }
+    .filter(|value| *value >= 256)
+    .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    let exponent = match parts[1].view() {
+        ReprView::Binary(bytes) => BigUint::from_bytes_be(bytes),
+        ReprView::Int(value) if value >= 0 => BigUint::from(value as u64),
+        ReprView::Int(value) => {
+            BigUint::from_bytes_be(&num_bigint::BigInt::from(value).to_signed_bytes_be())
         }
+        ReprView::BigInt(value) if value.sign() == num_bigint::Sign::Minus => {
+            BigUint::from_bytes_be(&value.to_signed_bytes_be())
+        }
+        ReprView::BigInt(value) => value
+            .to_biguint()
+            .expect("non-negative BigInt must convert to BigUint"),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
-    // Minimum key size guard matching OTP: rsa.c bails on < 256 bits.
-    if modulus_bits < 256 {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    Ok(RsaRequest {
+        modulus_bits: modulus_bits as usize,
+        public_exponent: to_rsa_biguint(&exponent),
+    })
+}
+
+/// Generate RSA components without constructing VM terms.
+///
+/// RustCrypto's prime-search primitive does not expose a cancellation
+/// callback. Check immediately before and after it; bounded worker admission
+/// prevents abandoned key generation from creating unbounded concurrency.
+fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult {
+    if cancel.is_cancelled() {
+        return Err(RsaWorkError::Cancelled);
+    }
+    // RustCrypto's generator assumes a viable public exponent and can search
+    // forever for an even value. OpenSSL rejects values below three or even
+    // during key-generation setup, so reject the same backend-invalid domain
+    // before entering prime search.
+    let exponent_bytes = request.public_exponent.to_bytes_be();
+    if request.public_exponent < rsa::BigUint::from(3_u8)
+        || !matches!(exponent_bytes.last(), Some(byte) if byte & 1 == 1)
+    {
+        return Err(RsaWorkError::LowLevel);
+    }
+    let mut priv_key = rsa::RsaPrivateKey::new_with_exp(
+        &mut rand::rngs::OsRng,
+        request.modulus_bits,
+        &request.public_exponent,
+    )
+    .map_err(|_| RsaWorkError::LowLevel)?;
+    if cancel.is_cancelled() {
+        return Err(RsaWorkError::Cancelled);
     }
 
-    let rsa_exp = to_rsa_biguint(&pub_exp_bn);
-
-    let mut priv_key =
-        rsa::RsaPrivateKey::new_with_exp(&mut rand::rngs::OsRng, modulus_bits, &rsa_exp)
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-
-    // Ensure CRT parameters are precomputed (so we can build the 8-element list).
-    let _ = priv_key.precompute();
+    // OTP's pinned OpenSSL 3 path returns exactly eight private components.
+    // Treat a missing CRT value as a low-level generation failure rather than
+    // publishing a shorter or invalid key.
+    priv_key.precompute().map_err(|_| RsaWorkError::LowLevel)?;
 
     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 
-    let e = biguint_to_term(&from_rsa_biguint(priv_key.e()));
-    let n = biguint_to_term(&from_rsa_biguint(priv_key.n()));
-    let d = biguint_to_term(&from_rsa_biguint(priv_key.d()));
-
-    // Public key list: [E, N]
-    let pub_list = build_list(vec![e.clone(), n.clone()]);
-
-    // Private key list: [E, N, D, P1, P2, E1, E2, C]  (CRT form)
-    // or [E, N, D] when precompute failed (which should not happen with a freshly
-    // generated key from new_with_exp, but guarded defensively).
-    let primes = priv_key.primes();
-    let priv_list = if primes.len() >= 2 && priv_key.dp().is_some() {
-        let p1 = biguint_to_term(&from_rsa_biguint(&primes[0]));
-        let p2 = biguint_to_term(&from_rsa_biguint(&primes[1]));
-        let e1 = biguint_to_term(&from_rsa_biguint(priv_key.dp().expect("dp present")));
-        let e2 = biguint_to_term(&from_rsa_biguint(priv_key.dq().expect("dq present")));
-        // qinv from the rsa crate is a BigInt (can be negative for internal
-        // representation); convert via absolute-value big-endian bytes.
-        let qinv_bi = priv_key.qinv().expect("qinv present");
-        // qinv is the CRT coefficient: always positive for a valid RSA key.
-        // to_biguint() on a negative BigInt would fail, but that should not
-        // occur with a freshly-generated key.  If it does, produce zero bytes
-        // (the private-key will be invalid, but we do not panic on a BIF).
-        let qinv_bytes = qinv_bi.to_biguint().unwrap_or_default().to_bytes_be();
-        let c = Term::binary(qinv_bytes);
-        build_list(vec![e, n, d, p1, p2, e1, e2, c])
-    } else {
-        build_list(vec![e, n, d])
+    let mut components = vec![
+        priv_key.e().to_bytes_be(),
+        priv_key.n().to_bytes_be(),
+        priv_key.d().to_bytes_be(),
+    ];
+    let [p, q, ..] = priv_key.primes() else {
+        return Err(RsaWorkError::LowLevel);
     };
+    let dp = priv_key.dp().ok_or(RsaWorkError::LowLevel)?;
+    let dq = priv_key.dq().ok_or(RsaWorkError::LowLevel)?;
+    // `rsa::qinv()` is q^-1 mod p, the same coefficient OpenSSL reports as
+    // `rsa-coefficient1`. It must be positive for a valid generated key.
+    let qinv = priv_key
+        .qinv()
+        .and_then(|value| value.to_biguint())
+        .ok_or(RsaWorkError::LowLevel)?;
+    components.extend([
+        p.to_bytes_be(),
+        q.to_bytes_be(),
+        dp.to_bytes_be(),
+        dq.to_bytes_be(),
+        qinv.to_bytes_be(),
+    ]);
 
-    Ok(make_tuple2(pub_list, priv_list))
+    if cancel.is_cancelled() {
+        Err(RsaWorkError::Cancelled)
+    } else {
+        Ok(RsaKeyBytes { components })
+    }
 }
 
-/// Convert an `rsa::BigUint` (num-bigint-dig) back to a `num_bigint::BigUint`
-/// (num-bigint 0.4) by going through bytes.
-fn from_rsa_biguint(n: &rsa::BigUint) -> BigUint {
-    BigUint::from_bytes_be(&n.to_bytes_be())
+fn finish_rsa_work(result: RsaWorkResult) -> Result<Term, Exception> {
+    let key = result.map_err(|error| match error {
+        RsaWorkError::LowLevel => bare_error_exception(),
+        RsaWorkError::Cancelled => rust_panic_exception(),
+    })?;
+    let mut private = Vec::with_capacity(key.components.len());
+    private.extend(key.components.into_iter().map(Term::binary));
+    let public = build_list(private[..2].to_vec());
+    Ok(make_tuple2(public, build_list(private)))
+}
+
+fn rsa_generate(params: &Term, priv_in: &Term) -> Result<NativeOutcome, Exception> {
+    let request = parse_rsa_request(params, priv_in)?;
+    dreamvm_resources::native_trap::trap_blocking_with(
+        move |cancel| rsa_generate_work(request, cancel),
+        finish_rsa_work,
+        rsa_dead_worker,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -851,7 +961,7 @@ fn dss_params(params: &Term) -> Result<Vec<Vec<u8>>, Exception> {
         .collect()
 }
 
-fn dispatch_generate_key(
+fn dispatch_generate_key_direct(
     type_term: &Term,
     params: &Term,
     priv_in: &Term,
@@ -929,18 +1039,7 @@ fn dispatch_generate_key(
                 _ => Err(Exception::function_clause_no_interner()),
             }
         }
-        "rsa" => {
-            // OTP only defines the RSA 3-arity clause for `PrivKeyIn = undefined`
-            // (`crypto:generate_key(rsa, {ModulusSize, PublicExponent}, undefined)`,
-            // lib/crypto/src/crypto.erl). Any other third argument matches no
-            // clause and raises `function_clause`. The `/2` BIF passes
-            // `undefined`, so it always proceeds; only `/3` with a non-undefined
-            // PrivKeyIn hits this guard.
-            if !is_undefined(priv_in) {
-                return Err(Exception::function_clause_no_interner());
-            }
-            rsa_generate(params)
-        }
+        "rsa" => unreachable!("RSA is routed through the blocking-work seam"),
         "dh" => dh_generate(params, priv_in),
         "srp" => crate::srp::generate(params, priv_in),
         // ML-KEM (FIPS 203 post-quantum KEM). OTP's `generate_key(Type, [],
@@ -969,6 +1068,18 @@ fn dispatch_generate_key(
     }
 }
 
+fn dispatch_generate_key(
+    type_term: &Term,
+    params: &Term,
+    priv_in: &Term,
+) -> Result<NativeOutcome, Exception> {
+    if matches!(type_term.view(), ReprView::Atom(a) if a.atom().as_str() == "rsa") {
+        rsa_generate(params, priv_in)
+    } else {
+        dispatch_generate_key_direct(type_term, params, priv_in).map(NativeOutcome::Return)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // BIF bodies
 // ---------------------------------------------------------------------------
@@ -979,7 +1090,7 @@ fn dispatch_generate_key(
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:generate_key/2`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 2, cost = 200)]
-pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<Term, Exception> {
+pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<NativeOutcome, Exception> {
     let undef = Term::atom(atom_undefined().clone());
     dispatch_generate_key(&type_term, &params, &undef)
 }
@@ -993,7 +1104,11 @@ pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<Term, Excepti
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:generate_key/3`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 3, cost = 200)]
-pub fn bif_generate_key_3(type_term: Term, params: Term, priv_in: Term) -> Result<Term, Exception> {
+pub fn bif_generate_key_3(
+    type_term: Term,
+    params: Term,
+    priv_in: Term,
+) -> Result<NativeOutcome, Exception> {
     dispatch_generate_key(&type_term, &params, &priv_in)
 }
 
@@ -1075,5 +1190,74 @@ pub fn bif_compute_key_4(
             }
         }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
+
+    use dreamvm_resources::{async_bif, blocking_pool};
+
+    use super::*;
+
+    fn atom(name: &[u8]) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom"))
+    }
+
+    fn test_pid() -> dreamvm_term::Pid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
+    }
+
+    #[test]
+    fn attributed_rsa_traps_while_direct_curve_generation_stays_in_slot() {
+        let accounting = std::sync::Arc::new(
+            blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+        );
+        blocking_pool::set_current(std::sync::Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+
+        let direct =
+            bif_generate_key_3_inner(atom(b"ecdh"), atom(b"x25519"), Term::binary(vec![7; 32]))
+                .expect("x25519 key re-derivation");
+        assert!(
+            matches!(direct, NativeOutcome::Return(_)),
+            "OTP keeps EVP curve key generation on the ordinary scheduler"
+        );
+
+        let rsa = bif_generate_key_2_inner(
+            atom(b"rsa"),
+            Term::tuple(vec![Term::int(512), Term::int(65_537)]),
+        )
+        .expect("RSA worker admission");
+        async_bif::clear_current_pid();
+        blocking_pool::clear_current();
+
+        let NativeOutcome::Trap(mut trap) = rsa else {
+            panic!("OTP schedules every RSA key generation as dirty CPU work");
+        };
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            match trap.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.expect("RSA completion"),
+                Poll::Pending if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Poll::Pending => panic!("RSA generation trap did not complete"),
+            }
+        };
+        assert!(
+            matches!(result.view(), ReprView::Tuple(parts) if parts.len() == 2),
+            "resumed call must build the public/private tuple"
+        );
+        assert_eq!(
+            accounting.in_flight(),
+            0,
+            "blocking-pool accounting must drain after completion"
+        );
     }
 }

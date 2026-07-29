@@ -124,10 +124,8 @@ const CRYPTO_SIGN_COST: u32 = 100;
 /// Baseline cost for RSA/ECDSA verify (public-key operation).
 const CRYPTO_VERIFY_COST: u32 = 80;
 
-/// Baseline cost for `generate_key/{2,3}`. Key generation is CPU-heavy:
-/// ECDH requires a scalar-multiply; RSA requires two prime searches.
-/// 200 reductions is a conservative flat charge; RSA 2048 will dominate
-/// real wall time regardless of the reduction count.
+/// Admission cost for `generate_key/{2,3}`. OTP keeps curve and DH generation
+/// direct, while RSA parks on the bounded blocking pool for its prime search.
 const CRYPTO_GENERATE_KEY_COST: u32 = 200;
 
 /// Baseline cost for `exor/2`. Pure byte-level XOR; cost scales linearly with

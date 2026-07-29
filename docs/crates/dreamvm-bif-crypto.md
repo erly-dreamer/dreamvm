@@ -150,6 +150,26 @@ Public-key output is often randomized. Tests compare deterministic known-answer
 vectors where possible and otherwise cross-verify OTP-generated signatures,
 ciphertexts, shared secrets, and key records in both directions.
 
+OTP keeps DH, EC, Edwards-curve, and provider-backed fixed-size key generation
+on the ordinary scheduler, so DREAM does too. RSA is different: finding two
+large primes has no useful fixed time bound, and OTP always schedules that NIF
+as dirty CPU work. DREAM parks the calling process and admits RSA generation to
+the shared bounded blocking-worker pool. The worker owns the random prime
+search and returns detached key-component bytes; only the resumed process
+constructs the BEAM lists and tuple. RustCrypto does not expose OTP/OpenSSL's
+mid-search interrupt callback, so DREAM checks cancellation immediately before
+and after the primitive and bounds abandoned concurrency through worker
+admission rather than maintaining a custom prime generator.
+
+On the pinned OpenSSL 3 build, invalid RSA generation parameters that pass the
+wrapper raise a structured native reason beginning with `error`; they do not
+take the legacy wrapper branch that translates a returned `error` value to
+`computation_failed`. DREAM follows the crate-wide native-error convention and
+raises bare `error` for that first reason atom. A successful key always includes
+all eight OpenSSL-compatible private components, including the nonzero
+coefficient `q^-1 mod p`; missing CRT data fails the operation instead of
+publishing a shorter key.
+
 SRP is available with `c-openssl` through the public `generate_key` and
 `compute_key` functions. It accepts OTP's `{user, [...]}` and `{host, [...]}`
 parameter shapes for SRP-3, SRP-6, and SRP-6a. OTP marks private and derived
@@ -220,12 +240,12 @@ wrappers catch one shape and let another escape.
 
 ## Safety and runtime behavior
 
-Most bounded crypto work is synchronous CPU work. PBKDF2 requests above OTP's
-direct-call threshold, CA-store loading, and cached certificate reconstruction
-use the shared blocking-trap seam because their CPU, filesystem, or deep
-decoding work is unbounded at the BIF boundary. The crate does not own an async
-runtime. Expensive key generation and other large cryptographic workloads must
-be charged honestly enough that a BEAM process cannot monopolize a scheduler
+Most bounded crypto work is synchronous CPU work. RSA key generation, PBKDF2
+requests above OTP's direct-call threshold, CA-store loading, and cached
+certificate reconstruction use the shared blocking-trap seam because their
+CPU, filesystem, or deep decoding work is unbounded at the BIF boundary. The
+crate does not own an async runtime. Other large cryptographic workloads must be
+charged honestly enough that a BEAM process cannot monopolize a scheduler
 unnoticed.
 
 The crate forbids unsafe Rust. The optional OpenSSL crate contains its FFI
@@ -239,9 +259,9 @@ requires reviewing zeroization behavior.
   remains unsupported, matching the pinned OTP build.
 - SLH-DSA waits on a stable safe backend.
 - Reduction costs are mostly class baselines rather than proportional to input
-  bytes or key-generation work. PBKDF2 now follows OTP's direct/dirty
-  scheduling threshold; the wider crypto performance and accounting sweep
-  remains open.
+  bytes or non-RSA key-generation work. PBKDF2 follows OTP's direct/dirty
+  threshold and RSA key generation is bounded dirty work; the wider crypto
+  performance and accounting sweep remains open.
 
 These are compatibility and ownership gaps, not permanent scope exclusions.
 The [backlog](../process/backlog.md) is authoritative for their repair.

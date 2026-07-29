@@ -1,8 +1,9 @@
 //! Tests for `crypto:generate_key/{2,3}` -- ECDH, RSA, DH.
 //!
-//! These tests exercise key shapes and basic round-trip properties.
-//! They do not compare against a fixed OTP oracle because key generation
-//! is randomised; instead they assert structural invariants:
+//! These tests exercise key shapes, basic round-trip properties, and
+//! validation outcomes captured from the pinned OTP. Generated key bytes
+//! cannot use a fixed oracle because key generation is randomized; instead the
+//! successful cases assert structural invariants:
 //!
 //! - ECDH P-256: public key is 65 bytes (uncompressed SEC1), private is 32 bytes.
 //! - ECDH P-384: public key is 97 bytes (uncompressed SEC1), private is 48 bytes.
@@ -72,6 +73,19 @@ fn unwrap_result(
 
 fn unwrap_or_panic(r: Result<NativeOutcome, dreamvm_error::Exception>, context: &str) -> Term {
     unwrap_result(r).unwrap_or_else(|e| panic!("{context}: exception {:?}", e.value))
+}
+
+fn assert_error_atom(
+    result: Result<Term, dreamvm_error::Exception>,
+    expected: &str,
+    context: &str,
+) {
+    let error = result.expect_err(context);
+    assert!(
+        matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
+        "{context}: expected error:{expected}, got {:?}",
+        error.value
+    );
 }
 
 /// Extract the two elements from a 2-tuple Term.
@@ -282,12 +296,25 @@ fn generate_key_rsa_2048_round_trip() {
         "RSA public key must be [E, N] (2 elements)"
     );
 
-    // Private key list must have 3 or 8 elements.
+    // The pinned OpenSSL 3 path always returns all eight CRT components.
     let priv_items = flatten_list(priv_list_term.clone());
-    assert!(
-        priv_items.len() == 3 || priv_items.len() == 8,
-        "RSA private key must be [E,N,D] or [E,N,D,P1,P2,E1,E2,C], got {} elements",
-        priv_items.len()
+    assert_eq!(
+        priv_items.len(),
+        8,
+        "RSA private key must be [E,N,D,P1,P2,E1,E2,C]"
+    );
+    let p = term_to_biguint(&priv_items[3]);
+    let q = term_to_biguint(&priv_items[4]);
+    let coefficient = term_to_biguint(&priv_items[7]);
+    assert_ne!(
+        coefficient,
+        num_bigint::BigUint::from(0_u8),
+        "RSA coefficient must never silently degrade to zero"
+    );
+    assert_eq!(
+        (&q * &coefficient) % &p,
+        num_bigint::BigUint::from(1_u8),
+        "RSA coefficient must be q^-1 mod p, matching OpenSSL rsa-coefficient1"
     );
 
     // Round-trip: encrypt a short message with the public key, decrypt with private.
@@ -431,6 +458,70 @@ fn generate_key_rsa_2048_round_trip() {
         "generate_key_rsa_2048_round_trip: {} elem pub, {} elem priv, round-trip OK",
         pub_items.len(),
         priv_items.len()
+    );
+}
+
+/// Pin the Erlang wrapper clause and OpenSSL 3 NIF validation order observed
+/// on the mise-pinned OTP 29.0.1:
+///
+/// - a non-`{Bits, Exponent}` RSA parameter is `function_clause`;
+/// - `Bits` must fit an unsigned C integer and be at least 256, and that error
+///   wins before an invalid exponent is inspected;
+/// - after valid bits, a non-binary/non-integer exponent is `badarg`; and
+/// - a syntactically accepted exponent rejected by key generation is
+///   `error:{error,{"rsa.c",Line},Message}` on OTP's OpenSSL 3 NIF, represented
+///   by DREAM's crate-wide bare `error` reason convention. The NIF throws this
+///   structured exception, so the wrapper's legacy `error` return-value arm
+///   does not translate it to `computation_failed`.
+#[test]
+fn generate_key_rsa_invalid_order_matches_otp() {
+    let table = BifTable::new();
+    let generate = table
+        .lookup("crypto", "generate_key", 2)
+        .expect("generate_key/2 registered");
+
+    assert_error_atom(
+        unwrap_result(table.dispatch(generate, &[atom_term("rsa"), atom_term("bad")])),
+        "function_clause",
+        "RSA wrapper tuple clause",
+    );
+    assert_error_atom(
+        unwrap_result(table.dispatch(
+            generate,
+            &[atom_term("rsa"), tuple2(atom_term("bad"), atom_term("bad"))],
+        )),
+        "badarg",
+        "invalid bits win before invalid exponent",
+    );
+    assert_error_atom(
+        unwrap_result(table.dispatch(
+            generate,
+            &[atom_term("rsa"), tuple2(int_term(512), atom_term("bad"))],
+        )),
+        "badarg",
+        "valid bits then invalid exponent",
+    );
+    assert_error_atom(
+        unwrap_result(table.dispatch(
+            generate,
+            &[
+                atom_term("rsa"),
+                tuple2(
+                    Term::bigint(num_bigint::BigInt::from(1_u64 << 40)),
+                    int_term(65_537),
+                ),
+            ],
+        )),
+        "badarg",
+        "bits outside OTP's unsigned C integer domain",
+    );
+    assert_error_atom(
+        unwrap_result(table.dispatch(
+            generate,
+            &[atom_term("rsa"), tuple2(int_term(512), int_term(2))],
+        )),
+        "error",
+        "backend-rejected even exponent",
     );
 }
 
