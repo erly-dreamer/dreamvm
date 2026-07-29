@@ -51,6 +51,11 @@ fn length_cap_from_latin1_at_boundary() {
     let ok_bytes: Vec<u8> = vec![b'a'; 255];
     assert!(Atom::from_latin1(&ok_bytes).is_ok());
 
+    // The maximum-width latin-1 case expands to exactly 510 UTF-8 bytes.
+    let max_width = vec![0xff; 255];
+    let atom = Atom::from_latin1(&max_width).expect("255 latin-1 bytes fit the cap");
+    assert_eq!(atom.as_bytes(), [0xc3, 0xbf].repeat(255));
+
     // 256 bytes: TooLong.
     let too_long: Vec<u8> = vec![b'a'; 256];
     assert_eq!(Atom::from_latin1(&too_long), Err(AtomError::TooLong));

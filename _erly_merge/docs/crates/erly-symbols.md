@@ -326,11 +326,14 @@ implemented or classified as out-of-domain above.
     OTP 255-character cap bounds atom length to ~1 KB worst case;
     typical atoms (`gen_server`, `behaviour_info`) are 5-30 bytes
     and complete in tens of nanoseconds.
-  - Construction is `from_utf8`-validation cost plus an allocation
-    for the `Arc<str>`. Inputs of 255 bytes or fewer skip a separate
+  - UTF-8 construction is validation cost plus one allocation for
+    the `Arc<str>`. Inputs of 255 bytes or fewer skip a separate
     codepoint-count walk because their byte length already proves the
-    character cap. Longer multibyte inputs still count codepoints.
-    Construction remains bounded in the sub-microsecond range.
+    character cap; longer multibyte inputs still count codepoints.
+    Latin-1 ASCII input uses that path directly, while non-ASCII
+    input transcodes through a bounded stack buffer before the same
+    single `Arc<str>` allocation. Construction remains bounded in
+    the sub-microsecond range.
 - `ModuleRef` / `Pid` / `Port` / `Ref` / `NodeName` clone is also
   `O(1)`: each contains an `Atom` (which is `Arc<str>`) plus
   fixed-size scalars or another `Arc<str>`.

@@ -94,13 +94,31 @@ impl Atom {
         if bytes.len() > 255 {
             return Err(AtomError::TooLong);
         }
+        if bytes.is_ascii() {
+            return Self::from_utf8(bytes);
+        }
+
         // Each latin-1 byte is a valid Unicode codepoint in the range
         // U+0000..=U+00FF. Bytes 0x00..=0x7F are ASCII and encode as a
         // single UTF-8 byte; bytes 0x80..=0xFF each become a 2-byte UTF-8
-        // sequence. The resulting String is always valid UTF-8.
-        let s: String = bytes.iter().map(|&b| b as char).collect();
+        // sequence. The input cap bounds the UTF-8 form to 510 bytes, so a
+        // stack buffer avoids allocating a temporary String before the Arc.
+        let mut utf8 = [0u8; 510];
+        let mut len = 0;
+        for &byte in bytes {
+            if byte.is_ascii() {
+                utf8[len] = byte;
+                len += 1;
+            } else {
+                utf8[len] = 0b1100_0000 | (byte >> 6);
+                utf8[len + 1] = 0b1000_0000 | (byte & 0b0011_1111);
+                len += 2;
+            }
+        }
+        let s = std::str::from_utf8(&utf8[..len])
+            .expect("latin-1 to UTF-8 conversion produces valid UTF-8");
         Ok(Self {
-            inner: Arc::from(s.as_str()),
+            inner: Arc::from(s),
         })
     }
 
