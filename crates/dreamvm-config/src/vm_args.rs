@@ -169,7 +169,8 @@ impl CliOverrides {
 /// | `+fnl`  | `filename_encoding`    | (glued: `l`)             |
 /// | `+fnu*` | `filename_encoding`    | (glued: `u`, `uw`/`ui`/`ue`) |
 /// | `+fna*` | `filename_encoding`    | (glued: `a`, `aw`/`ai`/`ae`) |
-/// | `+pc`   | `printable_range`      | `latin1` or `unicode`    |
+/// | `+pc` / `+pcVALUE` | `printable_range` | `latin1` or `unicode` |
+/// | `+C` / `+CVALUE` | `time_warp_mode` | `no_time_warp`, `single_time_warp`, or `multi_time_warp` |
 ///
 /// Unrecognised `+`-prefixed flags are returned separately so the caller can
 /// warn the operator. Use [`parse_vm_flags_checked`] on startup paths: it
@@ -242,6 +243,30 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
                     flags.filename_encoding = Some(enc);
                     flags.filename_warning_mode = mode;
                 }
+                None => unknown.push(flag.name.clone()),
+            }
+            continue;
+        }
+
+        if let Some(value) = flag
+            .name
+            .strip_prefix("+pc")
+            .filter(|value| !value.is_empty())
+        {
+            match parse_printable_range(value) {
+                Some(range) => flags.printable_range = Some(range),
+                None => unknown.push(flag.name.clone()),
+            }
+            continue;
+        }
+
+        if let Some(value) = flag
+            .name
+            .strip_prefix("+C")
+            .filter(|value| !value.is_empty())
+        {
+            match parse_time_warp_mode(value) {
+                Some(mode) => flags.time_warp_mode = Some(mode),
                 None => unknown.push(flag.name.clone()),
             }
             continue;
@@ -393,26 +418,23 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
                 Some("false") => flags.kernel_poll = Some(false),
                 _ => unknown.push(flag.name.clone()),
             },
-            // `+pc latin1|unicode` -- node-wide printable-character range. OTP
-            // takes the range word as a separate arg (`erl_init.c` reads the
-            // next argv). An unrecognised word falls through to the unknown list.
-            "+pc" => match flag.args.first().map(String::as_str) {
-                Some("latin1") => flags.printable_range = Some(PrintableRange::Latin1),
-                Some("unicode") => flags.printable_range = Some(PrintableRange::Unicode),
+            // `+pc latin1|unicode` -- node-wide printable-character range.
+            "+pc" => match flag
+                .args
+                .first()
+                .and_then(|value| parse_printable_range(value))
+            {
+                Some(range) => flags.printable_range = Some(range),
                 _ => unknown.push(flag.name.clone()),
             },
-            // `+C no_time_warp|single_time_warp|multi_time_warp` -- the node's
-            // time-warp mode. OTP takes the mode word as a separate arg
-            // (`erl_init.c` reads the next argv). An unrecognised word falls
-            // through to the unknown list (a `+C bogus` typo becomes the
-            // standard unrecognised-flag warning, or a hard error under
-            // `DREAM_STRICT_VM_FLAGS`, consistent with every other valued flag).
-            "+C" => match flag.args.first().map(String::as_str) {
-                Some("no_time_warp") => flags.time_warp_mode = Some(TimeWarpMode::NoTimeWarp),
-                Some("single_time_warp") => {
-                    flags.time_warp_mode = Some(TimeWarpMode::SingleTimeWarp);
-                }
-                Some("multi_time_warp") => flags.time_warp_mode = Some(TimeWarpMode::MultiTimeWarp),
+            // `+C no_time_warp|single_time_warp|multi_time_warp` selects the
+            // node's time-warp mode.
+            "+C" => match flag
+                .args
+                .first()
+                .and_then(|value| parse_time_warp_mode(value))
+            {
+                Some(mode) => flags.time_warp_mode = Some(mode),
                 _ => unknown.push(flag.name.clone()),
             },
             // Other `+` flags that OTP passes through to the emulator
@@ -424,6 +446,23 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
     }
 
     (flags, unknown, invalid)
+}
+
+fn parse_printable_range(value: &str) -> Option<PrintableRange> {
+    match value {
+        "latin1" => Some(PrintableRange::Latin1),
+        "unicode" => Some(PrintableRange::Unicode),
+        _ => None,
+    }
+}
+
+fn parse_time_warp_mode(value: &str) -> Option<TimeWarpMode> {
+    match value {
+        "no_time_warp" => Some(TimeWarpMode::NoTimeWarp),
+        "single_time_warp" => Some(TimeWarpMode::SingleTimeWarp),
+        "multi_time_warp" => Some(TimeWarpMode::MultiTimeWarp),
+        _ => None,
+    }
 }
 
 /// Parse OTP's documented `+S` grammar without resolving host-relative values.
@@ -1288,6 +1327,18 @@ mod tests {
     }
 
     #[test]
+    fn plus_pc_glued_values_wire_through() {
+        for (input, expected) in [
+            ("+pclatin1\n", PrintableRange::Latin1),
+            ("+pcunicode\n", PrintableRange::Unicode),
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(input));
+            assert_eq!(flags.printable_range, Some(expected), "input {input:?}");
+            assert!(unknown.is_empty(), "input {input:?}");
+        }
+    }
+
+    #[test]
     fn plus_pc_bad_or_missing_value_pushes_to_unknown() {
         // An unrecognised range word (or no value at all) is rejected -- OTP
         // aborts; DREAM downgrades to the unknown-flag warning.
@@ -1319,6 +1370,19 @@ mod tests {
         ] {
             let args = parse(input);
             let (flags, unknown) = parse_vm_flags(&args);
+            assert_eq!(flags.time_warp_mode, Some(expected), "input {input:?}");
+            assert!(unknown.is_empty(), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn plus_c_glued_modes_wire_through() {
+        for (input, expected) in [
+            ("+Cno_time_warp\n", TimeWarpMode::NoTimeWarp),
+            ("+Csingle_time_warp\n", TimeWarpMode::SingleTimeWarp),
+            ("+Cmulti_time_warp\n", TimeWarpMode::MultiTimeWarp),
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(input));
             assert_eq!(flags.time_warp_mode, Some(expected), "input {input:?}");
             assert!(unknown.is_empty(), "input {input:?}");
         }

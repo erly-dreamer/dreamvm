@@ -1653,6 +1653,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" | "+C" => Supported,
         t if is_supported_glued_scheduler_bind_type(t) => Supported,
         t if is_supported_glued_numeric_vm_flag(t) => Supported,
+        t if is_supported_glued_enum_vm_flag(t) => Supported,
         t if is_supported_filename_encoding_flag(t) => Supported,
 
         // OTP/erlexec `+` flags recognised by the launcher but not implemented
@@ -1765,6 +1766,13 @@ fn glued_numeric_vm_flag_value(tok: &str) -> Option<(&'static str, &str)> {
         }
     }
     None
+}
+
+fn is_supported_glued_enum_vm_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "+pclatin1" | "+pcunicode" | "+Cno_time_warp" | "+Csingle_time_warp" | "+Cmulti_time_warp"
+    )
 }
 
 fn is_supported_filename_encoding_flag(tok: &str) -> bool {
@@ -16122,6 +16130,21 @@ mod tests {
             &flags(&["+A0", "+P65536", "+Q1024", "+S1:1", "+t1048576"]),
         )
         .expect("valid glued numeric VM flags must not raise");
+    }
+
+    #[test]
+    fn compat_support_accepts_glued_enum_vm_flags() {
+        check_compat_flag_support(
+            "erl",
+            &flags(&[
+                "+pclatin1",
+                "+pcunicode",
+                "+Cno_time_warp",
+                "+Csingle_time_warp",
+                "+Cmulti_time_warp",
+            ]),
+        )
+        .expect("valid glued enum VM flags must not raise");
     }
 
     #[test]
