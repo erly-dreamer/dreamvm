@@ -184,7 +184,10 @@ v0.1 ships:
 Same as the blocking sibling: moderate request rate, dispatch dominated by
 user code. Node events and decoded request arguments move through the bridge,
 removing extra deep copies before task dispatch. The task still retains call
-context for OTP-compatible outcome encoding. Deferred benchmarks per ADR 0015.
+context for OTP-compatible outcome encoding. Request classification borrows
+the module atom text, and reply/refusal construction clones shared handles for
+cached protocol atoms rather than allocating their text per call. Deferred
+benchmarks per ADR 0015.
 
 ## Test strategy
 

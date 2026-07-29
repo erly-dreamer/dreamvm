@@ -237,7 +237,9 @@ v0.1 ships:
   match the caller's CPU budget.
 - Node events and decoded request arguments move through the bridge, removing
   extra deep copies before work is queued. The worker still retains call
-  context for OTP-compatible outcome encoding.
+  context for OTP-compatible outcome encoding. Request classification borrows
+  the module atom text, and reply/refusal construction clones shared handles
+  for cached protocol atoms rather than allocating their text per call.
 - Deferred benchmarks per ADR 0015.
 
 ---

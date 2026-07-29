@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SpawnRequest, SpawnResponse, SubstrateEvent};
@@ -18,6 +18,16 @@ use crate::outcome::ErpcOutcome;
 
 /// `ErpcHostError` specialised to a substrate's error.
 type SubErr<S> = ErpcHostError<<S as NodeSubstrate>::Error>;
+
+static ERPC_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("erpc"));
+static SYSTEM_LIMIT_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("system_limit"));
+static ARG_DECODE_FAILURE_ATOM: LazyLock<Atom> =
+    LazyLock::new(|| Atom::known("argument_list_decode_failure"));
+static RETURN_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("return"));
+static THROW_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("throw"));
+static EXIT_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("exit"));
+static ERROR_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("error"));
+static ERPC_PANIC_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::known("erpc_panic"));
 
 type HandlerFuture = Pin<Box<dyn Future<Output = ErpcOutcome> + Send>>;
 type HandlerFn = dyn Fn(ErpcCall) -> HandlerFuture + Send + Sync;
@@ -320,10 +330,9 @@ enum DecodedRequest {
 ///     element, non-Atom module/function). Canonical OTP atom from
 ///     `erts_internal.erl:1065`.
 fn decode_erpc_request(request: SpawnRequest) -> DecodedRequest {
-    let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
-    if request.mfa.module != erpc_atom {
+    if request.mfa.module.as_str() != ERPC_ATOM.as_str() {
         return DecodedRequest::Refuse {
-            reason: Atom::from_utf8(b"system_limit").expect("static atom"),
+            reason: SYSTEM_LIMIT_ATOM.clone(),
         };
     }
     let function = request.mfa.function.as_str();
@@ -333,7 +342,7 @@ fn decode_erpc_request(request: SpawnRequest) -> DecodedRequest {
         decode_cast_args(request)
     } else {
         DecodedRequest::Refuse {
-            reason: Atom::from_utf8(b"system_limit").expect("static atom"),
+            reason: SYSTEM_LIMIT_ATOM.clone(),
         }
     }
 }
@@ -341,7 +350,7 @@ fn decode_erpc_request(request: SpawnRequest) -> DecodedRequest {
 /// Refuse reason for a well-formed erpc MFA whose argument list is malformed.
 fn arg_decode_failure() -> DecodedRequest {
     DecodedRequest::Refuse {
-        reason: Atom::from_utf8(b"argument_list_decode_failure").expect("static atom"),
+        reason: ARG_DECODE_FAILURE_ATOM.clone(),
     }
 }
 
@@ -428,8 +437,8 @@ fn decode_cast_args(mut request: SpawnRequest) -> DecodedRequest {
 fn build_outcome_term(ref_: &Ref, call: &ErpcCall, outcome: ErpcOutcome) -> Term {
     match outcome {
         ErpcOutcome::Return(value) => build_return_term(ref_, value),
-        ErpcOutcome::Throw(reason) => build_class_term(ref_, "throw", reason),
-        ErpcOutcome::Exit(reason) => build_class_term(ref_, "exit", reason),
+        ErpcOutcome::Throw(reason) => build_class_term(ref_, &THROW_ATOM, reason),
+        ErpcOutcome::Exit(reason) => build_class_term(ref_, &EXIT_ATOM, reason),
         ErpcOutcome::ErpcError(reason) => build_erpc_error_term(ref_, reason),
         ErpcOutcome::Error(reason) => build_error_term(ref_, call, reason),
     }
@@ -439,10 +448,9 @@ fn build_outcome_term(ref_: &Ref, call: &ErpcCall, outcome: ErpcOutcome) -> Term
 ///
 /// Reference: `erpc.erl::execute_call/4` line 1262.
 fn build_return_term(ref_: &Ref, return_value: Term) -> Term {
-    let return_atom = Atom::from_utf8(b"return").expect("static atom");
     Term::Tuple(vec![
         Term::Reference(ref_.clone()),
-        Term::Atom(return_atom),
+        Term::Atom(RETURN_ATOM.clone()),
         return_value,
     ])
 }
@@ -450,11 +458,10 @@ fn build_return_term(ref_: &Ref, return_value: Term) -> Term {
 /// Build `{Ref, Class, Reason}` for the `throw` / `exit` three-tuple shapes.
 ///
 /// Reference: `erpc.erl::execute_call/4` lines 1265 (`throw`) and 1267 (`exit`).
-fn build_class_term(ref_: &Ref, class: &'static str, reason: Term) -> Term {
-    let class_atom = Atom::from_utf8(class.as_bytes()).expect("static atom");
+fn build_class_term(ref_: &Ref, class: &Atom, reason: Term) -> Term {
     Term::Tuple(vec![
         Term::Reference(ref_.clone()),
-        Term::Atom(class_atom),
+        Term::Atom(class.clone()),
         reason,
     ])
 }
@@ -467,12 +474,10 @@ fn build_class_term(ref_: &Ref, class: &'static str, reason: Term) -> Term {
 /// Reference: `erpc.erl::execute_call/4` lines 1268-1274 and `result/4`
 /// lines 1379-1382.
 fn build_erpc_error_term(ref_: &Ref, reason: Term) -> Term {
-    let error_atom = Atom::from_utf8(b"error").expect("static atom");
-    let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
     Term::Tuple(vec![
         Term::Reference(ref_.clone()),
-        Term::Atom(error_atom),
-        Term::Tuple(vec![Term::Atom(erpc_atom), reason]),
+        Term::Atom(ERROR_ATOM.clone()),
+        Term::Tuple(vec![Term::Atom(ERPC_ATOM.clone()), reason]),
     ])
 }
 
@@ -481,8 +486,7 @@ fn build_erpc_error_term(ref_: &Ref, reason: Term) -> Term {
 /// A Rust panic has no Erlang error reason, so the host reports the sentinel
 /// atom `erpc_panic` in the `error` exit-reason shape.
 fn build_panic_term(ref_: &Ref, call: &ErpcCall) -> Term {
-    let reason = Atom::from_utf8(b"erpc_panic").expect("static atom");
-    build_error_term(ref_, call, Term::Atom(reason))
+    build_error_term(ref_, call, Term::Atom(ERPC_PANIC_ATOM.clone()))
 }
 
 /// Build `{Ref, error, Reason, [{M, F, A, []}]}` -- the OTP erpc error exit
@@ -499,7 +503,6 @@ fn build_panic_term(ref_: &Ref, call: &ErpcCall) -> Term {
 /// `{Ref, error, Reason, ErpcStack}` shape) and `trim_stack/4` lines
 /// 1322-1331 (the one-frame minimum).
 fn build_error_term(ref_: &Ref, call: &ErpcCall, reason: Term) -> Term {
-    let error_atom = Atom::from_utf8(b"error").expect("static atom");
     let frame = Term::Tuple(vec![
         Term::Atom(call.module.clone()),
         Term::Atom(call.function.clone()),
@@ -512,7 +515,7 @@ fn build_error_term(ref_: &Ref, call: &ErpcCall, reason: Term) -> Term {
     };
     Term::Tuple(vec![
         Term::Reference(ref_.clone()),
-        Term::Atom(error_atom),
+        Term::Atom(ERROR_ATOM.clone()),
         reason,
         stack,
     ])
