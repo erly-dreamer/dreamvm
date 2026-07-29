@@ -656,16 +656,24 @@ fn apply_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
     }
 }
 
-fn parse_loaded_atoms(reply: Term) -> Result<Vec<Atom>, CoverClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn parse_loaded_atoms(mut reply: Term) -> Result<Vec<Atom>, CoverClientError> {
+    if is_badrpc(&reply).is_some() {
+        let Term::Tuple(fields) = &mut reply else {
+            unreachable!("is_badrpc accepted a non-tuple term");
+        };
+        let reason = std::mem::take(fields)
+            .pop()
+            .expect("is_badrpc accepted a tuple without a reason");
         return Err(CoverClientError::BadRpc {
             call: "erlang:loaded/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
-    let items = match &reply {
+    let items = match &mut reply {
         Term::Nil => Vec::new(),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => {
             return Err(CoverClientError::UnexpectedReply {
                 context: "erlang:loaded/0",
@@ -848,6 +856,38 @@ mod tests {
             parse_loaded_atoms(reply),
             Err(CoverClientError::UnexpectedReply { .. })
         ));
+    }
+
+    #[test]
+    fn parse_loaded_atoms_improper_list_is_unexpected_reply() {
+        let reply = Term::List {
+            elements: vec![Term::Atom(a("mod_a"))],
+            tail: Box::new(Term::Atom(a("tail"))),
+        };
+        assert!(matches!(
+            parse_loaded_atoms(reply),
+            Err(CoverClientError::UnexpectedReply {
+                context: "erlang:loaded/0",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_loaded_atoms_badrpc_preserves_reason() {
+        let reason = Term::Tuple(vec![Term::Atom(a("EXIT")), Term::Atom(a("undef"))]);
+        let reply = Term::Tuple(vec![Term::Atom(a("badrpc")), reason.clone()]);
+
+        match parse_loaded_atoms(reply) {
+            Err(CoverClientError::BadRpc {
+                call,
+                reason: actual,
+            }) => {
+                assert_eq!(call, "erlang:loaded/0");
+                assert_eq!(actual.as_ref(), &reason);
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
     }
 
     // ---- fan_to_fleet ----
