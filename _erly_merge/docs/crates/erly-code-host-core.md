@@ -163,8 +163,10 @@ async-std dependency.
 - **Workload:** small module tables (tens to low hundreds of modules); query
   rate dominated by peer-side polling.
 - **Budget:** `O(1)` lookup via `HashMap<Atom, ModuleEntry>`; binary clone on
-  every `get_object_code` hit (the wire shape requires it). Cold path; "don't
-  be embarrassing" at v0.x.
+  every `get_object_code` hit (the wire shape requires it). Request dispatch
+  borrows operation and module atoms, so unknown requests and lookup misses do
+  not allocate tag text or clone module handles. Cold path; "don't be
+  embarrassing" at v0.x.
 - Deferred benchmarks per ADR 0015 (trigger: profiling shows host dispatch on
   a measured-hot path).
 

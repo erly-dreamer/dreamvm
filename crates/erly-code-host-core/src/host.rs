@@ -265,16 +265,15 @@ impl<M> CodeHost<M> {
             _ => return None,
         };
         let op = match &elements[0] {
-            Term::Atom(a) => a.as_str().to_owned(),
-            _ => return None,
-        };
-        let module = match &elements[1] {
-            Term::Atom(a) => a.clone(),
+            Term::Atom(a) => a.as_str(),
             _ => return None,
         };
 
-        match op.as_str() {
-            "get_object_code" => Some(self.get_object_code(&module)),
+        match op {
+            "get_object_code" => match &elements[1] {
+                Term::Atom(module) => Some(self.get_object_code(module)),
+                _ => None,
+            },
             _ => None,
         }
     }
