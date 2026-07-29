@@ -22,6 +22,7 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 // ---------------------------------------------------------------------------
 
 /// A registered monitor: from_pid is watching target.
+#[derive(Clone)]
 struct MonitorEntry {
     from: Pid,
     target: MonitorTarget,
@@ -50,7 +51,7 @@ use crate::spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle, SpawnR
 /// task to yield its connection.
 pub(crate) struct PeerSender {
     pub(crate) token: u64,
-    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<DistMessage>,
+    pub(crate) tx: tokio::sync::mpsc::Sender<DistMessage>,
     pub(crate) live: Arc<AtomicBool>,
     pub(crate) task_abort: Option<tokio::task::AbortHandle>,
     /// Negotiated capability flags. Retained for Mode B/C when we need to
@@ -70,7 +71,7 @@ impl PeerSender {
 
 pub(crate) enum RegisterPeer {
     Inserted,
-    Existing(tokio::sync::mpsc::UnboundedSender<DistMessage>),
+    Existing(tokio::sync::mpsc::Sender<DistMessage>),
 }
 
 static NEXT_PEER_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -720,12 +721,18 @@ impl NodeCore {
         msg: DistMessage,
     ) -> Result<(), NodeError> {
         if let Some(entry) = self.peer_senders.get(peer) {
-            // send fails only if the receiver (drive task) is gone; treat as
-            // peer-not-connected (the drive task deregisters before closing).
-            entry
-                .tx
-                .send(msg)
-                .map_err(|_| NodeError::PeerNotConnected { node: peer.clone() })
+            match entry.tx.try_send(msg) {
+                Ok(()) => Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    Err(NodeError::OutboundQueueFull {
+                        node: peer.clone(),
+                        capacity: entry.tx.max_capacity(),
+                    })
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    Err(NodeError::PeerNotConnected { node: peer.clone() })
+                }
+            }
         } else {
             // No peer sender. On a Mode-A node with outbound capture enabled,
             // queue the send for the caller's own transport instead of
@@ -736,6 +743,48 @@ impl NodeCore {
                 Err(NodeError::PeerNotConnected { node: peer.clone() })
             }
         }
+    }
+
+    /// Enqueue to a connected peer, preserving fire-and-forget behavior when
+    /// the peer is absent while surfacing bounded-queue saturation.
+    fn send_to_peer_if_connected(
+        &mut self,
+        peer: &NodeName,
+        msg: DistMessage,
+    ) -> Result<(), NodeError> {
+        match self.send_to_peer_tx(peer, msg) {
+            Err(NodeError::PeerNotConnected { .. }) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Enqueue protocol-generated traffic that has no retrying caller.
+    ///
+    /// Queue saturation makes the peer's protocol state unreliable. Fail the
+    /// connection explicitly rather than silently dropping a control message.
+    pub(crate) fn send_protocol_to_peer(&mut self, peer: &NodeName, msg: DistMessage) {
+        let Some(entry) = self.peer_senders.get(peer) else {
+            return;
+        };
+        let capacity = entry.tx.max_capacity();
+        let error = match entry.tx.try_send(msg) {
+            Ok(()) => return,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => NodeError::OutboundQueueFull {
+                node: peer.clone(),
+                capacity,
+            },
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                NodeError::PeerNotConnected { node: peer.clone() }
+            }
+        };
+        self.fail_peer(peer, error);
+    }
+
+    fn fail_peer(&mut self, peer: &NodeName, error: NodeError) {
+        let Some(token) = self.peer_senders.get(peer).map(|entry| entry.token) else {
+            return;
+        };
+        self.deregister_peer(peer, token, NodeDownCause::Error(Arc::new(error)));
     }
 
     /// Send a normal message to a pid using the envelope negotiated with the
@@ -765,7 +814,7 @@ impl NodeCore {
                 trace_token: None,
             }
         };
-        self.send_to_peer_tx(peer, msg)
+        self.send_to_peer_if_connected(peer, msg)
     }
 
     /// Route a `send` by `SendTarget`.
@@ -789,8 +838,7 @@ impl NodeCore {
             }
             SendTarget::RemotePid(pid) => {
                 if let Some(node) = pid_node_name(&pid) {
-                    // Silently drop if peer gone.
-                    let _ = self.send_pid_to_peer(&node, pid, message);
+                    self.send_pid_to_peer(&node, pid, message)?;
                 }
                 Ok(())
             }
@@ -802,8 +850,7 @@ impl NodeCore {
                     message,
                     trace_token: None,
                 };
-                let _ = self.send_to_peer_tx(&node, msg);
-                Ok(())
+                self.send_to_peer_if_connected(&node, msg)
             }
             SendTarget::AliasRef {
                 peer_node,
@@ -816,9 +863,7 @@ impl NodeCore {
                     message,
                     trace_token: None,
                 };
-                // Fire-and-forget; silently drop if peer gone.
-                let _ = self.send_to_peer_tx(&peer_node, msg);
-                Ok(())
+                self.send_to_peer_if_connected(&peer_node, msg)
             }
         }
     }
@@ -884,17 +929,17 @@ impl NodeCore {
     ///
     /// Dispatches the `SPAWN_REPLY` (accept with the spawned pid, or refuse) to
     /// the requesting peer and consumes the stashed reply context. Replying to
-    /// an unknown ref (already replied, or never requested) is a no-op. The send
-    /// is best-effort (a disconnected peer drops silently), so this is
-    /// infallible; the `Result` matches the `NodeSubstrate::reply_spawn_request`
-    /// signature.
+    /// an unknown ref (already replied, or never requested) is a no-op. A
+    /// disconnected peer drops silently. Queue saturation leaves the request
+    /// stashed and returns `OutboundQueueFull` so the caller can retry.
     pub(crate) fn reply_spawn_request(
         &mut self,
         request_ref: &Ref,
         response: SpawnResponse,
     ) -> Result<(), NodeError> {
-        if let Some(handle) = self.pending_spawn_requests.remove(request_ref) {
-            self.send_spawn_reply(&handle, response);
+        if let Some(handle) = self.pending_spawn_requests.get(request_ref).cloned() {
+            self.send_spawn_reply(&handle, response)?;
+            self.pending_spawn_requests.remove(request_ref);
         }
         Ok(())
     }
@@ -903,29 +948,19 @@ impl NodeCore {
         &mut self,
         handle: &SpawnRequestHandle,
         response: SpawnResponse,
-    ) {
-        let (result, flags) = match &response {
-            SpawnResponse::Accepted { pid } => {
-                if handle.monitor {
-                    self.record_monitor(
-                        handle.request_id.clone(),
-                        MonitorEntry {
-                            from: handle.to.clone(),
-                            target: MonitorTarget::Pid(pid.clone()),
-                        },
-                    );
-                }
-                (
-                    SpawnResult::Spawned(pid.clone()),
-                    SpawnReplyFlags::from_raw(
-                        (handle.link as u64) | ((handle.monitor as u64) << 1),
-                    ),
-                )
-            }
-            SpawnResponse::Refused { reason } => (
-                SpawnResult::Error(reason.clone()),
-                SpawnReplyFlags::from_raw(0),
+    ) -> Result<(), NodeError> {
+        let monitor_pid = match &response {
+            SpawnResponse::Accepted { pid } if handle.monitor => Some(pid.clone()),
+            _ => None,
+        };
+        let (result, flags) = match response {
+            SpawnResponse::Accepted { pid } => (
+                SpawnResult::Spawned(pid),
+                SpawnReplyFlags::from_raw((handle.link as u64) | ((handle.monitor as u64) << 1)),
             ),
+            SpawnResponse::Refused { reason } => {
+                (SpawnResult::Error(reason), SpawnReplyFlags::from_raw(0))
+            }
         };
         let msg = DistMessage::SpawnReply {
             request_id: handle.request_id.clone(),
@@ -934,7 +969,17 @@ impl NodeCore {
             result,
             trace_token: None,
         };
-        let _ = self.send_to_peer_tx(&handle.peer, msg);
+        self.send_to_peer_if_connected(&handle.peer, msg)?;
+        if let Some(pid) = monitor_pid {
+            self.record_monitor(
+                handle.request_id.clone(),
+                MonitorEntry {
+                    from: handle.to.clone(),
+                    target: MonitorTarget::Pid(pid),
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Interval used by each peer task's stale-spawn timer.
@@ -967,8 +1012,12 @@ impl NodeCore {
             .collect();
 
         for ref_ in stale_refs {
-            if let Some(handle) = self.pending_spawn_requests.remove(&ref_) {
-                self.send_spawn_reply(&handle, SpawnResponse::refused_system_limit());
+            if let Some(handle) = self.pending_spawn_requests.get(&ref_).cloned()
+                && self
+                    .send_spawn_reply(&handle, SpawnResponse::refused_system_limit())
+                    .is_ok()
+            {
+                self.pending_spawn_requests.remove(&ref_);
             }
         }
     }
@@ -1072,8 +1121,7 @@ impl NodeCore {
         match &envelope.tag {
             crate::gen_call::GenCallTag::Mref(mref) => {
                 let reply_msg = Term::Tuple(vec![Term::Reference(mref.clone()), reply]);
-                // Fire-and-forget if peer gone.
-                let _ = self.send_pid_to_peer(&from_node, envelope.from_pid.clone(), reply_msg);
+                self.send_pid_to_peer(&from_node, envelope.from_pid.clone(), reply_msg)?;
             }
             crate::gen_call::GenCallTag::Alias {
                 alias_ref,
@@ -1087,7 +1135,7 @@ impl NodeCore {
                     message: reply_msg,
                     trace_token: None,
                 };
-                let _ = self.send_to_peer_tx(&from_node, msg);
+                self.send_to_peer_if_connected(&from_node, msg)?;
             }
         }
         Ok(())
@@ -1126,9 +1174,7 @@ impl NodeCore {
                         to: MonitorTarget::Pid(to.clone()),
                         ref_: ref_.clone(),
                     };
-                    if let Err(e) = self.send_to_peer_tx(&peer_node, msg) {
-                        let _ = e;
-                    }
+                    self.send_to_peer_if_connected(&peer_node, msg)?;
                 }
                 self.record_monitor(
                     ref_.clone(),
@@ -1185,7 +1231,7 @@ impl NodeCore {
             to: MonitorTarget::Name(name.clone()),
             ref_: ref_.clone(),
         };
-        let _ = self.send_to_peer_tx(&target_node, msg);
+        self.send_to_peer_if_connected(&target_node, msg)?;
         self.named_target_node
             .insert(ref_.clone(), target_node.clone());
         self.record_monitor(
@@ -1213,8 +1259,8 @@ impl NodeCore {
     pub(crate) fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
         // Read the recorded target node for named-remote monitors BEFORE
         // removing named_target_node (remove clears it).
-        let named_node = self.named_target_node.remove(&ref_);
-        if let Some(entry) = self.remove_monitor(&ref_) {
+        let named_node = self.named_target_node.get(&ref_).cloned();
+        if let Some(entry) = self.monitor_registry.get(&ref_).cloned() {
             // Send DemonitorP to the peer if the monitor was remote.
             let target_node = match &entry.target {
                 MonitorTarget::Pid(to_pid) => pid_node_name(to_pid),
@@ -1224,12 +1270,13 @@ impl NodeCore {
                 let msg = DistMessage::DemonitorP {
                     from,
                     to: entry.target,
-                    ref_,
+                    ref_: ref_.clone(),
                 };
-                // Best-effort; silently drop if peer is gone.
-                let _ = self.send_to_peer_tx(&node, msg);
+                self.send_to_peer_if_connected(&node, msg)?;
             }
         }
+        self.named_target_node.remove(&ref_);
+        self.remove_monitor(&ref_);
         Ok(())
     }
 
@@ -1267,17 +1314,14 @@ impl NodeCore {
             // bif.c:1748-1763).
             self.dispatch_exit_to_local_pid(&to, from, reason, false);
         } else if let Ok(node) = NodeName::parse(to.node().as_str()) {
-            // Outbound Exit2: silently drop if not connected (Mode A).
-            if self.peer_senders.contains_key(&node) {
-                let from_pid = self.process_registry.peek_or_synthetic_pid();
-                let msg = DistMessage::Exit2 {
-                    from: from_pid,
-                    to,
-                    reason,
-                    trace_token: None,
-                };
-                let _ = self.send_to_peer_tx(&node, msg);
-            }
+            let from_pid = self.process_registry.peek_or_synthetic_pid();
+            let msg = DistMessage::Exit2 {
+                from: from_pid,
+                to,
+                reason,
+                trace_token: None,
+            };
+            self.send_to_peer_if_connected(&node, msg)?;
         }
         Ok(())
     }
@@ -1482,7 +1526,11 @@ impl NodeCore {
             .cloned()
             .unwrap_or_default();
         for ref_ in outbound {
-            let _ = self.demonitor(pid.clone(), ref_);
+            if let Err(error) = self.demonitor(pid.clone(), ref_)
+                && let NodeError::OutboundQueueFull { node, .. } = &error
+            {
+                self.fail_peer(&node.clone(), error);
+            }
         }
         self.mailbox_manager.unsubscribe(pid);
     }
@@ -1513,26 +1561,20 @@ impl NodeCore {
                 reason: Term::Atom(noproc),
                 trace_token: None,
             };
-            let _ = self.send_to_peer_tx(peer, exit_msg);
+            self.send_protocol_to_peer(peer, exit_msg);
             // Record nothing.
         } else {
             self.links.add(from, to);
         }
     }
 
-    /// Remove the link between `from` and `to` for an inbound `DOP_UNLINK_ID`,
-    /// and return the peer's outbound sender so the caller can send the ack.
+    /// Remove the link between `from` and `to` for an inbound `DOP_UNLINK_ID`.
     ///
-    /// Returns `None` if the link was not present or the peer is not connected.
+    /// The caller sends the acknowledgement through
+    /// [`send_protocol_to_peer`](Self::send_protocol_to_peer).
     /// Mirrors `erly-node-blocking::node.rs:1971-1982`.
-    pub(crate) fn remove_inbound_link_for_unlink_id(
-        &mut self,
-        from: &Pid,
-        to: &Pid,
-        peer: &NodeName,
-    ) -> Option<tokio::sync::mpsc::UnboundedSender<erly_erldist::DistMessage>> {
+    pub(crate) fn remove_inbound_link_for_unlink_id(&mut self, from: &Pid, to: &Pid) {
         self.links.remove(from, to);
-        self.peer_senders.get(peer).map(|s| s.tx.clone())
     }
 
     /// Establish a link from `from` to `to`.
@@ -1558,21 +1600,15 @@ impl NodeCore {
                 Ok(())
             }
             erly_node_substrate::LinkTarget::RemotePid(to_pid) => {
-                // Send Link to the peer if connected; record regardless so we
-                // track intent even when the peer is absent.
+                // Send Link to the peer if connected. An absent peer records
+                // local intent; queue saturation returns before recording a
+                // link whose wire signal was not accepted.
                 if let Ok(peer_node) = NodeName::parse(to_pid.node().as_str()) {
                     let msg = DistMessage::Link {
                         from: from.clone(),
                         to: to_pid.clone(),
                     };
-                    if let Err(e) = self.send_to_peer_tx(&peer_node, msg) {
-                        // Only fail if the peer is connected but the channel is
-                        // broken (drive task exited). Absent peer is silently
-                        // tolerated -- matching the blocking sibling (which also
-                        // skips the send when `peer_registry.get_mut` returns
-                        // None). PeerNotConnected is therefore not bubbled up.
-                        let _ = e;
-                    }
+                    self.send_to_peer_if_connected(&peer_node, msg)?;
                 }
                 self.links.add(from, to_pid);
                 Ok(())
@@ -1604,8 +1640,7 @@ impl NodeCore {
                         from: from.clone(),
                         to: to_pid.clone(),
                     };
-                    // Best-effort; silently drop if peer is gone.
-                    let _ = self.send_to_peer_tx(&peer_node, msg);
+                    self.send_to_peer_if_connected(&peer_node, msg)?;
                 }
                 self.links.remove(&from, &to_pid);
                 Ok(())
@@ -1684,14 +1719,14 @@ impl NodeCore {
     /// (op 24) when the peer negotiated `DFlag::ExitPayload`, otherwise plain
     /// `Exit` (op 3). Also mirrors `erly-node-blocking::propagate_exit_from_kill`'s
     /// remote branch (node.rs:3130-3150).
-    fn send_remote_link_exit(&self, dead_pid: &Pid, remote_pid: &Pid, reason: Term) {
+    fn send_remote_link_exit(&mut self, dead_pid: &Pid, remote_pid: &Pid, reason: Term) {
         let Ok(peer) = NodeName::parse(remote_pid.node().as_str()) else {
             return;
         };
-        let Some(entry) = self.peer_senders.get(&peer) else {
+        let Some(dflags) = self.peer_senders.get(&peer).map(|entry| entry.dflags) else {
             return;
         };
-        let msg = if entry.dflags.contains(DFlag::ExitPayload) {
+        let msg = if dflags.contains(DFlag::ExitPayload) {
             DistMessage::PayloadExit {
                 from: dead_pid.clone(),
                 to: remote_pid.clone(),
@@ -1706,7 +1741,7 @@ impl NodeCore {
                 trace_token: None,
             }
         };
-        let _ = entry.tx.send(msg);
+        self.send_protocol_to_peer(&peer, msg);
     }
 
     /// Fire monitor-down signals to all pids that were watching `exited_pid`.
@@ -1784,17 +1819,17 @@ impl NodeCore {
     }
 
     pub(crate) fn send_remote_monitor_down(
-        &self,
+        &mut self,
         peer: &NodeName,
         from: MonitorTarget,
         to: Pid,
         ref_: Ref,
         reason: Term,
     ) {
-        let Some(entry) = self.peer_senders.get(peer) else {
+        let Some(dflags) = self.peer_senders.get(peer).map(|entry| entry.dflags) else {
             return;
         };
-        let msg = if entry.dflags.contains(DFlag::ExitPayload) {
+        let msg = if dflags.contains(DFlag::ExitPayload) {
             DistMessage::PayloadMonitorPExit {
                 from,
                 to,
@@ -1809,7 +1844,7 @@ impl NodeCore {
                 reason,
             }
         };
-        let _ = entry.tx.send(msg);
+        self.send_protocol_to_peer(peer, msg);
     }
 
     // -----------------------------------------------------------------------
@@ -1860,11 +1895,16 @@ mod tests {
     fn sender(
         token: u64,
         direction: PeerDirection,
-    ) -> (
-        PeerSender,
-        tokio::sync::mpsc::UnboundedReceiver<DistMessage>,
-    ) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    ) -> (PeerSender, tokio::sync::mpsc::Receiver<DistMessage>) {
+        sender_with_capacity(token, direction, 64)
+    }
+
+    fn sender_with_capacity(
+        token: u64,
+        direction: PeerDirection,
+        capacity: usize,
+    ) -> (PeerSender, tokio::sync::mpsc::Receiver<DistMessage>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
         (
             PeerSender {
                 token,
@@ -1921,6 +1961,122 @@ mod tests {
         assert!(core.is_peer_current(&peer, 2));
         assert_eq!(core.peer_count(), 1);
         assert_eq!(core.peer_senders[&peer].direction, PeerDirection::Inbound);
+    }
+
+    #[test]
+    fn remote_send_reports_bounded_queue_saturation_and_recovers() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, mut rx) = sender_with_capacity(1, PeerDirection::Inbound, 1);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+        let remote_pid = Pid::new(Atom::known("peer@127.0.0.1"), 7, 0, 1);
+
+        core.send(
+            SendTarget::RemotePid(remote_pid.clone()),
+            Term::Atom(Atom::known("first")),
+        )
+        .expect("first send fills queue");
+        assert!(matches!(
+            core.send(
+                SendTarget::RemotePid(remote_pid.clone()),
+                Term::Atom(Atom::known("second")),
+            ),
+            Err(NodeError::OutboundQueueFull {
+                node,
+                capacity: 1,
+            }) if node == peer
+        ));
+
+        let _ = rx.try_recv().expect("drain first send");
+        core.send(
+            SendTarget::RemotePid(remote_pid),
+            Term::Atom(Atom::known("third")),
+        )
+        .expect("send succeeds after capacity drains");
+    }
+
+    #[test]
+    fn saturated_remote_monitor_does_not_commit_local_state() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, mut rx) = sender_with_capacity(1, PeerDirection::Inbound, 1);
+        assert!(matches!(
+            core.register_peer(peer, sender),
+            RegisterPeer::Inserted
+        ));
+        let from = core.local_pid();
+        let remote_pid = Pid::new(Atom::known("peer@127.0.0.1"), 7, 0, 1);
+
+        core.send(
+            SendTarget::RemotePid(remote_pid.clone()),
+            Term::Atom(Atom::known("fill")),
+        )
+        .expect("fill queue");
+        assert!(matches!(
+            core.monitor(from.clone(), MonitorTarget::Pid(remote_pid.clone())),
+            Err(NodeError::OutboundQueueFull { capacity: 1, .. })
+        ));
+        assert!(core.monitor_registry.is_empty());
+
+        let _ = rx.try_recv().expect("drain fill message");
+        let monitor_ref = core
+            .monitor(from, MonitorTarget::Pid(remote_pid))
+            .expect("monitor succeeds after capacity drains");
+        assert!(core.monitor_registry.contains_key(&monitor_ref));
+        assert!(matches!(
+            rx.try_recv().expect("monitor signal queued"),
+            DistMessage::MonitorP { .. }
+        ));
+    }
+
+    #[test]
+    fn saturated_protocol_send_disconnects_peer_instead_of_dropping() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, _rx) = sender_with_capacity(1, PeerDirection::Inbound, 1);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+
+        let first_from = core.local_pid();
+        let first_to = core.local_pid();
+        core.send_protocol_to_peer(
+            &peer,
+            DistMessage::GroupLeader {
+                from: first_from,
+                to: first_to,
+            },
+        );
+        let second_from = core.local_pid();
+        let second_to = core.local_pid();
+        core.send_protocol_to_peer(
+            &peer,
+            DistMessage::GroupLeader {
+                from: second_from,
+                to: second_to,
+            },
+        );
+
+        assert!(!core.peer_senders.contains_key(&peer));
+        let event = core
+            .pending_events
+            .pop_back()
+            .expect("peer disconnect event");
+        assert!(matches!(
+            event,
+            crate::events::NodeEvent::PeerDisconnected {
+                node,
+                reason: NodeDownCause::Error(error),
+            } if node == peer
+                && matches!(
+                    error.downcast_ref::<NodeError>(),
+                    Some(NodeError::OutboundQueueFull { capacity: 1, .. })
+                )
+        ));
     }
 
     #[test]
@@ -2112,7 +2268,8 @@ mod tests {
             stashed_at: Instant::now(),
         };
 
-        core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() });
+        core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() })
+            .expect("send spawn reply");
 
         match rx.try_recv().expect("spawn reply queued") {
             DistMessage::SpawnReply {
@@ -2156,7 +2313,8 @@ mod tests {
             stashed_at: Instant::now(),
         };
 
-        core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() });
+        core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() })
+            .expect("send spawn reply");
         let _ = rx.try_recv().expect("spawn reply queued");
 
         let reason = Term::Atom(Atom::from_utf8(b"done").expect("valid atom"));

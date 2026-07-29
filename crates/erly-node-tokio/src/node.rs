@@ -58,6 +58,8 @@ pub struct Node {
     cookie: String,
     /// Net tick time threaded to `ConnectOptions`.
     net_ticktime: Duration,
+    /// Maximum number of queued outbound messages per peer.
+    outbound_queue_capacity: usize,
     /// EPMD socket address for outbound lookups.
     epmd_address: std::net::SocketAddr,
     /// Bound listener address for Mode B/C nodes.
@@ -103,6 +105,7 @@ impl Node {
             dflags,
             cookie: config.cookie,
             net_ticktime: config.net_ticktime,
+            outbound_queue_capacity: config.outbound_queue_capacity,
             epmd_address: config.epmd_address,
             listen_addr: None,
             pending_outbounds: Arc::new(StdMutex::new(std::collections::HashMap::new())),
@@ -297,9 +300,10 @@ impl Node {
 
     /// Send `message` to `target`.
     ///
-    /// Fire-and-forget for `LocalPid` / `RemotePid` / `RemoteName` (matches
-    /// OTP `!` semantics). `LocalName` returns `Err` if the name is not
-    /// registered.
+    /// Remote targets are fire-and-forget when no peer is connected (matching
+    /// OTP `!` semantics). A connected peer whose bounded outbound queue is
+    /// full returns [`NodeError::OutboundQueueFull`] so the caller can yield
+    /// and retry. `LocalName` returns `Err` if the name is not registered.
     pub async fn send(&self, target: SendTarget, message: Term) -> Result<(), NodeError> {
         self.core.lock().await.send(target, message)
     }
@@ -327,7 +331,8 @@ impl Node {
     /// `DistMessage::MonitorP` to the peer if connected and records the monitor
     /// locally. `MonitorDown` events are fired when the remote process sends
     /// `MonitorPExit` / `PayloadMonitorPExit`, or when the peer node
-    /// disconnects (reason `noconnection`).
+    /// disconnects (reason `noconnection`). Queue saturation returns
+    /// [`NodeError::OutboundQueueFull`] before local monitor state is recorded.
     ///
     /// For a local pid target, records the monitor locally; DOWN fires via
     /// [`Node::exit`] on that pid. For a local registered name, fires an
@@ -681,6 +686,7 @@ impl Node {
             peer_name.clone(),
             conn,
             PeerDirection::Outbound,
+            self.outbound_queue_capacity,
         )
         .await;
 
@@ -740,8 +746,12 @@ impl Node {
             AsyncNodeListener::NoEpmd(listener)
         };
         let listen_addr = listener.local_addr();
-        let accept_task =
-            spawn_accept_loop(listener, Arc::clone(&core), Arc::clone(&events_notify));
+        let accept_task = spawn_accept_loop(
+            listener,
+            Arc::clone(&core),
+            Arc::clone(&events_notify),
+            config.outbound_queue_capacity,
+        );
 
         Ok(Self {
             name: config.name,
@@ -749,6 +759,7 @@ impl Node {
             dflags,
             cookie: config.cookie,
             net_ticktime: config.net_ticktime,
+            outbound_queue_capacity: config.outbound_queue_capacity,
             epmd_address: config.epmd_address,
             listen_addr: Some(listen_addr),
             pending_outbounds,
@@ -767,15 +778,24 @@ impl Node {
 pub struct NodePeerHandle {
     /// The peer node name.
     pub peer_name: NodeName,
-    tx: tokio::sync::mpsc::UnboundedSender<erly_erldist::DistMessage>,
+    tx: tokio::sync::mpsc::Sender<erly_erldist::DistMessage>,
 }
 
 impl NodePeerHandle {
     /// Send a raw `DistMessage` to this peer.
     ///
-    /// Returns `Err` if the peer's drive task has exited.
+    /// Returns `Err` if the peer's drive task has exited or its bounded
+    /// outbound queue is full. Yield before retrying a full queue.
     pub fn send_raw(&self, msg: erly_erldist::DistMessage) -> Result<(), PeerConnError> {
-        self.tx.send(msg).map_err(|_| PeerConnError::closed())
+        match self.tx.try_send(msg) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                Err(PeerConnError::OutboundQueueFull {
+                    capacity: self.tx.max_capacity(),
+                })
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(PeerConnError::Closed),
+        }
     }
 
     /// Whether the peer drive task is still running.
@@ -833,6 +853,7 @@ fn spawn_accept_loop(
     mut listener: AsyncNodeListener,
     core: Arc<Mutex<NodeCore>>,
     events_notify: Arc<Notify>,
+    outbound_queue_capacity: usize,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -852,6 +873,7 @@ fn spawn_accept_loop(
                                     peer_name,
                                     conn,
                                     PeerDirection::Inbound,
+                                    outbound_queue_capacity,
                                 )
                                 .await;
                                 // PeerConnected notify is fired inside register_peer
@@ -908,8 +930,9 @@ async fn register_and_spawn_peer(
     peer_name: NodeName,
     conn: DistConnection,
     direction: PeerDirection,
-) -> tokio::sync::mpsc::UnboundedSender<erly_erldist::DistMessage> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    outbound_queue_capacity: usize,
+) -> tokio::sync::mpsc::Sender<erly_erldist::DistMessage> {
+    let (tx, rx) = tokio::sync::mpsc::channel(outbound_queue_capacity);
     let token = next_peer_token();
     let live = Arc::new(AtomicBool::new(true));
     let sender = PeerSender {
@@ -1000,6 +1023,14 @@ impl Drop for PendingOutboundGuard<'_> {
 mod tests {
     use super::*;
 
+    fn raw_message() -> erly_erldist::DistMessage {
+        let pid = Pid::new(Atom::known("peer@127.0.0.1"), 1, 0, 1);
+        erly_erldist::DistMessage::GroupLeader {
+            from: pid.clone(),
+            to: pid,
+        }
+    }
+
     #[test]
     fn handshake_error_peer_extracts_accept_refused_peer() {
         let peer = NodeName::parse("peer@127.0.0.1").expect("valid peer");
@@ -1009,5 +1040,24 @@ mod tests {
         };
 
         assert_eq!(handshake_error_peer(&error), Some(peer));
+    }
+
+    #[test]
+    fn peer_handle_reports_bounded_queue_saturation_and_recovers() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let handle = NodePeerHandle {
+            peer_name: NodeName::parse("peer@127.0.0.1").expect("valid peer"),
+            tx,
+        };
+
+        handle.send_raw(raw_message()).expect("fill queue");
+        assert!(matches!(
+            handle.send_raw(raw_message()),
+            Err(PeerConnError::OutboundQueueFull { capacity: 1 })
+        ));
+        let _ = rx.try_recv().expect("drain first message");
+        handle
+            .send_raw(raw_message())
+            .expect("send succeeds after capacity drains");
     }
 }

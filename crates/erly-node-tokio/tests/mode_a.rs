@@ -69,6 +69,19 @@ async fn node_empty_cookie_rejected() {
 }
 
 #[tokio::test]
+async fn zero_outbound_queue_capacity_is_rejected() {
+    let mut cfg = test_config("erly-test@127.0.0.1");
+    cfg.outbound_queue_capacity = 0;
+
+    match Node::new(cfg) {
+        Err(NodeError::InvalidConfig { reason }) => {
+            assert!(reason.contains("outbound_queue_capacity"));
+        }
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn unrepresentable_spawn_defer_timeout_is_rejected() {
     let mut cfg = test_config("erly-test@127.0.0.1");
     cfg.spawn_defer_timeout = Some(Duration::MAX);

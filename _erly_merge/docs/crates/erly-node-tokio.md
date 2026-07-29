@@ -33,6 +33,8 @@ loop.
   binds a listener and accepts inbound peers without EPMD.
 - `NodeConfig::default()` supplies structural defaults only; callers must set
   `cookie` explicitly before constructing a node.
+- `NodeConfig::outbound_queue_capacity: usize` bounds each connected peer's
+  pending distribution messages. The default is 64; zero is invalid.
 - `NodeConfig::spawn_defer_timeout: Option<Duration>` bounds retained inbound
   spawn-request reply state when configured. Stale requests are refused with
   `system_limit`; `None` preserves OTP's unanswered-request behavior.
@@ -107,8 +109,10 @@ loop.
   mailbox, so there are no `NodeUp` / `NodeDown` arms.
 - `Node::monitor(from, target)`: allocates ref, sends `MonitorP`
   to the remote peer for a remote pid target, and records in the
-  monitor registry. Name targets resolve locally; an unresolvable
-  name fires an immediate `noproc` DOWN.
+  monitor registry. A saturated remote queue returns
+  `NodeError::OutboundQueueFull` before monitor state is recorded.
+  Name targets resolve locally; an unresolvable name fires an immediate
+  `noproc` DOWN.
 - `Node::take_pending_events()` -- drain caller-facing lifecycle
   events (`PeerConnected`, `PeerDisconnected`,
   `InboundHandshakeFailed`).
@@ -147,7 +151,8 @@ loop.
   preserves the default "`normal` is silently ignored for non-trapping
   receivers" semantics. Returns `PidNotLocal` for a non-local pid.
 - `NodePeerHandle` -- handle to a connected peer; `send_raw()`,
-  `is_connected()`.
+  `is_connected()`. `send_raw()` returns `PeerConnError::OutboundQueueFull`
+  when the per-peer queue has no capacity.
 - `AsyncMailbox` -- per-pid async receive handle; `recv().await`,
   `try_recv()`.
 - `NodeConfig`, `NodeMode`, `NodeError`, `NodeEvent`, `NodeDownCause`,
@@ -261,8 +266,18 @@ Each peer has a dedicated tokio task running `run_peer_task`. The
 task owns the `DistConnection` (the live `AsyncAdapter` impl) and
 `tokio::select!`s between:
 
-1. The outbound MPSC channel (`cmd_rx`): messages enqueued by
-   `NodeCore::send_to_peer_tx`.
+1. The bounded outbound MPSC channel (`cmd_rx`): messages enqueued by
+   `NodeCore::send_to_peer_tx`. `NodeConfig::outbound_queue_capacity`
+   configures the per-peer message limit. Because `NodeSubstrate` operations
+   are synchronous and non-blocking, they use `try_send`: a connected full
+   queue returns `NodeError::OutboundQueueFull`, while an absent peer retains
+   the existing fire-and-forget drop behavior. Callers yield and retry after
+   saturation. This is the non-blocking substrate equivalent of OTP's
+   distribution busy limit: `dist.c::erts_dsig_send` suspends ordinary BEAM
+   senders while a distribution queue is busy, and OTP's process reference
+   manual requires fully asynchronous senders to supply their own flow control.
+   Protocol-generated control traffic has no retrying caller, so saturation
+   disconnects the peer explicitly instead of silently dropping the signal.
 2. `adapter.poll().await`: inbound events from the peer.
 
 On `DistEvent::Closed` or adapter error, the task calls
@@ -394,8 +409,9 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   covered by `mode_b_routes_altact_sig_send_message_to_local_pid`
   and `mode_b_routes_altact_sig_send_exit_to_local_pid`.
 - `NodeError` variants reachable from the public API exercised:
-  `InvalidConfig` (creation=0, empty cookie, and an unrepresentable
-  spawn-defer timeout), `AlreadySubscribed`,
+  `InvalidConfig` (creation=0, empty cookie, zero outbound queue capacity,
+  and an unrepresentable spawn-defer timeout), `OutboundQueueFull`,
+  `AlreadySubscribed`,
   `NameAlreadyRegistered` / `NameNotRegistered`,
   `PidNotLocal`, `ProcessNotAlive`, `PidAlreadyRegistered`
   all covered in `mode_a.rs`; `InvalidReplyPeerNode` is covered
@@ -456,13 +472,16 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   Outbound peer tasks check a per-connection atomic liveness flag
   before writing; they do not reacquire this mutex for every message.
 - **Warm path -- per-peer task.** Each peer drive task parks in
-  `tokio::select!` between the outbound MPSC channel,
+  `tokio::select!` between the bounded outbound MPSC channel,
   `AsyncAdapter::poll().await`, and the optional spawn-defer sweep
   timer. With the default `spawn_defer_timeout = None`, the timer
   branch is disabled. When configured, tasks wake at `timeout / 4`,
   but a shared deadline permits only one pending-map scan per
   interval. Idle CPU is otherwise proportional to tick rate only;
-  the scheduler parks the task between ticks.
+  the scheduler parks the task between ticks. At most
+  `outbound_queue_capacity` pending `DistMessage` values are retained ahead
+  of each adapter send; the default bound is 64 per peer. The adapter
+  separately enforces its encoded-byte write-buffer limit.
   Target: idle CPU near zero (matching the blocking pool's
   stewardship-level Pi-class constraint, per
   `docs/stewardship/performance-bar.md`).
@@ -501,11 +520,13 @@ tokio.
 ## Test strategy
 
 - **Unit tests.** `mode_a.rs`: `NodeConfig` validation
-  (creation=0 -> `InvalidConfig`); identity allocation
+  (creation=0 and outbound queue capacity=0 -> `InvalidConfig`);
+  identity allocation
   (monotonic Pid + Reference); peer registry add / remove;
   name registry insert / collision / unregister / whereis;
   mailbox enqueue / drain; `spawn_local` / `spawn_local_named`
-  atomic allocation; outbound-capture enable / drain; stale and
+  atomic allocation; outbound-capture enable / drain; bounded outbound queue
+  saturation, recovery, and monitor-state rollback; stale and
   fresh deferred-spawn request sweeps; exit semantics (`trap_exit`,
   `kill`, `normal` filter).
 - **Mock-driven / inter-node tests (no OTP).** `mode_bc.rs`:

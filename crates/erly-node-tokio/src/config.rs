@@ -27,6 +27,12 @@ pub struct NodeConfig {
     /// Net tick time: the inactivity period after which a peer is considered
     /// dead. Default: 60 s (matching OTP's `net_ticktime` default).
     pub net_ticktime: Duration,
+    /// Maximum number of outbound distribution messages queued per peer.
+    ///
+    /// The default is 64. A full queue makes non-blocking node operations
+    /// return [`NodeError::OutboundQueueFull`](crate::NodeError::OutboundQueueFull)
+    /// so the caller can yield and retry without unbounded memory growth.
+    pub outbound_queue_capacity: usize,
     /// Auto-refuse stale inbound `SPAWN_REQUEST`s after this duration.
     ///
     /// `None` (the default) preserves OTP's unanswered-request behavior. With
@@ -49,6 +55,11 @@ impl NodeConfig {
         if self.cookie.is_empty() {
             return Err(NodeError::InvalidConfig {
                 reason: "cookie must be explicitly configured".to_string(),
+            });
+        }
+        if self.outbound_queue_capacity == 0 {
+            return Err(NodeError::InvalidConfig {
+                reason: "outbound_queue_capacity must be greater than zero".to_string(),
             });
         }
         if let Some(timeout) = self.spawn_defer_timeout
@@ -78,6 +89,7 @@ impl Default for NodeConfig {
             epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
             mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
             net_ticktime: Duration::from_secs(60),
+            outbound_queue_capacity: 64,
             spawn_defer_timeout: None,
         }
     }

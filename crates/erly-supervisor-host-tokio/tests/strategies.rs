@@ -43,6 +43,7 @@ fn test_node_config() -> NodeConfig {
         epmd_address: "127.0.0.1:4369".parse::<SocketAddr>().expect("valid addr"),
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: Duration::from_secs(60),
+        outbound_queue_capacity: 64,
         spawn_defer_timeout: None,
     }
 }

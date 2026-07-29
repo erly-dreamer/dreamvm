@@ -2,7 +2,7 @@
 //!
 //! [`PeerTask`] owns the [`erly_erldist_tokio::DistConnection`] for one peer
 //! and drives it in a tokio task. Inbound events are routed into `NodeCore`
-//! (under the mutex) while outbound messages arrive via an unbounded MPSC
+//! (under the mutex) while outbound messages arrive via a bounded MPSC
 //! channel whose sender is held by `NodeCore::peer_senders`.
 //!
 //! Task lifecycle:
@@ -27,26 +27,18 @@ use crate::gen_call::GenCallEnvelope;
 use crate::mailbox::MailboxEvent;
 
 /// Error type for peer connections.
-#[derive(Debug)]
-pub struct PeerConnError {
-    message: &'static str,
+#[derive(Debug, thiserror::Error)]
+pub enum PeerConnError {
+    /// The peer drive task has exited.
+    #[error("peer drive task closed")]
+    Closed,
+    /// The peer's bounded outbound queue has no remaining capacity.
+    #[error("peer outbound queue is full (capacity {capacity})")]
+    OutboundQueueFull {
+        /// Configured message capacity of the peer queue.
+        capacity: usize,
+    },
 }
-
-impl PeerConnError {
-    pub(crate) fn closed() -> Self {
-        Self {
-            message: "peer drive task closed",
-        }
-    }
-}
-
-impl std::fmt::Display for PeerConnError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "peer connection error: {}", self.message)
-    }
-}
-
-impl std::error::Error for PeerConnError {}
 
 /// Run the per-peer drive loop.
 ///
@@ -58,7 +50,7 @@ pub(crate) async fn run_peer_task<A>(
     peer_token: u64,
     live: Arc<AtomicBool>,
     mut adapter: A,
-    mut cmd_rx: mpsc::UnboundedReceiver<DistMessage>,
+    mut cmd_rx: mpsc::Receiver<DistMessage>,
     core: Weak<Mutex<NodeCore>>,
 ) where
     A: AsyncAdapter + Send + 'static,
@@ -379,14 +371,13 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         // Op 35: UNLINK_ID -- remove the link and send the ack.
         // Mirrors blocking node.rs:1971-1982.
         DistMessage::UnlinkId { id, from, to } => {
-            if let Some(tx) = core.remove_inbound_link_for_unlink_id(&from, &to, peer_name) {
-                let ack = DistMessage::UnlinkIdAck {
-                    id,
-                    from: to,
-                    to: from,
-                };
-                let _ = tx.send(ack);
-            }
+            core.remove_inbound_link_for_unlink_id(&from, &to);
+            let ack = DistMessage::UnlinkIdAck {
+                id,
+                from: to,
+                to: from,
+            };
+            core.send_protocol_to_peer(peer_name, ack);
         }
         // Op 36: UNLINK_ID_ACK -- ack received; link already removed on our side
         // when we sent UnlinkId. Nothing more to do.

@@ -87,6 +87,18 @@ pub enum NodeError {
         node: NodeName,
     },
 
+    /// The bounded outbound queue for a connected peer is full.
+    ///
+    /// `NodeSubstrate` operations cannot wait, so callers should yield until
+    /// the peer drive task drains capacity and then retry the operation.
+    #[error("outbound queue for {node} is full (capacity {capacity})")]
+    OutboundQueueFull {
+        /// The congested peer.
+        node: NodeName,
+        /// Configured message capacity of the peer queue.
+        capacity: usize,
+    },
+
     /// A reply envelope carried a pid whose node atom is not a valid node name.
     #[error("invalid reply peer node atom {node_atom:?} in pid {pid:?}")]
     InvalidReplyPeerNode {

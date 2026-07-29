@@ -26,6 +26,7 @@ pub use erly_node_substrate::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 /// [`NodeEvent::SpawnRequest`](crate::NodeEvent::SpawnRequest). It carries the
 /// fields `send_spawn_reply` needs to dispatch the `SPAWN_REPLY` to the
 /// requesting peer.
+#[derive(Clone)]
 pub(crate) struct SpawnRequestHandle {
     /// The peer node to dispatch the SPAWN_REPLY to.
     pub(crate) peer: NodeName,
