@@ -42,10 +42,11 @@ pub struct ReleaseLayout {
     pub release_root: PathBuf,
     /// The active release version string (read from `releases/start_erl.data`).
     pub release_vsn: String,
-    /// Release name read from `releases/<release_vsn>/start.rel`.
+    /// Release name read from the matching `.rel` file under
+    /// `releases/<release_vsn>/`.
     ///
-    /// Older or hand-written layouts without a readable `.rel` file fall back
-    /// to the release root directory name.
+    /// Layouts without one readable `.rel` file matching the active release
+    /// version fall back to the release root directory name.
     pub release_name: String,
     /// `releases/<release_vsn>/sys.config`
     pub sys_config: PathBuf,
@@ -110,15 +111,11 @@ pub fn discover_release_layout(root: &Path) -> Option<ReleaseLayout> {
     let sys_config = vsn_dir.join("sys.config");
     let vm_args = vsn_dir.join("vm.args");
     let boot = vsn_dir.join("start.boot");
-    let release_name = std::fs::read(vsn_dir.join("start.rel"))
-        .ok()
-        .and_then(|bytes| erly_release::from_rel_source_bytes(&bytes).ok())
-        .map(|spec| spec.name)
-        .or_else(|| {
-            root.file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-        })?;
+    let release_name = release_name_from_version_dir(&vsn_dir, &release_vsn).or_else(|| {
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    })?;
 
     if !sys_config.is_file() {
         tracing::debug!(
@@ -143,6 +140,32 @@ pub fn discover_release_layout(root: &Path) -> Option<ReleaseLayout> {
         vm_args,
         boot,
     })
+}
+
+fn release_name_from_version_dir(vsn_dir: &Path, release_vsn: &str) -> Option<String> {
+    let mut rel_paths = std::fs::read_dir(vsn_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("rel"))
+        .collect::<Vec<_>>();
+    rel_paths.sort();
+
+    let mut matching_names = rel_paths.into_iter().filter_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        let spec = erly_release::from_rel_source_bytes(&bytes).ok()?;
+        (spec.vsn == release_vsn).then_some(spec.name)
+    });
+    let release_name = matching_names.next()?;
+    if matching_names.next().is_some() {
+        tracing::debug!(
+            path = %vsn_dir.display(),
+            release_vsn,
+            "release auto-discovery: multiple .rel files match the active release version"
+        );
+        return None;
+    }
+    Some(release_name)
 }
 
 /// Walk upward from `start` looking for a directory that looks like an OTP
@@ -203,6 +226,7 @@ mod tests {
     //         sys.config
     //         vm.args
     //         start.boot       (optional -- created when `with_boot` is true)
+    //         myapp.rel
     fn make_release_tree(
         base: &std::path::Path,
         erts_vsn: &str,
@@ -221,7 +245,7 @@ mod tests {
         fs::write(vsn_dir.join("sys.config"), b"[{myapp, [{port, 8080}]}].").unwrap();
         fs::write(vsn_dir.join("vm.args"), b"-name myapp@127.0.0.1\n").unwrap();
         fs::write(
-            vsn_dir.join("start.rel"),
+            vsn_dir.join("myapp.rel"),
             format!(
                 "{{release, {{\"myapp\", \"{release_vsn}\"}}, {{erts, \"{erts_vsn}\"}}, \
                  [{{kernel, \"1.0\"}}, {{stdlib, \"1.0\"}}]}}."
@@ -246,6 +270,22 @@ mod tests {
         assert_eq!(layout.vm_args, root.join("releases/1.0.0/vm.args"));
         assert_eq!(layout.boot, root.join("releases/1.0.0/start.boot"));
         assert_eq!(layout.release_root, root);
+    }
+
+    #[test]
+    fn discover_uses_the_rel_file_matching_the_active_version() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        make_release_tree(root, "15.0", "1.0.0", false);
+        fs::write(
+            root.join("releases/1.0.0/aaa.rel"),
+            b"{release, {\"stale\", \"0.9.0\"}, {erts, \"15.0\"}, \
+              [{kernel, \"1.0\"}, {stdlib, \"1.0\"}]}.",
+        )
+        .unwrap();
+
+        let layout = discover_release_layout(root).expect("should discover layout");
+        assert_eq!(layout.release_name, "myapp");
     }
 
     #[test]
