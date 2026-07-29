@@ -9,7 +9,8 @@
 mod gen_certs;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -161,6 +162,50 @@ impl ClientCertVerifier for AcceptAllClientVerifier {
     }
 }
 
+fn mutual_auth_tls_config(certs: &TestCerts) -> TlsConfig {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+    TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(root_store),
+            client_cert_chain: vec![CertificateDer::from(certs.client_cert_der.clone())],
+            client_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                certs.client_key_der.clone(),
+            )),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    }
+}
+
+fn mutual_auth_server_config(
+    certs: &TestCerts,
+    client_cert_verifier: Arc<dyn ClientCertVerifier>,
+) -> TlsServerConfig {
+    let mut client_cert_store = rustls::RootCertStore::empty();
+    client_cert_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert to client trust store");
+    TlsServerConfig {
+        mode: TlsServerMode::MutualAuth {
+            client_cert_store: Arc::new(client_cert_store),
+            client_cert_verifier,
+        },
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certs.server_key_der.clone(),
+        )),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    }
+}
+
 fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
     TlsAcceptOptions {
         epmd_address: SocketAddr::from(([127, 0, 0, 1], 4369)),
@@ -282,6 +327,156 @@ async fn connect_and_accept(
     let server_conn = server_handle.await.expect("server task panicked");
 
     (client_conn, server_conn)
+}
+
+struct NodePinnedClientVerifier {
+    certificate_node: NodeName,
+    expected_leaf: Vec<u8>,
+    calls: Arc<AtomicUsize>,
+    observed_node: Arc<Mutex<Option<NodeName>>>,
+}
+
+impl ClientCertVerifier for NodePinnedClientVerifier {
+    fn verify(
+        &self,
+        peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if peer_cert.as_ref() != self.expected_leaf {
+            return Err(VerifyError::new("unexpected client certificate"));
+        }
+
+        let peer_node =
+            peer_node.ok_or_else(|| VerifyError::new("distribution peer node was not supplied"))?;
+        *self.observed_node.lock().expect("observed-node lock") = Some(peer_node.clone());
+        if peer_node == &self.certificate_node {
+            Ok(())
+        } else {
+            Err(VerifyError::new(format!(
+                "client certificate is valid for {}, not claimed node {}",
+                self.certificate_node, peer_node
+            )))
+        }
+    }
+}
+
+struct PanicClientVerifier;
+
+impl ClientCertVerifier for PanicClientVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError> {
+        panic!("client verifier test panic")
+    }
+}
+
+async fn connect_mutual_auth_client(
+    addr: SocketAddr,
+    local_node: &str,
+    certs: &TestCerts,
+) -> Result<erly_erldist_tls_tokio::TlsDistConnection, TlsDistTokioError> {
+    let local_id = local_identity(local_node);
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let options = erly_erldist_tls_tokio::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: mutual_auth_tls_config(certs),
+        alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
+        dynamic_name_admission: None,
+    };
+    connect_at(addr, &local_id, &peer, COOKIE, &options).await
+}
+
+#[tokio::test]
+async fn mutual_auth_rejects_ca_valid_certificate_for_wrong_claimed_node() {
+    let certs = Arc::new(generate_test_certs());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed_node = Arc::new(Mutex::new(None));
+    let certificate_node = NodeName::parse("client@127.0.0.1").expect("valid node name");
+    let verifier: Arc<dyn ClientCertVerifier> = Arc::new(NodePinnedClientVerifier {
+        certificate_node,
+        expected_leaf: certs.client_cert_der.clone(),
+        calls: Arc::clone(&calls),
+        observed_node: Arc::clone(&observed_node),
+    });
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let server_certs = Arc::clone(&certs);
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, move |_addr| {
+        accept_opts(mutual_auth_server_config(
+            &server_certs,
+            Arc::clone(&verifier),
+        ))
+    })
+    .await;
+    let server_handle = tokio::spawn(async move { listener.accept().await });
+
+    // The client certificate chains to the configured CA, but its policy
+    // identity is client@127.0.0.1 while the dist handshake claims impostor.
+    // The client may observe the final handshake ack before the acceptor
+    // closes; the acceptor result is the security boundary asserted here.
+    let _ = connect_mutual_auth_client(addr, "impostor@127.0.0.1", &certs).await;
+    let server_result = server_handle.await.expect("server task panicked");
+
+    match server_result {
+        Err(TlsDistTokioError::TlsCertVerification(source)) => {
+            assert!(
+                source
+                    .reason
+                    .contains("not claimed node impostor@127.0.0.1"),
+                "typed rejection should retain the node mismatch: {source}"
+            );
+        }
+        other => panic!("expected node-pin TlsCertVerification, got {other:?}"),
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "client verifier must run exactly once"
+    );
+    assert_eq!(
+        *observed_node.lock().expect("observed-node lock"),
+        Some(NodeName::parse("impostor@127.0.0.1").expect("valid node name")),
+        "the hook must receive the final name claimed in the dist handshake"
+    );
+}
+
+#[tokio::test]
+async fn post_handshake_client_verifier_panic_is_contained() {
+    let certs = Arc::new(generate_test_certs());
+    let verifier: Arc<dyn ClientCertVerifier> = Arc::new(PanicClientVerifier);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let server_certs = Arc::clone(&certs);
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, move |_addr| {
+        accept_opts(mutual_auth_server_config(
+            &server_certs,
+            Arc::clone(&verifier),
+        ))
+    })
+    .await;
+    let server_handle = tokio::spawn(async move { listener.accept().await });
+
+    let _ = connect_mutual_auth_client(addr, "client@127.0.0.1", &certs).await;
+    let server_result = server_handle.await.expect("server task panicked");
+
+    match server_result {
+        Err(TlsDistTokioError::TlsCertVerification(source)) => assert_eq!(
+            source.reason, "verifier panicked: client verifier test panic",
+            "panic payload should be contained in the typed verifier error"
+        ),
+        other => panic!("expected contained verifier panic, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

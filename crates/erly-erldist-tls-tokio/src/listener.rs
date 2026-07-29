@@ -19,7 +19,9 @@ use erly_erldist_blocking::{
     SharedIfaceProvider, check_ip_for_peer_with_provider, system_iface_provider,
 };
 
-use crate::config::{DynamicNameAssigner, TlsServerConfig, build_server_config};
+use crate::config::{
+    ClientCertVerifier, DynamicNameAssigner, TlsServerConfig, TlsServerMode, build_server_config,
+};
 use crate::connection::TlsDistConnection;
 use crate::error::TlsDistTokioError;
 use crate::handshake::{accept_opts_as_connect_opts, run_acceptor_dist_handshake};
@@ -271,6 +273,7 @@ impl TlsDistListener {
             self.options.handshake_timeout,
             &connect_opts,
             self.options.dynamic_name_assigner.as_ref(),
+            client_cert_verifier(&self.options.tls),
         )
         .await
     }
@@ -392,6 +395,7 @@ impl TlsDistListenerNoEpmd {
             self.options.handshake_timeout,
             &connect_opts,
             self.options.dynamic_name_assigner.as_ref(),
+            client_cert_verifier(&self.options.tls),
         )
         .await
     }
@@ -547,5 +551,15 @@ fn clone_tls_server_config(tls: &TlsServerConfig) -> TlsServerConfig {
         server_private_key: tls.server_private_key.clone_key(),
         allowed_versions: tls.allowed_versions.clone(),
         ocsp_response: tls.ocsp_response.clone(),
+    }
+}
+
+fn client_cert_verifier(tls: &TlsServerConfig) -> Option<&dyn ClientCertVerifier> {
+    match &tls.mode {
+        TlsServerMode::MutualAuth {
+            client_cert_verifier,
+            ..
+        } => Some(client_cert_verifier.as_ref()),
+        TlsServerMode::ServerAuth | TlsServerMode::Insecure => None,
     }
 }

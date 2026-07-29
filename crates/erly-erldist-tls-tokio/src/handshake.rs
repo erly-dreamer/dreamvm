@@ -28,7 +28,10 @@ use erly_erldist::{
 };
 use erly_symbols::NodeName;
 
-use crate::config::{AliveResolution, DynamicNameAssigner, TlsConnectOptions, build_client_config};
+use crate::config::{
+    AliveResolution, ClientCertVerifier, DynamicNameAssigner, TlsConnectOptions,
+    build_client_config,
+};
 use crate::connection::{TlsDistConnection, TlsDistState, flush_tls_write_buf};
 use crate::error::TlsDistTokioError;
 use crate::verifier::try_extract_verify_error;
@@ -396,6 +399,7 @@ pub(crate) async fn run_acceptor_dist_handshake<S>(
     hs_timeout: std::time::Duration,
     options: &TlsConnectOptions,
     dynamic_name_assigner: Option<&DynamicNameAssigner>,
+    client_cert_verifier: Option<&dyn ClientCertVerifier>,
 ) -> Result<TlsDistConnection<S>, TlsDistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -595,6 +599,26 @@ where
         }
     };
 
+    if let Some(verifier) = client_cert_verifier {
+        let certificates = peer_certificates(&stream).ok_or_else(|| {
+            TlsDistTokioError::TlsCertVerification(crate::config::VerifyError::new(
+                "mutual TLS completed without a retained client certificate",
+            ))
+        })?;
+        let (peer_cert, intermediates) = certificates.split_first().ok_or_else(|| {
+            TlsDistTokioError::TlsCertVerification(crate::config::VerifyError::new(
+                "mutual TLS retained an empty client certificate chain",
+            ))
+        })?;
+        crate::verifier::call_client_hook_catching_panic(
+            verifier,
+            peer_cert,
+            intermediates,
+            &peer_info.name,
+        )
+        .map_err(TlsDistTokioError::TlsCertVerification)?;
+    }
+
     let (connection, remainder) = handshake
         .into_connection_with_remainder()
         .expect("HandshakeComplete was observed in loop");
@@ -611,6 +635,15 @@ where
         local.creation(),
         remainder,
     )
+}
+
+fn peer_certificates<S>(
+    stream: &TlsStream<S>,
+) -> Option<&[rustls::pki_types::CertificateDer<'static>]> {
+    match stream {
+        TlsStream::Client(stream) => stream.get_ref().1.peer_certificates(),
+        TlsStream::Server(stream) => stream.get_ref().1.peer_certificates(),
+    }
 }
 
 // ---------------------------------------------------------------------------

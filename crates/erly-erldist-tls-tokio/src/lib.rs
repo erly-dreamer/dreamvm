@@ -79,6 +79,14 @@
 //!   The `tls_config_*_from_pem_files` helpers build a config from PEM
 //!   material on disk.
 //!
+//! In acceptor-side mutual-auth mode, rustls first validates the client's
+//! certificate chain during TLS. The required [`ClientCertVerifier`] hook is
+//! then called once the encrypted distribution handshake has established the
+//! peer's final [`erly_symbols::NodeName`], allowing policy to bind a CA-valid
+//! certificate to the node identity it claims. A verifier rejection or panic
+//! closes the connection and surfaces as
+//! [`TlsDistTokioError::TlsCertVerification`].
+//!
 //! ## Related crates
 //!
 //! - [`erly_erldist`] - the sans-io handshake and connection state machines

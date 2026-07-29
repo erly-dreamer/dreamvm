@@ -15,13 +15,14 @@ covers the OTP `inet_tls_dist` shape, TLS over TCP. A non-TCP
 base stream (an in-memory duplex pipe for tests, a fault-
 injecting or recording wrapper) is interchangeable as `S`,
 driven by the same I/O machinery. Mirrors `erly-erldist-tls-
-blocking` in handshake, verifier, and config shape; differs
-only in the I/O driver.
+blocking` in handshake and config shape; differs in the I/O
+driver and in when the acceptor's client-certificate policy hook
+runs. The tokio adapter defers that hook until the distribution
+handshake supplies the final peer node name.
 
 Sibling of `erly-erldist-tls-blocking`. Both implement
 adapters over the same sans-io `erly-erldist` codec plus
-the same TLS handshake semantics; they differ only in the
-async vs sync I/O.
+the same sans-io distribution codec and rustls chain validation.
 
 ## Scope
 
@@ -291,6 +292,12 @@ pub enum TlsDistTokioError {
   + injectable `iface_provider` for test isolation. Mirrors
   OTP's `check_ip/2` in `inet_tcp_dist.erl:559-589`.
 - mTLS via `TlsClientMode::MutualAuth` / `TlsServerMode::MutualAuth`.
+- Acceptor-side mTLS performs two distinct checks: rustls validates the
+  client chain during TLS, then the required `ClientCertVerifier` hook runs
+  once after the distribution handshake with `Some(&peer_node)`. This lets
+  callers reject a certificate that chains to the correct CA but is not
+  authorized for the node name it claimed. Hook errors and panics surface as
+  `TlsCertVerification`, and the connection is not returned by `accept`.
 - Listener accepts inbound TLS connections.
 - `bind` adopts the EPMD-assigned creation into the local identity (TLS
   analogue of the plaintext `erly-erldist-tokio::bind`), so accepted
@@ -436,7 +443,11 @@ caller's policy (configured via `TlsConfig` / `TlsServerConfig`):
 client-cert requirement; `Insecure` skips cert verification and is
 suitable for test fixtures only. The optional `additional_verifier`
 hook (post-chain callback) lets callers enforce CN/SAN matching or
-fingerprint pinning. Cookie digest mismatch surfaces as `AuthFailed`.
+fingerprint pinning on the initiator side. On the acceptor side,
+`client_cert_verifier` is required: WebPKI chain validation runs during TLS,
+then the hook receives the retained leaf/intermediate chain and final peer
+node after the distribution handshake. Cookie digest mismatch surfaces as
+`AuthFailed`.
 A TLS handshake I/O error (including TLS alert, peer cert failure, or
 timeout) surfaces as `TlsHandshakeIo` or `TlsCertVerification`.
 Handshake races (simultaneous connect) are handled per `alive_resolution`
@@ -447,7 +458,8 @@ policy. Decode errors surface typed; format boundary errors do not panic.
 - Differential vs `erly-erldist-tls-blocking` (sibling-equivalence).
 - Real-OTP integration with TLS handshake.
 - `check_ip` rejection via injected `IfaceProvider`.
-- mTLS configuration test.
+- mTLS configuration plus CA-valid/wrong-node rejection and verifier-panic
+  containment tests.
 - health_check non-consuming liveness test.
 
 ## Performance budget

@@ -118,13 +118,22 @@ pub trait ServerCertVerifier: Send + Sync {
 
 /// Additional client cert verification hook for the acceptor side.
 ///
-/// Invoked after rustls's built-in X.509 chain validation passes.
+/// Invoked after rustls's built-in X.509 chain validation and the
+/// distribution handshake both pass. Deferring the hook until then lets it
+/// bind the authenticated certificate to the node name from the peer's
+/// `send_name` frame.
+///
+/// An `Err` return or a `panic!` inside the implementation both surface as
+/// [`TlsDistTokioError::TlsCertVerification`](crate::TlsDistTokioError::TlsCertVerification);
+/// the connection is dropped before it is returned from
+/// [`TlsDistListener::accept`](crate::TlsDistListener::accept).
 pub trait ClientCertVerifier: Send + Sync {
     /// Verify the client's leaf certificate and intermediate chain.
     ///
-    /// `peer_node` is always `None` in v0.1: the node name lives in the
-    /// dist-handshake `send_name` frame, which arrives only after TLS
-    /// completes.
+    /// `peer_node` is `Some` on the acceptor path and contains the final peer
+    /// identity established by the distribution handshake. The optional form
+    /// is retained so the trait has the same shape as the blocking TLS
+    /// adapter.
     fn verify(
         &self,
         peer_cert: &CertificateDer<'_>,
@@ -618,7 +627,7 @@ pub(crate) fn build_server_config(
         }
         TlsServerMode::MutualAuth {
             client_cert_store,
-            client_cert_verifier,
+            client_cert_verifier: _,
         } => {
             let chain_verifier = rustls::server::WebPkiClientVerifier::builder(client_cert_store)
                 .build()
@@ -628,14 +637,8 @@ pub(crate) fn build_server_config(
                     })
                 })?;
 
-            let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
-                Arc::new(crate::verifier::CatchUnwindClientVerifier {
-                    chain: chain_verifier,
-                    extra: client_cert_verifier,
-                });
-
             let builder = ServerConfig::builder_with_protocol_versions(&versions)
-                .with_client_cert_verifier(client_verifier);
+                .with_client_cert_verifier(chain_verifier);
 
             if let Some(ocsp) = tls.ocsp_response {
                 builder

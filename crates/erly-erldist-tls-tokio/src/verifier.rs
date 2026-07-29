@@ -1,9 +1,9 @@
 //! rustls verifier shims for `erly-erldist-tls-tokio`.
 //!
-//! Mirrors `erly-erldist-tls-blocking::verifier` exactly. The same shim
-//! types work for both the blocking and tokio adapters; they are duplicated
-//! (not shared) because each crate carries its own `VerifyError` and its own
-//! caller verifier traits to keep the dep tree clean.
+//! The server-certificate and insecure-mode shims mirror
+//! `erly-erldist-tls-blocking::verifier`. Acceptor-side client chain
+//! validation stays inside rustls, while the consumer hook is called after
+//! the distribution handshake so it can inspect the final peer node name.
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
@@ -66,29 +66,23 @@ fn call_server_hook_catching_panic(
     }
 }
 
-fn call_client_hook_catching_panic(
-    hook: &Arc<dyn ConsumerClientVerifier>,
-    cert_bytes: Vec<u8>,
-    intermediates_bytes: Vec<Vec<u8>>,
-) -> Result<(), Error> {
+pub(crate) fn call_client_hook_catching_panic(
+    hook: &dyn ConsumerClientVerifier,
+    peer_cert: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    peer_node: &NodeName,
+) -> Result<(), VerifyError> {
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let cert = CertificateDer::from(cert_bytes);
-        let ints: Vec<CertificateDer<'_>> = intermediates_bytes
-            .iter()
-            .map(|b| CertificateDer::from(b.as_slice()))
-            .collect();
-        hook.verify(&cert, &ints, None)
+        hook.verify(peer_cert, intermediates, Some(peer_node))
     }));
     match result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(verify_err_to_rustls(e)),
+        Ok(Err(e)) => Err(e),
         Err(payload) => {
             let msg = payload_to_string(payload.as_ref());
             // A panic payload is arbitrary `Any`, not a typed `Error`, so
             // there is no typed source to preserve here -- render it.
-            Err(verify_err_to_rustls(VerifyError::new(format!(
-                "verifier panicked: {msg}"
-            ))))
+            Err(VerifyError::new(format!("verifier panicked: {msg}")))
         }
     }
 }
@@ -201,69 +195,6 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CatchUnwindClientVerifier
-// ---------------------------------------------------------------------------
-
-/// rustls `ClientCertVerifier` shim: chain validation first, then caller
-/// hook under catch_unwind.
-pub(crate) struct CatchUnwindClientVerifier {
-    pub(crate) chain: Arc<dyn ClientCertVerifier>,
-    pub(crate) extra: Arc<dyn ConsumerClientVerifier>,
-}
-
-impl fmt::Debug for CatchUnwindClientVerifier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CatchUnwindClientVerifier")
-            .finish_non_exhaustive()
-    }
-}
-
-impl ClientCertVerifier for CatchUnwindClientVerifier {
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        self.chain.root_hint_subjects()
-    }
-
-    fn verify_client_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
-    ) -> Result<ClientCertVerified, Error> {
-        self.chain
-            .verify_client_cert(end_entity, intermediates, now)?;
-
-        let cert_bytes = end_entity.to_vec();
-        let intermediates_bytes: Vec<Vec<u8>> = intermediates.iter().map(|c| c.to_vec()).collect();
-
-        call_client_hook_catching_panic(&self.extra, cert_bytes, intermediates_bytes)?;
-
-        Ok(ClientCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        self.chain.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        self.chain.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.chain.supported_verify_schemes()
     }
 }
 
