@@ -162,7 +162,7 @@ impl CliOverrides {
 /// | `+Bd`   | `break_mode`           | (none)                   |
 /// | `+Bi`   | `break_mode`           | (none)                   |
 /// | `+Bc`   | `break_mode`           | (none)                   |
-/// | `+W`    | `warning_map`          | `w`, `e`, or `i`         |
+/// | `+W` / `+WVALUE` | `warning_map` | `w`, `e`, or `i` |
 /// | `+K`    | `kernel_poll`          | `true` or `false`        |
 /// | `+stbt` / `+stbtX` | `scheduler_bind_type`  | bind-type string         |
 /// | `+sbt` / `+sbtX`   | `scheduler_bind_type`  | bind-type string         |
@@ -243,6 +243,18 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
                     flags.filename_encoding = Some(enc);
                     flags.filename_warning_mode = mode;
                 }
+                None => unknown.push(flag.name.clone()),
+            }
+            continue;
+        }
+
+        if let Some(value) = flag
+            .name
+            .strip_prefix("+W")
+            .filter(|value| !value.is_empty())
+        {
+            match parse_warning_map(value) {
+                Some(warning_map) => flags.warning_map = Some(warning_map),
                 None => unknown.push(flag.name.clone()),
             }
             continue;
@@ -407,10 +419,8 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             "+Bd" => flags.break_mode = Some(BreakMode::Default),
             "+Bi" => flags.break_mode = Some(BreakMode::Ignore),
             "+Bc" => flags.break_mode = Some(BreakMode::Cooperative),
-            "+W" => match flag.args.first().map(String::as_str) {
-                Some("w") => flags.warning_map = Some(WarningMap::Warning),
-                Some("e") => flags.warning_map = Some(WarningMap::Error),
-                Some("i") => flags.warning_map = Some(WarningMap::Info),
+            "+W" => match flag.args.first().and_then(|value| parse_warning_map(value)) {
+                Some(warning_map) => flags.warning_map = Some(warning_map),
                 _ => unknown.push(flag.name.clone()),
             },
             "+K" => match flag.args.first().map(String::as_str) {
@@ -446,6 +456,15 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
     }
 
     (flags, unknown, invalid)
+}
+
+fn parse_warning_map(value: &str) -> Option<WarningMap> {
+    match value {
+        "w" => Some(WarningMap::Warning),
+        "e" => Some(WarningMap::Error),
+        "i" => Some(WarningMap::Info),
+        _ => None,
+    }
 }
 
 fn parse_printable_range(value: &str) -> Option<PrintableRange> {
@@ -958,6 +977,19 @@ mod tests {
 
         let (f, _) = parse_vm_flags(&parse("+W i\n"));
         assert_eq!(f.warning_map, Some(WarningMap::Info));
+    }
+
+    #[test]
+    fn plus_w_glued_modes() {
+        for (input, expected) in [
+            ("+Ww\n", WarningMap::Warning),
+            ("+We\n", WarningMap::Error),
+            ("+Wi\n", WarningMap::Info),
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(input));
+            assert_eq!(flags.warning_map, Some(expected), "input {input:?}");
+            assert!(unknown.is_empty(), "input {input:?}");
+        }
     }
 
     #[test]

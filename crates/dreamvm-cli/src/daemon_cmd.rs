@@ -1771,7 +1771,14 @@ fn glued_numeric_vm_flag_value(tok: &str) -> Option<(&'static str, &str)> {
 fn is_supported_glued_enum_vm_flag(tok: &str) -> bool {
     matches!(
         tok,
-        "+pclatin1" | "+pcunicode" | "+Cno_time_warp" | "+Csingle_time_warp" | "+Cmulti_time_warp"
+        "+Ww"
+            | "+We"
+            | "+Wi"
+            | "+pclatin1"
+            | "+pcunicode"
+            | "+Cno_time_warp"
+            | "+Csingle_time_warp"
+            | "+Cmulti_time_warp"
     )
 }
 
@@ -16145,6 +16152,12 @@ mod tests {
             ]),
         )
         .expect("valid glued enum VM flags must not raise");
+    }
+
+    #[test]
+    fn compat_support_accepts_glued_warning_map_flags() {
+        check_compat_flag_support("erl", &flags(&["+Ww", "+We", "+Wi"]))
+            .expect("valid glued warning-map flags must not raise");
     }
 
     #[test]
