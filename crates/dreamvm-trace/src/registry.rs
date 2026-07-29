@@ -261,13 +261,11 @@ pub struct TraceRegistry {
     /// words allocated, broken out per pid, alongside the hit count
     /// (`trace_info(MFA, call_memory)` -> `[{Pid, Count, Words}]`).
     ///
-    /// DREAM accounts the per-pid hit COUNT (the deterministic column `tprof`
-    /// folds into its profile via `combine_trace`) but reports `Words = 0`: the
-    /// arena/copying-collector does not yet expose a precise per-call heap delta
-    /// at the call-enter / return seam. This is a scoped gap in the
-    /// measurement column, distinct from the function-set and count, which match
-    /// OTP. `tprof`'s `combine_trace({call_memory, Mem})` sums the `Count`
-    /// column regardless of `Words`.
+    /// DREAM accounts both the per-pid hit count and cumulative allocated heap
+    /// words. The interpreter maintains a process-level allocated-word counter
+    /// while call-memory tracing is active. Call-enter and return hooks snapshot
+    /// that counter and charge each delta through
+    /// [`Self::call_memory_cursors`] into [`Self::call_memories`].
     ///
     /// OTP: `ERTS_BPF_MEM_TRACE | ERTS_BPF_MEM_TRACE_ACTIVE` set by
     /// `erts_set_memory_trace_bif`; the per-function `BpDataTime`-shaped
