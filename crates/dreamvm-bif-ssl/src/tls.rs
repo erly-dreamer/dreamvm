@@ -17,6 +17,10 @@
 //! `ssl:listen/2` accepts `{certfile, Path}` and `{keyfile, Path}` in its
 //! options list. `rustls-pemfile` parses the PEM file; `rustls` builds the
 //! `ServerConfig` from the resulting `CertificateDer` and `PrivateKeyDer`.
+//! On a scheduler slot, CA/certificate/key file reads and proportional TLS
+//! parsing run as one cancellable job on DREAM's bounded blocking pool. The
+//! resumed caller binds and registers the listener only after that job
+//! succeeds.
 //!
 //! `ssl:connect/3,4` accepts the same options for mTLS client auth:
 //! - File form: `{certfile, Path}` + `{keyfile, Path}` + optional `{password, Pwd}`.
@@ -37,7 +41,7 @@ use std::sync::RwLock as StdRwLock;
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ProcessTable;
-use dreamvm_resources::Resource;
+use dreamvm_resources::{CancelToken, Resource};
 use dreamvm_term::{Pid, ReprView, Term};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
@@ -74,6 +78,25 @@ use dreamvm_bif_inet::{trap_io, trap_io_build};
 // ---------------------------------------------------------------------------
 // VM-owned TLS resources and session state
 // ---------------------------------------------------------------------------
+
+/// Run `ssl`'s local file/configuration phase on the shared bounded blocking
+/// pool while constructing the BEAM result only after process resume.
+///
+/// This stays private to the SSL BIF implementation: the canonical trap
+/// machinery and pool ownership live in `dreamvm-resources`, while networking's
+/// public adapter remains specific to networking operations.
+fn trap_ssl_blocking_build<OP, T, B>(op: OP, build: B) -> Result<NativeOutcome, Exception>
+where
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+    T: Send + 'static,
+    B: FnOnce(T) -> Term + Send + 'static,
+{
+    dreamvm_resources::native_trap::trap_blocking_with(
+        op,
+        move |data| Ok(build(data)),
+        || Err(Exception::system_limit()),
+    )
+}
 
 /// Maximum number of TLS sessions retained by rustls for one VM.
 const CLIENT_SESSION_CACHE_SIZE: usize = 256;
@@ -999,6 +1022,7 @@ fn root_set_key(ders: &[Vec<u8>]) -> Vec<u8> {
     key
 }
 
+#[cfg(test)]
 fn register_tls_listener(res: Resource<TlsListenerState>) -> (usize, dreamvm_term::ResourceRef) {
     current_or_standalone_tls_registry().register_listener(res)
 }
@@ -1421,39 +1445,117 @@ fn extract_path_bytes(t: &Term) -> Result<Vec<u8>, ()> {
     }
 }
 
+/// Owned failures from the blocking `ssl:listen/2` configuration phase.
+///
+/// No DREAM term crosses the worker boundary. The resumed process translates
+/// these variants back into the same OTP-facing values the synchronous path
+/// returned before listener configuration was offloaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenConfigError {
+    Enoent,
+    Einval,
+    VerifyNoneWithRequiredPeerCert,
+    VerifyPeerWithoutRoots,
+    VerifyFunWithoutPeerVerification,
+    NoCertOrKeySpecified,
+    Cancelled,
+}
+
+fn listen_config_error_term(error: ListenConfigError) -> Term {
+    match error {
+        ListenConfigError::Enoent => error_tuple(Term::atom(atom_enoent())),
+        ListenConfigError::Einval | ListenConfigError::Cancelled => {
+            error_tuple(Term::atom(atom_einval()))
+        }
+        ListenConfigError::VerifyNoneWithRequiredPeerCert => options_incompatible(vec![
+            Term::tuple(vec![
+                Term::atom(atom_verify()),
+                Term::atom(atom_verify_none()),
+            ]),
+            Term::tuple(vec![
+                Term::atom(atom_fail_if_no_peer_cert()),
+                Term::atom(crate::atoms::atom_true()),
+            ]),
+        ]),
+        ListenConfigError::VerifyPeerWithoutRoots => options_incompatible(vec![
+            Term::tuple(vec![
+                Term::atom(atom_verify()),
+                Term::atom(atom_verify_peer()),
+            ]),
+            Term::tuple(vec![
+                Term::atom(atom_cacerts()),
+                Term::atom(crate::atoms::atom_undefined()),
+            ]),
+        ]),
+        ListenConfigError::VerifyFunWithoutPeerVerification => options_error(Term::atom(
+            erly_symbols::Atom::from_utf8(b"verify_fun").expect("static atom"),
+        )),
+        ListenConfigError::NoCertOrKeySpecified => options_error(Term::tuple(vec![
+            Term::atom(atom_no_cert()),
+            Term::atom(atom_no_cert_or_key_specified()),
+        ])),
+    }
+}
+
+fn check_listen_cancel(cancel: &CancelToken) -> Result<(), ListenConfigError> {
+    if cancel.is_cancelled() {
+        Err(ListenConfigError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn load_cert_key_material(
+    cert_path: &str,
+    key_path: &str,
+    cancel: &CancelToken,
+) -> Result<
+    (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ),
+    ListenConfigError,
+> {
+    check_listen_cancel(cancel)?;
+    let cert_file = std::fs::File::open(cert_path).map_err(|_| ListenConfigError::Enoent)?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let mut certs: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
+    for entry in rustls_pemfile::certs(&mut cert_reader) {
+        check_listen_cancel(cancel)?;
+        certs.push(entry.map_err(|_| ListenConfigError::Einval)?);
+    }
+    if certs.is_empty() {
+        return Err(ListenConfigError::Einval);
+    }
+
+    check_listen_cancel(cancel)?;
+    let key_file = std::fs::File::open(key_path).map_err(|_| ListenConfigError::Enoent)?;
+    let mut key_reader = BufReader::new(key_file);
+    let private_key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|_| ListenConfigError::Einval)?
+        .ok_or(ListenConfigError::Einval)?;
+    check_listen_cancel(cancel)?;
+
+    Ok((certs, private_key))
+}
+
 /// Load PEM cert + key files into a rustls `CertifiedKey`.
 ///
 /// Used by both the single-cert path (`load_server_config`) and the
 /// SNI multi-cert path (`load_server_config_sni`).
-fn load_certified_key(cert_path: &str, key_path: &str) -> Result<rustls::sign::CertifiedKey, Term> {
+fn load_certified_key(
+    cert_path: &str,
+    key_path: &str,
+    cancel: &CancelToken,
+) -> Result<rustls::sign::CertifiedKey, ListenConfigError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let cert_file =
-        std::fs::File::open(cert_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let mut certs: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
-    for entry in rustls_pemfile::certs(&mut cert_reader) {
-        match entry {
-            Ok(cert) => certs.push(cert),
-            Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
-        }
-    }
-    if certs.is_empty() {
-        return Err(error_tuple(Term::atom(atom_einval())));
-    }
-
-    let key_file =
-        std::fs::File::open(key_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
-    let mut key_reader = BufReader::new(key_file);
-    let private_key = rustls_pemfile::private_key(&mut key_reader)
-        .ok()
-        .flatten()
-        .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
+    let (certs, private_key) = load_cert_key_material(cert_path, key_path, cancel)?;
 
     let signing_key = rustls::crypto::ring::default_provider()
         .key_provider
         .load_private_key(private_key)
-        .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+        .map_err(|_| ListenConfigError::Einval)?;
+    check_listen_cancel(cancel)?;
 
     Ok(rustls::sign::CertifiedKey::new(certs, signing_key))
 }
@@ -1482,12 +1584,18 @@ fn load_certified_key(cert_path: &str, key_path: &str) -> Result<rustls::sign::C
 ///   incompatible: `{error, {options, incompatible,
 ///   [{verify, verify_none}, {fail_if_no_peer_cert, true}]}}`
 ///   (`ssl_config.erl:711`).
-struct ServerVerifyOpts {
+enum ServerCaInput {
+    File(String),
+    Der(Vec<u8>),
+}
+
+struct ServerVerifyInput {
     /// `true` for `{verify, verify_peer}`, `false` (default) for verify_none.
     verify_peer: bool,
-    /// CA roots from `{cacertfile, Path}` and/or `{cacerts, [Der]}`.
-    /// `None` means no roots were supplied.
-    ca_roots: Option<rustls::RootCertStore>,
+    /// CA sources in option-list order. File reads and DER validation stay in
+    /// this order on the blocking worker so the first observable error is
+    /// unchanged.
+    ca_inputs: Vec<ServerCaInput>,
     /// `{fail_if_no_peer_cert, Bool}` -- whether a client that sends no cert
     /// is rejected. `None` means "not explicitly set" (OTP default applies).
     ///
@@ -1501,13 +1609,13 @@ struct ServerVerifyOpts {
 /// Parse `{verify, _}`, `{cacertfile, _}`, `{cacerts, _}`, and
 /// `{fail_if_no_peer_cert, _}` from an `ssl:listen/2` options list.
 ///
-/// Returns `Err(error_term)` if a cacert PEM/DER fails to parse (the
-/// `{error, ...}` is propagated to the caller); never raises.
-fn parse_server_verify_opts(opts: &Term) -> Result<ServerVerifyOpts, Term> {
+/// This phase only copies owned inputs. File I/O, PEM parsing, root-store
+/// construction, and verifier construction happen later on the bounded
+/// blocking pool.
+fn parse_server_verify_input(opts: &Term) -> ServerVerifyInput {
     let mut verify_peer = false;
     let mut fail_if_no_peer_cert: Option<bool> = None;
-    let mut root_store = rustls::RootCertStore::empty();
-    let mut have_roots = false;
+    let mut ca_inputs = Vec::new();
 
     let mut current = opts;
     loop {
@@ -1537,21 +1645,9 @@ fn parse_server_verify_opts(opts: &Term) -> Result<ServerVerifyOpts, Term> {
                         }
                         "cacertfile" => {
                             if let Ok(path) = extract_path_bytes(&elems[1]) {
-                                let path = String::from_utf8(path).unwrap_or_default();
-                                let file = std::fs::File::open(&path)
-                                    .map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
-                                let mut reader = BufReader::new(file);
-                                for cert in rustls_pemfile::certs(&mut reader) {
-                                    match cert {
-                                        Ok(c) => {
-                                            root_store.add(c).ok();
-                                            have_roots = true;
-                                        }
-                                        Err(_) => {
-                                            return Err(error_tuple(Term::atom(atom_einval())));
-                                        }
-                                    }
-                                }
+                                ca_inputs.push(ServerCaInput::File(
+                                    String::from_utf8(path).unwrap_or_default(),
+                                ));
                             }
                         }
                         "cacerts" => {
@@ -1564,10 +1660,7 @@ fn parse_server_verify_opts(opts: &Term) -> Result<ServerVerifyOpts, Term> {
                                     ReprView::Nil => break,
                                     ReprView::Cons(c_h, c_t) => {
                                         if let Some(der) = extract_der_cert(c_h) {
-                                            root_store
-                                                .add(rustls::pki_types::CertificateDer::from(der))
-                                                .ok();
-                                            have_roots = true;
+                                            ca_inputs.push(ServerCaInput::Der(der));
                                         }
                                         cur = c_t;
                                     }
@@ -1584,11 +1677,11 @@ fn parse_server_verify_opts(opts: &Term) -> Result<ServerVerifyOpts, Term> {
         }
     }
 
-    Ok(ServerVerifyOpts {
+    ServerVerifyInput {
         verify_peer,
-        ca_roots: if have_roots { Some(root_store) } else { None },
+        ca_inputs,
         fail_if_no_peer_cert,
-    })
+    }
 }
 
 /// Extract a DER-encoded certificate from a `{cacerts, [...]}` element.
@@ -1654,27 +1747,44 @@ fn extract_der_cert(t: &Term) -> Option<Vec<u8>> {
 ///   `{error, {options, incompatible, [{verify, verify_none},
 ///   {fail_if_no_peer_cert, true}]}}`.
 fn resolve_client_verifier(
-    opts: ServerVerifyOpts,
-) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>, Term> {
+    opts: ServerVerifyInput,
+    cancel: &CancelToken,
+) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>, ListenConfigError> {
     use rustls::server::WebPkiClientVerifier;
 
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    let mut have_roots = false;
+
+    // Preserve source order: a missing/invalid CA file must still win over a
+    // later certificate/key failure, exactly as it did in the synchronous
+    // implementation.
+    for input in opts.ca_inputs {
+        check_listen_cancel(cancel)?;
+        match input {
+            ServerCaInput::File(path) => {
+                let file = std::fs::File::open(path).map_err(|_| ListenConfigError::Enoent)?;
+                let mut reader = BufReader::new(file);
+                for cert in rustls_pemfile::certs(&mut reader) {
+                    check_listen_cancel(cancel)?;
+                    let cert = cert.map_err(|_| ListenConfigError::Einval)?;
+                    roots.add(cert).ok();
+                    have_roots = true;
+                }
+            }
+            ServerCaInput::Der(der) => {
+                roots.add(rustls::pki_types::CertificateDer::from(der)).ok();
+                have_roots = true;
+            }
+        }
+    }
 
     if !opts.verify_peer {
         // verify_none (explicit or default). OTP rejects the
         // verify_none + fail_if_no_peer_cert=true combination.
         // OTP: `ssl_config.erl:711`.
         if opts.fail_if_no_peer_cert == Some(true) {
-            return Err(options_incompatible(vec![
-                Term::tuple(vec![
-                    Term::atom(atom_verify()),
-                    Term::atom(atom_verify_none()),
-                ]),
-                Term::tuple(vec![
-                    Term::atom(atom_fail_if_no_peer_cert()),
-                    Term::atom(crate::atoms::atom_true()),
-                ]),
-            ]));
+            return Err(ListenConfigError::VerifyNoneWithRequiredPeerCert);
         }
         return Ok(None);
     }
@@ -1682,21 +1792,9 @@ fn resolve_client_verifier(
     // verify_peer: roots are required.
     // OTP: `{error, {options, incompatible,
     //        [{verify, verify_peer}, {cacerts, undefined}]}}`.
-    let roots = match opts.ca_roots {
-        Some(r) => r,
-        None => {
-            return Err(options_incompatible(vec![
-                Term::tuple(vec![
-                    Term::atom(atom_verify()),
-                    Term::atom(atom_verify_peer()),
-                ]),
-                Term::tuple(vec![
-                    Term::atom(atom_cacerts()),
-                    Term::atom(crate::atoms::atom_undefined()),
-                ]),
-            ]));
-        }
-    };
+    if !have_roots {
+        return Err(ListenConfigError::VerifyPeerWithoutRoots);
+    }
 
     // fail_if_no_peer_cert defaults to true for a verify_peer server
     // (OTP 26.0+; `ssl_config.erl:708`).
@@ -1708,9 +1806,8 @@ fn resolve_client_verifier(
     } else {
         builder.allow_unauthenticated()
     };
-    let verifier = builder
-        .build()
-        .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+    let verifier = builder.build().map_err(|_| ListenConfigError::Einval)?;
+    check_listen_cancel(cancel)?;
     Ok(Some(verifier))
 }
 
@@ -1927,38 +2024,34 @@ fn versioned_server_builder(
     }
 }
 
+#[cfg(test)]
 fn load_server_config(
     cert_path: &str,
     key_path: &str,
     client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     alpn_protocols: &[Vec<u8>],
     version_filter: &VersionFilter,
-) -> Result<ServerConfig, Term> {
+) -> Result<ServerConfig, ListenConfigError> {
+    load_server_config_blocking(
+        cert_path,
+        key_path,
+        client_verifier,
+        alpn_protocols,
+        version_filter,
+        &CancelToken::never(),
+    )
+}
+
+fn load_server_config_blocking(
+    cert_path: &str,
+    key_path: &str,
+    client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    alpn_protocols: &[Vec<u8>],
+    version_filter: &VersionFilter,
+    cancel: &CancelToken,
+) -> Result<ServerConfig, ListenConfigError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-
-    // Load certificate chain.
-    let cert_file =
-        std::fs::File::open(cert_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let mut certs: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
-    for entry in rustls_pemfile::certs(&mut cert_reader) {
-        match entry {
-            Ok(cert) => certs.push(cert),
-            Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
-        }
-    }
-    if certs.is_empty() {
-        return Err(error_tuple(Term::atom(atom_einval())));
-    }
-
-    // Load private key.
-    let key_file =
-        std::fs::File::open(key_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
-    let mut key_reader = BufReader::new(key_file);
-    let private_key = rustls_pemfile::private_key(&mut key_reader)
-        .ok()
-        .flatten()
-        .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
+    let (certs, private_key) = load_cert_key_material(cert_path, key_path, cancel)?;
 
     let builder = versioned_server_builder(version_filter);
     let mut config = match client_verifier {
@@ -1966,7 +2059,8 @@ fn load_server_config(
         None => builder.with_no_client_auth(),
     }
     .with_single_cert(certs, private_key)
-    .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+    .map_err(|_| ListenConfigError::Einval)?;
+    check_listen_cancel(cancel)?;
 
     // Server-side ALPN: advertise the configured protocol list so a client
     // offering e.g. <<"h2">> negotiates HTTP/2. rustls selects the first
@@ -2168,17 +2262,18 @@ fn load_server_config_sni(
     client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     alpn_protocols: &[Vec<u8>],
     version_filter: &VersionFilter,
-) -> Result<ServerConfig, Term> {
+    cancel: &CancelToken,
+) -> Result<ServerConfig, ListenConfigError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let mut resolver = rustls::server::ResolvesServerCertUsingSni::new();
 
     // Register per-SNI certs.
     for (hostname, cert_path, key_path) in sni_hosts {
-        let ck = load_certified_key(&cert_path, &key_path)?;
+        let ck = load_certified_key(&cert_path, &key_path, cancel)?;
         resolver
             .add(&hostname, ck)
-            .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+            .map_err(|_| ListenConfigError::Einval)?;
     }
 
     // Register the default cert under the literal name "*". The rustls SNI
@@ -2189,7 +2284,7 @@ fn load_server_config_sni(
     // For correctness in the common case (one cert, no explicit sni_hosts), the
     // default cert/key path (`load_server_config`) is preferred.
     if let Some((cert_path, key_path)) = default_cert_key {
-        let ck = load_certified_key(&cert_path, &key_path)?;
+        let ck = load_certified_key(&cert_path, &key_path, cancel)?;
         // Use a well-known placeholder name; in practice callers using sni_hosts
         // should not also specify a top-level certfile/keyfile without an explicit
         // sni_hosts entry for their domain. Document this as an accepted gap.
@@ -2208,6 +2303,76 @@ fn load_server_config_sni(
         config.alpn_protocols = alpn_protocols.to_vec();
     }
 
+    check_listen_cancel(cancel)?;
+    Ok(config)
+}
+
+enum ListenCertSource {
+    Single(Result<(String, String), ListenConfigError>),
+    Sni {
+        hosts: Vec<(String, String, String)>,
+        default_cert_key: Option<(String, String)>,
+    },
+}
+
+struct ListenConfigWork {
+    verify: ServerVerifyInput,
+    verify_fun_driver: Option<Arc<crate::verify_fun::VerifyFunDriver>>,
+    cert_source: ListenCertSource,
+    alpn_protocols: Vec<Vec<u8>>,
+    version_filter: VersionFilter,
+    issues_tickets: bool,
+}
+
+/// Perform the blocking and input-proportional half of `ssl:listen/2`.
+///
+/// The order is deliberate and matches the previous synchronous path:
+/// CA sources are read and validated first, then verify-option compatibility,
+/// then certificate files in SNI/listener order, then each matching key file.
+/// No listener is bound and no registry state is mutated here.
+fn build_listen_server_config(
+    work: ListenConfigWork,
+    cancel: CancelToken,
+) -> Result<ServerConfig, ListenConfigError> {
+    let client_verifier = resolve_client_verifier(work.verify, &cancel)?;
+    let client_verifier = match work.verify_fun_driver {
+        Some(driver) => match client_verifier {
+            Some(inner) => Some(Arc::new(VerifyFunClientVerifier { inner, driver })
+                as Arc<dyn rustls::server::danger::ClientCertVerifier>),
+            None => return Err(ListenConfigError::VerifyFunWithoutPeerVerification),
+        },
+        None => client_verifier,
+    };
+
+    let mut config = match work.cert_source {
+        ListenCertSource::Sni {
+            hosts,
+            default_cert_key,
+        } => load_server_config_sni(
+            hosts,
+            default_cert_key,
+            client_verifier,
+            &work.alpn_protocols,
+            &work.version_filter,
+            &cancel,
+        )?,
+        ListenCertSource::Single(paths) => {
+            let (cert_path, key_path) = paths?;
+            load_server_config_blocking(
+                &cert_path,
+                &key_path,
+                client_verifier,
+                &work.alpn_protocols,
+                &work.version_filter,
+                &cancel,
+            )?
+        }
+    };
+
+    if work.issues_tickets {
+        apply_server_ticketer(&mut config);
+    }
+    check_listen_cancel(&cancel)?;
     Ok(config)
 }
 
@@ -2407,6 +2572,69 @@ fn validate_client_stapling(opts: &Term) -> Result<(), Term> {
 // ssl:listen/2
 // ---------------------------------------------------------------------------
 
+struct ListenResume {
+    port: u16,
+    sni_fun: Option<EtfTerm>,
+    alpn_protocols: Vec<Vec<u8>>,
+    registry: Arc<TlsRegistry>,
+    owner: Option<Pid>,
+    binary_mode: bool,
+    listen_active: ActiveMode,
+    kernel_opts: OpenKernelOpts,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+}
+
+/// Bind and publish a listener after its blocking configuration phase resumes.
+///
+/// Keeping this on the resumed process preserves resource ownership and makes
+/// cancellation side-effect-free: a process that exits while files are being
+/// read never reaches bind or registry insertion.
+fn finish_listen(config: Result<ServerConfig, ListenConfigError>, resume: ListenResume) -> Term {
+    let server_config = match config {
+        Ok(config) => config,
+        Err(error) => return listen_config_error_term(error),
+    };
+    let config_arc = Arc::new(server_config);
+    let acceptor = TlsAcceptor::from(Arc::clone(&config_arc));
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), resume.port);
+    // `bind` is a bounded socket/bind/listen syscall sequence. File reads and
+    // proportional TLS parsing already completed on the blocking worker.
+    let std_listener = match std::net::TcpListener::bind(addr) {
+        Ok(listener) => listener,
+        Err(error) => return error_tuple(io_error_term(&error)),
+    };
+    if let Err(error) = std_listener.set_nonblocking(true) {
+        return error_tuple(io_error_term(&error));
+    }
+    resume.kernel_opts.apply(&std_listener);
+    let listener = match TcpListener::from_std(std_listener) {
+        Ok(listener) => listener,
+        Err(error) => return error_tuple(io_error_term(&error)),
+    };
+
+    let listener_state = TlsListenerState::new(
+        listener,
+        acceptor,
+        Arc::clone(&config_arc),
+        resume.owner,
+        resume.binary_mode,
+        resume.listen_active,
+        resume.io_accounting,
+    );
+    let listener_state = match resume.sni_fun {
+        Some(fun) => listener_state.with_sni_fun(SniFunState {
+            fun,
+            default_config: config_arc,
+            alpn: resume.alpn_protocols,
+        }),
+        None => listener_state,
+    };
+    let state = Resource::new_unregistered(listener_state);
+    let (_key, rref) = resume.registry.register_listener(state);
+    ok_tuple(Term::resource(rref))
+}
+
 /// `ssl:listen(Port, Opts) -> {ok, ListenSocket} | {error, Reason}`
 ///
 /// Bind a TLS listener on `Port`.  `Opts` must include either:
@@ -2444,14 +2672,22 @@ fn validate_client_stapling(opts: &Term) -> Result<(), Term> {
 /// `sni_fun` and `sni_hosts` are mutually exclusive; supplying both returns
 /// `{error, {options, incompatible, [sni_fun, sni_hosts]}`.
 ///
+/// On a scheduler slot, certificate and key file reads, PEM parsing, trust
+/// store construction, signing-key validation, and `ServerConfig` construction
+/// run on DREAM's bounded blocking pool. The process resumes to bind and
+/// register the listener. Cancelling the call before resume therefore leaves
+/// no bound socket or registry entry.
+///
 /// OTP: `lib/ssl/src/ssl.erl:listen/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "listen", arity = 2, cost = 50)]
-pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception> {
+pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<NativeOutcome, Exception> {
     // OTP's first clause `listen(_Port, []) -> {error, nooptions}` matches
     // before the `is_integer(Port)` guard, so empty options short-circuit
     // regardless of the port term. OTP: `lib/ssl/src/ssl.erl:2351`.
     if matches!(opts_term.view(), ReprView::Nil) {
-        return Ok(error_tuple(Term::atom(atom_nooptions())));
+        return Ok(NativeOutcome::Return(error_tuple(Term::atom(
+            atom_nooptions(),
+        ))));
     }
 
     let port: u16 = match port_term.view() {
@@ -2462,7 +2698,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // Parse `{sni_hosts, ...}` if present.
     let sni_hosts = match parse_sni_hosts(&opts_term) {
         Ok(hosts) => hosts,
-        Err(err_term) => return Ok(err_term),
+        Err(err_term) => return Ok(NativeOutcome::Return(err_term)),
     };
 
     // `{sni_fun, F}`: OTP calls the fun at handshake time (inside
@@ -2486,17 +2722,19 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
                 // `ssl_config.erl:1742`) -- a 3-tuple with a two-atom LIST tail,
                 // NOT `{options, {mutually_exclusive, ...}}`. Verified against the
                 // OTP 29.0.1 source.
-                return Ok(options_incompatible(vec![
+                return Ok(NativeOutcome::Return(options_incompatible(vec![
                     Term::atom(atom_sni_fun()),
                     Term::atom(atom_sni_hosts()),
-                ]));
+                ])));
             }
             // The native-callback handle is installed per scheduler slot.
             // Off-slot (a unit test / no daemon) there is no way to run the fun
             // on the VM; rather than silently serve the default cert (a silent
             // wrong-cert divergence), keep the historical honest error there.
             if dreamvm_node_substrate::current_native_callback_handle().is_none() {
-                return Ok(options_error(Term::atom(atom_sni_fun())));
+                return Ok(NativeOutcome::Return(options_error(Term::atom(
+                    atom_sni_fun(),
+                ))));
             }
             // Encode the live closure as ETF (the Send-safe currency the
             // handle's fun path applies). A non-fun `sni_fun` value that cannot
@@ -2505,7 +2743,11 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
             // fallback; the SniFunState is attached at listener construction.
             match dreamvm_etf::dream_to_etf(&fun) {
                 Ok(etf) => Some(etf),
-                Err(_) => return Ok(options_error(Term::atom(atom_sni_fun()))),
+                Err(_) => {
+                    return Ok(NativeOutcome::Return(options_error(Term::atom(
+                        atom_sni_fun(),
+                    ))));
+                }
             }
         }
     };
@@ -2530,7 +2772,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     };
     let verify_fun_driver = match build_verify_fun_driver(&opts_term) {
         Ok(driver) => driver,
-        Err(()) => return Ok(verify_fun_options_error()),
+        Err(()) => return Ok(NativeOutcome::Return(verify_fun_options_error())),
     };
 
     // OCSP stapling is a CLIENT-ONLY option in OTP 29: the ssl server never
@@ -2543,34 +2785,13 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // requires DREAM raise the same client_only error, not silently staple).
     // See the OCSP stapling scope note in docs/crates/dreamvm-bif-ssl.md.
     if opt_key_present(&opts_term, "stapling") {
-        return Ok(client_only_option_error(b"stapling"));
+        return Ok(NativeOutcome::Return(client_only_option_error(b"stapling")));
     }
 
-    // Resolve the mutual-TLS client-cert verifier from `{verify, _}` +
-    // `{cacertfile/cacerts, _}` + `{fail_if_no_peer_cert, _}`. `None` keeps the
-    // historical no-client-auth stance; `Some(verifier)` requests + verifies a
-    // client cert against the configured CA roots. OTP option-incompatibility
-    // shapes (verify_peer with no roots; verify_none + fail_if_no_peer_cert=true)
-    // are returned as `{error, {options, incompatible, [...]}}` here.
-    let client_verifier = match parse_server_verify_opts(&opts_term) {
-        Ok(v) => match resolve_client_verifier(v) {
-            Ok(verifier) => verifier,
-            Err(err_term) => return Ok(err_term),
-        },
-        Err(err_term) => return Ok(err_term),
-    };
-
-    // Wrap the resolved client-cert verifier with the `{verify_fun, _}` driver.
-    // A verify_fun with no underlying client-cert verification (`verify_none`
-    // server) has nothing to run against -> the honest option error.
-    let client_verifier = match verify_fun_driver {
-        Some(driver) => match client_verifier {
-            Some(inner) => Some(Arc::new(VerifyFunClientVerifier { inner, driver })
-                as Arc<dyn rustls::server::danger::ClientCertVerifier>),
-            None => return Ok(verify_fun_options_error()),
-        },
-        None => client_verifier,
-    };
+    // Parse owned mutual-TLS inputs without touching the filesystem. The
+    // blocking phase below reads CA sources and resolves the verifier before it
+    // reads the server certificate/key, preserving the previous error order.
+    let verify_input = parse_server_verify_input(&opts_term);
 
     // Server-side ALPN: `{alpn_preferred_protocols, [binary()]}`. The server
     // advertises this list and selects the first match against the client's
@@ -2585,121 +2806,57 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // OTP: server option `lib/ssl/src/ssl.erl` `tls_option()` `versions`.
     let version_filter = parse_listen_versions(&opts_term);
 
-    // Build the ServerConfig. If `sni_hosts` is non-empty, use the SNI
-    // resolver path; otherwise fall back to the single-cert path.
-    let mut server_config = if !sni_hosts.is_empty() {
+    // Prepare the certificate source without returning its error yet: CA-file
+    // errors preceded missing cert/key errors in the old path and must continue
+    // to do so inside the single blocking phase.
+    let cert_source = if !sni_hosts.is_empty() {
         // Optional default cert alongside sni_hosts.
         let default_ck = extract_certkey_paths(&opts_term).ok();
-        match load_server_config_sni(
-            sni_hosts,
-            default_ck,
-            client_verifier,
-            &alpn_protocols,
-            &version_filter,
-        ) {
-            Ok(cfg) => cfg,
-            Err(err_term) => return Ok(err_term),
+        ListenCertSource::Sni {
+            hosts: sni_hosts,
+            default_cert_key: default_ck,
         }
     } else {
         // Single-cert path: try `certs_keys` first (OTP 25+), then fall
         // through to the flat `certfile`/`keyfile` pair.
-        let (cert_path, key_path) = match extract_certs_keys(&opts_term) {
-            Err(err_term) => return Ok(err_term),
-            Ok(Some(pair)) => pair,
+        let paths = match extract_certs_keys(&opts_term) {
+            Err(_) => Err(ListenConfigError::NoCertOrKeySpecified),
+            Ok(Some(pair)) => Ok(pair),
             Ok(None) => {
                 // No `certs_keys`; require flat certfile + keyfile.
                 match extract_certkey_paths(&opts_term) {
-                    Ok(pair) => pair,
-                    Err(err_term) => return Ok(err_term),
+                    Ok(pair) => Ok(pair),
+                    Err(_) => Err(ListenConfigError::Einval),
                 }
             }
         };
-        match load_server_config(
-            &cert_path,
-            &key_path,
-            client_verifier,
-            &alpn_protocols,
-            &version_filter,
-        ) {
-            Ok(cfg) => cfg,
-            Err(err_term) => return Ok(err_term),
-        }
+        ListenCertSource::Single(paths)
     };
 
-    // TLS 1.3 ticket issuance for client-side session resumption. Default-off
-    // (no ticketer) unless `{session_tickets, stateless|stateful}` /
-    // `{reuse_sessions, true}` is requested, matching OTP's `disabled` server
-    // default. The listener's `ServerConfig` is reused across accepts, so the
-    // TLS 1.2 stateful cache already resumes without extra setup.
-    if parse_server_issues_tickets(&opts_term) {
-        apply_server_ticketer(&mut server_config);
-    }
-
-    // Share the config Arc: the `TlsAcceptor` drives the static (non-sni_fun)
-    // accept path, and a dynamic `sni_fun` listener reuses the SAME config as
-    // the `undefined` / no-SNI fallback (`SniFunState::default_config`).
-    let config_arc = Arc::new(server_config);
-    let acceptor = TlsAcceptor::from(Arc::clone(&config_arc));
-
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    // Sync bind via std + lift to tokio. `tokio::net::TcpListener::bind` is a
-    // pure socket() / bind() / listen() syscall sequence -- no async I/O -- so
-    // doing it on the std side avoids the nested-block_on panic that fires
-    // when the daemon's `runtime.block_on(run_node(...))` drives the scheduler
-    // thread (see also `dreamvm-bif-inet::bif_listen_2_inner`).
-    let std_listener = match std::net::TcpListener::bind(addr) {
-        Ok(l) => l,
-        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    let resume = ListenResume {
+        port,
+        sni_fun: sni_fun_capture,
+        alpn_protocols: alpn_protocols.clone(),
+        registry: current_or_standalone_tls_registry(),
+        owner: async_bif::owning_pid_attribution(),
+        binary_mode: parse_mode_opt(&opts_term).unwrap_or(false),
+        listen_active: active_mode_from_listen_opts(&opts_term),
+        kernel_opts: OpenKernelOpts::from_opts(&opts_term),
+        io_accounting: dreamvm_resources::io_accounting::current_or_standalone(),
     };
-    if let Err(e) = std_listener.set_nonblocking(true) {
-        return Ok(error_tuple(io_error_term(&e)));
-    }
-    // Apply the open-time kernel options (SO_RCVBUF/SO_SNDBUF, TCP_NODELAY,
-    // SO_KEEPALIVE) to the listen fd. OTP's `tls_socket:listen` opens
-    // the transport with the user's inet options, and `accept(2)` copies the
-    // listen socket's buffer sizes onto each accepted socket -- so this is how an
-    // accepted TLS socket inherits an open-time `{recbuf, N}` / `{sndbuf, N}`,
-    // matching OTP. `getopts` on the listen fd also reads these back live.
-    OpenKernelOpts::from_opts(&opts_term).apply(&std_listener);
-    let listener = match TcpListener::from_std(std_listener) {
-        Ok(l) => l,
-        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    let work = ListenConfigWork {
+        verify: verify_input,
+        verify_fun_driver,
+        cert_source,
+        alpn_protocols,
+        version_filter,
+        issues_tickets: parse_server_issues_tickets(&opts_term),
     };
 
-    // Record the owning pid (the `listen/2` caller, from the scheduler
-    // slot) for the owner-EOL sweep.
-    let owner = async_bif::owning_pid_attribution();
-    // Payload mode the accepted sockets inherit. OTP's default is `list`;
-    // `binary` / `{mode, binary}` flips it. Phoenix/Bandit pass `binary`.
-    let binary_mode = parse_mode_opt(&opts_term).unwrap_or(false);
-    // The `{active, _}` mode accepted sockets inherit. OTP's ssl
-    // seeds the listen socket's emulated options with `{active, true}` and each
-    // accepted connection starts with them, so an accepted socket delivers
-    // `{ssl, S, Data}` without a post-accept `setopts`. Default `True`; an
-    // explicit `{active, _}` in the listen opts overrides (last wins).
-    let listen_active = active_mode_from_listen_opts(&opts_term);
-    let listener_state = TlsListenerState::new(
-        listener,
-        acceptor,
-        Arc::clone(&config_arc),
-        owner,
-        binary_mode,
-        listen_active,
-        dreamvm_resources::io_accounting::current_or_standalone(),
-    );
-    // Dynamic `{sni_fun, F}`: attach the captured fun + the shared default
-    // config so `transport_accept` drives the per-ClientHello VM callback path.
-    let listener_state = match sni_fun_capture {
-        Some(fun) => listener_state.with_sni_fun(SniFunState {
-            fun,
-            default_config: config_arc,
-            alpn: alpn_protocols.clone(),
-        }),
-        None => listener_state,
-    };
-    let state = Resource::new_unregistered(listener_state);
-    let (_key, rref) = register_tls_listener(state);
-    Ok(ok_tuple(Term::resource(rref)))
+    trap_ssl_blocking_build(
+        move |cancel| build_listen_server_config(work, cancel),
+        move |config| finish_listen(config, resume),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -8460,6 +8617,9 @@ mod tests {
     // Off-slot test wrappers for trapping BIF inner functions. These extract
     // `Term` from `NativeOutcome::Return` (the synchronous fallback that `trap_io`
     // takes when no scheduler slot is active, as in unit tests).
+    fn t_listen_2(port: Term, opts: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_listen_2_inner(port, opts).map(term_of)
+    }
     fn t_accept_1(l: Term) -> Result<Term, dreamvm_error::Exception> {
         bif_accept_1_inner(l).map(term_of)
     }
@@ -8942,7 +9102,7 @@ mod tests {
         let key_path = write_temp_pem("bad-cert-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let result = bif_listen_2_inner(int(0), opts);
+        let result = t_listen_2(int(0), opts);
         assert!(result.is_ok(), "must not raise");
         let t = result.unwrap();
         // Must be {error, einval}, not {ok, _}.
@@ -8973,17 +9133,26 @@ mod tests {
     fn listen_without_certfile_returns_einval() {
         let rt = rt();
         let _g = rt.enter();
-        let result = bif_listen_2_inner(int(0), nil());
-        assert!(result.is_ok());
-        let t = result.unwrap();
-        // Should be {error, einval} since no certfile/keyfile opts given.
-        match t.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error"),
-                other => panic!("expected error atom, got {other:?}"),
-            },
-            other => panic!("expected 2-tuple, got {other:?}"),
-        }
+        // A non-empty option list reaches certificate selection; the separate
+        // empty-list clause returns `{error, nooptions}`.
+        let result = t_listen_2(int(0), list(vec![atom_term("binary")])).expect("must not raise");
+        assert_error_atom(&result, "einval");
+    }
+
+    #[test]
+    fn listen_reads_certificate_before_reporting_missing_key() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, _) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-before-key", &cert_pem);
+        let missing_key = format!(
+            "/definitely/missing/dreamvm-listen-key-{}.pem",
+            std::process::id()
+        );
+
+        let result = t_listen_2(int(0), listen_opts(&cert_path, &missing_key))
+            .expect("listen must not raise");
+        assert_error_atom(&result, "enoent");
     }
 
     #[test]
@@ -8996,7 +9165,7 @@ mod tests {
         let key_path = write_temp_pem("key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let result = bif_listen_2_inner(int(0), opts);
+        let result = t_listen_2(int(0), opts);
         assert!(result.is_ok(), "listen must not raise");
         let t = result.unwrap();
         assert!(
@@ -9015,7 +9184,7 @@ mod tests {
         let key_path = write_temp_pem("key-inv", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let result = bif_listen_2_inner(int(65536), opts);
+        let result = t_listen_2(int(65536), opts);
         assert!(result.is_err(), "port 65536 must raise badarg");
     }
 
@@ -9034,7 +9203,7 @@ mod tests {
         let opts = listen_opts(&cert_path, &key_path);
 
         // 1. Listen on an OS-assigned port.
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert!(
             is_ok_tuple(&listen_result),
             "listen must return {{ok, ListenSocket}}"
@@ -9107,7 +9276,7 @@ mod tests {
         let key_path = write_temp_pem("key-v13", &key_pem);
         let opts = listen_opts_versions(&cert_path, &key_path, &["tlsv1.3"]);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert!(is_ok_tuple(&listen_result), "listen: {listen_result:?}");
         let listener_rref_t = rref_term(&listen_result);
         let port = listener_port(&listener_rref_t);
@@ -9148,7 +9317,7 @@ mod tests {
         let key_path = write_temp_pem("key-v12", &key_pem);
         let opts = listen_opts_versions(&cert_path, &key_path, &["tlsv1.2"]);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert!(is_ok_tuple(&listen_result), "listen: {listen_result:?}");
         let listener_rref_t = rref_term(&listen_result);
         let port = listener_port(&listener_rref_t);
@@ -9244,7 +9413,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-listmode", &cert_pem);
         let key_path = write_temp_pem("key-listmode", &key_pem);
         let opts = listen_opts_list_mode(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
@@ -9269,7 +9438,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-binmode", &cert_pem);
         let key_path = write_temp_pem("key-binmode", &key_pem);
         let opts = listen_opts(&cert_path, &key_path); // includes `binary`
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
@@ -9295,7 +9464,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-setmode", &cert_pem);
         let key_path = write_temp_pem("key-setmode", &key_pem);
         let opts = listen_opts(&cert_path, &key_path); // binary mode
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
@@ -9342,7 +9511,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-hs3", &cert_pem);
         let key_path = write_temp_pem("key-hs3", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, _data_tx) = accept_with_client(&listener_rref_t);
@@ -9372,7 +9541,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-hs3mode", &cert_pem);
         let key_path = write_temp_pem("key-hs3mode", &key_pem);
         let opts = listen_opts(&cert_path, &key_path); // binary
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
@@ -9408,7 +9577,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-hs2opts", &cert_pem);
         let key_path = write_temp_pem("key-hs2opts", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, _data_tx) = accept_with_client(&listener_rref_t);
@@ -9479,7 +9648,7 @@ mod tests {
     /// rustls client offering `client_alpn`, returning the connected server
     /// socket term plus the listener term (for cleanup).
     fn accept_with_listen_opts(opts: Term, client_alpn: Vec<Vec<u8>>) -> (Term, Term) {
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert!(
             is_ok_tuple(&listen_result),
             "listen must return {{ok, ListenSocket}}: {listen_result:?}"
@@ -9601,7 +9770,7 @@ mod tests {
         let key_path = write_temp_pem("key-pc", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
         let port = listener_port(&listener_rref_t);
 
@@ -9641,7 +9810,7 @@ mod tests {
         let key_path = write_temp_pem("key-hs2", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
         let port = listener_port(&listener_rref_t);
 
@@ -9676,7 +9845,7 @@ mod tests {
         let key_path = write_temp_pem("key-opts", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
         let port = listener_port(&listener_rref_t);
 
@@ -9727,7 +9896,7 @@ mod tests {
         let key_path = write_temp_pem("key-order", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
         let port = listener_port(&listener_rref_t);
 
@@ -9826,7 +9995,7 @@ mod tests {
         let active_false = Term::tuple(vec![atom_term("active"), atom_term("false")]);
         let opts = list(vec![certfile, keyfile, atom_term("binary"), active_false]);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
 
         // getopts on the LISTEN socket directly -- no accept, no client needed.
@@ -9963,7 +10132,7 @@ mod tests {
     /// OTP: `lib/ssl/src/ssl.erl:2351`.
     #[test]
     fn listen_empty_options_returns_nooptions() {
-        let result = bif_listen_2_inner(int(443), nil()).expect("listen must not raise");
+        let result = t_listen_2(int(443), nil()).expect("listen must not raise");
         assert_eq!(
             result,
             error_tuple(Term::atom(atom_nooptions())),
@@ -9975,8 +10144,7 @@ mod tests {
     /// non-integer port with `[]` still returns `{error, nooptions}`.
     #[test]
     fn listen_empty_options_precedes_port_guard() {
-        let result =
-            bif_listen_2_inner(atom_term("not_a_port"), nil()).expect("listen must not raise");
+        let result = t_listen_2(atom_term("not_a_port"), nil()).expect("listen must not raise");
         assert_eq!(result, error_tuple(Term::atom(atom_nooptions())));
     }
 
@@ -9986,8 +10154,8 @@ mod tests {
     #[test]
     fn listen_non_integer_port_raises_function_clause() {
         let opts = list(vec![atom_term("some_opt")]);
-        let exc = bif_listen_2_inner(atom_term("not_a_port"), opts)
-            .expect_err("non-integer port must raise");
+        let exc =
+            t_listen_2(atom_term("not_a_port"), opts).expect_err("non-integer port must raise");
         match exc.value.view() {
             ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "function_clause"),
             other => panic!("expected function_clause, got {other:?}"),
@@ -10007,7 +10175,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-setopts-nl", &cert_pem);
         let key_path = write_temp_pem("key-setopts-nl", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let socket_t = rref_term(&listen_result);
 
         let bad_opts = atom_term("not_a_list");
@@ -10035,7 +10203,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-setopts-be", &cert_pem);
         let key_path = write_temp_pem("key-setopts-be", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let socket_t = rref_term(&listen_result);
 
         let bad_entry = Term::tuple(vec![atom_term("a"), int(1), int(2)]);
@@ -10069,7 +10237,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-setopts-active", &cert_pem);
         let key_path = write_temp_pem("key-setopts-active", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let socket_t = rref_term(&listen_result);
 
         let bad_active = Term::tuple(vec![atom_term("active"), atom_term("foo")]);
@@ -10191,7 +10359,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-getopts-un", &cert_pem);
         let key_path = write_temp_pem("key-getopts-un", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let socket_t = rref_term(&listen_result);
 
         let names = list(vec![atom_term("active"), atom_term("totally_unknown")]);
@@ -10227,7 +10395,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-getstat-1", &cert_pem);
         let key_path = write_temp_pem("key-getstat-1", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let socket_t = rref_term(&listen_result);
 
         let result = bif_getstat_1_inner(socket_t.clone()).expect("getstat must not raise");
@@ -10288,7 +10456,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-getstat-2", &cert_pem);
         let key_path = write_temp_pem("key-getstat-2", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let socket_t = rref_term(&listen_result);
 
         let requested = list(vec![atom_term("recv_cnt"), atom_term("send_oct")]);
@@ -10400,7 +10568,7 @@ mod tests {
         let key_path = write_temp_pem("key-cp", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
         let port = listener_port(&listener_rref_t);
 
@@ -10423,8 +10591,7 @@ mod tests {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-lp", &cert_pem);
         let key_path = write_temp_pem("key-lp", &key_pem);
-        let listen_result =
-            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let listen_result = t_listen_2(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
         let listener_rref_t = rref_term(&listen_result);
         let port = listener_port(&listener_rref_t);
 
@@ -10646,8 +10813,7 @@ mod tests {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-cp-ba", &cert_pem);
         let key_path = write_temp_pem("key-cp-ba", &key_pem);
-        let listen =
-            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let listen = t_listen_2(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
         let lref = rref_term(&listen);
         assert!(
             bif_controlling_process_2_inner(lref, atom_term("not_a_pid")).is_err(),
@@ -10662,8 +10828,7 @@ mod tests {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-cp-ein", &cert_pem);
         let key_path = write_temp_pem("key-cp-ein", &key_pem);
-        let listen =
-            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let listen = t_listen_2(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
         let lref = rref_term(&listen);
         let result =
             bif_controlling_process_2_inner(lref.clone(), pid_term(1)).expect("must not raise");
@@ -10688,8 +10853,7 @@ mod tests {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-cp-owner", &cert_pem);
         let key_path = write_temp_pem("key-cp-owner", &key_pem);
-        let listen =
-            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let listen = t_listen_2(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
         let lref = rref_term(&listen);
         let listener = lookup_tls_listener(match lref.view() {
             ReprView::Resource(rref) => rref,
@@ -11543,7 +11707,7 @@ mod tests {
         let ca_path = write_temp_pem("vp-ca", &ca_pem);
 
         let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, None);
-        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen = t_listen_2(int(0), opts).expect("listen must not raise");
         let lref = rref_term(&listen);
         let port = listener_port(&lref);
 
@@ -11586,7 +11750,7 @@ mod tests {
         let (untrusted_cert, untrusted_key) = gen_untrusted_client_cert();
 
         let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, None);
-        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen = t_listen_2(int(0), opts).expect("listen must not raise");
         let lref = rref_term(&listen);
         let port = listener_port(&lref);
 
@@ -11618,7 +11782,7 @@ mod tests {
         let ca_path = write_temp_pem("vp-nc-ca", &ca_pem);
 
         let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, Some(true));
-        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen = t_listen_2(int(0), opts).expect("listen must not raise");
         let lref = rref_term(&listen);
         let port = listener_port(&lref);
 
@@ -11648,7 +11812,7 @@ mod tests {
         let ca_path = write_temp_pem("vp-of-ca", &ca_pem);
 
         let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, Some(false));
-        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen = t_listen_2(int(0), opts).expect("listen must not raise");
         let lref = rref_term(&listen);
         let port = listener_port(&lref);
 
@@ -11688,7 +11852,7 @@ mod tests {
             Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
             Term::tuple(vec![atom_term("fail_if_no_peer_cert"), atom_term("true")]),
         ]);
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert_options_incompatible(&result);
     }
 
@@ -11710,7 +11874,7 @@ mod tests {
             Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
             Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
         ]);
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert_options_incompatible(&result);
     }
 
@@ -11869,8 +12033,7 @@ mod tests {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("captured-registry-cert", &cert_pem);
         let key_path = write_temp_pem("captured-registry-key", &key_pem);
-        let listen_result =
-            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let listen_result = t_listen_2(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
         let listener = rref_term(&listen_result);
         let port = listener_port(&listener);
         let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
@@ -12107,6 +12270,152 @@ mod tests {
     // NativeOutcome::Trap path
     // -----------------------------------------------------------------------
 
+    /// A scheduler-attributed `ssl:listen/2` must return before a real
+    /// certificate-file read completes, and the read must be charged to this
+    /// VM's bounded blocking pool.
+    #[cfg(unix)]
+    #[test]
+    fn listen_file_read_traps_and_is_charged_to_the_blocking_pool() {
+        let rt = rt();
+        let _enter = rt.enter();
+        let vm = Arc::new(TlsRegistry::new());
+        set_current_tls_registry(Arc::clone(&vm));
+        let accounting = Arc::new(
+            dreamvm_resources::blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+        );
+        dreamvm_resources::blocking_pool::set_current(Arc::clone(&accounting));
+
+        let fifo_dir = tempfile::tempdir().expect("temporary FIFO directory");
+        let cert_fifo = fifo_dir.path().join("listener-cert.pem");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&cert_fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo must create the certificate FIFO");
+        let (cert_pem, key_pem) = gen_self_signed();
+        let key_path = write_temp_pem("blocking-listen-key", &key_pem);
+        let opts = listen_opts(cert_fifo.to_str().expect("FIFO path is UTF-8"), &key_path);
+
+        let owner = pid_of(&pid_term(88100));
+        async_bif::set_current_pid(owner.clone());
+        let outcome = bif_listen_2_inner(int(0), opts).expect("listen admission");
+        async_bif::clear_current_pid();
+        dreamvm_resources::blocking_pool::clear_current();
+        let NativeOutcome::Trap(mut trap) = outcome else {
+            panic!("scheduler-attributed file-backed listen must trap");
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while accounting.in_flight() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            accounting.in_flight(),
+            1,
+            "the blocked certificate read must be attributed to this VM"
+        );
+
+        let writer = std::thread::spawn(move || {
+            let mut fifo = std::fs::OpenOptions::new()
+                .write(true)
+                .open(cert_fifo)
+                .expect("open certificate FIFO writer");
+            fifo.write_all(&cert_pem).expect("write certificate PEM");
+        });
+        let result = rt.block_on(async {
+            let waker = std::task::Waker::noop();
+            let mut context = std::task::Context::from_waker(waker);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match trap.as_mut().poll(&mut context) {
+                    std::task::Poll::Ready(result) => break result.expect("listen completion"),
+                    std::task::Poll::Pending if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    std::task::Poll::Pending => panic!("listen trap did not complete"),
+                }
+            }
+        });
+        writer.join().expect("certificate FIFO writer");
+
+        assert!(
+            is_ok_tuple(&result),
+            "listen must succeed after the PEM arrives"
+        );
+        let listener_term = rref_term(&result);
+        let listener_ref = match listener_term.view() {
+            ReprView::Resource(rref) => rref,
+            _ => unreachable!("listen result contains a resource"),
+        };
+        assert_eq!(
+            lookup_tls_listener(listener_ref)
+                .expect("listener registered in captured VM")
+                .with_value(TlsListenerState::owner)
+                .expect("listener remains open"),
+            Some(owner),
+            "the resumed listener keeps the original caller as owner"
+        );
+        assert_eq!(
+            accounting.in_flight(),
+            0,
+            "blocking-pool accounting must drain after completion"
+        );
+        let _ = t_close_1(listener_term);
+        clear_current_tls_registry();
+    }
+
+    #[test]
+    fn cancelling_listen_before_resume_never_binds_or_registers() {
+        let rt = rt();
+        let _enter = rt.enter();
+        let vm = Arc::new(TlsRegistry::new());
+        set_current_tls_registry(Arc::clone(&vm));
+        let before = vm.listeners.lock().expect("listener table").len();
+
+        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            .expect("reserve test port");
+        let port = probe.local_addr().expect("probe address").port();
+        drop(probe);
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cancelled-listen-cert", &cert_pem);
+        let key_path = write_temp_pem("cancelled-listen-key", &key_pem);
+
+        async_bif::set_current_pid(pid_of(&pid_term(88103)));
+        let outcome = bif_listen_2_inner(int(i64::from(port)), listen_opts(&cert_path, &key_path))
+            .expect("listen admission");
+        async_bif::clear_current_pid();
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("scheduler-attributed listen must trap");
+        };
+        drop(trap);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        assert_eq!(
+            vm.listeners.lock().expect("listener table").len(),
+            before,
+            "a cancelled listen must not publish a registry entry"
+        );
+        let rebound = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+            .expect("a cancelled listen must not bind the port");
+        drop(rebound);
+        clear_current_tls_registry();
+    }
+
+    #[test]
+    fn listen_preserves_ca_before_server_certificate_error_order() {
+        let missing_ca = format!(
+            "/definitely/missing/dreamvm-listen-ca-{}.pem",
+            std::process::id()
+        );
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
+            Term::tuple(vec![atom_term("cacertfile"), binary(missing_ca.as_bytes())]),
+        ]);
+
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
+        assert_error_atom(&result, "enoent");
+    }
+
     #[test]
     fn transport_accept_returns_bif_return_trap_in_slot() {
         // Verify that ssl:transport_accept/1 returns NativeOutcome::Trap when a
@@ -12117,7 +12426,7 @@ mod tests {
         let cert_path = write_temp_pem("trap-test-cert", &cert_pem);
         let key_path = write_temp_pem("trap-test-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must succeed");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must succeed");
         let listener_rref_t = rref_term(&listen_result);
 
         // Simulate scheduler slot.
@@ -12161,7 +12470,7 @@ mod tests {
         let cert_path = write_temp_pem("trap2-test-cert", &cert_pem);
         let key_path = write_temp_pem("trap2-test-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must succeed");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must succeed");
         let listener_rref_t = rref_term(&listen_result);
 
         let fake_pid = pid_term(88102);
@@ -12924,7 +13233,7 @@ mod tests {
         let key_path = write_temp_pem("ci-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_rref = rref_term(&listen_result);
         let port = listener_port(&listener_rref);
 
@@ -12965,7 +13274,7 @@ mod tests {
         let key_path = write_temp_pem("ci2-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_rref = rref_term(&listen_result);
         let port = listener_port(&listener_rref);
 
@@ -13010,7 +13319,7 @@ mod tests {
         let key_path = write_temp_pem("ci-cs-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_rref = rref_term(&listen_result);
         let port = listener_port(&listener_rref);
 
@@ -13089,7 +13398,7 @@ mod tests {
         let key_path = write_temp_pem("ci-legacy-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_rref = rref_term(&listen_result);
         let port = listener_port(&listener_rref);
 
@@ -13132,7 +13441,7 @@ mod tests {
         let key_path = write_temp_pem("ci2-cs-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_rref = rref_term(&listen_result);
         let port = listener_port(&listener_rref);
 
@@ -13258,7 +13567,7 @@ mod tests {
         let key_path = write_temp_pem("sni-srv-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_rref = rref_term(&listen_result);
         let port = listener_port(&listener_rref);
 
@@ -13365,7 +13674,7 @@ mod tests {
         let key_path = write_temp_pem("so-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_rref = rref_term(&listen_result);
         let port = listener_port(&listener_rref);
         let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
@@ -13474,7 +13783,7 @@ mod tests {
         let key_path = write_temp_pem("key-gsc", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_t = rref_term(&listen_result);
         let port = listener_port(&listener_t);
 
@@ -13591,7 +13900,7 @@ mod tests {
             list(vec![sni_entry]),
         ])]);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert!(
             is_ok_tuple(&listen_result),
             "listen with sni_hosts must return {{ok, ListenSocket}}: {listen_result:?}"
@@ -13645,7 +13954,7 @@ mod tests {
             Term::tuple(vec![atom_term("sni_fun"), atom_term("some_fun")]),
         ]);
 
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
 
         // Expect {error, {options, sni_fun}}.
         let is_sni_fun_error = match result.view() {
@@ -13700,7 +14009,7 @@ mod tests {
             Term::tuple(vec![atom_term("sni_fun"), atom_term("some_fun")]),
         ]);
 
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
 
         // Expect {error, {options, incompatible, [sni_fun, sni_hosts]}}.
         let is_incompatible_error = match result.view() {
@@ -13759,7 +14068,7 @@ mod tests {
             ]),
         ]);
 
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert_eq!(
             result,
             options_error(atom_term("verify_fun")),
@@ -14013,7 +14322,7 @@ mod tests {
             Term::tuple(vec![atom_term("keyfile"), binary(b"/dev/null")]),
             Term::tuple(vec![atom_term("sni_fun"), atom_term("some_fun")]),
         ]);
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
         match result.view() {
             ReprView::Tuple(e)
                 if e.len() == 2
@@ -14134,7 +14443,7 @@ mod tests {
             Term::tuple(vec![atom_term("stapling"), atom_term("staple")]),
         ]);
 
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
         // {error, {option, client_only, stapling}}
         let ReprView::Tuple(top) = result.view() else {
             panic!("expected an error tuple: {result:?}")
@@ -14276,7 +14585,7 @@ mod tests {
                 .to_vec();
 
         let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, Some(true));
-        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen = t_listen_2(int(0), opts).expect("listen must not raise");
         let lref = rref_term(&listen);
         let port = listener_port(&lref);
 
@@ -14956,7 +15265,7 @@ mod tests {
         let key_path = write_temp_pem("sr-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
 
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listen_result = t_listen_2(int(0), opts).expect("listen");
         let listener_rref = rref_term(&listen_result);
         let port = listener_port(&listener_rref);
 
@@ -15661,7 +15970,7 @@ mod tests {
         let cert_path = write_temp_pem("cert-sweep", &cert_pem);
         let key_path = write_temp_pem("key-sweep", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must not raise");
         let listener_rref_t = rref_term(&listen_result);
         let (server_rref_t, _data_tx) = accept_with_client(&listener_rref_t);
         (server_rref_t, listener_rref_t)
@@ -16097,7 +16406,7 @@ mod tests {
         let cert_path = write_temp_pem("close2-lst-cert", &cert_pem);
         let key_path = write_temp_pem("close2-lst-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must succeed");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must succeed");
         let lref = rref_term(&listen_result);
         let result = t_close_2(lref, int(0)).expect("close/2 must not raise");
         assert!(
@@ -16157,7 +16466,7 @@ mod tests {
         let binary_opt = atom_term("binary");
         let opts = list(vec![certs_keys_opt, binary_opt]);
 
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
         assert!(
             is_ok_tuple(&result),
             "ssl:listen/2 with certs_keys must return {{ok, Listener}}: {result:?}"
@@ -16177,7 +16486,7 @@ mod tests {
         let _g = rt.enter();
         let certs_keys_opt = Term::tuple(vec![atom_term("certs_keys"), nil()]);
         let opts = list(vec![certs_keys_opt]);
-        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let result = t_listen_2(int(0), opts).expect("listen must not raise");
         // Must be {error, {options, {no_cert, no_cert_or_key_specified}}}.
         match result.view() {
             ReprView::Tuple(outer) if outer.len() == 2 => {
@@ -16324,7 +16633,7 @@ mod tests {
         let cert_path = write_temp_pem("ta2-timeout-cert", &cert_pem);
         let key_path = write_temp_pem("ta2-timeout-key", &key_pem);
         let opts = listen_opts(&cert_path, &key_path);
-        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must succeed");
+        let listen_result = t_listen_2(int(0), opts).expect("listen must succeed");
         let lref = rref_term(&listen_result);
 
         // Call transport_accept/2 with a 50ms timeout and no connecting client.

@@ -65,6 +65,12 @@
 //! ClientHello handshakes on the client side, TLS 1.2 renegotiation, and manual
 //! session-ticket replay.
 //!
+//! File-backed `ssl:listen/2` configuration does not read or parse PEM on a
+//! scheduler worker. DREAM validates the option shape, parks the calling
+//! process while its bounded blocking pool builds the TLS configuration, then
+//! resumes that process to bind and register the listener. Cancellation before
+//! resume cannot leave a bound or registered listener behind.
+//!
 //! Automatic client resumption is isolated per VM. rustls requires the
 //! certificate-verifier identity that created a ticket to stay alive, so the
 //! registry retains a bounded set of verifier identities alongside its bounded

@@ -52,6 +52,16 @@ scheduler parks the BEAM process while Tokio drives the handshake, read, write,
 accept, or connect. Socket metadata and ordinary `getsockopt` or `setsockopt`
 calls stay synchronous and do not block on a Tokio runtime.
 
+File-backed `ssl:listen/2` configuration also parks the caller. Option-shape
+validation remains synchronous, but CA, certificate, and key file reads, PEM
+parsing, trust-store construction, signing-key validation, and rustls
+`ServerConfig` construction run as one job on DREAM's bounded blocking pool.
+The resumed process performs the bounded socket bind and publishes the
+listener in its captured VM registry. If the caller exits first, cancellation
+may not interrupt a file syscall already in progress, but its result is
+discarded and no listener is bound or registered. Saturated blocking-work
+admission raises `system_limit`.
+
 Each connected socket splits its TLS stream into independently lockable read
 and write halves. A parked receive therefore does not prevent a concurrent
 send. Session metadata needed by inspection functions is captured before the
