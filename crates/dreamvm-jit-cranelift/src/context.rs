@@ -157,10 +157,8 @@ impl MaterializationStore {
                         }
                         SerializedArtifactMaterial::operand_encoding(encoding)
                     }
-                    MaterialEntry::BsCommands(_) => {
-                        Err(ArtifactMaterialEncodingError::UnsupportedKind {
-                            kind: dreamvm_native_code::ArtifactMaterialKind::BitSyntaxCommands,
-                        })
+                    MaterialEntry::BsCommands(index) => {
+                        SerializedArtifactMaterial::bit_syntax_commands(&self.bs_commands[index])
                     }
                 };
                 result.map_err(|error| (ordinal, error))

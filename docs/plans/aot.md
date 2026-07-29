@@ -21,9 +21,9 @@ Checked items are prerequisites already on main. AOT implementation is active
 at the internal object-and-manifest boundary. Canonical recipes, complete
 module emission for the represented material families, strict import
 validation, and a deterministic manifest derived from final ELF inspection are
-landed. Bit-syntax commands still fail closed until their typed store has
-canonical object serialization. AOT remains unavailable: no checked
-prerequisite implies that DREAM can link, bind, or execute an AOT object.
+landed. Every current typed material family has a canonical object
+serialization. AOT remains unavailable: no checked prerequisite implies that
+DREAM can link, materialize, bind, or execute an AOT object.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -79,8 +79,10 @@ prerequisite implies that DREAM can link, bind, or execute an AOT object.
 > ETF blobs now live in readonly object data and the same final-ELF inspection
 > supplies their manifest identities. Canonical select-case vectors use the
 > same path, and operand vectors encode literal references as dense ordinals
-> rather than pointers. Bit-syntax commands remain part of the first item.
-> Static assembly and runtime registration remain separate later slices.
+> rather than pointers. Every current bit-syntax command variant has an
+> exhaustive stable tagged encoding. Static assembly, artifact decoding and
+> runtime materialization, registration, and execution remain separate later
+> slices.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -93,7 +95,7 @@ prerequisite implies that DREAM can link, bind, or execute an AOT object.
   imports or relocations. A real `arith.beam` leaf is byte-identical across
   repeated emissions, while a post-lowering machine import relocation is
   rejected.
-- [ ] Emit one deterministic object and complete manifest per exact module
+- [x] Emit one deterministic object and complete manifest per exact module
   artifact; reject unresolved, private, or incompatible imports. The
   current product records exact object identity, ABI requirements, definitions,
   linkage, calling conventions, catalog order, rejected entries, local-context
@@ -103,10 +105,9 @@ prerequisite implies that DREAM can link, bind, or execute an AOT object.
   conservative binding does not fabricate a call site. Lowering inventories
   are retained rather than discarded. Canonical typed envelopes, readonly
   local data symbols, and exact object-to-manifest validation are complete for
-  portable ETF literals, dense select-case vectors, and pointer-free operand
-  encodings. Bit-syntax command vectors still fail closed at their exact
-  material ordinal. This item remains open until that family is represented
-  too.
+  portable ETF literals, dense select-case vectors, pointer-free operand
+  encodings, and every current typed bit-syntax command. Nonportable terms
+  fail closed at their exact material ordinal.
 - [ ] Make generated `dreamvm build` projects compile or copy exact objects,
   link them statically, retain descriptors under dead stripping, and expose
   artifact provenance without runtime-loaded sidecars.
@@ -137,8 +138,10 @@ artifact-local symbols, a versioned two-pointer native entry/context ABI,
 backend-neutral Cranelift declaration/definition/lowering, stable typed
 materialization stores, an indirect validated runtime-helper catalog, and one
 private complete object-plus-manifest product for portable literals and
-select-case and operand vectors, with bit-syntax materials rejected. JIT
-finalization and executable-memory ownership remain in the JIT adapter.
+select-case, operand, and bit-syntax vectors. JIT finalization and
+executable-memory ownership remain in the JIT adapter. Static linking,
+artifact decoding and runtime materialization, registration, and execution
+remain absent.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -171,8 +174,8 @@ admission. It accepts only the exact baseline target/compiler/codegen policy,
 defines the closed graph through one `ObjectModule`, and retains each
 definition's lowering inventory. Portable literals, dense select-case vectors,
 and pointer-free operand encodings use the versioned canonical material
-envelope and exact readonly data symbols. Bit-syntax commands fail closed until
-their canonical typed serialization lands.
+envelope and exact readonly data symbols. Every current bit-syntax command
+variant uses an exhaustive stable tagged encoding in the same envelope.
 
 The adapter parses the finished ELF rather than trusting completed CLIF alone.
 Exact symbols and linkage must match the plan, every nonempty undefined symbol
@@ -182,8 +185,8 @@ manifest. The manifest binds the exact persistent key, object digest, ABI
 requirements, definitions, catalog order, local contexts, rejected entries,
 and relocations back to the object bytes. Context bindings describe the dense
 runtime table; relocations independently describe actual final-object call
-sites and must all resolve through that table. Complete material serialization,
-assembly, registration, and execution remain open.
+sites and must all resolve through that table. Assembly, artifact decoding and
+runtime materialization, registration, and execution remain open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

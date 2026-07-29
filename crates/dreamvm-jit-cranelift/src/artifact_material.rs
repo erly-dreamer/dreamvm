@@ -1,3 +1,4 @@
+use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
 use dreamvm_native_code::{ArtifactMaterial, ArtifactMaterialKind};
 use dreamvm_term::Term;
 
@@ -9,8 +10,6 @@ const MATERIAL_HEADER_LEN: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ArtifactMaterialEncodingError {
-    #[error("material kind {kind:?} has no canonical object serialization")]
-    UnsupportedKind { kind: ArtifactMaterialKind },
     #[error(
         "material kind {kind:?} contains a term that cannot be encoded as portable ETF: {source}"
     )]
@@ -96,6 +95,92 @@ impl SerializedArtifactMaterial {
         Ok(Self::from_payload(kind, &payload))
     }
 
+    pub(crate) fn bit_syntax_commands(
+        commands: &[BsMatchCommand],
+    ) -> Result<Self, ArtifactMaterialEncodingError> {
+        let kind = ArtifactMaterialKind::BitSyntaxCommands;
+        let count = u32::try_from(commands.len()).map_err(|_| {
+            ArtifactMaterialEncodingError::TooManyElements {
+                kind,
+                count: commands.len(),
+            }
+        })?;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&count.to_le_bytes());
+        for command in commands {
+            match command {
+                BsMatchCommand::EnsureAtLeast { size, unit } => {
+                    payload.push(1);
+                    payload.extend_from_slice(&size.to_le_bytes());
+                    payload.extend_from_slice(&unit.to_le_bytes());
+                }
+                BsMatchCommand::EnsureExactly { stride } => {
+                    payload.push(2);
+                    payload.extend_from_slice(&stride.to_le_bytes());
+                }
+                BsMatchCommand::Integer {
+                    live,
+                    flags,
+                    size,
+                    unit,
+                    dst,
+                } => {
+                    payload.push(3);
+                    payload.extend_from_slice(&live.to_le_bytes());
+                    payload.push(encode_bs_flags(*flags));
+                    payload.extend_from_slice(&size.to_le_bytes());
+                    payload.extend_from_slice(&unit.to_le_bytes());
+                    encode_register(&mut payload, *dst);
+                }
+                BsMatchCommand::Binary {
+                    live,
+                    flags,
+                    size,
+                    unit,
+                    dst,
+                } => {
+                    payload.push(4);
+                    payload.extend_from_slice(&live.to_le_bytes());
+                    payload.push(encode_bs_flags(*flags));
+                    match size {
+                        Some(size) => {
+                            payload.push(1);
+                            payload.extend_from_slice(&size.to_le_bytes());
+                        }
+                        None => payload.push(0),
+                    }
+                    payload.extend_from_slice(&unit.to_le_bytes());
+                    encode_register(&mut payload, *dst);
+                }
+                BsMatchCommand::Eq { bits, value } => {
+                    payload.push(5);
+                    payload.extend_from_slice(&bits.to_le_bytes());
+                    payload.extend_from_slice(&value.to_le_bytes());
+                }
+                BsMatchCommand::Skip { stride } => {
+                    payload.push(6);
+                    payload.extend_from_slice(&stride.to_le_bytes());
+                }
+                BsMatchCommand::GetTail { live, unit, dst } => {
+                    payload.push(7);
+                    payload.extend_from_slice(&live.to_le_bytes());
+                    payload.extend_from_slice(&unit.to_le_bytes());
+                    encode_register(&mut payload, *dst);
+                }
+                BsMatchCommand::Utf8 { live, flags, dst } => {
+                    encode_utf_command(&mut payload, 8, *live, *flags, *dst);
+                }
+                BsMatchCommand::Utf16 { live, flags, dst } => {
+                    encode_utf_command(&mut payload, 9, *live, *flags, *dst);
+                }
+                BsMatchCommand::Utf32 { live, flags, dst } => {
+                    encode_utf_command(&mut payload, 10, *live, *flags, *dst);
+                }
+            }
+        }
+        Ok(Self::from_payload(kind, &payload))
+    }
+
     fn from_payload(kind: ArtifactMaterialKind, payload: &[u8]) -> Self {
         let mut bytes = Vec::with_capacity(MATERIAL_HEADER_LEN + payload.len());
         bytes.extend_from_slice(MATERIAL_MAGIC);
@@ -120,6 +205,26 @@ impl SerializedArtifactMaterial {
     }
 }
 
+fn encode_bs_flags(flags: BsFieldFlags) -> u8 {
+    u8::from(flags.little) | (u8::from(flags.signed) << 1) | (u8::from(flags.native) << 2)
+}
+
+fn encode_register(bytes: &mut Vec<u8>, register: Register) {
+    let (kind, index) = match register {
+        Register::X(index) => (1, index),
+        Register::Y(index) => (2, index),
+    };
+    bytes.push(kind);
+    bytes.extend_from_slice(&index.to_le_bytes());
+}
+
+fn encode_utf_command(bytes: &mut Vec<u8>, tag: u8, live: u32, flags: BsFieldFlags, dst: Register) {
+    bytes.push(tag);
+    bytes.extend_from_slice(&live.to_le_bytes());
+    bytes.push(encode_bs_flags(flags));
+    encode_register(bytes, dst);
+}
+
 fn encode_term(
     kind: ArtifactMaterialKind,
     value: &Term,
@@ -130,6 +235,7 @@ fn encode_term(
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
     use dreamvm_native_code::ArtifactMaterialKind;
     use dreamvm_term::Term;
 
@@ -138,6 +244,34 @@ mod tests {
     use super::{
         MATERIAL_ENCODING_VERSION, MATERIAL_HEADER_LEN, MATERIAL_MAGIC, SerializedArtifactMaterial,
     };
+
+    fn take<const N: usize>(bytes: &[u8], cursor: &mut usize) -> [u8; N] {
+        let value = bytes[*cursor..*cursor + N]
+            .try_into()
+            .expect("canonical field width");
+        *cursor += N;
+        value
+    }
+
+    fn take_u8(bytes: &[u8], cursor: &mut usize) -> u8 {
+        take::<1>(bytes, cursor)[0]
+    }
+
+    fn take_u16(bytes: &[u8], cursor: &mut usize) -> u16 {
+        u16::from_le_bytes(take(bytes, cursor))
+    }
+
+    fn take_u32(bytes: &[u8], cursor: &mut usize) -> u32 {
+        u32::from_le_bytes(take(bytes, cursor))
+    }
+
+    fn take_u64(bytes: &[u8], cursor: &mut usize) -> u64 {
+        u64::from_le_bytes(take(bytes, cursor))
+    }
+
+    fn take_i64(bytes: &[u8], cursor: &mut usize) -> i64 {
+        i64::from_le_bytes(take(bytes, cursor))
+    }
 
     #[test]
     fn literal_blob_has_canonical_typed_envelope_and_etf_payload() {
@@ -252,5 +386,132 @@ mod tests {
                 super::ArtifactMaterialEncodingError::InvalidLiteralReference { ordinal: 0 }
             ))
         ));
+    }
+
+    #[test]
+    fn bit_syntax_encoding_covers_every_typed_command_shape() {
+        let flags = BsFieldFlags {
+            little: true,
+            signed: true,
+            native: false,
+        };
+        let commands = vec![
+            BsMatchCommand::EnsureAtLeast { size: 9, unit: 8 },
+            BsMatchCommand::EnsureExactly { stride: 17 },
+            BsMatchCommand::Integer {
+                live: 2,
+                flags,
+                size: 3,
+                unit: 4,
+                dst: Register::X(5),
+            },
+            BsMatchCommand::Binary {
+                live: 6,
+                flags,
+                size: Some(7),
+                unit: 8,
+                dst: Register::Y(9),
+            },
+            BsMatchCommand::Binary {
+                live: 10,
+                flags,
+                size: None,
+                unit: 11,
+                dst: Register::X(12),
+            },
+            BsMatchCommand::Eq {
+                bits: 13,
+                value: -14,
+            },
+            BsMatchCommand::Skip { stride: 15 },
+            BsMatchCommand::GetTail {
+                live: 16,
+                unit: 17,
+                dst: Register::Y(18),
+            },
+            BsMatchCommand::Utf8 {
+                live: 19,
+                flags,
+                dst: Register::X(20),
+            },
+            BsMatchCommand::Utf16 {
+                live: 21,
+                flags,
+                dst: Register::Y(22),
+            },
+            BsMatchCommand::Utf32 {
+                live: 23,
+                flags,
+                dst: Register::X(24),
+            },
+        ];
+        let material = SerializedArtifactMaterial::bit_syntax_commands(&commands)
+            .expect("all typed bit-syntax commands are representable");
+        let bytes = material.bytes();
+        let payload = &bytes[MATERIAL_HEADER_LEN..];
+
+        assert_eq!(bytes[10], ArtifactMaterialKind::BitSyntaxCommands as u8);
+        let mut cursor = 0;
+        assert_eq!(take_u32(payload, &mut cursor), commands.len() as u32);
+
+        assert_eq!(take_u8(payload, &mut cursor), 1);
+        assert_eq!(take_u64(payload, &mut cursor), 9);
+        assert_eq!(take_u32(payload, &mut cursor), 8);
+
+        assert_eq!(take_u8(payload, &mut cursor), 2);
+        assert_eq!(take_u64(payload, &mut cursor), 17);
+
+        assert_eq!(take_u8(payload, &mut cursor), 3);
+        assert_eq!(take_u32(payload, &mut cursor), 2);
+        assert_eq!(take_u8(payload, &mut cursor), 0b011);
+        assert_eq!(take_u64(payload, &mut cursor), 3);
+        assert_eq!(take_u32(payload, &mut cursor), 4);
+        assert_eq!(take_u8(payload, &mut cursor), 1);
+        assert_eq!(take_u16(payload, &mut cursor), 5);
+
+        assert_eq!(take_u8(payload, &mut cursor), 4);
+        assert_eq!(take_u32(payload, &mut cursor), 6);
+        assert_eq!(take_u8(payload, &mut cursor), 0b011);
+        assert_eq!(take_u8(payload, &mut cursor), 1);
+        assert_eq!(take_u64(payload, &mut cursor), 7);
+        assert_eq!(take_u32(payload, &mut cursor), 8);
+        assert_eq!(take_u8(payload, &mut cursor), 2);
+        assert_eq!(take_u16(payload, &mut cursor), 9);
+
+        assert_eq!(take_u8(payload, &mut cursor), 4);
+        assert_eq!(take_u32(payload, &mut cursor), 10);
+        assert_eq!(take_u8(payload, &mut cursor), 0b011);
+        assert_eq!(take_u8(payload, &mut cursor), 0);
+        assert_eq!(take_u32(payload, &mut cursor), 11);
+        assert_eq!(take_u8(payload, &mut cursor), 1);
+        assert_eq!(take_u16(payload, &mut cursor), 12);
+
+        assert_eq!(take_u8(payload, &mut cursor), 5);
+        assert_eq!(take_u64(payload, &mut cursor), 13);
+        assert_eq!(take_i64(payload, &mut cursor), -14);
+
+        assert_eq!(take_u8(payload, &mut cursor), 6);
+        assert_eq!(take_u64(payload, &mut cursor), 15);
+
+        assert_eq!(take_u8(payload, &mut cursor), 7);
+        assert_eq!(take_u32(payload, &mut cursor), 16);
+        assert_eq!(take_u32(payload, &mut cursor), 17);
+        assert_eq!(take_u8(payload, &mut cursor), 2);
+        assert_eq!(take_u16(payload, &mut cursor), 18);
+
+        for (tag, live, register_tag, register) in
+            [(8, 19_u32, 1, 20_u16), (9, 21, 2, 22), (10, 23, 1, 24)]
+        {
+            assert_eq!(take_u8(payload, &mut cursor), tag);
+            assert_eq!(take_u32(payload, &mut cursor), live);
+            assert_eq!(take_u8(payload, &mut cursor), 0b011);
+            assert_eq!(take_u8(payload, &mut cursor), register_tag);
+            assert_eq!(take_u16(payload, &mut cursor), register);
+        }
+        assert_eq!(cursor, payload.len());
+        material
+            .identity()
+            .validate_bytes(bytes)
+            .expect("identity covers exact bit-syntax blob");
     }
 }

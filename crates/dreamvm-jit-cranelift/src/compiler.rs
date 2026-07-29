@@ -17921,7 +17921,7 @@ mod tests {
     }
 
     #[test]
-    fn bit_syntax_materials_still_fail_closed_at_their_exact_ordinal() {
+    fn real_bit_syntax_materials_are_embedded_and_manifested_deterministically() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("bin_match", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
@@ -17930,15 +17930,23 @@ mod tests {
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("bit-syntax plan must project exactly");
 
-        assert!(matches!(
-            emit_artifact_module_product(&plan, &module, &bif_table),
-            Err(ArtifactObjectError::MaterialSerialization {
-                source: ArtifactMaterialEncodingError::UnsupportedKind {
-                    kind: ArtifactMaterialKind::BitSyntaxCommands,
-                },
-                ..
-            })
-        ));
+        let first = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("bit-syntax product must emit");
+        let second = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("repeated bit-syntax product must emit");
+        assert_eq!(first, second);
+        assert!(
+            first
+                .manifest
+                .definitions()
+                .iter()
+                .flat_map(|definition| definition.materials())
+                .any(|material| material.kind() == ArtifactMaterialKind::BitSyntaxCommands)
+        );
+        first
+            .manifest
+            .validate_object(&first.object)
+            .expect("bit-syntax product object identity");
     }
 
     #[test]
