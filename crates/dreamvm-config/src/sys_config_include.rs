@@ -103,6 +103,15 @@ pub enum SysConfigIncludeError {
         /// the enum variant size down (clippy::result_large_err).
         source: Box<SysConfigError>,
     },
+    /// An OTP-style string include loaded a child that itself contains a
+    /// string include.
+    #[error("sys.config in {path}: nested string include is invalid: {nested_path}")]
+    NestedStringInclude {
+        /// The child file containing the nested include.
+        path: PathBuf,
+        /// The nested include path as written in the child file.
+        nested_path: String,
+    },
     /// The root path could not be canonicalised.
     #[error("cannot canonicalise {path}: {source}")]
     CanonicaliseFailed {
@@ -159,7 +168,8 @@ pub enum SysConfigIncludeError {
 /// ([`SysConfigIncludeError::CycleDetected`]), a parse error
 /// ([`SysConfigIncludeError::ParseError`]), a structural mismatch
 /// ([`SysConfigIncludeError::NotAList`] / [`SysConfigIncludeError::TrailingTerm`]
-/// / [`SysConfigIncludeError::InvalidEntry`]), a canonicalisation failure
+/// / [`SysConfigIncludeError::InvalidEntry`] /
+/// [`SysConfigIncludeError::NestedStringInclude`]), a canonicalisation failure
 /// ([`SysConfigIncludeError::CanonicaliseFailed`]), or a chain that exceeds
 /// the depth cap ([`SysConfigIncludeError::DepthLimitExceeded`]).
 pub fn load_sys_config(path: &Path) -> Result<SysConfig, SysConfigIncludeError> {
@@ -290,21 +300,12 @@ fn expand_entries(
                     }
                 })?;
                 // OTP: nested string includes in the child crash in merge_env;
-                // surface as InvalidEntry rather than recursing.
+                // surface a typed error rather than recursing.
                 for entry in child_cfg.entries {
                     if let SysConfigEntry::Include { path: nested_path } = &entry {
-                        return Err(SysConfigIncludeError::InvalidEntry {
+                        return Err(SysConfigIncludeError::NestedStringInclude {
                             path: abs.clone(),
-                            source: Box::new(SysConfigError::InvalidEntry {
-                                term: erly_etf::Term::Atom(
-                                    format!("nested include: {nested_path}")
-                                        .parse()
-                                        .unwrap_or_else(|_| {
-                                            erly_symbols::Atom::from_utf8(b"nested_include")
-                                                .unwrap()
-                                        }),
-                                ),
-                            }),
+                            nested_path: nested_path.clone(),
                         });
                     }
                     out.push(entry);
@@ -571,6 +572,23 @@ mod tests {
         let cfg = load_sys_config(&dir.path().join("parent.config")).unwrap();
         let sasl: erly_symbols::Atom = "sasl".parse().unwrap();
         assert!(cfg.merged_env().contains_key(&sasl));
+    }
+
+    #[test]
+    fn nested_string_include_error_preserves_nested_path() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "child.config", b"[\"grandchild\"].");
+        write_temp(&dir, "parent.config", b"[\"child\"].");
+
+        let err = load_sys_config(&dir.path().join("parent.config")).unwrap_err();
+        match &err {
+            SysConfigIncludeError::NestedStringInclude { path, nested_path } => {
+                assert_eq!(path, &dir.path().join("child.config"));
+                assert_eq!(nested_path, "grandchild");
+            }
+            other => panic!("expected nested string include error, got {other:?}"),
+        }
+        assert!(err.to_string().contains("grandchild"));
     }
 
     #[test]

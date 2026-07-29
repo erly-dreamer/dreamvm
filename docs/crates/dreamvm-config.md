@@ -115,6 +115,8 @@ The filename warning gap has a durable owner in the repository backlog.
 `{config, Path}` and string includes with cycle and depth checks.
 Include paths may omit the `.config` suffix; the loader appends it with the
 same basename normalization as OTP's `application_controller`.
+OTP-style string includes expand one level. A string include within the loaded
+child is rejected with `NestedStringInclude`, which reports both file paths.
 The top-level empty configuration `[].` is valid. An empty list inside the
 configuration, `[[]].`, is instead an empty filename include and fails startup,
 matching `application_controller:check_conf_sys/4`.
