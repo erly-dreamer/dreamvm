@@ -54,8 +54,8 @@ use dreamvm_node_substrate::NativeCallbackHandle;
 use erly_etf::Term as EtfTerm;
 
 use crate::atoms::{
-    atom_badarg, atom_binary, atom_cacerts, atom_closed, atom_einval, atom_enoent, atom_error,
-    atom_fail_if_no_peer_cert, atom_incompatible, atom_list, atom_no_cert,
+    atom_badarg, atom_binary, atom_cacerts, atom_closed, atom_einval, atom_emfile, atom_enfile,
+    atom_enoent, atom_error, atom_fail_if_no_peer_cert, atom_incompatible, atom_list, atom_no_cert,
     atom_no_cert_or_key_specified, atom_no_runtime, atom_nooptions, atom_not_a_proplist,
     atom_not_owner, atom_notsup, atom_ok, atom_options, atom_sni_fun, atom_sni_hosts,
     atom_socket_options, atom_timeout, atom_verify, atom_verify_none, atom_verify_peer,
@@ -1125,6 +1125,12 @@ fn client_only_option_error(option: &[u8]) -> Term {
 
 /// Map an `std::io::Error` to an OTP-style error atom term.
 fn io_error_term(e: &std::io::Error) -> Term {
+    if e.raw_os_error() == Some(libc::EMFILE) {
+        return Term::atom(atom_emfile());
+    }
+    if e.raw_os_error() == Some(libc::ENFILE) {
+        return Term::atom(atom_enfile());
+    }
     let atom = match e.kind() {
         std::io::ErrorKind::TimedOut => atom_timeout(),
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotConnected => atom_closed(),
@@ -3442,8 +3448,16 @@ fn complete_handshake_trap(
                     .peer_certificates()
                     .and_then(|certs| certs.first())
                     .map(|cert| cert.to_vec());
-                let connected =
-                    ConnectedSocket::new(tls_stream, peer_addr, peer_cert_der, owner, binary_mode);
+                let connected = match ConnectedSocket::new(
+                    tls_stream,
+                    peer_addr,
+                    peer_cert_der,
+                    owner,
+                    binary_mode,
+                ) {
+                    Ok(connected) => connected,
+                    Err(error) => return handshake_error_tuple(&error),
+                };
                 // Inherit the listener's `{active, _}`: park it so the scheduler
                 // arms the reader on trap resume (the trap task runs on a tokio
                 // worker with no installed socket-delivery registry).
@@ -3735,13 +3749,16 @@ fn combined_accept(
                     .peer_certificates()
                     .and_then(|certs| certs.first())
                     .map(|cert| cert.to_vec());
-                let state = TlsSocketState::new(
+                let state = match TlsSocketState::new(
                     tls_stream,
                     peer_addr,
                     peer_cert_der,
                     owner,
                     listener_binary_mode,
-                );
+                ) {
+                    Ok(state) => state,
+                    Err(error) => return handshake_error_tuple(&error),
+                };
                 // Inherit the listener's `{active, _}`; see the matching park in
                 // `complete_handshake_trap`.
                 if listen_active.is_active() {
@@ -4610,13 +4627,16 @@ fn bif_connect_inner(
         // The SNI we sent is `sni_hostname` (either the `server_name_indication`
         // override or the host string). This is what OTP would return for the
         // `sni_hostname` connection_information key on the client side.
-        let inner_state = TlsSocketState::new_client(
+        let inner_state = match TlsSocketState::new_client(
             tls_stream,
             peer_addr,
             owner,
             Some(sni_hostname),
             binary_mode,
-        );
+        ) {
+            Ok(state) => state,
+            Err(error) => return error_tuple(io_error_term(&error)),
+        };
         // Park a connect-time `{active, true | once | N}` arm for the scheduler
         // to apply on-slot. The trap future runs on a tokio worker thread where
         // the per-VM `socket_delivery` registry is not installed, so arming here
@@ -8589,6 +8609,14 @@ mod tests {
     use rcgen::generate_simple_self_signed;
 
     use super::*;
+
+    #[test]
+    fn handshake_fd_exhaustion_preserves_posix_reason() {
+        for (errno, expected) in [(libc::EMFILE, "emfile"), (libc::ENFILE, "enfile")] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            assert_error_atom(&handshake_error_tuple(&error), expected);
+        }
+    }
 
     /// Extract the inner `Term` from `NativeOutcome::Return`.
     ///

@@ -65,7 +65,9 @@ admission raises `system_limit`.
 Each connected socket splits its TLS stream into independently lockable read
 and write halves. A parked receive therefore does not prevent a concurrent
 send. Session metadata needed by inspection functions is captured before the
-split.
+split. If retaining the descriptor used for synchronous socket options fails
+under host descriptor pressure, connection setup returns the host's `emfile`
+or `enfile` POSIX reason and leaves the runtime worker healthy.
 
 Listeners and accepted sockets retain their controlling pid. Active delivery
 routes to the current owner, and process teardown closes resources still owned

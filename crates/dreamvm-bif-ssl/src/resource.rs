@@ -41,6 +41,7 @@
 //! and `ssl:getopts/2` to apply and read kernel socket options synchronously via
 //! `socket2::SockRef` without locking the async read/write mutexes.
 
+use std::io;
 use std::net::SocketAddr;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
@@ -869,19 +870,20 @@ impl ConnectedSocket {
     ///
     /// `owner` is captured from the scheduler slot. `None` for off-slot
     /// construction (unit tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns the socket error if endpoint inspection or duplicating the
+    /// descriptor retained for synchronous socket options fails.
     pub fn new(
         stream: ServerTlsStream<CountedTcp>,
         peer_addr: SocketAddr,
         peer_cert_der: Option<Vec<u8>>,
         owner: Option<Pid>,
         binary_mode: bool,
-    ) -> Self {
+    ) -> io::Result<Self> {
         use std::os::unix::io::AsFd;
-        let local_addr = stream
-            .get_ref()
-            .0
-            .local_addr()
-            .expect("TcpStream::local_addr must succeed on a connected socket");
+        let local_addr = stream.get_ref().0.local_addr()?;
         let alpn_protocol = stream
             .get_ref()
             .1
@@ -894,17 +896,10 @@ impl ConnectedSocket {
         let sni_hostname = stream.get_ref().1.server_name().map(|s| s.to_string());
         let session_info =
             extract_session_info(stream.get_ref().1, peer_cert_der, sni_hostname, false);
-        let socket_fd = Arc::new(
-            stream
-                .get_ref()
-                .0
-                .as_fd()
-                .try_clone_to_owned()
-                .expect("fd dup for socket options"),
-        );
+        let socket_fd = Arc::new(stream.get_ref().0.as_fd().try_clone_to_owned()?);
         let (read_half, write_half) = tokio::io::split(TlsStreamWrapper::Server(stream));
         let counters = Arc::new(SocketCounters::new());
-        Self {
+        Ok(Self {
             inner: TlsSocketInner {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
@@ -922,7 +917,7 @@ impl ConnectedSocket {
             delivery_id: std::sync::Mutex::new(None),
             pending_active: std::sync::Mutex::new(None),
             counters,
-        }
+        })
     }
 
     /// Wrap a client-side `TlsStream` in `TlsSocketState`.
@@ -933,19 +928,20 @@ impl ConnectedSocket {
     /// host string passed to `ssl:connect/3,4`, or the `server_name_indication`
     /// override). This is the value OTP would return for the `sni_hostname`
     /// `connection_information` key. `None` when SNI was disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns the socket error if endpoint inspection or duplicating the
+    /// descriptor retained for synchronous socket options fails.
     pub fn new_client(
         stream: ClientTlsStream<CountedTcp>,
         peer_addr: SocketAddr,
         owner: Option<Pid>,
         sni_hostname: Option<String>,
         binary_mode: bool,
-    ) -> Self {
+    ) -> io::Result<Self> {
         use std::os::unix::io::AsFd;
-        let local_addr = stream
-            .get_ref()
-            .0
-            .local_addr()
-            .expect("TcpStream::local_addr must succeed on a connected socket");
+        let local_addr = stream.get_ref().0.local_addr()?;
         let alpn_protocol = stream
             .get_ref()
             .1
@@ -959,17 +955,10 @@ impl ConnectedSocket {
             .map(|cert| cert.to_vec());
         let session_info =
             extract_session_info(stream.get_ref().1, peer_cert_der, sni_hostname, true);
-        let socket_fd = Arc::new(
-            stream
-                .get_ref()
-                .0
-                .as_fd()
-                .try_clone_to_owned()
-                .expect("fd dup for socket options"),
-        );
+        let socket_fd = Arc::new(stream.get_ref().0.as_fd().try_clone_to_owned()?);
         let (read_half, write_half) = tokio::io::split(TlsStreamWrapper::Client(stream));
         let counters = Arc::new(SocketCounters::new());
-        Self {
+        Ok(Self {
             inner: TlsSocketInner {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
@@ -987,7 +976,7 @@ impl ConnectedSocket {
             delivery_id: std::sync::Mutex::new(None),
             pending_active: std::sync::Mutex::new(None),
             counters,
-        }
+        })
     }
 
     /// Return the remote peer address for this socket.
@@ -1189,41 +1178,51 @@ enum SocketLifecycle {
 
 impl TlsSocketState {
     /// Wrap a completed server-side `TlsStream` (handshake done).
+    ///
+    /// # Errors
+    ///
+    /// Returns the socket error reported while constructing the connected
+    /// socket state.
     pub fn new(
         stream: ServerTlsStream<CountedTcp>,
         peer_addr: SocketAddr,
         peer_cert_der: Option<Vec<u8>>,
         owner: Option<Pid>,
         binary_mode: bool,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        Ok(Self {
             lifecycle: SocketLifecycle::Connected(Box::new(ConnectedSocket::new(
                 stream,
                 peer_addr,
                 peer_cert_der,
                 owner,
                 binary_mode,
-            ))),
-        }
+            )?)),
+        })
     }
 
     /// Wrap a completed client-side `TlsStream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the socket error reported while constructing the connected
+    /// socket state.
     pub fn new_client(
         stream: ClientTlsStream<CountedTcp>,
         peer_addr: SocketAddr,
         owner: Option<Pid>,
         sni_hostname: Option<String>,
         binary_mode: bool,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        Ok(Self {
             lifecycle: SocketLifecycle::Connected(Box::new(ConnectedSocket::new_client(
                 stream,
                 peer_addr,
                 owner,
                 sni_hostname,
                 binary_mode,
-            ))),
-        }
+            )?)),
+        })
     }
 
     /// Wrap a paused (post-`transport_accept`, pre-handshake) socket.

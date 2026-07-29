@@ -1575,6 +1575,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "inventory",
+ "libc",
  "ml-kem",
  "rcgen",
  "rustls",

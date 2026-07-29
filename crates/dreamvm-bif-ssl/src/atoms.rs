@@ -25,6 +25,8 @@ cached_atom!(atom_badarg, "badarg");
 cached_atom!(atom_closed, "closed");
 cached_atom!(atom_enoent, "enoent");
 cached_atom!(atom_einval, "einval");
+cached_atom!(atom_emfile, "emfile");
+cached_atom!(atom_enfile, "enfile");
 cached_atom!(atom_true, "true");
 cached_atom!(atom_false, "false");
 cached_atom!(atom_timeout, "timeout");
