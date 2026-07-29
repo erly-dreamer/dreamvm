@@ -492,6 +492,7 @@ name = "recv_marker_test_with_timeout_returns_timeout"
 fixture = "recv_marker_test"
 function = "recv_with_timeout"
 args = []
+scheduled = true
 expected_value = "timeout"
 
 # recv_and_match/1: requires scheduled = true (same reasoning as poll/0 above).
@@ -1114,6 +1115,7 @@ name = "guards_is_reference_true"
 fixture = "guards"
 function = "is_reference_true"
 args = []
+scheduled = true
 expected_value = "true"
 
 [[entries]]

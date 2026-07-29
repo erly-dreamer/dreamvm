@@ -40837,15 +40837,15 @@ mod tests {
         let bif_table = BifTable::new();
         let module_name = atom_table.intern("eep54_bif_mod").unwrap();
         let run_name = atom_table.intern("run").unwrap();
-        let term_to_binary_name = atom_table.intern("term_to_binary").unwrap();
+        let float_to_list_name = atom_table.intern("float_to_list").unwrap();
         let atom = |name: &[u8]| {
             Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
         };
         let foo = atom(b"foo");
         let bar = atom(b"bar");
         let bif = bif_table
-            .lookup("erlang", "term_to_binary", 2)
-            .expect("term_to_binary/2 must be registered");
+            .lookup("erlang", "float_to_list", 2)
+            .expect("float_to_list/2 must be registered");
         let instructions = vec![
             Instruction::Label { n: 10 },
             Instruction::Allocate {
@@ -40892,7 +40892,7 @@ mod tests {
                     entry: Label(10),
                 },
                 FunctionIr {
-                    name: term_to_binary_name,
+                    name: float_to_list_name,
                     arity: 2,
                     entry: Label(20),
                 },
@@ -40971,7 +40971,7 @@ mod tests {
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: lit!(atom(b"term_to_binary")),
+                src: lit!(atom(b"float_to_list")),
                 dst: Register::X(1),
             },
             Instruction::Move {
@@ -41027,8 +41027,8 @@ mod tests {
             frame_elems[0]
         );
         assert!(
-            matches!(frame_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "term_to_binary"),
-            "top frame function must be term_to_binary, got {:?}",
+            matches!(frame_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "float_to_list"),
+            "top frame function must be float_to_list, got {:?}",
             frame_elems[1]
         );
         assert_eq!(frame_elems[2], args);
@@ -41088,7 +41088,7 @@ mod tests {
                 dst: Register::X(2),
             },
             Instruction::Move {
-                src: lit!(atom(b"term_to_binary")),
+                src: lit!(atom(b"float_to_list")),
                 dst: Register::X(3),
             },
             Instruction::Apply { arity: 2 },
@@ -41137,8 +41137,8 @@ mod tests {
             frame_elems[0]
         );
         assert!(
-            matches!(frame_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "term_to_binary"),
-            "top frame function must be term_to_binary, got {:?}",
+            matches!(frame_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "float_to_list"),
+            "top frame function must be float_to_list, got {:?}",
             frame_elems[1]
         );
         assert_eq!(frame_elems[2], args);

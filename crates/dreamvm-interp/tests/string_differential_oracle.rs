@@ -75,7 +75,7 @@ fn bin_bytes(bytes: &[u8]) -> Term {
 
 /// Run `string_differential:F/0` and assert the result equals `expected`.
 fn check(h: &Harness, f: &str, expected: Term) {
-    let got = h.call("string_differential", f, &[]).expect_ok();
+    let got = h.run_scheduled("string_differential", f, &[]).expect_ok();
     assert_eq!(
         got, expected,
         "string_differential:{f}/0 diverged from OTP 29.0.1\n  got:      {got:?}\n  expected: {expected:?}"
