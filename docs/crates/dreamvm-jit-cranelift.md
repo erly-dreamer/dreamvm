@@ -285,8 +285,9 @@ strictly JIT-only: it creates the `JITBuilder`, binds the process-lifetime
 runtime-helper table, owns arena memory, finalizes definitions behind the panic/poison
 boundary, extracts executable pointers, publishes dispatch entries, and (under
 `unsafe-jit`) invokes generated code. A private, non-executing object adapter
-currently proves one narrow ordinary-leaf recipe; no complete AOT artifact or
-product is present.
+emits the complete admitted definition graph for one exact module. The object
+is still an internal proof rather than an AOT product because no manifest,
+static-link consumer, or runtime binding path consumes it.
 
 The shared lowering is not yet relocatable across processes. Runtime, code, and
 frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
@@ -347,21 +348,18 @@ rejects a synthetic module or an exact raw-source mismatch before traversing
 the definition graph; digest-only subset construction is test-only.
 Lowering hands every completed CLIF body to one backend-neutral definition
 seam with its already-declared `FuncId`; JIT binding ownership remains a
-separate adapter concern. This closes the symbol-graph prerequisite for an
-object adapter. Only its narrow leaf proof is implemented; no complete
-per-module object, manifest, runtime registry, or AOT product is present.
+separate adapter concern. The object adapter now uses this seam for every
+definition in the complete graph. No manifest, runtime registry, or AOT product
+is present.
 
 Every planned definition carries a complete value-only emission recipe. The
 recipe distinguishes ordinary lowering, the list-filter specialization chosen
 before SCC analysis, recursion bodies with canonical member order and calling
 convention, fused bodies with their selected entry, and wrapper-to-body
-relationships. Root-order tests prove the recipes are canonical, and focused
-shared-CLIF captures confirm that the planned recipe graph and live compiler
-produce the same definition count for the initial graph shapes. Those tests do
-not establish recipe-to-lowering semantic parity; that belongs to the object
-consumer projection and its tests. An object adapter must consume these recipes
-rather than rerun SCC discovery or infer a recipe from a role; doing so would
-create a second definition-graph authority that can drift from planning.
+relationships. Root-order tests prove the recipes are canonical. The object
+consumer dispatches directly on each recipe and derives only lowering inputs
+such as Y depths from the named member set. It does not rerun SCC discovery,
+infer roles from instructions, or select a second graph.
 
 The minimum object-consumer projection is private and value-only: exact
 artifact identity, deterministic symbols, catalog-versus-internal linkage,
@@ -378,24 +376,27 @@ calls. The initial libcall allowlist is empty, and foreign namespaces,
 libcalls, test names, and known symbols fail closed. This is the exact
 pre-emission CLIF check.
 
-The private ordinary-leaf adapter is intentionally smaller than a module
-artifact. It consumes an `Ordinary` recipe directly and rejects BEAM call
-instructions, local-context bindings, and runtime materials rather than
-inventing partial representations for them. The artifact key must name the
-exact raw module and accepted Cranelift version, baseline x86_64 Linux target,
-and initial static-object policy. The backend emits PIC with frame pointers,
-no unwind metadata, non-colocated libcalls, and a per-function text section.
+The private module adapter requires an exact raw module and the accepted
+Cranelift version, baseline x86_64 Linux target, and initial static-object
+policy. It declares every catalog entry and internal body before lowering any
+recipe. Ordinary, specialized, recursion, fused, tail, shared-body, and wrapper
+recipes then use only the arena bindings projected for that definition.
+Runtime material values remain a manifest concern: reusable text refers to
+their stable context ordinals, so object emission does not serialize or embed
+the JIT material store. The backend emits PIC with frame pointers, no unwind
+metadata, non-colocated libcalls, and a per-function text section.
 
 After code generation, the adapter parses the final bytes as a relocatable
-64-bit little-endian x86_64 ELF. The exact artifact symbol and catalog/internal
-linkage must match; unexpected text definitions, every nonempty undefined
-symbol, and every relocation fail closed. The first product has no relocation
-allowlist; later graph shapes add only the internal kinds they exercise and
-prove. Focused tests prove byte-for-byte repeated emission from a real
-`arith.beam` leaf and rejection of a real machine-code relocation to an
-imported symbol. This closes the narrow object and product-inspection proof.
-Complete graph emission, material serialization, manifests, static linking,
-runtime registration, and an AOT product remain open.
+64-bit little-endian x86_64 ELF. Its text definitions must equal the complete
+planned symbol set with exact catalog or internal linkage. Every nonempty
+undefined symbol fails. A relocation is permitted only from a definition's
+own text section to one of that definition's declared local bindings, using the
+exact x86_64 PLT-relative branch form produced by the accepted PIC backend.
+Section, absolute, unbound, incompatible, and external relocation targets fail
+closed. Focused tests prove byte-for-byte complete-object determinism, every
+canonical recipe family, exact internal edges, and rejection of machine imports
+and defined but unbound targets. Manifest material serialization, static
+linking, runtime registration, and an AOT product remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

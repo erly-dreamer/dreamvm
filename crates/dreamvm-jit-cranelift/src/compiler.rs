@@ -67,10 +67,9 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
-#[cfg(test)]
-use cranelift_object::object::RelocationTarget;
 use cranelift_object::object::{
-    self, Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind, SymbolScope,
+    self, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationEncoding, RelocationKind,
+    RelocationTarget, SectionIndex, SectionKind, SymbolIndex, SymbolKind, SymbolScope,
 };
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use dreamvm_native_code::{
@@ -2058,16 +2057,17 @@ impl ArtifactModuleBindingArena {
     }
 }
 
-/// One intentionally narrow object product proving the canonical plan can
-/// drive static Cranelift code generation without introducing a second graph
-/// planner. Runtime material serialization and multi-definition products are
-/// later A3 slices.
+/// One deterministic object containing every definition in a closed module
+/// consumer plan.
+///
+/// This remains a private compiler product. The independently owned manifest
+/// contract can consume the same plan and lowering inventory later without
+/// making an object-backend type public here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
-struct OrdinaryLeafObject {
+struct ArtifactModuleObject {
     artifact: ArtifactKeyDigest,
-    definition: NativeFunctionIdentity,
-    symbol: String,
+    definitions: Vec<NativeFunctionIdentity>,
     bytes: Vec<u8>,
 }
 
@@ -2088,17 +2088,21 @@ enum ArtifactObjectError {
     UnknownDefinition { definition: NativeFunctionIdentity },
     #[error("artifact definition {definition:?} does not have a canonical linker symbol")]
     NonCanonicalSymbol { definition: NativeFunctionIdentity },
-    #[error("artifact definition {definition:?} is not an ordinary entry recipe")]
-    NotOrdinaryEntry { definition: NativeFunctionIdentity },
-    #[error("ordinary object definition {definition:?} has local context bindings")]
-    LocalBindings { definition: NativeFunctionIdentity },
-    #[error("ordinary object definition {definition:?} contains BEAM call opcode {opcode}")]
-    NotLeaf {
+    #[error("artifact definition {definition:?} has an incompatible recipe: {reason}")]
+    IncompatibleRecipe {
         definition: NativeFunctionIdentity,
-        opcode: &'static str,
+        reason: &'static str,
     },
-    #[error("ordinary object definition {definition:?} requires runtime material serialization")]
-    RuntimeMaterials { definition: NativeFunctionIdentity },
+    #[error("artifact recipe for {definition:?} names missing entry label {entry_label}")]
+    MissingRecipeEntry {
+        definition: NativeFunctionIdentity,
+        entry_label: u32,
+    },
+    #[error("artifact definition {definition:?} repeats local entry binding {entry_label}")]
+    DuplicateLocalEntryBinding {
+        definition: NativeFunctionIdentity,
+        entry_label: u32,
+    },
     #[error("artifact object backend configuration failed: {0}")]
     BackendConfiguration(String),
     #[error("artifact target lookup failed: {0}")]
@@ -2125,24 +2129,30 @@ enum ArtifactObjectError {
     UnexpectedTextDefinition { symbol: String },
     #[error("artifact object contains undefined symbol {symbol}")]
     UndefinedSymbol { symbol: String },
-    #[error("artifact leaf object contains unexpected relocation in section {section}: {target}")]
-    UnexpectedRelocation { section: String, target: String },
-}
-
-fn artifact_leaf_call_opcode(instruction: &Instruction) -> Option<&'static str> {
-    match instruction {
-        Instruction::Call { .. } => Some("call"),
-        Instruction::CallOnly { .. } => Some("call_only"),
-        Instruction::CallExt { .. } => Some("call_ext"),
-        Instruction::CallExtOnly { .. } => Some("call_ext_only"),
-        Instruction::CallFun { .. } => Some("call_fun"),
-        Instruction::CallFun2 { .. } => Some("call_fun2"),
-        Instruction::CallFunLast { .. } => Some("call_fun_last"),
-        Instruction::CallFun2Last { .. } => Some("call_fun2_last"),
-        Instruction::Apply { .. } => Some("apply"),
-        Instruction::ApplyLast { .. } => Some("apply_last"),
-        _ => None,
-    }
+    #[error("artifact object contains relocation in unknown definition section {section}")]
+    UnknownRelocationSource { section: String },
+    #[error(
+        "artifact object definition {definition:?} contains relocation to unsupported target {target}"
+    )]
+    UnsupportedRelocationTarget {
+        definition: NativeFunctionIdentity,
+        target: String,
+    },
+    #[error(
+        "artifact object definition {definition:?} relocates to unbound local target {target:?}"
+    )]
+    UnboundLocalRelocation {
+        definition: NativeFunctionIdentity,
+        target: NativeFunctionIdentity,
+    },
+    #[error(
+        "artifact object definition {definition:?} has incompatible relocation to {target:?}: {actual}"
+    )]
+    IncompatibleLocalRelocation {
+        definition: NativeFunctionIdentity,
+        target: NativeFunctionIdentity,
+        actual: String,
+    },
 }
 
 fn baseline_object_module(
@@ -2189,9 +2199,9 @@ fn baseline_object_module(
     Ok(ObjectModule::new(builder))
 }
 
-fn validate_ordinary_leaf_object(
+fn validate_artifact_module_object(
     bytes: &[u8],
-    definition: &ArtifactConsumerDefinition,
+    plan: &ArtifactConsumerPlan,
 ) -> Result<(), ArtifactObjectError> {
     let file = object::File::parse(bytes)?;
     if file.format() != object::BinaryFormat::Elf
@@ -2212,6 +2222,14 @@ fn validate_ordinary_leaf_object(
         });
     }
 
+    let expected_symbols: BTreeMap<&str, &ArtifactConsumerDefinition> = plan
+        .definitions
+        .values()
+        .map(|definition| (definition.symbol.as_str(), definition))
+        .collect();
+    let mut definitions_by_symbol = HashMap::<SymbolIndex, NativeFunctionIdentity>::new();
+    let mut definitions_by_section = HashMap::<SectionIndex, NativeFunctionIdentity>::new();
+
     for symbol in file.symbols() {
         let name = symbol.name()?;
         if symbol.is_undefined() && !name.is_empty() {
@@ -2219,7 +2237,9 @@ fn validate_ordinary_leaf_object(
                 symbol: name.to_owned(),
             });
         }
-        if symbol.kind() == SymbolKind::Text && symbol.is_definition() && name != definition.symbol
+        if symbol.kind() == SymbolKind::Text
+            && symbol.is_definition()
+            && !expected_symbols.contains_key(name)
         {
             return Err(ArtifactObjectError::UnexpectedTextDefinition {
                 symbol: name.to_owned(),
@@ -2227,57 +2247,661 @@ fn validate_ordinary_leaf_object(
         }
     }
 
-    let symbol = file.symbol_by_name(&definition.symbol).ok_or_else(|| {
-        ArtifactObjectError::MissingDefinition {
-            symbol: definition.symbol.clone(),
+    for definition in plan.definitions.values() {
+        let symbol = file.symbol_by_name(&definition.symbol).ok_or_else(|| {
+            ArtifactObjectError::MissingDefinition {
+                symbol: definition.symbol.clone(),
+            }
+        })?;
+        let expected_linkage = match definition.linkage {
+            ArtifactConsumerLinkage::CatalogEntry => {
+                symbol.scope() == SymbolScope::Dynamic && symbol.is_global()
+            }
+            ArtifactConsumerLinkage::InternalBody => {
+                symbol.scope() == SymbolScope::Compilation && symbol.is_local()
+            }
+        };
+        let text_section = symbol
+            .section_index()
+            .map(|index| file.section_by_index(index))
+            .transpose()?;
+        if !symbol.is_definition()
+            || symbol.kind() != SymbolKind::Text
+            || symbol.is_weak()
+            || symbol.size() == 0
+            || !expected_linkage
+            || text_section.is_none_or(|section| section.kind() != SectionKind::Text)
+        {
+            return Err(ArtifactObjectError::IncompatibleDefinition {
+                symbol: definition.symbol.clone(),
+            });
         }
-    })?;
-    let expected_linkage = match definition.linkage {
-        ArtifactConsumerLinkage::CatalogEntry => {
-            symbol.scope() == SymbolScope::Dynamic && symbol.is_global()
+        let section = symbol
+            .section_index()
+            .expect("a validated text definition has a section");
+        if definitions_by_section
+            .insert(section, definition.identity)
+            .is_some()
+        {
+            return Err(ArtifactObjectError::IncompatibleDefinition {
+                symbol: definition.symbol.clone(),
+            });
         }
-        ArtifactConsumerLinkage::InternalBody => {
-            symbol.scope() == SymbolScope::Compilation && symbol.is_local()
-        }
-    };
-    let text_section = symbol
-        .section_index()
-        .map(|index| file.section_by_index(index))
-        .transpose()?;
-    if !symbol.is_definition()
-        || symbol.kind() != SymbolKind::Text
-        || symbol.is_weak()
-        || symbol.size() == 0
-        || !expected_linkage
-        || text_section.is_none_or(|section| section.kind() != SectionKind::Text)
-    {
-        return Err(ArtifactObjectError::IncompatibleDefinition {
-            symbol: definition.symbol.clone(),
-        });
+        definitions_by_symbol.insert(symbol.index(), definition.identity);
     }
 
     for section in file.sections() {
         let section_name = section.name()?.to_owned();
-        if let Some((_, relocation)) = section.relocations().next() {
-            return Err(ArtifactObjectError::UnexpectedRelocation {
-                section: section_name,
-                target: format!("{:?}/{:?}", relocation.kind(), relocation.target()),
-            });
+        for (_, relocation) in section.relocations() {
+            let Some(&definition_identity) = definitions_by_section.get(&section.index()) else {
+                return Err(ArtifactObjectError::UnknownRelocationSource {
+                    section: section_name,
+                });
+            };
+            let RelocationTarget::Symbol(target_index) = relocation.target() else {
+                return Err(ArtifactObjectError::UnsupportedRelocationTarget {
+                    definition: definition_identity,
+                    target: format!("{:?}/{:?}", relocation.kind(), relocation.target()),
+                });
+            };
+            let target = file.symbol_by_index(target_index)?;
+            let target_name = target.name()?;
+            let Some(&target_identity) = definitions_by_symbol.get(&target_index) else {
+                return Err(ArtifactObjectError::UnsupportedRelocationTarget {
+                    definition: definition_identity,
+                    target: format!("{:?}/{target_name}", relocation.kind()),
+                });
+            };
+            let definition = &plan.definitions[&definition_identity];
+            if !definition
+                .local_bindings
+                .iter()
+                .any(|binding| binding.target == target_identity)
+            {
+                return Err(ArtifactObjectError::UnboundLocalRelocation {
+                    definition: definition_identity,
+                    target: target_identity,
+                });
+            }
+
+            if relocation.kind() != RelocationKind::PltRelative
+                || relocation.encoding() != RelocationEncoding::X86Branch
+                || relocation.size() != 32
+                || relocation.addend() != -4
+                || relocation.has_implicit_addend()
+            {
+                return Err(ArtifactObjectError::IncompatibleLocalRelocation {
+                    definition: definition_identity,
+                    target: target_identity,
+                    actual: format!(
+                        "{:?}/{:?}/{}-bit/addend={}/implicit={}",
+                        relocation.kind(),
+                        relocation.encoding(),
+                        relocation.size(),
+                        relocation.addend(),
+                        relocation.has_implicit_addend()
+                    ),
+                });
+            }
         }
     }
     Ok(())
 }
 
-/// Emit one baseline object for an ordinary definition with no BEAM call edge
-/// and no runtime material. This consumes the canonical recipe and consumer
-/// binding projection; it does not rerun admission or construct a new graph.
-#[cfg_attr(not(test), allow(dead_code))]
-fn emit_ordinary_leaf_object(
-    plan: &ArtifactConsumerPlan,
+fn artifact_native_map(
+    definition: NativeFunctionIdentity,
+    bound: &BoundArtifactDefinition,
+    excluded: &BTreeSet<NativeFunctionIdentity>,
+) -> Result<NativeMap, ArtifactObjectError> {
+    let mut native_map = NativeMap::new();
+    for &(ordinal, identity, func_id) in &bound.local_bindings {
+        if excluded.contains(&identity) {
+            continue;
+        }
+        let entry_label = identity.entry_label();
+        if native_map
+            .insert(
+                entry_label,
+                NativeCalleeEdge {
+                    identity,
+                    func_id,
+                    context_ordinal: ordinal as usize,
+                },
+            )
+            .is_some()
+        {
+            return Err(ArtifactObjectError::DuplicateLocalEntryBinding {
+                definition,
+                entry_label,
+            });
+        }
+    }
+    Ok(native_map)
+}
+
+fn artifact_recipe_members(
+    definition: NativeFunctionIdentity,
+    member_labels: &[u32],
+    cache_guarded_x_operands: bool,
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    bif_table: &BifTable,
+) -> Result<Vec<SccMember>, ArtifactObjectError> {
+    if member_labels.is_empty()
+        || member_labels.len() > RECURSION_SCC_MAX
+        || !member_labels.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Err(ArtifactObjectError::IncompatibleRecipe {
+            definition,
+            reason: "SCC members are not a nonempty canonical label set",
+        });
+    }
+
+    let mut functions = Vec::with_capacity(member_labels.len());
+    for &entry_label in member_labels {
+        let function = label_map.get(&entry_label).copied().ok_or(
+            ArtifactObjectError::MissingRecipeEntry {
+                definition,
+                entry_label,
+            },
+        )?;
+        functions.push(function);
+    }
+    let member_set: HashSet<(u32, u32)> = functions
+        .iter()
+        .map(|function| (function.entry.0, function.arity))
+        .collect();
+
+    functions
+        .into_iter()
+        .map(|function| {
+            let (start, end) = function_instruction_range(module, function);
+            let y_depth = recursion_admit(&module.instructions[start..end], &member_set, bif_table)
+                .map_err(|name| JitError::UnsupportedOpcode { name })?;
+            Ok(SccMember {
+                func_ir: function.clone(),
+                y_depth,
+                cache_guarded_x_operands,
+            })
+        })
+        .collect::<Result<Vec<_>, JitError>>()
+        .map_err(ArtifactObjectError::Lowering)
+}
+
+fn artifact_bound_local(
+    definition: NativeFunctionIdentity,
+    bound: &BoundArtifactDefinition,
+    target: NativeFunctionIdentity,
+) -> Result<(u32, FuncId), ArtifactObjectError> {
+    bound
+        .local_bindings
+        .iter()
+        .find_map(|&(ordinal, candidate, func_id)| {
+            (candidate == target).then_some((ordinal, func_id))
+        })
+        .ok_or(ArtifactObjectError::IncompatibleRecipe {
+            definition,
+            reason: "recipe target is not an exact local binding",
+        })
+}
+
+fn artifact_wrapper_target(
+    definition: NativeFunctionIdentity,
+    bound: &BoundArtifactDefinition,
+    target: NativeFunctionIdentity,
+) -> Result<FuncId, ArtifactObjectError> {
+    let [(ordinal, candidate, func_id)] = bound.local_bindings.as_slice() else {
+        return Err(ArtifactObjectError::IncompatibleRecipe {
+            definition,
+            reason: "wrapper does not have exactly one local binding",
+        });
+    };
+    if *ordinal != 0 || *candidate != target {
+        return Err(ArtifactObjectError::IncompatibleRecipe {
+            definition,
+            reason: "wrapper binding does not match its recipe target",
+        });
+    }
+    Ok(*func_id)
+}
+
+fn artifact_member_index(
+    definition: NativeFunctionIdentity,
+    members: &[SccMember],
+    selected_entry: u32,
+) -> Result<usize, ArtifactObjectError> {
+    members
+        .iter()
+        .position(|member| member.func_ir.entry.0 == selected_entry)
+        .ok_or(ArtifactObjectError::IncompatibleRecipe {
+            definition,
+            reason: "selected entry is not an SCC recipe member",
+        })
+}
+
+#[allow(clippy::too_many_lines)]
+fn lower_artifact_definition(
+    object_module: &mut ObjectModule,
+    arena: &ArtifactModuleBindingArena,
     definition_identity: NativeFunctionIdentity,
+    definition: &ArtifactConsumerDefinition,
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    bif_table: &BifTable,
+) -> Result<Context, ArtifactObjectError> {
+    let bound = arena.definitions.get(&definition_identity).ok_or(
+        ArtifactObjectError::UnknownDefinition {
+            definition: definition_identity,
+        },
+    )?;
+    let empty_ext = ExtCallCtx::default();
+    let standard = definition.calling_convention == ArtifactCallConvention::Standard;
+
+    match &definition.recipe {
+        ArtifactEmissionRecipe::Ordinary { entry_label } => {
+            if definition_identity
+                != NativeFunctionIdentity::new(*entry_label, NativeFunctionRole::Entry)
+                || !standard
+            {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "ordinary identity or calling convention does not match",
+                });
+            }
+            let function = label_map.get(entry_label).copied().ok_or(
+                ArtifactObjectError::MissingRecipeEntry {
+                    definition: definition_identity,
+                    entry_label: *entry_label,
+                },
+            )?;
+            let (start, end) = function_instruction_range(module, function);
+            let instructions = &module.instructions[start..end];
+            let y_depth =
+                leaf_y_depth(instructions).map_err(|name| JitError::UnsupportedOpcode { name })?;
+            let source_ips: Vec<usize> = (start..end).collect();
+            let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
+            let (_, context) = lower_body(
+                object_module,
+                module,
+                function,
+                instructions,
+                &native_map,
+                &empty_ext,
+                None,
+                &y_depth,
+                bound.func_id,
+                bif_table,
+                None,
+                Some(&source_ips),
+                false,
+            )?;
+            Ok(context)
+        }
+        ArtifactEmissionRecipe::ListFilterRemNeZero {
+            entry_label,
+            cost_pack,
+        } => {
+            if definition_identity
+                != NativeFunctionIdentity::new(*entry_label, NativeFunctionRole::Entry)
+                || !standard
+                || !bound.local_bindings.is_empty()
+            {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "list-filter identity, convention, or bindings do not match",
+                });
+            }
+            if !label_map.contains_key(entry_label) {
+                return Err(ArtifactObjectError::MissingRecipeEntry {
+                    definition: definition_identity,
+                    entry_label: *entry_label,
+                });
+            }
+            Ok(lower_list_filter_rem_ne_zero(
+                object_module,
+                bound.func_id,
+                ListFilterRemNeZeroPlan {
+                    cost_pack: *cost_pack,
+                },
+            ))
+        }
+        ArtifactEmissionRecipe::RecursionBody {
+            members,
+            selected_entry,
+            calling_convention,
+        } => {
+            if definition.calling_convention != *calling_convention {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "recursion recipe and declaration conventions differ",
+                });
+            }
+            let tail = *calling_convention == ArtifactCallConvention::Tail;
+            let expected_role = if tail {
+                NativeFunctionRole::TailBody
+            } else {
+                NativeFunctionRole::Entry
+            };
+            if definition_identity != NativeFunctionIdentity::new(*selected_entry, expected_role) {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "recursion body identity does not match its selected entry",
+                });
+            }
+            let members = artifact_recipe_members(
+                definition_identity,
+                members,
+                tail,
+                module,
+                label_map,
+                bif_table,
+            )?;
+            let selected = artifact_member_index(definition_identity, &members, *selected_entry)?;
+            let member_identities: BTreeSet<_> = members
+                .iter()
+                .map(|member| NativeFunctionIdentity::new(member.func_ir.entry.0, expected_role))
+                .collect();
+            let native_map = artifact_native_map(definition_identity, bound, &member_identities)?;
+            let mut member_map = HashMap::new();
+            for member in &members {
+                let target = NativeFunctionIdentity::new(member.func_ir.entry.0, expected_role);
+                let (ordinal, func_id) = artifact_bound_local(definition_identity, bound, target)?;
+                member_map.insert(
+                    member.func_ir.entry.0,
+                    (func_id, member.func_ir.arity, ordinal as usize),
+                );
+            }
+            let member = &members[selected];
+            let (start, end) = function_instruction_range(module, &member.func_ir);
+            let rec = RecursionCtx {
+                members: Arc::new(member_map),
+                base_ip: start,
+                cache_guarded_x_operands: member.cache_guarded_x_operands,
+                tail_return_calls: tail,
+                fused_tail_labels: Arc::new(HashSet::new()),
+                fused_call_labels: Arc::new(HashSet::new()),
+                fused_entry_labels: Arc::new(Vec::new()),
+                typed_hot_state: false,
+            };
+            let (_, context) = lower_body(
+                object_module,
+                module,
+                &member.func_ir,
+                &module.instructions[start..end],
+                &native_map,
+                &empty_ext,
+                Some(rec),
+                &member.y_depth,
+                bound.func_id,
+                bif_table,
+                tail.then_some(CallConv::Tail),
+                None,
+                false,
+            )?;
+            Ok(context)
+        }
+        ArtifactEmissionRecipe::TailEntryWrapper { body } => {
+            if definition_identity.role() != NativeFunctionRole::TailEntry
+                || definition_identity.entry_label() != body.entry_label()
+                || !standard
+            {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "tail wrapper identity or convention does not match",
+                });
+            }
+            let body_id = artifact_wrapper_target(definition_identity, bound, *body)?;
+            Ok(lower_main_wrapper(object_module, bound.func_id, body_id))
+        }
+        ArtifactEmissionRecipe::FusedCall {
+            members,
+            selected_entry,
+        } => {
+            if definition_identity
+                != NativeFunctionIdentity::new(*selected_entry, NativeFunctionRole::FusedCall)
+                || !standard
+            {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "fused-call identity or convention does not match",
+                });
+            }
+            let members = artifact_recipe_members(
+                definition_identity,
+                members,
+                false,
+                module,
+                label_map,
+                bif_table,
+            )?;
+            let selected = artifact_member_index(definition_identity, &members, *selected_entry)?;
+            let mut member_map = HashMap::new();
+            for (member_index, member) in members.iter().enumerate() {
+                let identity = NativeFunctionIdentity::new(
+                    member.func_ir.entry.0,
+                    NativeFunctionRole::FusedCall,
+                );
+                let func_id = arena
+                    .definitions
+                    .get(&identity)
+                    .ok_or(ArtifactObjectError::IncompatibleRecipe {
+                        definition: definition_identity,
+                        reason: "fused-call recipe member has no declared definition",
+                    })?
+                    .func_id;
+                member_map.insert(
+                    member.func_ir.entry.0,
+                    (func_id, member.func_ir.arity, member_index),
+                );
+            }
+            let fused_labels: HashSet<u32> = members
+                .iter()
+                .map(|member| member.func_ir.entry.0)
+                .collect();
+            let typed_hot_state = fused_non_tail_typed_hot_admitted(module, &members, bif_table);
+            let (instructions, source_ips, y_depth) =
+                fused_non_tail_entry_body_inputs(module, &members, selected);
+            let member = &members[selected];
+            let rec = RecursionCtx {
+                members: Arc::new(member_map),
+                base_ip: source_ips.first().copied().unwrap_or(0),
+                cache_guarded_x_operands: member.cache_guarded_x_operands,
+                tail_return_calls: false,
+                fused_tail_labels: Arc::new(HashSet::new()),
+                fused_call_labels: Arc::new(fused_labels),
+                fused_entry_labels: Arc::new(Vec::new()),
+                typed_hot_state,
+            };
+            let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
+            let (_, context) = lower_body(
+                object_module,
+                module,
+                &member.func_ir,
+                &instructions,
+                &native_map,
+                &empty_ext,
+                Some(rec),
+                &y_depth,
+                bound.func_id,
+                bif_table,
+                None,
+                Some(&source_ips),
+                false,
+            )?;
+            Ok(context)
+        }
+        ArtifactEmissionRecipe::FusedSharedBody { members } => {
+            let members = artifact_recipe_members(
+                definition_identity,
+                members,
+                false,
+                module,
+                label_map,
+                bif_table,
+            )?;
+            let expected = NativeFunctionIdentity::new(
+                members[0].func_ir.entry.0,
+                NativeFunctionRole::FusedBody,
+            );
+            if definition_identity != expected || !standard {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "shared fused-body identity or convention does not match",
+                });
+            }
+            let entry_labels: Vec<u32> = members
+                .iter()
+                .map(|member| member.func_ir.entry.0)
+                .collect();
+            let fused_labels: HashSet<u32> = entry_labels.iter().copied().collect();
+            let member_map = members
+                .iter()
+                .enumerate()
+                .map(|(member_index, member)| {
+                    (
+                        member.func_ir.entry.0,
+                        (bound.func_id, member.func_ir.arity, member_index),
+                    )
+                })
+                .collect();
+            let typed_hot_state = fused_non_tail_typed_hot_admitted(module, &members, bif_table);
+            let (instructions, source_ips, y_depth) =
+                fused_non_tail_shared_body_inputs(module, &members);
+            let rec = RecursionCtx {
+                members: Arc::new(member_map),
+                base_ip: source_ips.first().copied().unwrap_or(0),
+                cache_guarded_x_operands: members[0].cache_guarded_x_operands,
+                tail_return_calls: false,
+                fused_tail_labels: Arc::new(HashSet::new()),
+                fused_call_labels: Arc::new(fused_labels),
+                fused_entry_labels: Arc::new(entry_labels),
+                typed_hot_state,
+            };
+            let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
+            let (_, context) = lower_body(
+                object_module,
+                module,
+                &members[0].func_ir,
+                &instructions,
+                &native_map,
+                &empty_ext,
+                Some(rec),
+                &y_depth,
+                bound.func_id,
+                bif_table,
+                None,
+                Some(&source_ips),
+                false,
+            )?;
+            Ok(context)
+        }
+        ArtifactEmissionRecipe::FusedEntryWrapper { entry_label, body } => {
+            if definition_identity
+                != NativeFunctionIdentity::new(*entry_label, NativeFunctionRole::FusedEntry)
+                || !standard
+            {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "fused entry-wrapper identity or convention does not match",
+                });
+            }
+            let body_id = artifact_wrapper_target(definition_identity, bound, *body)?;
+            Ok(lower_entry_label_wrapper(
+                object_module,
+                bound.func_id,
+                body_id,
+                *entry_label,
+            ))
+        }
+        ArtifactEmissionRecipe::FusedTail {
+            members,
+            selected_entry,
+        } => {
+            if definition_identity
+                != NativeFunctionIdentity::new(*selected_entry, NativeFunctionRole::FusedTail)
+                || !standard
+            {
+                return Err(ArtifactObjectError::IncompatibleRecipe {
+                    definition: definition_identity,
+                    reason: "fused-tail identity or convention does not match",
+                });
+            }
+            let members = artifact_recipe_members(
+                definition_identity,
+                members,
+                true,
+                module,
+                label_map,
+                bif_table,
+            )?;
+            let selected = artifact_member_index(definition_identity, &members, *selected_entry)?;
+            let mut member_map = HashMap::new();
+            for (member_index, member) in members.iter().enumerate() {
+                let identity = NativeFunctionIdentity::new(
+                    member.func_ir.entry.0,
+                    NativeFunctionRole::FusedTail,
+                );
+                let func_id = arena
+                    .definitions
+                    .get(&identity)
+                    .ok_or(ArtifactObjectError::IncompatibleRecipe {
+                        definition: definition_identity,
+                        reason: "fused-tail recipe member has no declared definition",
+                    })?
+                    .func_id;
+                member_map.insert(
+                    member.func_ir.entry.0,
+                    (func_id, member.func_ir.arity, member_index),
+                );
+            }
+            let fused_labels: HashSet<u32> = members
+                .iter()
+                .map(|member| member.func_ir.entry.0)
+                .collect();
+            let (instructions, source_ips, y_depth) =
+                fused_tail_body_inputs(module, &members, selected);
+            let member = &members[selected];
+            let rec = RecursionCtx {
+                members: Arc::new(member_map),
+                base_ip: source_ips.first().copied().unwrap_or(0),
+                cache_guarded_x_operands: member.cache_guarded_x_operands,
+                tail_return_calls: false,
+                fused_tail_labels: Arc::new(fused_labels),
+                fused_call_labels: Arc::new(HashSet::new()),
+                fused_entry_labels: Arc::new(Vec::new()),
+                typed_hot_state: false,
+            };
+            let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
+            let (_, context) = lower_body(
+                object_module,
+                module,
+                &member.func_ir,
+                &instructions,
+                &native_map,
+                &empty_ext,
+                Some(rec),
+                &y_depth,
+                bound.func_id,
+                bif_table,
+                None,
+                Some(&source_ips),
+                false,
+            )?;
+            Ok(context)
+        }
+    }
+}
+
+/// Emit one baseline object for every definition in a closed module plan.
+///
+/// This consumes the canonical recipe and consumer binding projection. It does
+/// not rerun graph planning, select a subset, or introduce JIT namespaces.
+#[cfg_attr(not(test), allow(dead_code))]
+fn emit_artifact_module_object(
+    plan: &ArtifactConsumerPlan,
     module: &DreamModule,
     bif_table: &BifTable,
-) -> Result<OrdinaryLeafObject, ArtifactObjectError> {
+) -> Result<ArtifactModuleObject, ArtifactObjectError> {
     #[cfg(not(test))]
     let ArtifactPlanKey::Persistent(key) = &plan.artifact_key;
     #[cfg(test)]
@@ -2290,91 +2914,51 @@ fn emit_ordinary_leaf_object(
     if module.metadata.source_identity != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
         return Err(ArtifactObjectError::SourceMismatch);
     }
-    let definition = plan.definitions.get(&definition_identity).ok_or(
-        ArtifactObjectError::UnknownDefinition {
-            definition: definition_identity,
-        },
-    )?;
-    let canonical_symbol =
-        ArtifactFunctionSymbol::new(key.digest(), definition_identity).linker_name();
-    if definition.identity != definition_identity || definition.symbol != canonical_symbol {
-        return Err(ArtifactObjectError::NonCanonicalSymbol {
-            definition: definition_identity,
-        });
-    }
-    let ArtifactEmissionRecipe::Ordinary { entry_label } = definition.recipe else {
-        return Err(ArtifactObjectError::NotOrdinaryEntry {
-            definition: definition_identity,
-        });
-    };
-    if definition_identity != NativeFunctionIdentity::new(entry_label, NativeFunctionRole::Entry)
-        || definition.calling_convention != ArtifactCallConvention::Standard
-    {
-        return Err(ArtifactObjectError::NotOrdinaryEntry {
-            definition: definition_identity,
-        });
-    }
-    if !definition.local_bindings.is_empty() {
-        return Err(ArtifactObjectError::LocalBindings {
-            definition: definition_identity,
-        });
-    }
+    emit_artifact_module_object_with_key(plan, module, bif_table, key)
+}
 
-    let function = module
+fn emit_artifact_module_object_with_key(
+    plan: &ArtifactConsumerPlan,
+    module: &DreamModule,
+    bif_table: &BifTable,
+    key: &PersistentArtifactKey,
+) -> Result<ArtifactModuleObject, ArtifactObjectError> {
+    let mut object_module = baseline_object_module(key)?;
+    let arena = ArtifactModuleBindingArena::declare(&mut object_module, plan)?;
+    let label_map: HashMap<u32, &FunctionIr> = module
         .functions
         .iter()
-        .find(|function| function.entry.0 == entry_label)
-        .ok_or(ArtifactObjectError::NotOrdinaryEntry {
-            definition: definition_identity,
-        })?;
-    let (start, end) = function_instruction_range(module, function);
-    let instructions = &module.instructions[start..end];
-    if let Some(opcode) = instructions.iter().find_map(artifact_leaf_call_opcode) {
-        return Err(ArtifactObjectError::NotLeaf {
-            definition: definition_identity,
-            opcode,
-        });
-    }
+        .map(|function| (function.entry.0, function))
+        .collect();
+    let artifact = plan.artifact_key.digest();
 
-    let y_depth =
-        leaf_y_depth(instructions).map_err(|name| JitError::UnsupportedOpcode { name })?;
-    let source_ips: Vec<usize> = (start..end).collect();
-    let mut object_module = baseline_object_module(key)?;
-    let leaf_plan = ArtifactConsumerPlan {
-        artifact_key: plan.artifact_key.clone(),
-        definitions: BTreeMap::from([(definition_identity, definition.clone())]),
-    };
-    let arena = ArtifactModuleBindingArena::declare(&mut object_module, &leaf_plan)?;
-    let func_id = arena.definitions[&definition_identity].func_id;
-    let (state, mut context) = lower_body(
-        &mut object_module,
-        module,
-        function,
-        instructions,
-        &NativeMap::new(),
-        &ExtCallCtx::default(),
-        None,
-        &y_depth,
-        func_id,
-        bif_table,
-        None,
-        Some(&source_ips),
-        false,
-    )?;
-    if !state.materials.is_empty() {
-        return Err(ArtifactObjectError::RuntimeMaterials {
-            definition: definition_identity,
-        });
+    for (&definition_identity, definition) in &plan.definitions {
+        let canonical_symbol =
+            ArtifactFunctionSymbol::new(artifact, definition_identity).linker_name();
+        if definition.identity != definition_identity || definition.symbol != canonical_symbol {
+            return Err(ArtifactObjectError::NonCanonicalSymbol {
+                definition: definition_identity,
+            });
+        }
+        let bound = &arena.definitions[&definition_identity];
+        let mut context = lower_artifact_definition(
+            &mut object_module,
+            &arena,
+            definition_identity,
+            definition,
+            module,
+            &label_map,
+            bif_table,
+        )?;
+        arena.validate_completed_clif(definition_identity, &context.func)?;
+        define_shared_clif(&mut object_module, bound.func_id, &mut context)?;
     }
-    arena.validate_completed_clif(definition_identity, &context.func)?;
-    define_shared_clif(&mut object_module, func_id, &mut context)?;
 
     let bytes = object_module.finish().emit()?;
-    validate_ordinary_leaf_object(&bytes, definition)?;
-    Ok(OrdinaryLeafObject {
-        artifact: key.digest(),
-        definition: definition_identity,
-        symbol: canonical_symbol,
+    validate_artifact_module_object(&bytes, plan)?;
+    Ok(ArtifactModuleObject {
+        artifact,
+        definitions: plan.definitions.keys().copied().collect(),
         bytes,
     })
 }
@@ -4701,6 +5285,16 @@ fn emit_main_wrapper(
     wrapper_id: FuncId,
     body_id: FuncId,
 ) -> Result<(), JitError> {
+    let mut ctx = lower_main_wrapper(jit_module, wrapper_id, body_id);
+    define_shared_clif(jit_module, wrapper_id, &mut ctx)?;
+    Ok(())
+}
+
+fn lower_main_wrapper(
+    jit_module: &mut impl Module,
+    wrapper_id: FuncId,
+    body_id: FuncId,
+) -> Context {
     let main_sig = main_sig(jit_module, None);
 
     let mut ctx = Context::new();
@@ -4726,8 +5320,7 @@ fn emit_main_wrapper(
     #[cfg(test)]
     assert_helper_addresses_are_not_embedded(&ctx.func);
 
-    define_shared_clif(jit_module, wrapper_id, &mut ctx)?;
-    Ok(())
+    ctx
 }
 
 fn emit_entry_label_wrapper(
@@ -4736,6 +5329,17 @@ fn emit_entry_label_wrapper(
     body_id: FuncId,
     entry_label: u32,
 ) -> Result<(), JitError> {
+    let mut ctx = lower_entry_label_wrapper(jit_module, wrapper_id, body_id, entry_label);
+    define_shared_clif(jit_module, wrapper_id, &mut ctx)?;
+    Ok(())
+}
+
+fn lower_entry_label_wrapper(
+    jit_module: &mut impl Module,
+    wrapper_id: FuncId,
+    body_id: FuncId,
+    entry_label: u32,
+) -> Context {
     let main_sig = main_sig(jit_module, None);
 
     let mut ctx = Context::new();
@@ -4765,8 +5369,7 @@ fn emit_entry_label_wrapper(
     builder.ins().return_(&[status]);
     builder.finalize();
 
-    define_shared_clif(jit_module, wrapper_id, &mut ctx)?;
-    Ok(())
+    ctx
 }
 
 /// Submit one fully constructed CLIF definition through the shared module seam.
@@ -5284,6 +5887,16 @@ fn emit_list_filter_rem_ne_zero(
     func_id: FuncId,
     plan: ListFilterRemNeZeroPlan,
 ) -> Result<(), JitError> {
+    let mut ctx = lower_list_filter_rem_ne_zero(jit_module, func_id, plan);
+    define_shared_clif(jit_module, func_id, &mut ctx)?;
+    Ok(())
+}
+
+fn lower_list_filter_rem_ne_zero(
+    jit_module: &mut impl Module,
+    func_id: FuncId,
+    plan: ListFilterRemNeZeroPlan,
+) -> Context {
     let main_sig = main_sig(jit_module, None);
 
     let mut ctx = Context::new();
@@ -5313,8 +5926,7 @@ fn emit_list_filter_rem_ne_zero(
     builder.ins().return_(&[status]);
     builder.finalize();
 
-    define_shared_clif(jit_module, func_id, &mut ctx)?;
-    Ok(())
+    ctx
 }
 
 fn has_self_tail_backedge(module: &DreamModule, func_ir: &FunctionIr) -> bool {
@@ -10232,7 +10844,7 @@ fn emit_instrs(
                 }
                 if arity <= 2 && fused_unwind_block.is_none() {
                     let raw0 = params.first().copied().unwrap_or(zero);
-                    let raw1 = params.get(1).copied().unwrap_or(zero);
+                    let raw1 = if arity > 1 { params[1] } else { zero };
                     let packed = builder
                         .ins()
                         .iconst(I64, pack_resume_and_len(pending.resume_ip, arity as i64));
@@ -16480,6 +17092,29 @@ mod tests {
         lower(&repr, &TableLowerer(&atoms), bif_table).expect("committed fixture must lower")
     }
 
+    fn emit_test_artifact_graph(
+        name: &str,
+        module: &DreamModule,
+        roots: impl IntoIterator<Item = u32>,
+        artifact: ArtifactKeyDigest,
+        bif_table: &BifTable,
+    ) -> (ArtifactConsumerPlan, ArtifactModuleObject) {
+        let graph = ArtifactModulePlan::from_roots(module, artifact, bif_table, roots);
+        assert!(
+            graph.rejected_entries.is_empty(),
+            "constructed recipe graph must be fully admitted"
+        );
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("test graph must project exactly");
+        let raw = parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+            .expect("committed fixture must parse")
+            .source_identity;
+        let key = persistent_test_key(raw);
+        let object = emit_artifact_module_object_with_key(&plan, module, bif_table, &key)
+            .unwrap_or_else(|error| panic!("{name} complete test recipe graph: {error:?}"));
+        (plan, object)
+    }
+
     #[test]
     fn artifact_plan_retains_an_exact_matching_persistent_key() {
         let bif_table = BifTable::new();
@@ -16769,7 +17404,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_leaf_object_is_exact_pic_elf_and_byte_deterministic() {
+    fn complete_arith_module_object_is_exact_pic_elf_and_byte_deterministic() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("arith", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
@@ -16777,14 +17412,10 @@ mod tests {
             ArtifactModulePlan::new(&module, &key, &bif_table).expect("arith must plan exactly");
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
-        let (&identity, definition) = plan
-            .definitions
-            .iter()
-            .find(|(_, definition)| {
-                matches!(definition.recipe, ArtifactEmissionRecipe::Ordinary { .. })
-                    && definition.local_bindings.is_empty()
-            })
-            .expect("arith must contain an ordinary leaf");
+        assert!(plan.definitions.len() > 1);
+        assert!(plan.definitions.values().all(|definition| {
+            matches!(definition.recipe, ArtifactEmissionRecipe::Ordinary { .. })
+        }));
 
         let backend = baseline_object_module(&key).expect("baseline object backend");
         assert!(backend.isa().flags().is_pic());
@@ -16793,14 +17424,16 @@ mod tests {
         assert!(!backend.isa().flags().use_colocated_libcalls());
         assert_eq!(backend.isa().flags().opt_level(), settings::OptLevel::Speed);
 
-        let first = emit_ordinary_leaf_object(&plan, identity, &module, &bif_table)
-            .expect("ordinary arithmetic leaf must emit");
-        let second = emit_ordinary_leaf_object(&plan, identity, &module, &bif_table)
-            .expect("repeated ordinary arithmetic leaf must emit");
+        let first = emit_artifact_module_object(&plan, &module, &bif_table)
+            .expect("complete arithmetic module must emit");
+        let second = emit_artifact_module_object(&plan, &module, &bif_table)
+            .expect("repeated complete arithmetic module must emit");
         assert_eq!(first, second);
         assert_eq!(first.artifact, key.digest());
-        assert_eq!(first.definition, identity);
-        assert_eq!(first.symbol, definition.symbol);
+        assert_eq!(
+            first.definitions,
+            plan.definitions.keys().copied().collect::<Vec<_>>()
+        );
 
         let file = object::File::parse(first.bytes.as_slice()).expect("emitted ELF must parse");
         assert_eq!(file.format(), object::BinaryFormat::Elf);
@@ -16808,12 +17441,14 @@ mod tests {
         assert!(file.is_little_endian());
         assert!(file.is_64());
         assert_eq!(file.kind(), object::ObjectKind::Relocatable);
-        let symbol = file
-            .symbol_by_name(&first.symbol)
-            .expect("exact artifact symbol");
-        assert!(symbol.is_definition());
-        assert_eq!(symbol.kind(), SymbolKind::Text);
-        assert_eq!(symbol.scope(), SymbolScope::Dynamic);
+        for definition in plan.definitions.values() {
+            let symbol = file
+                .symbol_by_name(&definition.symbol)
+                .expect("every planned artifact symbol");
+            assert!(symbol.is_definition());
+            assert_eq!(symbol.kind(), SymbolKind::Text);
+            assert_eq!(symbol.scope(), SymbolScope::Dynamic);
+        }
         assert!(
             file.sections()
                 .filter(|section| section.kind() == SectionKind::Text)
@@ -16823,7 +17458,155 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_leaf_object_rejects_an_unaccepted_target_before_codegen() {
+    fn complete_object_emission_consumes_every_canonical_recipe_shape() {
+        let bif_table = BifTable::new();
+        let cases = vec![
+            (
+                "ordinary local graph",
+                s3d_graph_module(),
+                vec![2, 4],
+                ArtifactKeyDigest::new([0x70; 32]),
+            ),
+            (
+                "single-member fused call",
+                recursion_callout_module(),
+                vec![2, 4],
+                ArtifactKeyDigest::new([0x71; 32]),
+            ),
+            (
+                "shared fused body and wrappers",
+                fused_pair_module(),
+                vec![2, 4],
+                ArtifactKeyDigest::new([0x72; 32]),
+            ),
+            (
+                "fused tail bodies",
+                tail_cycle_module("artifact_object_fused_tail", &[2, 4]),
+                vec![2, 4],
+                ArtifactKeyDigest::new([0x73; 32]),
+            ),
+            (
+                "tail bodies and wrappers",
+                tail_cycle_module("artifact_object_tail_wrappers", &[2, 4, 6]),
+                vec![2, 4, 6],
+                ArtifactKeyDigest::new([0x74; 32]),
+            ),
+            (
+                "ordinary recursion bodies",
+                non_fused_non_tail_cycle_module(),
+                vec![2, 4],
+                ArtifactKeyDigest::new([0x75; 32]),
+            ),
+        ];
+        let mut recipes = BTreeSet::new();
+
+        for (name, module, roots, artifact) in cases {
+            let (plan, first) =
+                emit_test_artifact_graph(name, &module, roots.clone(), artifact, &bif_table);
+            let (_, second) = emit_test_artifact_graph(name, &module, roots, artifact, &bif_table);
+            assert_eq!(first, second, "{name} object determinism");
+            assert_eq!(
+                first.definitions,
+                plan.definitions.keys().copied().collect::<Vec<_>>(),
+                "{name} complete definition inventory"
+            );
+            for definition in plan.definitions.values() {
+                recipes.insert(match definition.recipe {
+                    ArtifactEmissionRecipe::Ordinary { .. } => "ordinary",
+                    ArtifactEmissionRecipe::ListFilterRemNeZero { .. } => "list-filter",
+                    ArtifactEmissionRecipe::RecursionBody { .. } => "recursion",
+                    ArtifactEmissionRecipe::TailEntryWrapper { .. } => "tail-wrapper",
+                    ArtifactEmissionRecipe::FusedCall { .. } => "fused-call",
+                    ArtifactEmissionRecipe::FusedSharedBody { .. } => "fused-body",
+                    ArtifactEmissionRecipe::FusedEntryWrapper { .. } => "fused-wrapper",
+                    ArtifactEmissionRecipe::FusedTail { .. } => "fused-tail",
+                });
+            }
+
+            let file = object::File::parse(first.bytes.as_slice()).expect("test object must parse");
+            let relocation_count: usize = file
+                .sections()
+                .map(|section| section.relocations().count())
+                .sum();
+            if plan
+                .definitions
+                .values()
+                .any(|definition| !definition.local_bindings.is_empty())
+            {
+                assert!(
+                    relocation_count > 0,
+                    "{name} must prove its declared local edges in the machine object"
+                );
+            }
+        }
+
+        let sieve = lowered_fixture_module("sieve", &bif_table);
+        let key = persistent_test_key(sieve.metadata.source_identity);
+        let graph =
+            ArtifactModulePlan::new(&sieve, &key, &bif_table).expect("sieve must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("sieve plan must project exactly");
+        let first = emit_artifact_module_object(&plan, &sieve, &bif_table)
+            .expect("complete sieve object must emit");
+        let second = emit_artifact_module_object(&plan, &sieve, &bif_table)
+            .expect("repeated complete sieve object must emit");
+        assert_eq!(first, second);
+        assert_eq!(
+            first.definitions,
+            plan.definitions.keys().copied().collect::<Vec<_>>()
+        );
+        for definition in plan.definitions.values() {
+            if matches!(
+                definition.recipe,
+                ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
+            ) {
+                recipes.insert("list-filter");
+            }
+        }
+
+        assert_eq!(
+            recipes,
+            BTreeSet::from([
+                "ordinary",
+                "list-filter",
+                "recursion",
+                "tail-wrapper",
+                "fused-call",
+                "fused-body",
+                "fused-wrapper",
+                "fused-tail",
+            ])
+        );
+    }
+
+    #[test]
+    fn finished_object_rejects_a_defined_but_unbound_local_relocation() {
+        let bif_table = BifTable::new();
+        let module = fused_pair_module();
+        let (mut plan, object) = emit_test_artifact_graph(
+            "unbound fused pair",
+            &module,
+            [2, 4],
+            ArtifactKeyDigest::new([0x76; 32]),
+            &bif_table,
+        );
+        assert!(
+            plan.definitions
+                .values()
+                .any(|definition| !definition.local_bindings.is_empty())
+        );
+        for definition in plan.definitions.values_mut() {
+            definition.local_bindings.clear();
+        }
+
+        assert!(matches!(
+            validate_artifact_module_object(&object.bytes, &plan),
+            Err(ArtifactObjectError::UnboundLocalRelocation { .. })
+        ));
+    }
+
+    #[test]
+    fn artifact_module_object_rejects_an_unaccepted_target_before_codegen() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("arith", &bif_table);
         let mut target = TargetSpec::baseline_x86_64_linux();
@@ -16833,21 +17616,30 @@ mod tests {
             ArtifactModulePlan::new(&module, &key, &bif_table).expect("arith must plan exactly");
         let plan =
             ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
-        let identity = plan
-            .definitions
-            .values()
-            .find(|definition| {
-                matches!(definition.recipe, ArtifactEmissionRecipe::Ordinary { .. })
-                    && definition.local_bindings.is_empty()
-            })
-            .expect("arith must contain an ordinary leaf")
-            .identity;
-
         assert!(matches!(
-            emit_ordinary_leaf_object(&plan, identity, &module, &bif_table),
+            emit_artifact_module_object(&plan, &module, &bif_table),
             Err(ArtifactObjectError::UnsupportedTarget(
                 UnsupportedTarget::Triple(triple)
             )) if triple == "aarch64-unknown-linux-gnu"
+        ));
+    }
+
+    #[test]
+    fn persistent_object_entry_rejects_a_digest_only_test_plan() {
+        let bif_table = BifTable::new();
+        let module = s3d_graph_module();
+        let graph = ArtifactModulePlan::from_roots(
+            &module,
+            ArtifactKeyDigest::new([0x77; 32]),
+            &bif_table,
+            [2, 4],
+        );
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("test graph must project exactly");
+
+        assert!(matches!(
+            emit_artifact_module_object(&plan, &module, &bif_table),
+            Err(ArtifactObjectError::NonPersistentPlan)
         ));
     }
 
@@ -16913,7 +17705,7 @@ mod tests {
             "the final machine object must contain the import relocation under test"
         );
         assert!(matches!(
-            validate_ordinary_leaf_object(&bytes, definition),
+            validate_artifact_module_object(&bytes, &plan),
             Err(ArtifactObjectError::UndefinedSymbol { symbol })
                 if symbol == "forbidden_machine_import"
         ));
