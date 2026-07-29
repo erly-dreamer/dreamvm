@@ -295,7 +295,8 @@ present:
 - Async drive loop: `Mutex<Inner<A>>` holds adapter + rpc; deadline arithmetic
   via `tokio::time::timeout` + `Instant`; `is_badrpc` check before parser;
   `take_outbound` drain after every `on_event` batch; `observe_close_reason`
-  captured before `on_event` to thread into `NodeDown.reason`.
+  captured before `on_event` to thread into `NodeDown.reason`; later calls on
+  the closed `Rpc` preserve that stored reason in both drive paths.
 - `close()` drains `take_outbound` before dropping the adapter.
   `close_graceful()` additionally flushes the TCP write buffer via
   `DistConnection::close`.

@@ -230,6 +230,41 @@ async fn node_down_carries_net_tick_timeout_reason() {
     );
 }
 
+/// Once the Rpc state machine records a close, every later drive path
+/// short-circuits with the same reason instead of degrading it to `None`.
+#[tokio::test]
+async fn post_close_calls_preserve_node_down_reason() {
+    let (adapter, _sent) = MockAsyncAdapter::closing_with_reason(NodeDownReason::NetTickTimeout);
+    let live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+    let first = live.probe().await;
+    assert!(matches!(
+        first,
+        Err(ClusterTokioClientError::NodeDown {
+            call: "probe",
+            reason: Some(NodeDownReason::NetTickTimeout),
+        })
+    ));
+
+    let direct = live.process_list().await;
+    assert!(matches!(
+        direct,
+        Err(ClusterTokioClientError::NodeDown {
+            call: "process_list",
+            reason: Some(NodeDownReason::NetTickTimeout),
+        })
+    ));
+
+    let delegated = live.net_kernel_state().await;
+    assert!(matches!(
+        delegated,
+        Err(ClusterTokioClientError::NodeDown {
+            call: "net_kernel_state",
+            reason: Some(NodeDownReason::NetTickTimeout),
+        })
+    ));
+}
+
 /// `drive_inner`'s `is_badrpc` short-circuit fires before the verb parser
 /// when a direct cluster verb receives a `{badrpc, Reason}` envelope.
 #[tokio::test]

@@ -219,8 +219,11 @@ where
         let pending = PendingCall::new(rpc, pending_id);
 
         // Short-circuit on a once-closed connection.
-        if pending.rpc.close_reason().is_some() {
-            return Err(ClusterTokioClientError::NodeDown { call, reason: None });
+        if let Some(reason) = pending.rpc.close_reason().cloned() {
+            return Err(ClusterTokioClientError::NodeDown {
+                call,
+                reason: Some(reason),
+            });
         }
 
         adapter
@@ -306,8 +309,11 @@ where
         let Inner { adapter, rpc } = &mut *inner;
         let pending = PendingCall::new(rpc, pending_id);
 
-        if pending.rpc.close_reason().is_some() {
-            return Err(ClusterTokioClientError::NodeDown { call, reason: None });
+        if let Some(reason) = pending.rpc.close_reason().cloned() {
+            return Err(ClusterTokioClientError::NodeDown {
+                call,
+                reason: Some(reason),
+            });
         }
 
         adapter
