@@ -704,7 +704,7 @@ or carry explicit engineering-bounded deferral:
   `Module`, pretty-print, feed through `round_trip_probe.erl`,
   parse back, compare under Anno-equivalence. Self-skips via
   `escript_available()` when the BEAM toolchain is absent.
-- **Printer unit tests** (`tests/printer_unit.rs`, 96 tests):
+- **Printer unit tests** (`tests/printer_unit.rs`, 97 tests):
   per-form pretty-printer output assertions.
 - **Differential oracle (ADR 0008).** `tests/erl_ast_oracle.rs`.
   `mise exec -- cargo xtask gen-erl-ast-oracle` drives
