@@ -387,7 +387,7 @@ pub fn encode_set_env_call(config: Vec<AppEnv>) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("application"),
         function: Atom::known("set_env"),
-        args: list1(app_env_config_term(&config)),
+        args: list1(app_env_config_term(config)),
         label: "application:set_env",
     }
 }
@@ -403,7 +403,7 @@ pub fn encode_set_env_with_opts_call(config: Vec<AppEnv>, opts: SetEnvOpts) -> R
     RpcEnvelope {
         module: Atom::known("application"),
         function: Atom::known("set_env"),
-        args: list2(app_env_config_term(&config), set_env_opts_term(opts)),
+        args: list2(app_env_config_term(config), set_env_opts_term(opts)),
         label: "application:set_env/2",
     }
 }
@@ -587,14 +587,14 @@ fn set_env_opts_term(opts: SetEnvOpts) -> Term {
 
 /// The wire term for the `Config` list in `set_env/1,2`:
 /// `[{Application, [{Par, Val}]}]`.
-fn app_env_config_term(config: &[AppEnv]) -> Term {
+fn app_env_config_term(config: Vec<AppEnv>) -> Term {
     proper_list(
         config
-            .iter()
+            .into_iter()
             .map(|entry| {
                 Term::Tuple(vec![
-                    Term::Atom(entry.application.clone()),
-                    proplist_term(entry.env.clone()),
+                    Term::Atom(entry.application),
+                    proplist_term(entry.env),
                 ])
             })
             .collect(),

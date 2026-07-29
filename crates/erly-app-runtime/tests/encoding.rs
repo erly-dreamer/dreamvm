@@ -522,6 +522,30 @@ fn set_env_config_shape() {
 }
 
 #[test]
+fn set_env_config_moves_nested_values_into_envelope() {
+    let bytes = vec![7; 1024];
+    let original_ptr = bytes.as_ptr();
+    let env = encode_set_env_call(vec![AppEnv {
+        application: Atom::known("kernel"),
+        env: vec![(Atom::known("payload"), Term::Binary(bytes))],
+    }]);
+
+    let call_args = extract_list_elements(&env.args);
+    let config = extract_list_elements(&call_args[0]);
+    let Term::Tuple(entry) = &config[0] else {
+        panic!("expected {{App, Env}} tuple");
+    };
+    let env_pairs = extract_list_elements(&entry[1]);
+    let Term::Tuple(pair) = &env_pairs[0] else {
+        panic!("expected {{Key, Value}} tuple");
+    };
+    let Term::Binary(encoded) = &pair[1] else {
+        panic!("expected binary environment value");
+    };
+    assert_eq!(encoded.as_ptr(), original_ptr);
+}
+
+#[test]
 fn set_env_with_opts_carries_opts() {
     let env = encode_set_env_with_opts_call(
         vec![],
