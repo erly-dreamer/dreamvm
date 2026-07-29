@@ -410,7 +410,7 @@ mod limit {
         match term.view() {
             ReprView::Cons(head, tail) => {
                 if d == 1 {
-                    printable_list(term)
+                    false
                 } else if printable_list(term) {
                     true
                 } else {
@@ -813,20 +813,30 @@ mod tests {
         assert_eq!(fmt(&got), "{a,{b,{'...'}},[1,'...'],#{k1 => '...'}}");
     }
 
-    /// Depth 1 collapses a non-empty list to `['...']` and a tuple to `{'...'}`.
+    /// Depth 1 collapses every non-empty list to `['...']` and a tuple to
+    /// `{'...'}`.
     ///
     /// OTP 29: `io_lib:limit_term([1,2,3,4], 1)` -> `['...']`;
+    /// `io_lib:limit_term("hello", 1)` -> `['...']`; and
     /// `io_lib:limit_term({1,2,3}, 1)` -> `{'...'}`.
     #[test]
     fn limit_term_depth_one_collapses_containers() {
         let got_list = limit_at(list(vec![Term::int(1), Term::int(2), Term::int(3)]), 1);
         assert_eq!(fmt(&got_list), "['...']");
 
+        let printable = list(
+            b"hello"
+                .iter()
+                .map(|byte| Term::int(i64::from(*byte)))
+                .collect(),
+        );
+        assert_eq!(fmt(&limit_at(printable, 1)), "['...']");
+
         let got_tuple = limit_at(Term::tuple(vec![Term::int(1), Term::int(2)]), 1);
         assert_eq!(fmt(&got_tuple), "{'...'}");
     }
 
-    /// A printable latin1 string is never truncated by depth.
+    /// A printable latin1 string is retained when depth is greater than one.
     ///
     /// OTP 29: `io_lib:limit_term("hello world printable", 3)` -> the string
     /// unchanged.
