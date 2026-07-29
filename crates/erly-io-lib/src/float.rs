@@ -18,6 +18,37 @@
 //!   parses that into `(digits, exponent)` and the `float_e`/`float_f`
 //!   rounding helpers are ported directly from `io_lib_format.erl`.
 
+use std::fmt::{self, Write as _};
+
+struct StackBuffer<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuffer<N> {
+    fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len])
+            .expect("fmt::Write receives valid UTF-8 strings")
+    }
+}
+
+impl<const N: usize> fmt::Write for StackBuffer<N> {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let end = self.len.checked_add(value.len()).ok_or(fmt::Error)?;
+        let destination = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
+        destination.copy_from_slice(value.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
 /// `io_lib_format:fwrite_g/1`: the shortest round-trip form
 /// (`float_to_list(F, [short])`). Used by `~w`, `~p`, and `~g` default.
 ///
@@ -39,8 +70,9 @@ pub(crate) fn fwrite_g_shortest(f: f64) -> String {
     let abs = f.abs();
 
     // Rust `{:e}` gives the shortest scientific form: "<d>[.<digits>]e<exp>".
-    let sci = format!("{abs:e}");
-    let (digits, sci_exp) = split_scientific(&sci);
+    let mut sci = StackBuffer::<64>::new();
+    write!(&mut sci, "{abs:e}").expect("finite f64 scientific form fits stack buffer");
+    let (digits, sci_exp) = split_scientific(sci.as_str());
     // `digits` is the shortest significant-digit string (no dot, no leading
     // zeros beyond a single "0" for zero); olength is its length.
     let olength = digits.len() as i32;
@@ -170,9 +202,12 @@ fn split_scientific(s: &str) -> (String, i32) {
 /// `list_to_integer(E) + 1`).
 fn float_data(abs: f64) -> (Vec<u8>, i32) {
     // Rust `{:.20e}` matches OTP's `%.20e` mantissa digits exactly.
-    let s = format!("{abs:.20e}");
+    let mut formatted = StackBuffer::<64>::new();
+    write!(&mut formatted, "{abs:.20e}")
+        .expect("finite f64 full scientific form fits stack buffer");
     // Finite by EtfFloat construction, so `{:.20e}` always carries an `e`.
-    let (mantissa, exp) = s
+    let (mantissa, exp) = formatted
+        .as_str()
         .split_once('e')
         .expect("finite EtfFloat: scientific form has an exponent");
     let digits: Vec<u8> = mantissa.bytes().filter(|b| *b != b'.').collect();

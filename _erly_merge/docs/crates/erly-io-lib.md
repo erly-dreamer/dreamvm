@@ -162,7 +162,9 @@ one intentional O(width) side allocation because sorting requires an
 entry index. Fixed-precision float mantissas preallocate their exact
 digit-and-decimal-point buffer, fill it once, and propagate rounding
 carry backwards in place; formatting is O(precision) with one
-mantissa allocation rather than rebuilding a vector per digit. No
+mantissa allocation rather than rebuilding a vector per digit.
+Scientific decomposition writes Rust's OTP-matching float forms into
+a fixed stack buffer instead of a temporary heap string. No
 quadratic traversal blowups. Big-integer decimal rendering uses
 base-256 long division and advances an active-prefix index after each
 decimal digit; it does not rescan the magnitude merely to detect
