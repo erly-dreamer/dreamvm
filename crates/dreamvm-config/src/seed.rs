@@ -330,7 +330,7 @@ fn extract_timeout(term: &erly_etf::Term) -> Result<Option<u64>, BadSyncOpt> {
         // OTP requires T > 0: zero is a badopt, not a no-wait timeout.
         T::SmallInteger(0) => Err(badopt()),
         T::SmallInteger(n) => Ok(Some(u64::from(*n))),
-        T::Integer(n) if *n > 0 => Ok(Some(u64::from(u32::try_from(*n).expect("n > 0 fits u32")))),
+        T::Integer(n) if *n > 0 => Ok(Some(u64::from(n.unsigned_abs()))),
         T::BigInt(bi) => {
             // A positive BigInt is a very large but valid timeout; OTP allows
             // arbitrary-precision integers. Cap at u64::MAX (a timeout beyond
@@ -526,6 +526,13 @@ mod tests {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 30000}]}].").unwrap();
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.timeout_ms, Some(30_000));
+    }
+
+    #[test]
+    fn extract_sync_nodes_timeout_wider_than_u32() {
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 5000000000}]}].").unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg).unwrap();
+        assert_eq!(sync.timeout_ms, Some(5_000_000_000));
     }
 
     #[test]
