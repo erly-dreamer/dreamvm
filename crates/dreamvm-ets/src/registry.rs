@@ -14,7 +14,7 @@
 //! take only the relevant storage lock after resolving the table.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_term::{
     Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain, next_ref_counter,
@@ -186,6 +186,13 @@ pub struct EtsRegistry {
     /// The reference is opaque and `is_reference`-true like OTP's magic ref;
     /// `match_spec_run/2` and `is_compiled_ms/1` resolve it here.
     compiled_ms: HashMap<DreamRef, dreamvm_term::OffHeapTerm>,
+    /// Sparse reverse index for logical `safe_fixtable/2` holders.
+    ///
+    /// The per-table [`crate::table::Fixation`] remains authoritative for
+    /// counts and timestamps. This index records only the distinct tables each
+    /// process currently fixes, so process exit can clean up in O(fixed tables)
+    /// rather than locking every live table.
+    fixed_tables_by_pid: Mutex<HashMap<DreamPid, Vec<TableId>>>,
     /// Monotonically increasing ID counter.
     next_id: u64,
     /// Maximum number of simultaneously existing tables (`+e`).
@@ -210,6 +217,7 @@ impl EtsRegistry {
             tid_refs: HashMap::new(),
             ref_to_id: HashMap::new(),
             compiled_ms: HashMap::new(),
+            fixed_tables_by_pid: Mutex::new(HashMap::new()),
             next_id: 1,
             max_tables: Self::DEFAULT_MAX_TABLES,
         }
@@ -429,6 +437,16 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_1`.
     pub fn delete_table(&mut self, id: TableId) -> Result<(), EtsError> {
         let arc = self.tables.remove(&id).ok_or(EtsError::NoSuchTable)?;
+        // Registry writers are exclusive with `safe_fixtable/2`, so pruning
+        // the sparse index cannot race a fix transition. Only active fixer
+        // entries are visited; the live table directory is never scanned.
+        self.fixed_tables_by_pid
+            .get_mut()
+            .unwrap()
+            .retain(|_, fixed_ids| {
+                fixed_ids.retain(|fixed_id| *fixed_id != id);
+                !fixed_ids.is_empty()
+            });
         // Remove from the by-name LOOKUP registry only for `named_table` tables.
         // EVERY table now carries a `name` term as `ets:info(T, name)` metadata,
         // but only a `named_table` was ever inserted into `self.named`. Gating on
@@ -515,11 +533,21 @@ impl EtsRegistry {
             return Vec::new();
         }
         // A `safe_fixtable/2` fix may be held by ANY process, not just the
-        // owner, and OTP clears a process's fixes when it dies. This hook fires
-        // on every process exit, so drop the exiting pid's fixes from every
-        // table before the owner-transfer/destroy pass below.
-        for arc in self.tables.values() {
-            arc.fixation.lock().unwrap().drop_proc(owner);
+        // owner, and OTP clears a process's fixes when it dies. Drain the
+        // exiting process's sparse reverse-index entry before taking any table
+        // fixation lock. The outer registry write lock excludes concurrent
+        // `safe_fixtable/2` calls, so the index need not stay locked while the
+        // affected tables are updated.
+        let fixed_ids = self
+            .fixed_tables_by_pid
+            .get_mut()
+            .unwrap()
+            .remove(owner)
+            .unwrap_or_default();
+        for id in fixed_ids {
+            if let Some(arc) = self.tables.get(&id) {
+                arc.fixation.lock().unwrap().drop_proc(owner);
+            }
         }
 
         let owned_ids: Vec<TableId> = self
@@ -2091,11 +2119,29 @@ impl EtsRegistry {
         // through `ets:info/2` (`fixed`/`safe_fixed`/`safe_fixed_monotonic_time`)
         // and real code reads + pattern-matches those keys, so the logical state
         // is tracked here to keep the introspection contract OTP-identical.
+        // Keep the sparse reverse index and the authoritative per-table state
+        // in one transition. Concurrent fix/unfix calls take these locks in
+        // this order; registry writers are excluded by the outer shared guard.
+        let table_id = TableId(t.id);
+        let mut fixed_tables_by_pid = self.fixed_tables_by_pid.lock().unwrap();
         let mut fixation = t.fixation.lock().unwrap();
         if do_fix {
-            fixation.fix(&caller);
-        } else {
-            fixation.unfix(&caller);
+            if fixation.fix(&caller) {
+                fixed_tables_by_pid
+                    .entry(caller.clone())
+                    .or_default()
+                    .push(table_id);
+            }
+        } else if fixation.unfix(&caller) {
+            let remove_pid = if let Some(fixed_ids) = fixed_tables_by_pid.get_mut(&caller) {
+                fixed_ids.retain(|id| *id != table_id);
+                fixed_ids.is_empty()
+            } else {
+                false
+            };
+            if remove_pid {
+                fixed_tables_by_pid.remove(&caller);
+            }
         }
         Ok(atom_term("true"))
     }
@@ -3323,6 +3369,15 @@ mod tests {
 
     fn default_opts() -> TableOptions {
         TableOptions::default()
+    }
+
+    fn table_is_fixed(reg: &EtsRegistry, id: TableId, caller: &DreamPid) -> bool {
+        let value = reg.info_item(&id.to_term(), caller, "fixed").unwrap();
+        match value.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+            ReprView::Atom(a) if a.atom().as_str() == "false" => false,
+            _ => panic!("ets:info(T, fixed) returned an invalid value: {value:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4588,10 +4643,12 @@ mod tests {
         let mut reg = new_registry();
         let owner = make_pid(1);
         let new_owner = make_pid(2);
-        let id = reg
-            .new_table(atom("t"), default_opts(), owner.clone())
-            .unwrap();
+        let fixer = make_pid(3);
+        let mut opts = default_opts();
+        opts.access = AccessMode::Public;
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
         let tid = id.to_term();
+        reg.safe_fixtable(&tid, &fixer, &atom("true")).unwrap();
         let msg = reg
             .give_away(&tid, &owner, new_owner.clone(), atom("gift"))
             .unwrap();
@@ -4603,6 +4660,17 @@ mod tests {
         // Verify ownership changed.
         let arc = reg.get_by_id(id).unwrap();
         let t = &*arc;
+        assert_eq!(*t.owner.read().unwrap(), new_owner);
+        assert!(
+            table_is_fixed(&reg, id, &new_owner),
+            "ownership transfer must preserve another process's fixation"
+        );
+        assert_eq!(
+            reg.fixed_tables_by_pid.lock().unwrap().get(&fixer).cloned(),
+            Some(vec![id])
+        );
+        reg.handle_owner_exit(&fixer);
+        assert!(!table_is_fixed(&reg, id, &new_owner));
         assert_eq!(*t.owner.read().unwrap(), new_owner);
     }
 
@@ -4652,6 +4720,10 @@ mod tests {
             data: Stored::detach(&atom("my_data")),
         };
         let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+        reg.safe_fixtable(&id.to_term(), &owner, &atom("true"))
+            .unwrap();
+        reg.safe_fixtable(&id.to_term(), &owner, &atom("true"))
+            .unwrap();
         let transfers = reg.handle_owner_exit(&owner);
         assert_eq!(transfers.len(), 1);
         let (new_owner, msg) = &transfers[0];
@@ -4665,6 +4737,14 @@ mod tests {
         let arc = reg.get_by_id(id).unwrap();
         let t = &*arc;
         assert_eq!(*t.owner.read().unwrap(), heir_pid);
+        assert!(
+            !table_is_fixed(&reg, id, &heir_pid),
+            "owner exit must clear every repeated fix before transferring the table"
+        );
+        assert!(
+            !reg.fixed_tables_by_pid.lock().unwrap().contains_key(&owner),
+            "the exiting owner must not remain in the sparse fixation index"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -5508,9 +5588,9 @@ mod tests {
     /// A fresh (never-fixed) table reports `false` for `fixed`,
     /// `safe_fixed`, and `safe_fixed_monotonic_time` -- not `undefined`.
     ///
-    /// DREAM's `safe_fixtable/2` is a documented no-op (snapshot-based
-    /// traversal is fixation-free), so a table is never fixed and OTP's
-    /// honest value for all three is `false`.
+    /// DREAM's snapshot-based traversal is fixation-free, but logical fixation
+    /// is still observable after `safe_fixtable/2`. A table that has never been
+    /// fixed therefore reports OTP's unfixed value for all three items.
     ///
     /// OTP source: `erl_db.c::ets_info_2` cases for `am_fixed`,
     /// `am_safe_fixed`, and `am_safe_fixed_monotonic_time` (each returns
@@ -5989,6 +6069,215 @@ mod tests {
             matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
             "safe_fixtable(false) must return true, got {result:?}"
         );
+    }
+
+    #[test]
+    fn safe_fixtable_reverse_index_tracks_membership_not_repeated_fix_count() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("sft_counted"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+
+        reg.safe_fixtable(&tid, &owner, &atom("true")).unwrap();
+        reg.safe_fixtable(&tid, &owner, &atom("true")).unwrap();
+        assert_eq!(
+            reg.fixed_tables_by_pid.lock().unwrap().get(&owner).cloned(),
+            Some(vec![id]),
+            "repeated fixes belong in the per-table count, not the reverse index"
+        );
+
+        reg.safe_fixtable(&tid, &owner, &atom("false")).unwrap();
+        assert!(table_is_fixed(&reg, id, &owner));
+        assert_eq!(
+            reg.fixed_tables_by_pid.lock().unwrap().get(&owner).cloned(),
+            Some(vec![id]),
+            "one remaining fix must retain reverse-index membership"
+        );
+
+        reg.safe_fixtable(&tid, &owner, &atom("false")).unwrap();
+        assert!(!table_is_fixed(&reg, id, &owner));
+        assert!(
+            !reg.fixed_tables_by_pid.lock().unwrap().contains_key(&owner),
+            "the final unfix must remove the empty process entry"
+        );
+
+        // OTP ignores an unbalanced unfix; it must not recreate sparse state.
+        reg.safe_fixtable(&tid, &owner, &atom("false")).unwrap();
+        assert!(reg.fixed_tables_by_pid.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_prunes_fixation_index_before_a_later_table_is_created() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let fixer = make_pid(2);
+        let mut opts = default_opts();
+        opts.access = AccessMode::Public;
+        let deleted = reg
+            .new_table(atom("sft_deleted"), opts.clone(), owner.clone())
+            .unwrap();
+        reg.safe_fixtable(&deleted.to_term(), &fixer, &atom("true"))
+            .unwrap();
+
+        reg.delete_table(deleted).unwrap();
+        assert!(
+            !reg.fixed_tables_by_pid.lock().unwrap().contains_key(&fixer),
+            "deleting a fixed table must remove its stale reverse-index id"
+        );
+
+        let later = reg
+            .new_table(atom("sft_later"), opts, owner.clone())
+            .unwrap();
+        assert_ne!(
+            later, deleted,
+            "table IDs are monotonic and are not reused after deletion"
+        );
+        reg.handle_owner_exit(&fixer);
+        assert!(
+            reg.get_by_id(later).is_some(),
+            "a stale fixation entry must never affect a later table"
+        );
+    }
+
+    #[test]
+    fn owner_exit_does_not_lock_unfixed_tables_in_a_large_sparse_registry() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let exiting_fixer = make_pid(2);
+        let surviving_fixer = make_pid(3);
+        let mut opts = default_opts();
+        opts.access = AccessMode::Public;
+        let mut ids = Vec::new();
+        for index in 0..256 {
+            ids.push(
+                reg.new_table(
+                    atom(&format!("sft_sparse_{index}")),
+                    opts.clone(),
+                    owner.clone(),
+                )
+                .unwrap(),
+            );
+        }
+        let fixed_a = ids[17];
+        let fixed_b = ids[199];
+        let unrelated = ids[100];
+        for id in [fixed_a, fixed_b] {
+            reg.safe_fixtable(&id.to_term(), &exiting_fixer, &atom("true"))
+                .unwrap();
+        }
+        reg.safe_fixtable(&unrelated.to_term(), &surviving_fixer, &atom("true"))
+            .unwrap();
+
+        assert_eq!(
+            reg.fixed_tables_by_pid
+                .lock()
+                .unwrap()
+                .get(&exiting_fixer)
+                .map(Vec::as_slice),
+            Some([fixed_a, fixed_b].as_slice())
+        );
+
+        // Hold an unrelated table's fixation lock. The old all-table sweep
+        // cannot complete until this guard drops; sparse cleanup never touches
+        // it and therefore completes while the guard is held.
+        let unrelated_arc = reg.get_by_id(unrelated).unwrap();
+        let unrelated_guard = unrelated_arc.fixation.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let transfers_are_empty = reg.handle_owner_exit(&exiting_fixer).is_empty();
+            done_tx.send(()).unwrap();
+            (reg, transfers_are_empty)
+        });
+        started_rx.recv().unwrap();
+        let completed_without_unrelated_lock = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(unrelated_guard);
+        let (reg, transfers_are_empty) = handle.join().unwrap();
+
+        assert!(
+            completed_without_unrelated_lock,
+            "process exit must not acquire fixation locks for unrelated tables"
+        );
+        assert!(transfers_are_empty);
+        assert!(!table_is_fixed(&reg, fixed_a, &owner));
+        assert!(!table_is_fixed(&reg, fixed_b, &owner));
+        assert!(
+            table_is_fixed(&reg, unrelated, &owner),
+            "another process's fixation must survive the exiting fixer's cleanup"
+        );
+        assert_eq!(
+            reg.fixed_tables_by_pid
+                .lock()
+                .unwrap()
+                .get(&surviving_fixer)
+                .map(Vec::as_slice),
+            Some([unrelated].as_slice())
+        );
+    }
+
+    #[test]
+    fn concurrent_fixers_share_one_table_without_losing_sparse_membership() {
+        use std::sync::{Barrier, RwLock};
+
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.access = AccessMode::Public;
+        let id = reg
+            .new_table(atom("sft_concurrent"), opts, owner.clone())
+            .unwrap();
+        let reg = Arc::new(RwLock::new(reg));
+        let fixers: Vec<DreamPid> = (10..18).map(make_pid).collect();
+        let barrier = Arc::new(Barrier::new(fixers.len()));
+        let mut handles = Vec::new();
+
+        for fixer_id in 10..18 {
+            let fixer = make_pid(fixer_id);
+            let reg = Arc::clone(&reg);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                reg.read()
+                    .unwrap()
+                    .safe_fixtable(&id.to_term(), &fixer, &atom("true"))
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        {
+            let registry = reg.read().unwrap();
+            let index = registry.fixed_tables_by_pid.lock().unwrap();
+            assert_eq!(index.len(), fixers.len());
+            assert!(
+                fixers
+                    .iter()
+                    .all(|pid| index.get(pid).map(Vec::as_slice) == Some([id].as_slice()))
+            );
+            assert!(table_is_fixed(&registry, id, &owner));
+        }
+
+        for fixer in &fixers[..fixers.len() - 1] {
+            reg.write().unwrap().handle_owner_exit(fixer);
+        }
+        assert!(
+            table_is_fixed(&reg.read().unwrap(), id, &owner),
+            "the final live fixer must keep the shared table fixed"
+        );
+        reg.write()
+            .unwrap()
+            .handle_owner_exit(fixers.last().unwrap());
+        let registry = reg.read().unwrap();
+        assert!(!table_is_fixed(&registry, id, &owner));
+        assert!(registry.fixed_tables_by_pid.lock().unwrap().is_empty());
     }
 
     /// `safe_fixtable/2` with a non-boolean Fix raises badarg.

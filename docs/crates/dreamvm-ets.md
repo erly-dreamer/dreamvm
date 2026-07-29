@@ -132,8 +132,11 @@ stronger view for the duration of that traversal.
 
 `safe_fixtable/2` tracks the observable logical fixation state, including
 per-process counts and timestamps. It does not pin storage or change traversal
-because DREAM's traversals already own snapshots. Process exit releases that
-process's outstanding logical fixes.
+because DREAM's traversals already own snapshots. A sparse per-process reverse
+index records only tables with live fixes: process exit releases that process's
+outstanding logical fixes without scanning or locking every table in the VM.
+The per-table state remains authoritative for counts and timestamps, and table
+deletion removes its reverse-index entries.
 
 ## Lifecycle and access
 

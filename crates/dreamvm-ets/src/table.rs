@@ -1247,33 +1247,44 @@ pub(crate) struct Fixation {
 
 impl Fixation {
     /// Record a `safe_fixtable(Tab, true)` by `pid`. On the first fix of a
-    /// previously-unfixed table, capture the fixation timestamps.
-    pub(crate) fn fix(&mut self, pid: &Pid) {
+    /// previously-unfixed table, capture the fixation timestamps. Returns
+    /// `true` when this is the process's first fix of this table.
+    pub(crate) fn fix(&mut self, pid: &Pid) -> bool {
         if self.procs.is_empty() {
             self.fixed_at_mono_ns = Some(mono_now_ns());
             self.fixed_at_now_us = Some(now_micros());
         }
         match self.procs.iter_mut().find(|(p, _)| p == pid) {
-            Some((_, count)) => *count += 1,
-            None => self.procs.push((pid.clone(), 1)),
+            Some((_, count)) => {
+                *count += 1;
+                false
+            }
+            None => {
+                self.procs.push((pid.clone(), 1));
+                true
+            }
         }
     }
 
     /// Record a `safe_fixtable(Tab, false)` by `pid`. Decrements the process's
     /// fix count, dropping it at zero; clears the timestamps when the last fix
     /// is released. A `false` from a process that never fixed is a no-op
-    /// (matching OTP, which silently ignores an unbalanced unfix).
-    pub(crate) fn unfix(&mut self, pid: &Pid) {
+    /// (matching OTP, which silently ignores an unbalanced unfix). Returns
+    /// `true` when this removes the process's final fix of this table.
+    pub(crate) fn unfix(&mut self, pid: &Pid) -> bool {
+        let mut removed = false;
         if let Some(idx) = self.procs.iter().position(|(p, _)| p == pid) {
             self.procs[idx].1 -= 1;
             if self.procs[idx].1 == 0 {
                 self.procs.remove(idx);
+                removed = true;
             }
         }
         if self.procs.is_empty() {
             self.fixed_at_mono_ns = None;
             self.fixed_at_now_us = None;
         }
+        removed
     }
 
     /// Drop all fixes held by `pid` (called when the process exits). OTP clears
