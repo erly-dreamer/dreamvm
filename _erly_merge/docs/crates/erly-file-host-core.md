@@ -482,8 +482,10 @@ on demand), occasional `list_dir` / `read_file_info`. Realistic N:
 tens-to-hundreds per boot. **Budget:** "don't be embarrassing" -- file I/O is
 dominated by the OS, not the host plumbing. Streaming reads append directly
 into the device's retained buffer so repeated fills reuse capacity rather than
-allocating and copying through a temporary chunk. No benchmark at v0.1 (ADR
-0015 cold-path deferral).
+allocating and copying through a temporary chunk. `get_until` streaming uses
+that same buffer as scratch after consuming its semantic bytes, including
+in-place UTF-8 carry recombination, and retains at most 16 KiB of capacity.
+No benchmark at v0.1 (ADR 0015 cold-path deferral).
 
 ## Runtime stance
 

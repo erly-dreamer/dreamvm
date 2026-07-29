@@ -303,6 +303,10 @@ pub enum ReplyKind {
 const READ_SIZE_BINARY: usize = 8 * 1024;
 /// Default read chunk for list mode (`?READ_SIZE_LIST`, 128 bytes).
 const READ_SIZE_LIST: usize = 128;
+/// Maximum incomplete UTF-8 prefix carried across two read chunks.
+const MAX_UTF8_CARRY: usize = 3;
+/// Bound scratch capacity retained after a `get_until` chunk is converted.
+const MAX_RETAINED_READ_BUFFER: usize = 16 * 1024;
 
 impl FileIoDevice {
     /// Open `abs_path` with `modes` (already mode-checked: this is only called
@@ -899,10 +903,9 @@ impl FileIoDevice {
         // which is an invalid_unicode error (`{error, Func}` + stop).
         let carried = std::mem::take(&mut self.get_until.as_mut().expect("in flight").new_buff);
         match self.read_chunk() {
-            Ok(Some(chunk)) => {
-                let mut bytes = carried;
-                bytes.extend_from_slice(&chunk);
-                Some(self.emit_apply(result.clone(), DataIn::Bytes(bytes)))
+            Ok(Some(mut chunk)) => {
+                prepend_bytes(&mut chunk, &carried);
+                Some(self.emit_apply(result.clone(), DataIn::Bytes(chunk)))
             }
             Ok(None) if carried.is_empty() => Some(self.emit_apply(result.clone(), DataIn::Eof)),
             // EOF mid-multibyte-sequence: invalid_unicode (file_io_server.erl
@@ -941,7 +944,15 @@ impl FileIoDevice {
         };
         let (data1, new_buff) = match data {
             DataIn::Eof => (atom("eof"), Vec::new()),
-            DataIn::Bytes(bytes) => self.convert_chunk(&bytes, out_enc),
+            DataIn::Bytes(bytes) => {
+                // `convert_chunk` returns only owned terms and an owned copy of
+                // any incomplete suffix. Nothing it returns borrows `bytes`,
+                // so the allocation can immediately become the next read's
+                // scratch buffer.
+                let converted = self.convert_chunk(&bytes, out_enc);
+                self.recycle_read_buffer(bytes);
+                converted
+            }
         };
         self.get_until.as_mut().expect("in flight").new_buff = new_buff;
         // The user tokenizer `{Mod, Func, XtraArgs}` becomes get_until's 4th arg.
@@ -1063,22 +1074,50 @@ impl FileIoDevice {
     }
 
     /// Read one more chunk from the file, returning `None` on EOF (and setting
-    /// `eof`). Unlike [`fill`](Self::fill), the chunk is returned standalone
-    /// rather than appended to `buf` -- the `get_until` loop owns its own
-    /// chunk-plus-carried-remainder accounting.
+    /// `eof`). During an in-flight `get_until`, `buf` has no semantic buffered
+    /// bytes, so it doubles as bounded scratch storage. [`Self::emit_apply`]
+    /// returns the consumed allocation after conversion for the next read.
     fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        debug_assert!(
+            self.buf.is_empty(),
+            "get_until reads only after consuming the semantic device buffer"
+        );
         let chunk = match self.read_mode {
             ReadMode::Binary => READ_SIZE_BINARY,
             ReadMode::List => READ_SIZE_LIST,
         };
-        let mut tmp = vec![0u8; chunk];
-        let n = self.file.read(&mut tmp)?;
-        if n == 0 {
-            self.eof = true;
-            Ok(None)
-        } else {
-            tmp.truncate(n);
-            Ok(Some(tmp))
+        let scratch_len = chunk + MAX_UTF8_CARRY;
+        if self.buf.capacity() < scratch_len {
+            self.buf.reserve_exact(scratch_len);
+        }
+        self.buf.resize(chunk, 0);
+        match self.file.read(&mut self.buf) {
+            Ok(0) => {
+                self.buf.clear();
+                self.eof = true;
+                Ok(None)
+            }
+            Ok(n) => {
+                self.buf.truncate(n);
+                Ok(Some(std::mem::take(&mut self.buf)))
+            }
+            Err(error) => {
+                self.buf.clear();
+                Err(error)
+            }
+        }
+    }
+
+    /// Return a converted chunk allocation to the device's scratch buffer.
+    ///
+    /// Ordinary chunks are at most 8 KiB plus a three-byte UTF-8 carry.
+    /// Dropping larger allocations prevents a large semantic buffer consumed
+    /// at `get_until` start from becoming permanently retained scratch.
+    fn recycle_read_buffer(&mut self, mut bytes: Vec<u8>) {
+        debug_assert!(self.buf.is_empty());
+        bytes.clear();
+        if bytes.capacity() <= MAX_RETAINED_READ_BUFFER {
+            self.buf = bytes;
         }
     }
 }
@@ -1093,6 +1132,21 @@ enum DataIn {
     Eof,
     /// On-disk bytes (already including any prepended carried remainder).
     Bytes(Vec<u8>),
+}
+
+/// Prepend an incomplete UTF-8 suffix from the prior read to a fresh chunk.
+///
+/// `read_chunk` reserves [`MAX_UTF8_CARRY`] spare bytes, so the normal path
+/// shifts in place rather than allocating a second combined buffer.
+fn prepend_bytes(bytes: &mut Vec<u8>, prefix: &[u8]) {
+    if prefix.is_empty() {
+        return;
+    }
+    let old_len = bytes.len();
+    bytes.reserve(prefix.len());
+    bytes.resize(old_len + prefix.len(), 0);
+    bytes.copy_within(..old_len, prefix.len());
+    bytes[..prefix.len()].copy_from_slice(prefix);
 }
 
 /// A parsed `get_until` io_request.
@@ -1754,6 +1808,53 @@ mod tests {
         let (pos, _) = dev.position(&atom_t(b"bof"));
         assert_eq!(pos, Term::Tuple(vec![atom_t(b"ok"), Term::Integer(0)]));
         (dir, dev)
+    }
+
+    #[test]
+    fn get_until_chunk_buffer_reuses_allocation_with_utf8_carry() {
+        let body = vec![b'x'; READ_SIZE_BINARY * 2 + 1];
+        let (_dir, mut dev) = rw_device(&body);
+
+        let mut first = dev.read_chunk().expect("first read").expect("first chunk");
+        let allocation = first.as_ptr();
+        assert_eq!(first.len(), READ_SIZE_BINARY);
+        assert!(first.capacity() >= READ_SIZE_BINARY + MAX_UTF8_CARRY);
+
+        let carried = [0xF0, 0x9F, 0x92];
+        prepend_bytes(&mut first, &carried);
+        assert_eq!(
+            first.as_ptr(),
+            allocation,
+            "the reserved UTF-8 carry space must avoid reallocation"
+        );
+        assert_eq!(&first[..carried.len()], &carried);
+
+        dev.recycle_read_buffer(first);
+        assert_eq!(dev.buf.as_ptr(), allocation);
+        let second = dev
+            .read_chunk()
+            .expect("second read")
+            .expect("second chunk");
+        assert_eq!(
+            second.as_ptr(),
+            allocation,
+            "the next chunk must reuse the recycled allocation"
+        );
+        assert_eq!(second.len(), READ_SIZE_BINARY);
+    }
+
+    #[test]
+    fn get_until_drops_oversized_scratch_capacity() {
+        let (_dir, mut dev) = rw_device(b"");
+        let oversized = Vec::with_capacity(MAX_RETAINED_READ_BUFFER + 1);
+
+        dev.recycle_read_buffer(oversized);
+
+        assert_eq!(
+            dev.buf.capacity(),
+            0,
+            "oversized semantic buffers must not become retained scratch"
+        );
     }
 
     fn pread_req(at: Term, sz: u8) -> Term {
