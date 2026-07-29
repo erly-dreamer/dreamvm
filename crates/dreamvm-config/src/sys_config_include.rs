@@ -37,7 +37,8 @@
 //! Source order is preserved: an included file's entries are spliced into the
 //! output at the include's position, maintaining positional last-wins semantics
 //! for `SysConfig::merged_env`. This mirrors `check_conf_sys/4` in
-//! `application_controller.erl`.
+//! `application_controller.erl`. Include names are normalised to end in
+//! `.config`, whether or not the source entry supplies the suffix.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -129,16 +130,19 @@ pub enum SysConfigIncludeError {
 ///
 /// ## Include forms recognised
 ///
-/// - `{config, "path.config"}`, a DREAM extension: a 2-tuple whose first
+/// - `{config, "path"}`, a DREAM extension: a 2-tuple whose first
 ///   element is the atom `config` and whose second element is an Erlang
 ///   charlist string. This form is expanded recursively (the included file
 ///   may itself contain further includes up to any depth, subject to cycle
 ///   detection).
-/// - `"path.config"` (bare Erlang charlist), the standard OTP string-include
+/// - `"path"` (bare Erlang charlist), the standard OTP string-include
 ///   form; expanded one level per OTP semantics (nested string includes in
 ///   the child are rejected with `InvalidEntry`).
 ///
 /// ## Path resolution
+///
+/// Include names gain a `.config` suffix when omitted, matching
+/// `application_controller:check_conf_sys/4`.
 ///
 /// Relative paths are resolved against the **parent file's directory**,
 /// matching OTP's `filename:dirname` + join behaviour from `check_conf_sys/4`.
@@ -378,11 +382,17 @@ fn charlist_to_string(term: &Term) -> Option<String> {
 
 /// Resolve an include path relative to the parent directory.
 ///
-/// If the include path is absolute, it is used as-is. Otherwise it is
-/// joined onto the parent directory, mirroring OTP's `filename:join` in
-/// `check_conf_sys/4`.
+/// OTP removes an existing `.config` basename suffix and appends `.config`,
+/// which makes the suffix optional without ever doubling it. If the resulting
+/// path is absolute, it is used as-is. Otherwise it is joined onto the parent
+/// directory.
 fn resolve_include_path(parent_dir: &Path, include: &str) -> PathBuf {
-    let p = PathBuf::from(include);
+    let normalized = if include.ends_with(".config") {
+        include.to_owned()
+    } else {
+        format!("{include}.config")
+    };
+    let p = PathBuf::from(normalized);
     if p.is_absolute() {
         p
     } else {
@@ -435,6 +445,17 @@ mod tests {
             merged.contains_key(&kernel),
             "kernel env must be present from child"
         );
+    }
+
+    #[test]
+    fn config_tuple_include_appends_config_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "child.config", b"[{kernel, [{distributed, []}]}].");
+        write_temp(&dir, "parent.config", b"[{config, \"child\"}].");
+
+        let cfg = load_sys_config(&dir.path().join("parent.config")).unwrap();
+        let kernel: erly_symbols::Atom = "kernel".parse().unwrap();
+        assert!(cfg.merged_env().contains_key(&kernel));
     }
 
     #[test]
@@ -539,6 +560,17 @@ mod tests {
             merged.contains_key(&sasl),
             "OTP string-include must inline child entries"
         );
+    }
+
+    #[test]
+    fn otp_string_include_appends_config_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "child.config", b"[{sasl, [{errlog_type, all}]}].");
+        write_temp(&dir, "parent.config", b"[\"child\"].");
+
+        let cfg = load_sys_config(&dir.path().join("parent.config")).unwrap();
+        let sasl: erly_symbols::Atom = "sasl".parse().unwrap();
+        assert!(cfg.merged_env().contains_key(&sasl));
     }
 
     #[test]
