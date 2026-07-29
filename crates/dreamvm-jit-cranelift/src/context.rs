@@ -135,10 +135,8 @@ impl MaterializationStore {
                     MaterialEntry::Literal(index) => {
                         SerializedArtifactMaterial::literal_etf(&self.literals[index])
                     }
-                    MaterialEntry::Cases(_) => {
-                        Err(ArtifactMaterialEncodingError::UnsupportedKind {
-                            kind: dreamvm_native_code::ArtifactMaterialKind::SelectCases,
-                        })
+                    MaterialEntry::Cases(index) => {
+                        SerializedArtifactMaterial::select_cases(&self.cases[index])
                     }
                     MaterialEntry::Encoding(_) => {
                         Err(ArtifactMaterialEncodingError::UnsupportedKind {

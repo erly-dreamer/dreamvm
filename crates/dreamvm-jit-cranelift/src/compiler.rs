@@ -17906,6 +17906,43 @@ mod tests {
     }
 
     #[test]
+    fn real_select_cases_are_embedded_and_manifested_deterministically() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("select_arity_test", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("select-case fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("select-case plan must project exactly");
+
+        let first = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("select-case product must emit");
+        let second = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("repeated select-case product must emit");
+        assert_eq!(first, second);
+
+        let kinds = first
+            .manifest
+            .definitions()
+            .iter()
+            .flat_map(|definition| definition.materials())
+            .map(|material| material.kind())
+            .collect::<Vec<_>>();
+        assert!(kinds.contains(&ArtifactMaterialKind::SelectCases));
+        assert!(
+            kinds.iter().all(|kind| matches!(
+                kind,
+                ArtifactMaterialKind::LiteralEtf | ArtifactMaterialKind::SelectCases
+            )),
+            "the real fixture must exercise only represented material families"
+        );
+        first
+            .manifest
+            .validate_object(&first.object)
+            .expect("select-case product object identity");
+    }
+
+    #[test]
     fn complete_product_emission_consumes_every_canonical_recipe_shape() {
         let bif_table = BifTable::new();
         let cases = vec![
