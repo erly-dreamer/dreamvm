@@ -89,11 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Shared disassembly filenames.** `SourceLocation` now shares one
-`Arc<str>` per module source or Line-table filename instead of
-allocating per instruction. Real-BEAM identity tests, the full
-structural OTP oracle, source/named-file resolution corpus, and a
-line-bearing disassembly benchmark pin text and ownership.
+**Borrowed local-type resolution.** `erly-spec-lower` now probes a
+module-scoped borrowed name/arity declaration index before builtin
+lowering and constructs an owned `TypeRef` only for nominal results.
+Equivalence properties cover canonical Erlang, Elixir, and Gleam
+module identities; the real-BEAM fixture and a type-reference-heavy
+benchmark pin behavior and the allocation-sensitive path.
 
 ## Recent discoveries
 

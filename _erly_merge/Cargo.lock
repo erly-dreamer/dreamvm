@@ -2386,12 +2386,14 @@ dependencies = [
 name = "erly-spec-lower"
 version = "0.1.0"
 dependencies = [
+ "criterion 0.8.2",
  "erly-beam-format",
  "erly-erl-ast",
  "erly-etf",
  "erly-spec",
  "erly-symbols",
  "erly-types",
+ "proptest",
 ]
 
 [[package]]

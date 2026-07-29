@@ -6,7 +6,7 @@
 //! crate never panics on a type form, so a newer OTP's grammar addition
 //! degrades to `any()` rather than crashing the caller.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use erly_erl_ast::{FunctionTypeShape, ListKind, MapEntryKind, MapTypeEntry, TypeExpr};
 use erly_etf::{BigInt, Sign};
@@ -20,31 +20,62 @@ const UNICODE_MAX: i128 = 0x10_FFFF;
 
 /// The enclosing-module resolution context for a `lower_spec_db` walk.
 ///
-/// Carries the module a local type reference resolves against, the set of
-/// all locally-declared type refs (so a local declaration shadows a
-/// builtin of the same name/arity, per OTP-26+ resolution), and the subset
-/// of those that are `-opaque` (so a reference to one lowers to an
-/// `opaque` atom rather than a `user_type`). Threaded through the walker so
-/// an unrecognised local `Call` becomes a `user_type` / `opaque` reference
-/// into this module rather than widening to `any()`.
+/// Carries the module a local type reference resolves against and a
+/// name/arity index of locally-declared types. The index lets the walker
+/// borrow the call's [`Atom`] while checking builtin shadowing rather than
+/// cloning the full module/name identity into a temporary [`TypeRef`].
+/// Threaded through the walker so an unrecognised local `Call` becomes a
+/// `user_type` / `opaque` reference into this module rather than widening to
+/// `any()`.
 #[derive(Debug, Clone)]
 pub(crate) struct LocalScope {
     module: ModuleRef,
-    local_types: BTreeSet<TypeRef>,
-    opaque_locals: BTreeSet<TypeRef>,
+    declarations: BTreeMap<Atom, BTreeMap<u8, LocalTypeKind>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalTypeKind {
+    Transparent,
+    Opaque,
 }
 
 impl LocalScope {
-    pub(crate) fn new(
-        module: ModuleRef,
-        local_types: BTreeSet<TypeRef>,
-        opaque_locals: BTreeSet<TypeRef>,
-    ) -> Self {
+    pub(crate) fn new(module: ModuleRef) -> Self {
         Self {
             module,
-            local_types,
-            opaque_locals,
+            declarations: BTreeMap::new(),
         }
+    }
+
+    /// Register a declaration belonging to this scope's module.
+    ///
+    /// A `SpecDb` is module-scoped, but retaining the module comparison
+    /// preserves the old full-`TypeRef` membership semantics if a manually
+    /// assembled database contains a foreign type key.
+    pub(crate) fn declare(&mut self, type_ref: &TypeRef, opaque: bool) {
+        if type_ref.module() != &self.module {
+            return;
+        }
+        let kind = if opaque {
+            LocalTypeKind::Opaque
+        } else {
+            LocalTypeKind::Transparent
+        };
+        self.declarations
+            .entry(type_ref.name().clone())
+            .or_default()
+            .insert(type_ref.arity(), kind);
+    }
+
+    fn declaration(&self, name: &Atom, arity: u8) -> Option<LocalTypeKind> {
+        self.declarations
+            .get(name)
+            .and_then(|arities| arities.get(&arity))
+            .copied()
+    }
+
+    fn type_ref(&self, name: &Atom, arity: u8) -> TypeRef {
+        TypeRef::new(self.module.clone(), name.clone(), arity)
     }
 }
 
@@ -91,7 +122,7 @@ pub fn lower_type_expr_in_module(
     // opaque. An unrecognised local call falls through to the final
     // `lower_local_call` branch, which mints a nominal `user_type` ref into
     // `module` rather than widening to `any()`.
-    let local = LocalScope::new(module.clone(), BTreeSet::new(), BTreeSet::new());
+    let local = LocalScope::new(module.clone());
     lower(ctx, expr, scope, Some(&local))
 }
 
@@ -355,16 +386,16 @@ fn lower_local_call(
     // through to the builtin. The common case (no redefinition) finds no
     // registered local ref and falls through to `lower_builtin` unchanged.
     if let Some(local) = local {
-        let r = TypeRef::new(local.module.clone(), name.clone(), clamp_arity(args.len()));
-        if local.local_types.contains(&r) {
+        let arity = clamp_arity(args.len());
+        if let Some(kind) = local.declaration(name, arity) {
             let lowered_args = args
                 .iter()
                 .map(|a| lower(ctx, a, scope, Some(local)))
                 .collect();
-            return if local.opaque_locals.contains(&r) {
-                ctx.opaque(r, lowered_args)
-            } else {
-                ctx.user_type(r, lowered_args)
+            let r = local.type_ref(name, arity);
+            return match kind {
+                LocalTypeKind::Transparent => ctx.user_type(r, lowered_args),
+                LocalTypeKind::Opaque => ctx.opaque(r, lowered_args),
             };
         }
         if let Some(t) = lower_builtin(ctx, name.as_str(), args, scope, Some(local)) {
@@ -374,11 +405,7 @@ fn lower_local_call(
             .iter()
             .map(|a| lower(ctx, a, scope, Some(local)))
             .collect();
-        return if local.opaque_locals.contains(&r) {
-            ctx.opaque(r, lowered_args)
-        } else {
-            ctx.user_type(r, lowered_args)
-        };
+        return ctx.user_type(local.type_ref(name, arity), lowered_args);
     }
 
     if let Some(t) = lower_builtin(ctx, name.as_str(), args, scope, None) {
@@ -685,6 +712,8 @@ mod tests {
     use super::*;
     use erly_erl_ast::Anno;
     use erly_types::{is_empty, is_subtype};
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
 
     use crate::lower_type_expr;
 
@@ -735,6 +764,57 @@ mod tests {
         is_subtype(ctx, a, b) && is_subtype(ctx, b, a)
     }
 
+    fn module_ref(kind: u8) -> ModuleRef {
+        match kind % 3 {
+            0 => ModuleRef::erlang("sample_module"),
+            1 => ModuleRef::elixir(&["Sample", "Nested", "Module"]),
+            _ => ModuleRef::gleam(&["sample", "nested", "module"]),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn borrowed_local_lookup_matches_full_type_ref_membership(
+            local_kind in 0_u8..3,
+            declarations in prop::collection::vec(
+                (0_u8..3, "[a-z][a-z0-9_]{0,15}", any::<u8>(), any::<bool>()),
+                0..80,
+            ),
+            query_name in "[a-z][a-z0-9_]{0,15}",
+            query_arity in any::<u8>(),
+        ) {
+            let module = module_ref(local_kind);
+            let mut old_locals = BTreeSet::new();
+            let mut old_opaques = BTreeSet::new();
+            for (module_kind, name, arity, opaque) in declarations {
+                let type_ref =
+                    TypeRef::new(module_ref(module_kind), Atom::known(&name), arity);
+                old_locals.insert(type_ref.clone());
+                if opaque {
+                    old_opaques.insert(type_ref);
+                }
+            }
+
+            let mut local = LocalScope::new(module.clone());
+            for type_ref in &old_locals {
+                local.declare(type_ref, old_opaques.contains(type_ref));
+            }
+
+            let query_name = Atom::known(&query_name);
+            let query_ref = TypeRef::new(module, query_name.clone(), query_arity);
+            let expected = if old_locals.contains(&query_ref) {
+                Some(if old_opaques.contains(&query_ref) {
+                    LocalTypeKind::Opaque
+                } else {
+                    LocalTypeKind::Transparent
+                })
+            } else {
+                None
+            };
+            prop_assert_eq!(local.declaration(&query_name, query_arity), expected);
+        }
+    }
+
     // ---- Builtins ---------------------------------------------------
 
     #[test]
@@ -769,6 +849,18 @@ mod tests {
             assert!(
                 same(&ctx, got, expected),
                 "builtin `{name}` lowered to the wrong lattice type"
+            );
+        }
+    }
+
+    #[test]
+    fn module_aware_builtins_stay_builtin_for_every_language_identity() {
+        for module in [module_ref(0), module_ref(1), module_ref(2)] {
+            let ctx = TypeCtx::new();
+            let got = lower_type_expr_in_module(&ctx, &builtin("integer"), &empty_scope(), &module);
+            assert!(
+                same(&ctx, got, ctx.integer()),
+                "{module:?} must not turn integer() into a nominal local type"
             );
         }
     }
@@ -1391,6 +1483,14 @@ mod tests {
         );
         assert!(same(&ctx, got, ctx.any()));
         assert!(!is_empty(&ctx, got));
+    }
+
+    #[test]
+    fn type_ref_arity_clamps_to_otp_u8_space() {
+        assert_eq!(clamp_arity(0), 0);
+        assert_eq!(clamp_arity(u8::MAX as usize), u8::MAX);
+        assert_eq!(clamp_arity(u8::MAX as usize + 1), u8::MAX);
+        assert_eq!(clamp_arity(usize::MAX), u8::MAX);
     }
 
     // ---- Record (v0.1 approximation) -------------------------------

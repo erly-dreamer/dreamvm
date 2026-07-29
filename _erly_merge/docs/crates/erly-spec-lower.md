@@ -250,7 +250,12 @@ lattice types in a caller-supplied `TypeCtx`. Cold path relative to the
 inference inner loop (a spec is lowered once, then the lattice does the
 hot work). Clauses without concrete `when` bounds finish after lowering;
 they do not traverse the resulting BDDs for a no-op parameter substitution.
-"Don't be embarrassing" budget; no benchmark gate at v0.1.
+Local declaration resolution indexes `(name, arity)` within the enclosing
+module and borrows the AST call's atom for lookup; it constructs an owned
+`TypeRef` only when the resulting nominal lattice node needs one. The
+`type_reference_heavy` benchmark exercises module-aware builtin lowering,
+where shadow detection must remain allocation-free. "Don't be embarrassing"
+budget; no benchmark gate at v0.1.
 `panic!` only on invariant violations, never on a malformed type form
 (forward-compat shapes lower to `any()`).
 
@@ -262,11 +267,13 @@ they do not traverse the resulting BDDs for a no-op parameter substitution.
   assert the lattice types by subtyping (e.g.
   `gen_server:reqids_size/1` returns `non_neg_integer()`,
   `reply/2` returns the singleton atom `ok`).
-- **Per-form unit tests** (`src/lower.rs`, 36 tests): each
+- **Per-form unit tests** (`src/lower.rs`): each
   `TypeExpr` variant lowers to the expected lattice shape (unions,
   ranges, maps required/optional, records lowering to `tuple()`,
   funs, bounded funs with constraints, user/remote types, type
-  vars, empty union / `none()`, `any()`).
+  vars, empty union / `none()`, `any()`). Property coverage compares
+  borrowed local declaration lookup with canonical full-`TypeRef`
+  membership across Erlang, Elixir, and Gleam module identities.
 - **Body resolution** (`src/spec_db.rs`, 20 tests): `SpecDb`
   construction from hand-built `Form` values; spec/type/callback
   insertion; forward-ref resolution; recursive type registration
@@ -276,6 +283,9 @@ they do not traverse the resulting BDDs for a no-op parameter substitution.
   unregistered type lookup.
 - **Fallback:** an unrecognised / forward-compat form lowers to
   `any()`, not a panic.
+- **Benchmark:** `benches/type_reference_heavy.rs` lowers 1,024 local
+  builtin references under a segmented module identity, pinning the
+  allocation-sensitive shadow-lookup path.
 
 ## Open questions
 

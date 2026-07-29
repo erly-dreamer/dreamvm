@@ -22,7 +22,7 @@
 //! `user_type` -- or `opaque`, if the referenced declaration is
 //! `-opaque` -- over the module's own `TypeRef`, not to `any()`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use erly_erl_ast::{FunctionType, FunctionTypeShape, MapTypeEntry, TypeConstraint, TypeExpr};
 use erly_spec::{SpecDb, TypeDeclKind};
@@ -115,23 +115,15 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
     // as local user-types would make every `atom()` reference inside the module
     // resolve to the stub instead of the lattice builtin, producing
     // `user_type(erlang:atom/0, [])` nominal tokens where concrete lattice
-    // types are required. Markers are excluded from `local_types` so
-    // `resolve_call` falls through to `lower_builtin` -> the lattice builtin.
-    let local_types: BTreeSet<TypeRef> = specs
-        .types
-        .iter()
-        .filter(|(r, decl)| !is_predefined_builtin_marker(r, decl))
-        .map(|(r, _)| r.clone())
-        .collect();
-    let opaque_locals: BTreeSet<TypeRef> = specs
-        .types
-        .iter()
-        .filter(|(r, decl)| {
-            decl.kind == TypeDeclKind::Opaque && !is_predefined_builtin_marker(r, decl)
-        })
-        .map(|(r, _)| r.clone())
-        .collect();
-    let local = LocalScope::new(specs.module.clone(), local_types, opaque_locals);
+    // types are required. Markers are excluded from the declaration index so
+    // `lower_local_call` falls through to `lower_builtin` -> the lattice
+    // builtin.
+    let mut local = LocalScope::new(specs.module.clone());
+    for (type_ref, decl) in &specs.types {
+        if !is_predefined_builtin_marker(type_ref, decl) {
+            local.declare(type_ref, decl.kind == TypeDeclKind::Opaque);
+        }
+    }
 
     // Pass 1: register every -type / -opaque body. The body table is
     // keyed by TypeRef + arity, so forward and recursive references

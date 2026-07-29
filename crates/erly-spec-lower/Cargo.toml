@@ -31,3 +31,9 @@ erly-types = { path = "../erly-types", version = "0.1.0" }
 # real compiler, not constructed input. Test-only; does not affect the
 # crate's layer (the public surface still starts from already-parsed AST).
 erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
+proptest = "1.11.0"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "type_reference_heavy"
+harness = false
