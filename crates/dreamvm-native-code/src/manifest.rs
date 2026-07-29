@@ -21,6 +21,10 @@ pub const ARTIFACT_MATERIAL_SYMBOL_ENCODING_VERSION: u8 = 1;
 const ARTIFACT_MANIFEST_MAGIC: &[u8; 8] = b"DREAMAMF";
 
 /// Hard correctness bounds for one decoded artifact manifest.
+///
+/// Collection counts are checked against these bounds, but the decoder grows
+/// storage only after each complete record is present. A truncated input cannot
+/// force allocation for its full untrusted declared count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArtifactManifestDecodeLimits {
     /// Maximum complete manifest size.
@@ -556,7 +560,7 @@ impl ArtifactManifest {
 
         let definition_count =
             decoder.bounded_len("artifact definitions", limits.max_definitions)?;
-        let mut definitions = Vec::with_capacity(definition_count);
+        let mut definitions = Vec::new();
         let mut previous_definition = None;
         for _ in 0..definition_count {
             let definition = decoder.definition()?;
@@ -571,7 +575,7 @@ impl ArtifactManifest {
 
         let rejected_count =
             decoder.bounded_len("rejected entries", limits.max_rejected_entries)?;
-        let mut rejected_entries = Vec::with_capacity(rejected_count);
+        let mut rejected_entries = Vec::new();
         for _ in 0..rejected_count {
             let entry = decoder.u32()?;
             if rejected_entries
@@ -592,7 +596,7 @@ impl ArtifactManifest {
 
         let relocation_count =
             decoder.bounded_len("artifact relocations", limits.max_relocations)?;
-        let mut relocations = Vec::with_capacity(relocation_count);
+        let mut relocations = Vec::new();
         for _ in 0..relocation_count {
             let relocation = decoder.relocation()?;
             if relocations
@@ -1418,7 +1422,7 @@ impl<'a> ManifestDecoder<'a> {
             "definition local bindings",
             self.limits.max_local_bindings_per_definition,
         )?;
-        let mut local_contexts = Vec::with_capacity(local_count);
+        let mut local_contexts = Vec::new();
         for _ in 0..local_count {
             local_contexts.push(self.function()?);
         }
@@ -1426,7 +1430,7 @@ impl<'a> ManifestDecoder<'a> {
             "definition materials",
             self.limits.max_materials_per_definition,
         )?;
-        let mut materials = Vec::with_capacity(material_count);
+        let mut materials = Vec::new();
         for _ in 0..material_count {
             let kind = match self.u8()? {
                 1 => ArtifactMaterialKind::LiteralEtf,
@@ -1647,6 +1651,31 @@ mod tests {
             relocations,
         )
         .expect("test manifest is complete")
+    }
+
+    fn leaf_manifest() -> ArtifactManifest {
+        ArtifactManifest::try_new(
+            key(),
+            ArtifactObjectIdentity::from_bytes(b"object"),
+            abi(),
+            vec![ArtifactDefinition::new(
+                identities().0,
+                ArtifactDefinitionLinkage::CatalogEntry,
+                ArtifactCallConvention::SystemV,
+                8,
+                Vec::new(),
+                Vec::new(),
+            )],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("closed leaf manifest")
+    }
+
+    fn truncated_with_count(bytes: &[u8], offset: usize, count: usize) -> Vec<u8> {
+        let mut truncated = bytes[..offset + 8].to_vec();
+        truncated[offset..].copy_from_slice(&(count as u64).to_le_bytes());
+        truncated
     }
 
     #[test]
@@ -1958,5 +1987,32 @@ mod tests {
                 "artifact definitions"
             ))
         );
+    }
+
+    #[test]
+    fn large_in_limit_truncated_counts_do_not_drive_preallocation() {
+        let limits = ArtifactManifestDecodeLimits::default();
+        let bytes = leaf_manifest().canonical_bytes();
+        let key_len = u64::from_le_bytes(bytes[16..24].try_into().expect("key length")) as usize;
+        let definition_count = 24 + key_len + 40 + (3 * 16) + 8;
+        let definition_start = definition_count + 8;
+        let local_count = definition_start + 20;
+        let material_count = local_count + 8;
+        let rejected_count = definition_start + 36;
+        let relocation_count = rejected_count + 8 + 8;
+
+        for (offset, count) in [
+            (definition_count, limits.max_definitions),
+            (local_count, limits.max_local_bindings_per_definition),
+            (material_count, limits.max_materials_per_definition),
+            (rejected_count, limits.max_rejected_entries),
+            (relocation_count, limits.max_relocations),
+        ] {
+            let truncated = truncated_with_count(&bytes, offset, count);
+            assert_eq!(
+                ArtifactManifest::decode(&truncated, limits),
+                Err(ArtifactManifestError::Truncated)
+            );
+        }
     }
 }

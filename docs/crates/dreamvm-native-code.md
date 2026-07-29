@@ -140,7 +140,8 @@ code.
   bounds.
 - Codec-negative tests: reject damaged magic/version/flags, unknown tags,
   noncanonical inventories, incompatible ABI records, excessive counts,
-  truncation, and trailing bytes.
+  truncation, and trailing bytes. Large in-limit counts on truncated input do
+  not preallocate their declared collection capacity.
 - Symbol tests: reproduce exact names, distinguish every current declaration
   role and unusual exports, and prove shared-SCC identity is permutation
   independent.
