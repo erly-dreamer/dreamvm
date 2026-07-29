@@ -1670,7 +1670,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
         | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd" | "-make"
-        | "-compile" | "-S" | "-master" | "-no_epmd"
+        | "-compile" | "-S" | "-master" | "-no_epmd" | "-origin"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect) and `-nohup` (erlexec.c:788 -- forwarded to init).
@@ -17014,6 +17014,22 @@ mod tests {
                 && matches!(key, erly_etf::Term::Atom(atom) if atom.as_str() == "logger_level")
                 && matches!(value, erly_etf::Term::Atom(atom) if atom.as_str() == "debug")
         }));
+    }
+
+    #[test]
+    fn collect_env_excludes_peer_origin_address_payload() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&[
+            "-user",
+            "peer",
+            "-origin",
+            "::1,127.0.0.1,fe80::a40d:1dff:fe72:e902,10.74.0.19",
+            "33755",
+        ]);
+
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|error| panic!("collect_daemon_env_tuples failed: {}", error.message));
+        assert!(tuples.is_empty());
     }
 
     #[test]

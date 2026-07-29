@@ -1407,6 +1407,8 @@ dependencies = [
  "erly-app-resource",
  "erly-config",
  "erly-cookie",
+ "erly-crashdump",
+ "erly-erl-term",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-file-host-core",
@@ -1680,6 +1682,7 @@ dependencies = [
  "cranelift-object",
  "dreamvm-bif-erlang",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",
@@ -2242,6 +2245,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "erly-symbols",
+ "serde",
 ]
 
 [[package]]
@@ -2563,6 +2567,9 @@ dependencies = [
 [[package]]
 name = "erly-symbols"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "erly-term-hash"
