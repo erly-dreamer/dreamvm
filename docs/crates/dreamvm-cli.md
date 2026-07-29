@@ -410,6 +410,9 @@ terminal; the same token in an environment source or args file remains an init
 flag because erlexec places a separator after it. Known unsupported options in
 an environment source go through the same loud compatibility check as
 command-line options.
+`-connect_all false` remains an init argument. OTP's `global:init/1` consumes
+that argument, writes `kernel.connect_all = false`, and disables its automatic
+full-mesh connection policy.
 The launcher accepts the canonical `-emu_type opt -emu_flavor smp` selection
 for DREAM's sole optimized, SMP-capable emulator and consumes both flags before
 `init:get_arguments/0`. Requests for a debug, lock-counting, or other flavor

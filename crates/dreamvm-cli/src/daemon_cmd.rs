@@ -16504,6 +16504,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn configure_init_args_forwards_connect_all_to_global() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&["-connect_all", "false"]);
+        let mut scheduler = test_scheduler();
+
+        configure_init_args(&mut scheduler, &args, None, false)
+            .unwrap_or_else(|error| panic!("configure_init_args failed: {}", error.message));
+
+        assert_eq!(
+            scheduler.init_args().get("connect_all"),
+            Some(&vec![vec!["false".to_owned()]])
+        );
+    }
+
     /// When the operator supplies `-progname` via `erl_flags`, `configure_init_args`
     /// does NOT inject a second synthetic entry -- the operator-supplied value
     /// stands alone.
