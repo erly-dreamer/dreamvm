@@ -221,7 +221,7 @@ impl<'a> Cursor<'a> {
     fn tag_to_operand(
         &self,
         tag: u8,
-        raw: IntValue,
+        raw: IntValue<'_>,
         offset: usize,
     ) -> Result<Operand, DisasmError> {
         match tag {
@@ -387,7 +387,7 @@ impl<'a> Cursor<'a> {
     /// Decode the integer magnitude that follows a tag byte. Mirrors
     /// `decode_int` / `decode_int_length`. `tag` selects sign handling
     /// (`i` may be two's-complement negative).
-    fn decode_int(&mut self, tag: u8, b: u8, start: usize) -> Result<IntValue, DisasmError> {
+    fn decode_int(&mut self, tag: u8, b: u8, start: usize) -> Result<IntValue<'a>, DisasmError> {
         if b & 0x08 == 0 {
             // 4-bit value in the high nibble: NNNN:0:TTT.
             return Ok(IntValue::Small((b >> 4) as u64));
@@ -416,19 +416,19 @@ impl<'a> Cursor<'a> {
         let value_bytes = self.take(byte_len)?;
         let negative = tag == 1 && (value_bytes[0] & 0x80) != 0;
         Ok(IntValue::Wide {
-            bytes: value_bytes.to_vec(),
+            bytes: value_bytes,
             negative,
         })
     }
 }
 
 /// An intermediate integer magnitude that may exceed the inline range.
-enum IntValue {
+enum IntValue<'a> {
     Small(u64),
-    Wide { bytes: Vec<u8>, negative: bool },
+    Wide { bytes: &'a [u8], negative: bool },
 }
 
-impl IntValue {
+impl IntValue<'_> {
     /// `u`-tag magnitude as `u64`, erroring when it cannot fit.
     ///
     /// `u` operands name counts / arities / table indices, which never
@@ -445,7 +445,7 @@ impl IntValue {
     fn into_u64(self, offset: usize) -> Result<u64, DisasmError> {
         match self {
             IntValue::Small(v) => Ok(v),
-            IntValue::Wide { bytes, .. } => Self::magnitude_u64(&bytes, offset),
+            IntValue::Wide { bytes, .. } => Self::magnitude_u64(bytes, offset),
         }
     }
 
@@ -477,9 +477,9 @@ impl IntValue {
             IntValue::Wide {
                 bytes,
                 negative: false,
-            } => match Self::be_magnitude_to_u64(&bytes) {
+            } => match Self::be_magnitude_to_u64(bytes) {
                 Some(v) if v <= i64::MAX as u64 => Operand::Integer(v as i64),
-                _ => Operand::BigInteger(be_bytes_to_bigint(Sign::Positive, &bytes)),
+                _ => Operand::BigInteger(be_bytes_to_bigint(Sign::Positive, bytes)),
             },
             // Negative `i`: two's complement over the *full* declared byte
             // width (`decode_negative(N, Len)` in beam_disasm.erl uses the
@@ -493,19 +493,13 @@ impl IntValue {
             IntValue::Wide {
                 bytes,
                 negative: true,
-            } => {
-                let magnitude = twos_complement_magnitude_be(&bytes);
-                // i64::MIN has magnitude 2^63; anything at or below that
-                // fits i64 as a negative value.
-                match Self::be_magnitude_to_u64(&magnitude) {
-                    Some(m) if m <= i64::MIN.unsigned_abs() => {
-                        // -(m) without overflowing at m == 2^63 (i64::MIN):
-                        // wrapping_neg on the bit pattern yields i64::MIN.
-                        Operand::Integer((m as i64).wrapping_neg())
-                    }
-                    _ => Operand::BigInteger(be_bytes_to_bigint(Sign::Negative, &magnitude)),
+            } => match Self::be_twos_complement_to_i64(bytes) {
+                Some(value) => Operand::Integer(value),
+                None => {
+                    let magnitude = twos_complement_magnitude_be(bytes);
+                    Operand::BigInteger(be_bytes_to_bigint(Sign::Negative, &magnitude))
                 }
-            }
+            },
         }
     }
 
@@ -525,6 +519,24 @@ impl IntValue {
             v = (v << 8) | byte as u64;
         }
         Some(v)
+    }
+
+    /// Interpret a negative big-endian two's-complement value as `i64`.
+    ///
+    /// Redundant `0xff` sign-extension bytes are ignored, so wide encodings
+    /// of small negatives stay on the scalar path.
+    fn be_twos_complement_to_i64(mut bytes: &[u8]) -> Option<i64> {
+        while bytes.len() > 1 && bytes[0] == 0xff && bytes[1] & 0x80 != 0 {
+            bytes = &bytes[1..];
+        }
+        if bytes.len() > 8 {
+            return None;
+        }
+        let mut value = u64::MAX;
+        for &byte in bytes {
+            value = (value << 8) | u64::from(byte);
+        }
+        Some(value as i64)
     }
 }
 

@@ -303,7 +303,9 @@ runs over a release's worth of `.beam` files once). Budget:
 operands resolved by direct table indexing, no quadratic rescans. No
 per-instruction filename allocation: module source and Line-table
 file names are each allocated once as `Arc<str>` and shared by all
-resolved locations. `benches/disassemble.rs` measures a committed
+resolved locations. Compact multi-byte integers borrow the opcode
+stream and decode directly into scalar values; only integers outside
+`i64` allocate `BigInt` digits. `benches/disassemble.rs` measures a committed
 line-bearing real BEAM module; no release-wide benchmark gate is
 required at v0.1.
 
