@@ -41,6 +41,15 @@ use thiserror::Error;
 /// Error parsing a `.hosts.erlang` file.
 #[derive(Debug, Error)]
 pub enum HostsErlangError {
+    /// A search-path candidate could not be read.
+    #[error("cannot read .hosts.erlang at {path}: {source}")]
+    Io {
+        /// The candidate path that failed.
+        path: PathBuf,
+        /// The underlying filesystem error.
+        #[source]
+        source: std::io::Error,
+    },
     /// The underlying Erlang-term parse failed.
     #[error(".hosts.erlang parse error: {0}")]
     Parse(#[from] erly_erl_term::ParseError),
@@ -133,10 +142,9 @@ fn candidate_dirs() -> Vec<PathBuf> {
 /// the BEAM call still goes through the `file:path_consult` path and is
 /// authoritative.)
 ///
-/// I/O errors on individual candidates are silently skipped (the next
-/// candidate is tried), matching OTP's `file:path_consult/2` semantics.
-/// A parse error on a *found* file is returned as `Err` (a malformed
-/// `.hosts.erlang` is louder than a missing one).
+/// Missing candidates and paths with a non-directory component are skipped.
+/// Other I/O errors stop the search, matching OTP's `file:path_consult/2`
+/// semantics. A parse error on a found file is also returned.
 ///
 /// The search path is the current directory followed by `$HOME`.
 pub fn read_hosts_erlang() -> Result<Vec<String>, HostsErlangError> {
@@ -144,8 +152,8 @@ pub fn read_hosts_erlang() -> Result<Vec<String>, HostsErlangError> {
         let path = dir.join(".hosts.erlang");
         match try_read_hosts_file(&path) {
             Ok(Some(hosts)) => return Ok(hosts),
-            Ok(None) => continue,    // file not found; try next candidate
-            Err(e) => return Err(e), // parse error: surface it
+            Ok(None) => continue, // file not found; try next candidate
+            Err(e) => return Err(e),
         }
     }
     Ok(vec![])
@@ -155,12 +163,22 @@ pub fn read_hosts_erlang() -> Result<Vec<String>, HostsErlangError> {
 ///
 /// Returns `Ok(None)` when the file does not exist (skip to next candidate).
 /// Returns `Ok(Some(hosts))` on success.
-/// Returns `Err` on a parse error.
+/// Returns `Err` on any other I/O error or a parse error.
 fn try_read_hosts_file(path: &Path) -> Result<Option<Vec<String>>, HostsErlangError> {
     match std::fs::read(path) {
         Ok(bytes) => parse_hosts_erlang(&bytes).map(Some),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Ok(None), // Permission errors etc. -- skip like OTP does
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(source) => Err(HostsErlangError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -219,6 +237,34 @@ mod tests {
         let bytes = b"'h.com'.\n'h.com'.\n";
         let hosts = parse_hosts_erlang(bytes).expect("parses");
         assert_eq!(hosts, vec!["h.com", "h.com"]);
+    }
+
+    #[test]
+    fn candidate_directory_is_reported_as_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".hosts.erlang");
+        std::fs::create_dir(&path).unwrap();
+
+        let error = try_read_hosts_file(&path).unwrap_err();
+        assert!(matches!(
+            error,
+            HostsErlangError::Io {
+                path: error_path,
+                ..
+            } if error_path == path
+        ));
+    }
+
+    #[test]
+    fn non_directory_path_component_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-directory");
+        std::fs::write(&file, b"").unwrap();
+
+        assert_eq!(
+            try_read_hosts_file(&file.join(".hosts.erlang")).unwrap(),
+            None
+        );
     }
 
     #[test]
