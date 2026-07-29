@@ -320,11 +320,17 @@ path**; it is the reason for the salsa-free arena design (ADR 0027).
 Budget: index equality, Vec-backed arena, computed-table hits on
 repeated apply pairs, no per-op allocation storms. Empty parameter
 substitutions are identity operations and return the original `Type`
-handle without walking or rebuilding its BDD. Criterion benchmarks for
-the BDD operations (union / intersection / emptiness / substitution)
-are **required for v0.1** here (not deferred per ADR 0015): this is the
-one crate whose performance is a stated product driver, so it ships
-measured. Port prior-art BDD bench as the starting point.
+handle without walking or rebuilding its BDD. Non-empty substitutions
+also retain the original interned handle for unaffected branches:
+embedded type slices are traversed in order and copied only after the
+first changed child. A changed map shape copies its other owned vectors
+to build the new atom, but an entirely unchanged tuple, function, map,
+user type, or opaque allocates no second replacement payload and does
+not re-intern the branch. Criterion benchmarks for the BDD operations
+(union / intersection / emptiness / substitution) are **required for
+v0.1** here (not deferred per ADR 0015): this is the one crate whose
+performance is a stated product driver, so it ships measured. Port
+prior-art BDD bench as the starting point.
 
 The emptiness walk keeps one mutable positive/negative constraint
 line. Its explicit heap continuation stores the two pre-branch
@@ -408,8 +414,14 @@ separate.
   algorithm for exact combine order and result; explicit
   empty/singleton/odd/even cases pin capacity retention, and private
   pair seams are checked against the n-ary entry points under default
-  and limit-one widening.
-- **Benchmarks:** `benches/bdd.rs` (see Performance budget).
+  and limit-one widening. Compound-atom substitution is generated
+  across tuple, cons, proper/improper list, map, function,
+  any-arity-function, user-type, and opaque atoms and compared exactly
+  with the former always-rebuilding walker; focused cases pin both
+  unchanged interned identity and changed-child ordering.
+- **Benchmarks:** `benches/bdd.rs` (see Performance budget), including
+  sparse substitution through a realistic named-type-heavy body where
+  one parameter changes and the remaining compound atoms do not.
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.
 
 ## Runtime stance

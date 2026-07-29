@@ -19,10 +19,14 @@
 //!   intersections (always empty; exercises the emptiness walker).
 //! - `substitution`: `substitute_params` on a parametric type body (a
 //!   UserType expansion inside a solver).
+//! - `substitution_sparse_compound`: one changed parameter among many
+//!   unaffected named-type atoms (the copy-on-change workload).
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use erly_symbols::{Atom, ModuleRef, TypeRef};
 use erly_types::{IntRange, ParamId, Type, TypeCtx, ops, substitute_params};
 use std::collections::HashMap;
+use std::hint::black_box;
 
 /// Build a union of N distinct atom literals.
 fn atom_union(ctx: &TypeCtx, n: usize) -> Type {
@@ -155,6 +159,39 @@ fn bench_empty_substitution(c: &mut Criterion) {
     });
 }
 
+fn bench_sparse_compound_substitution(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    let concrete_arg = ctx.tuple(vec![ctx.integer(), ctx.proper_list(ctx.atom_any())]);
+    let mut named_types: Vec<Type> = (0..64)
+        .map(|index| {
+            ctx.user_type(
+                TypeRef::new(
+                    ModuleRef::erlang("benchmark_types"),
+                    Atom::known(&format!("named_{index}")),
+                    1,
+                ),
+                vec![concrete_arg],
+            )
+        })
+        .collect();
+    // One argument changes; the other 64 compound named-type atoms are
+    // traversed but should retain their existing vectors and interned IDs.
+    named_types.push(ctx.user_type(
+        TypeRef::new(
+            ModuleRef::erlang("benchmark_types"),
+            Atom::known("parameterised"),
+            1,
+        ),
+        vec![ctx.param(0)],
+    ));
+    let body = ctx.union(named_types);
+    let subst = [(ParamId(0), ctx.binary())].into_iter().collect();
+
+    c.bench_function("substitution_sparse_compound_named_types", |b| {
+        b.iter(|| black_box(substitute_params(&ctx, body, &subst)));
+    });
+}
+
 criterion_group!(
     benches,
     bench_bdd_union_atoms,
@@ -165,5 +202,6 @@ criterion_group!(
     bench_emptiness_check_self_negation,
     bench_substitution,
     bench_empty_substitution,
+    bench_sparse_compound_substitution,
 );
 criterion_main!(benches);

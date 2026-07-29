@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Borrowed local-type resolution.** `erly-spec-lower` now probes a
-module-scoped borrowed name/arity declaration index before builtin
-lowering and constructs an owned `TypeRef` only for nominal results.
-Equivalence properties cover canonical Erlang, Elixir, and Gleam
-module identities; the real-BEAM fixture and a type-reference-heavy
-benchmark pin behavior and the allocation-sensitive path.
+**Copy-on-change type substitution.** `erly-types` now rebuilds
+compound atom payloads only after an embedded type changes and returns
+the original interned branch for unaffected substitutions. Generated
+tests compare every embedded-type atom variant and shared BDDs with the
+former always-rebuilding walker; focused identity/order regressions and
+a sparse named-type benchmark pin the optimized path.
 
 ## Recent discoveries
 
