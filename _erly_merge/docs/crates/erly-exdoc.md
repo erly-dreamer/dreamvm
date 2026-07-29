@@ -321,7 +321,9 @@ recovers from syntax errors; the scanner trusts that recovery.
   green tree, diagnostics, or kind-string table. Full extraction
   remains dominated by `erly-source` parsing, which is ~1ms for
   a ~1000-line Elixir file. Both walks are linear in visited
-  named AST nodes.
+  named AST nodes. String delimiters are stripped as borrowed
+  source slices, so heredoc normalization allocates only its
+  final body.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that scans hundreds of source files per second.
 

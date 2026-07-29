@@ -236,9 +236,9 @@ fn extract_string_body(string_node: tree_sitter::Node<'_>, source: &str) -> Stri
     let inner = extract_inner_bytes(string_node, source);
 
     if is_heredoc {
-        strip_heredoc_indent(&inner)
+        strip_heredoc_indent(inner)
     } else {
-        inner
+        inner.to_owned()
     }
 }
 
@@ -252,7 +252,7 @@ fn extract_string_body(string_node: tree_sitter::Node<'_>, source: &str) -> Stri
 ///
 /// We take the whole node's source bytes, then strip exactly the opening
 /// delimiter length from the front and closing delimiter length from the back.
-fn extract_inner_bytes(string_node: tree_sitter::Node<'_>, source: &str) -> String {
+fn extract_inner_bytes<'a>(string_node: tree_sitter::Node<'_>, source: &'a str) -> &'a str {
     let raw = &source[string_node.start_byte()..string_node.end_byte()];
 
     // Determine delimiter widths. Both single-quoted charlist and double-quoted
@@ -264,9 +264,9 @@ fn extract_inner_bytes(string_node: tree_sitter::Node<'_>, source: &str) -> Stri
     };
 
     if raw.len() < open_len + close_len {
-        return String::new();
+        return "";
     }
-    raw[open_len..raw.len() - close_len].to_owned()
+    &raw[open_len..raw.len() - close_len]
 }
 
 /// Count the number of leading horizontal-space characters (`' '` or `'\t'`)
