@@ -11,6 +11,8 @@
 //! only the data shapes those constructors assemble.
 
 use erly_symbols::{Atom, TypeRef};
+use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::ctx::Type;
 
@@ -163,6 +165,56 @@ impl ImproperListAtom {
     }
 }
 
+/// Immutable arguments carried by a named user type or opaque.
+///
+/// Empty arguments use no backing allocation. Non-empty arguments share one
+/// immutable slice across BDD nodes and structural views, so cloning an
+/// [`AtomKind::UserType`] or [`AtomKind::Opaque`] does not allocate or copy
+/// the argument handles. [`TypeCtx`](crate::ctx::TypeCtx)'s constructors
+/// continue to accept `Vec<Type>` and perform this conversion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct NamedTypeArgs(Option<Arc<[Type]>>);
+
+impl NamedTypeArgs {
+    /// Borrow the arguments as a slice.
+    pub fn as_slice(&self) -> &[Type] {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
+impl From<Vec<Type>> for NamedTypeArgs {
+    fn from(args: Vec<Type>) -> Self {
+        if args.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(args.into()))
+        }
+    }
+}
+
+impl AsRef<[Type]> for NamedTypeArgs {
+    fn as_ref(&self) -> &[Type] {
+        self.as_slice()
+    }
+}
+
+impl Deref for NamedTypeArgs {
+    type Target = [Type];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a NamedTypeArgs {
+    type Item = &'a Type;
+    type IntoIter = std::slice::Iter<'a, Type>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// Atomic (leaf) types. Compound types like tuples and functions are
 /// still "atomic" at this level because they appear as a single decision
 /// in the BDD.
@@ -238,19 +290,22 @@ pub enum AtomKind {
     Reference,
     /// A locally-bound type parameter.
     Param(ParamId),
-    /// A reference to a user-defined named type, with type arguments.
-    UserType(TypeRef, Vec<Type>),
+    /// A reference to a user-defined named type, with immutable,
+    /// allocation-sharing type arguments.
+    UserType(TypeRef, NamedTypeArgs),
     /// A reference to an opaque user-defined type, with type arguments.
     /// Distinct from [`AtomKind::UserType`] so the lattice can treat it
     /// nominally outside its defining module while remaining transparent
     /// inside it.
-    Opaque(TypeRef, Vec<Type>),
+    Opaque(TypeRef, NamedTypeArgs),
 }
 
 #[cfg(test)]
 mod tests {
-    use super::FloatLit;
+    use super::{FloatLit, NamedTypeArgs};
+    use crate::ctx::Type;
     use std::collections::HashSet;
+    use std::sync::Arc;
 
     // NaN must equal NaN so the unique-table's HashMap invariants hold.
     #[test]
@@ -280,5 +335,35 @@ mod tests {
         let pos = FloatLit(0.0_f64);
         let neg = FloatLit(-0.0_f64);
         assert_ne!(pos, neg, "+0.0 and -0.0 must be distinct FloatLit values");
+    }
+
+    #[test]
+    fn named_type_args_empty_without_shared_allocation() {
+        let args = NamedTypeArgs::from(Vec::new());
+        assert!(args.is_empty());
+        assert!(
+            args.0.is_none(),
+            "zero-arity named types must not allocate shared storage"
+        );
+    }
+
+    #[test]
+    fn named_type_args_clone_shared_nonempty_storage_at_common_and_large_arities() {
+        for arity in [1, 2, 128] {
+            let args = NamedTypeArgs::from(
+                (0..arity)
+                    .map(|index| Type(index as u32))
+                    .collect::<Vec<_>>(),
+            );
+            let cloned = args.clone();
+            assert_eq!(args.as_slice(), cloned.as_slice());
+            let (Some(original), Some(clone)) = (&args.0, &cloned.0) else {
+                panic!("non-empty arguments must use shared storage");
+            };
+            assert!(
+                Arc::ptr_eq(original, clone),
+                "arity {arity} clone must retain the same backing allocation"
+            );
+        }
     }
 }

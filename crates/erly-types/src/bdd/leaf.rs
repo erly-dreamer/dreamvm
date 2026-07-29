@@ -15,7 +15,7 @@ use crate::bdd::apply::{bdd_and, bdd_not};
 use crate::bdd::node::BddNode;
 use crate::bdd::order::cmp_atom;
 use crate::ctx::{Type, TypeCtx};
-use crate::kind::{AtomKind, ImproperListAtom, IntBound, IntRange, MapShape};
+use crate::kind::{AtomKind, ImproperListAtom, IntBound, IntRange, MapShape, NamedTypeArgs};
 
 /// Decide emptiness for a BDD-encoded type.
 ///
@@ -1636,7 +1636,7 @@ fn check_user_type_kind(
     assumptions: &HashMap<Type, bool>,
     current_module: Option<&ModuleRef>,
 ) -> bool {
-    let mut user: Vec<(&TypeRef, &Vec<Type>)> = Vec::new();
+    let mut user: Vec<(&TypeRef, &NamedTypeArgs)> = Vec::new();
     for p in &line.positive {
         if let AtomKind::UserType(r, args) = p {
             user.push((r, args));
@@ -1696,7 +1696,7 @@ fn check_user_type_kind(
 /// whether the body's BDD is empty under that assumption.
 fn user_types_empty(
     ctx: &TypeCtx,
-    user: &[(&TypeRef, &Vec<Type>)],
+    user: &[(&TypeRef, &NamedTypeArgs)],
     positive: &[AtomKind],
     negative: &[AtomKind],
     assumptions: &HashMap<Type, bool>,
@@ -1717,7 +1717,7 @@ fn user_types_empty(
         } else {
             crate::bdd::substitute::substitute_params_at_indices(ctx, body, args)
         };
-        let atom_t = ctx.user_type((*r).clone(), args.to_vec());
+        let atom_t = ctx.positive_atom(AtomKind::UserType((*r).clone(), (*args).clone()));
         user_atom_types.push(atom_t);
         acc = bdd_and(ctx, acc, substituted);
     }
@@ -1777,7 +1777,7 @@ fn check_opaque_kind(
     assumptions: &HashMap<Type, bool>,
     _current_module: Option<&ModuleRef>,
 ) -> bool {
-    let mut opaque: Vec<(&TypeRef, &Vec<Type>)> = Vec::new();
+    let mut opaque: Vec<(&TypeRef, &[Type])> = Vec::new();
     for p in &line.positive {
         if let AtomKind::Opaque(r, args) = p {
             opaque.push((r, args));
@@ -1932,6 +1932,54 @@ mod tests {
 
     use super::*;
     use crate::kind::FloatLit;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn independent_named_type_args_intern_same_canonical_atom_handles(
+            raw_args in prop::collection::vec(0usize..5, 0..65),
+        ) {
+            let ctx = TypeCtx::new();
+            let palette = [
+                ctx.none(),
+                ctx.any(),
+                ctx.integer(),
+                ctx.atom_any(),
+                ctx.boolean(),
+            ];
+            let owned_args: Vec<Type> =
+                raw_args.into_iter().map(|index| palette[index]).collect();
+            let user_ref = TypeRef::new(
+                ModuleRef::erlang("shared_args"),
+                "user".parse().unwrap(),
+                owned_args.len() as u8,
+            );
+            let opaque_ref = TypeRef::new(
+                ModuleRef::erlang("shared_args"),
+                "opaque".parse().unwrap(),
+                owned_args.len() as u8,
+            );
+
+            // The public Vec-accepting constructor and an independently
+            // converted payload must intern to the exact same canonical
+            // handle, not merely equivalent types. This pins content-based
+            // Eq/Hash independently of Arc allocation identity.
+            let public_user = ctx.user_type(user_ref.clone(), owned_args.clone());
+            let direct_user = ctx.positive_atom(AtomKind::UserType(
+                user_ref,
+                NamedTypeArgs::from(owned_args.clone()),
+            ));
+            prop_assert_eq!(direct_user, public_user);
+
+            let public_opaque = ctx.opaque(opaque_ref.clone(), owned_args.clone());
+            let direct_opaque = ctx.positive_atom(AtomKind::Opaque(
+                opaque_ref,
+                NamedTypeArgs::from(owned_args),
+            ));
+            prop_assert_eq!(direct_opaque, public_opaque);
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]

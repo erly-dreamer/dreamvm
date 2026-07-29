@@ -89,12 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Map-intersection scratch reuse.** `erly-types` map-shape emptiness now
-retains six separately named index/order collections across every pair in a
-positive-map fold. Generated immediate-reuse comparisons with the former
-fresh-table algorithm pin duplicate handling, exact output order, rest
-semantics, and empty intersections; a capacity/reset regression and
-24-positive-map benchmark pin the allocation lifecycle.
+**Shared named-type arguments.** `erly-types` user-type and opaque atoms now
+retain immutable argument slices across arena and walker snapshots, while
+zero-arity atoms keep an allocation-free empty representation. Exact
+canonical-handle properties, recursive/opaque integration tests, backing
+identity checks at common and large arities, and a 32-argument recursive
+benchmark pin semantics and the allocation shape.
 
 ## Recent discoveries
 

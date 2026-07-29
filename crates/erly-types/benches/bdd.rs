@@ -23,6 +23,8 @@
 //!   UserType expansion inside a solver).
 //! - `substitution_sparse_compound`: one changed parameter among many
 //!   unaffected named-type atoms (the copy-on-change workload).
+//! - `recursive_named_type_emptiness`: repeated expansion of a parameterized
+//!   recursive alias whose immutable argument payload crosses BDD snapshots.
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use erly_symbols::{Atom, ModuleRef, TypeRef};
@@ -251,6 +253,35 @@ fn bench_sparse_compound_substitution(c: &mut Criterion) {
     });
 }
 
+fn bench_recursive_parameterized_named_type_emptiness(c: &mut Criterion) {
+    let ctx = TypeCtx::new();
+    let arity = 32_u8;
+    let type_ref = TypeRef::new(
+        ModuleRef::erlang("benchmark_types"),
+        Atom::known("recursive"),
+        arity,
+    );
+    let params: Vec<Type> = (0..u32::from(arity))
+        .map(|index| ctx.param(index))
+        .collect();
+    let recursive_body = ctx.user_type(type_ref.clone(), params);
+    ctx.define_body(&type_ref, arity as usize, recursive_body);
+    let args: Vec<Type> = (0..u32::from(arity))
+        .map(|index| {
+            if index.is_multiple_of(2) {
+                ctx.integer()
+            } else {
+                ctx.atom_any()
+            }
+        })
+        .collect();
+    let instantiated = ctx.user_type(type_ref, args);
+
+    c.bench_function("recursive_named_type_emptiness_32_args", |b| {
+        b.iter(|| black_box(ops::is_empty(&ctx, instantiated)));
+    });
+}
+
 criterion_group!(
     benches,
     bench_bdd_union_atoms,
@@ -264,5 +295,6 @@ criterion_group!(
     bench_substitution,
     bench_empty_substitution,
     bench_sparse_compound_substitution,
+    bench_recursive_parameterized_named_type_emptiness,
 );
 criterion_main!(benches);

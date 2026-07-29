@@ -151,11 +151,11 @@ fn substitute_atom_if_changed(
         A::UserType(type_ref, args) => substitute_slice_if_changed(args, |argument| {
             substitute_inner(ctx, argument, subst, memo)
         })
-        .map(|args| A::UserType(type_ref.clone(), args)),
+        .map(|args| A::UserType(type_ref.clone(), args.into())),
         A::Opaque(type_ref, args) => substitute_slice_if_changed(args, |argument| {
             substitute_inner(ctx, argument, subst, memo)
         })
-        .map(|args| A::Opaque(type_ref.clone(), args)),
+        .map(|args| A::Opaque(type_ref.clone(), args.into())),
         // Atoms with no embedded types cannot change.
         _ => None,
     }
@@ -380,11 +380,17 @@ fn substitute_atom_opaques(
         }),
         A::UserType(r, args) => A::UserType(
             r.clone(),
-            args.iter().map(|a| rec(ctx, *a, memo, visiting)).collect(),
+            args.iter()
+                .map(|a| rec(ctx, *a, memo, visiting))
+                .collect::<Vec<_>>()
+                .into(),
         ),
         A::Opaque(r, args) => A::Opaque(
             r.clone(),
-            args.iter().map(|a| rec(ctx, *a, memo, visiting)).collect(),
+            args.iter()
+                .map(|a| rec(ctx, *a, memo, visiting))
+                .collect::<Vec<_>>()
+                .into(),
         ),
         other => other.clone(),
     }
@@ -427,11 +433,11 @@ mod tests {
             ("function_any_arity", AtomKind::FunctionAnyArity(child)),
             (
                 "user_type",
-                AtomKind::UserType(type_ref("user"), vec![concrete, child]),
+                AtomKind::UserType(type_ref("user"), vec![concrete, child].into()),
             ),
             (
                 "opaque",
-                AtomKind::Opaque(type_ref("opaque"), vec![concrete, child]),
+                AtomKind::Opaque(type_ref("opaque"), vec![concrete, child].into()),
             ),
         ]
     }
@@ -634,11 +640,17 @@ mod tests {
             }),
             A::UserType(type_ref, args) => A::UserType(
                 type_ref.clone(),
-                args.iter().map(|argument| rec(*argument, memo)).collect(),
+                args.iter()
+                    .map(|argument| rec(*argument, memo))
+                    .collect::<Vec<_>>()
+                    .into(),
             ),
             A::Opaque(type_ref, args) => A::Opaque(
                 type_ref.clone(),
-                args.iter().map(|argument| rec(*argument, memo)).collect(),
+                args.iter()
+                    .map(|argument| rec(*argument, memo))
+                    .collect::<Vec<_>>()
+                    .into(),
             ),
             other => other.clone(),
         }

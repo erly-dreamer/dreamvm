@@ -164,6 +164,11 @@ pub mod ops {
     pub fn unary_arithmetic_promotion(ctx: &TypeCtx, operand: Type) -> Type;
 }
 
+/// Immutable arguments on `AtomKind::UserType` and `AtomKind::Opaque`.
+/// Dereferences to `[Type]`; empty arguments allocate no backing storage,
+/// while clones of non-empty arguments share their storage.
+pub struct NamedTypeArgs(/* private */);
+
 // Substitution -- re-exported at the crate root from bdd::substitute.
 
 /// Substitute Param atoms in `t` per `subst`. Params absent from the map
@@ -209,6 +214,14 @@ fields via the accessors; they cannot fabricate an `ImproperListAtom`
 without going through `TypeCtx::improper_list_tail` or the higher-level
 constructors. The newtype enforces a structural invariant the raw atom
 shape cannot.
+
+`AtomKind::UserType` and `AtomKind::Opaque` carry `NamedTypeArgs` rather than
+an owned `Vec<Type>`. Pattern-matching callers retain normal slice ergonomics
+through `Deref<Target = [Type]>`, `AsRef<[Type]>`, and iteration by reference.
+`TypeCtx::user_type` and `TypeCtx::opaque` still accept `Vec<Type>`. Zero-arity
+arguments use an allocation-free empty representation; non-empty arguments
+become one immutable shared slice, so BDD-node and structural-view clones do
+not allocate or copy argument handles.
 
 ### Widening
 
@@ -332,6 +345,13 @@ v0.1** here (not deferred per ADR 0015): this is the one crate whose
 performance is a stated product driver, so it ships measured. Port
 prior-art BDD bench as the starting point.
 
+Named-type argument payloads are immutable and shared after construction.
+This matters in recursive alias emptiness: each expansion reconstructs the
+canonical assumption atom, and BDD traversal snapshots the same named atom.
+Both operations retain the existing payload rather than allocating another
+argument vector. Empty arguments remain allocation-free; this avoids
+regressing the common zero-arity alias and opaque case.
+
 The emptiness walk keeps one mutable positive/negative constraint
 line. Its explicit heap continuation stores the two pre-branch
 lengths and the out-child handle; returning from the in-branch
@@ -448,11 +468,20 @@ separate.
   second generated pair immediately reuses the populated scratch; a focused
   capacity regression proves every collection is cleared without releasing
   its allocation.
+- **Named-type argument sharing:** zero-arity storage is asserted empty
+  without an `Arc`; clones at arities 1, 2, and 128 are asserted to retain
+  the same backing allocation. Generated arities through 64 compare the exact
+  canonical `UserType` and `Opaque` handles produced by the public
+  `Vec`-accepting constructor and an independently converted shared payload,
+  proving content identity does not depend on the `Arc` allocation.
+  Integration tests cover non-recursive and recursive parameterized aliases
+  plus opaque inside and outside module views.
 - **Benchmarks:** `benches/bdd.rs` (see Performance budget), including
   sparse substitution through a realistic named-type-heavy body where
   one parameter changes and the remaining compound atoms do not, plus a
   cold 128-element concrete-tuple intersection with `tuple()` and a
-  24-shape map intersection that exercises repeated map-index folding.
+  24-shape map intersection that exercises repeated map-index folding, plus a
+  32-argument recursive named-type emptiness check.
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.
 
 ## Runtime stance

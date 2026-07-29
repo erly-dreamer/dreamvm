@@ -107,6 +107,46 @@ fn parametric_user_type_substitutes_argument() {
 }
 
 #[test]
+fn recursive_parameterized_user_type_keeps_concrete_base_case() {
+    let ctx = TypeCtx::new();
+    // -type chain(A, B) :: {A, B} | chain(A, B).
+    let r = type_ref("m", "chain", 2);
+    let params = vec![ctx.param(0), ctx.param(1)];
+    let base = ctx.tuple(params.clone());
+    let recursive = ctx.user_type(r.clone(), params);
+    ctx.define_body(&r, 2, ctx.union(vec![base, recursive]));
+
+    let chain = ctx.user_type(r, vec![ctx.integer(), ctx.atom_any()]);
+    assert!(
+        !ops::is_empty(&ctx, chain),
+        "recursive alias retains its concrete parameterized base case"
+    );
+}
+
+#[test]
+fn parametric_opaque_keeps_inside_and_outside_views() {
+    let ctx = TypeCtx::new();
+    // -opaque pair(A, B) :: {A, B}.
+    let r = type_ref("pairing", "pair", 2);
+    let body = ctx.tuple(vec![ctx.param(0), ctx.param(1)]);
+    ctx.define_opaque_body(&r, 2, body);
+    let instantiated = ctx.opaque(r, vec![ctx.integer(), ctx.atom_any()]);
+    let concrete = ctx.tuple(vec![ctx.integer(), ctx.atom_any()]);
+    let pairing = erlang_module("pairing");
+
+    assert!(ops::is_subtype_in(
+        &ctx,
+        instantiated,
+        concrete,
+        Some(&pairing)
+    ));
+    assert!(
+        !ops::is_subtype(&ctx, instantiated, concrete),
+        "outside the defining module the parameterized opaque stays nominal"
+    );
+}
+
+#[test]
 fn substitute_params_public_api_instantiates_body() {
     let ctx = TypeCtx::new();
     // body: Param(0) ; substituting Param(0) := integer() yields integer().

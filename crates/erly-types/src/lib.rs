@@ -61,7 +61,8 @@
 //!   (`union`, `intersection`, `negation`) for convenience.
 //! - [`AtomKind`] / [`TypeKind`] - the data shapes stored in the BDD and
 //!   the structural view reconstructed on demand for pattern-matching
-//!   callers.
+//!   callers. Named user types and opaques expose their immutable arguments
+//!   through [`NamedTypeArgs`], which dereferences to `[Type]`.
 //! - [`pretty::render`] - render a type back to Erlang typespec syntax.
 //! - [`WideningParams`] / [`WideningPreset`] - configure how eagerly the
 //!   lattice collapses large unions and bounds recursive unfolding.
@@ -107,7 +108,8 @@ pub use bdd::substitute::{
 };
 pub use ctx::{Type, TypeCtx};
 pub use kind::{
-    AtomKind, FloatLit, ImproperListAtom, IntBound, IntRange, MapShape, ParamId, TypeKind,
+    AtomKind, FloatLit, ImproperListAtom, IntBound, IntRange, MapShape, NamedTypeArgs, ParamId,
+    TypeKind,
 };
 pub use ops::{
     arithmetic_promotion, inf, is_empty, is_empty_in, is_subtype, is_subtype_in, negate, sup,

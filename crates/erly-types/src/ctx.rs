@@ -523,19 +523,23 @@ impl TypeCtx {
 
     /// Reference to a user-defined named type (a type declared via
     /// `-type`). `r` identifies the declaration; `args` are the parametric
-    /// arguments. Register the resolved body with
+    /// arguments. The owned vector becomes the atom's immutable
+    /// allocation-sharing [`NamedTypeArgs`](crate::kind::NamedTypeArgs);
+    /// an empty vector keeps the zero-arity representation allocation-free.
+    /// Register the resolved body with
     /// [`define_body`](Self::define_body) before running lattice ops that
     /// need to unfold the alias.
     pub fn user_type(&self, r: TypeRef, args: Vec<Type>) -> Type {
-        self.positive_atom(AtomKind::UserType(r, args))
+        self.positive_atom(AtomKind::UserType(r, args.into()))
     }
 
     /// Reference to an opaque user-defined type. Unlike `user_type`,
     /// opaque types preserve their `TypeRef` identity across subtype /
     /// intersection checks; downstream callers cannot peek inside the
-    /// body.
+    /// body. Arguments use the same immutable shared representation as
+    /// [`user_type`](Self::user_type).
     pub fn opaque(&self, r: TypeRef, args: Vec<Type>) -> Type {
-        self.positive_atom(AtomKind::Opaque(r, args))
+        self.positive_atom(AtomKind::Opaque(r, args.into()))
     }
 
     // -----------------------------------------------------------------
