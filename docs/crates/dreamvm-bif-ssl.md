@@ -43,9 +43,9 @@ state or option. The confirmed gaps are listed below.
 ## Runtime model
 
 `TlsRegistry` is VM-owned. It stores listeners, accepted sockets across their
-paused and connected states, and client session caches. Accept and connect
-operations capture that registry before moving to an asynchronous worker, so
-completion never depends on a thread-local fallback.
+paused and connected states, and bounded client resumption state. Accept and
+connect operations capture that registry before moving to an asynchronous
+worker, so completion never depends on a thread-local fallback.
 
 Operations that may wait for a peer use `dreamvm_bif_inet::trap_io`. The
 scheduler parks the BEAM process while Tokio drives the handshake, read, write,
@@ -85,6 +85,17 @@ the supported rustls cipher/group set have focused tests.
 Automatic TLS 1.2 and TLS 1.3 session reuse uses a VM-local session cache.
 `session_tickets = manual` retains tickets without automatically offering
 them on the next connection, matching OTP's opt-in policy.
+
+rustls records weak references to the certificate-verifier and client-credential
+identities that created each session. DREAM therefore retains matching
+`verify_peer` verifier identities beyond connection teardown so a later
+connection can resume without weakening verification. That cache belongs to
+the same `TlsRegistry`, admits concurrent hits, and is bounded to 32 root-set
+and depth combinations, matching the number of server names represented by
+rustls's 256-session cache. The 33rd distinct combination evicts the oldest.
+An evicted, failed, or cancelled connection can at worst lose resumption and
+perform a fresh verified handshake; it cannot reuse another VM's trust roots or
+skip certificate verification. Dropping the VM registry releases both caches.
 
 `clear_pem_cache/0` returns `ok`. DREAM reparses PEM inputs for each listener or
 connection and has no persistent PEM cache to clear.

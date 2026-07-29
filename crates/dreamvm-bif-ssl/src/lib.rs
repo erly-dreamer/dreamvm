@@ -11,8 +11,8 @@
 //!
 //! A VM host installs one [`TlsRegistry`] per scheduler thread before the `ssl`
 //! application starts. The registry holds listeners, sockets, and the client
-//! session cache; BIFs capture it so asynchronous work never depends on a
-//! thread-local fallback.
+//! session and certificate-verifier caches; BIFs capture it so asynchronous
+//! work never depends on a thread-local fallback.
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -36,8 +36,8 @@
 //!
 //! # Main entry points
 //!
-//! - [`TlsRegistry`]: VM-owned store of TLS listeners, sockets, and the client
-//!   session cache.
+//! - [`TlsRegistry`]: VM-owned store of TLS listeners, sockets, and the bounded
+//!   client resumption state.
 //! - [`set_current_tls_registry`] / [`clear_current_tls_registry`]: install or
 //!   clear the current scheduler thread's registry.
 //! - [`BIF_REGISTRY`] / [`BifTable`]: the synchronous `ssl:*` dispatch table
@@ -64,6 +64,12 @@
 //! narrower than OTP's OpenSSL-backed set. Other current gaps include staged
 //! ClientHello handshakes on the client side, TLS 1.2 renegotiation, and manual
 //! session-ticket replay.
+//!
+//! Automatic client resumption is isolated per VM. rustls requires the
+//! certificate-verifier identity that created a ticket to stay alive, so the
+//! registry retains a bounded set of verifier identities alongside its bounded
+//! session cache. A capacity eviction or failed cache lookup causes a full
+//! verified handshake; it never bypasses certificate verification.
 //!
 //! One intentional divergence: `ssl:update_keys/2` on a TLS 1.2 socket returns
 //! `{error, not_supported}` instead of crashing the caller. OTP 29 crashes the

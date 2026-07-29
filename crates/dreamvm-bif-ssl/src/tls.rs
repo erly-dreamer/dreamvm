@@ -32,6 +32,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use std::sync::RwLock as StdRwLock;
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{Exception, NativeOutcome};
@@ -73,6 +74,72 @@ use dreamvm_bif_inet::{trap_io, trap_io_build};
 // ---------------------------------------------------------------------------
 // VM-owned TLS resources and session state
 // ---------------------------------------------------------------------------
+
+/// Maximum number of TLS sessions retained by rustls for one VM.
+const CLIENT_SESSION_CACHE_SIZE: usize = 256;
+
+/// Maximum number of server names represented by the rustls session cache.
+///
+/// `ClientSessionMemoryCache` retains at most eight TLS 1.3 tickets per server,
+/// so its 256-session default covers 32 server names. A verifier identity only
+/// matters while a compatible resumable server entry can still exist.
+const VERIFY_PEER_VERIFIER_CACHE_SIZE: usize = CLIENT_SESSION_CACHE_SIZE / 8;
+
+/// Shorthand for a type-erased shared server-cert verifier `Arc`.
+type SharedServerVerifier = Arc<dyn rustls::client::danger::ServerCertVerifier>;
+
+#[derive(Debug)]
+struct CachedServerVerifier {
+    verifier: SharedServerVerifier,
+    inserted_at: u64,
+}
+
+/// Bounded verifier identities used by rustls session resumption in one VM.
+///
+/// Hits take a shared read lock. New root sets build their webpki verifier
+/// outside the write lock, then insert it with FIFO eviction. Evicting a
+/// verifier can only make an otherwise eligible session perform a full
+/// handshake; certificate verification still uses the newly built verifier.
+#[derive(Debug, Default)]
+struct VerifyPeerVerifierCache {
+    entries: HashMap<Vec<u8>, CachedServerVerifier>,
+    next_insertion: u64,
+}
+
+impl VerifyPeerVerifierCache {
+    fn get(&self, key: &[u8]) -> Option<SharedServerVerifier> {
+        self.entries
+            .get(key)
+            .map(|entry| Arc::clone(&entry.verifier))
+    }
+
+    fn insert(&mut self, key: Vec<u8>, verifier: SharedServerVerifier) -> SharedServerVerifier {
+        if let Some(existing) = self.entries.get(&key) {
+            return Arc::clone(&existing.verifier);
+        }
+
+        if self.entries.len() >= VERIFY_PEER_VERIFIER_CACHE_SIZE {
+            let oldest = self
+                .entries
+                .values()
+                .map(|entry| entry.inserted_at)
+                .min()
+                .expect("a full verifier cache has an oldest entry");
+            self.entries.retain(|_, entry| entry.inserted_at != oldest);
+        }
+
+        let inserted_at = self.next_insertion;
+        self.next_insertion = self.next_insertion.wrapping_add(1);
+        self.entries.insert(
+            key,
+            CachedServerVerifier {
+                verifier: Arc::clone(&verifier),
+                inserted_at,
+            },
+        );
+        verifier
+    }
+}
 
 /// Client session store for TLS session resumption within one VM.
 ///
@@ -192,20 +259,27 @@ impl rustls::client::ClientSessionStore for ManualTicketStore {
     }
 }
 
-/// Live TLS resources and session resumption state owned by one VM.
+/// Live TLS resources and bounded client-resumption state owned by one VM.
+///
+/// rustls ties stored sessions to weak verifier identities. The registry keeps
+/// a bounded, VM-local verifier cache beside the bounded session store so a
+/// later connection can resume safely. Cache eviction falls back to a full
+/// verified handshake.
 pub struct TlsRegistry {
     listeners: StdMutex<HashMap<usize, Resource<TlsListenerState>>>,
     sockets: StdMutex<HashMap<usize, Resource<TlsSocketState>>>,
     client_session_store: Arc<dyn rustls::client::ClientSessionStore>,
     manual_ticket_store: Arc<dyn rustls::client::ClientSessionStore>,
+    verify_peer_verifiers: StdRwLock<VerifyPeerVerifierCache>,
 }
 
 impl TlsRegistry {
     /// Create an empty registry and fresh session cache for one VM.
     #[must_use]
     pub fn new() -> Self {
-        let client_session_store: Arc<dyn rustls::client::ClientSessionStore> =
-            Arc::new(rustls::client::ClientSessionMemoryCache::new(256));
+        let client_session_store: Arc<dyn rustls::client::ClientSessionStore> = Arc::new(
+            rustls::client::ClientSessionMemoryCache::new(CLIENT_SESSION_CACHE_SIZE),
+        );
         let manual_ticket_store: Arc<dyn rustls::client::ClientSessionStore> =
             Arc::new(ManualTicketStore {
                 inner: Arc::clone(&client_session_store),
@@ -215,6 +289,7 @@ impl TlsRegistry {
             sockets: StdMutex::new(HashMap::new()),
             client_session_store,
             manual_ticket_store,
+            verify_peer_verifiers: StdRwLock::new(VerifyPeerVerifierCache::default()),
         }
     }
 
@@ -277,6 +352,37 @@ impl TlsRegistry {
 
     fn manual_ticket_store(&self) -> Arc<dyn rustls::client::ClientSessionStore> {
         Arc::clone(&self.manual_ticket_store)
+    }
+
+    /// Return the VM-owned verifier identity required for rustls resumption.
+    ///
+    /// The potentially expensive webpki construction stays outside the cache's
+    /// write lock. If another scheduler inserts the same key first, its
+    /// identity wins and this call drops the duplicate.
+    fn shared_verify_peer(
+        &self,
+        root_store: &rustls::RootCertStore,
+        mut key: Vec<u8>,
+        depth: usize,
+    ) -> Option<SharedServerVerifier> {
+        if root_store.is_empty() {
+            return None;
+        }
+        key.extend_from_slice(&(depth as u64).to_le_bytes());
+        if let Some(verifier) = self.verify_peer_verifiers.read().ok()?.get(key.as_slice()) {
+            return Some(verifier);
+        }
+
+        let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store.clone()))
+            .build()
+            .ok()?;
+        let verifier = depth_limited(webpki, depth);
+        Some(
+            self.verify_peer_verifiers
+                .write()
+                .ok()?
+                .insert(key, verifier),
+        )
     }
 }
 
@@ -625,9 +731,6 @@ fn shared_no_client_auth() -> Arc<dyn rustls::client::ResolvesClientCert> {
         .clone()
 }
 
-/// Shorthand for a type-erased shared server-cert verifier `Arc`.
-type SharedServerVerifier = Arc<dyn rustls::client::danger::ServerCertVerifier>;
-
 /// A `ServerCertVerifier` that runs OTP's `{verify_fun, {F, InitState}}` per
 /// presented certificate on the VM (CLIENT side -- verifying the SERVER's
 /// chain).
@@ -881,55 +984,6 @@ fn build_verify_fun_driver(
     Ok(Some(Arc::new(crate::verify_fun::VerifyFunDriver::new(
         invoker, init_etf, arity,
     ))))
-}
-
-/// Process-global cache of `verify_peer` server-cert verifiers, keyed by the
-/// (sorted, concatenated) DER bytes of the trust-anchor set.
-///
-/// rustls binds a stored TLS session to the verifier `Arc` it was built with
-/// (`persist::compatible_config`), so resuming a `verify_peer` connection
-/// requires the *same* `WebPkiServerVerifier` `Arc` to be reused for the same
-/// root set. DREAM rebuilds `ClientConfig` per `ssl:connect`, so without this
-/// cache a production HTTPS client using stable system roots
-/// (`public_key:cacerts_get()`) would build a fresh verifier each time and
-/// never resume. The cache returns the same `Arc` for an identical root set.
-static VERIFY_PEER_VERIFIERS: OnceLock<StdMutex<HashMap<Vec<u8>, SharedServerVerifier>>> =
-    OnceLock::new();
-
-/// Return a shared depth-limited `WebPkiServerVerifier` `Arc` for `root_store`,
-/// building and caching one keyed by the root set's DER bytes *and* the `{depth,
-/// N}` limit on first use. `None` if the root store is empty or the verifier
-/// cannot be built (caller falls back to the default per-connect path, i.e.
-/// resumption simply won't engage).
-///
-/// The cache key folds in `depth` so that the SAME `Arc` is handed out across
-/// connects with the same root set and depth -- preserving rustls resumption
-/// (`compatible_config` does a `Weak::ptr_eq` on the verifier `Arc`) while still
-/// enforcing OTP's `{depth, N}` path-length limit (default 1) on every connect.
-fn shared_verify_peer(
-    root_store: &rustls::RootCertStore,
-    key: &[u8],
-    depth: usize,
-) -> Option<SharedServerVerifier> {
-    if root_store.is_empty() {
-        return None;
-    }
-    // Extend the root-set key with the depth so depth-distinct verifiers do not
-    // collide in the cache (and each depth keeps a stable `Arc` for resumption).
-    let mut cache_key = key.to_vec();
-    cache_key.extend_from_slice(&(depth as u64).to_le_bytes());
-
-    let cache = VERIFY_PEER_VERIFIERS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut guard = cache.lock().ok()?;
-    if let Some(v) = guard.get(&cache_key) {
-        return Some(v.clone());
-    }
-    let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store.clone()))
-        .build()
-        .ok()?;
-    let dyn_v = depth_limited(webpki, depth);
-    guard.insert(cache_key, dyn_v.clone());
-    Some(dyn_v)
 }
 
 /// Build the cache key for a root set: each anchor's DER bytes, sorted so the
@@ -5136,8 +5190,8 @@ fn build_client_config(
     }
 
     let mut root_store = rustls::RootCertStore::empty();
-    // Collect the trust-anchor DER bytes alongside the store so a resumption
-    // verifier can be cached keyed by the root set (see `shared_verify_peer`).
+    // Collect the trust-anchor DER bytes alongside the store so this VM's
+    // resumption verifier can be keyed by the exact root set.
     let mut root_ders: Vec<Vec<u8>> = Vec::new();
     if let Some(ref cacertfile) = opts.cacertfile {
         let file =
@@ -5213,8 +5267,8 @@ fn build_client_config(
         let key = root_set_key(&root_ders);
         // OTP's `{depth, N}` default is 1; the cached verifier is depth-limited
         // and keyed by (root set, depth) so resumption AND depth enforcement
-        // both hold (see `shared_verify_peer`).
-        shared_verify_peer(&root_store, &key, opts.depth.unwrap_or(1))
+        // both hold. The cache belongs to this VM's session state.
+        registry.shared_verify_peer(&root_store, key, opts.depth.unwrap_or(1))
     } else {
         None
     };
@@ -14619,6 +14673,142 @@ mod tests {
         atom.atom().as_str().to_string()
     }
 
+    fn verify_peer_cache_fixture() -> (rustls::RootCertStore, Vec<u8>) {
+        let der = include_bytes!("../tests/fixtures/ocsp/ca.der").to_vec();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(der.clone()))
+            .expect("fixture CA is a valid trust anchor");
+        (roots, root_set_key(&[der]))
+    }
+
+    #[test]
+    fn verify_peer_cache_reuses_identity_for_the_same_roots_and_depth() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let registry = TlsRegistry::new();
+        let (roots, key) = verify_peer_cache_fixture();
+
+        let first = registry
+            .shared_verify_peer(&roots, key.clone(), 1)
+            .expect("first verifier");
+        let second = registry
+            .shared_verify_peer(&roots, key.clone(), 1)
+            .expect("cached verifier");
+        let other_depth = registry
+            .shared_verify_peer(&roots, key, 2)
+            .expect("depth-distinct verifier");
+
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "identical trust roots and depth must reuse the verifier identity"
+        );
+        assert!(
+            !Arc::ptr_eq(&first, &other_depth),
+            "depth is part of the verification and resumption identity"
+        );
+    }
+
+    #[test]
+    fn verify_peer_cache_bounds_abandoned_connect_verifiers() {
+        let mut cache = VerifyPeerVerifierCache::default();
+        let first: SharedServerVerifier = Arc::new(VerifyNone);
+        let first_weak = Arc::downgrade(&first);
+        drop(cache.insert(vec![0], first));
+
+        for key in 1..=VERIFY_PEER_VERIFIER_CACHE_SIZE {
+            let verifier: SharedServerVerifier = Arc::new(VerifyNone);
+            drop(cache.insert(vec![key as u8], verifier));
+        }
+
+        assert_eq!(
+            cache.entries.len(),
+            VERIFY_PEER_VERIFIER_CACHE_SIZE,
+            "failed or cancelled connects cannot grow the verifier cache"
+        );
+        assert!(
+            cache.get(&[0]).is_none(),
+            "the 33rd distinct root set must evict the oldest identity"
+        );
+        assert!(
+            first_weak.upgrade().is_none(),
+            "eviction must release an abandoned connection's verifier"
+        );
+    }
+
+    #[test]
+    fn verify_peer_cache_is_isolated_and_released_with_each_vm() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let vm_a = TlsRegistry::new();
+        let vm_b = TlsRegistry::new();
+        let (roots, key) = verify_peer_cache_fixture();
+
+        let verifier_a = vm_a
+            .shared_verify_peer(&roots, key.clone(), 1)
+            .expect("VM A verifier");
+        let verifier_b = vm_b
+            .shared_verify_peer(&roots, key, 1)
+            .expect("VM B verifier");
+        assert!(
+            !Arc::ptr_eq(&verifier_a, &verifier_b),
+            "VMs must not share verifier-cache identity"
+        );
+
+        let verifier_a_weak = Arc::downgrade(&verifier_a);
+        drop(verifier_a);
+        drop(vm_a);
+        assert!(
+            verifier_a_weak.upgrade().is_none(),
+            "dropping a VM must release its cached verifier identities"
+        );
+    }
+
+    #[test]
+    fn verify_peer_cache_concurrent_same_key_converges_on_one_identity() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let registry = Arc::new(TlsRegistry::new());
+        let (roots, key) = verify_peer_cache_fixture();
+        let roots = Arc::new(roots);
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let registry = Arc::clone(&registry);
+                let roots = Arc::clone(&roots);
+                let key = key.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    registry
+                        .shared_verify_peer(&roots, key, 1)
+                        .expect("concurrent verifier")
+                })
+            })
+            .collect();
+        barrier.wait();
+
+        let verifiers: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("verifier worker"))
+            .collect();
+        assert!(
+            verifiers
+                .iter()
+                .skip(1)
+                .all(|verifier| Arc::ptr_eq(&verifiers[0], verifier)),
+            "same-key races must converge on the cache's retained identity"
+        );
+        assert_eq!(
+            registry
+                .verify_peer_verifiers
+                .read()
+                .expect("verifier cache")
+                .entries
+                .len(),
+            1,
+            "concurrent insertion must leave one cache entry"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Session resumption -- option parsing + handshake_kind capture + wiring
     // -----------------------------------------------------------------------
@@ -14972,7 +15162,7 @@ mod tests {
     /// `{session_tickets, auto}` resumes on its second connection to the same
     /// (CA-signed) server.
     ///
-    /// This exercises the keyed shared-verifier cache (`shared_verify_peer`):
+    /// This exercises the VM-owned keyed verifier cache:
     /// the per-connect `ClientConfig` rebuild reuses the same
     /// `WebPkiServerVerifier` `Arc` for an identical root set, keeping the
     /// stored ticket `compatible_config`-eligible. OTP: `{cacerts, _}` +
