@@ -303,6 +303,9 @@ hardening per ADR's foundation-tier trust posture.
   file; under 50 milliseconds on a 10kLoC file. Tree-sitter is
   the dominant cost; rowan green-tree construction is linear in
   node count.
+- Error collection follows tree-sitter's `has_error` summary bit
+  and skips clean subtrees. Clean inputs therefore do not incur a
+  second full-tree walk just to prove that no recovery nodes exist.
 - Benchmarks: not earned at v0.1. Same posture as the phase-7.5
   view crates: measurement comes when a caller surfaces a
   workload the budget needs to be defended against.

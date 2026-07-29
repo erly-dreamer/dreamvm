@@ -152,6 +152,10 @@ fn collect_errors(root: tree_sitter::Node<'_>, source: &str) -> Vec<ParseError> 
 }
 
 fn collect_errors_inner(node: tree_sitter::Node<'_>, source: &str, out: &mut Vec<ParseError>) {
+    if !node.has_error() {
+        return;
+    }
+
     if node.is_error() {
         let start = node.start_byte() as u32;
         let end = node.end_byte() as u32;

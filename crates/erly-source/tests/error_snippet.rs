@@ -76,3 +76,17 @@ fn long_ascii_error_snippet_is_truncated() {
     // If tree-sitter didn't produce an ERROR node the test is vacuously ok;
     // the panic-safety is what matters.
 }
+
+#[test]
+fn missing_nodes_remain_visible_after_error_subtree_pruning() {
+    let parsed = parse(Language::Gleam, "pub fn broken(\n");
+
+    assert!(
+        parsed
+            .errors
+            .iter()
+            .any(|error| error.message.starts_with("missing ")),
+        "expected tree-sitter's missing recovery node, got {:?}",
+        parsed.errors
+    );
+}
