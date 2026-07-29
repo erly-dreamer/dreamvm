@@ -576,6 +576,8 @@ monomorphizes to the concrete-`Node` code; even `dyn` would be lost in
 the noise of process allocation and ETF term copying. No benchmark
 earned at v0.1 (ADR 0015 deferred-with-trigger: a measured per-op
 dispatch cost that shows up against a realistic host workload).
+Inbound spawn-option parsing matches borrowed atom names directly,
+without allocating a temporary key string per option.
 
 ## Test strategy
 

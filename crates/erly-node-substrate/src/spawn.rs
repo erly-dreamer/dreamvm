@@ -114,7 +114,6 @@ impl SpawnOpts {
             self.other.push(term);
             return;
         };
-        let key = key.as_str().to_owned();
         let value = elements[1].clone();
         match key.as_str() {
             "priority" => self.set_atom_option(term, &value, |this, atom| {
