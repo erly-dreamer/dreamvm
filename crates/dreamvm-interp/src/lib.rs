@@ -15583,17 +15583,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if dreamvm_bif_erlang::trace::any_call_memory_active() {
                     let caller = self.cur_module.function_at_ip(self.process.ip).map(|fi| {
                         (
-                            self.cur_module.name.atom().as_str().to_string(),
-                            fi.name.atom().as_str().to_string(),
+                            self.cur_module.name.atom().as_str(),
+                            fi.name.atom().as_str(),
                             fi.arity,
                         )
                     });
                     dreamvm_bif_erlang::trace::call_memory_return(
                         &self.process.pid,
                         self.process.alloc_words,
-                        caller
-                            .as_ref()
-                            .map(|(m, f, a)| (m.as_str(), f.as_str(), *a)),
+                        caller,
                     );
                 }
 
