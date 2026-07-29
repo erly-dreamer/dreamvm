@@ -326,6 +326,29 @@ are **required for v0.1** here (not deferred per ADR 0015): this is the
 one crate whose performance is a stated product driver, so it ships
 measured. Port prior-art BDD bench as the starting point.
 
+Function-arrow emptiness uses the canonical Frisch subset rule, whose
+worst-case time is exponential in the number of live positive arrows.
+The existing 24-arrow cap remains the precision bound: above it the
+check conservatively reports the line non-empty. At or below the cap,
+subsets are walked incrementally rather than materialised:
+
+- the positive-only phase visits every non-empty subset once, carries
+  one component-wise domain intersection per selected-arrow depth, and
+  prunes all supersets as soon as a domain becomes empty;
+- the negative-witness phase carries the included-domain union and
+  excluded-range intersection down one shared subset walk, eliminating
+  failed negative candidates monotonically.
+
+This keeps the canonical `O(2^n)` subset count. Each edge derives its
+aggregate from its parent with one range or union operation and, in the
+positive-only phase, one intersection per argument component; it does
+not reconstruct an aggregate from all selected arrows. Working memory
+is `O(n * arity + negatives)`, not `O(2^n)`: a 24-arrow check no longer
+allocates two 16,777,216-entry `Type` tables before it can prune or
+answer. That bound describes the subset traversal's own state; types
+interned in the `TypeCtx` arena and its computed-table caches are
+separate.
+
 ## Test strategy
 
 - **Lattice-law property tests** (the spine, in place of an OTP oracle):
@@ -345,7 +368,10 @@ measured. Port prior-art BDD bench as the starting point.
   arity-disjointness, cons / proper-list structure, map required /
   optional / rest, Frisch arrow emptiness, opaque D-OPAQUE-VIEW. Port
   prior-art `bdd_*.rs`, `opaque_view.rs`, `widening.rs`, `view.rs`,
-  `pretty.rs`.
+  `pretty.rs`. Frisch's streaming subset walk is property-checked
+  against the former table algorithm on small unary and binary domains;
+  a 24-live-arrow disjoint-domain regression covers bounded-memory
+  pruning at the cap.
 - **Benchmarks:** `benches/bdd.rs` (see Performance budget).
 - **Fuzz:** N/A -- no parser; constructors take typed inputs.
 

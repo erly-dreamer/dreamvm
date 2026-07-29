@@ -89,14 +89,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Tokio file-host I/O offload.** `erly-file-host-core` now splits
-request preparation, substrate-free filesystem execution, and
-completion. `erly-file-host-tokio` executes the filesystem step on
-Tokio's blocking pool, retains one operation across cancellation,
-and holds no node substrate lock over disk I/O. FIFO regressions
-cover unrelated substrate progress and cancellation-safe ordering;
-the public docs identify the still-undriven streaming-device
-boundary.
+**Bounded-memory function-subset evaluation.** `erly-types` now
+walks Frisch arrow subsets incrementally instead of allocating two
+exponent-sized `Type` tables. The 24-live-arrow precision cap and
+canonical subset semantics remain unchanged; a table-reference
+property test covers unary and binary domains, and a cap-boundary
+regression covers early pruning without eager allocation.
 
 ## Recent discoveries
 

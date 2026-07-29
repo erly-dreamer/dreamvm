@@ -706,9 +706,13 @@ fn bdd_diff(ctx: &TypeCtx, a: Type, b: Type) -> Type {
 /// containment uses product-set semantics, so each arrow's input list is
 /// encoded as a `tuple` (the bare component type for arity 1).
 ///
-/// **Live-cap escape.** Beyond `FRISCH_LIVE_N_CAP` live positive arrows
-/// the `2^|P|` enumeration is skipped and the line is conservatively
-/// reported non-empty, preserving outer-emptiness soundness.
+/// **Space bound.** Subsets are visited depth-first while carrying only the
+/// aggregate for the current path. Traversal state is
+/// `O(|P| * arity + |N|)`, excluding the `TypeCtx` arena and operation
+/// caches, rather than one `Type` entry for every subset. Beyond
+/// `FRISCH_LIVE_N_CAP` live positive arrows the exponential-time enumeration
+/// is skipped and the line is conservatively reported non-empty, preserving
+/// outer-emptiness soundness.
 ///
 /// References:
 /// - Petrucciani, Castagna, Ancona, Zucca. *Semantic Subtyping for
@@ -744,20 +748,13 @@ fn frisch_arrows_empty(
     }
 
     let live_n = live.len();
-    // Cap the subset enumeration. At live_n == 32 the shift `1u32 << 32`
-    // is UB; even at 24 we are at 16M subsets. Beyond the cap we give up
-    // enumeration and conservatively report non-empty (preserving outer
-    // soundness while admitting precision loss in the rare arrow-heavy
-    // case). At the cap, the two `Vec<Type>` work tables together allocate
-    // ~256 MB (2 * 2^24 * 8 bytes); real OTP-generated function-heavy
-    // lines rarely approach `live_n == 24`.
-    const FRISCH_LIVE_N_CAP: u32 = 24;
-    if live_n as u32 > FRISCH_LIVE_N_CAP {
+    // The canonical rule is exponential in the number of live positive
+    // arrows. Beyond this cap, preserve soundness by giving up precision
+    // instead of beginning an impractical search.
+    const FRISCH_LIVE_N_CAP: usize = 24;
+    if live_n > FRISCH_LIVE_N_CAP {
         return false;
     }
-    let upper = 1u32
-        .checked_shl(live_n as u32)
-        .expect("live_n bounded by FRISCH_LIVE_N_CAP above");
 
     let arity = pos[live[0]].0.len();
     let any = ctx.any();
@@ -777,101 +774,234 @@ fn frisch_arrows_empty(
     }
     let encode_input =
         |ctx: &TypeCtx, d: &Vec<Type>| -> Type { if arity1 { d[0] } else { ctx.tuple(d.clone()) } };
-    let mut range_table: Vec<Type> = vec![any; upper as usize];
-    let mut domain_union: Vec<Type> = vec![none; upper as usize];
-    for mask in 1u32..upper {
-        let b = mask.trailing_zeros() as usize;
-        let prev = mask & !(1u32 << b);
-        let (_, rb) = &pos[live[b]];
-        range_table[mask as usize] = bdd_and(ctx, range_table[prev as usize], *rb);
-        domain_union[mask as usize] =
-            crate::bdd::apply::bdd_or(ctx, domain_union[prev as usize], input_tuples[b]);
-    }
 
     // Phase 1: positive-only emptiness (Lemma A.5 specialisation).
     // Phase 1.5: single-negative coverage in the contravariant form.
-    let mut empty_domain_masks: Vec<u32> = Vec::new();
-    'subset: for mask in 1u32..upper {
-        for &empty in &empty_domain_masks {
-            if mask & empty == empty {
-                continue 'subset;
-            }
-        }
-        let mut domain_components: Vec<Type> = (0..arity).map(|_| any).collect();
-        for i in 0..live_n {
-            if mask & (1u32 << i) == 0 {
-                continue;
-            }
-            let (d, _) = &pos[live[i]];
-            for (k, tk) in d.iter().enumerate() {
-                domain_components[k] = bdd_and(ctx, domain_components[k], *tk);
-            }
-        }
-        let domain_empty = domain_components
-            .iter()
-            .any(|t| is_empty_with_assumptions(ctx, *t, assumptions, current_module));
-        if domain_empty {
-            empty_domain_masks.push(mask);
-            continue;
-        }
-        let range = range_table[mask as usize];
-        // Phase 1: range empty under non-empty domain => line empty.
-        if is_empty_with_assumptions(ctx, range, assumptions, current_module) {
-            return true;
-        }
-        // Phase 1.5: contravariant single-negative fast path.
-        let covered_by_negative = neg.iter().any(|(neg_d, neg_r)| {
-            for (i, td) in domain_components.iter().enumerate() {
-                let neg_di = neg_d[i];
-                if !is_subtype_with_assumptions(ctx, neg_di, *td, assumptions, current_module) {
-                    return false;
-                }
-            }
-            is_subtype_with_assumptions(ctx, range, *neg_r, assumptions, current_module)
-        });
-        if covered_by_negative {
-            return true;
-        }
+    // One domain vector per selected-arrow depth. The search overwrites the
+    // next layer before descending, so no subset-sized table or per-subset
+    // allocation is needed.
+    let mut domain_scratch = vec![vec![any; arity]; live_n + 1];
+    if positive_subsets_empty(
+        ctx,
+        pos,
+        neg,
+        &live,
+        assumptions,
+        current_module,
+        0,
+        0,
+        any,
+        &mut domain_scratch,
+    ) {
+        return true;
     }
 
     // Phase 2: canonical Lemma A.1 witness search.
-    let full_mask = upper - 1;
-    let domain_union_full = domain_union[full_mask as usize];
+    let domain_union_full = input_tuples.iter().fold(none, |acc, input| {
+        crate::bdd::apply::bdd_or(ctx, acc, *input)
+    });
+    let neg_inputs: Vec<Type> = neg
+        .iter()
+        .map(|(domain, _)| encode_input(ctx, domain))
+        .collect();
+    let mut possible_witnesses: Vec<bool> = neg_inputs
+        .iter()
+        .map(|input| {
+            is_subtype_with_assumptions(ctx, *input, domain_union_full, assumptions, current_module)
+        })
+        .collect();
 
-    for (neg_d_vec, neg_r) in neg {
-        let c_j0 = encode_input(ctx, neg_d_vec);
-        let d_j0 = *neg_r;
+    if possible_witnesses.iter().any(|possible| *possible) {
+        retain_frisch_witnesses(
+            ctx,
+            pos,
+            neg,
+            &live,
+            &input_tuples,
+            &neg_inputs,
+            assumptions,
+            current_module,
+            0,
+            0,
+            none,
+            any,
+            &mut possible_witnesses,
+        );
+    }
+    possible_witnesses.into_iter().any(|possible| possible)
+}
 
-        if !is_subtype_with_assumptions(ctx, c_j0, domain_union_full, assumptions, current_module) {
+/// Visit each non-empty positive-arrow subset once.
+///
+/// `domain_scratch[depth]` is the component-wise domain intersection for the
+/// currently selected subset. If adding an arrow makes that domain empty, all
+/// supersets on that branch are also empty and can be skipped.
+#[allow(clippy::too_many_arguments)]
+fn positive_subsets_empty(
+    ctx: &TypeCtx,
+    pos: &[(&Vec<Type>, Type)],
+    neg: &[(&Vec<Type>, Type)],
+    live: &[usize],
+    assumptions: &HashMap<Type, bool>,
+    current_module: Option<&ModuleRef>,
+    start: usize,
+    depth: usize,
+    range: Type,
+    domain_scratch: &mut [Vec<Type>],
+) -> bool {
+    for live_index in start..live.len() {
+        let (domain, arrow_range) = &pos[live[live_index]];
+        let domain_empty = {
+            let (completed, remaining) = domain_scratch.split_at_mut(depth + 1);
+            let current = &completed[depth];
+            let next = &mut remaining[0];
+            for (output, (left, right)) in next.iter_mut().zip(current.iter().zip(domain.iter())) {
+                *output = bdd_and(ctx, *left, *right);
+            }
+            next.iter().any(|component| {
+                is_empty_with_assumptions(ctx, *component, assumptions, current_module)
+            })
+        };
+        if domain_empty {
             continue;
         }
 
-        let mut cond2 = true;
-        for i_prime in 0..full_mask {
-            let cover_by_subset = is_subtype_with_assumptions(
+        let next_range = bdd_and(ctx, range, *arrow_range);
+        if is_empty_with_assumptions(ctx, next_range, assumptions, current_module) {
+            return true;
+        }
+        let domain = &domain_scratch[depth + 1];
+        let covered_by_negative = neg.iter().any(|(negative_domain, negative_range)| {
+            negative_domain
+                .iter()
+                .zip(domain)
+                .all(|(negative, positive)| {
+                    is_subtype_with_assumptions(
+                        ctx,
+                        *negative,
+                        *positive,
+                        assumptions,
+                        current_module,
+                    )
+                })
+                && is_subtype_with_assumptions(
+                    ctx,
+                    next_range,
+                    *negative_range,
+                    assumptions,
+                    current_module,
+                )
+        });
+        if covered_by_negative
+            || positive_subsets_empty(
                 ctx,
-                c_j0,
-                domain_union[i_prime as usize],
+                pos,
+                neg,
+                live,
                 assumptions,
                 current_module,
-            );
-            if cover_by_subset {
-                continue;
-            }
-            let complement_mask = full_mask & !i_prime;
-            let comp_range = range_table[complement_mask as usize];
-            let range_subset =
-                is_subtype_with_assumptions(ctx, comp_range, d_j0, assumptions, current_module);
-            if !range_subset {
-                cond2 = false;
-                break;
-            }
-        }
-        if cond2 {
+                live_index + 1,
+                depth + 1,
+                next_range,
+                domain_scratch,
+            )
+        {
             return true;
         }
     }
     false
+}
+
+/// Apply Lemma A.1 condition 2 to every proper positive-arrow subset.
+///
+/// Each recursive branch carries the union of included domains and the
+/// intersection of excluded ranges. Candidate negative witnesses are
+/// discarded monotonically, so all negatives share one subset walk.
+#[allow(clippy::too_many_arguments)]
+fn retain_frisch_witnesses(
+    ctx: &TypeCtx,
+    pos: &[(&Vec<Type>, Type)],
+    neg: &[(&Vec<Type>, Type)],
+    live: &[usize],
+    input_tuples: &[Type],
+    neg_inputs: &[Type],
+    assumptions: &HashMap<Type, bool>,
+    current_module: Option<&ModuleRef>,
+    index: usize,
+    included: usize,
+    domain_union: Type,
+    complement_range: Type,
+    possible: &mut [bool],
+) {
+    if !possible.iter().any(|candidate| *candidate) {
+        return;
+    }
+    if index == live.len() {
+        // Condition 2 quantifies over proper subsets only.
+        if included == live.len() {
+            return;
+        }
+        for (candidate, (negative_input, (_, negative_range))) in
+            possible.iter_mut().zip(neg_inputs.iter().zip(neg.iter()))
+        {
+            if !*candidate {
+                continue;
+            }
+            let domain_covers = is_subtype_with_assumptions(
+                ctx,
+                *negative_input,
+                domain_union,
+                assumptions,
+                current_module,
+            );
+            if domain_covers {
+                continue;
+            }
+            *candidate = is_subtype_with_assumptions(
+                ctx,
+                complement_range,
+                *negative_range,
+                assumptions,
+                current_module,
+            );
+        }
+        return;
+    }
+
+    // Current arrow belongs to I'.
+    retain_frisch_witnesses(
+        ctx,
+        pos,
+        neg,
+        live,
+        input_tuples,
+        neg_inputs,
+        assumptions,
+        current_module,
+        index + 1,
+        included + 1,
+        crate::bdd::apply::bdd_or(ctx, domain_union, input_tuples[index]),
+        complement_range,
+        possible,
+    );
+
+    // Current arrow belongs to P \\ I'.
+    let (_, range) = pos[live[index]];
+    retain_frisch_witnesses(
+        ctx,
+        pos,
+        neg,
+        live,
+        input_tuples,
+        neg_inputs,
+        assumptions,
+        current_module,
+        index + 1,
+        included,
+        domain_union,
+        bdd_and(ctx, complement_range, range),
+        possible,
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1766,6 +1896,8 @@ fn bound_lt(a: IntBound, b: IntBound) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::kind::FloatLit;
 
@@ -1902,6 +2034,230 @@ mod tests {
         let neg: Vec<(&Vec<Type>, Type)> = vec![];
         let result = frisch_arrows_empty(&ctx, &pos, &neg, &HashMap::new(), None);
         assert!(!result, "over-cap input must report non-empty (false)");
+    }
+
+    #[test]
+    fn frisch_arrows_at_cap_do_not_materialise_the_subset_table() {
+        let ctx = TypeCtx::new();
+        let any = ctx.any();
+        let domains: Vec<Vec<Type>> = (0..24)
+            .map(|index| {
+                vec![
+                    ctx.atom_lit(
+                        format!("frisch_domain_{index}")
+                            .parse()
+                            .expect("valid atom"),
+                    ),
+                ]
+            })
+            .collect();
+        let pos: Vec<(&Vec<Type>, Type)> = domains.iter().map(|domain| (domain, any)).collect();
+
+        // Every pairwise domain intersection is empty, so the depth-first
+        // search prunes after the singleton subsets. The table implementation
+        // allocated 2 * 2^24 Type entries before observing that fact.
+        assert!(!frisch_arrows_empty(&ctx, &pos, &[], &HashMap::new(), None));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn frisch_streaming_matches_subset_table_reference(
+            arity_two in any::<bool>(),
+            raw_pos in prop::collection::vec((0u8..5, 0u8..5, 0u8..5), 1..7),
+            raw_neg in prop::collection::vec((0u8..5, 0u8..5, 0u8..5), 0..5),
+        ) {
+            let ctx = TypeCtx::new();
+            let palette = [
+                ctx.any(),
+                ctx.none(),
+                ctx.integer(),
+                ctx.atom_any(),
+                ctx.boolean(),
+            ];
+            let domains_from = |raw: &[(u8, u8, u8)]| -> Vec<Vec<Type>> {
+                raw.iter()
+                    .map(|(first, second, _)| {
+                        let mut domain = vec![palette[*first as usize]];
+                        if arity_two {
+                            domain.push(palette[*second as usize]);
+                        }
+                        domain
+                    })
+                    .collect()
+            };
+            let pos_domains = domains_from(&raw_pos);
+            let neg_domains = domains_from(&raw_neg);
+            let pos: Vec<(&Vec<Type>, Type)> = pos_domains
+                .iter()
+                .zip(&raw_pos)
+                .map(|(domain, (_, _, range))| (domain, palette[*range as usize]))
+                .collect();
+            let neg: Vec<(&Vec<Type>, Type)> = neg_domains
+                .iter()
+                .zip(&raw_neg)
+                .map(|(domain, (_, _, range))| (domain, palette[*range as usize]))
+                .collect();
+
+            let assumptions = HashMap::new();
+            prop_assert_eq!(
+                frisch_arrows_empty(&ctx, &pos, &neg, &assumptions, None),
+                frisch_arrows_empty_table_reference(
+                    &ctx,
+                    &pos,
+                    &neg,
+                    &assumptions,
+                    None,
+                ),
+            );
+        }
+    }
+
+    /// The former exponent-sized implementation, retained only as a
+    /// small-input equivalence oracle for the streaming search.
+    fn frisch_arrows_empty_table_reference(
+        ctx: &TypeCtx,
+        pos: &[(&Vec<Type>, Type)],
+        neg: &[(&Vec<Type>, Type)],
+        assumptions: &HashMap<Type, bool>,
+        current_module: Option<&ModuleRef>,
+    ) -> bool {
+        if pos.is_empty() {
+            return false;
+        }
+        let live: Vec<usize> = pos
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (domain, _))| {
+                (!domain.iter().any(|component| {
+                    is_empty_with_assumptions(ctx, *component, assumptions, current_module)
+                }))
+                .then_some(index)
+            })
+            .collect();
+        if live.is_empty() {
+            return false;
+        }
+        if live.len() > 24 {
+            return false;
+        }
+
+        let upper = 1usize << live.len();
+        let arity = pos[live[0]].0.len();
+        let any = ctx.any();
+        let none = ctx.none();
+        let arity1 = arity == 1;
+        let input_tuples: Vec<Type> = live
+            .iter()
+            .map(|index| {
+                let domain = pos[*index].0;
+                if arity1 {
+                    domain[0]
+                } else {
+                    ctx.tuple(domain.clone())
+                }
+            })
+            .collect();
+        let encode_input = |domain: &Vec<Type>| {
+            if arity1 {
+                domain[0]
+            } else {
+                ctx.tuple(domain.clone())
+            }
+        };
+        let mut ranges = vec![any; upper];
+        let mut domains = vec![none; upper];
+        for mask in 1..upper {
+            let bit = mask.trailing_zeros() as usize;
+            let previous = mask & !(1usize << bit);
+            ranges[mask] = bdd_and(ctx, ranges[previous], pos[live[bit]].1);
+            domains[mask] = crate::bdd::apply::bdd_or(ctx, domains[previous], input_tuples[bit]);
+        }
+
+        let mut empty_domain_masks = Vec::new();
+        'subset: for (mask, range) in ranges.iter().copied().enumerate().skip(1) {
+            for empty in &empty_domain_masks {
+                if mask & empty == *empty {
+                    continue 'subset;
+                }
+            }
+            let mut domain_components = vec![any; arity];
+            for index in 0..live.len() {
+                if mask & (1usize << index) == 0 {
+                    continue;
+                }
+                for (component, arrow_component) in
+                    domain_components.iter_mut().zip(pos[live[index]].0)
+                {
+                    *component = bdd_and(ctx, *component, *arrow_component);
+                }
+            }
+            if domain_components.iter().any(|component| {
+                is_empty_with_assumptions(ctx, *component, assumptions, current_module)
+            }) {
+                empty_domain_masks.push(mask);
+                continue;
+            }
+            if is_empty_with_assumptions(ctx, range, assumptions, current_module) {
+                return true;
+            }
+            if neg.iter().any(|(negative_domain, negative_range)| {
+                negative_domain
+                    .iter()
+                    .zip(&domain_components)
+                    .all(|(negative, positive)| {
+                        is_subtype_with_assumptions(
+                            ctx,
+                            *negative,
+                            *positive,
+                            assumptions,
+                            current_module,
+                        )
+                    })
+                    && is_subtype_with_assumptions(
+                        ctx,
+                        range,
+                        *negative_range,
+                        assumptions,
+                        current_module,
+                    )
+            }) {
+                return true;
+            }
+        }
+
+        let full = upper - 1;
+        for (negative_domain, negative_range) in neg {
+            let negative_input = encode_input(negative_domain);
+            if !is_subtype_with_assumptions(
+                ctx,
+                negative_input,
+                domains[full],
+                assumptions,
+                current_module,
+            ) {
+                continue;
+            }
+            if (0..full).all(|subset| {
+                is_subtype_with_assumptions(
+                    ctx,
+                    negative_input,
+                    domains[subset],
+                    assumptions,
+                    current_module,
+                ) || is_subtype_with_assumptions(
+                    ctx,
+                    ranges[full & !subset],
+                    *negative_range,
+                    assumptions,
+                    current_module,
+                )
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     #[test]

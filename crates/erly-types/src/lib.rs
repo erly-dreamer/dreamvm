@@ -86,6 +86,12 @@
 //! minted it. Mixing indices from two contexts is a construction bug;
 //! out-of-bounds index access panics on arena lookup. The ctx does not
 //! tag indices with a ctx id.
+//!
+//! Function-arrow emptiness uses an exponential subset rule capped at 24
+//! live positive arrows. Above that bound it conservatively reports the
+//! candidate line non-empty. At or below the bound, the subset walk uses
+//! `O(positive arrows * arity + negative arrows)` traversal state; this
+//! excludes types interned in the ctx arena and its operation caches.
 
 #![forbid(unsafe_code)]
 
