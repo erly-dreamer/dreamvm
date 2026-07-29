@@ -258,8 +258,10 @@ Notes:
   output rate.
 - Budget: constant-factor formatter cost per identifier. Allocations are
   bounded and transient: wrapper types hold borrows (no cloning of identity
-  types), but some paths allocate internally (Elixir module part join,
-  large-BigInt decimal conversion, atom-quoting scratch buffer). The
+  types), and module paths write their parts directly into the output
+  formatter when quoting is unnecessary. BEAM-atom quoting still uses one
+  capacity-sized joined string plus atom-quoting scratch; large-BigInt decimal
+  conversion also allocates. The
   `Display` target's own buffer is always externally supplied. "Don't be
   embarrassing" is the v0.1 bar per ADR 0015.
 - Benchmarks: deferred per ADR 0015; trigger is a hot-path profile from a

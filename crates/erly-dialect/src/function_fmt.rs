@@ -71,19 +71,5 @@ pub(crate) fn fmt_function(
 /// string regardless of length, so we join parts directly. The result is the
 /// same string `to_atom()` would produce for well-formed inputs.
 fn module_atom_str(module: &ModuleRef) -> String {
-    match module {
-        ModuleRef::Erlang(atom) => atom.as_str().to_owned(),
-        ModuleRef::Elixir(parts) => parts
-            .as_slice()
-            .iter()
-            .map(|p| p.as_ref())
-            .collect::<Vec<&str>>()
-            .join("."),
-        ModuleRef::Gleam(parts) => parts
-            .as_slice()
-            .iter()
-            .map(|p| p.as_ref())
-            .collect::<Vec<&str>>()
-            .join("@"),
-    }
+    module_fmt::module_atom_string(module)
 }

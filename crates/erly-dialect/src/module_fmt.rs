@@ -1,6 +1,6 @@
 //! Module reference rendering per dialect.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use erly_symbols::{ModuleRef, push_atom_name};
 
@@ -21,15 +21,13 @@ pub(crate) fn fmt_module(
             // produces the correct `'Elixir.Foo.Bar'` form. The Erlang-atom
             // arm is routed through the same helper so atoms requiring quoting
             // (`'odd module'`, `'1.2.3'`) render correctly.
-            let beam_atom = match module {
-                ModuleRef::Erlang(atom) => atom.as_str().to_owned(),
+            match module {
+                ModuleRef::Erlang(atom) => fmt_atom(f, atom.as_str()),
                 ModuleRef::Elixir(parts) | ModuleRef::Gleam(parts) => {
-                    join_module_parts(parts.as_slice(), module_join_char(module))
+                    let beam_atom = join_module_parts(parts.as_slice(), module_join_char(module));
+                    fmt_atom(f, &beam_atom)
                 }
-            };
-            let mut s = String::new();
-            push_atom_name(&mut s, &beam_atom);
-            f.write_str(&s)
+            }
         }
         Dialect::Elixir => {
             match module {
@@ -55,10 +53,7 @@ pub(crate) fn fmt_module(
                     match slice {
                         [_only] => f.write_str("Elixir"),
                         [_, second] if second.as_ref() == "Elixir" => f.write_str("Elixir.Elixir"),
-                        _ => {
-                            let joined: Vec<&str> = slice[1..].iter().map(|p| p.as_ref()).collect();
-                            f.write_str(&joined.join("."))
-                        }
+                        _ => fmt_module_parts(f, &slice[1..], '.'),
                     }
                 }
                 ModuleRef::Gleam(parts) => {
@@ -77,8 +72,7 @@ pub(crate) fn fmt_module(
                 ModuleRef::Gleam(parts) => {
                     // Gleam source-ish: join parts with `/`.
                     // `["mod", "sub"]` -> `mod/sub`.
-                    let joined: Vec<&str> = parts.as_slice().iter().map(|p| p.as_ref()).collect();
-                    f.write_str(&joined.join("/"))
+                    fmt_module_parts(f, parts.as_slice(), '/')
                 }
                 ModuleRef::Erlang(atom) => {
                     // Erlang modules: canonical-quoted BEAM atom (Erlang-form
@@ -104,11 +98,44 @@ pub(crate) fn fmt_module(
 
 /// Join module parts with the given separator character.
 fn join_module_parts(parts: &[std::sync::Arc<str>], sep: char) -> String {
-    parts
-        .iter()
-        .map(|p| p.as_ref())
-        .collect::<Vec<&str>>()
-        .join(&sep.to_string())
+    let capacity = parts.iter().map(|part| part.len()).sum::<usize>()
+        + parts.len().saturating_sub(1) * sep.len_utf8();
+    let mut joined = String::with_capacity(capacity);
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            joined.push(sep);
+        }
+        joined.push_str(part);
+    }
+    joined
+}
+
+fn fmt_module_parts(
+    f: &mut fmt::Formatter<'_>,
+    parts: &[std::sync::Arc<str>],
+    sep: char,
+) -> fmt::Result {
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            f.write_char(sep)?;
+        }
+        f.write_str(part)?;
+    }
+    Ok(())
+}
+
+fn fmt_atom(f: &mut fmt::Formatter<'_>, atom: &str) -> fmt::Result {
+    let mut rendered = String::new();
+    push_atom_name(&mut rendered, atom);
+    f.write_str(&rendered)
+}
+
+pub(crate) fn module_atom_string(module: &ModuleRef) -> String {
+    match module {
+        ModuleRef::Erlang(atom) => atom.as_str().to_owned(),
+        ModuleRef::Elixir(parts) => join_module_parts(parts.as_slice(), '.'),
+        ModuleRef::Gleam(parts) => join_module_parts(parts.as_slice(), '@'),
+    }
 }
 
 /// The BEAM-atom join character for a given `ModuleRef` variant.
