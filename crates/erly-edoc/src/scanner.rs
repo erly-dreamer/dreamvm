@@ -216,12 +216,12 @@ fn commit_block(
         sections.push(DocSection {
             start_line,
             end_line,
-            leading_body: leading_body.clone(),
-            tags: tags.clone(),
+            leading_body: std::mem::take(leading_body),
+            tags: std::mem::take(tags),
         });
+    } else {
+        leading_body.clear();
     }
-    leading_body.clear();
-    tags.clear();
     *current_tag_idx = None;
 }
 

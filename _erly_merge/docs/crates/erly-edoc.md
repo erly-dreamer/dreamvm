@@ -320,7 +320,9 @@ text from the user's own toolchain. No DoS hardening.
   call on a typical ~500-line source. Linear in source
   size; no quadratic behavior. Bare `TODO:` markers are
   parsed from borrowed slices, and reconstructed comment-prefix
-  whitespace is appended in pre-reserved chunks.
+  whitespace is appended in pre-reserved chunks. Completed
+  blocks transfer their accumulated prose and tags directly
+  into the result without cloning tag bodies.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that scans hundreds of source files per
   second.
