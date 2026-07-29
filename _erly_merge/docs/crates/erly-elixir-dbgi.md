@@ -361,7 +361,10 @@ existing caps provide.
   before reaching us.
 - **Budget.** Linear in the metadata term size. Dominated by
   Term walking; no quadratic structure. Binary strings validate
-  borrowed bytes before allocating their owned result.
+  borrowed bytes before allocating their owned result. Top-level
+  metadata values move out of the owned map pair list, including
+  the complete definitions tree, rather than being deep-cloned
+  before decoding.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that processes hundreds of modules per second.
 

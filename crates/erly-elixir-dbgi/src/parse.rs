@@ -4,8 +4,8 @@ use erly_etf::Term;
 use erly_symbols::Atom;
 
 use crate::decode_helpers::{
-    describe, expect_atom, expect_list, expect_map, expect_tuple, expect_u32, map_get, map_require,
-    meta_file, meta_line, utf8_string,
+    describe, expect_atom, expect_list, expect_map, expect_tuple, expect_u32, map_take,
+    map_take_required, meta_file, meta_line, utf8_string,
 };
 use crate::error::{DbgiError, TermDescription};
 use crate::types::{
@@ -44,85 +44,76 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
         });
     }
 
-    let pairs = expect_map(metadata, "metadata")?;
+    let mut pairs = expect_map(metadata, "metadata")?;
 
-    let module = {
-        let t = map_require(&pairs, "module")?;
-        expect_atom(t.clone(), "metadata:module")?
-    };
+    let module = expect_atom(map_take_required(&mut pairs, "module")?, "metadata:module")?;
 
-    let definitions = {
-        let t = map_require(&pairs, "definitions")?;
-        decode_definitions(t.clone())?
-    };
+    let definitions = decode_definitions(map_take_required(&mut pairs, "definitions")?)?;
 
-    let attributes = {
-        let t = map_require(&pairs, "attributes")?;
-        decode_attributes(t.clone())?
-    };
+    let attributes = decode_attributes(map_take_required(&mut pairs, "attributes")?)?;
 
     let struct_def = {
-        match map_get(&pairs, "struct") {
-            Some(Term::Atom(a)) if a.as_str() == "nil" => None,
-            Some(t) => Some(decode_struct_def(t.clone())?),
+        match map_take(&mut pairs, "struct") {
+            Some(Term::Atom(ref a)) if a.as_str() == "nil" => None,
+            Some(t) => Some(decode_struct_def(t)?),
             None => None,
         }
     };
 
-    let compile_opts = map_require(&pairs, "compile_opts")?.clone();
+    let compile_opts = map_take_required(&mut pairs, "compile_opts")?;
 
     // Additional ModuleMap keys (elixir_module.erl:212-222).
 
-    let anno = map_get(&pairs, "anno").cloned().unwrap_or(Term::Nil);
+    let anno = map_take(&mut pairs, "anno").unwrap_or(Term::Nil);
 
-    let file = match map_get(&pairs, "file") {
-        Some(t) => decode_binary_or_charlist_path(t, "metadata:file")?,
+    let file = match map_take(&mut pairs, "file") {
+        Some(t) => decode_binary_or_charlist_path(&t, "metadata:file")?,
         None => None,
     };
 
-    let relative_file = match map_get(&pairs, "relative_file") {
-        Some(t) => decode_binary_or_charlist_path(t, "metadata:relative_file")?,
+    let relative_file = match map_take(&mut pairs, "relative_file") {
+        Some(t) => decode_binary_or_charlist_path(&t, "metadata:relative_file")?,
         None => None,
     };
 
     let deprecated = {
-        match map_get(&pairs, "deprecated") {
-            Some(t) => decode_deprecated_list(t.clone())?,
+        match map_take(&mut pairs, "deprecated") {
+            Some(t) => decode_deprecated_list(t)?,
             None => Vec::new(),
         }
     };
 
     let defines_behaviour = {
-        match map_get(&pairs, "defines_behaviour") {
+        match map_take(&mut pairs, "defines_behaviour") {
             None => false,
-            Some(Term::Atom(a)) if a.as_str() == "true" => true,
-            Some(Term::Atom(a)) if a.as_str() == "false" => false,
+            Some(Term::Atom(ref a)) if a.as_str() == "true" => true,
+            Some(Term::Atom(ref a)) if a.as_str() == "false" => false,
             Some(other) => {
                 return Err(DbgiError::UnexpectedShape {
                     reason: "metadata:defines_behaviour: expected atom true or false",
-                    payload: describe(other),
+                    payload: describe(&other),
                 });
             }
         }
     };
 
     let impls = {
-        match map_get(&pairs, "impls") {
-            Some(t) => decode_term_list(t.clone())?,
+        match map_take(&mut pairs, "impls") {
+            Some(t) => decode_term_list(t)?,
             None => Vec::new(),
         }
     };
 
     let after_verify = {
-        match map_get(&pairs, "after_verify") {
-            Some(t) => decode_after_verify_list(t.clone())?,
+        match map_take(&mut pairs, "after_verify") {
+            Some(t) => decode_after_verify_list(t)?,
             None => Vec::new(),
         }
     };
 
     let unreachable = {
-        match map_get(&pairs, "unreachable") {
-            Some(t) => decode_fun_arity_list(t.clone())?,
+        match map_take(&mut pairs, "unreachable") {
+            Some(t) => decode_fun_arity_list(t)?,
             None => Vec::new(),
         }
     };

@@ -97,30 +97,24 @@ pub(crate) fn expect_map(
     }
 }
 
-/// Look up an atom key in a map's key-value pair list.
+/// Remove and return an atom-keyed value from an owned map pair list.
 ///
 /// Returns `None` if the key is absent. Returns the first matching entry.
-pub(crate) fn map_get<'a>(pairs: &'a [(Term, Term)], key: &str) -> Option<&'a Term> {
-    // Scan for an atom key matching `key`. Returns the first match.
-    pairs.iter().find_map(|(k, v)| {
-        if let Term::Atom(a) = k
-            && a.as_str() == key
-        {
-            Some(v)
-        } else {
-            None
-        }
-    })
+pub(crate) fn map_take(pairs: &mut Vec<(Term, Term)>, key: &str) -> Option<Term> {
+    let index = pairs
+        .iter()
+        .position(|(candidate, _)| matches!(candidate, Term::Atom(a) if a.as_str() == key))?;
+    Some(pairs.swap_remove(index).1)
 }
 
-/// Look up a required atom key in a map, consuming the pair list by reference.
+/// Remove and return a required atom-keyed value from an owned map pair list.
 ///
 /// Returns `DbgiError::MissingKey` when absent.
-pub(crate) fn map_require<'a>(
-    pairs: &'a [(Term, Term)],
+pub(crate) fn map_take_required(
+    pairs: &mut Vec<(Term, Term)>,
     key: &'static str,
-) -> Result<&'a Term, DbgiError> {
-    map_get(pairs, key).ok_or(DbgiError::MissingKey { key })
+) -> Result<Term, DbgiError> {
+    map_take(pairs, key).ok_or(DbgiError::MissingKey { key })
 }
 
 /// Consume a tuple of exact arity, returning its elements.
