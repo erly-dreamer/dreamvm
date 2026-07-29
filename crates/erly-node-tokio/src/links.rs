@@ -1,5 +1,6 @@
 //! Link registry for the tokio node.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use erly_symbols::Pid;
@@ -29,15 +30,22 @@ impl LinkRegistry {
 
     /// Remove the link between `a` and `b`. Returns true if it was present.
     pub(crate) fn remove(&mut self, a: &Pid, b: &Pid) -> bool {
-        let removed_a = self.links.get_mut(a).map(|s| s.remove(b)).unwrap_or(false);
-        let removed_b = self.links.get_mut(b).map(|s| s.remove(a)).unwrap_or(false);
-        if self.links.get(a).map(|s| s.is_empty()).unwrap_or(false) {
-            self.links.remove(a);
-        }
-        if self.links.get(b).map(|s| s.is_empty()).unwrap_or(false) {
-            self.links.remove(b);
-        }
+        let removed_a = self.remove_half(a, b);
+        let removed_b = self.remove_half(b, a);
         removed_a || removed_b
+    }
+
+    fn remove_half(&mut self, from: &Pid, to: &Pid) -> bool {
+        match self.links.entry(from.clone()) {
+            Entry::Occupied(mut entry) => {
+                let removed = entry.get_mut().remove(to);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+                removed
+            }
+            Entry::Vacant(_) => false,
+        }
     }
 
     /// Return all pids linked to `pid`.
@@ -75,5 +83,32 @@ impl LinkRegistry {
         }
         self.links.remove(pid);
         linked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use erly_symbols::Atom;
+
+    use super::*;
+
+    fn pid(id: u32) -> Pid {
+        Pid::new(Atom::known("n@h"), id, 0, 1)
+    }
+
+    #[test]
+    fn link_removal_preserves_siblings_and_drops_empty_buckets() {
+        let a = pid(1);
+        let b = pid(2);
+        let c = pid(3);
+        let mut registry = LinkRegistry::new();
+        registry.add(a.clone(), b.clone());
+        registry.add(a.clone(), c.clone());
+
+        assert!(registry.remove(&a, &b));
+        assert_eq!(registry.linked_to(&a), vec![c.clone()]);
+        assert!(registry.linked_to(&b).is_empty());
+        assert_eq!(registry.linked_to(&c), vec![a.clone()]);
+        assert!(!registry.remove(&a, &b));
     }
 }

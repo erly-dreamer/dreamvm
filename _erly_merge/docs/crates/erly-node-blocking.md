@@ -2328,6 +2328,8 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   `NodeName` per send, reply, link, monitor, or exit signal.
   Named-process teardown uses the registry's reverse index and is
   O(1); the registry enforces one name per pid.
+  Link removal uses one occupied-entry lookup per endpoint and drops
+  empty adjacency buckets through that same lookup.
   Monitor refs are reverse-indexed by source pid, so terminating a
   watcher visits only monitors that process created rather than
   scanning the full registry.

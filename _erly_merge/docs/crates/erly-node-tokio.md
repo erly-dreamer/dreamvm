@@ -422,6 +422,8 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   structured `system` or `$gen_call` envelopes. Named-process
   teardown uses the registry's reverse index and is O(1); the
   registry enforces the one-name-per-pid invariant at registration.
+  Link removal uses one occupied-entry lookup per endpoint and drops
+  empty adjacency buckets through that same lookup.
   Direct pid monitors are also reverse-indexed by target, so process
   exit visits only monitors that can fire rather than scanning the
   full registry. Monitors are reverse-indexed by source pid as well,
