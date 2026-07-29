@@ -473,16 +473,15 @@ pub enum SkipReason {
 /// threads did not join in time. Callers on resource-constrained
 /// hardware care about the abandoned set.
 ///
-/// For `erly-dist-pool-tokio`: every peer's actor task is awaited to
-/// completion (no timeout). `joined` holds peers that completed without
-/// a task panic; `abandoned` holds peers whose tokio task panicked
-/// (i.e. `JoinHandle::await` returned a `JoinError`).
+/// For `erly-dist-pool-tokio`: all peer actors share one 10-second
+/// shutdown deadline. `joined` holds peers that completed cleanly;
+/// `abandoned` holds peers whose host completion failed or whose actor
+/// did not complete before the deadline. Overdue tokio tasks are aborted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShutdownResult {
     /// Peers whose workers completed cleanly.
     pub joined: Vec<NodeName>,
-    /// Peers whose workers did not complete cleanly (timeout elapsed for
-    /// blocking; task panic for tokio).
+    /// Peers whose workers did not complete cleanly before the deadline.
     pub abandoned: Vec<NodeName>,
 }
 

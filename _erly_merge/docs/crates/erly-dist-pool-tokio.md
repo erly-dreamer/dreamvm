@@ -149,9 +149,11 @@ where A::Error: Send + Sync + 'static
     pub fn subscribe_events(&self) -> EventStream;
 
     /// Gracefully shut down: signal every `Up` peer, await all
-    /// actor completions, then await coordinator tasks (under
-    /// `Multiplexed`). Consumes `self`.
-    pub async fn shutdown(self);
+    /// actor completions concurrently within one 10-second
+    /// deadline, then stop coordinator and supervisor tasks.
+    /// Overdue tasks are aborted and their peers are reported
+    /// in `ShutdownResult::abandoned`. Consumes `self`.
+    pub async fn shutdown(self) -> ShutdownResult;
 }
 
 /// Cheaply cloneable via internal `Arc`; clones share the same
@@ -224,11 +226,14 @@ poller while it waits for that receiver leaves the marker for
 the next poll.
 
 `Pool::shutdown().await` signals every `Up` peer's actor, then
-awaits each peer's completion (via `JoinHandle` under
-`TaskPerPeer`, via a `oneshot::Receiver<()>` driven by a Drop
-guard inside the body wrapper under `Multiplexed`). Coordinator
-tasks are then awaited after the pool's `new_peer_tx` senders
-drop.
+awaits peer completions concurrently within one 10-second
+deadline (via `JoinHandle` under `TaskPerPeer`, via a
+`oneshot::Receiver<()>` driven by a Drop guard inside the body
+wrapper under `Multiplexed`). At the deadline, unfinished
+peer tasks and coordinators are aborted and their peers are
+reported in `ShutdownResult::abandoned`. The supervisor uses
+the same deadline, so total shutdown time does not scale with
+peer count.
 
 ### What's in v0.1
 
@@ -236,8 +241,8 @@ drop.
 - `Multiplexed { peers_per_task }` layout with fill-up
   placement and per-peer `catch_unwind` panic isolation.
 - Per-peer reconnect-policy override (`add_peer_with_policy`).
-- `Pool::shutdown().await` graceful drain (peers, then
-  coordinators).
+- `Pool::shutdown().await` bounded graceful drain (peers,
+  coordinators, then supervisor) with one shared deadline.
 - `poll_events` (drain with timeout) and `subscribe_events`
   (broadcast stream). An idle `poll_events` parks on the async
   receiver; it does not spin-yield while waiting.
@@ -344,6 +349,9 @@ awaits the supervisor's join handle.
   Panicked(msg) }` and siblings remain reachable.
 - [x] Graceful-shutdown test: `Pool::shutdown().await`
   completes within a bounded timeout with all peers up.
+- [x] A non-terminating peer cannot hold shutdown open past
+  the shared deadline under either layout; healthy siblings
+  still report as joined.
 - [x] `Multiplexed` fill-up test: 5 peers, `peers_per_task =
   2`; every peer is independently reachable.
 - [x] Reconnect lifecycle test: connector failure surfaces

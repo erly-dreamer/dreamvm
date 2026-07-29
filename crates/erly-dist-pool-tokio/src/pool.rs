@@ -5,7 +5,7 @@
 //! default) or in groups under a coordinator task (`Multiplexed` layout).
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
@@ -29,6 +29,12 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 use crate::actor::{ActorRequest, PeerActor, make_with_peer_request};
 use crate::coordinator::{CoordinatorId, run_coordinator};
 use crate::layout::PoolLayout;
+
+/// Whole-pool grace period shared by peer, coordinator, and supervisor tasks.
+///
+/// A single absolute deadline bounds total teardown independently of peer
+/// count. Tokio tasks still running at the deadline are aborted.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Internal peer state
@@ -858,15 +864,13 @@ where
     // Shutdown
     // -----------------------------------------------------------------------
 
-    /// Gracefully shut down the pool, awaiting all peer actors, all
-    /// coordinator tasks (under `Multiplexed`), and the supervisor task.
+    /// Gracefully shut down the pool, awaiting peer actors, coordinator tasks
+    /// (under `Multiplexed`), and the supervisor task for up to 10 seconds.
     ///
     /// Returns a [`ShutdownResult`] that partitions the peers that were `Up`
-    /// at shutdown time into two buckets: `joined` (actor task awaited
-    /// cleanly) and `abandoned` (actor task panicked, i.e.
-    /// `JoinHandle::await` returned a `JoinError`). In practice panics are
-    /// rare and the pool wraps actors in `catch_unwind`, so `abandoned` is
-    /// almost always empty.
+    /// at shutdown time into two buckets: `joined` (actor completed cleanly)
+    /// and `abandoned` (host completion failed or the actor did not complete
+    /// before the shared shutdown deadline). Overdue tokio tasks are aborted.
     ///
     /// Emits a [`PoolEvent::PeerDown`] with
     /// [`PeerDownReason::Disconnect`](erly_dist_pool_types::PeerDownReason::Disconnect)
@@ -881,6 +885,10 @@ where
     /// same lifecycle shape for every peer departure regardless of who
     /// initiated it.
     pub async fn shutdown(self) -> ShutdownResult {
+        self.shutdown_with_timeout(SHUTDOWN_TIMEOUT).await
+    }
+
+    async fn shutdown_with_timeout(self, shutdown_timeout: Duration) -> ShutdownResult {
         // Step 1: drain peer entries, signal Shutdown to every Up peer, and
         // collect their host handles (paired with node names for the result)
         // + the coordinator handles + the supervisor join. Drain and abort
@@ -919,57 +927,123 @@ where
             (up_hosts, coordinators, supervisor_join)
         };
 
-        // Step 2: await each peer's actor completion (the actor exits after
-        // processing the Shutdown request; the wrapper sends its
+        let deadline = tokio::time::Instant::now() + shutdown_timeout;
+
+        // Step 2: await every peer's actor completion concurrently. The actor
+        // exits after processing the Shutdown request; the wrapper sends its
         // `ExitNotice { reason: None }` to the supervisor before completion
-        // fires; for `Multiplexed`, completion also means the peer's slot
-        // in its coordinator has been released).
+        // fires. For `Multiplexed`, completion also means the peer's slot in
+        // its coordinator has been released.
         //
-        // Track which peers completed cleanly vs whose task panicked. Under
+        // Track which peers completed cleanly vs whose host completion failed.
+        // Under
         // `TaskPerPeer` the `JoinHandle` tells us directly. Under
         // `Multiplexed` the oneshot signals completion (the actor body is
         // already wrapped in `catch_unwind` so a caught panic surfaces as
         // `PeerDownReason::Panicked`, not as a task abort); we treat
         // completion-oneshot success as `joined` and a dropped/closed
         // channel as `abandoned`.
+        let mut completions: FuturesUnordered<BoxFuture<'static, (NodeName, bool)>> =
+            FuturesUnordered::new();
+        let mut pending_nodes = HashSet::new();
+        let mut own_task_aborts = Vec::new();
+        for (node, host) in up_hosts {
+            pending_nodes.insert(node.clone());
+            let completion = match host {
+                PeerHost::OwnTask(join) => {
+                    own_task_aborts.push((node.clone(), join.abort_handle()));
+                    async move { (node, join.await.is_ok()) }.boxed()
+                }
+                PeerHost::Coordinator { completion_rx, .. } => {
+                    async move { (node, completion_rx.await.is_ok()) }.boxed()
+                }
+            };
+            completions.push(completion);
+        }
+
         let mut joined = Vec::new();
         let mut abandoned = Vec::new();
-        for (node, host) in up_hosts {
-            let clean = match host {
-                PeerHost::OwnTask(join) => join.await.is_ok(),
-                PeerHost::Coordinator { completion_rx, .. } => completion_rx.await.is_ok(),
+        while !completions.is_empty() {
+            let next = tokio::time::timeout_at(deadline, completions.next()).await;
+            let Ok(Some((node, clean))) = next else {
+                break;
             };
+            pending_nodes.remove(&node);
             if clean {
                 joined.push(node);
             } else {
                 abandoned.push(node);
             }
         }
+        for (node, abort) in own_task_aborts {
+            if pending_nodes.contains(&node) {
+                abort.abort();
+            }
+        }
+        abandoned.extend(pending_nodes);
+        drop(completions);
 
-        // Step 3: await every coordinator's join. By this point every
-        // peer-future has completed, so the coordinator's `FuturesUnordered`
-        // is empty; the only thing left is for `new_peer_rx.recv()` to
-        // observe the dropped sender and return `None`.
-        for handle in coordinators {
-            // Dropping `new_peer_tx` here closes the channel; the coordinator
-            // sees `recv() = None` and returns. Step 1 drained peer command
-            // senders, not these.
-            drop(handle.new_peer_tx);
-            drop(handle.live_count);
-            let _ = handle.join.await;
+        // Actors that return normally send their own clean ExitNotice. Actors
+        // abandoned at the deadline cannot reach that send, so publish their
+        // shutdown transition directly before coordinator cancellation and
+        // supervisor teardown.
+        if !abandoned.is_empty() {
+            let mut inner = self.inner.lock().unwrap();
+            for node in &abandoned {
+                inner.push_event(PoolEvent::PeerDown {
+                    node: node.clone(),
+                    reason: PeerDownReason::Disconnect,
+                    at: Instant::now(),
+                });
+            }
         }
 
-        // Step 4: drop the supervisor's only remaining sender (the one held
-        // inside `Inner`). Every wrapper's clone was dropped during step 2
-        // when their futures completed; this clears the last reference so
-        // the supervisor's `recv()` returns `None`.
+        // Step 3: await coordinator joins concurrently within the same
+        // deadline. Dropping each sender closes its intake channel. If an
+        // abandoned peer still occupies the coordinator, aborting at the
+        // deadline releases that peer future and its adapter.
+        let mut coordinator_joins: FuturesUnordered<BoxFuture<'static, ()>> =
+            FuturesUnordered::new();
+        let mut coordinator_aborts = Vec::new();
+        for handle in coordinators {
+            drop(handle.new_peer_tx);
+            drop(handle.live_count);
+            coordinator_aborts.push(handle.join.abort_handle());
+            coordinator_joins.push(
+                async move {
+                    let _ = handle.join.await;
+                }
+                .boxed(),
+            );
+        }
+        while !coordinator_joins.is_empty() {
+            match tokio::time::timeout_at(deadline, coordinator_joins.next()).await {
+                Ok(Some(())) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    for abort in &coordinator_aborts {
+                        abort.abort();
+                    }
+                    break;
+                }
+            }
+        }
+        drop(coordinator_joins);
+
+        // Step 4: drop the supervisor's sender held inside `Inner`. Completed
+        // wrappers and aborted coordinators release their clones; if an
+        // aborting task has not released its clone yet, step 5 still applies
+        // the shared deadline to the supervisor.
         {
             let mut inner = self.inner.lock().unwrap();
             inner.exit_tx = None;
         }
 
-        // Step 5: await the supervisor's exit.
-        if let Some(join) = supervisor_join {
+        // Step 5: await the supervisor within the same deadline.
+        if let Some(mut join) = supervisor_join
+            && tokio::time::timeout_at(deadline, &mut join).await.is_err()
+        {
+            join.abort();
             let _ = join.await;
         }
 
@@ -1800,9 +1874,14 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::{NextState, Pool, PoolLayout, compute_next_state, emit_clean_disconnect};
-    use erly_dist_pool_types::{ConnectError, PoolConfig, PoolEvent, ReconnectPolicy};
+    use erly_dist_pool_types::{
+        ConnectError, PeerDownReason, PoolConfig, PoolEvent, ReconnectPolicy,
+    };
     use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
+    use erly_symbols::NodeName;
+    use futures_util::StreamExt as _;
     use std::future::Future as _;
+    use std::num::NonZeroUsize;
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
@@ -1846,6 +1925,94 @@ mod tests {
         );
 
         let _ = pool.shutdown().await;
+    }
+
+    async fn assert_shutdown_bounds_non_terminating_peer(layout: PoolLayout) {
+        let pool = Pool::with_connector(
+            PoolConfig {
+                reconnect: ReconnectPolicy::None,
+                ..PoolConfig::default()
+            },
+            mock_local_caller(),
+            layout,
+            |_node| {
+                let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+                futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+            },
+        );
+        let stuck = NodeName::parse("stuck-shutdown@localhost").unwrap();
+        let healthy = NodeName::parse("healthy-shutdown@localhost").unwrap();
+        let mut events = pool.subscribe_events();
+        pool.add_peer(stuck.clone()).await;
+        pool.add_peer(healthy.clone()).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pool.healthy_count() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both test peers should connect");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let pool_for_call = pool.clone();
+        let stuck_for_call = stuck.clone();
+        let call = tokio::spawn(async move {
+            pool_for_call
+                .with_peer(&stuck_for_call, move |_adapter, _rpc| {
+                    Box::pin(async move {
+                        let _ = started_tx.send(());
+                        std::future::pending::<()>().await;
+                    })
+                })
+                .await
+        });
+        started_rx
+            .await
+            .expect("stuck with_peer operation should start");
+
+        let result = pool.shutdown_with_timeout(Duration::from_millis(20)).await;
+
+        assert_eq!(result.joined, vec![healthy]);
+        assert_eq!(result.abandoned, vec![stuck]);
+
+        let mut disconnects = 0;
+        while disconnects < 2 {
+            let event = tokio::time::timeout(Duration::from_millis(50), events.next())
+                .await
+                .expect("shutdown events should already be queued")
+                .expect("event stream should contain shutdown transitions");
+            if matches!(
+                event,
+                PoolEvent::PeerDown {
+                    reason: PeerDownReason::Disconnect,
+                    ..
+                }
+            ) {
+                disconnects += 1;
+            }
+        }
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), call)
+                .await
+                .expect("aborted peer call should resolve")
+                .expect("peer caller task should not panic")
+                .is_err(),
+            "aborted peer call should report that its actor exited"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_bounds_non_terminating_peer_task_per_peer() {
+        assert_shutdown_bounds_non_terminating_peer(PoolLayout::TaskPerPeer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_bounds_non_terminating_peer_multiplexed() {
+        assert_shutdown_bounds_non_terminating_peer(PoolLayout::Multiplexed {
+            peers_per_task: NonZeroUsize::new(4).unwrap(),
+        })
+        .await;
     }
 
     /// The normal clean-removal case: no entry holds the slot when the
