@@ -86,10 +86,14 @@ pub fn format_with_printable_range(
     while i < bytes.len() {
         let c = bytes[i];
         if c != b'~' {
-            // Format strings are valid UTF-8 (`&str`); copy the full char.
-            let ch = next_char(format, i);
-            out.push(ch);
-            i += ch.len_utf8();
+            let literal_start = i;
+            let literal_len = bytes[i..]
+                .iter()
+                .position(|&byte| byte == b'~')
+                .unwrap_or(bytes.len() - i);
+            i += literal_len;
+            // ASCII `~` always starts on a UTF-8 boundary, as does the end.
+            out.push_str(&format[literal_start..i]);
             continue;
         }
         // Control sequence beginning at the `~`.

@@ -73,6 +73,14 @@ fn strings_and_fields() {
 }
 
 #[test]
+fn literal_unicode_chunks_surround_controls() {
+    assert_eq!(
+        format("Delta: Δλ🙂; escape: ~~; value: ~w; end: 終", &[i(42)]).unwrap(),
+        "Delta: Δλ🙂; escape: ~; value: 42; end: 終"
+    );
+}
+
+#[test]
 fn field_width_and_precision_count_unicode_codepoints() {
     let delta_lambda = Term::List {
         elements: vec![i(916), i(955)],

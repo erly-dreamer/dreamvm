@@ -151,9 +151,11 @@ megabytes). Budget: "don't be embarrassing" -- one linear pass
 over the format string and term. Unlimited compound rendering uses
 an O(depth) continuation stack; flat tuples, lists, maps, and native
 records whose children are leaves render directly without an
-O(width) frame allocation. Printable-list and printable-binary
-detection scan in place. Field width and precision count Unicode
-codepoints without collecting an intermediate character vector;
+O(width) frame allocation. Literal format text is copied in UTF-8
+slices between directives rather than decoded and re-encoded one
+character at a time. Printable-list and printable-binary detection
+scan in place. Field width and precision count Unicode codepoints
+without collecting an intermediate character vector;
 truncation derives the UTF-8 slice boundary in place. The explicit
 `k` map-order modifier is the
 one intentional O(width) side allocation because sorting requires an
