@@ -917,7 +917,10 @@ scope.
   lookup plus an atomic load -- microseconds per module.
   A snapshot of 1000 modules on a single peer completes in
   well under one second. The RPC round trip dominates;
-  crate-local work is microseconds per call.
+  crate-local work is microseconds per call. Reply decoding
+  consumes the owned ETF term and moves its list and tuple
+  vectors into the snapshot decoder, without cloning the reply
+  tree.
 - **Form-patch path.** Setup is expensive: module recompile
   + hot-load runs roughly 10ms-100ms per instrumented
   module depending on module size and BEAM-side compile

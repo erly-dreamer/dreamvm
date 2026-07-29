@@ -278,8 +278,8 @@ pub fn parse_get_coverage(
     snapshot: &mut CoverageSnapshot,
 ) -> Result<(), CoverClientError> {
     // Fast path: bare proper list (the normal OTP reply).
-    if matches!(reply, Term::Nil | Term::List { .. }) {
-        let mod_cov = decode_coverage_list(mode, module, &reply)?;
+    if matches!(&reply, Term::Nil | Term::List { .. }) {
+        let mod_cov = decode_coverage_list(mode, module, reply)?;
         snapshot.modules.push(mod_cov);
         return Ok(());
     }
@@ -383,11 +383,12 @@ fn is_exit_badarg(term: &Term) -> bool {
 fn decode_coverage_list(
     mode: CoverageMode,
     module: Atom,
-    list_term: &Term,
+    list_term: Term,
 ) -> Result<ModuleCoverage, CoverClientError> {
+    let list_shape = erly_etf::describe_term(&list_term);
     let items = collect_list(list_term).ok_or_else(|| CoverClientError::UnexpectedReply {
         context: "code:get_coverage/2 list",
-        term: erly_etf::describe_term(list_term),
+        term: list_shape,
     })?;
 
     match mode {
@@ -397,21 +398,26 @@ fn decode_coverage_list(
             // lands on `FunctionCoverage::{hit, call_count}` and `clauses`
             // stays empty.
             let mut functions: Vec<FunctionCoverage> = Vec::new();
-            for item in &items {
-                let Term::Tuple(kv) = item else {
+            for mut item in items {
+                let item_shape = erly_etf::describe_term(&item);
+                let Term::Tuple(kv) = &mut item else {
                     return Err(CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 function item",
-                        term: erly_etf::describe_term(item),
+                        term: item_shape,
                     });
                 };
                 if kv.len() != 2 {
                     return Err(CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 function item arity",
-                        term: erly_etf::describe_term(item),
+                        term: item_shape,
                     });
                 }
-                let (function, arity) = decode_fa_key(&kv[0])?;
-                let (hit, call_count) = decode_bool_or_count(&kv[1], mode)?;
+                let kv = std::mem::take(kv);
+                let mut kv = kv.into_iter();
+                let key = kv.next().expect("2-tuple has a first element");
+                let value = kv.next().expect("2-tuple has a second element");
+                let (function, arity) = decode_fa_key(key)?;
+                let (hit, call_count) = decode_bool_or_count(&value, mode)?;
                 functions.push(FunctionCoverage {
                     function,
                     arity,
@@ -444,21 +450,26 @@ fn decode_coverage_list(
             // items under a single placeholder FunctionCoverage so the snapshot
             // shape can hold them.
             let mut line_coverage: Vec<LineCoverage> = Vec::new();
-            for item in &items {
-                let Term::Tuple(kv) = item else {
+            for mut item in items {
+                let item_shape = erly_etf::describe_term(&item);
+                let Term::Tuple(kv) = &mut item else {
                     return Err(CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 line item",
-                        term: erly_etf::describe_term(item),
+                        term: item_shape,
                     });
                 };
                 if kv.len() != 2 {
                     return Err(CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 line item arity",
-                        term: erly_etf::describe_term(item),
+                        term: item_shape,
                     });
                 }
-                let line = decode_arity(&kv[0])?;
-                let (hit, call_count) = decode_bool_or_count(&kv[1], mode)?;
+                let kv = std::mem::take(kv);
+                let mut kv = kv.into_iter();
+                let line = kv.next().expect("2-tuple has a first element");
+                let value = kv.next().expect("2-tuple has a second element");
+                let line = decode_arity(&line)?;
+                let (hit, call_count) = decode_bool_or_count(&value, mode)?;
                 line_coverage.push(LineCoverage {
                     line,
                     hit,
@@ -493,30 +504,35 @@ fn decode_coverage_list(
     }
 }
 
-fn decode_fa_key(key: &Term) -> Result<(Atom, u32), CoverClientError> {
-    let Term::Tuple(elems) = key else {
+fn decode_fa_key(mut key: Term) -> Result<(Atom, u32), CoverClientError> {
+    let key_shape = erly_etf::describe_term(&key);
+    let Term::Tuple(elems) = &mut key else {
         return Err(CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 FA key",
-            term: erly_etf::describe_term(key),
+            term: key_shape,
         });
     };
     if elems.len() != 2 {
         return Err(CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 FA key arity",
-            term: erly_etf::describe_term(key),
+            term: key_shape,
         });
     }
-    let fname = decode_atom(&elems[0])?;
-    let arity = decode_arity(&elems[1])?;
+    let elems = std::mem::take(elems);
+    let mut elems = elems.into_iter();
+    let fname = elems.next().expect("2-tuple has a first element");
+    let fname = decode_atom(&fname)?;
+    let arity = elems.next().expect("2-tuple has a second element");
+    let arity = decode_arity(&arity)?;
     Ok((fname, arity))
 }
 
 fn decode_atom(t: &Term) -> Result<Atom, CoverClientError> {
     match t {
         Term::Atom(a) => Ok(a.clone()),
-        _ => Err(CoverClientError::UnexpectedReply {
+        other => Err(CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 atom key",
-            term: erly_etf::describe_term(t),
+            term: erly_etf::describe_term(other),
         }),
     }
 }
@@ -572,14 +588,14 @@ fn decode_bool_or_count(
     }
 }
 
-/// Collect a proper or nil Erlang list term into a `Vec<Term>`.
+/// Move a proper or nil Erlang list term into a `Vec<Term>`.
 /// Returns `None` for improper lists or non-list terms.
-fn collect_list(t: &Term) -> Option<Vec<Term>> {
-    match t {
+fn collect_list(mut t: Term) -> Option<Vec<Term>> {
+    match &mut t {
         Term::Nil => Some(Vec::new()),
         Term::List { elements, tail } => {
             if matches!(tail.as_ref(), Term::Nil) {
-                Some(elements.clone())
+                Some(std::mem::take(elements))
             } else {
                 None
             }
@@ -598,9 +614,10 @@ fn collect_list(t: &Term) -> Option<Vec<Term>> {
 /// before calling this function. Returns the list of loaded module atoms on
 /// success; `UnexpectedReply` if the reply is not a proper list of atoms.
 pub fn parse_loaded_modules(reply: Term) -> Result<Vec<Atom>, CoverClientError> {
-    let items = collect_list(&reply).ok_or_else(|| CoverClientError::UnexpectedReply {
+    let reply_shape = erly_etf::describe_term(&reply);
+    let items = collect_list(reply).ok_or_else(|| CoverClientError::UnexpectedReply {
         context: "erlang:loaded/0",
-        term: erly_etf::describe_term(&reply),
+        term: reply_shape,
     })?;
     let mut modules = Vec::with_capacity(items.len());
     for item in items {
@@ -906,6 +923,51 @@ mod tests {
         assert!(lines[0].hit);
         assert_eq!(lines[1].line, 4);
         assert!(!lines[1].hit);
+    }
+
+    #[test]
+    fn loaded_modules_accepts_the_otp_proper_list_shape() {
+        let reply = Term::List {
+            elements: vec![
+                Term::Atom(Atom::known("kernel")),
+                Term::Atom(Atom::known("my_worker")),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+
+        let modules = parse_loaded_modules(reply).unwrap();
+
+        assert_eq!(
+            modules.iter().map(Atom::as_str).collect::<Vec<_>>(),
+            ["kernel", "my_worker"]
+        );
+    }
+
+    #[test]
+    fn loaded_modules_rejects_improper_lists_and_non_atoms() {
+        let improper = Term::List {
+            elements: vec![Term::Atom(Atom::known("kernel"))],
+            tail: Box::new(Term::Atom(Atom::known("tail"))),
+        };
+        assert!(matches!(
+            parse_loaded_modules(improper),
+            Err(CoverClientError::UnexpectedReply {
+                context: "erlang:loaded/0",
+                ..
+            })
+        ));
+
+        let non_atom = Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::Nil),
+        };
+        assert!(matches!(
+            parse_loaded_modules(non_atom),
+            Err(CoverClientError::UnexpectedReply {
+                context: "erlang:loaded/0 atom",
+                ..
+            })
+        ));
     }
 
     #[test]
