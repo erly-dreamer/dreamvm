@@ -46,6 +46,13 @@ applies ordinary process-table, signal, send, timer, and distribution rules.
 Local deliveries use the same mailbox and wake paths as BEAM sends, including
 cross-scheduler delivery.
 
+Scheduler-installed hosts bind their existing provenance-bearing DREAM pid
+directly. They do not erase it to an Erlang value and reclassify it when an
+async drive task starts, because final VM teardown may terminalize the identity
+domain before that task is first polled. A host spawn that loses this race
+returns the ordinary closed-effect-lane error and ends without minting an
+identity or panicking.
+
 ETF is a source-erased protocol boundary. Conversion classifies pid, port, and
 reference values against the transmitter's VM throughout the complete nested
 term: an exact-current identity recovers local provenance, while stale and

@@ -1049,6 +1049,7 @@ name = "dreamvm-assembled"
 version = "0.0.0"
 dependencies = [
  "dreamvm-cli",
+ "dreamvm-native-code",
  "native-extension-native",
 ]
 
@@ -1402,6 +1403,7 @@ dependencies = [
  "dreamvm-jit-cranelift",
  "dreamvm-loader",
  "dreamvm-logging",
+ "dreamvm-native-code",
  "dreamvm-node",
  "dreamvm-process",
  "dreamvm-resources",

@@ -119,7 +119,7 @@ use dreamvm_etf::etf_to_dream_in_domain;
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{
     OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, VmIdentityDomain,
-    next_ref_counter, ref_counter_words, transfer_off_heap_term_to_vm,
+    VmIdentityError, next_ref_counter, ref_counter_words, transfer_off_heap_term_to_vm,
 };
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
@@ -299,15 +299,15 @@ impl DreamSubstrateTx {
     /// Most erly hosts let the substrate mint their pid and therefore record
     /// it during `spawn_local`. DREAM's supervisor bridge installs its Rust
     /// process directly in the scheduler first, so it supplies that existing
-    /// pid here. Outbound send and exit effects then carry the real sender.
+    /// provenance-bearing pid here without erasing and reclassifying it.
+    /// Outbound send and exit effects then carry the real sender.
     pub fn with_self_pid(
         tx: HostOpSender,
         pid_gen: Arc<PidGenerator>,
         atom_table: Arc<AtomTable>,
-        self_pid: Pid,
+        self_pid: DreamPid,
     ) -> Self {
         let substrate = Self::new(tx, pid_gen, atom_table);
-        let self_pid = substrate.import_source_erased_pid(self_pid);
         substrate.record_self_pid(&self_pid);
         substrate
     }
@@ -354,7 +354,7 @@ impl DreamSubstrateTx {
         query_tx: Sender<SubstrateQuery>,
         pid_gen: Arc<PidGenerator>,
         atom_table: Arc<AtomTable>,
-        self_pid: Pid,
+        self_pid: DreamPid,
     ) -> Self {
         let mut substrate = Self::with_self_pid(tx, pid_gen, atom_table, self_pid);
         substrate.query_tx = Some(query_tx);
@@ -441,6 +441,18 @@ impl DreamSubstrateTx {
         self.identity_domain.classify_ref(reference, None).expect(
             "a trusted source-erased substrate reference must satisfy DREAM identity bounds",
         )
+    }
+
+    fn mint_host_pid(&self) -> Result<DreamPid, SubstrateError> {
+        let number = self.pid_gen.next();
+        self.identity_domain
+            .mint_pid(number.id, number.serial)
+            .map_err(|error| match error {
+                VmIdentityError::Terminal => SubstrateError::ChannelClosed,
+                other => {
+                    panic!("the shared pid generator produced an invalid host pid: {other}")
+                }
+            })
     }
 
     /// Queue a [`HostOp`] for the scheduler drain, mapping a closed channel to
@@ -687,11 +699,7 @@ impl NodeSubstrate for DreamSubstrateTx {
     fn spawn_local(&mut self, _options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error> {
         // The substrate mints the identity; the host runtime owns process-slot
         // allocation and mailbox wiring. The pid is node-valid immediately.
-        let number = self.pid_gen.next();
-        let pid = self
-            .identity_domain
-            .mint_pid(number.id, number.serial)
-            .expect("a live substrate mints a valid pid");
+        let pid = self.mint_host_pid()?;
         // The host's first spawn is its own self-pid; record it for the
         // HostOp::Send needs the native host's real distribution origin.
         self.record_self_pid(&pid);
@@ -703,11 +711,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         name: Atom,
         _options: SpawnOptions,
     ) -> Result<(Pid, Self::Mailbox), Self::Error> {
-        let number = self.pid_gen.next();
-        let pid = self
-            .identity_domain
-            .mint_pid(number.id, number.serial)
-            .expect("a live substrate mints a valid pid");
+        let pid = self.mint_host_pid()?;
         // The host's first spawn is its own self-pid; record it for the
         // HostOp::Send needs the native host's real distribution origin.
         self.record_self_pid(&pid);

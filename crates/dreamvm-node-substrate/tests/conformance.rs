@@ -94,7 +94,7 @@ impl DreamConformance {
             sched.host_op_sender(),
             sched.arc_pid_gen(),
             sched.arc_atom_table(),
-            host_pid.to_erly(),
+            host_pid,
         );
         Self {
             sched,

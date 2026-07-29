@@ -289,11 +289,14 @@ complete admitted definition graph for one exact module as a single
 object-plus-manifest product. `emit_static_module_artifact` is the production
 assembly seam: its caller supplies the complete persistent key, and one opaque
 error preserves planning, consumer, lowering, final-ELF, and manifest
-rejections without exposing private graph or backend types. The returned value
-keeps object bytes and manifest together and provides borrowing access or one
-consuming split for the assembly driver. `static_artifact_key` keeps the exact
-Cranelift version, schema versions, baseline target, and code-generation policy
-owned by this backend while accepting assembly-owned runtime provenance.
+rejections without exposing private graph or backend types. A valid exact
+module whose plan admits no native definitions returns no product and remains
+interpreter-only; the backend does not fabricate an empty object or manifest.
+A returned value keeps object bytes and manifest together and provides
+borrowing access or one consuming split for the assembly driver.
+`static_artifact_key` keeps the exact Cranelift version, schema versions,
+baseline target, and code-generation policy owned by this backend while
+accepting assembly-owned runtime provenance.
 
 Portable literals and select-case vectors are embedded as canonical object
 data, as are pointer-free operand vectors. The current bit-syntax command

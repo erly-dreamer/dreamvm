@@ -448,7 +448,7 @@ async fn drive(
         host_op_tx.clone(),
         Arc::clone(&pid_gen),
         Arc::clone(&atom_table),
-        supervisor_pid.to_erly(),
+        supervisor_pid.clone(),
     );
     let mut state = NetKernelState::new();
 
@@ -608,12 +608,8 @@ fn spawn_connect_reply(
                 () = lifecycle.cancelled() => false,
                 result = orx => result.unwrap_or(false),
             };
-            let mut tx = DreamSubstrateTx::with_self_pid(
-                host_op_tx,
-                pid_gen,
-                atom_table,
-                supervisor_pid.to_erly(),
-            );
+            let mut tx =
+                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, atom_table, supervisor_pid);
             let reply = DreamTerm::atom(Atom::known(if connected { "true" } else { "false" }));
             let _ = tx.reply_term(reply_to, reply);
         },

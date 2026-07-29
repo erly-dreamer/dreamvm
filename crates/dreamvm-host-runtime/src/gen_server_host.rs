@@ -192,7 +192,7 @@ mod bridge_accounting_tests {
             host_op_tx,
             Arc::new(PidGenerator::new()),
             Arc::new(AtomTable::new(64)),
-            pid.to_erly(),
+            pid.clone(),
         );
         let mut timer = ReceiveTimeout::new();
 
@@ -1535,7 +1535,7 @@ async fn drive<D: HostedDriver>(
         host_op_tx,
         Arc::clone(&pid_gen),
         Arc::clone(&atom_table),
-        pid.to_erly(),
+        pid.clone(),
     );
     let mut timer = ReceiveTimeout::new();
 
@@ -1645,7 +1645,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
         host_op_tx,
         Arc::clone(&pid_gen),
         Arc::clone(&atom_table),
-        pid.to_erly(),
+        pid.clone(),
     );
     let mut timer = ReceiveTimeout::new();
 

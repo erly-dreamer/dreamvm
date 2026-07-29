@@ -14,7 +14,9 @@ use std::sync::mpsc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{OffHeapTerm, ReprView, Term as DreamTerm};
+use dreamvm_term::{
+    OffHeapTerm, ReprView, Term as DreamTerm, VmIdentityDomain, VmIdentityRuntimeOwner,
+};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
@@ -795,6 +797,30 @@ fn closed_channel_surfaces_channel_closed_error() {
         .send(SendTarget::LocalPid(test_pid(1)), EtfTerm::Nil)
         .expect_err("a closed channel must fail loud, not silently drop");
     assert!(matches!(err, SubstrateError::ChannelClosed));
+}
+
+#[test]
+fn delayed_host_start_preserves_its_pid_and_rejects_spawn_after_shutdown() {
+    let identity_domain = VmIdentityDomain::new();
+    let owner = VmIdentityRuntimeOwner::new(identity_domain.clone());
+    let supervisor_pid = identity_domain
+        .mint_pid(1, 0)
+        .expect("active domain mints the resident supervisor pid");
+    let (tx, _rx) = mpsc::channel();
+    let host_op_tx = HostOpSender::without_wake_in_domain(tx, identity_domain.clone());
+
+    drop(owner);
+    let mut substrate = DreamSubstrateTx::with_self_pid(
+        host_op_tx,
+        Arc::new(PidGenerator::new()),
+        Arc::new(AtomTable::new(16)),
+        supervisor_pid,
+    );
+    let error = substrate
+        .spawn_local(SpawnOptions::default())
+        .expect_err("a delayed host task cannot mint a pid after VM shutdown");
+
+    assert!(matches!(error, SubstrateError::ChannelClosed));
 }
 
 // ---------------------------------------------------------------------------

@@ -531,11 +531,13 @@ canonical application ZIPs it just produced and emits one exact static object
 and canonical manifest per BEAM module into `.dreamvm/aot`. The persistent key
 records the pinned OTP release, carried runtime archives, generated CLI
 features, helper catalog, and exact BIF table used during lowering. Emission is
-transactional: every module must parse, lower, emit, and validate before the
-generated artifact directory replaces the previous complete set. The
-provenance inventory consumes the native-code crate's manifest-derived static
-registration plan, so this crate does not infer catalog membership or linker
-symbols. A canonical link plan passes each exact object directly to the
+transactional: every module must parse and lower, while modules with admitted
+native definitions must emit and validate before the generated artifact
+directory replaces the previous complete set. A module with no admitted
+definitions remains interpreter-only and does not fabricate an empty artifact.
+The provenance inventory consumes the native-code crate's manifest-derived
+static registration plan, so this crate does not infer catalog membership or
+linker symbols. A canonical link plan passes each exact object directly to the
 baseline linker and roots the native-code-owned catalog symbol plus every
 planned entry under section garbage collection. Generated Rust constructs the
 inert descriptors from the same projection and embeds canonical provenance

@@ -2004,7 +2004,7 @@ fn materialize_static_application_artifacts(
                         archive_path.display()
                     ))
                 })?;
-                let product =
+                let Some(product) =
                     dreamvm_jit_cranelift::emit_static_module_artifact(&module, &key, &bif_table)
                         .map_err(|error| {
                         BuildError::AotArtifact(format!(
@@ -2012,7 +2012,10 @@ fn materialize_static_application_artifacts(
                             module_name,
                             archive_path.display()
                         ))
-                    })?;
+                    })?
+                else {
+                    continue;
+                };
                 let (object, manifest) = product.into_parts();
                 manifest.validate_object(&object).map_err(|error| {
                     BuildError::AotArtifact(format!(
@@ -4487,12 +4490,16 @@ mod tests {
              }\n",
         )
         .unwrap();
-        std::fs::copy(
-            workspace_root.join("Cargo.lock"),
-            generated.join("Cargo.lock"),
-        )
-        .unwrap();
-
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&generated)
+            .output()
+            .expect("probe lockfile generation starts");
+        assert!(
+            lock.status.success(),
+            "probe lockfile generation failed:\n{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
         let executable =
             run_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true).expect("probe links");
         let executable_bytes = std::fs::read(&executable).unwrap();

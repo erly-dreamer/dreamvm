@@ -257,7 +257,7 @@ async fn drive(
         host_op_tx,
         pid_gen,
         Arc::clone(&atom_table),
-        supervisor_pid.to_erly(),
+        supervisor_pid.clone(),
     );
 
     // with_substrate mints an erly-side host pid and queues its own

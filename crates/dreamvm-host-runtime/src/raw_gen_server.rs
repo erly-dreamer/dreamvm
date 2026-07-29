@@ -520,7 +520,7 @@ impl ReplyTo {
             self.host_op_tx,
             self.pid_gen,
             self.atom_table,
-            self.service_pid.to_erly(),
+            self.service_pid,
         );
         match tx.reply_term(self.inner, value) {
             Ok(()) => Ok(()),

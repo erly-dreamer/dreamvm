@@ -1270,7 +1270,7 @@ async fn drive(
         host_op_tx,
         Arc::clone(&pid_gen),
         Arc::clone(&atom_table),
-        supervisor_pid.to_erly(),
+        supervisor_pid.clone(),
     );
     let mut sup = SupervisorHost::<HostMailbox>::with_pid(
         supervisor_pid.to_erly(),

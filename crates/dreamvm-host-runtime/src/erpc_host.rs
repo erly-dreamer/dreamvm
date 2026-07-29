@@ -293,7 +293,7 @@ async fn drive(
         host_op_tx,
         pid_gen,
         Arc::clone(&atom_table),
-        supervisor_pid.to_erly(),
+        supervisor_pid.clone(),
     );
     let mut tick = tokio::time::interval(RESULT_DRAIN_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

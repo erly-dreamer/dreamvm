@@ -498,7 +498,7 @@ impl TypedReplySink {
             self.host_op_tx,
             self.pid_gen,
             self.atom_table,
-            self.service_pid.to_erly(),
+            self.service_pid,
         );
         let _ = tx.reply_term(self.reply_to, reply);
     }

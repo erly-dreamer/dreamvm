@@ -3310,7 +3310,9 @@ fn emit_artifact_module_product_with_key(
 /// caller owns construction of the complete [`PersistentArtifactKey`]; the
 /// emitter verifies that key against the lowered module's raw BEAM identity,
 /// plans the complete admitted definition graph, rejects incompatible imports,
-/// and derives both returned halves from final ELF inspection.
+/// and derives both returned halves from final ELF inspection. A valid module
+/// with no admitted native definitions returns `Ok(None)` and remains
+/// interpreter-only; no empty object or manifest is fabricated.
 ///
 /// The product is not executable by itself. Static linking, descriptor
 /// retention, runtime materialization, registration, and generation binding
@@ -3325,14 +3327,18 @@ pub fn emit_static_module_artifact(
     module: &DreamModule,
     key: &PersistentArtifactKey,
     bif_table: &BifTable,
-) -> Result<StaticModuleArtifact, StaticArtifactEmissionError> {
+) -> Result<Option<StaticModuleArtifact>, StaticArtifactEmissionError> {
     let graph = ArtifactModulePlan::new(module, key, bif_table)
         .map_err(StaticArtifactEmissionErrorInner::from)?;
+    if graph.definitions.is_empty() {
+        return Ok(None);
+    }
     let plan =
         ArtifactConsumerPlan::from_plan(&graph).map_err(StaticArtifactEmissionErrorInner::from)?;
     emit_artifact_module_product(&plan, module, bif_table)
         .map_err(StaticArtifactEmissionErrorInner::from)
         .map_err(StaticArtifactEmissionError::from)
+        .map(Some)
 }
 
 /// Construct the exact persistent key accepted by the static Cranelift
@@ -18095,9 +18101,11 @@ mod tests {
         );
 
         let first = emit_static_module_artifact(&module, &key, &bif_table)
-            .expect("production static emission");
+            .expect("production static emission")
+            .expect("bit-syntax fixture has admitted definitions");
         let second = emit_static_module_artifact(&module, &key, &bif_table)
-            .expect("repeated production static emission");
+            .expect("repeated production static emission")
+            .expect("bit-syntax fixture has admitted definitions");
         assert_eq!(first, second);
         first
             .manifest()
