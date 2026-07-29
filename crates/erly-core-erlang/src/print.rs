@@ -6,6 +6,8 @@
 //! serialiser; textual byte-for-byte identity with `core_pp` output is
 //! not guaranteed across OTP versions.
 
+use std::fmt::Write as _;
+
 use erly_etf::Term;
 
 use crate::types::{
@@ -476,7 +478,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
             // The key property: the output must be parseable as a Core Erlang float.
             let v = f.value();
             // Use Erlang-style float_to_list: ~17 significant digits.
-            out.push_str(&format!("{v:.17e}"));
+            write!(out, "{v:.17e}").expect("String writes are infallible");
         }
         Term::Atom(a) => push_atom_name(out, a.as_str()),
         Term::List { elements, tail } => {
@@ -1115,7 +1117,7 @@ pub(crate) fn push_atom_name(out: &mut String, name: &str) {
                         || ((other as u32) > 0x7E && (other as u32) < 0xA0) =>
                 {
                     let n = other as u32;
-                    out.push_str(&format!("\\{n:03o}"));
+                    write!(out, "\\{n:03o}").expect("String writes are infallible");
                 }
                 other => out.push(other),
             }
@@ -1178,12 +1180,18 @@ fn atom_display_len(name: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_etf::{BitBinary, Term};
+    use erly_etf::{BitBinary, EtfFloat, Term};
 
     fn render_literal(term: &Term) -> String {
         let mut out = String::new();
         format_term_as_literal(term, &mut out, Ctxt::new());
         out
+    }
+
+    #[test]
+    fn float_literal_keeps_scientific_rendering() {
+        let value = EtfFloat::try_from(123.45).expect("finite float");
+        assert_eq!(render_literal(&Term::Float(value)), "1.23450000000000003e2");
     }
 
     #[test]
