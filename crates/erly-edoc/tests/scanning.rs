@@ -343,6 +343,15 @@ fn empty_double_percent_line_in_body_contributes_two_spaces() {
     assert_eq!(tag.body, "first\n  \n   third");
 }
 
+#[test]
+fn continuation_preserves_more_percent_spaces_than_one_chunk() {
+    let percents = "%".repeat(96);
+    let src = format!("%% @doc first\n{percents}continued\n");
+    let sections = extract_docs(&src);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.body, format!("first\n{}continued", " ".repeat(96)));
+}
+
 // ---------------------------------------------------------------------------
 // probe() -- ADR 0018 format-detection entry point
 // ---------------------------------------------------------------------------

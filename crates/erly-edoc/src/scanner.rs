@@ -40,9 +40,8 @@
 //!    text.
 //! 2. A line beginning with `TODO:` per line 210. Distinct from the
 //!    `@`+LETTER mechanism; the block-start counterpart at line 142
-//!    behaves the same. erly synthesises an `@` prefix upstream of
-//!    `parse_continuation_tag_marker` (see `extract_docs` near the
-//!    `TODO:` check) so a single parser handles both shapes.
+//!    behaves the same. erly recognizes this shorthand directly and
+//!    preserves the body text following the colon.
 //!
 //! The catch-all preserves the original (percent-removed) line's leading
 //! whitespace, where each leading `%` was converted to a space by
@@ -95,16 +94,6 @@ pub fn extract_docs(source: &str) -> DocSections {
 
             // Per `edoc_tags:scan_lines/4` line 142 and `scan_tag_lines/7` line
             // 210, a line whose (whitespace-skipped) content starts with `TODO:`
-            // is treated as equivalent to `@TODO`. Synthesise the `@` prefix so
-            // the same parser handles both shapes.
-            let tag_input_owned;
-            let tag_input = if after_prefix.starts_with("TODO:") {
-                tag_input_owned = format!("@{after_prefix}");
-                tag_input_owned.as_str()
-            } else {
-                after_prefix
-            };
-
             // OTP has two distinct scanning contexts with different rules for
             // what opens a new tag:
             //
@@ -116,9 +105,15 @@ pub fn extract_docs(source: &str) -> DocSections {
             //   on `@`+LETTER (a-z/A-Z/Latin1) or a `TODO:` line. There is no
             //   `_` arm and no digit arm; `@_foo`, `@9x`, bare `@`, and `@@`
             //   all fall through to the catch-all and become body text.
-            let opens_new_tag = match current_tag_idx {
-                None => parse_tag_marker(tag_input),
-                Some(_) => parse_continuation_tag_marker(tag_input),
+            // Bare `TODO:` is accepted in both contexts. The colon is the
+            // separator, so the borrowed remainder is the body verbatim.
+            let opens_new_tag = if let Some(body_start) = after_prefix.strip_prefix("TODO:") {
+                Some((TagName::Todo, body_start))
+            } else {
+                match current_tag_idx {
+                    None => parse_tag_marker(after_prefix),
+                    Some(_) => parse_continuation_tag_marker(after_prefix),
+                }
             };
 
             if let Some((tag_name, body_start)) = opens_new_tag {
@@ -144,13 +139,14 @@ pub fn extract_docs(source: &str) -> DocSections {
                         // leading `%` became a space, so reconstruct
                         // `(" " * percent_count) ++ after_percents`. An empty
                         // `%%` line thus contributes "  " (two spaces).
-                        if !tags[idx].body.is_empty() {
-                            tags[idx].body.push('\n');
+                        let body = &mut tags[idx].body;
+                        let newline_len = usize::from(!body.is_empty());
+                        body.reserve(newline_len + percent_count + after_percents.len());
+                        if newline_len != 0 {
+                            body.push('\n');
                         }
-                        for _ in 0..percent_count {
-                            tags[idx].body.push(' ');
-                        }
-                        tags[idx].body.push_str(after_percents);
+                        push_spaces(body, percent_count);
+                        body.push_str(after_percents);
                     }
                     None => {
                         // Pre-tag leading body. OTP's `scan_lines` has no
@@ -196,6 +192,15 @@ pub fn extract_docs(source: &str) -> DocSections {
     }
 
     DocSections { sections }
+}
+
+fn push_spaces(out: &mut String, mut count: usize) {
+    const SPACES: &str = "                                ";
+    while count >= SPACES.len() {
+        out.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    out.push_str(&SPACES[..count]);
 }
 
 /// Commit an accumulated block into `sections` if it contains at least one tag.

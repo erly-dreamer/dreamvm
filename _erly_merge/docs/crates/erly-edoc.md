@@ -318,7 +318,9 @@ text from the user's own toolchain. No DoS hardening.
   lines (a heavy stdlib module).
 - **Budget.** Under 500 microseconds per `extract_docs`
   call on a typical ~500-line source. Linear in source
-  size; no quadratic behavior.
+  size; no quadratic behavior. Bare `TODO:` markers are
+  parsed from borrowed slices, and reconstructed comment-prefix
+  whitespace is appended in pre-reserved chunks.
 - **Benchmarks.** Deferred per ADR 0015. Trigger is a
   workload that scans hundreds of source files per
   second.
