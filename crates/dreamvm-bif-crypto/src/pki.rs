@@ -2542,9 +2542,9 @@ fn otp_spki_deep_term(spki_der: &[u8]) -> Option<Term> {
 /// it is a bare OID and OTP renders it as `{namedCurve, OidTuple}`. Probed
 /// against OTP 29.0.1: `der_decode('EcpkParameters', <<6,8,42,...>>) ->
 /// {namedCurve, {1,2,840,10045,3,1,7}}`. Explicit (`specifiedCurve`) parameters
-/// are an exotic ASN.1 SEQUENCE form with no v0.6 consumer; they raise honest
-/// `badarg` here rather than fabricate a record (OTP would decode them to a
-/// large `#'ECParameters'{}` tuple). OTP source: `lib/public_key/asn1/
+/// are an unsupported ASN.1 SEQUENCE form and raise `badarg` rather than
+/// fabricating a record. OTP decodes them to a large `#'ECParameters'{}` tuple.
+/// OTP source: `lib/public_key/asn1/
 /// ECPrivateKey.asn1` (`ECParameters`), `pubkey_cert_records:namedCurves/1`.
 fn decode_ecpk_parameters(der: &[u8]) -> Result<Term, Exception> {
     let bad = || Exception::error(Term::atom(atom_badarg().clone()));
@@ -2556,8 +2556,8 @@ fn decode_ecpk_parameters(der: &[u8]) -> Result<Term, Exception> {
             oid_bytes_to_term(oid),
         ]));
     }
-    // Explicit/specified params (SEQUENCE) and implicitCA (NULL) are exotic;
-    // no v0.6 consumer decodes them. Fail loud rather than guess a shape.
+    // Explicit/specified params (SEQUENCE) and implicitCA (NULL) remain
+    // unsupported. Reject them rather than inventing an OTP record shape.
     Err(bad())
 }
 
