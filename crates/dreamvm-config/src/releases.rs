@@ -160,6 +160,15 @@ pub enum ReleasesError {
         /// Human-readable description of the structural mismatch.
         detail: String,
     },
+    /// An application name cannot be represented as an Erlang atom.
+    #[error("invalid application name {name:?} in RELEASES entry: {source}")]
+    InvalidApplicationName {
+        /// The invalid application name.
+        name: String,
+        /// The atom construction error.
+        #[source]
+        source: erly_symbols::AtomError,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -206,14 +215,15 @@ impl Releases {
     ///
     /// # Errors
     ///
-    /// Returns [`ReleasesError::Io`] if the file cannot be written (permission
-    /// denied, disk full, etc.).
+    /// Returns [`ReleasesError::InvalidApplicationName`] if an application
+    /// name cannot be represented as an Erlang atom, or [`ReleasesError::Io`]
+    /// if the file cannot be written (permission denied, disk full, etc.).
     ///
     /// OTP's `do_write_release/3` writes via
     /// `io:format(Fd, "%% ~s~n~tp.~n", [utf8, Releases])`.
     pub fn write(root: &Path, entries: &[ReleaseEntry]) -> Result<(), ReleasesError> {
         let path = releases_path(root);
-        let term = build_term(entries);
+        let term = build_term(entries)?;
         let body = format!("%% coding: utf-8\n{}.\n", erly_erl_term::print_term(&term));
         std::fs::write(&path, body.as_bytes()).map_err(|source| ReleasesError::Io { path, source })
     }
@@ -403,46 +413,65 @@ fn charlist_to_string(elements: &[Term]) -> Option<String> {
 ///
 /// Produces `[{release, Name, Vsn, ErtsVsn, Libs, Status} | ...]` as a
 /// `Term::List` that `erly_erl_term::print_term` can serialise.
-fn build_term(entries: &[ReleaseEntry]) -> Term {
+fn build_term(entries: &[ReleaseEntry]) -> Result<Term, ReleasesError> {
     if entries.is_empty() {
-        return Term::Nil;
+        return Ok(Term::Nil);
     }
 
-    let elems: Vec<Term> = entries.iter().map(entry_to_term).collect();
-    Term::List {
+    let elems = entries
+        .iter()
+        .map(entry_to_term)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Term::List {
         elements: elems,
         tail: Box::new(Term::Nil),
-    }
+    })
 }
 
-fn entry_to_term(entry: &ReleaseEntry) -> Term {
+fn entry_to_term(entry: &ReleaseEntry) -> Result<Term, ReleasesError> {
     let release_atom = atom("release");
     let name = string_to_charlist(&entry.name);
     let vsn = string_to_charlist(&entry.vsn);
     let erts_vsn = string_to_charlist(&entry.erts_vsn);
-    let libs = apps_to_term(&entry.apps);
+    let libs = apps_to_term(&entry.apps)?;
     let status = atom(entry.status.as_str());
 
-    Term::Tuple(vec![release_atom, name, vsn, erts_vsn, libs, status])
+    Ok(Term::Tuple(vec![
+        release_atom,
+        name,
+        vsn,
+        erts_vsn,
+        libs,
+        status,
+    ]))
 }
 
-fn apps_to_term(apps: &[AppEntry]) -> Term {
+fn apps_to_term(apps: &[AppEntry]) -> Result<Term, ReleasesError> {
     if apps.is_empty() {
-        return Term::Nil;
+        return Ok(Term::Nil);
     }
-    let elems: Vec<Term> = apps.iter().map(app_to_term).collect();
-    Term::List {
+    let elems = apps
+        .iter()
+        .map(app_to_term)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Term::List {
         elements: elems,
         tail: Box::new(Term::Nil),
-    }
+    })
 }
 
-fn app_to_term(app: &AppEntry) -> Term {
-    Term::Tuple(vec![
-        string_to_charlist(&app.name),
+fn app_to_term(app: &AppEntry) -> Result<Term, ReleasesError> {
+    let name = erly_symbols::Atom::from_utf8(app.name.as_bytes()).map_err(|source| {
+        ReleasesError::InvalidApplicationName {
+            name: app.name.clone(),
+            source,
+        }
+    })?;
+    Ok(Term::Tuple(vec![
+        Term::Atom(name),
         string_to_charlist(&app.vsn),
         string_to_charlist(&app.lib_dir),
-    ])
+    ]))
 }
 
 /// Construct an `Atom` term from a known-valid ASCII string.
@@ -590,6 +619,65 @@ permanent}].\n";
         );
         let trimmed = raw.trim_end();
         assert!(trimmed.ends_with('.'), "file must end with a full stop");
+    }
+
+    #[test]
+    fn write_encodes_application_names_as_atoms() {
+        let dir = tempfile::tempdir().unwrap();
+        let releases_dir = dir.path().join("releases");
+        std::fs::create_dir_all(&releases_dir).unwrap();
+
+        let entries = vec![ReleaseEntry {
+            name: "acme".to_owned(),
+            vsn: "0.1.0".to_owned(),
+            erts_vsn: "13.0".to_owned(),
+            apps: vec![AppEntry {
+                name: "kernel".to_owned(),
+                vsn: "9.0".to_owned(),
+                lib_dir: "lib/kernel-9.0".to_owned(),
+            }],
+            status: ReleaseStatus::Unpacked,
+        }];
+
+        Releases::write(dir.path(), &entries).unwrap();
+        let raw = std::fs::read_to_string(releases_dir.join("RELEASES")).unwrap();
+        assert!(
+            raw.contains("{kernel,\"9.0\",\"lib/kernel-9.0\"}"),
+            "application name must retain OTP's atom representation: {raw}"
+        );
+    }
+
+    #[test]
+    fn write_rejects_application_names_that_exceed_the_atom_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let releases_dir = dir.path().join("releases");
+        std::fs::create_dir_all(&releases_dir).unwrap();
+
+        let name = "a".repeat(256);
+        let entries = vec![ReleaseEntry {
+            name: "acme".to_owned(),
+            vsn: "0.1.0".to_owned(),
+            erts_vsn: "13.0".to_owned(),
+            apps: vec![AppEntry {
+                name: name.clone(),
+                vsn: "1".to_owned(),
+                lib_dir: "lib/invalid-1".to_owned(),
+            }],
+            status: ReleaseStatus::Unpacked,
+        }];
+
+        let error = Releases::write(dir.path(), &entries).unwrap_err();
+        assert!(matches!(
+            error,
+            ReleasesError::InvalidApplicationName {
+                name: invalid_name,
+                source: erly_symbols::AtomError::TooLong,
+            } if invalid_name == name
+        ));
+        assert!(
+            !releases_dir.join("RELEASES").exists(),
+            "invalid entries must be rejected before writing"
+        );
     }
 
     // -----------------------------------------------------------------------
