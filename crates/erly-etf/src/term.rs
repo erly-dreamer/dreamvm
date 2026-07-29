@@ -60,7 +60,10 @@ pub enum Term {
     /// rejects duplicate keys at decode; so do we.
     Map(Vec<(Term, Term)>),
     /// `RECORD_EXT` (67). OTP 29 native record instance.
-    NativeRecord(NativeRecord),
+    ///
+    /// Use [`Term::native_record`] to construct this variant without exposing
+    /// its boxed storage.
+    NativeRecord(Box<NativeRecord>),
     /// `NEW_PID_EXT` (88). Legacy `PID_EXT` (103) widens into this
     /// variant.
     Pid(Pid),
@@ -73,7 +76,28 @@ pub enum Term {
     Export(Export),
     /// `NEW_FUN_EXT` (112). A compiled-fun reference with free
     /// variables.
-    NewFun(NewFun),
+    ///
+    /// Use [`Term::new_fun`] to construct this variant without exposing its
+    /// boxed storage.
+    NewFun(Box<NewFun>),
+}
+
+impl Term {
+    /// Construct a native-record term from its wire-level fields.
+    ///
+    /// This is the ergonomic construction path for [`Term::NativeRecord`];
+    /// callers do not need to manage the variant's compact boxed storage.
+    pub fn native_record(record: NativeRecord) -> Self {
+        Self::NativeRecord(Box::new(record))
+    }
+
+    /// Construct a compiled-fun term from its wire-level fields.
+    ///
+    /// This is the ergonomic construction path for [`Term::NewFun`]; callers
+    /// do not need to manage the variant's compact boxed storage.
+    pub fn new_fun(fun: NewFun) -> Self {
+        Self::NewFun(Box::new(fun))
+    }
 }
 
 impl fmt::Debug for Term {
@@ -688,7 +712,7 @@ impl<'a> CloneFrame<'a> {
             }
             Self::NativeRecord { source, output, .. } => {
                 debug_assert_eq!(output.len(), source.fields.len());
-                Term::NativeRecord(NativeRecord {
+                Term::native_record(NativeRecord {
                     module: source.module.clone(),
                     name: source.name.clone(),
                     is_exported: source.is_exported,
@@ -697,7 +721,7 @@ impl<'a> CloneFrame<'a> {
             }
             Self::NewFun { source, output, .. } => {
                 debug_assert_eq!(output.len(), source.free_vars.len());
-                Term::NewFun(NewFun {
+                Term::new_fun(NewFun {
                     size: source.size,
                     arity: source.arity,
                     uniq: source.uniq,

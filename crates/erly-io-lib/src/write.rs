@@ -1020,7 +1020,7 @@ mod tests {
     }
 
     fn local_new_fun(module: &str, old_index: i32, old_uniq: i32) -> Term {
-        Term::NewFun(NewFun {
+        Term::new_fun(NewFun {
             size: 0,
             arity: 1,
             uniq: [0u8; 16],

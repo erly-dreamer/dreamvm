@@ -1,6 +1,6 @@
 // Criterion benchmarks for erly-etf encode and decode.
 //
-// Four encode workloads and three decode workloads per the scope doc:
+// Four encode workloads and four decode workloads per the scope doc:
 //
 //   leaf   -- A single SmallInteger. Guards the direct encode path against
 //             continuation-machinery overhead.
@@ -13,6 +13,9 @@
 //
 //   1mb    -- The small term replicated until the encoded payload reaches ~1 MB.
 //             Tests throughput ceiling.
+//
+//   64kb string -- A maximum-size STRING_EXT. Guards the memory-layout-sensitive
+//                  byte-list decode path.
 //
 // Each workload benchmarks both encode and decode.
 //
@@ -99,6 +102,16 @@ fn large_encoded_payload() -> Vec<u8> {
     encode_with_prefix(&big_list)
 }
 
+fn maximum_string_ext_payload() -> Vec<u8> {
+    let encoded_len = 1 + 1 + 2 + u16::MAX as usize;
+    let mut encoded = Vec::with_capacity(encoded_len);
+    encoded.push(131);
+    encoded.push(107);
+    encoded.extend_from_slice(&u16::MAX.to_be_bytes());
+    encoded.resize(encoded_len, b'x');
+    encoded
+}
+
 fn large_term() -> Term {
     let unit = encode_with_prefix(&small_term());
     let copies = (1_000_000 / unit.len()).max(1);
@@ -153,6 +166,7 @@ fn bench_decode(c: &mut Criterion) {
     let small_bytes = encode_with_prefix(&small_term());
     let medium_bytes = encode_with_prefix(&medium_term());
     let large_bytes = large_encoded_payload();
+    let string_ext_bytes = maximum_string_ext_payload();
 
     let mut group = c.benchmark_group("decode");
 
@@ -169,6 +183,11 @@ fn bench_decode(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(large_bytes.len() as u64));
     group.bench_function(BenchmarkId::new("1mb", "list_of_ok_42"), |b| {
         b.iter(|| decode_with_prefix(criterion::black_box(&large_bytes)));
+    });
+
+    group.throughput(Throughput::Bytes(string_ext_bytes.len() as u64));
+    group.bench_function(BenchmarkId::new("64kb", "string_ext"), |b| {
+        b.iter(|| decode_with_prefix(criterion::black_box(&string_ext_bytes)));
     });
 
     group.finish();

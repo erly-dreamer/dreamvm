@@ -20,13 +20,13 @@ fn wrap_deep(mut term: Term, depth: usize) -> Term {
                 tail: Box::new(term),
             },
             2 => Term::Map(vec![(Term::Atom(atom("key")), term)]),
-            3 => Term::NativeRecord(NativeRecord {
+            3 => Term::native_record(NativeRecord {
                 module: atom("deep_module"),
                 name: atom("deep_record"),
                 is_exported: true,
                 fields: vec![(atom("value"), term)],
             }),
-            _ => Term::NewFun(NewFun {
+            _ => Term::new_fun(NewFun {
                 size: 73,
                 arity: 1,
                 uniq: [level as u8; 16],
@@ -79,7 +79,7 @@ fn deep_term_clone_equality_and_hash_are_safe_on_a_128_kib_stack() {
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn term_layout_remains_stable() {
-    assert_eq!(std::mem::size_of::<Term>(), 112);
+    assert_eq!(std::mem::size_of::<Term>(), 56);
     assert_eq!(std::mem::align_of::<Term>(), 8);
 }
 
@@ -132,7 +132,7 @@ fn iterative_debug_preserves_compact_derived_output_for_every_variant() {
             ),
         ),
         (
-            Term::NativeRecord(NativeRecord {
+            Term::native_record(NativeRecord {
                 module: atom("sample_module"),
                 name: atom("sample_record"),
                 is_exported: true,
@@ -181,7 +181,7 @@ fn iterative_debug_preserves_compact_derived_output_for_every_variant() {
             ),
         ),
         (
-            Term::NewFun(NewFun {
+            Term::new_fun(NewFun {
                 size: 18,
                 arity: 1,
                 uniq: [19; 16],
@@ -216,13 +216,13 @@ fn alternate_debug_is_deliberately_compact() {
 
 #[test]
 fn iterative_debug_closes_empty_compounds() {
-    let empty_record = Term::NativeRecord(NativeRecord {
+    let empty_record = Term::native_record(NativeRecord {
         module: atom("m"),
         name: atom("r"),
         is_exported: false,
         fields: vec![],
     });
-    let empty_fun = Term::NewFun(NewFun {
+    let empty_fun = Term::new_fun(NewFun {
         size: 0,
         arity: 0,
         uniq: [0; 16],
@@ -428,7 +428,7 @@ fn iterative_hash_matches_the_previous_derived_field_order() {
             (Term::Atom(atom("map_key")), Term::Integer(12)),
             (Term::Atom(atom("map_key_2")), Term::Integer(13)),
         ]),
-        Term::NativeRecord(NativeRecord {
+        Term::native_record(NativeRecord {
             module: atom("sample_module"),
             name: atom("sample_record"),
             is_exported: true,
@@ -445,7 +445,7 @@ fn iterative_hash_matches_the_previous_derived_field_order() {
             function: atom("sample_function"),
             arity: 2,
         }),
-        Term::NewFun(NewFun {
+        Term::new_fun(NewFun {
             size: 18,
             arity: 1,
             uniq: [19; 16],

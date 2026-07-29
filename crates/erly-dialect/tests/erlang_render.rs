@@ -544,7 +544,7 @@ fn erlang_term_new_fun_uses_old_index_and_old_uniq() {
         free_vars: vec![],
     };
     assert_eq!(
-        erl().term(&Term::NewFun(nf)).to_string(),
+        erl().term(&Term::new_fun(nf)).to_string(),
         "#Fun<Elixir.Foo.3.7>"
     );
 }
@@ -567,7 +567,7 @@ fn erlang_term_new_fun_module_atom_is_not_quoted() {
         pid,
         free_vars: vec![],
     };
-    let rendered = erl().term(&Term::NewFun(nf)).to_string();
+    let rendered = erl().term(&Term::new_fun(nf)).to_string();
     assert!(
         !rendered.contains('\''),
         "module atom must not be quoted; got: {rendered}"
@@ -626,7 +626,7 @@ fn erlang_term_native_record_exported() {
         ],
     };
     assert_eq!(
-        erl().term(&Term::NativeRecord(nr)).to_string(),
+        erl().term(&Term::native_record(nr)).to_string(),
         "records:create(user_mod, point, [{x, 1}, {y, 2}], #{is_exported => true})"
     );
 }
@@ -640,7 +640,7 @@ fn erlang_term_native_record_not_exported() {
         fields: vec![(Atom::known("x"), Term::Atom(Atom::known("undefined")))],
     };
     assert_eq!(
-        erl().term(&Term::NativeRecord(nr)).to_string(),
+        erl().term(&Term::native_record(nr)).to_string(),
         "records:create(user_mod, point, [{x, undefined}], #{is_exported => false})"
     );
 }

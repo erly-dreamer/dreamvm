@@ -16,7 +16,7 @@ fn raw(term: &Term) -> Vec<u8> {
 }
 
 fn new_fun(free_vars: Vec<Term>) -> Term {
-    Term::NewFun(NewFun {
+    Term::new_fun(NewFun {
         size: 0,
         arity: 1,
         uniq: [0; 16],
@@ -38,7 +38,7 @@ fn wrap_mixed(mut term: Term, depth: usize) -> Term {
                 tail: Box::new(term),
             },
             2 => Term::Map(vec![(Term::Atom(atom("key")), term)]),
-            3 => Term::NativeRecord(NativeRecord {
+            3 => Term::native_record(NativeRecord {
                 module: atom("deep_module"),
                 name: atom("deep_record"),
                 is_exported: true,
@@ -99,7 +99,7 @@ fn shallow_compound_bytes_preserve_wire_order_and_list_selection() {
         ]
     );
 
-    let record = Term::NativeRecord(NativeRecord {
+    let record = Term::native_record(NativeRecord {
         module: atom("m"),
         name: atom("r"),
         is_exported: true,

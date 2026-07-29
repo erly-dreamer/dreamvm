@@ -3443,7 +3443,7 @@ fn native_record_payload_rejected_without_dflag_native_records() {
     let msg = DistMessage::SendSender {
         from,
         to,
-        message: Term::NativeRecord(NativeRecord {
+        message: Term::native_record(NativeRecord {
             module: Atom::known("foo"),
             name: Atom::known("point"),
             is_exported: false,
@@ -3527,7 +3527,7 @@ fn deep_outbound_walkers_and_observer_fit_on_a_small_native_stack() {
                 .expect("observed deep send");
             assert_eq!(observer.0.load(Ordering::Relaxed), 1);
 
-            let record = Term::NativeRecord(NativeRecord {
+            let record = Term::native_record(NativeRecord {
                 module: Atom::known("deep_module"),
                 name: Atom::known("deep_record"),
                 is_exported: false,

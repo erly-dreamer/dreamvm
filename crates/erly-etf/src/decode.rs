@@ -681,7 +681,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
 
         if field_count == 0 {
-            return Ok(DecodeStep::Complete(Term::NativeRecord(NativeRecord {
+            return Ok(DecodeStep::Complete(Term::native_record(NativeRecord {
                 module,
                 name,
                 is_exported,
@@ -1030,7 +1030,7 @@ impl BuildFrame {
                     .expect("native-record frames retain one name per value");
                 fields.push((field_name, term));
                 if field_names.len() == 0 {
-                    Ok(FrameStep::Complete(Term::NativeRecord(NativeRecord {
+                    Ok(FrameStep::Complete(Term::native_record(NativeRecord {
                         module: module
                             .take()
                             .expect("a native-record frame retains its module"),
@@ -1059,7 +1059,7 @@ impl BuildFrame {
                     free_vars.push(term);
                     *remaining_free_vars -= 1;
                     if *remaining_free_vars == 0 {
-                        Ok(FrameStep::Complete(Term::NewFun(NewFun {
+                        Ok(FrameStep::Complete(Term::new_fun(NewFun {
                             size: *size,
                             arity: *arity,
                             uniq: *uniq,
@@ -1081,7 +1081,7 @@ impl BuildFrame {
                     };
                     *pid = Some(creator.clone());
                     if *remaining_free_vars == 0 {
-                        return Ok(FrameStep::Complete(Term::NewFun(NewFun {
+                        return Ok(FrameStep::Complete(Term::new_fun(NewFun {
                             size: *size,
                             arity: *arity,
                             uniq: *uniq,

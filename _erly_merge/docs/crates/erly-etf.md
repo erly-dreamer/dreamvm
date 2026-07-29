@@ -85,7 +85,10 @@ covering the OTP-29 tag set we need:
   `Term::NativeRecord` carries module atom, record-name atom,
   exported marker, and field name/value pairs in the wire order
   emitted by OTP. Decoder accepts only flags `0` and `1`; reserved
-  flag bits fail as `DecodeError::InvalidRecordFlags`.
+  flag bits fail as `DecodeError::InvalidRecordFlags`. Construct
+  values with `Term::native_record(NativeRecord { ... })`; the
+  helper keeps the variant's compact boxed storage out of calling
+  code.
 - **Identity terms.** `Term::Pid(erly_symbols::Pid)`,
   `Term::Port(erly_symbols::Port)`, `Term::Reference(erly_symbols::Ref)`.
   Decoder widens legacy encodings (`PID_EXT` 103, `NEW_PORT_EXT`
@@ -102,8 +105,10 @@ covering the OTP-29 tag set we need:
   Decode rejects `num_free > 255`, matching OTP's `MAX_ARG`
   validation before allocating the environment.
   `EXPORT_EXT` (113) for `fun M:F/A` references. Both as typed
-  variants on `Term`. Removed `FUN_EXT` (117) is rejected on
-  decode with a typed error (not seen in OTP 24+ output).
+  variants on `Term`. Construct compiled funs with
+  `Term::new_fun(NewFun { ... })`; the helper owns the compact
+  boxed storage. Removed `FUN_EXT` (117) is rejected on decode
+  with a typed error (not seen in OTP 24+ output).
 - **Compressed wrapper.** Tag 80, zlib-deflated body. As in OTP,
   this wrapper is valid only directly after the standalone version
   byte; nested wrappers and the no-version decode entry points reject
@@ -413,11 +418,14 @@ sites `.map_err` to their own error type. Helpers:
     virtual bit shifts rather than allocating temporary normalization
     buffers. List ordering walks compact segments and list-valued tails with
     borrowed cursors rather than cloning suffixes. Atoms reuse `Arc<str>` from
-    `erly-symbols`.
+    `erly-symbols`. Rare native-record and compiled-fun payloads are boxed so
+    their fields do not inflate every `Term`; the 64-bit layout is pinned at
+    56 bytes.
 - Benchmarks: Criterion target in `crates/erly-etf/benches/etf.rs`,
   three input sizes (small term, 1 KB, 1 MB) for both decode and
-  encode, plus an encode-only leaf term that guards the direct path
-  against continuation-machinery overhead.
+  encode, a maximum-size 64 KB `STRING_EXT` decode workload, plus an
+  encode-only leaf term that guards the direct path against
+  continuation-machinery overhead.
 
 Last measured on x86_64 (Linux 7.0.3-arch1-1, Rust 1.92.0, OTP 28):
 

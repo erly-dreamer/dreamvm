@@ -266,7 +266,7 @@ fn corpus() -> Vec<Case> {
         ),
         c(
             "fun: closure #Fun{...}",
-            Term::NewFun(NewFun {
+            Term::new_fun(NewFun {
                 size: 0,
                 arity: 1,
                 uniq: [0u8; 16],

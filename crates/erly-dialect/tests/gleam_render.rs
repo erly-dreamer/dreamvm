@@ -313,7 +313,7 @@ fn gleam_term_native_record_exported() {
         ],
     };
     assert_eq!(
-        gleam().term(&Term::NativeRecord(nr)).to_string(),
+        gleam().term(&Term::native_record(nr)).to_string(),
         "records:create(user_mod, point, [{x, 1}, {y, 2}], #{is_exported => true})"
     );
 }
@@ -327,7 +327,7 @@ fn gleam_term_native_record_not_exported() {
         fields: vec![(Atom::known("x"), Term::Atom(Atom::known("undefined")))],
     };
     assert_eq!(
-        gleam().term(&Term::NativeRecord(nr)).to_string(),
+        gleam().term(&Term::native_record(nr)).to_string(),
         "records:create(user_mod, point, [{x, undefined}], #{is_exported => false})"
     );
 }

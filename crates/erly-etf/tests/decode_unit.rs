@@ -929,7 +929,7 @@ fn new_fun_ext_basic() {
     v.extend_from_slice(&payload);
 
     let expected_pid = Pid::new(Atom::known("nonode@nohost"), 0, 0, 1);
-    let expected = Term::NewFun(NewFun {
+    let expected = Term::new_fun(NewFun {
         size,
         arity: 2,
         uniq,
@@ -1653,7 +1653,7 @@ fn record_ext_decodes_private_record() {
     ]);
     assert_eq!(
         decode_with_prefix(&bytes).unwrap(),
-        Term::NativeRecord(NativeRecord {
+        Term::native_record(NativeRecord {
             module: Atom::known("foo"),
             name: Atom::known("point"),
             is_exported: false,
@@ -1676,7 +1676,7 @@ fn record_ext_decodes_exported_empty_record() {
     ]);
     assert_eq!(
         decode_with_prefix(&bytes).unwrap(),
-        Term::NativeRecord(NativeRecord {
+        Term::native_record(NativeRecord {
             module: Atom::known("foo"),
             name: Atom::known("empty"),
             is_exported: true,
@@ -1758,7 +1758,7 @@ fn encode_new_fun_old_index_above_255_round_trips_via_integer_ext() {
         pid,
         free_vars: vec![],
     };
-    let bytes = encode_with_prefix(&Term::NewFun(fun.clone()));
+    let bytes = encode_with_prefix(&Term::new_fun(fun.clone()));
     let decoded = decode_with_prefix(&bytes).expect("round-trip");
     match &decoded {
         Term::NewFun(d) => {

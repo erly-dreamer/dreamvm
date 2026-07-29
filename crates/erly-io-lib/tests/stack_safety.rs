@@ -20,7 +20,7 @@ fn wrap_mixed(mut term: Term, depth: usize) -> Term {
             },
             3 => Term::Map(vec![(Term::Atom(atom("key")), term)]),
             4 => Term::Map(vec![(term, Term::Atom(atom("value")))]),
-            _ => Term::NativeRecord(NativeRecord {
+            _ => Term::native_record(NativeRecord {
                 module: atom("deep"),
                 name: atom("box"),
                 is_exported: false,
@@ -40,7 +40,7 @@ fn wrap_tuples(mut term: Term, depth: usize) -> Term {
 
 #[test]
 fn unlimited_compound_continuations_preserve_exact_order() {
-    let term = Term::NativeRecord(NativeRecord {
+    let term = Term::native_record(NativeRecord {
         module: atom("mod"),
         name: atom("rec"),
         is_exported: false,

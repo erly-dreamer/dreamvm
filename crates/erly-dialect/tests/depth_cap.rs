@@ -116,7 +116,7 @@ fn depth_cap_applies_to_native_record_field_values() {
         is_exported: true,
         fields: vec![(Atom::known("x"), deep_value)],
     };
-    let rendered = Dialect::Erlang.term(&Term::NativeRecord(nr)).to_string();
+    let rendered = Dialect::Erlang.term(&Term::native_record(nr)).to_string();
     assert!(
         rendered.contains("..."),
         "expected truncation in native record field value: {rendered}"

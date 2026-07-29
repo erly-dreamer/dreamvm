@@ -232,7 +232,7 @@ fn arb_term(depth: u32) -> BoxedStrategy<Term> {
         prop::collection::vec((arb_atom(), arb_term(child_depth)), 0..=4usize),
     )
         .prop_map(|(module, name, is_exported, fields)| {
-            Term::NativeRecord(NativeRecord {
+            Term::native_record(NativeRecord {
                 module,
                 name,
                 is_exported,
@@ -255,7 +255,7 @@ fn arb_term(depth: u32) -> BoxedStrategy<Term> {
                 Term::Pid(p) => p.clone(),
                 _ => unreachable!(),
             };
-            Term::NewFun(NewFun {
+            Term::new_fun(NewFun {
                 size: 0, // will be computed during encoding; decoder reads the wire value
                 arity,
                 uniq,
@@ -463,7 +463,7 @@ fn roundtrip_export() {
 
 #[test]
 fn roundtrip_native_record() {
-    let term = Term::NativeRecord(NativeRecord {
+    let term = Term::native_record(NativeRecord {
         module: "foo".parse().unwrap(),
         name: "point".parse().unwrap(),
         is_exported: false,

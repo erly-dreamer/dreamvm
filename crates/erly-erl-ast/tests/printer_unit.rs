@@ -337,7 +337,7 @@ fn print_native_record_uses_otp29_syntax() {
 /// call is not valid Erlang and breaks the round-trip contract.
 #[test]
 fn print_term_native_record_otp_canonical() {
-    let rec = Term::NativeRecord(NativeRecord {
+    let rec = Term::native_record(NativeRecord {
         module: "m".parse().unwrap(),
         name: "r".parse().unwrap(),
         is_exported: false,
@@ -360,7 +360,7 @@ fn print_term_native_record_otp_canonical() {
 /// fields rounds-trips to the same structural representation.
 #[test]
 fn print_term_native_record_empty_fields() {
-    let rec = Term::NativeRecord(NativeRecord {
+    let rec = Term::native_record(NativeRecord {
         module: "mymod".parse().unwrap(),
         name: "state".parse().unwrap(),
         is_exported: true,

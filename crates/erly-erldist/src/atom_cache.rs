@@ -1535,7 +1535,7 @@ mod tests {
                 Term::Atom(atoms[3].clone()),
                 Term::Atom(atoms[4].clone()),
             )]),
-            Term::NativeRecord(erly_etf::NativeRecord {
+            Term::native_record(erly_etf::NativeRecord {
                 module: atoms[5].clone(),
                 name: atoms[6].clone(),
                 is_exported: true,
@@ -1549,7 +1549,7 @@ mod tests {
                 function: atoms[13].clone(),
                 arity: 0,
             }),
-            Term::NewFun(NewFun {
+            Term::new_fun(NewFun {
                 size: 0,
                 arity: 0,
                 uniq: [0; 16],
@@ -1580,13 +1580,13 @@ mod tests {
         let creator_node = atom("creator@host");
         let term = Term::Map(vec![(
             Term::Tuple(vec![Term::Atom(atom("key")), Term::SmallInteger(1)]),
-            Term::NativeRecord(erly_etf::NativeRecord {
+            Term::native_record(erly_etf::NativeRecord {
                 module: atom("record_module"),
                 name: atom("record_name"),
                 is_exported: false,
                 fields: vec![(
                     atom("field"),
-                    Term::NewFun(NewFun {
+                    Term::new_fun(NewFun {
                         size: 0,
                         arity: 1,
                         uniq: [3; 16],
@@ -1696,7 +1696,7 @@ mod tests {
             atom("inner_free"),
             atom("outer_trailing"),
         ];
-        let inner = Term::NewFun(NewFun {
+        let inner = Term::new_fun(NewFun {
             size: 0,
             arity: 2,
             uniq: [0x22; 16],
@@ -1707,7 +1707,7 @@ mod tests {
             pid: Pid::new(attab[3].clone(), 6, 7, 8),
             free_vars: vec![Term::Atom(attab[4].clone())],
         });
-        let outer = Term::NewFun(NewFun {
+        let outer = Term::new_fun(NewFun {
             size: 0,
             arity: 1,
             uniq: [0x11; 16],
@@ -1815,7 +1815,7 @@ mod tests {
                 function: function.clone(),
                 arity: 3,
             }),
-            Term::NewFun(NewFun {
+            Term::new_fun(NewFun {
                 size: 55,
                 arity: 1,
                 uniq: [1; 16],
@@ -1850,7 +1850,7 @@ mod tests {
         let module = Atom::from_utf8(b"foo").unwrap();
         let name = Atom::from_utf8(b"point").unwrap();
         let field = Atom::from_utf8(b"x").unwrap();
-        let term = Term::NativeRecord(erly_etf::NativeRecord {
+        let term = Term::native_record(erly_etf::NativeRecord {
             module: module.clone(),
             name: name.clone(),
             is_exported: false,

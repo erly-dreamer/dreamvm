@@ -774,7 +774,7 @@ mod tests {
             pid: erly_symbols::Pid::new(node, 0, 0, 0),
             free_vars: vec![],
         };
-        assert_eq!(p(&Term::NewFun(nf)), "#Fun{mymod.5.42}");
+        assert_eq!(p(&Term::new_fun(nf)), "#Fun{mymod.5.42}");
     }
 
     // ----- nested realistic RPC result -----

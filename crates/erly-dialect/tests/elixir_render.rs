@@ -519,7 +519,7 @@ fn elixir_term_native_record_exported() {
         ],
     };
     assert_eq!(
-        elx().term(&Term::NativeRecord(nr)).to_string(),
+        elx().term(&Term::native_record(nr)).to_string(),
         "records:create(:user_mod, :point, [{:x, 1}, {:y, 2}], #{is_exported => true})"
     );
 }
@@ -533,7 +533,7 @@ fn elixir_term_native_record_not_exported() {
         fields: vec![(Atom::known("x"), Term::Atom(Atom::known("undefined")))],
     };
     assert_eq!(
-        elx().term(&Term::NativeRecord(nr)).to_string(),
+        elx().term(&Term::native_record(nr)).to_string(),
         "records:create(:user_mod, :point, [{:x, :undefined}], #{is_exported => false})"
     );
 }
