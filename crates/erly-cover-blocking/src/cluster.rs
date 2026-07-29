@@ -5,7 +5,7 @@
 //! machines live on the pool's worker threads; this session owns only the
 //! per-peer coverage metadata.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::thread;
@@ -645,11 +645,14 @@ fn apply_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
             .cloned()
             .collect(),
         ModuleFilter::Include(modules) => modules.clone(),
-        ModuleFilter::Exclude(excluded) => loaded
-            .iter()
-            .filter(|m| !excluded.contains(m))
-            .cloned()
-            .collect(),
+        ModuleFilter::Exclude(excluded) => {
+            let excluded: HashSet<&Atom> = excluded.iter().collect();
+            loaded
+                .iter()
+                .filter(|m| !excluded.contains(m))
+                .cloned()
+                .collect()
+        }
     }
 }
 

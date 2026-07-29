@@ -1,5 +1,6 @@
 //! `CoverTokioClient` -- async native-path coverage session.
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use erly_cover_blocking::_internals::native::{
@@ -466,10 +467,13 @@ fn resolve_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
             .filter(|m| !is_instrumentation_invariant_skip(m))
             .cloned()
             .collect(),
-        ModuleFilter::Exclude(excluded) => loaded
-            .iter()
-            .filter(|m| !excluded.contains(m) && !is_instrumentation_invariant_skip(m))
-            .cloned()
-            .collect(),
+        ModuleFilter::Exclude(excluded) => {
+            let excluded: HashSet<&Atom> = excluded.iter().collect();
+            loaded
+                .iter()
+                .filter(|m| !excluded.contains(m) && !is_instrumentation_invariant_skip(m))
+                .cloned()
+                .collect()
+        }
     }
 }
