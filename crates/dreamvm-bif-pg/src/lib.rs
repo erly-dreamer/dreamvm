@@ -76,6 +76,11 @@
 //! command synchronously and parks that process while the supervised host task
 //! replies. Neither path blocks a scheduler thread.
 //!
+//! One client connection may carry several in-flight reads. The erly client
+//! task owns its mutable distribution state and correlates each RPC with a
+//! separate reply channel, so a slow request does not prevent another request
+//! from being admitted.
+//!
 //! The client path is generic over the distribution adapter so tests inject a
 //! mock without a live peer; production code uses the `*Prod` aliases that bind
 //! the real tokio distribution connection. Safe Rust only

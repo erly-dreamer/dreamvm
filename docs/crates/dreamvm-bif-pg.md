@@ -37,8 +37,11 @@ These cover Phoenix.PubSub's pg-based broadcast membership query surface.
 
 ### Architecture
 
-- `PgScope` -- wraps `PgClient<DistConnection>` via
-  `Arc<tokio::sync::Mutex>` and exposes async query methods.
+- `PgScope` -- shares `PgClient<DistConnection>` through an `Arc` and exposes
+  async query methods. The erly client task exclusively owns the mutable
+  distribution adapter and RPC correlation state; each caller receives its
+  own reply channel. Concurrent reads can therefore remain in flight on one
+  connection without an outer mutex holding them behind a network round trip.
 - `PgBifDispatch` -- stateful dispatch table holding `Arc<PgScope>` and
   `Arc<AtomTable>`. Exposes `lookup(module, fn, arity) -> Option<PgBifId>`
   and `dispatch(id, args) -> Result<NativeOutcome, Exception>`. Wait-bearing

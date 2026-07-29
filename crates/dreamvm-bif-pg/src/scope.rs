@@ -11,12 +11,17 @@
 //! These methods return `erly_etf`-layer values; the DREAM-term conversion
 //! happens in [`crate::dispatch`] after the async call returns.
 //!
-//! ## Why the `Arc<Mutex<PgClient>>` wrapper
+//! ## Sharing one client
 //!
 //! `PgClient` takes `&self` on queries but the BIF dispatch layer needs to
-//! share one connection across multiple calls. The `Mutex` serializes queries
-//! on the single underlying connection; the `Arc` lets [`crate::dispatch::PgBifDispatch`]
-//! hand out cloneable scope references.
+//! share one connection across multiple calls. An `Arc` lets
+//! [`crate::dispatch::PgBifDispatch`] hand out cloneable scope references
+//! without serializing whole network round trips.
+//!
+//! The client is safe to share directly because its async driver task owns the
+//! mutable distribution adapter and RPC correlation state. Each query sends a
+//! command to that task and waits on its own reply channel, so several queries
+//! can be in flight on the same ordered connection at once.
 //!
 //! ## Generic over the adapter
 //!
@@ -25,13 +30,13 @@
 //! substitute a `MockAsyncAdapter`. Both share the same query paths and
 //! dispatch code.
 //!
-//! ## `Send + 'static` bound
+//! ## `Send + Sync + 'static` bound
 //!
-//! `PgScope<A: AsyncAdapter + Send + 'static>: Send + 'static`. The chain:
-//! `Arc<Mutex<PgClient<A>>>` is `Send + Sync` when `PgClient<A>: Send`, which
-//! holds because `AsyncClient` wraps an `mpsc::Sender` and a `JoinHandle`
-//! (both `Send`) and `PeerInfo: Send`; `erly_erldist_tokio::DistConnection` is
-//! itself `Send`.
+//! `PgScope<A: AsyncAdapter + Send + 'static>: Send + Sync + 'static`.
+//! `PgClient` stores the command sender and driver task handle rather than the
+//! adapter itself; the task exclusively owns the adapter. The production
+//! `erly_erldist_tokio::DistConnection` therefore only needs to be `Send`, not
+//! `Sync`.
 
 use std::sync::Arc;
 
@@ -39,7 +44,6 @@ use erly_erldist_tokio::AsyncAdapter;
 use erly_etf::Term as EtfTerm;
 use erly_pg_tokio::{PgClient, PgClientError};
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
-use tokio::sync::Mutex;
 
 /// A shared, async-capable pg client scoped to one remote peer's pg server.
 ///
@@ -49,9 +53,16 @@ use tokio::sync::Mutex;
 /// Generic over `A: AsyncAdapter` so tests can substitute
 /// `MockAsyncAdapter` without a live peer. Production code uses
 /// `PgScope<erly_erldist_tokio::DistConnection>`.
-#[derive(Clone)]
 pub struct PgScope<A: AsyncAdapter + Send + 'static> {
-    inner: Arc<Mutex<PgClient<A>>>,
+    inner: Arc<PgClient<A>>,
+}
+
+impl<A: AsyncAdapter + Send + 'static> Clone for PgScope<A> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 /// Production alias: `PgScope` backed by the real tokio distribution connection.
@@ -61,7 +72,7 @@ impl PgScope<erly_erldist_tokio::DistConnection> {
     /// Wrap an already-connected `PgClient`.
     pub fn new(client: PgClient<erly_erldist_tokio::DistConnection>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(client)),
+            inner: Arc::new(client),
         }
     }
 }
@@ -74,7 +85,7 @@ impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
     #[doc(hidden)]
     pub fn with_adapter(client: PgClient<A>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(client)),
+            inner: Arc::new(client),
         }
     }
 
@@ -88,8 +99,7 @@ impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
     /// Returns `Err(PgClientError)` if the RPC fails or the peer reports a
     /// stopped/unknown scope (which surfaces as `{badrpc, ...}`).
     pub async fn which_groups(&self, scope: ErlAtom) -> Result<Vec<EtfTerm>, PgClientError> {
-        let guard = self.inner.lock().await;
-        guard.which_groups(scope).await
+        self.inner.which_groups(scope).await
     }
 
     /// Query `pg:get_members(Scope, Group)`.
@@ -106,8 +116,7 @@ impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
         scope: ErlAtom,
         group: EtfTerm,
     ) -> Result<Vec<ErlPid>, PgClientError> {
-        let guard = self.inner.lock().await;
-        guard.get_members(scope, group).await
+        self.inner.get_members(scope, group).await
     }
 
     /// Query `pg:get_local_members(Scope, Group)`.
@@ -123,7 +132,6 @@ impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
         scope: ErlAtom,
         group: EtfTerm,
     ) -> Result<Vec<ErlPid>, PgClientError> {
-        let guard = self.inner.lock().await;
-        guard.get_local_members(scope, group).await
+        self.inner.get_local_members(scope, group).await
     }
 }

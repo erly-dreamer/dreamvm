@@ -18,7 +18,9 @@
 //! is already tested against the real OTP wire in its own integration tests;
 //! `dreamvm-bif-pg`'s responsibility is the DREAM-term-conversion wiring.
 
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_pg::term_conv::{
@@ -27,9 +29,11 @@ use dreamvm_bif_pg::term_conv::{
 use dreamvm_bif_pg::{PgBifDispatch, PgScope};
 use dreamvm_error::{Class, NativeOutcome};
 use dreamvm_term::{AtomIndex, ReprOwned, ReprView, Term};
+use erly_erldist_tokio::{AsyncAdapter, DFlags, DistEvent, DistMessage};
 use erly_etf::Term as EtfTerm;
+use erly_otp_harness::mock::extract_alias;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
-use erly_pg_tokio::PgClient;
+use erly_pg_tokio::{PgClient, PgClientError};
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 
 // ---------------------------------------------------------------------------
@@ -68,6 +72,78 @@ fn proper_etf_list(elems: Vec<EtfTerm>) -> EtfTerm {
 fn build_live_client(replies: Vec<EtfTerm>) -> PgClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::new(replies);
     PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+#[derive(Debug)]
+struct ControlledAdapterError;
+
+impl fmt::Display for ControlledAdapterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("controlled adapter reply channel closed")
+    }
+}
+
+impl std::error::Error for ControlledAdapterError {}
+
+/// Adapter whose requests and replies are controlled independently by the
+/// test. Unlike the canned mock, it retains every request alias so replies can
+/// be delivered out of order.
+struct ControlledAdapter {
+    requests: tokio::sync::mpsc::UnboundedSender<DistMessage>,
+    replies: tokio::sync::mpsc::UnboundedReceiver<DistEvent>,
+}
+
+impl AsyncAdapter for ControlledAdapter {
+    type Error = ControlledAdapterError;
+
+    async fn send(&mut self, message: DistMessage) -> Result<(), Self::Error> {
+        self.requests
+            .send(message)
+            .map_err(|_| ControlledAdapterError)
+    }
+
+    async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+        self.replies
+            .recv()
+            .await
+            .map(|event| vec![event])
+            .ok_or(ControlledAdapterError)
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        DFlags::default()
+    }
+}
+
+fn controlled_adapter() -> (
+    ControlledAdapter,
+    tokio::sync::mpsc::UnboundedReceiver<DistMessage>,
+    tokio::sync::mpsc::UnboundedSender<DistEvent>,
+) {
+    let (request_tx, request_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (reply_tx, reply_rx) = tokio::sync::mpsc::unbounded_channel();
+    (
+        ControlledAdapter {
+            requests: request_tx,
+            replies: reply_rx,
+        },
+        request_rx,
+        reply_tx,
+    )
+}
+
+fn reply_to(request: &DistMessage, reply: EtfTerm) -> DistEvent {
+    let (alias, from) = extract_alias(request).expect("RPC request carries an alias reply tag");
+    let tag = EtfTerm::List {
+        elements: vec![etf_atom("alias")],
+        tail: Box::new(EtfTerm::Reference(alias.clone())),
+    };
+    DistEvent::Message(Box::new(DistMessage::AliasSend {
+        from,
+        alias,
+        message: EtfTerm::Tuple(vec![tag, reply]),
+        trace_token: None,
+    }))
 }
 
 fn fresh_atom_table() -> AtomTable {
@@ -410,6 +486,102 @@ async fn scope_any_get_local_members_empty() {
         .await
         .expect("get_local_members");
     assert!(pids.is_empty());
+}
+
+/// Sharing a scope does not serialize complete network round trips. The
+/// second request reaches the adapter while the first is still unanswered,
+/// and its reply can complete first.
+#[tokio::test]
+async fn shared_scope_allows_independent_in_flight_queries() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PgScope<ControlledAdapter>>();
+
+    let (adapter, mut requests, replies) = controlled_adapter();
+    let client = PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let scope = PgScope::with_adapter(client);
+    let scope_atom = ErlAtom::from_utf8(b"pg").expect("test atom");
+
+    let first_scope = scope.clone();
+    let first_atom = scope_atom.clone();
+    let first = tokio::spawn(async move { first_scope.which_groups(first_atom).await });
+    let first_request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+        .await
+        .expect("first request should reach the adapter")
+        .expect("request channel remains open");
+
+    let second_scope = scope.clone();
+    let second = tokio::spawn(async move { second_scope.which_groups(scope_atom).await });
+    let second_request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+        .await
+        .expect("second request should not wait for the first reply")
+        .expect("request channel remains open");
+
+    replies
+        .send(reply_to(
+            &second_request,
+            proper_etf_list(vec![etf_atom("second")]),
+        ))
+        .expect("driver remains open");
+    let second_groups = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("second query should complete first")
+        .expect("second query task should not panic")
+        .expect("second query should succeed");
+    assert_eq!(second_groups, vec![etf_atom("second")]);
+    assert!(
+        !first.is_finished(),
+        "first query must remain pending until its own reply arrives"
+    );
+
+    replies
+        .send(reply_to(
+            &first_request,
+            proper_etf_list(vec![etf_atom("first")]),
+        ))
+        .expect("driver remains open");
+    let first_groups = tokio::time::timeout(Duration::from_secs(1), first)
+        .await
+        .expect("first query should complete after its reply")
+        .expect("first query task should not panic")
+        .expect("first query should succeed");
+    assert_eq!(first_groups, vec![etf_atom("first")]);
+}
+
+/// Wrapping the client in a shared scope preserves the client's per-call
+/// timeout behavior.
+#[tokio::test]
+async fn shared_scope_preserves_rpc_timeout() {
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+    let mut client = PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    client.set_rpc_timeout(Duration::from_millis(20));
+    let scope = PgScope::with_adapter(client);
+
+    let err = scope
+        .which_groups(ErlAtom::from_utf8(b"pg").expect("test atom"))
+        .await
+        .expect_err("missing reply should time out");
+    assert!(
+        matches!(err, PgClientError::RpcTimeout { .. }),
+        "expected RpcTimeout, got {err:?}"
+    );
+}
+
+/// Adapter closure still resolves an in-flight query as node-down through the
+/// shared scope.
+#[tokio::test]
+async fn shared_scope_preserves_connection_close() {
+    let (adapter, _sent) = MockAsyncAdapter::dropping_after_send();
+    let client = PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let scope = PgScope::with_adapter(client);
+
+    let err = scope
+        .which_groups(ErlAtom::from_utf8(b"pg").expect("test atom"))
+        .await
+        .expect_err("closed connection should fail");
+    assert!(
+        matches!(err, PgClientError::NodeDown { .. }),
+        "expected NodeDown, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
