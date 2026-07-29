@@ -2044,7 +2044,7 @@ impl PeerConnection {
         Ok(true)
     }
 
-    /// Send a detached DREAM term to a remote process alias (`DOP_ALIAS_SEND`, op 33).
+    /// Send a detached DREAM term to a remote process alias.
     ///
     /// Used when a BEAM process on this node does `Alias ! Msg` and `Alias` is a
     /// ref minted on a remote node (its `node()` field names the peer). The peer's
@@ -2058,16 +2058,13 @@ impl PeerConnection {
     ///
     /// # EEP-76 priority
     ///
-    /// When `priority` is set (the `erlang:send/3 [priority]` option) AND the
-    /// peer negotiated `DFLAG_ALTACT_SIG`, OTP does NOT use `DOP_ALIAS_SEND`:
-    /// it emits `DOP_ALTACT_SIG_SEND` (op 37) with
-    /// `ERTS_DOP_ALTACT_SIG_FLG_ALIAS | ERTS_DOP_ALTACT_SIG_FLG_PRIO`. The
-    /// `prio` bit is carried verbatim -- the sending node cannot verify the
-    /// remote alias is an active priority alias (that state lives on the owning
-    /// node), so the receiver downgrades it if not. Without `DFLAG_ALTACT_SIG`
-    /// there is no wire form that carries priority, so OTP (and this method)
-    /// fall back to the ordinary `DOP_ALIAS_SEND` with the priority bit
-    /// dropped.
+    /// When the peer negotiated `DFLAG_ALTACT_SIG`, OTP uses
+    /// `DOP_ALTACT_SIG_SEND` (op 37) for every alias target. The
+    /// `ERTS_DOP_ALTACT_SIG_FLG_PRIO` bit reflects the `erlang:send/3
+    /// [priority]` option; `ERTS_DOP_ALTACT_SIG_FLG_ALIAS` is present for both
+    /// priority and ordinary alias sends. Without `DFLAG_ALTACT_SIG`, a peer
+    /// that negotiated `DFLAG_ALIAS` receives the legacy `DOP_ALIAS_SEND`; that
+    /// form cannot carry priority, so the priority bit is dropped.
     ///
     /// # Errors
     ///
@@ -2086,7 +2083,7 @@ impl PeerConnection {
         self.ensure_routable()?;
         // Choose the wire form BEFORE any encode work: a peer that negotiated
         // neither the relevant DFLAG is a silent drop with no ETF encoding.
-        let form = choose_alias_send_form(priority, self.negotiated_flags);
+        let form = choose_alias_send_form(self.negotiated_flags);
         if form == AliasSendForm::Drop {
             return Ok(false);
         }
@@ -2095,13 +2092,13 @@ impl PeerConnection {
         let from_resolved = from.to_erly();
 
         let wire = match form {
-            // EEP-76 priority alias send: DOP_ALTACT_SIG_SEND with
-            // FLG_ALIAS|FLG_PRIO (dist.c:1642-1655).
-            AliasSendForm::AltactPrio => DistMessage::AltactSigSend {
+            // OTP 28+ alias send: DOP_ALTACT_SIG_SEND with FLG_ALIAS and the
+            // caller's raw priority bit (dist.c:1642-1655).
+            AliasSendForm::Altact => DistMessage::AltactSigSend {
                 from: from_resolved,
                 to: AltactTarget::Alias(alias),
                 is_exit: false,
-                prio: true,
+                prio: priority,
                 payload: etf_msg,
                 trace_token: None,
             },
@@ -2132,15 +2129,15 @@ impl PeerConnection {
 /// choice is unit-testable without a live transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasSendForm {
-    /// `DOP_ALTACT_SIG_SEND` (op 37) with `FLG_ALIAS | FLG_PRIO`: a `[priority]`
-    /// send to a peer that negotiated `DFLAG_ALTACT_SIG`.
-    AltactPrio,
+    /// `DOP_ALTACT_SIG_SEND` (op 37) with `FLG_ALIAS` and the caller's priority
+    /// bit: every alias send to a peer that negotiated `DFLAG_ALTACT_SIG`.
+    Altact,
     /// `DOP_ALIAS_SEND` (op 33): an ordinary alias send (also the fallback for a
     /// `[priority]` send whose peer lacks `DFLAG_ALTACT_SIG`. The priority bit
     /// has no legacy wire form and is dropped, matching OTP).
     Alias,
-    /// No wire form: the peer negotiated neither `DFLAG_ALTACT_SIG` (for a
-    /// priority send) nor `DFLAG_ALIAS`. Silent drop (`Ok(false)`).
+    /// No wire form: the peer negotiated neither `DFLAG_ALTACT_SIG` nor
+    /// `DFLAG_ALIAS`. Silent drop (`Ok(false)`).
     Drop,
 }
 
@@ -2149,9 +2146,9 @@ enum AliasSendForm {
 /// `DOP_ALTACT_SIG_SEND`; otherwise an external ref uses `DOP_ALIAS_SEND`. The
 /// `prio` bit is the raw `[priority]` option; the sending node cannot verify
 /// the remote alias is an active priority alias, so the receiver downgrades it.
-fn choose_alias_send_form(priority: bool, flags: DFlags) -> AliasSendForm {
-    if priority && flags.contains(DFlag::AltactSig) {
-        AliasSendForm::AltactPrio
+fn choose_alias_send_form(flags: DFlags) -> AliasSendForm {
+    if flags.contains(DFlag::AltactSig) {
+        AliasSendForm::Altact
     } else if flags.contains(DFlag::Alias) {
         AliasSendForm::Alias
     } else {
@@ -4441,12 +4438,10 @@ mod tests {
         }
     }
 
-    /// `choose_alias_send_form` maps the EEP-76 `[priority]` option + the peer's
-    /// negotiated flags onto the OTP wire choice: a priority
-    /// send to a `DFLAG_ALTACT_SIG` peer becomes `DOP_ALTACT_SIG_SEND`; every
-    /// other case is an ordinary `DOP_ALIAS_SEND` (or a silent drop when neither
-    /// flag is negotiated). The `false` cases guard against regressing the
-    /// existing ordinary-alias-send path.
+    /// `choose_alias_send_form` maps the peer's negotiated flags onto the OTP
+    /// wire choice: every alias send to a `DFLAG_ALTACT_SIG` peer becomes
+    /// `DOP_ALTACT_SIG_SEND`; a legacy `DFLAG_ALIAS` peer receives
+    /// `DOP_ALIAS_SEND` (or a silent drop when neither flag is negotiated).
     #[test]
     fn alias_send_form_selection_matches_otp() {
         let altact = DFlags::from_bits(0).set(DFlag::AltactSig).set(DFlag::Alias);
@@ -4454,25 +4449,12 @@ mod tests {
         let neither = DFlags::from_bits(0);
 
         // [priority] + DFLAG_ALTACT_SIG -> DOP_ALTACT_SIG_SEND w/ PRIO.
-        assert_eq!(
-            choose_alias_send_form(true, altact),
-            AliasSendForm::AltactPrio
-        );
+        assert_eq!(choose_alias_send_form(altact), AliasSendForm::Altact);
         // [priority] but no DFLAG_ALTACT_SIG -> fall back to the ordinary alias
         // send (priority bit dropped; OTP has no legacy wire form for it).
-        assert_eq!(
-            choose_alias_send_form(true, alias_only),
-            AliasSendForm::Alias
-        );
-        // Ordinary send -> DOP_ALIAS_SEND (unchanged, no regression).
-        assert_eq!(choose_alias_send_form(false, altact), AliasSendForm::Alias);
-        assert_eq!(
-            choose_alias_send_form(false, alias_only),
-            AliasSendForm::Alias
-        );
+        assert_eq!(choose_alias_send_form(alias_only), AliasSendForm::Alias);
         // Neither flag negotiated -> silent drop, no wire send.
-        assert_eq!(choose_alias_send_form(true, neither), AliasSendForm::Drop);
-        assert_eq!(choose_alias_send_form(false, neither), AliasSendForm::Drop);
+        assert_eq!(choose_alias_send_form(neither), AliasSendForm::Drop);
     }
 
     /// `choose_exit2_signal` (the `send_exit2` decision seam) picks the
@@ -4497,7 +4479,7 @@ mod tests {
     }
 
     /// The EEP-76 priority alias send `PeerConnection::send_alias` emits for the
-    /// `AltactPrio` case crosses the wire as `DOP_ALTACT_SIG_SEND` (op 37) with
+    /// `Altact` case crosses the wire as `DOP_ALTACT_SIG_SEND` (op 37) with
     /// `FLG_ALIAS | FLG_PRIO` (0x05) and decodes back with `prio` set -- the
     /// receiver then delivers it as a priority message. Proves erly's
     /// codec (reused unchanged) carries the flag verbatim.

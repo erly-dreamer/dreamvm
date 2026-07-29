@@ -272,6 +272,9 @@ Important invariants include:
 - a peer's stale creation cannot address a process, alias, or monitor from the
   current incarnation;
 - fragmented and atom-cached frames are transparent to the router; and
+- every alias-targeted send uses `DOP_ALTACT_SIG_SEND` when the peer negotiated
+  `DFLAG_ALTACT_SIG`; its priority bit reflects the original send option, while
+  peers with only `DFLAG_ALIAS` receive the legacy alias-send form; and
 - every outbound exit signal (`exit/2`, reverse link-death, reverse
   monitor-death, and queued-relationship `noproc`) is emitted as the
   `DOP_PAYLOAD_*` variant when the peer negotiated `DFLAG_EXIT_PAYLOAD` and the
