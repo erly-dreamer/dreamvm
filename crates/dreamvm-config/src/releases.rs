@@ -74,6 +74,13 @@ impl ReleaseStatus {
             ReleaseStatus::Old => "old",
         }
     }
+
+    fn persisted_str(&self) -> &'static str {
+        match self {
+            ReleaseStatus::Current => ReleaseStatus::Unpacked.as_str(),
+            status => status.as_str(),
+        }
+    }
 }
 
 impl fmt::Display for ReleaseStatus {
@@ -212,6 +219,9 @@ impl Releases {
     /// %% coding: utf-8
     /// [{release,...},...].
     /// ```
+    ///
+    /// [`ReleaseStatus::Current`] is runtime-only state and is persisted as
+    /// [`ReleaseStatus::Unpacked`], matching OTP's `write_releases/3`.
     ///
     /// # Errors
     ///
@@ -434,7 +444,7 @@ fn entry_to_term(entry: &ReleaseEntry) -> Result<Term, ReleasesError> {
     let vsn = string_to_charlist(&entry.vsn);
     let erts_vsn = string_to_charlist(&entry.erts_vsn);
     let libs = apps_to_term(&entry.apps)?;
-    let status = atom(entry.status.as_str());
+    let status = atom(entry.status.persisted_str());
 
     Ok(Term::Tuple(vec![
         release_atom,
@@ -680,21 +690,47 @@ permanent}].\n";
         );
     }
 
+    #[test]
+    fn write_persists_current_status_as_unpacked() {
+        let dir = tempfile::tempdir().unwrap();
+        let releases_dir = dir.path().join("releases");
+        std::fs::create_dir_all(&releases_dir).unwrap();
+
+        let entries = vec![ReleaseEntry {
+            name: "acme".to_owned(),
+            vsn: "0.1.0".to_owned(),
+            erts_vsn: "13.0".to_owned(),
+            apps: vec![],
+            status: ReleaseStatus::Current,
+        }];
+
+        Releases::write(dir.path(), &entries).unwrap();
+        let raw = std::fs::read_to_string(releases_dir.join("RELEASES")).unwrap();
+        assert!(
+            raw.contains(",unpacked}"),
+            "runtime-only current status must not reach disk: {raw}"
+        );
+        assert!(
+            !raw.contains(",current}"),
+            "runtime-only current status must not reach disk: {raw}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Status variants round-trip
     // -----------------------------------------------------------------------
 
     #[test]
-    fn all_status_variants_round_trip() {
+    fn status_variants_round_trip_with_current_persisted_as_unpacked() {
         let dir = tempfile::tempdir().unwrap();
         let releases_dir = dir.path().join("releases");
         std::fs::create_dir_all(&releases_dir).unwrap();
 
-        for status in [
-            ReleaseStatus::Unpacked,
-            ReleaseStatus::Current,
-            ReleaseStatus::Permanent,
-            ReleaseStatus::Old,
+        for (status, expected) in [
+            (ReleaseStatus::Unpacked, ReleaseStatus::Unpacked),
+            (ReleaseStatus::Current, ReleaseStatus::Unpacked),
+            (ReleaseStatus::Permanent, ReleaseStatus::Permanent),
+            (ReleaseStatus::Old, ReleaseStatus::Old),
         ] {
             let entries = vec![ReleaseEntry {
                 name: "test".to_owned(),
@@ -705,7 +741,10 @@ permanent}].\n";
             }];
             Releases::write(dir.path(), &entries).unwrap();
             let got = Releases::read(dir.path()).unwrap();
-            assert_eq!(got[0].status, status, "status {status} must round-trip");
+            assert_eq!(
+                got[0].status, expected,
+                "status {status} must persist as {expected}"
+            );
         }
     }
 
