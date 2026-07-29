@@ -12,8 +12,9 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 producers, static build assembly, and runtime binding. It owns versioned opaque
 entry/context vocabulary, stable helper identifiers, deterministic persistent
 artifact keys and artifact-local function symbols, the initial target-support
-decision, and inert descriptors for statically linked entries. It does not
-compile or execute code.
+decision, the deterministic per-module object-manifest format, and inert
+descriptors for statically linked entries. It does not compile or execute
+code.
 
 ## Scope
 
@@ -25,7 +26,14 @@ compile or execute code.
   calling-signature ID, the append-only catalog version, runtime bindings, and
   complete table validation without exposing current JIT shim names.
 - `PersistentArtifactKey`, its exact value-only dimensions, canonical binary
-  encoding, runtime-archive identities, and digest.
+  encoding and strict decoder, runtime-archive identities, and digest.
+- `ArtifactManifest`, its exact versioned canonical encoding, bounded strict
+  decoder, finished-object identity, runtime ABI requirements, complete closed
+  definition graph, dense catalog ordinals, rejected BEAM entries, typed
+  serialized-material identities and deterministic data symbols, and
+  normalized artifact-local relocations.
+- Explicit version-1 rejection of undefined external imports. Runtime helpers
+  remain indirect table calls, and no libcall allowlist exists yet.
 - `NativeFunctionIdentity`, `NativeFunctionRole`, and
   `ArtifactFunctionSymbol`: typed declaration identity and deterministic,
   portable linker names for definitions inside one exact artifact.
@@ -67,9 +75,11 @@ compile or execute code.
   end. This crate supplies only inert descriptors meanwhile.
 - Targets beyond baseline x86_64 Linux ELF wait for the corresponding
   Cranelift architecture feature plus link, relocation, and execution coverage.
-- Full object-manifest records wait for an emitter that can validate its
-  imports and sections. The persistent key schema lands now because both the
-  future manifest and cache must share it exactly.
+- Material serialization bytes remain producer-owned. The manifest records
+  their typed dense ordinals, exact lengths, and SHA-256 identities without
+  freezing a backend's in-memory Rust layout. The object emitter must define
+  and validate the canonical per-kind serialization before emitting a material
+  record.
 
 ## Definition of done
 
@@ -86,6 +96,16 @@ compile or execute code.
   dimension accepted by ADR 0038.
 - Canonical encoding and digest tests are insensitive to map/set insertion
   order and allocation addresses, and sensitive to target/ISA changes.
+- A manifest retains the complete persistent key and binds it to the exact
+  object byte length and SHA-256, the required runtime/code/frame ABI prefixes,
+  the current helper table, every native definition and local-context edge,
+  dense typed material identities, rejected entries, and every normalized
+  local relocation.
+- Manifest construction assigns catalog ordinals from canonical definition
+  order. Decode rejects schema disagreement, nonzero reserved fields, unknown
+  tags, noncanonical order, duplicates, dangling graph edges, invalid ABI
+  requirements, invalid relocation sites, external imports, over-limit input,
+  truncation, and trailing bytes.
 - Artifact-local symbols use the complete artifact digest, BEAM entry label,
   and typed definition role. They are injective fixed-ASCII encodings and do
   not depend on atom text, inventory/traversal order, allocation addresses, or
@@ -114,6 +134,13 @@ compile or execute code.
   alignment, and field offsets.
 - Determinism tests: pin canonical bytes/digest and prove ordered inputs are
   insertion-order independent.
+- Manifest tests: round-trip a real-fixture-derived key; prove constructor
+  order independence, dense catalog ordinals, object and material integrity
+  checks, closed local bindings, fallback-entry separation, and relocation
+  bounds.
+- Codec-negative tests: reject damaged magic/version/flags, unknown tags,
+  noncanonical inventories, incompatible ABI records, excessive counts,
+  truncation, and trailing bytes.
 - Symbol tests: reproduce exact names, distinguish every current declaration
   role and unusual exports, and prove shared-SCC identity is permutation
   independent.
@@ -125,6 +152,7 @@ compile or execute code.
 
 ## Runtime stance
 
-Synchronous and sans-I/O. The crate allocates only while constructing
-value-owned artifact keys and performs no async work, global registration,
-native invocation, object loading, or executable-memory management.
+Synchronous and sans-I/O. The crate allocates only while constructing or
+decoding value-owned artifact keys and manifests. It performs no async work,
+global registration, native invocation, object loading, or executable-memory
+management.

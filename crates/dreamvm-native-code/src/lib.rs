@@ -1,6 +1,6 @@
 //! Define the versioned native-entry ABI, persistent artifact identity, helper
-//! catalog, and target contract that DREAM's native-code producers, static
-//! build, and runtime binding share.
+//! catalog, per-module artifact manifest, and target contract that DREAM's
+//! native-code producers, static build, and runtime binding share.
 //!
 //! This is an internal contract crate: it names the vocabulary those components
 //! exchange and does not compile, link, or invoke any code itself.
@@ -54,6 +54,9 @@
 //!   generated code can use it.
 //! - [`PersistentArtifactKey`] canonically fingerprints every compiler, target,
 //!   runtime, and schema dimension of one native artifact.
+//! - [`ArtifactManifest`] binds that exact key to one finished object, its
+//!   closed definition graph, runtime materials, ABI requirements, fallback
+//!   entries, and local relocations.
 //! - [`ArtifactFunctionSymbol`] derives a deterministic, portable linker name
 //!   from an exact artifact digest and stable local function identity.
 //! - [`TargetSpec::support`] classifies a target against the initial contract.
@@ -72,8 +75,8 @@
 //!
 //! ## Runtime stance
 //!
-//! Synchronous and sans-I/O. The crate allocates only while constructing a
-//! value-owned [`PersistentArtifactKey`] and performs no async work, global
+//! Synchronous and sans-I/O. The crate allocates only while constructing or
+//! decoding value-owned keys and manifests, and performs no async work, global
 //! registration, native invocation, object loading, or executable-memory
 //! management. It contains no `unsafe` block: the unsafe [`NativeEntry`] type
 //! records the caller's obligation, but this crate never invokes it. Only the
@@ -84,6 +87,7 @@
 mod abi;
 mod artifact;
 mod helper;
+mod manifest;
 mod registration;
 mod symbol;
 mod target;
@@ -94,13 +98,20 @@ pub use abi::{
     NativeTarget, RuntimeCtx,
 };
 pub use artifact::{
-    ARTIFACT_KEY_ENCODING_VERSION, ArtifactDimensions, ArtifactKeyDigest, ArtifactSchemaVersions,
-    CodegenPolicy, CompilerIdentity, Fingerprint, PersistentArtifactError, PersistentArtifactKey,
-    RuntimeIdentity,
+    ARTIFACT_KEY_ENCODING_VERSION, ArtifactDimensions, ArtifactKeyDecodeError, ArtifactKeyDigest,
+    ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint, PersistentArtifactError,
+    PersistentArtifactKey, RuntimeIdentity,
 };
 pub use helper::{
     FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, HelperTableError, NativeHelper,
     RuntimeHelperBinding, UnknownHelperOrdinal, validate_runtime_helper_table,
+};
+pub use manifest::{
+    ARTIFACT_MANIFEST_ENCODING_VERSION, ARTIFACT_MATERIAL_SYMBOL_ENCODING_VERSION,
+    ArtifactAbiRequirements, ArtifactCallConvention, ArtifactDefinition, ArtifactDefinitionLinkage,
+    ArtifactManifest, ArtifactManifestDecodeLimits, ArtifactManifestError, ArtifactMaterial,
+    ArtifactMaterialKind, ArtifactObjectIdentity, ArtifactRelocation, ArtifactRelocationEncoding,
+    ArtifactRelocationKind,
 };
 pub use registration::{ArtifactEntryOrdinal, StaticArtifactRegistration, StaticEntryDescriptor};
 pub use symbol::{

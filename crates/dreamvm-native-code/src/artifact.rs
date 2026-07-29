@@ -12,6 +12,9 @@ use crate::{AbiVersion, CpuProfile, Endianness, ObjectFormat, TargetSpec};
 pub const ARTIFACT_KEY_ENCODING_VERSION: u16 = 1;
 
 const ARTIFACT_KEY_MAGIC: &[u8; 8] = b"DREAMAOT";
+const MAX_ARTIFACT_KEY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ARTIFACT_KEY_STRING_BYTES: usize = 1024 * 1024;
+const MAX_ARTIFACT_KEY_COLLECTION_ENTRIES: usize = 1_048_576;
 
 /// SHA-256 fingerprint of a versioned artifact input.
 ///
@@ -282,6 +285,132 @@ impl PersistentArtifactKey {
         out.0
     }
 
+    /// Decode one exact canonical persistent-key encoding.
+    ///
+    /// The decoder applies hard size bounds, accepts only the current exact
+    /// schema, and rejects unordered or duplicate map/set entries. Successful
+    /// decoding therefore round-trips byte-for-byte through
+    /// [`Self::canonical_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactKeyDecodeError`] for malformed, noncanonical, or
+    /// unsupported input.
+    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, ArtifactKeyDecodeError> {
+        if bytes.len() > MAX_ARTIFACT_KEY_BYTES {
+            return Err(ArtifactKeyDecodeError::Limit {
+                what: "artifact key bytes",
+                actual: bytes.len() as u64,
+                limit: MAX_ARTIFACT_KEY_BYTES,
+            });
+        }
+
+        let mut decoder = Decoder::new(bytes);
+        if decoder.take(ARTIFACT_KEY_MAGIC.len())? != ARTIFACT_KEY_MAGIC {
+            return Err(ArtifactKeyDecodeError::InvalidMagic);
+        }
+        let version = decoder.u16()?;
+        if version != ARTIFACT_KEY_ENCODING_VERSION {
+            return Err(ArtifactKeyDecodeError::UnsupportedVersion(version));
+        }
+        let beam = RawBeamSha256::new(decoder.array()?);
+
+        let schemas = ArtifactSchemaVersions {
+            native_abi: AbiVersion::new(decoder.u16()?, decoder.u16()?),
+            manifest: decoder.u32()?,
+            lowering: decoder.u32()?,
+            helper: decoder.u32()?,
+            dispatch: decoder.u32()?,
+            admission: decoder.u32()?,
+            deopt: decoder.u32()?,
+            continuation: decoder.u32()?,
+            cost: decoder.u32()?,
+        };
+        let compiler = CompilerIdentity {
+            backend: decoder.string("compiler backend")?,
+            version: decoder.string("compiler version")?,
+            shared_flags: decoder.string_map("compiler shared flags")?,
+        };
+        let triple = decoder.string("target triple")?;
+        let object_format = match decoder.u8()? {
+            1 => ObjectFormat::Elf,
+            2 => ObjectFormat::Coff,
+            3 => ObjectFormat::MachO,
+            tag => {
+                return Err(ArtifactKeyDecodeError::UnknownTag {
+                    kind: "object format",
+                    tag,
+                });
+            }
+        };
+        let endianness = match decoder.u8()? {
+            1 => Endianness::Little,
+            2 => Endianness::Big,
+            tag => {
+                return Err(ArtifactKeyDecodeError::UnknownTag {
+                    kind: "endianness",
+                    tag,
+                });
+            }
+        };
+        let pointer_width = decoder.u8()?;
+        let cpu_profile = match decoder.u8()? {
+            1 => CpuProfile::Baseline,
+            2 => CpuProfile::Native {
+                cpu_name: decoder.string("native CPU name")?,
+            },
+            tag => {
+                return Err(ArtifactKeyDecodeError::UnknownTag {
+                    kind: "CPU profile",
+                    tag,
+                });
+            }
+        };
+        let target = TargetSpec {
+            triple,
+            object_format,
+            endianness,
+            pointer_width,
+            cpu_profile,
+            isa_flags: decoder.string_map("ISA flags")?,
+        };
+        let codegen = CodegenPolicy {
+            optimization_level: decoder.string("optimization level")?,
+            calling_convention: decoder.string("calling convention")?,
+            relocation_model: decoder.string("relocation model")?,
+            code_model: decoder.string("code model")?,
+            preserve_frame_pointers: decoder.boolean()?,
+            unwind: decoder.boolean()?,
+            per_function_sections: decoder.boolean()?,
+            use_colocated_libcalls: decoder.boolean()?,
+        };
+        let runtime = RuntimeIdentity {
+            otp_release: decoder.string("OTP release")?,
+            runtime_profile: decoder.string("runtime profile")?,
+            runtime_archives: decoder.fingerprint_map("runtime archives")?,
+            features: decoder.string_set("runtime features")?,
+            capabilities: decoder.string_set("runtime capabilities")?,
+            helper_abi: Fingerprint::new(decoder.array()?),
+            bif_abi: Fingerprint::new(decoder.array()?),
+        };
+        if decoder.remaining() != 0 {
+            return Err(ArtifactKeyDecodeError::TrailingBytes(decoder.remaining()));
+        }
+
+        let key = Self {
+            beam,
+            dimensions: ArtifactDimensions {
+                schemas,
+                compiler,
+                target,
+                codegen,
+                runtime,
+            },
+        };
+        debug_assert_eq!(key.canonical_bytes(), bytes);
+        Ok(key)
+    }
+
     /// Hash the canonical encoding with SHA-256.
     pub fn digest(&self) -> ArtifactKeyDigest {
         ArtifactKeyDigest::new(Sha256::digest(self.canonical_bytes()).into())
@@ -306,6 +435,75 @@ impl fmt::Display for PersistentArtifactError {
 }
 
 impl std::error::Error for PersistentArtifactError {}
+
+/// Why canonical persistent-key bytes cannot be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactKeyDecodeError {
+    /// The fixed key prefix did not match.
+    InvalidMagic,
+    /// Only the exact current pre-1.0 encoding is accepted.
+    UnsupportedVersion(u16),
+    /// Input ended before a field was complete.
+    Truncated,
+    /// Bytes remained after the one encoded key.
+    TrailingBytes(usize),
+    /// A length or count exceeded its correctness bound.
+    Limit {
+        /// The bounded field.
+        what: &'static str,
+        /// Decoded value.
+        actual: u64,
+        /// Maximum accepted value.
+        limit: usize,
+    },
+    /// A wire length did not fit the host address space.
+    HostSize(&'static str),
+    /// A tagged value is not defined by this schema.
+    UnknownTag {
+        /// Tagged value family.
+        kind: &'static str,
+        /// Unrecognized tag.
+        tag: u8,
+    },
+    /// A boolean was not encoded as zero or one.
+    InvalidBool(u8),
+    /// A string was not valid UTF-8.
+    InvalidUtf8(&'static str),
+    /// A map or set was not in strictly increasing canonical order.
+    NonCanonicalOrder(&'static str),
+}
+
+impl fmt::Display for ArtifactKeyDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMagic => f.write_str("invalid persistent artifact key magic"),
+            Self::UnsupportedVersion(version) => {
+                write!(
+                    f,
+                    "unsupported persistent artifact key encoding version {version}"
+                )
+            }
+            Self::Truncated => f.write_str("truncated persistent artifact key"),
+            Self::TrailingBytes(bytes) => {
+                write!(f, "{bytes} trailing bytes after persistent artifact key")
+            }
+            Self::Limit {
+                what,
+                actual,
+                limit,
+            } => write!(f, "{what} {actual} exceeds limit {limit}"),
+            Self::HostSize(what) => write!(f, "{what} does not fit this host's address space"),
+            Self::UnknownTag { kind, tag } => write!(f, "unknown {kind} tag {tag}"),
+            Self::InvalidBool(value) => write!(f, "invalid artifact key boolean byte {value}"),
+            Self::InvalidUtf8(what) => write!(f, "invalid UTF-8 in {what}"),
+            Self::NonCanonicalOrder(what) => {
+                write!(f, "{what} is not in strictly increasing canonical order")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArtifactKeyDecodeError {}
 
 #[derive(Default)]
 struct Encoder(Vec<u8>);
@@ -361,6 +559,142 @@ impl Encoder {
             self.string(name);
             self.fixed(fingerprint.as_bytes());
         }
+    }
+}
+
+struct Decoder<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Decoder<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.position
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], ArtifactKeyDecodeError> {
+        let end = self
+            .position
+            .checked_add(len)
+            .ok_or(ArtifactKeyDecodeError::Truncated)?;
+        if end > self.bytes.len() {
+            return Err(ArtifactKeyDecodeError::Truncated);
+        }
+        let value = &self.bytes[self.position..end];
+        self.position = end;
+        Ok(value)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], ArtifactKeyDecodeError> {
+        Ok(self.take(N)?.try_into().expect("length checked above"))
+    }
+
+    fn u8(&mut self) -> Result<u8, ArtifactKeyDecodeError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, ArtifactKeyDecodeError> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, ArtifactKeyDecodeError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, ArtifactKeyDecodeError> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn boolean(&mut self) -> Result<bool, ArtifactKeyDecodeError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            value => Err(ArtifactKeyDecodeError::InvalidBool(value)),
+        }
+    }
+
+    fn bounded_len(
+        &mut self,
+        what: &'static str,
+        limit: usize,
+    ) -> Result<usize, ArtifactKeyDecodeError> {
+        let value = self.u64()?;
+        if value > limit as u64 {
+            return Err(ArtifactKeyDecodeError::Limit {
+                what,
+                actual: value,
+                limit,
+            });
+        }
+        usize::try_from(value).map_err(|_| ArtifactKeyDecodeError::HostSize(what))
+    }
+
+    fn string(&mut self, what: &'static str) -> Result<String, ArtifactKeyDecodeError> {
+        let len = self.bounded_len(what, MAX_ARTIFACT_KEY_STRING_BYTES)?;
+        let bytes = self.take(len)?;
+        let value =
+            std::str::from_utf8(bytes).map_err(|_| ArtifactKeyDecodeError::InvalidUtf8(what))?;
+        Ok(value.to_owned())
+    }
+
+    fn string_map(
+        &mut self,
+        what: &'static str,
+    ) -> Result<BTreeMap<String, String>, ArtifactKeyDecodeError> {
+        let count = self.bounded_len(what, MAX_ARTIFACT_KEY_COLLECTION_ENTRIES)?;
+        let mut values = BTreeMap::new();
+        let mut previous: Option<String> = None;
+        for _ in 0..count {
+            let key = self.string(what)?;
+            if previous.as_ref().is_some_and(|value| value >= &key) {
+                return Err(ArtifactKeyDecodeError::NonCanonicalOrder(what));
+            }
+            let value = self.string(what)?;
+            previous = Some(key.clone());
+            values.insert(key, value);
+        }
+        Ok(values)
+    }
+
+    fn string_set(
+        &mut self,
+        what: &'static str,
+    ) -> Result<BTreeSet<String>, ArtifactKeyDecodeError> {
+        let count = self.bounded_len(what, MAX_ARTIFACT_KEY_COLLECTION_ENTRIES)?;
+        let mut values = BTreeSet::new();
+        let mut previous: Option<String> = None;
+        for _ in 0..count {
+            let value = self.string(what)?;
+            if previous.as_ref().is_some_and(|previous| previous >= &value) {
+                return Err(ArtifactKeyDecodeError::NonCanonicalOrder(what));
+            }
+            previous = Some(value.clone());
+            values.insert(value);
+        }
+        Ok(values)
+    }
+
+    fn fingerprint_map(
+        &mut self,
+        what: &'static str,
+    ) -> Result<BTreeMap<String, Fingerprint>, ArtifactKeyDecodeError> {
+        let count = self.bounded_len(what, MAX_ARTIFACT_KEY_COLLECTION_ENTRIES)?;
+        let mut values = BTreeMap::new();
+        let mut previous: Option<String> = None;
+        for _ in 0..count {
+            let key = self.string(what)?;
+            if previous.as_ref().is_some_and(|value| value >= &key) {
+                return Err(ArtifactKeyDecodeError::NonCanonicalOrder(what));
+            }
+            let value = Fingerprint::new(self.array()?);
+            previous = Some(key.clone());
+            values.insert(key, value);
+        }
+        Ok(values)
     }
 }
 
@@ -487,5 +821,45 @@ mod tests {
         let mut target_dimensions = dimensions(false);
         target_dimensions.target.triple = "aarch64-unknown-linux-gnu".to_owned();
         assert_ne!(baseline.digest(), key(target_dimensions).digest());
+    }
+
+    #[test]
+    fn canonical_key_decoder_round_trips_and_rejects_noncanonical_input() {
+        let key = key(dimensions(false));
+        let bytes = key.canonical_bytes();
+        assert_eq!(
+            PersistentArtifactKey::decode_canonical(&bytes),
+            Ok(key.clone())
+        );
+
+        let mut wrong_magic = bytes.clone();
+        wrong_magic[0] ^= 0xff;
+        assert_eq!(
+            PersistentArtifactKey::decode_canonical(&wrong_magic),
+            Err(ArtifactKeyDecodeError::InvalidMagic)
+        );
+
+        assert_eq!(
+            Decoder::new(&[2]).boolean(),
+            Err(ArtifactKeyDecodeError::InvalidBool(2))
+        );
+
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert_eq!(
+            PersistentArtifactKey::decode_canonical(&trailing),
+            Err(ArtifactKeyDecodeError::TrailingBytes(1))
+        );
+
+        let mut unordered = Encoder::default();
+        unordered.u64(2);
+        unordered.string("z");
+        unordered.string("first");
+        unordered.string("a");
+        unordered.string("second");
+        assert_eq!(
+            Decoder::new(&unordered.0).string_map("test map"),
+            Err(ArtifactKeyDecodeError::NonCanonicalOrder("test map"))
+        );
     }
 }
