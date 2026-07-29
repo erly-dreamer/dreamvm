@@ -112,16 +112,18 @@ const CRYPTO_ONE_TIME_COST: u32 = 20;
 /// Baseline cost for `crypto_one_time_aead/{6,7}` (GCM / ChaCha20-Poly1305 AEAD).
 const CRYPTO_ONE_TIME_AEAD_COST: u32 = 30;
 
-/// Baseline cost for `mod_pow/3` (bignum exponentiation; cost scales with bit size).
+/// OTP keeps `mod_exp_nif` direct. This is its baseline descriptor charge, not
+/// a proportional model for arbitrary bignum sizes.
 const CRYPTO_MOD_POW_COST: u32 = 50;
 
-/// Baseline cost for RSA encrypt/decrypt (public-key operation; expensive).
+/// Baseline for OTP-direct RSA encrypt/decrypt.
 const CRYPTO_RSA_CRYPT_COST: u32 = 100;
 
-/// Baseline cost for RSA/ECDSA sign (private-key operation; expensive).
+/// Baseline for ordinary OTP-direct sign algorithms. OTP's separate heavy
+/// entry currently covers only SLH-DSA, which DREAM does not yet implement.
 const CRYPTO_SIGN_COST: u32 = 100;
 
-/// Baseline cost for RSA/ECDSA verify (public-key operation).
+/// Baseline for OTP-direct public-key verification.
 const CRYPTO_VERIFY_COST: u32 = 80;
 
 /// Admission cost for `generate_key/{2,3}`. OTP keeps curve and DH generation

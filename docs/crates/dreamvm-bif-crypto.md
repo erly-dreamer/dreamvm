@@ -170,6 +170,32 @@ all eight OpenSSL-compatible private components, including the nonzero
 coefficient `q^-1 mod p`; missing CRT data fails the operation instead of
 publishing a shorter key.
 
+OTP also keeps `mod_exp_nif`, RSA public/private encryption, verification, and
+ordinary signing on its normal scheduler. Its separate dirty-CPU signing entry
+is selected only for the SLH-DSA variants in the pinned release. DREAM preserves
+that scheduling-class split rather than adding worker handoff to every
+public-key call. The default Rust RSA public-key constructor caps the modulus at
+4096 bits and the public exponent below 2^33; default EC and EdDSA operations
+use fixed-width curves. Ciphertext and padded-message sizes are consequently
+bounded by the selected key on those common paths.
+
+This scheduling decision is separate from proportional reduction accounting.
+`mod_pow/3`, plaintext hashing before a signature, optional OpenSSL domain
+parameters, and private RSA components can still scale with caller-owned input.
+They retain baseline descriptor costs because OTP does not apply a matching
+proportional charge or continuation. A charge applied after a synchronous
+primitive would not preempt it. Those variable-work families remain candidates
+for the wider evidence-led cost and continuation audit, not grounds for moving
+ordinary 2048- or 4096-bit operations to a blocking pool.
+
+The pure-Rust RSA backend has one additional implementation cost for a
+three-component private key `[E, N, D]`: it deterministically recovers `P` and
+`Q` so it can validate and blind private operations. This is bounded factor
+recovery from known exponents, not random prime generation. Supplying OTP's
+five- or eight-component private-key form avoids that reconstruction. Keep this
+case visible in the same cost audit; do not classify every RSA sign or decrypt
+as dirty work because of it.
+
 SRP is available with `c-openssl` through the public `generate_key` and
 `compute_key` functions. It accepts OTP's `{user, [...]}` and `{host, [...]}`
 parameter shapes for SRP-3, SRP-6, and SRP-6a. OTP marks private and derived
@@ -260,8 +286,10 @@ requires reviewing zeroization behavior.
 - SLH-DSA waits on a stable safe backend.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes or non-RSA key-generation work. PBKDF2 follows OTP's direct/dirty
-  threshold and RSA key generation is bounded dirty work; the wider crypto
-  performance and accounting sweep remains open.
+  threshold and RSA key generation is bounded dirty work. Variable-size
+  modular exponentiation, message hashing, optional-backend domain parameters,
+  and three-component RSA private-key reconstruction remain in the wider
+  crypto performance and accounting sweep.
 
 These are compatibility and ownership gaps, not permanent scope exclusions.
 The [backlog](../process/backlog.md) is authoritative for their repair.

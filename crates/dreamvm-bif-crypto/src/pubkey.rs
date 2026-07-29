@@ -22,6 +22,18 @@
 //! raises `error:badarg` (OTP/OpenSSL reject it). Both behaviours probed live
 //! against OTP 29.0.1. Backend: `num-bigint::BigUint::modpow`.
 //!
+//! ## Scheduling
+//!
+//! OTP registers `mod_exp_nif`, `pkey_crypt_nif`, `pkey_sign_nif`, and
+//! `pkey_verify_nif` as ordinary NIFs. Only the separate
+//! `pkey_sign_heavy_nif` entry is dirty CPU work, and OTP 29 routes only
+//! SLH-DSA signing through it. DREAM preserves that split: modular
+//! exponentiation, RSA encrypt/decrypt, and the ordinary sign/verify algorithms
+//! return directly. The default RSA public-key backend bounds moduli at 4096
+//! bits, and the supported EC and EdDSA curves have fixed widths. Variable
+//! message and bignum sizes remain part of the wider proportional-cost audit;
+//! a descriptor charge cannot interrupt an already-running primitive.
+//!
 //! ## RSA padding
 //!
 //! `public_encrypt/4` and `private_decrypt/4`: `{rsa_padding, rsa_pkcs1_padding}`
@@ -2544,5 +2556,150 @@ fn eddsa_verify(data: &Term, signature: &Term, key: &Term) -> Result<bool, Excep
         // Ed448-absent OTP build. A wrong-length public key is a bad ARGUMENT.
         "ed448" => crate::backend::ed448_verify(&msg, &sig_bytes, &pub_bytes),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+#[cfg(test)]
+mod scheduler_class_tests {
+    use std::sync::Arc;
+
+    use dreamvm_error::NativeOutcome;
+    use dreamvm_resources::{async_bif, blocking_pool};
+    use erly_symbols::Atom;
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+
+    use super::*;
+    use crate::BifTable;
+
+    fn atom(name: &str) -> Term {
+        Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
+    }
+
+    fn list(items: impl IntoIterator<Item = Term>) -> Term {
+        let mut items: Vec<_> = items.into_iter().collect();
+        let mut tail = Term::nil();
+        while let Some(item) = items.pop() {
+            tail = Term::cons(item, tail);
+        }
+        tail
+    }
+
+    fn binary_component(value: &rsa::BigUint) -> Term {
+        Term::binary(value.to_bytes_be())
+    }
+
+    fn dispatch_return(table: &BifTable, function: &str, args: &[Term]) -> Term {
+        let bif = table
+            .lookup("crypto", function, args.len() as u32)
+            .unwrap_or_else(|| panic!("crypto:{function}/{} registered", args.len()));
+        match table.dispatch(bif, args).expect("valid crypto call") {
+            NativeOutcome::Return(term) => term,
+            other => panic!(
+                "OTP keeps crypto:{function}/{} on the ordinary scheduler, got {other:?}",
+                args.len()
+            ),
+        }
+    }
+
+    fn test_pid() -> dreamvm_term::Pid {
+        let node = Atom::from_utf8(b"nonode@nohost").expect("static atom");
+        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
+    }
+
+    #[test]
+    fn ordinary_public_key_operations_stay_direct_and_correct() {
+        // Set up the key before installing scheduler attribution. Key generation
+        // has its own dirty-CPU contract; this test covers only ordinary
+        // mod-exp, crypt, sign, and verify calls over an already-owned key.
+        let mut private =
+            rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 512).expect("test RSA key");
+        private.precompute().expect("test RSA CRT values");
+
+        let public_key = list([binary_component(private.e()), binary_component(private.n())]);
+        // Five components avoid the Rust backend's deterministic p/q recovery.
+        // OTP accepts the same CRT-bearing shape on its ordinary pkey NIF path.
+        let private_key = list([
+            binary_component(private.e()),
+            binary_component(private.n()),
+            binary_component(private.d()),
+            binary_component(&private.primes()[0]),
+            binary_component(&private.primes()[1]),
+        ]);
+
+        let accounting = Arc::new(blocking_pool::BlockingPoolAccounting::with_known_pool_size(
+            1,
+        ));
+        blocking_pool::set_current(Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+
+        let table = BifTable::new();
+        let mod_result = dispatch_return(
+            &table,
+            "mod_pow",
+            &[Term::int(2), Term::int(10), Term::int(1_000)],
+        );
+        assert!(
+            matches!(mod_result.view(), ReprView::Binary(bytes) if bytes == [24]),
+            "2^10 mod 1000 is 24"
+        );
+
+        let options = list([Term::tuple(vec![
+            atom("rsa_padding"),
+            atom("rsa_pkcs1_padding"),
+        ])]);
+        let message = Term::binary(b"direct".to_vec());
+        let ciphertext = dispatch_return(
+            &table,
+            "public_encrypt",
+            &[
+                atom("rsa"),
+                message.clone(),
+                public_key.clone(),
+                options.clone(),
+            ],
+        );
+        let plaintext = dispatch_return(
+            &table,
+            "private_decrypt",
+            &[atom("rsa"), ciphertext, private_key.clone(), options],
+        );
+        assert_eq!(plaintext, message, "RSA encrypt/decrypt round trip");
+
+        let signature = dispatch_return(
+            &table,
+            "sign",
+            &[atom("rsa"), atom("sha256"), message.clone(), private_key],
+        );
+        let verified = dispatch_return(
+            &table,
+            "verify",
+            &[atom("rsa"), atom("sha256"), message, signature, public_key],
+        );
+        assert!(
+            matches!(verified.view(), ReprView::Atom(value) if value.atom().as_str() == "true"),
+            "RSA signature verifies"
+        );
+
+        async_bif::clear_current_pid();
+        blocking_pool::clear_current();
+        assert_eq!(
+            accounting.in_flight(),
+            0,
+            "ordinary public-key operations must not enter the blocking pool"
+        );
+    }
+
+    #[test]
+    fn rsa_public_backend_keeps_the_common_path_bounded() {
+        assert_eq!(
+            rsa::RsaPublicKey::MAX_SIZE,
+            4_096,
+            "review scheduling if the backend's public modulus cap changes"
+        );
+        assert_eq!(
+            rsa::RsaPublicKey::MAX_PUB_EXPONENT,
+            (1 << 33) - 1,
+            "review scheduling if the backend's exponent cap changes"
+        );
     }
 }

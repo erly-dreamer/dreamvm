@@ -60,7 +60,10 @@
 //! always schedules it as dirty CPU work. Both build result terms only after
 //! resume. CA-store loading and deep certificate decoding use the same seam
 //! because filesystem access and ASN.1 decoding are unbounded at the BIF
-//! boundary; the crate owns no async runtime of its own.
+//! boundary. OTP keeps modular exponentiation, RSA encrypt/decrypt, ordinary
+//! signing, and verification direct; DREAM does the same instead of adding
+//! worker handoff to common public-key calls. The crate owns no async runtime
+//! of its own.
 //!
 //! The crate forbids unsafe Rust. The default build links no C and needs no C
 //! toolchain: every algorithm it advertises is backed by `ring` or a
