@@ -76,7 +76,8 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
 
 > **Current boundary.** The private consumer projection, complete
 > definition graph, pre-emission CLIF import validation, final ELF inspection,
-> exact manifest product, and generated-project materialization are complete.
+> exact manifest product, generated-project materialization, static linking,
+> descriptor retention, and executable-side provenance are complete.
 > Canonical literal
 > ETF blobs now live in readonly object data and the same final-ELF inspection
 > supplies their manifest identities. Canonical select-case vectors use the
@@ -84,9 +85,8 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
 > rather than pointers. Every current bit-syntax command variant has an
 > exhaustive stable tagged encoding. Strict decoding reconstructs every
 > current material family after verifying its manifest identity and canonical
-> envelope. Static linking and dead-strip retention, object-section discovery,
-> runtime materialization, registration, and execution remain separate later
-> slices.
+> envelope. Object-section discovery, runtime materialization, registration,
+> and execution remain separate later slices.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -112,7 +112,7 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
   portable ETF literals, dense select-case vectors, pointer-free operand
   encodings, and every current typed bit-syntax command. Nonportable terms
   fail closed at their exact material ordinal.
-- [ ] Make generated `dreamvm build` projects compile or copy exact objects,
+- [x] Make generated `dreamvm build` projects compile or copy exact objects,
   link them statically, retain descriptors under dead stripping, and expose
   artifact provenance without runtime-loaded sidecars. The production
   `dreamvm-jit-cranelift` emission seam now returns one exact module's object
@@ -123,10 +123,14 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
   calls that seam, and stages digest-named objects and canonical manifests
   transactionally. Its canonical provenance consumes
   `StaticArtifactRegistrationPlan::from_manifest` for linker symbols and dense
-  ordinals rather than rediscovering catalog entries in CLI glue. Static link
-  arguments, dead-strip retention, linked-executable BIF-inventory
-  reconciliation, descriptor construction, and sidecar-free executable
-  provenance remain open, so this item remains unchecked.
+  ordinals rather than rediscovering catalog entries in CLI glue. A canonical
+  generated link plan passes each exact object directly to the baseline linker
+  and roots both the native-code-owned catalog symbol and every planned entry.
+  Generated Rust constructs the inert catalog descriptors from that same
+  projection and embeds canonical provenance bytes in the executable. A
+  release-link test inspects the final ELF after section garbage collection.
+  Linked-executable BIF-inventory reconciliation stays with runtime
+  registration because no descriptor is published or bound in this slice.
 - [ ] Register the retained catalog without publishing stale artifacts and bind
   only the exact committed current module generation through existing dispatch
   slots.
@@ -156,8 +160,9 @@ materialization stores, an indirect validated runtime-helper catalog, and one
 private complete object-plus-manifest product for portable literals and
 select-case, operand, and bit-syntax vectors. JIT finalization and
 executable-memory ownership remain in the JIT adapter. Canonical static
-material decoding is complete. Static linking, object-section discovery,
-runtime materialization, registration, and execution remain absent.
+material decoding, generated static linking, descriptor retention, and
+executable-side provenance are complete. Object-section discovery, runtime
+materialization, registration, and execution remain absent.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the
@@ -169,6 +174,12 @@ AOT directory only after the complete set succeeds. A malformed or
 nonportable module leaves the last complete set untouched. The provenance
 inventory records application and module identity plus only the catalog
 symbols and ordinals supplied by the native-code registration projection.
+The generated build script consumes a canonical explicit link plan, passes
+each digest-named object directly to the linker, and roots the canonical
+catalog and entry symbols under section garbage collection. Generated Rust
+constructs inert `StaticArtifactRegistration` values and embeds the complete
+canonical provenance record in the executable. It does not publish a catalog
+or construct a generation-specific `CodeCtx`.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -212,11 +223,12 @@ manifest. The manifest binds the exact persistent key, object digest, ABI
 requirements, definitions, catalog order, local contexts, rejected entries,
 and relocations back to the object bytes. Context bindings describe the dense
 runtime table; relocations independently describe actual final-object call
-sites and must all resolve through that table. Static linking and retention,
-object-section discovery, runtime materialization, registration, and execution
-remain open; generated-project file materialization and typed material decoding
-are complete. No consumer discovers retained blobs in a linked object or turns
-them into a generation-owned runtime store yet.
+sites and must all resolve through that table. Generated-project file
+materialization, static linking and retention, executable provenance, and typed
+material decoding are complete. Object-section discovery, runtime
+materialization, registration, and execution remain open. No consumer
+discovers retained blobs in a linked object or turns them into a
+generation-owned runtime store yet.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

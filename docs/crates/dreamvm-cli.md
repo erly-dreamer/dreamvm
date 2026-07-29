@@ -535,8 +535,12 @@ transactional: every module must parse, lower, emit, and validate before the
 generated artifact directory replaces the previous complete set. The
 provenance inventory consumes the native-code crate's manifest-derived static
 registration plan, so this crate does not infer catalog membership or linker
-symbols. These files are internal build products only; static linking,
-dead-strip retention, runtime registration, and AOT execution are not yet
+symbols. A canonical link plan passes each exact object directly to the
+baseline linker and roots the native-code-owned catalog symbol plus every
+planned entry under section garbage collection. Generated Rust constructs the
+inert descriptors from the same projection and embeds canonical provenance
+bytes in the executable. These are internal build products only; linked BIF
+inventory reconciliation, runtime registration, and AOT execution are not yet
 implemented or advertised.
 
 Non-ejected builds use a self-cleaning workspace under

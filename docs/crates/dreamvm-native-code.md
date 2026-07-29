@@ -42,8 +42,9 @@ code.
 - Target representation and a typed support result for the initial baseline
   x86_64 Linux ELF profile.
 - Safe, inert static entry/catalog descriptors and a deterministic
-  manifest-to-linker-symbol projection. No process-wide registry is installed
-  by this crate.
+  manifest-to-linker-symbol projection, including one canonical generated
+  catalog root per artifact. No process-wide registry is installed by this
+  crate.
 
 ## Out of scope
 
@@ -71,9 +72,9 @@ code.
   current 1.2 ABI is a size-negotiated extension: an older prefix requirement
   accepts a larger compatible context, while new code rejects an older or
   truncated context.
-- A submitted link-time registry waits for the generated-build consumer that
-  can test archive retention, duplicate handling, and dead stripping end to
-  end. This crate supplies only inert descriptors meanwhile.
+- Runtime catalog submission waits for generation-specific materialization and
+  BIF-inventory reconciliation. Generated builds now construct and retain this
+  crate's inert descriptors under dead stripping, but do not publish them.
 - Targets beyond baseline x86_64 Linux ELF wait for the corresponding
   Cranelift architecture feature plus link, relocation, and execution coverage.
 - Material serialization bytes remain producer-owned. The manifest records
@@ -122,9 +123,9 @@ code.
   entry label, not the requested head, as its order-independent identity.
 - Unsupported target profiles return structured reasons.
 - Static catalog plans and descriptors are passive values. Plans project only
-  validated catalog definitions to canonical linker symbols and dense
-  ordinals; this crate contains no global registry, object loader, or execution
-  path.
+  validated catalog definitions to canonical entry symbols, one artifact
+  catalog symbol, and dense ordinals; this crate contains no global registry,
+  object loader, or execution path.
 - The layer checker and workspace gate pass.
 
 ## Performance budget

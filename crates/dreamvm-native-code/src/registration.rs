@@ -2,6 +2,9 @@
 
 use crate::{ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactManifest, NativeEntry};
 
+/// Version of the generated static-catalog linker-symbol encoding.
+pub const STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION: u8 = 1;
+
 /// Stable ordinal of one entry within an artifact manifest.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,6 +84,27 @@ impl StaticArtifactRegistrationPlan {
     pub fn entries(&self) -> &[PlannedStaticEntry] {
         &self.entries
     }
+
+    /// Render the canonical linker symbol for this artifact's catalog root.
+    ///
+    /// Generated build glue exports and retains this symbol so section garbage
+    /// collection cannot discard the descriptor or its entry relocations.
+    pub fn catalog_linker_name(&self) -> String {
+        let mut name = String::with_capacity(80);
+        name.push_str("dream_aot_c");
+        push_hex_byte(&mut name, STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION);
+        name.push_str("_a");
+        for &byte in self.artifact.as_bytes() {
+            push_hex_byte(&mut name, byte);
+        }
+        name
+    }
+}
+
+fn push_hex_byte(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(char::from(HEX[usize::from(byte >> 4)]));
+    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
 }
 
 /// One statically linked native entry and its manifest ordinal.
@@ -259,5 +283,9 @@ mod tests {
         }
         assert_eq!(plan.entries()[0].symbol().function().entry_label(), 2);
         assert_eq!(plan.entries()[1].symbol().function().entry_label(), 9);
+        assert_eq!(
+            plan.catalog_linker_name(),
+            format!("dream_aot_c01_a{}", manifest.artifact())
+        );
     }
 }

@@ -467,10 +467,11 @@ references, and nonportable terms. Cursor-based tests cover every current
 bit-syntax command field, and a real bit-syntax BEAM proves deterministic
 object and manifest identities through the production assembly seam. A
 generated-project fixture proves transactional exact object/manifest
-materialization and fail-closed preservation of the last complete set. Static
-linking, object-section discovery, runtime materialization, registration, and
-execution remain open. Strict decoding of the canonical typed material blobs
-is complete.
+materialization and fail-closed preservation of the last complete set. The CLI
+consumer now proves direct static linking and descriptor retention in a final
+release ELF. Object-section discovery, runtime materialization, registration,
+and execution remain open. Strict decoding of the canonical typed material
+blobs is complete.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

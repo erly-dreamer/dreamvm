@@ -261,6 +261,7 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 inventory = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+object = { workspace = true }
 # +fnl/+fnu native_name_encoding test: matches on NativeOutcome from the BIF shim.
 dreamvm-error = { path = "../dreamvm-error" }
 assert_cmd = { workspace = true }

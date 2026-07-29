@@ -1692,6 +1692,7 @@ dependencies = [
  "inventory",
  "mimalloc",
  "nix",
+ "object 0.39.1",
  "predicates",
  "proc-macro2",
  "rcgen",
