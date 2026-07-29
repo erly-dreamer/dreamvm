@@ -147,7 +147,7 @@ pub(crate) fn expect_tuple<'a>(
     }
 }
 
-/// Collect a proper list (including nil) into a `Vec<&Term>`.
+/// Borrow the elements of a proper list (including nil).
 ///
 /// OTP's empty list can arrive as either `Term::Nil` or
 /// `Term::List { elements: [], tail: Box::new(Term::Nil) }`.
@@ -155,9 +155,9 @@ pub(crate) fn expect_tuple<'a>(
 pub(crate) fn expect_list<'a>(
     t: &'a Term,
     ctx: &'static str,
-) -> Result<Vec<&'a Term>, ReplyParseError> {
+) -> Result<&'a [Term], ReplyParseError> {
     match t {
-        Term::Nil => Ok(Vec::new()),
+        Term::Nil => Ok(&[]),
         Term::List { elements, tail } => {
             // Reject improper lists.
             if !matches!(tail.as_ref(), Term::Nil) {
@@ -168,7 +168,7 @@ pub(crate) fn expect_list<'a>(
                     },
                 });
             }
-            Ok(elements.iter().collect())
+            Ok(elements)
         }
         other => Err(ReplyParseError::UnexpectedShape {
             context: ctx,

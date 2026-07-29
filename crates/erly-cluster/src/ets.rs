@@ -339,7 +339,7 @@ fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<Option<EtsInfo>, ReplyPars
     // Build a map from key-atom -> value for O(n) lookup.
     let mut prop: std::collections::HashMap<&str, &Term> =
         std::collections::HashMap::with_capacity(items.len());
-    for item in &items {
+    for item in items {
         let elems = expect_tuple(item, 2, "ets:info proplist entry")?;
         let key = match &elems[0] {
             Term::Atom(atom) => atom.as_str(),
