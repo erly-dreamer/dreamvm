@@ -27,6 +27,7 @@ use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
+use num_bigint::{BigInt, Sign};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -534,6 +535,17 @@ fn rsa_priv_key() -> Term {
     )
 }
 
+fn rsa_priv_key_integer() -> Term {
+    fn integer(hex: &str) -> Term {
+        Term::bigint_or_int(BigInt::from_bytes_be(Sign::Plus, &unhex(hex)))
+    }
+
+    cons(
+        integer(RSA_E_HEX),
+        cons(integer(RSA_N_HEX), cons(integer(RSA_D_HEX), nil())),
+    )
+}
+
 /// The plaintext the OTP ciphertexts below decrypt to: `<<"dreamvm cross-vm rsa">>`.
 fn rsa_plaintext() -> Vec<u8> {
     b"dreamvm cross-vm rsa".to_vec()
@@ -541,6 +553,10 @@ fn rsa_plaintext() -> Vec<u8> {
 
 /// Cross-VM: DREAM's `private_decrypt(rsa, OtpCipher, Priv, pkcs1)` must recover
 /// the plaintext OTP 29.0.1's `public_encrypt` produced under the same key.
+///
+/// This case supplies OTP's integer `key_integer()` representation (rather
+/// than the equivalent binary representation used by the OAEP case below), so
+/// the oracle also covers direct bignum-to-RSA limb marshaling.
 #[test]
 fn rsa_private_decrypt_pkcs1_recovers_otp_cipher() {
     // OTP 29.0.1: crypto:public_encrypt(rsa, Msg, Pub, [{rsa_padding,
@@ -569,7 +585,12 @@ fn rsa_private_decrypt_pkcs1_recovers_otp_cipher() {
         unwrap_or_panic(
             tbl.dispatch(
                 dec,
-                &[atom_term("rsa"), bin_term(otp_cipher), rsa_priv_key(), opts],
+                &[
+                    atom_term("rsa"),
+                    bin_term(otp_cipher),
+                    rsa_priv_key_integer(),
+                    opts,
+                ],
             ),
             "private_decrypt pkcs1 otp cipher",
         ),

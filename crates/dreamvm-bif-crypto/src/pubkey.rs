@@ -72,21 +72,50 @@ use crate::hash::{atom_badarg, atom_notsup, digest_fixed, flatten_iodata};
 // ---------------------------------------------------------------------------
 
 pub(crate) fn key_integer_to_biguint(t: &Term) -> Result<BigUint, Exception> {
-    match t.view() {
-        ReprView::Binary(b) => Ok(BigUint::from_bytes_be(b)),
-        ReprView::Int(n) if n >= 0 => Ok(BigUint::from(n as u64)),
-        ReprView::BigInt(b) => {
-            let (sign, digits) = b.to_u32_digits();
-            if sign == Sign::Minus {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
-            }
-            let mut bytes: Vec<u8> = Vec::new();
-            for d in digits.iter().rev() {
-                bytes.extend_from_slice(&d.to_be_bytes());
-            }
-            Ok(BigUint::from_bytes_be(&bytes))
+    KeyIntegerRef::parse(t).map(KeyIntegerRef::to_biguint)
+}
+
+/// A validated, borrowed view of OTP's `key_integer()` representation.
+///
+/// Keeping validation separate from backend ownership prevents integer terms
+/// from taking a `BigInt -> bytes -> BigUint` round trip. Each backend adapter
+/// below constructs exactly the bignum type its caller needs.
+#[derive(Clone, Copy)]
+enum KeyIntegerRef<'a> {
+    Binary(&'a [u8]),
+    Small(u64),
+    Big(&'a num_bigint::BigInt),
+}
+
+impl<'a> KeyIntegerRef<'a> {
+    fn parse(term: &'a Term) -> Result<Self, Exception> {
+        match term.view() {
+            ReprView::Binary(bytes) => Ok(Self::Binary(bytes)),
+            ReprView::Int(value) if value >= 0 => Ok(Self::Small(value as u64)),
+            ReprView::BigInt(value) if value.sign() != Sign::Minus => Ok(Self::Big(value)),
+            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         }
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    }
+
+    fn to_biguint(self) -> BigUint {
+        match self {
+            Self::Binary(bytes) => BigUint::from_bytes_be(bytes),
+            Self::Small(value) => BigUint::from(value),
+            Self::Big(value) => value
+                .to_biguint()
+                .expect("KeyIntegerRef rejects negative BigInt values"),
+        }
+    }
+
+    fn to_rsa_biguint(self) -> rsa::BigUint {
+        match self {
+            Self::Binary(bytes) => rsa::BigUint::from_bytes_be(bytes),
+            Self::Small(value) => rsa::BigUint::from(value),
+            // The workspace enables rsa's native 64-bit digits. Collecting the
+            // borrowed magnitude directly into its SmallVec creates only the
+            // destination bignum, with no byte or num-bigint intermediate.
+            Self::Big(value) => rsa::BigUint::new_native(value.iter_u64_digits().collect()),
+        }
     }
 }
 
@@ -121,9 +150,13 @@ fn collect_list(t: &Term) -> Result<Vec<Term>, Exception> {
 // ---------------------------------------------------------------------------
 
 /// Convert our `num_bigint::BigUint` to the `rsa` crate's internal `BigUint`
-/// (which is `num-bigint-dig`) by going through bytes.
+/// (`num-bigint-dig`) through their common little-endian limb representation.
 pub(crate) fn to_rsa_biguint(n: &BigUint) -> rsa::BigUint {
-    rsa::BigUint::from_bytes_be(&n.to_bytes_be())
+    rsa::BigUint::new_native(n.iter_u64_digits().collect())
+}
+
+fn key_integer_to_rsa_biguint(term: &Term) -> Result<rsa::BigUint, Exception> {
+    KeyIntegerRef::parse(term).map(KeyIntegerRef::to_rsa_biguint)
 }
 
 fn parse_rsa_public_key(key_list: &Term) -> Result<rsa::RsaPublicKey, Exception> {
@@ -131,8 +164,8 @@ fn parse_rsa_public_key(key_list: &Term) -> Result<rsa::RsaPublicKey, Exception>
     if items.len() < 2 {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let e = to_rsa_biguint(&key_integer_to_biguint(&items[0])?);
-    let n = to_rsa_biguint(&key_integer_to_biguint(&items[1])?);
+    let e = key_integer_to_rsa_biguint(&items[0])?;
+    let n = key_integer_to_rsa_biguint(&items[1])?;
     rsa::RsaPublicKey::new(n, e).map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))
 }
 
@@ -141,13 +174,13 @@ fn parse_rsa_private_key(key_list: &Term) -> Result<rsa::RsaPrivateKey, Exceptio
     if items.len() < 3 {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let e = to_rsa_biguint(&key_integer_to_biguint(&items[0])?);
-    let n = to_rsa_biguint(&key_integer_to_biguint(&items[1])?);
-    let d = to_rsa_biguint(&key_integer_to_biguint(&items[2])?);
+    let e = key_integer_to_rsa_biguint(&items[0])?;
+    let n = key_integer_to_rsa_biguint(&items[1])?;
+    let d = key_integer_to_rsa_biguint(&items[2])?;
     let primes = if items.len() >= 5 {
         vec![
-            to_rsa_biguint(&key_integer_to_biguint(&items[3])?),
-            to_rsa_biguint(&key_integer_to_biguint(&items[4])?),
+            key_integer_to_rsa_biguint(&items[3])?,
+            key_integer_to_rsa_biguint(&items[4])?,
         ]
     } else {
         vec![]
@@ -2556,6 +2589,101 @@ fn eddsa_verify(data: &Term, signature: &Term, key: &Term) -> Result<bool, Excep
         // Ed448-absent OTP build. A wrong-length public key is a bad ARGUMENT.
         "ed448" => crate::backend::ed448_verify(&msg, &sig_bytes, &pub_bytes),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+#[cfg(test)]
+mod key_integer_tests {
+    use num_bigint::BigInt;
+
+    use super::*;
+
+    fn assert_badarg<T>(result: Result<T, Exception>) {
+        let error = match result {
+            Ok(_) => panic!("invalid key_integer must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error.value.view(),
+                ReprView::Atom(value) if value.atom().as_str() == "badarg"
+            ),
+            "invalid key_integer must preserve OTP's badarg reason, got {:?}",
+            error.value
+        );
+    }
+
+    fn assert_conversions(term: &Term, expected: &BigUint) {
+        assert_eq!(
+            key_integer_to_biguint(term).expect("valid key_integer"),
+            *expected
+        );
+        assert_eq!(
+            key_integer_to_rsa_biguint(term).expect("valid RSA key_integer"),
+            rsa::BigUint::from_bytes_be(&expected.to_bytes_be())
+        );
+    }
+
+    #[test]
+    fn borrowed_key_integer_view_preserves_every_term_shape() {
+        assert_conversions(&Term::binary(Vec::new()), &BigUint::ZERO);
+        assert_conversions(
+            &Term::binary(vec![0, 0, 0x12, 0x34]),
+            &BigUint::from(0x1234_u32),
+        );
+        assert_conversions(&Term::int(0), &BigUint::ZERO);
+        assert_conversions(&Term::int(i64::MAX), &BigUint::from(i64::MAX as u64));
+
+        let wide = (BigUint::from(1_u8) << 4_095_usize)
+            | (BigUint::from(1_u8) << 2_047_usize)
+            | BigUint::from(0xfeed_beef_u32);
+        assert_conversions(&Term::bigint(BigInt::from(wide.clone())), &wide);
+    }
+
+    #[test]
+    fn limb_adapters_match_the_former_byte_seam_across_magnitudes() {
+        // Deterministic coverage of limb boundaries and sparse/dense values.
+        // The byte conversion is the former implementation and serves as the
+        // value oracle; production now copies the borrowed magnitude directly.
+        for bits in 0..=4_096_usize {
+            let mut value = BigUint::from((bits as u64).wrapping_mul(0x9e37_79b9));
+            if bits != 0 {
+                value |= BigUint::from(1_u8) << (bits - 1);
+            }
+            if bits > 65 {
+                value |= BigUint::from(0xa5a5_5a5a_u32) << (bits / 2);
+            }
+
+            let term = Term::bigint(BigInt::from(value.clone()));
+            assert_eq!(
+                key_integer_to_biguint(&term).expect("non-negative magnitude"),
+                BigUint::from_bytes_be(&value.to_bytes_be()),
+                "num-bigint adapter at {bits} bits"
+            );
+            assert_eq!(
+                key_integer_to_rsa_biguint(&term).expect("non-negative magnitude"),
+                rsa::BigUint::from_bytes_be(&value.to_bytes_be()),
+                "RSA adapter at {bits} bits"
+            );
+            assert_eq!(
+                to_rsa_biguint(&value),
+                rsa::BigUint::from_bytes_be(&value.to_bytes_be()),
+                "owned num-bigint to RSA adapter at {bits} bits"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_or_negative_key_integers_remain_badarg() {
+        for term in [
+            Term::int(-1),
+            Term::bigint(BigInt::from(-1_i8) << 128_usize),
+            Term::float(1.0),
+            Term::nil(),
+        ] {
+            assert_badarg(key_integer_to_biguint(&term));
+            assert_badarg(key_integer_to_rsa_biguint(&term));
+        }
     }
 }
 

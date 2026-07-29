@@ -147,6 +147,11 @@ tempfile = { workspace = true }
 # `hazmat` enables deterministic encapsulation (encapsulate_deterministic) for
 # the byte-exact encapsulation KAT; only ever used in tests.
 ml-kem = { workspace = true, features = ["hazmat"] }
+criterion = { workspace = true }
+
+[[bench]]
+name = "key_integer_conversion"
+harness = false
 
 [lints]
 workspace = true

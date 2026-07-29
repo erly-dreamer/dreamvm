@@ -150,6 +150,15 @@ Public-key output is often randomized. Tests compare deterministic known-answer
 vectors where possible and otherwise cross-verify OTP-generated signatures,
 ciphertexts, shared secrets, and key records in both directions.
 
+OTP key integers may arrive as integer terms or big-endian binaries.
+The parser validates either form once through a borrowed view, then constructs
+the bignum type required by the selected backend directly. In particular, RSA
+integer components move through native limbs instead of being serialized to
+bytes or copied through a second temporary bignum. Binary inputs retain their
+minimal direct decode. DREAM currently rejects negative integer forms as
+`badarg`; OTP first encodes those integers as minimal two's-complement bytes,
+so this remains an open public-wrapper parity gap rather than an OTP guarantee.
+
 OTP keeps DH, EC, Edwards-curve, and provider-backed fixed-size key generation
 on the ordinary scheduler, so DREAM does too. RSA is different: finding two
 large primes has no useful fixed time bound, and OTP always schedules that NIF
