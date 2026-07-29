@@ -165,9 +165,8 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
 
     // Step 4: parse header.
     let header_section = section_index
-        .sections
-        .iter()
-        .find(|s| s.tag == "erl_crash_dump")
+        .sections_by_tag("erl_crash_dump")
+        .first()
         .ok_or(CrashDumpError::MissingHeader)?;
     let header_body_bytes =
         &bytes[header_section.body_offset..header_section.body_offset + header_section.body_len];
@@ -179,7 +178,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     // node is `nonode@nohost`. We check for `=node:Name` first.
     let local_node_atom = {
         let mut atom = erly_symbols::Atom::from_str("nonode@nohost").unwrap();
-        for section in section_index.sections.iter().filter(|s| s.tag == "node") {
+        for section in section_index.sections_by_tag("node") {
             if let Some(id) = section.id {
                 let stripped = id.trim_matches('\'');
                 if !stripped.is_empty()
@@ -200,9 +199,8 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let mut parse_warnings: Vec<types::ParseWarning> = Vec::new();
 
     let atoms_body = section_index
-        .sections
-        .iter()
-        .find(|s| s.tag == "atoms")
+        .sections_by_tag("atoms")
+        .first()
         .map(|s| &bytes[s.body_offset..s.body_offset + s.body_len])
         .unwrap_or(b"");
     let atoms = parse::atoms::parse_atoms(
@@ -212,9 +210,8 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     )?;
 
     let memory_body = section_index
-        .sections
-        .iter()
-        .find(|s| s.tag == "memory")
+        .sections_by_tag("memory")
+        .first()
         .map(|s| &bytes[s.body_offset..s.body_offset + s.body_len])
         .unwrap_or(b"");
     let memory = parse::memory::parse_memory(
@@ -228,35 +225,32 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         &mut parse_warnings,
     );
 
-    let loaded_modules = parse::loaded_modules::parse_loaded_modules(
-        &section_index.sections,
-        bytes,
-        &mut parse_warnings,
-    );
+    let loaded_modules =
+        parse::loaded_modules::parse_loaded_modules(&section_index, bytes, &mut parse_warnings);
 
     let processes = parse::processes::parse_processes(
-        &section_index.sections,
+        section_index.sections_by_tag("proc"),
         bytes,
         &local_node_atom,
         &mut parse_warnings,
     );
 
     let ports = parse::ports::parse_ports(
-        &section_index.sections,
+        section_index.sections_by_tag("port"),
         bytes,
         &local_node_atom,
         &mut parse_warnings,
     );
 
     let ets_tables = parse::ets::parse_ets_tables(
-        &section_index.sections,
+        section_index.sections_by_tag("ets"),
         bytes,
         &local_node_atom,
         &mut parse_warnings,
     );
 
     let schedulers = parse::scheduler::parse_schedulers(
-        &section_index.sections,
+        section_index.sections_by_tag("scheduler"),
         bytes,
         &local_node_atom,
         &mut parse_warnings,
@@ -268,16 +262,20 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         bytes,
         &mut parse_warnings,
     );
-    let allocators = parse::allocator::parse_allocators(&section_index.sections, bytes);
+    let allocators =
+        parse::allocator::parse_allocators(section_index.sections_by_tag("allocator"), bytes);
     let timers = parse::timer::parse_timers(
-        &section_index.sections,
+        section_index.sections_by_tag("timer"),
         bytes,
         &local_node_atom,
         &mut parse_warnings,
     );
-    let stacks =
-        parse::proc_stack::parse_proc_stacks(&section_index.sections, bytes, &local_node_atom);
-    let funs = parse::fun::parse_funs(&section_index.sections, bytes);
+    let stacks = parse::proc_stack::parse_proc_stacks(
+        section_index.sections_by_tag("proc_stack"),
+        bytes,
+        &local_node_atom,
+    );
+    let funs = parse::fun::parse_funs(section_index.sections_by_tag("fun"), bytes);
 
     // Term-decoded sections stay lazy: the fields below start empty
     // and callers materialise on demand via the methods on

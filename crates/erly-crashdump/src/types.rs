@@ -234,9 +234,9 @@ impl<'a> CrashDump<'a> {
     pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)> {
         let section = self
             .sections
-            .sections
+            .sections_by_tag("proc_heap")
             .iter()
-            .find(|s| s.tag == "proc_heap" && s.id == Some(pid_str))?;
+            .find(|s| s.id == Some(pid_str))?;
         let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
         let body = self.sections.body_at(section);
         let Ok(body_str) = std::str::from_utf8(body) else {
@@ -261,12 +261,7 @@ impl<'a> CrashDump<'a> {
     where
         F: FnMut(ProcessHeap, Vec<ParseWarning>),
     {
-        for section in self
-            .sections
-            .sections
-            .iter()
-            .filter(|s| s.tag == "proc_heap")
-        {
+        for section in self.sections.sections_by_tag("proc_heap") {
             let Some(id) = section.id else {
                 continue;
             };
@@ -295,9 +290,9 @@ impl<'a> CrashDump<'a> {
     ) -> Option<(ProcessMessages, Vec<ParseWarning>)> {
         let section = self
             .sections
-            .sections
+            .sections_by_tag("proc_messages")
             .iter()
-            .find(|s| s.tag == "proc_messages" && s.id == Some(pid_str))?;
+            .find(|s| s.id == Some(pid_str))?;
         let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
         let body = self.sections.body_at(section);
         let Ok(body_str) = std::str::from_utf8(body) else {
@@ -319,12 +314,7 @@ impl<'a> CrashDump<'a> {
     where
         F: FnMut(ProcessMessages, Vec<ParseWarning>),
     {
-        for section in self
-            .sections
-            .sections
-            .iter()
-            .filter(|s| s.tag == "proc_messages")
-        {
+        for section in self.sections.sections_by_tag("proc_messages") {
             let Some(id) = section.id else {
                 continue;
             };
@@ -353,9 +343,9 @@ impl<'a> CrashDump<'a> {
     ) -> Option<(ProcessDictionary, Vec<ParseWarning>)> {
         let section = self
             .sections
-            .sections
+            .sections_by_tag("proc_dictionary")
             .iter()
-            .find(|s| s.tag == "proc_dictionary" && s.id == Some(pid_str))?;
+            .find(|s| s.id == Some(pid_str))?;
         let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
         let body = self.sections.body_at(section);
         let Ok(body_str) = std::str::from_utf8(body) else {
@@ -377,12 +367,7 @@ impl<'a> CrashDump<'a> {
     where
         F: FnMut(ProcessDictionary, Vec<ParseWarning>),
     {
-        for section in self
-            .sections
-            .sections
-            .iter()
-            .filter(|s| s.tag == "proc_dictionary")
-        {
+        for section in self.sections.sections_by_tag("proc_dictionary") {
             let Some(id) = section.id else {
                 continue;
             };
@@ -415,7 +400,7 @@ impl<'a> CrashDump<'a> {
             );
         }
         crate::parse::persistent_terms::parse_persistent_terms(
-            &self.sections.sections,
+            self.sections.sections_by_tag("persistent_terms"),
             self.sections.source,
         )
     }
@@ -435,7 +420,10 @@ impl<'a> CrashDump<'a> {
                 .clone()
                 .map(|lit| (lit, self.literals_warnings.clone()));
         }
-        crate::parse::proc_heap::parse_literals(&self.sections.sections, self.sections.source)
+        crate::parse::proc_heap::parse_literals(
+            self.sections.sections_by_tag("literals"),
+            self.sections.source,
+        )
     }
 
     /// Decode one refc binary by section address (hex string), on
@@ -452,9 +440,9 @@ impl<'a> CrashDump<'a> {
     pub fn parse_binary(&self, addr_str: &str) -> Option<(Option<BinaryData>, Vec<ParseWarning>)> {
         let section = self
             .sections
-            .sections
+            .sections_by_tag("binary")
             .iter()
-            .find(|s| s.tag == "binary" && s.id == Some(addr_str))?;
+            .find(|s| s.id == Some(addr_str))?;
         let address = u64::from_str_radix(addr_str.trim(), 16).ok()?;
         let body = self.sections.body_at(section);
         let Ok(body_str) = std::str::from_utf8(body) else {
@@ -479,7 +467,7 @@ impl<'a> CrashDump<'a> {
     where
         F: FnMut(Option<BinaryData>, Vec<ParseWarning>),
     {
-        for section in self.sections.sections.iter().filter(|s| s.tag == "binary") {
+        for section in self.sections.sections_by_tag("binary") {
             let Some(addr_str) = section.id else {
                 continue;
             };

@@ -5,7 +5,7 @@ use std::str::FromStr;
 use erly_symbols::Atom;
 
 use super::parse_num_or_warn;
-use crate::index::SectionRef;
+use crate::index::SectionIndex;
 use crate::types::{LoadedModuleEntry, LoadedModulesSummary, ParseWarning, WarningTag};
 
 /// Build a `LoadedModulesSummary` from the section list.
@@ -14,14 +14,14 @@ use crate::types::{LoadedModuleEntry, LoadedModulesSummary, ParseWarning, Warnin
 /// per-module sizes. A `=mod:Name` section whose id is not a valid
 /// atom is skipped and recorded as a [`ParseWarning`].
 pub fn parse_loaded_modules(
-    sections: &[SectionRef],
+    sections: &SectionIndex<'_>,
     source: &[u8],
     warnings: &mut Vec<ParseWarning>,
 ) -> LoadedModulesSummary {
     let mut total_bytes: u64 = 0;
     let mut old_total_bytes: Option<u64> = None;
 
-    if let Some(section) = sections.iter().find(|s| s.tag == "loaded_modules") {
+    if let Some(section) = sections.sections_by_tag("loaded_modules").first() {
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");
         for (line_idx, line) in body.lines().enumerate() {
@@ -50,7 +50,7 @@ pub fn parse_loaded_modules(
 
     let mut modules: Vec<LoadedModuleEntry> = Vec::new();
 
-    for section in sections.iter().filter(|s| s.tag == "mod") {
+    for section in sections.sections_by_tag("mod") {
         let Some(mod_name) = section.id else {
             continue;
         };

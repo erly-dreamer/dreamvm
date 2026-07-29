@@ -816,6 +816,11 @@ via `is_truncated()`.
   The section index scans the bytes once and retains only the
   current open section while walking body lines; its auxiliary
   memory scales with section count, not source line count.
+  Eager projections over one tag select their relevant bucket
+  from the secondary index, and lazy id lookups scan only sections
+  carrying the requested tag rather than the whole dump. Multi-tag
+  projections retain source-order scans where diagnostic ordering
+  is observable.
   Allocation is one `Vec` per typed projection plus a
   `SectionIndex` of borrows.
 - Budget: linear in file size, under 2 seconds per GB on a
@@ -825,8 +830,9 @@ via `is_truncated()`.
 - Benchmarks: a `criterion` bench against a synthetic 100MB
   fixture earned at v0.1 because the multi-GB workload is
   realistic and unbounded growth would surface only at scale.
-  The bench measures `from_bytes` end-to-end; the budget
-  asserts a 100MB dump parses in under 200ms on the CI host.
+  The bench measures `from_bytes` end-to-end, plus eager parse
+  and lazy id lookup on a section-dense dump; the budget asserts
+  a 100MB dump parses in under 200ms on the CI host.
 
 ## Test strategy
 

@@ -70,6 +70,22 @@ fn synthetic_dump(target_bytes: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
+fn section_dense_dump(section_count: usize) -> Vec<u8> {
+    let mut out = String::with_capacity(section_count * 16);
+    out.push_str("=erl_crash_dump:0.5\n");
+    out.push_str("Fri Jan  1 00:00:00 2025\n");
+    out.push_str("Slogan: bench\n");
+    out.push_str("System version: Erlang/OTP 28 [erts-16.2]\n");
+    out.push_str("Atoms: 0\n");
+    out.push_str("Calling Thread: scheduler:1\n");
+    for index in 0..section_count {
+        out.push_str(&format!("=other:{index}\n"));
+    }
+    out.push_str("=proc_heap:<0.42.0>\n");
+    out.push_str("=end\n");
+    out.into_bytes()
+}
+
 fn bench_from_bytes(c: &mut Criterion) {
     let dump_100mb = synthetic_dump(100 * 1024 * 1024);
 
@@ -77,6 +93,22 @@ fn bench_from_bytes(c: &mut Criterion) {
         b.iter(|| {
             let result = erly_crashdump::from_bytes(std::hint::black_box(&dump_100mb));
             assert!(result.is_ok());
+        });
+    });
+
+    let section_dense = section_dense_dump(20_000);
+    c.bench_function("from_bytes_20k_sections", |b| {
+        b.iter(|| {
+            let result = erly_crashdump::from_bytes(std::hint::black_box(&section_dense));
+            assert!(result.is_ok());
+        });
+    });
+
+    let parsed = erly_crashdump::from_bytes(&section_dense).expect("valid benchmark dump");
+    c.bench_function("parse_proc_heap_among_20k_sections", |b| {
+        b.iter(|| {
+            let result = parsed.parse_proc_heap(std::hint::black_box("<0.42.0>"));
+            assert!(result.is_some());
         });
     });
 }
