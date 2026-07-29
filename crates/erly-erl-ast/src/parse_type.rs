@@ -185,7 +185,7 @@ fn parse_type_integer(term: &Term) -> Result<TypeExpr, ParseError> {
             anno,
         }),
         _ => {
-            let value = expect_integer_i64(elems[1].clone(), "type_integer_literal")?;
+            let value = expect_integer_i64(&elems[1], "type_integer_literal")?;
             Ok(TypeExpr::Integer { value, anno })
         }
     }
@@ -197,7 +197,7 @@ fn parse_type_char(term: &Term) -> Result<TypeExpr, ParseError> {
     // behaviour of parse_char_expr at the expression level.
     let elems = untagged(term, 3, "char")?;
     let anno = decode_anno(elems[0].clone())?;
-    let value = expect_u32_arity(elems[1].clone(), "type_char_literal")?;
+    let value = expect_u32_arity(&elems[1], "type_char_literal")?;
     Ok(TypeExpr::Char { value, anno })
 }
 

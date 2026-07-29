@@ -643,6 +643,8 @@ or carry explicit engineering-bounded deferral:
     count, with per-clause and per-type-expr allocation. Type
     expressions parse from borrowed ETF terms, allocating the
     typed output without cloning compound wire containers.
+    Integer scalar extraction borrows ETF terms, including every
+    codepoint in string literals, rather than cloning wire values.
     Owned form and expression tuple fields advance through the
     original ETF vector in order, without shifting the remaining
     terms for each field.

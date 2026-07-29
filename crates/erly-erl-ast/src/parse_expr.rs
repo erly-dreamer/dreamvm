@@ -175,7 +175,7 @@ fn parse_integer_expr(term: Term) -> Result<Expr, ParseError> {
             anno,
         }),
         _ => {
-            let value = expect_integer_i64(n_term, "integer_literal")?;
+            let value = expect_integer_i64(&n_term, "integer_literal")?;
             Ok(Expr::Integer { value, anno })
         }
     }
@@ -198,7 +198,7 @@ fn parse_char_expr(term: Term) -> Result<Expr, ParseError> {
     // {char, ANNO, C}  -- C is a non-negative integer
     let mut elems = untagged(term, 3, "char")?;
     let anno = decode_anno(elems.next_field())?;
-    let value = expect_u32_arity(elems.next_field(), "char_codepoint")?;
+    let value = expect_u32_arity(&elems.next_field(), "char_codepoint")?;
     Ok(Expr::Char { value, anno })
 }
 
@@ -228,7 +228,7 @@ fn parse_codepoint_list(term: Term) -> Result<Vec<u32>, ParseError> {
             for elem in elements {
                 let cp = match elem {
                     Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => {
-                        expect_u32_arity(elem.clone(), "string_codepoint")?
+                        expect_u32_arity(elem, "string_codepoint")?
                     }
                     other => {
                         return Err(ParseError::ExpectedInteger {
@@ -452,7 +452,7 @@ fn parse_bin_type_spec(term: Term) -> Result<BinTypeSpec, ParseError> {
             if tag_atom.as_str() != "unit" {
                 return Err(ParseError::UnknownExpressionTag { tag: tag_atom });
             }
-            let size = expect_u32_arity(e.next_field(), "bin_unit")?;
+            let size = expect_u32_arity(&e.next_field(), "bin_unit")?;
             Ok(BinTypeSpec::Unit { size })
         }
         other => Err(ParseError::ExpectedAtom {
@@ -699,7 +699,7 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
                 return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
             }
             let name_atom = expect_atom(inner_elems.next_field())?;
-            let arity_u32 = expect_u32_arity(inner_elems.next_field(), "fun_arity")?;
+            let arity_u32 = expect_u32_arity(&inner_elems.next_field(), "fun_arity")?;
             Ok(Expr::LocalFun {
                 module: None,
                 name: Box::new(Expr::Atom {

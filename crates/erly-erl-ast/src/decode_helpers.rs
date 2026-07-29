@@ -57,13 +57,13 @@ pub(crate) fn expect_atom(term: Term) -> Result<Atom, ParseError> {
     }
 }
 
-/// Consume a term and return its integer value as `i64`, or
+/// Borrow a term and return its integer value as `i64`, or
 /// `ParseError::ExpectedInteger`. `BigInt` values that exceed `i64`
 /// surface as `ParseError::BadIntegerWidth` rather than
 /// `ExpectedInteger`; a big integer is still an integer, but the
 /// caller asked for a narrower width than it carries.
-pub(crate) fn expect_integer_i64(term: Term, context: &'static str) -> Result<i64, ParseError> {
-    match &term {
+pub(crate) fn expect_integer_i64(term: &Term, context: &'static str) -> Result<i64, ParseError> {
+    match term {
         Term::SmallInteger(n) => Ok(i64::from(*n)),
         Term::Integer(n) => Ok(i64::from(*n)),
         Term::BigInt(big) => {
@@ -95,9 +95,9 @@ fn make_bad_width(context: &'static str) -> ParseError {
     ParseError::BadIntegerWidth { context }
 }
 
-/// Consume a term and return its value as `u32` (for arity, line, etc.).
+/// Borrow a term and return its value as `u32` (for arity, line, etc.).
 /// Returns `ParseError::BadIntegerWidth` on overflow.
-pub(crate) fn expect_u32_arity(term: Term, context: &'static str) -> Result<u32, ParseError> {
+pub(crate) fn expect_u32_arity(term: &Term, context: &'static str) -> Result<u32, ParseError> {
     let n = expect_integer_i64(term, context)?;
     u32::try_from(n).map_err(|_| ParseError::BadIntegerWidth { context })
 }

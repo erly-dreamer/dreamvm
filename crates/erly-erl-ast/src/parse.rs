@@ -239,7 +239,7 @@ fn parse_file_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, Pa
     let path_term = elems.next_field();
     let line_term = elems.next_field();
     let path = expect_string(path_term)?;
-    let line = expect_integer_i64(line_term, "file_line")?;
+    let line = expect_integer_i64(&line_term, "file_line")?;
     Ok(Form::File { path, line, anno })
 }
 
@@ -266,7 +266,7 @@ fn parse_function_form(term: Term) -> Result<Form, ParseError> {
     let mut rest = expect_tagged_tuple(term, "function", 5)?;
     let anno = decode_anno(rest.next_field())?;
     let name = expect_atom(rest.next_field())?;
-    let arity = expect_u32_arity(rest.next_field(), "function_arity")?;
+    let arity = expect_u32_arity(&rest.next_field(), "function_arity")?;
     let clause_terms = expect_list_proper(rest.next_field())?;
     let mut clauses = Vec::with_capacity(clause_terms.len());
     for c in clause_terms {
@@ -493,7 +493,7 @@ fn parse_spec_or_callback(
         Term::Tuple(elems) if elems.len() == 2 => {
             let mut e = expect_tuple_arity(name_spec, 2, "spec_name")?;
             let n = expect_atom(e.next_field())?;
-            let a = expect_u32_arity(e.next_field(), "spec_arity")?;
+            let a = expect_u32_arity(&e.next_field(), "spec_arity")?;
             let target = if is_callback {
                 SpecTarget::Callback
             } else {
@@ -512,7 +512,7 @@ fn parse_spec_or_callback(
             let mut e = expect_tuple_arity(name_spec, 3, "spec_name")?;
             let module = expect_atom(e.next_field())?;
             let n = expect_atom(e.next_field())?;
-            let a = expect_u32_arity(e.next_field(), "spec_arity")?;
+            let a = expect_u32_arity(&e.next_field(), "spec_arity")?;
             (SpecTarget::Remote { module }, n, a)
         }
         other => {
@@ -550,6 +550,6 @@ fn parse_spec_or_callback(
 fn parse_fun_ref(term: Term) -> Result<FunRef, ParseError> {
     let mut elems = expect_tuple_arity(term, 2, "fun_ref")?;
     let name = expect_atom(elems.next_field())?;
-    let arity = expect_u32_arity(elems.next_field(), "arity")?;
+    let arity = expect_u32_arity(&elems.next_field(), "arity")?;
     Ok(FunRef { name, arity })
 }
