@@ -31,7 +31,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistTlsConfig};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -488,7 +488,7 @@ impl WsFrame {
 /// An open WebSocket over TLS. The harness owns the stream and exposes
 /// send_text / read_frame so the LiveView protocol can be driven directly.
 pub struct WsClient {
-    stream: TlsStream<tokio::net::TcpStream>,
+    stream: BufReader<TlsStream<tokio::net::TcpStream>>,
 }
 
 impl WsClient {
@@ -656,6 +656,7 @@ pub async fn ws_connect(
             .map_err(|e| format!("ws upgrade flush: {e}"))?;
 
         // Read the response headers (up to and including \r\n\r\n).
+        let mut stream = BufReader::new(stream);
         let header_end = read_until_double_crlf(&mut stream).await?;
         let header_str = std::str::from_utf8(&header_end)
             .map_err(|e| format!("ws upgrade non-utf8 headers: {e}"))?;
@@ -674,26 +675,38 @@ pub async fn ws_connect(
     }
 }
 
-/// Read from the stream byte-by-byte until `\r\n\r\n` is seen, returning the
-/// bytes up to (and excluding) the terminator. Bounded read so a misbehaving
-/// peer cannot exhaust memory.
+/// Read through `\r\n\r\n`, returning the preceding bytes while retaining any
+/// buffered WebSocket frame bytes. Bounded so a misbehaving peer cannot exhaust
+/// memory.
 async fn read_until_double_crlf(
-    stream: &mut TlsStream<tokio::net::TcpStream>,
+    stream: &mut BufReader<TlsStream<tokio::net::TcpStream>>,
 ) -> Result<Vec<u8>, String> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
     loop {
-        stream
-            .read_exact(&mut byte)
+        let available = stream
+            .fill_buf()
             .await
             .map_err(|e| format!("ws upgrade header read: {e}"))?;
-        buf.push(byte[0]);
-        if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+        if available.is_empty() {
+            return Err("server closed TLS stream during WS upgrade".to_string());
+        }
+        let mut consumed = 0;
+        let mut complete = false;
+        for byte in available {
+            buf.push(*byte);
+            consumed += 1;
+            if buf.ends_with(b"\r\n\r\n") {
+                complete = true;
+                break;
+            }
+            if buf.len() > 16 * 1024 {
+                return Err("ws upgrade headers too large".to_string());
+            }
+        }
+        stream.consume(consumed);
+        if complete {
             buf.truncate(buf.len() - 4);
             return Ok(buf);
-        }
-        if buf.len() > 16 * 1024 {
-            return Err("ws upgrade headers too large".to_string());
         }
     }
 }
