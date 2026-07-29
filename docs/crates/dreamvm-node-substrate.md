@@ -96,6 +96,10 @@ Alias sends and alias-tagged `gen_call` replies classify the reference against
 the VM incarnation: exact-current aliases use the local process/channel alias
 registry, while stale and foreign aliases remain distribution targets. They do
 not shortcut to a local mailbox; this preserves OTP's late-reply cleanup.
+Reply construction also preserves the complete received tag rather than
+rebuilding it from the routing alias. This retains
+`gen_server:multi_call/4`'s outer monitor reference so OTP can correlate the
+reply.
 
 Async monitor and link creation use deferred host effects. The first operation
 validates without publishing lifecycle state; the process home queues the

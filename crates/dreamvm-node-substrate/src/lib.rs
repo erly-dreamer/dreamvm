@@ -591,31 +591,26 @@ impl DreamSubstrateTx {
     ///
     /// - [`GenCallTag::Mref`] -> `{Mref, Reply}` (a bare reference as the first
     ///   tuple element), matching the local caller's `receive {Mref, Reply}`.
-    /// - [`GenCallTag::Alias`] -> `{[alias | Mref], Reply}` (the improper-list
-    ///   alias tag as the first element), matching the OTP 24+ caller's
-    ///   `receive {[alias | Mref], Reply}`.
+    /// - [`GenCallTag::Alias`] -> `{Tag, Reply}`, preserving the complete
+    ///   received alias tag. Ordinary calls use `[alias | AliasRef]`;
+    ///   `gen_server:multi_call/4` uses
+    ///   `[[alias | AliasRef] | MonitorRef]`.
     ///
     /// The built term is identical whether the caller is local or remote; only
     /// the *delivery* differs (see [`Self::reply_gen_call`]): a local caller
     /// gets a direct mailbox enqueue, a remote caller gets the same term routed
-    /// back over dist. The alias tag is preserved verbatim because the caller
-    /// pattern-matches the whole `[alias | Mref]` cons, not the bare ref.
-    fn build_gen_reply(tag: &GenCallTag, reply: DreamTerm) -> DreamTerm {
-        match tag {
-            GenCallTag::Mref(mref) => {
-                let tag_term = DreamTerm::reference(DreamRef::external(mref.clone()));
-                DreamTerm::tuple(vec![tag_term, reply])
-            }
-            GenCallTag::Alias(alias_ref) => {
-                let alias_atom = "alias".parse::<Atom>().expect("'alias' is a valid atom");
-                // [alias | Mref] -- an improper list (Cons with a ref tail).
-                let alias_tag = DreamTerm::cons(
-                    DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(alias_atom, 0, 0)),
-                    DreamTerm::reference(DreamRef::external(alias_ref.clone())),
-                );
-                DreamTerm::tuple(vec![alias_tag, reply])
-            }
-        }
+    /// back over dist. The tag is preserved verbatim because OTP callers
+    /// pattern-match the complete term, including `multi_call`'s outer monitor.
+    fn build_gen_reply(
+        &self,
+        tag: &GenCallTag,
+        reply: DreamTerm,
+    ) -> Result<DreamTerm, SubstrateError> {
+        let tag = match tag {
+            GenCallTag::Mref(mref) => DreamTerm::reference(DreamRef::external(mref.clone())),
+            GenCallTag::Alias { reply_tag, .. } => self.to_dream(reply_tag)?,
+        };
+        Ok(DreamTerm::tuple(vec![tag, reply]))
     }
 
     // --- typed off-VM introspection reads --------------------------------
@@ -931,10 +926,8 @@ impl NodeSubstrate for DreamSubstrateTx {
         reply: EtfTerm,
     ) -> Result<(), Self::Error> {
         let reply = self.to_dream(&reply)?;
-        let msg = transfer_off_heap_term_to_vm(
-            OffHeapTerm::detach(&Self::build_gen_reply(&envelope.tag, reply)),
-            &self.identity_domain,
-        )?;
+        let reply = self.build_gen_reply(&envelope.tag, reply)?;
+        let msg = transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reply), &self.identity_domain)?;
 
         // Route the reply the way OTP `gen:reply/2` does
         // (`lib/stdlib/src/gen.erl`), keyed on the tag shape, not on caller
@@ -954,7 +947,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         // `Node::call`. The bare-Mref arm keeps its pid
         // delivery: a plain monitor-ref reply is a `To ! {Tag, R}` to the caller.
         match &envelope.tag {
-            GenCallTag::Alias(alias_ref) => {
+            GenCallTag::Alias { alias_ref, .. } => {
                 let alias_ref = self.import_source_erased_ref(alias_ref.clone());
                 let dest = if alias_ref.local_parts(&self.identity_domain).is_some() {
                     // Local alias -> the local alias registry (pid / channel /

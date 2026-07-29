@@ -4,8 +4,9 @@
 //! out. Reply-shape assertions are anchored to OTP `gen.erl:240-282`:
 //!
 //! - local path: caller does `receive {Mref, Reply}` -> reply is `{Mref, Reply}`
-//! - alias path (OTP 24+): caller does `receive {[alias | Mref], Reply}` ->
-//!   reply is `{[alias | Mref], Reply}`
+//! - alias path (OTP 24+): the caller matches the complete received tag,
+//!   including `gen_server:multi_call/4`'s
+//!   `[[alias | AliasRef] | MonitorRef]` tag
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -41,6 +42,13 @@ fn test_pid(id: u32) -> ErlPid {
 
 fn test_ref(id: u32) -> ErlRef {
     ErlRef::new(atom(NODE), 0, &[id, 0, 0]).expect("valid ref")
+}
+
+fn alias_tag(alias_ref: &ErlRef) -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![EtfTerm::Atom(Atom::known("alias"))],
+        tail: Box::new(EtfTerm::Reference(alias_ref.clone())),
+    }
 }
 
 /// A substrate wired to a fresh channel; returns the Tx + the drain-side
@@ -136,7 +144,10 @@ fn reply_gen_call_local_alias_routes_to_the_alias_ref() {
     let mref = test_ref(99);
     let envelope = GenCallEnvelope {
         from_pid: caller.clone(),
-        tag: GenCallTag::Alias(mref.clone()),
+        tag: GenCallTag::Alias {
+            alias_ref: mref.clone(),
+            reply_tag: alias_tag(&mref),
+        },
         request: EtfTerm::Nil,
     };
 
@@ -266,9 +277,17 @@ fn reply_gen_call_remote_alias_routes_over_dist_as_alias_send() {
     // hangs forever (the bug this lane fixes).
     let (mut sub, rx) = substrate();
     let mref = remote_ref(42);
+    let monitor_ref = remote_ref(43);
+    let reply_tag = EtfTerm::List {
+        elements: vec![alias_tag(&mref)],
+        tail: Box::new(EtfTerm::Reference(monitor_ref.clone())),
+    };
     let envelope = GenCallEnvelope {
         from_pid: remote_pid(7),
-        tag: GenCallTag::Alias(mref.clone()),
+        tag: GenCallTag::Alias {
+            alias_ref: mref.clone(),
+            reply_tag: reply_tag.clone(),
+        },
         request: EtfTerm::Tuple(vec![
             EtfTerm::Atom(atom("is_auth")),
             EtfTerm::Atom(atom("n")),
@@ -278,15 +297,39 @@ fn reply_gen_call_remote_alias_routes_over_dist_as_alias_send() {
     sub.reply_gen_call(&envelope, EtfTerm::Atom(atom("yes")))
         .expect("reply queues");
 
-    match rx.try_recv().expect("a HostOp was pushed") {
+    let msg = match rx.try_recv().expect("a HostOp was pushed") {
         HostOp::Send {
             dest: SendDest::AliasRef { alias_ref },
+            msg,
             ..
         } => {
             assert_eq!(alias_ref.node_atom(), atom("peer@host"));
             assert_eq!(alias_ref.to_erly(), mref, "alias is the gen:call Mref");
+            msg
         }
         other => panic!("expected HostOp::Send AliasRef for a remote alias caller, got {other:?}"),
+    };
+
+    let elems = match msg.view() {
+        ReprView::Tuple(elements) => elements,
+        other => panic!("expected a two-tuple reply, got {other:?}"),
+    };
+    assert_eq!(elems.len(), 2);
+    let tag = match elems[0].view() {
+        ReprView::Cons(head, tail) => (head, tail),
+        other => panic!("expected the complete multi_call tag, got {other:?}"),
+    };
+    assert!(
+        matches!(tag.0.view(), ReprView::Cons(_, _)),
+        "outer tag head retains [alias | AliasRef]"
+    );
+    match tag.1.view() {
+        ReprView::Ref(actual) => assert_eq!(
+            actual.to_erly(),
+            monitor_ref,
+            "outer tag tail retains MonitorRef"
+        ),
+        other => panic!("expected MonitorRef tail, got {other:?}"),
     }
 }
 
