@@ -27,9 +27,9 @@
 //!
 //! ## Path resolution
 //!
-//! Relative paths in `-args_file` directives are resolved against the
-//! parent file's directory, mirroring OTP's path-join behaviour from
-//! `read_args_file` in `erlexec.c`.
+//! Relative paths in `-args_file` directives are resolved against the process
+//! working directory. OTP passes each directive's filename directly to
+//! `read_args_file`, which opens it without joining it to the including file.
 //!
 //! ## OTP source
 //!
@@ -99,7 +99,7 @@ pub enum VmArgsIncludeError {
 ///
 /// ## Path resolution
 ///
-/// Relative paths are resolved against the **parent file's directory**,
+/// Relative paths are resolved against the process working directory,
 /// mirroring OTP's behaviour in `erlexec.c:get_file_args`.
 ///
 /// ## Cycle detection
@@ -150,8 +150,7 @@ fn load_recursive(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<VmArgs, Vm
         source,
     })?;
 
-    let parent_dir = path.parent().unwrap_or(Path::new("."));
-    let flags = expand_flags(raw.flags, path, parent_dir, seen)?;
+    let flags = expand_flags(raw.flags, path, seen)?;
 
     // Cycle-set management: pop this path so sibling includes (the same file
     // referenced from two positions in a parent) do not trigger a false
@@ -170,7 +169,6 @@ fn load_recursive(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<VmArgs, Vm
 fn expand_flags(
     flags: Vec<VmFlag>,
     source_path: &Path,
-    parent_dir: &Path,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<Vec<VmFlag>, VmArgsIncludeError> {
     let mut out: Vec<VmFlag> = Vec::with_capacity(flags.len());
@@ -190,7 +188,7 @@ fn expand_flags(
                 });
             };
 
-            let include_path = resolve_include_path(parent_dir, include_str);
+            let include_path = PathBuf::from(include_str);
             let abs = canonicalise_include(&include_path)?;
             let child = load_recursive(&abs, seen)?;
 
@@ -202,20 +200,6 @@ fn expand_flags(
     }
 
     Ok(out)
-}
-
-/// Resolve an include path relative to the parent directory.
-///
-/// Absolute paths are used as-is; relative paths are joined onto
-/// `parent_dir`, matching OTP's `filename:join` / `filename:dirname`
-/// pattern in `erlexec.c`.
-fn resolve_include_path(parent_dir: &Path, include: &str) -> PathBuf {
-    let p = PathBuf::from(include);
-    if p.is_absolute() {
-        p
-    } else {
-        parent_dir.join(p)
-    }
 }
 
 /// Canonicalise an include path, mapping a failure to
@@ -245,18 +229,22 @@ mod tests {
         p
     }
 
+    fn args_file(path: &Path) -> Vec<u8> {
+        format!("-args_file {}\n", path.display()).into_bytes()
+    }
+
     // -----------------------------------------------------------------------
     // Happy-path: -args_file expansion
     // -----------------------------------------------------------------------
 
     #[test]
     fn args_file_inlines_child_flags() {
-        // parent.args: -args_file child.args
+        // parent.args: -args_file /absolute/path/to/child.args
         // child.args:  -name foo@host
         // -> parent inherits -name foo@host
         let dir = tempfile::tempdir().unwrap();
-        write_temp(&dir, "child.args", b"-name foo@host\n");
-        write_temp(&dir, "parent.args", b"-args_file child.args\n");
+        let child_path = write_temp(&dir, "child.args", b"-name foo@host\n");
+        write_temp(&dir, "parent.args", &args_file(&child_path));
         let parent_path = dir.path().join("parent.args");
         let args = load_vm_args(&parent_path).expect("should load");
         assert_eq!(args.flags.len(), 1);
@@ -266,16 +254,16 @@ mod tests {
 
     #[test]
     fn args_file_inlined_at_directive_position() {
-        // parent.args: -setcookie c1\n-args_file child.args\n+P 2048
+        // parent.args: -setcookie c1, -args_file /child.args, +P 2048
         // child.args:  -name bar@host
         // -> flags in order: -setcookie, -name, +P
         let dir = tempfile::tempdir().unwrap();
-        write_temp(&dir, "child.args", b"-name bar@host\n");
-        write_temp(
-            &dir,
-            "parent.args",
-            b"-setcookie c1\n-args_file child.args\n+P 2048\n",
+        let child_path = write_temp(&dir, "child.args", b"-name bar@host\n");
+        let parent = format!(
+            "-setcookie c1\n-args_file {}\n+P 2048\n",
+            child_path.display()
         );
+        write_temp(&dir, "parent.args", parent.as_bytes());
         let args = load_vm_args(&dir.path().join("parent.args")).unwrap();
         assert_eq!(args.flags.len(), 3);
         assert_eq!(args.flags[0].name, "-setcookie");
@@ -287,9 +275,9 @@ mod tests {
     fn three_level_nesting() {
         // a.args -> b.args -> c.args; c.args has -name leaf@host
         let dir = tempfile::tempdir().unwrap();
-        write_temp(&dir, "c.args", b"-name leaf@host\n");
-        write_temp(&dir, "b.args", b"-args_file c.args\n");
-        write_temp(&dir, "a.args", b"-args_file b.args\n");
+        let c_path = write_temp(&dir, "c.args", b"-name leaf@host\n");
+        let b_path = write_temp(&dir, "b.args", &args_file(&c_path));
+        write_temp(&dir, "a.args", &args_file(&b_path));
         let args = load_vm_args(&dir.path().join("a.args")).unwrap();
         assert_eq!(args.flags.len(), 1);
         assert_eq!(args.flags[0].name, "-name");
@@ -300,12 +288,10 @@ mod tests {
     fn sibling_includes_do_not_trigger_false_cycle() {
         // parent.args includes child.args twice; same file, not a cycle.
         let dir = tempfile::tempdir().unwrap();
-        write_temp(&dir, "child.args", b"+P 1024\n");
-        write_temp(
-            &dir,
-            "parent.args",
-            b"-args_file child.args\n-args_file child.args\n",
-        );
+        let child_path = write_temp(&dir, "child.args", b"+P 1024\n");
+        let child = child_path.display();
+        let parent = format!("-args_file {child}\n-args_file {child}\n");
+        write_temp(&dir, "parent.args", parent.as_bytes());
         let result = load_vm_args(&dir.path().join("parent.args"));
         // Two copies of +P 1024 -- odd but legal, matching OTP's no-dedup.
         assert!(result.is_ok(), "sibling re-include must not be a cycle");
@@ -322,8 +308,10 @@ mod tests {
         // a.args: -args_file b.args
         // b.args: -args_file a.args
         let dir = tempfile::tempdir().unwrap();
-        write_temp(&dir, "a.args", b"-args_file b.args\n");
-        write_temp(&dir, "b.args", b"-args_file a.args\n");
+        let a_path = dir.path().join("a.args");
+        let b_path = dir.path().join("b.args");
+        write_temp(&dir, "a.args", &args_file(&b_path));
+        write_temp(&dir, "b.args", &args_file(&a_path));
         let err = load_vm_args(&dir.path().join("a.args")).unwrap_err();
         assert!(
             matches!(err, VmArgsIncludeError::CycleDetected { .. }),
@@ -334,7 +322,8 @@ mod tests {
     #[test]
     fn missing_include_returns_include_not_found() {
         let dir = tempfile::tempdir().unwrap();
-        write_temp(&dir, "parent.args", b"-args_file nonexistent.args\n");
+        let missing = dir.path().join("nonexistent.args");
+        write_temp(&dir, "parent.args", &args_file(&missing));
         let err = load_vm_args(&dir.path().join("parent.args")).unwrap_err();
         assert!(
             matches!(err, VmArgsIncludeError::IncludeNotFound { .. }),
@@ -368,5 +357,25 @@ mod tests {
             matches!(err, VmArgsIncludeError::MissingArgsFilePath { .. }),
             "pathless -args_file must be a usage error, got: {err}"
         );
+    }
+
+    #[test]
+    fn relative_args_file_uses_process_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("dreamvm-args-cwd-")
+            .tempdir_in(&cwd)
+            .unwrap();
+        let child_path = write_temp(&dir, "child.args", b"-name cwd@host\n");
+        let nested_dir = dir.path().join("nested");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let relative_child = child_path.strip_prefix(&cwd).unwrap();
+        let parent_path = nested_dir.join("parent.args");
+        std::fs::write(&parent_path, args_file(relative_child)).unwrap();
+
+        let args = load_vm_args(&parent_path).expect("relative include should use cwd");
+        assert_eq!(args.flags.len(), 1);
+        assert_eq!(args.flags[0].name, "-name");
+        assert_eq!(args.flags[0].args, ["cwd@host"]);
     }
 }
