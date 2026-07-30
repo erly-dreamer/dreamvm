@@ -326,6 +326,9 @@ named entries on the public surface:
   available *today* via `FleetSession::fan_out` plus a custom
   per-peer closure that calls the cluster verbs the caller
   wants; the named verb is for the curated common case.
+  A malformed counter retains its decoded ETF shape in
+  `FleetError::BadReply`; an otherwise valid memory snapshot that
+  omits `total` reports `ReplyParseError::MissingField`.
 - **`partition_view`** -- compares every node's
   `nodes(connected)` view to detect splits. Returns a
   `PartitionView` describing the consensus set (intersection of

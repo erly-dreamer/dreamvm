@@ -238,6 +238,14 @@ pub enum ReplyParseError {
         /// A lightweight description of the term that was actually seen.
         got: TermDescription,
     },
+    /// A structurally valid reply omitted a required field.
+    MissingField {
+        /// Human-readable description of what we were parsing when the field
+        /// was found to be absent.
+        context: &'static str,
+        /// Name of the required field that was absent.
+        field: &'static str,
+    },
     /// An atom in the reply was syntactically valid but not a valid
     /// `name@host` node name.
     BadNodeName {
@@ -282,6 +290,9 @@ impl fmt::Display for ReplyParseError {
             Self::UnexpectedShape { context, got } => {
                 write!(f, "unexpected reply shape in {context}: got {got}")
             }
+            Self::MissingField { context, field } => {
+                write!(f, "missing required field {field:?} in {context}")
+            }
             Self::BadNodeName {
                 context,
                 name,
@@ -304,7 +315,10 @@ impl std::error::Error for ReplyParseError {
             Self::BadNodeName { source, .. } => Some(source),
             Self::NetKernel(e) => Some(e),
             Self::Global(e) => Some(e),
-            Self::BadRpc { .. } | Self::UnexpectedShape { .. } | Self::RemoteError { .. } => None,
+            Self::BadRpc { .. }
+            | Self::UnexpectedShape { .. }
+            | Self::MissingField { .. }
+            | Self::RemoteError { .. } => None,
         }
     }
 }

@@ -275,41 +275,138 @@ fn cluster_error_from_system_info_encode(err: SystemInfoError) -> ClusterError {
     }
 }
 
-fn describe_system_info_value(value: &SystemInfoValue) -> TermDescription {
+/// Describe the ETF shape represented by a decoded system-info value.
+///
+/// This is useful when a higher-level operation accepts only a subset of
+/// [`SystemInfoValue`] variants and needs to retain useful diagnostics after
+/// the raw reply term has been decoded.
+pub fn describe_system_info_value(value: &SystemInfoValue) -> TermDescription {
     match value {
-        SystemInfoValue::String(s) => TermDescription::List { length: s.len() },
+        SystemInfoValue::String(s) => TermDescription::List {
+            length: s.chars().count(),
+        },
         SystemInfoValue::Integer(_) | SystemInfoValue::UnsignedInteger(_) => {
             TermDescription::Integer
         }
-        SystemInfoValue::Boolean(_) => TermDescription::Atom("boolean".to_owned()),
-        SystemInfoValue::EmuFlavor(_)
-        | SystemInfoValue::BuildKind(_)
-        | SystemInfoValue::Endianness(_)
-        | SystemInfoValue::DynamicTrace(_)
-        | SystemInfoValue::MultiScheduling(_)
-        | SystemInfoValue::TimeOffset(_)
-        | SystemInfoValue::TimeWarpMode(_)
-        | SystemInfoValue::TolerantTimeofday(_)
-        | SystemInfoValue::UpdateCpuInfo(_) => TermDescription::Atom("typed atom".to_owned()),
+        SystemInfoValue::Boolean(value) => TermDescription::Atom(value.to_string()),
+        SystemInfoValue::EmuFlavor(value) => TermDescription::Atom(
+            match value {
+                erly_system_info::EmuFlavor::Emu => "emu",
+                erly_system_info::EmuFlavor::Jit => "jit",
+            }
+            .to_owned(),
+        ),
+        SystemInfoValue::BuildKind(value) => TermDescription::Atom(
+            match value {
+                erly_system_info::BuildKind::Opt => "opt",
+                erly_system_info::BuildKind::Debug => "debug",
+                erly_system_info::BuildKind::Gcov => "gcov",
+                erly_system_info::BuildKind::Valgrind => "valgrind",
+                erly_system_info::BuildKind::Asan => "asan",
+                erly_system_info::BuildKind::Gprof => "gprof",
+                erly_system_info::BuildKind::Lcnt => "lcnt",
+                erly_system_info::BuildKind::Frmptr => "frmptr",
+            }
+            .to_owned(),
+        ),
+        SystemInfoValue::OsType(_) => TermDescription::Tuple { arity: 2 },
+        SystemInfoValue::OsVersion(_) => TermDescription::Tuple { arity: 3 },
+        SystemInfoValue::Endianness(value) => TermDescription::Atom(
+            match value {
+                erly_system_info::Endianness::Big => "big",
+                erly_system_info::Endianness::Little => "little",
+            }
+            .to_owned(),
+        ),
         SystemInfoValue::LogicalProcessors(Some(_))
         | SystemInfoValue::CpuQuota(Some(_))
         | SystemInfoValue::DelayedNodeTableGc(Some(_))
         | SystemInfoValue::HaltFlushTimeout(Some(_)) => TermDescription::Integer,
-        SystemInfoValue::LogicalProcessors(None)
-        | SystemInfoValue::CpuQuota(None)
-        | SystemInfoValue::DelayedNodeTableGc(None)
-        | SystemInfoValue::HaltFlushTimeout(None) => TermDescription::Atom("sentinel".to_owned()),
+        SystemInfoValue::LogicalProcessors(None) | SystemInfoValue::CpuQuota(None) => {
+            TermDescription::Atom("unknown".to_owned())
+        }
+        SystemInfoValue::DelayedNodeTableGc(None) | SystemInfoValue::HaltFlushTimeout(None) => {
+            TermDescription::Atom("infinity".to_owned())
+        }
+        SystemInfoValue::TimeOffset(value) => TermDescription::Atom(
+            match value {
+                erly_system_info::TimeOffset::Preliminary => "preliminary",
+                erly_system_info::TimeOffset::Final => "final",
+                erly_system_info::TimeOffset::Volatile => "volatile",
+            }
+            .to_owned(),
+        ),
+        SystemInfoValue::TimeWarpMode(value) => TermDescription::Atom(
+            match value {
+                erly_system_info::TimeWarpMode::NoTimeWarp => "no_time_warp",
+                erly_system_info::TimeWarpMode::SingleTimeWarp => "single_time_warp",
+                erly_system_info::TimeWarpMode::MultiTimeWarp => "multi_time_warp",
+            }
+            .to_owned(),
+        ),
         SystemInfoValue::HeapSizes(values) => TermDescription::List {
             length: values.len(),
         },
         SystemInfoValue::Snifs(values) => TermDescription::List {
             length: values.len(),
         },
-        SystemInfoValue::OsType(_)
-        | SystemInfoValue::OsVersion(_)
-        | SystemInfoValue::SequentialTracer(_)
-        | SystemInfoValue::SystemLogger(_)
-        | SystemInfoValue::OpaqueTerm(_) => TermDescription::Other,
+        SystemInfoValue::SequentialTracer(_) => TermDescription::Tuple { arity: 2 },
+        SystemInfoValue::DynamicTrace(value) => TermDescription::Atom(
+            match value {
+                erly_system_info::DynamicTrace::None => "none",
+                erly_system_info::DynamicTrace::DTrace => "dtrace",
+                erly_system_info::DynamicTrace::SystemTap => "systemtap",
+                erly_system_info::DynamicTrace::Lttng => "lttng",
+            }
+            .to_owned(),
+        ),
+        SystemInfoValue::MultiScheduling(value) => TermDescription::Atom(
+            match value {
+                erly_system_info::MultiSchedulingStatus::Disabled => "disabled",
+                erly_system_info::MultiSchedulingStatus::Blocked => "blocked",
+                erly_system_info::MultiSchedulingStatus::BlockedNormal => "blocked_normal",
+                erly_system_info::MultiSchedulingStatus::Enabled => "enabled",
+            }
+            .to_owned(),
+        ),
+        SystemInfoValue::TolerantTimeofday(enabled) => {
+            TermDescription::Atom(if *enabled { "enabled" } else { "disabled" }.to_owned())
+        }
+        SystemInfoValue::UpdateCpuInfo(changed) => {
+            TermDescription::Atom(if *changed { "changed" } else { "unchanged" }.to_owned())
+        }
+        SystemInfoValue::SystemLogger(value) => match value {
+            erly_system_info::SystemLogger::Logger => TermDescription::Atom("logger".to_owned()),
+            erly_system_info::SystemLogger::Undefined => {
+                TermDescription::Atom("undefined".to_owned())
+            }
+            erly_system_info::SystemLogger::Pid(_) => TermDescription::Pid,
+        },
+        SystemInfoValue::OpaqueTerm(term) => crate::error::describe_term(term),
+    }
+}
+
+/// Describe the ETF shape represented by a decoded statistics value.
+///
+/// Higher-level aggregations can use this after decoding when they require a
+/// specific [`StatisticsValue`] variant.
+pub fn describe_statistics_value(value: &StatisticsValue) -> TermDescription {
+    match value {
+        StatisticsValue::Integer(_) => TermDescription::Integer,
+        StatisticsValue::Pair(_, _) | StatisticsValue::Io { .. } => {
+            TermDescription::Tuple { arity: 2 }
+        }
+        StatisticsValue::GarbageCollection { .. } => TermDescription::Tuple { arity: 3 },
+        StatisticsValue::IntegerList(values) => TermDescription::List {
+            length: values.len(),
+        },
+        StatisticsValue::SchedulerWallTime(None) | StatisticsValue::MicrostateAccounting(None) => {
+            TermDescription::Atom("undefined".to_owned())
+        }
+        StatisticsValue::SchedulerWallTime(Some(values)) => TermDescription::List {
+            length: values.len(),
+        },
+        StatisticsValue::MicrostateAccounting(Some(term)) => crate::error::describe_term(term),
     }
 }
 

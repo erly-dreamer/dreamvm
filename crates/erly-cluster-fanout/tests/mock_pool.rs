@@ -22,7 +22,7 @@ use erly_cluster_fanout::{FleetError, FleetSession, NodeDownReason, WhereisTarge
 use erly_dist_pool_blocking::{
     ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy, SkipReason,
 };
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -51,6 +51,17 @@ fn term_list(elements: Vec<Term>) -> Term {
 
 fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::from_utf8(s.as_bytes()).expect("valid atom in test"))
+}
+
+fn big_uint_term(value: u64) -> Term {
+    let mut digits = value.to_le_bytes().to_vec();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    })
 }
 
 fn make_pool(adapters: Vec<Result<MockAdapter, ConnectError>>) -> Pool<MockAdapter> {
@@ -865,4 +876,67 @@ fn cluster_topology_returns_nodes_connected_views() {
         Some(&vec![n3]),
         "second scripted peer should report connected nodes"
     );
+}
+
+#[test]
+fn health_fingerprints_reports_missing_memory_total() {
+    let peer = node("health_missing_total@127.0.0.1");
+    let mut pool = make_pool(vec![Ok(scripted_adapter(vec![
+        Term::SmallInteger(12),
+        Term::Nil,
+    ]))]);
+    pool.add_peer(peer.clone());
+    drain_until_all_up(
+        &mut pool,
+        std::slice::from_ref(&peer),
+        Duration::from_secs(2),
+    );
+
+    let result = FleetSession::new(&mut pool).health_fingerprints(Duration::from_millis(200));
+
+    assert!(result.successes.is_empty());
+    assert_eq!(result.failures.len(), 1);
+    assert!(matches!(
+        &result.failures[0].1,
+        FleetError::BadReply {
+            reason: ReplyParseError::MissingField {
+                context: "memory.total in health_fingerprint",
+                field: "total",
+            },
+        }
+    ));
+}
+
+#[test]
+fn health_fingerprints_reports_run_queue_integer_overflow() {
+    let peer = node("health_run_queue_overflow@127.0.0.1");
+    let memory = term_list(vec![Term::Tuple(vec![
+        atom_term("total"),
+        Term::SmallInteger(64),
+    ])]);
+    let mut pool = make_pool(vec![Ok(scripted_adapter(vec![
+        Term::SmallInteger(12),
+        memory,
+        big_uint_term(u64::from(u32::MAX) + 1),
+    ]))]);
+    pool.add_peer(peer.clone());
+    drain_until_all_up(
+        &mut pool,
+        std::slice::from_ref(&peer),
+        Duration::from_secs(2),
+    );
+
+    let result = FleetSession::new(&mut pool).health_fingerprints(Duration::from_millis(200));
+
+    assert!(result.successes.is_empty());
+    assert_eq!(result.failures.len(), 1);
+    assert!(matches!(
+        &result.failures[0].1,
+        FleetError::BadReply {
+            reason: ReplyParseError::UnexpectedShape {
+                context: "statistics(run_queue) value exceeds u32 range",
+                got: TermDescription::Integer,
+            },
+        }
+    ));
 }

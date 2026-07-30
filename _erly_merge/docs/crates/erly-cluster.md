@@ -382,6 +382,10 @@ pub fn memory(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Memo
 
 pub fn statistics(rpc: &mut Rpc, key: StatisticsKey) -> Result<(PendingId, DistMessage, ReplyParser<StatisticsValue>), ClusterError>;
 
+pub fn describe_system_info_value(value: &SystemInfoValue) -> TermDescription;
+
+pub fn describe_statistics_value(value: &StatisticsValue) -> TermDescription;
+
 pub fn system_flag(rpc: &mut Rpc, flag: SystemFlag) -> Result<(PendingId, DistMessage, ReplyParser<SystemFlagPrevious>), ClusterError>;
 
 pub fn nodes_filtered(rpc: &mut Rpc, filter: NodeFilter) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError>;
@@ -459,6 +463,12 @@ codec sibling, `ready`) and covers the **complete** OTP
 shaped per the OTP source (some are 2-tuples, some are lists of
 per-scheduler values). `erly-cluster` exposes the full enum
 unchanged via `Session::statistics`.
+
+`describe_system_info_value` and `describe_statistics_value`
+recover the original ETF shape represented by an already-decoded
+value. Higher-level aggregations use them when they accept only a
+specific value variant but still need an accurate
+`ReplyParseError::UnexpectedShape` diagnostic.
 
 ### `code` submodule
 
@@ -670,6 +680,7 @@ pub enum ReplyParseError {
     /// summarized so parser errors remain small.
     BadRpc { context: &'static str, reason: TermDescription },
     UnexpectedShape { context: &'static str, got: TermDescription },
+    MissingField { context: &'static str, field: &'static str },
     BadNodeName {
         context: &'static str,
         name: String,

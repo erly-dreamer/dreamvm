@@ -251,11 +251,11 @@ where
             let pc_val = s.system_info_one(SystemInfoKey::ProcessCount, timeout)?;
             let process_count = match pc_val {
                 SystemInfoValue::UnsignedInteger(n) => n,
-                _other => {
+                other => {
                     return Err(SessionError::BadReply {
                         reason: erly_cluster::ReplyParseError::UnexpectedShape {
                             context: "system_info(process_count) in health_fingerprint",
-                            got: erly_cluster::TermDescription::Other,
+                            got: erly_cluster::system::describe_system_info_value(&other),
                         },
                     });
                 }
@@ -266,9 +266,9 @@ where
                 Some(n) => n,
                 None => {
                     return Err(SessionError::BadReply {
-                        reason: erly_cluster::ReplyParseError::UnexpectedShape {
+                        reason: erly_cluster::ReplyParseError::MissingField {
                             context: "memory.total in health_fingerprint",
-                            got: erly_cluster::TermDescription::Nil,
+                            field: "total",
                         },
                     });
                 }
@@ -280,15 +280,15 @@ where
                     u32::try_from(n).map_err(|_| SessionError::BadReply {
                         reason: erly_cluster::ReplyParseError::UnexpectedShape {
                             context: "statistics(run_queue) value exceeds u32 range",
-                            got: erly_cluster::TermDescription::Other,
+                            got: erly_cluster::TermDescription::Integer,
                         },
                     })?
                 }
-                _other => {
+                other => {
                     return Err(SessionError::BadReply {
                         reason: erly_cluster::ReplyParseError::UnexpectedShape {
                             context: "statistics(run_queue) in health_fingerprint",
-                            got: erly_cluster::TermDescription::Other,
+                            got: erly_cluster::system::describe_statistics_value(&other),
                         },
                     });
                 }

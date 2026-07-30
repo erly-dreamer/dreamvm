@@ -20,7 +20,7 @@ use erly_cluster::{
     process::{Item, LinkTarget, MonitorTarget, ProcessInfoKeys, ProcessPriority, ProcessStatus},
     system::{
         NodeFilter, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfoKey,
-        SystemInfoValue,
+        SystemInfoValue, describe_statistics_value, describe_system_info_value,
     },
 };
 use erly_etf::Term;
@@ -153,6 +153,19 @@ fn reply_parse_error_unexpected_shape_displays() {
     let s = format!("{err}");
     assert!(s.contains("test context"), "display: {s}");
     assert!(s.contains("foo"), "display: {s}");
+}
+
+#[test]
+fn reply_parse_error_missing_field_displays() {
+    let err = ReplyParseError::MissingField {
+        context: "memory.total in health_fingerprint",
+        field: "total",
+    };
+
+    assert_eq!(
+        err.to_string(),
+        "missing required field \"total\" in memory.total in health_fingerprint"
+    );
 }
 
 #[test]
@@ -1601,6 +1614,42 @@ fn statistics_io_parses_nested_tuples() {
             input: 1024,
             output: 2048,
         }
+    );
+}
+
+#[test]
+fn decoded_system_info_value_description_retains_wire_shape() {
+    assert_eq!(
+        describe_system_info_value(&SystemInfoValue::Boolean(false)),
+        TermDescription::Atom("false".to_owned())
+    );
+    assert_eq!(
+        describe_system_info_value(&SystemInfoValue::OsVersion(erly_system_info::OsVersion {
+            major: 6,
+            minor: 8,
+            release: 0,
+        })),
+        TermDescription::Tuple { arity: 3 }
+    );
+    assert_eq!(
+        describe_system_info_value(&SystemInfoValue::OpaqueTerm(Term::Map(vec![]))),
+        TermDescription::Map { entries: 0 }
+    );
+}
+
+#[test]
+fn decoded_statistics_value_description_retains_wire_shape() {
+    assert_eq!(
+        describe_statistics_value(&StatisticsValue::Pair(10, 2)),
+        TermDescription::Tuple { arity: 2 }
+    );
+    assert_eq!(
+        describe_statistics_value(&StatisticsValue::SchedulerWallTime(None)),
+        TermDescription::Atom("undefined".to_owned())
+    );
+    assert_eq!(
+        describe_statistics_value(&StatisticsValue::IntegerList(vec![1, 2, 3])),
+        TermDescription::List { length: 3 }
     );
 }
 
