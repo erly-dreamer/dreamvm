@@ -241,6 +241,12 @@ Guard and body failures follow match-spec rules: a failing guard rejects the
 clause, while a body expression evaluated under match-catch produces the atom
 `'EXIT'`. Trace-only forms are rejected by the table dialect.
 
+Compilation records the widest clause's binding slots once. Evaluation reuses
+a scheduler-thread binding buffer across objects and resets its values between
+clauses, mirroring OTP's compiled `num_bindings` and reusable match
+pseudo-process. Table scans therefore do not traverse the pattern again or
+allocate a fresh binding vector for every candidate.
+
 ## Snapshot files
 
 `ets:tab2file/2,3` and `ets:file2tab/1` use the `erly-ets-snapshot` and

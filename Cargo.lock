@@ -1875,6 +1875,7 @@ dependencies = [
  "num-traits",
  "rustc-hash",
  "serde",
+ "stats_alloc",
  "toml 0.8.23",
  "tracing",
 ]

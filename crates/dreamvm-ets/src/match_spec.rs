@@ -873,6 +873,47 @@ pub struct MatchSpecClause {
 pub struct MatchSpec {
     /// Ordered list of clauses. Applied left-to-right; first match wins.
     pub clauses: Vec<MatchSpecClause>,
+    /// Binding slots required by the widest clause.
+    ///
+    /// OTP records this as `MatchProg::num_bindings` while compiling and
+    /// sizes its reusable match pseudo-process from that value.
+    binding_count: usize,
+}
+
+thread_local! {
+    /// Scheduler-thread scratch matching OTP's reusable match pseudo-process.
+    ///
+    /// Taking the vector out keeps nested evaluation safe: a nested run starts
+    /// with an empty cache and returns its allocation independently.
+    static MATCH_BINDINGS: RefCell<Vec<Option<Term>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct MatchBindings {
+    slots: Vec<Option<Term>>,
+}
+
+impl MatchBindings {
+    fn acquire(binding_count: usize) -> Self {
+        let mut slots = MATCH_BINDINGS.with(|cached| std::mem::take(&mut *cached.borrow_mut()));
+        slots.resize(binding_count, None);
+        Self { slots }
+    }
+
+    fn reset(&mut self) {
+        self.slots.fill(None);
+    }
+}
+
+impl Drop for MatchBindings {
+    fn drop(&mut self) {
+        self.slots.clear();
+        MATCH_BINDINGS.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if self.slots.capacity() > cached.capacity() {
+                *cached = std::mem::take(&mut self.slots);
+            }
+        });
+    }
 }
 
 impl MatchSpec {
@@ -1110,12 +1151,11 @@ impl MatchSpec {
     /// clause matches; `None` if no clause matches (the object is excluded
     /// from the `select` result).
     pub fn run_with_env(&self, obj: &Term, env: &MatchEnv) -> Option<Term> {
+        let mut bindings = MatchBindings::acquire(self.binding_count);
         for clause in &self.clauses {
-            // Try to bind variables from the match head.
-            let max_var = max_var_in_pattern(&clause.head);
-            let mut bindings: Vec<Option<Term>> = vec![None; (max_var as usize).saturating_add(1)];
+            bindings.reset();
 
-            if match_pattern(&clause.head, obj, &mut bindings) {
+            if match_pattern(&clause.head, obj, &mut bindings.slots) {
                 // Check guards. Each guard element is an expression followed
                 // by OTP's matchTrue, which requires EXACTLY the atom `true`
                 // (erl_db_util.c:2675-2678):
@@ -1128,7 +1168,7 @@ impl MatchSpec {
                 // so `[{'+',1,1}]` (evaluating to 2) fails the clause, as
                 // does any guard-fail (None). Probed live on OTP 29.0.1.
                 let all_guards_pass = clause.guards.iter().all(|g| {
-                    matches!(eval_expr(g, obj, &bindings, env),
+                    matches!(eval_expr(g, obj, &bindings.slots, env),
                              Some(v) if term_as_bool(&v) == Some(true))
                 });
                 if all_guards_pass {
@@ -1137,7 +1177,7 @@ impl MatchSpec {
                     // do_catch=1 (erl_db_util.c:3098-3105). Any sub-expression
                     // failure substitutes the atom 'EXIT' rather than dropping
                     // the row. The row is always included in the result.
-                    return Some(eval_expr_body(&clause.result, obj, &bindings, env));
+                    return Some(eval_expr_body(&clause.result, obj, &bindings.slots, env));
                 }
             }
         }
@@ -1162,19 +1202,19 @@ impl MatchSpec {
     /// same engine that backs ETS `select`, shared exactly as OTP shares
     /// `db_prog_match` between ETS and tracing.
     pub fn run_trace(&self, args: &Term, env: &MatchEnv) -> TraceMatchResult {
+        let mut bindings = MatchBindings::acquire(self.binding_count);
         for clause in &self.clauses {
-            let max_var = max_var_in_pattern(&clause.head);
-            let mut bindings: Vec<Option<Term>> = vec![None; (max_var as usize).saturating_add(1)];
+            bindings.reset();
 
-            if match_pattern(&clause.head, args, &mut bindings) {
+            if match_pattern(&clause.head, args, &mut bindings.slots) {
                 let all_guards_pass = clause.guards.iter().all(|g| {
-                    matches!(eval_expr(g, args, &bindings, env),
+                    matches!(eval_expr(g, args, &bindings.slots, env),
                              Some(v) if term_as_bool(&v) == Some(true))
                 });
                 if all_guards_pass {
                     let mut actions = TraceActions::default();
                     let message =
-                        eval_trace_body(&clause.result, args, &bindings, env, &mut actions);
+                        eval_trace_body(&clause.result, args, &bindings.slots, env, &mut actions);
                     return TraceMatchResult {
                         message: Some(message),
                         actions,
@@ -1249,6 +1289,7 @@ pub fn compile_trace_match_spec(spec: &Term) -> Result<MatchSpec, String> {
 pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
     let clauses_raw = term_to_list(spec).ok_or("match spec must be a list")?;
     let mut clauses = Vec::with_capacity(clauses_raw.len());
+    let mut binding_count = 0;
     for (i, clause) in clauses_raw.into_iter().enumerate() {
         let ReprView::Tuple(elems) = clause.view() else {
             return Err(format!(
@@ -1262,6 +1303,7 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
             ));
         }
         let head = compile_pattern(&elems[0]).map_err(|e| format!("clause {i} head: {e}"))?;
+        binding_count = binding_count.max(binding_count_for_pattern(&head));
         // Collect the set of variables bound by this clause's head.  Used
         // below to detect unbound variable references in guards and body.
         //
@@ -1300,7 +1342,10 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
             result,
         });
     }
-    Ok(MatchSpec { clauses })
+    Ok(MatchSpec {
+        clauses,
+        binding_count,
+    })
 }
 
 /// Maximum distinct specs memoized per scheduler thread. Small: real callers
@@ -2140,16 +2185,20 @@ fn map_lookup(term: &Term, key: &Term) -> Option<Term> {
     }
 }
 
-fn max_var_in_pattern(pat: &Pattern) -> u32 {
+fn binding_count_for_pattern(pat: &Pattern) -> usize {
     match pat {
         Pattern::Wildcard | Pattern::Literal(_) => 0,
-        Pattern::Variable(n) => *n,
-        Pattern::Tuple(pats) => pats.iter().map(max_var_in_pattern).max().unwrap_or(0),
-        Pattern::Cons(h, t) => max_var_in_pattern(h).max(max_var_in_pattern(t)),
+        Pattern::Variable(n) => (*n as usize).saturating_add(1),
+        Pattern::Tuple(pats) => pats
+            .iter()
+            .map(binding_count_for_pattern)
+            .max()
+            .unwrap_or(0),
+        Pattern::Cons(h, t) => binding_count_for_pattern(h).max(binding_count_for_pattern(t)),
         // Keys are ground; only the value sub-patterns bind variables.
         Pattern::Map(pairs) => pairs
             .iter()
-            .map(|(_, p)| max_var_in_pattern(p))
+            .map(|(_, p)| binding_count_for_pattern(p))
             .max()
             .unwrap_or(0),
     }

@@ -26,6 +26,7 @@ tracing = { workspace = true }
 criterion = { workspace = true }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 serde = { workspace = true }
+stats_alloc = "0.1"
 toml = { workspace = true }
 
 [[bench]]
