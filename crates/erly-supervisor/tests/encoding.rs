@@ -10,7 +10,8 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_supervisor::{
-    ChildSpec, ChildSpecType, ChildStart, Modules, Restart, RpcEnvelope, Shutdown,
+    AutoShutdown, ChildSpec, ChildSpecType, ChildStart, Modules, Restart, RpcEnvelope, Shutdown,
+    encode_check_childspecs_call, encode_check_childspecs_with_auto_shutdown_call,
     encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
     encode_get_childspec_call, encode_restart_child_call, encode_start_child_call_typed,
     encode_terminate_child_call, encode_which_child_call, encode_which_children_call, sup_local,
@@ -71,6 +72,30 @@ fn which_child_encodes_two_arguments() {
     assert_eq!(env.function.as_str(), "which_child");
     assert_eq!(env.label, "supervisor:which_child");
     assert_eq!(extract_list_elements(&env.args), &[sup_ref, id]);
+}
+
+#[test]
+fn check_childspecs_encodes_both_arities_and_options() {
+    let specs = Term::Nil;
+    let one = encode_check_childspecs_call(specs.clone());
+    assert_eq!(one.function.as_str(), "check_childspecs");
+    assert_eq!(
+        extract_list_elements(&one.args),
+        std::slice::from_ref(&specs)
+    );
+
+    for (option, atom_name) in [
+        (AutoShutdown::Undefined, "undefined"),
+        (AutoShutdown::Never, "never"),
+        (AutoShutdown::AnySignificant, "any_significant"),
+        (AutoShutdown::AllSignificant, "all_significant"),
+    ] {
+        let two = encode_check_childspecs_with_auto_shutdown_call(specs.clone(), option);
+        assert_eq!(
+            extract_list_elements(&two.args),
+            &[specs.clone(), atom_term(atom_name)]
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -131,6 +131,8 @@ impl<A: Adapter> SupervisorClient<A> {
     // Read-only queries.
     pub fn which_children(&mut self, sup_ref: Term) -> Result<Vec<ChildInfo>, SupervisorClientError>;
     pub fn which_child(&mut self, sup_ref: Term, id: Term) -> Result<Option<ChildInfo>, SupervisorClientError>;
+    pub fn check_childspecs(&mut self, child_specs: Term) -> Result<ChildSpecValidation, SupervisorClientError>;
+    pub fn check_childspecs_with_auto_shutdown(&mut self, child_specs: Term, auto_shutdown: AutoShutdown) -> Result<ChildSpecValidation, SupervisorClientError>;
     pub fn count_children(&mut self, sup_ref: Term) -> Result<ChildCounts, SupervisorClientError>;
     pub fn get_childspec(&mut self, sup_ref: Term, id: Term) -> Result<Option<Term>, SupervisorClientError>;
     pub fn get_callback_module(&mut self, pid: Pid) -> Result<Atom, SupervisorClientError>;

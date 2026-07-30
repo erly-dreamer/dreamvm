@@ -12,6 +12,42 @@
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
+/// The `auto_shutdown` mode accepted by `supervisor:check_childspecs/2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoShutdown {
+    /// Do not apply an auto-shutdown constraint (`undefined`).
+    Undefined,
+    /// Never shut down automatically.
+    Never,
+    /// Shut down when any significant child exits.
+    AnySignificant,
+    /// Shut down when all significant children exit.
+    AllSignificant,
+}
+
+impl AutoShutdown {
+    pub(crate) fn atom_name(self) -> &'static str {
+        match self {
+            Self::Undefined => "undefined",
+            Self::Never => "never",
+            Self::AnySignificant => "any_significant",
+            Self::AllSignificant => "all_significant",
+        }
+    }
+}
+
+/// The result of syntactic child-spec validation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChildSpecValidation {
+    /// Every child specification is valid.
+    Valid,
+    /// OTP rejected a child specification or option.
+    Invalid {
+        /// The validation reason returned by OTP.
+        reason: Term,
+    },
+}
+
 // ---------------------------------------------------------------------------
 // ChildInfo
 // ---------------------------------------------------------------------------

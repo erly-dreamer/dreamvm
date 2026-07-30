@@ -53,6 +53,8 @@
 //!
 //! **Encoding** (build call terms):
 //! - [`encode_which_children_call`], [`encode_which_child_call`],
+//!   [`encode_check_childspecs_call`],
+//!   [`encode_check_childspecs_with_auto_shutdown_call`],
 //!   [`encode_count_children_call`],
 //!   [`encode_get_childspec_call`], [`encode_get_callback_module_call`].
 //! - Mutating: [`encode_start_child_call`] (typed via
@@ -63,14 +65,15 @@
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_which_children_reply`], [`parse_which_child_reply`],
-//!   [`parse_count_children_reply`],
+//!   [`parse_check_childspecs_reply`], [`parse_count_children_reply`],
 //!   [`parse_get_childspec_reply`], [`parse_get_callback_module_reply`].
 //! - Mutating: [`parse_start_child_reply`], [`parse_restart_child_reply`],
 //!   [`parse_terminate_child_reply`], [`parse_delete_child_reply`].
 //!
 //! **Types**: [`ChildSpec`] and [`ChildStart`] (the builder for
-//! `start_child`), [`ChildCounts`], [`ChildInfo`], [`ChildState`],
-//! [`RestartChildOk`], [`StartChildResult`].
+//! `start_child`), [`AutoShutdown`], [`ChildSpecValidation`],
+//! [`ChildCounts`], [`ChildInfo`], [`ChildState`], [`RestartChildOk`],
+//! [`StartChildResult`].
 //!
 //! **Errors**: [`SupervisorError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
@@ -100,18 +103,20 @@ mod types;
 
 pub use child_spec::{ChildSpec, ChildSpecType, ChildStart, Modules, Restart, Shutdown};
 pub use decoding::{
-    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
-    parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,
-    parse_terminate_child_reply, parse_which_child_reply, parse_which_children_reply,
+    parse_check_childspecs_reply, parse_count_children_reply, parse_delete_child_reply,
+    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
+    parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
+    parse_which_children_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_count_children_call, encode_delete_child_call,
-    encode_get_callback_module_call, encode_get_childspec_call, encode_restart_child_call,
-    encode_start_child_call, encode_start_child_call_typed, encode_terminate_child_call,
-    encode_which_child_call, encode_which_children_call, sup_local, sup_pid,
+    RpcEnvelope, encode_check_childspecs_call, encode_check_childspecs_with_auto_shutdown_call,
+    encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
+    encode_get_childspec_call, encode_restart_child_call, encode_start_child_call,
+    encode_start_child_call_typed, encode_terminate_child_call, encode_which_child_call,
+    encode_which_children_call, sup_local, sup_pid,
 };
 pub use error::{SupervisorError, TermDescription};
 pub use types::{
-    ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildState, ChildType,
-    RestartChildOk, StartChildResult,
+    AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpecValidation,
+    ChildState, ChildType, RestartChildOk, StartChildResult,
 };

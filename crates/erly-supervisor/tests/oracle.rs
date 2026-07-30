@@ -23,10 +23,11 @@
 
 use erly_etf::{Term, decode_with_prefix};
 use erly_supervisor::{
-    ChildModules, ChildState, ChildType, StartChildResult, SupervisorError,
-    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
-    parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,
-    parse_terminate_child_reply, parse_which_child_reply, parse_which_children_reply,
+    ChildModules, ChildSpecValidation, ChildState, ChildType, StartChildResult, SupervisorError,
+    parse_check_childspecs_reply, parse_count_children_reply, parse_delete_child_reply,
+    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
+    parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
+    parse_which_children_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/supervisor_oracle.toml");
@@ -125,6 +126,13 @@ fn supervisor_decoders_match_otp() {
         match entry.bif.as_str() {
             "which_children" => assert_which_children(entry, reply),
             "which_child" => assert_which_child(entry, reply),
+            "check_childspecs" | "check_childspecs_auto" => {
+                assert_eq!(
+                    parse_check_childspecs_reply(reply, "supervisor:check_childspecs")
+                        .expect("check_childspecs oracle"),
+                    ChildSpecValidation::Valid
+                );
+            }
             "count_children" => assert_count_children(entry, reply),
             "get_childspec" => assert_get_childspec(entry, reply),
             "get_callback_module" => assert_get_callback_module(entry, reply),

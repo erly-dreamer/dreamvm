@@ -16,8 +16,8 @@ use erly_symbols::{Atom, Pid};
 
 use crate::error::SupervisorError;
 use crate::types::{
-    ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildState, ChildType,
-    RestartChildOk, StartChildResult,
+    ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpecValidation, ChildState,
+    ChildType, RestartChildOk, StartChildResult,
 };
 
 // ---------------------------------------------------------------------------
@@ -107,6 +107,34 @@ pub fn parse_which_child_reply(
                 && matches!(&fields[1], Term::Atom(atom) if atom.as_str() == "not_found") =>
         {
             Ok(None)
+        }
+        _ => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
+/// Parse `supervisor:check_childspecs/1,2`.
+pub fn parse_check_childspecs_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<ChildSpecValidation, SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(atom) if atom.as_str() == "ok" => Ok(ChildSpecValidation::Valid),
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error") =>
+        {
+            Ok(ChildSpecValidation::Invalid {
+                reason: fields[1].clone(),
+            })
         }
         _ => Err(SupervisorError::UnexpectedReply {
             call,

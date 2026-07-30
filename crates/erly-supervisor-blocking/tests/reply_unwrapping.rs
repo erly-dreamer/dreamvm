@@ -16,7 +16,8 @@ use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_
 use erly_symbols::Pid;
 
 use erly_supervisor_blocking::{
-    ChildCounts, ChildState, ChildType, SupervisorClient, SupervisorClientError,
+    AutoShutdown, ChildCounts, ChildSpecValidation, ChildState, ChildType, SupervisorClient,
+    SupervisorClientError,
 };
 
 fn build_live(replies: Vec<Term>) -> SupervisorClient<MockAdapter> {
@@ -115,6 +116,24 @@ fn which_child_found_and_not_found_decode() {
         live.which_child(atom_term("sup"), atom_term("missing"))
             .expect("which_child missing")
             .is_none()
+    );
+}
+
+#[test]
+fn check_childspecs_both_arities_decode_results() {
+    let reason = atom_term("invalid");
+    let mut live = build_live(vec![
+        atom_term("ok"),
+        Term::Tuple(vec![atom_term("error"), reason.clone()]),
+    ]);
+    assert_eq!(
+        live.check_childspecs(Term::Nil).expect("valid specs"),
+        ChildSpecValidation::Valid
+    );
+    assert_eq!(
+        live.check_childspecs_with_auto_shutdown(Term::Nil, AutoShutdown::AnySignificant)
+            .expect("invalid specs result"),
+        ChildSpecValidation::Invalid { reason }
     );
 }
 

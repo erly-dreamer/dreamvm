@@ -21,6 +21,9 @@ per-reply term decoding. Its methods mirror the blocking sibling:
 Read-only:
 - `which_children(sup_ref)`: list all children with current process state.
 - `which_child(sup_ref, id)`: retrieve one child on OTP 28+.
+- `check_childspecs(child_specs)`: validate child specifications.
+- `check_childspecs_with_auto_shutdown(child_specs, mode)`: validate
+  specifications for a typed `auto_shutdown` mode.
 - `count_children(sup_ref)`: four-counter summary (`specs`, `active`,
   `supervisors`, `workers`).
 - `get_childspec(sup_ref, id)`: retrieve a single child spec by id, or
@@ -98,6 +101,8 @@ sibling:
 
 - `which_children(&self, sup_ref: Term) -> Result<Vec<ChildInfo>, SupervisorClientError>`
 - `which_child(&self, sup_ref: Term, id: Term) -> Result<Option<ChildInfo>, SupervisorClientError>`
+- `check_childspecs(&self, child_specs: Term) -> Result<ChildSpecValidation, SupervisorClientError>`
+- `check_childspecs_with_auto_shutdown(&self, child_specs: Term, auto_shutdown: AutoShutdown) -> Result<ChildSpecValidation, SupervisorClientError>`
 - `count_children(&self, sup_ref: Term) -> Result<ChildCounts, SupervisorClientError>`
 - `get_childspec(&self, sup_ref: Term, id: Term) -> Result<Option<Term>, SupervisorClientError>`
 - `get_callback_module(&self, pid: Pid) -> Result<Atom, SupervisorClientError>`

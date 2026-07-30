@@ -15,7 +15,8 @@
 #                   terminate_child:ID -- terminate_child(SupRef, ID)
 #                   delete_child:ID    -- delete_child(SupRef, ID)
 #                   Empty string means no setup.
-#   bif          -- which_children | which_child | count_children | get_childspec |
+#   bif          -- which_children | which_child | check_childspecs |
+#                   check_childspecs_auto | count_children | get_childspec |
 #                   get_callback_module |
 #                   start_child | restart_child | terminate_child | delete_child
 #   call_args    -- bif-specific arg (child id atom, or "-" when unused)
@@ -79,6 +80,22 @@ call_args   = "no_such_child"
 # ---------------------------------------------------------------------------
 # count_children scenarios
 # ---------------------------------------------------------------------------
+
+[[input]]
+description = "check_childspecs valid"
+strategy    = "one_for_one"
+children    = "checked_child:worker"
+setup_ops   = ""
+bif         = "check_childspecs"
+call_args   = "-"
+
+[[input]]
+description = "check_childspecs valid with auto_shutdown"
+strategy    = "one_for_one"
+children    = "checked_child:worker"
+setup_ops   = ""
+bif         = "check_childspecs_auto"
+call_args   = "never"
 
 [[input]]
 description = "count_children empty supervisor"

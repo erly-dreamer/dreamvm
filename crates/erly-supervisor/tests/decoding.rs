@@ -18,11 +18,11 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_supervisor::{
-    ChildCounts, ChildModules, ChildMutationReason, ChildState, ChildType, StartChildResult,
-    SupervisorError, parse_count_children_reply, parse_delete_child_reply,
-    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
-    parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
-    parse_which_children_reply,
+    ChildCounts, ChildModules, ChildMutationReason, ChildSpecValidation, ChildState, ChildType,
+    StartChildResult, SupervisorError, parse_check_childspecs_reply, parse_count_children_reply,
+    parse_delete_child_reply, parse_get_callback_module_reply, parse_get_childspec_reply,
+    parse_restart_child_reply, parse_start_child_reply, parse_terminate_child_reply,
+    parse_which_child_reply, parse_which_children_reply,
 };
 use erly_symbols::Pid;
 
@@ -135,6 +135,38 @@ fn which_child_badrpc_is_detected_before_shape_decode() {
     let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
     assert!(matches!(
         parse_which_child_reply(reply, WHICH_CHILD),
+        Err(SupervisorError::BadRpc { .. })
+    ));
+}
+
+#[test]
+fn check_childspecs_decodes_valid_and_invalid() {
+    assert_eq!(
+        parse_check_childspecs_reply(atom_term("ok"), "supervisor:check_childspecs").unwrap(),
+        ChildSpecValidation::Valid
+    );
+    let reason = Term::Tuple(vec![atom_term("invalid_child_spec"), Term::Integer(7)]);
+    assert_eq!(
+        parse_check_childspecs_reply(
+            Term::Tuple(vec![atom_term("error"), reason.clone()]),
+            "supervisor:check_childspecs",
+        )
+        .unwrap(),
+        ChildSpecValidation::Invalid { reason }
+    );
+}
+
+#[test]
+fn check_childspecs_rejects_malformed_and_detects_badrpc() {
+    assert!(matches!(
+        parse_check_childspecs_reply(Term::Nil, "supervisor:check_childspecs"),
+        Err(SupervisorError::UnexpectedReply { .. })
+    ));
+    assert!(matches!(
+        parse_check_childspecs_reply(
+            Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]),
+            "supervisor:check_childspecs",
+        ),
         Err(SupervisorError::BadRpc { .. })
     ));
 }

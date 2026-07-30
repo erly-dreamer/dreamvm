@@ -15,8 +15,9 @@ use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;
 
 use erly_supervisor_tokio::{
-    ChildCounts, ChildSpec, ChildSpecType, ChildStart, ChildState, ChildType, ClosedReason,
-    Modules, Restart, Shutdown, StartChildResult, SupervisorClient, SupervisorClientError,
+    AutoShutdown, ChildCounts, ChildSpec, ChildSpecType, ChildSpecValidation, ChildStart,
+    ChildState, ChildType, ClosedReason, Modules, Restart, Shutdown, StartChildResult,
+    SupervisorClient, SupervisorClientError,
 };
 
 fn atom(s: &str) -> erly_symbols::Atom {
@@ -138,6 +139,25 @@ async fn which_child_found_and_not_found_decode() {
             .await
             .expect("which_child missing")
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn check_childspecs_both_arities_decode_results() {
+    let reason = atom_term("invalid");
+    let live = build_live(vec![
+        atom_term("ok"),
+        Term::Tuple(vec![atom_term("error"), reason.clone()]),
+    ]);
+    assert_eq!(
+        live.check_childspecs(Term::Nil).await.expect("valid specs"),
+        ChildSpecValidation::Valid
+    );
+    assert_eq!(
+        live.check_childspecs_with_auto_shutdown(Term::Nil, AutoShutdown::AllSignificant)
+            .await
+            .expect("invalid specs result"),
+        ChildSpecValidation::Invalid { reason }
     );
 }
 

@@ -21,6 +21,8 @@ module covered at v0.1:
 - `supervisor:get_childspec/2` -- retrieve a single child spec by id.
 - `supervisor:get_callback_module/1` -- resolve the callback module
   for a supervisor pid.
+- `supervisor:check_childspecs/1,2` -- validate child specifications,
+  optionally for an `auto_shutdown` mode.
 - `supervisor:start_child/2` -- start a dynamic or regular child.
 - `supervisor:restart_child/2`, `terminate_child/2`, and
   `delete_child/2` -- mutate existing child specs.
@@ -63,6 +65,10 @@ References:
 // Encoders -- one per BIF, plus typed start_child and sup_ref helpers.
 pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope;
 pub fn encode_which_child_call(sup_ref: Term, id: Term) -> RpcEnvelope;
+pub fn encode_check_childspecs_call(child_specs: Term) -> RpcEnvelope;
+pub fn encode_check_childspecs_with_auto_shutdown_call(
+    child_specs: Term, auto_shutdown: AutoShutdown,
+) -> RpcEnvelope;
 pub fn encode_count_children_call(sup_ref: Term) -> RpcEnvelope;
 pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope;
 pub fn encode_get_callback_module_call(pid: Pid) -> RpcEnvelope;
@@ -161,6 +167,10 @@ pub fn parse_which_children_reply(
 pub fn parse_which_child_reply(
     term: Term, call: &'static str,
 ) -> Result<Option<ChildInfo>, SupervisorError>;
+
+pub fn parse_check_childspecs_reply(
+    term: Term, call: &'static str,
+) -> Result<ChildSpecValidation, SupervisorError>;
 
 pub fn parse_count_children_reply(
     term: Term, call: &'static str,
@@ -385,10 +395,6 @@ cannot fail.
   `start_child/2` ship in this crate under *Destructive verbs* above.)
 - **Supervisor lifecycle.** `start_link/2,3`, `stop/1,3` are
   lifecycle operations, not queries.
-- **`check_childspecs/1,2`.** Static validation of child spec shapes
-  without a running supervisor. Out of domain for a live-query codec;
-  a future `erly-supervisor-validate` if a static-analysis caller
-  surfaces.
 - **Supervision tree walk.** Recursive `which_children` traversal across
   nested supervisor trees is live-tier composition out of scope for the
   codec. Design only when a caller profile surfaces.

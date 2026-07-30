@@ -21,6 +21,8 @@
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
+use crate::AutoShutdown;
+
 pub use erly_rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
@@ -59,6 +61,32 @@ pub fn encode_which_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
         function: Atom::known("which_child"),
         args: list2(sup_ref, id),
         label: "supervisor:which_child",
+    }
+}
+
+/// Encode `supervisor:check_childspecs(ChildSpecs)`.
+pub fn encode_check_childspecs_call(child_specs: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("supervisor"),
+        function: Atom::known("check_childspecs"),
+        args: list1(child_specs),
+        label: "supervisor:check_childspecs",
+    }
+}
+
+/// Encode `supervisor:check_childspecs(ChildSpecs, AutoShutdown)`.
+pub fn encode_check_childspecs_with_auto_shutdown_call(
+    child_specs: Term,
+    auto_shutdown: AutoShutdown,
+) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("supervisor"),
+        function: Atom::known("check_childspecs"),
+        args: list2(
+            child_specs,
+            Term::Atom(Atom::known(auto_shutdown.atom_name())),
+        ),
+        label: "supervisor:check_childspecs",
     }
 }
 

@@ -7,11 +7,13 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_supervisor::{
-    ChildCounts, ChildInfo, ChildSpec, RestartChildOk, StartChildResult,
-    encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
-    encode_get_childspec_call, encode_restart_child_call, encode_start_child_call,
-    encode_start_child_call_typed, encode_terminate_child_call, encode_which_child_call,
-    encode_which_children_call, parse_count_children_reply, parse_delete_child_reply,
+    AutoShutdown, ChildCounts, ChildInfo, ChildSpec, ChildSpecValidation, RestartChildOk,
+    StartChildResult, encode_check_childspecs_call,
+    encode_check_childspecs_with_auto_shutdown_call, encode_count_children_call,
+    encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
+    encode_restart_child_call, encode_start_child_call, encode_start_child_call_typed,
+    encode_terminate_child_call, encode_which_child_call, encode_which_children_call,
+    parse_check_childspecs_reply, parse_count_children_reply, parse_delete_child_reply,
     parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
     parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
     parse_which_children_reply,
@@ -137,6 +139,34 @@ impl<A: AsyncAdapter + Send + 'static> SupervisorClient<A> {
     ) -> Result<Option<ChildInfo>, SupervisorClientError> {
         let reply = self.0.run_rpc(encode_which_child_call(sup_ref, id)).await?;
         parse_which_child_reply(reply, "supervisor:which_child").map_err(Into::into)
+    }
+
+    /// Validate child specifications without starting a supervisor.
+    pub async fn check_childspecs(
+        &self,
+        child_specs: Term,
+    ) -> Result<ChildSpecValidation, SupervisorClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_check_childspecs_call(child_specs))
+            .await?;
+        parse_check_childspecs_reply(reply, "supervisor:check_childspecs").map_err(Into::into)
+    }
+
+    /// Validate child specifications for an `auto_shutdown` mode.
+    pub async fn check_childspecs_with_auto_shutdown(
+        &self,
+        child_specs: Term,
+        auto_shutdown: AutoShutdown,
+    ) -> Result<ChildSpecValidation, SupervisorClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_check_childspecs_with_auto_shutdown_call(
+                child_specs,
+                auto_shutdown,
+            ))
+            .await?;
+        parse_check_childspecs_reply(reply, "supervisor:check_childspecs").map_err(Into::into)
     }
 
     // ----- count_children -----

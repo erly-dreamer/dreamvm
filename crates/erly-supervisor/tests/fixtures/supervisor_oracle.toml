@@ -36,7 +36,7 @@ children = "worker_a:worker"
 setup_ops = ""
 bif = "which_children"
 call_args = "-"
-reply_hex = "836c0000000168047708776f726b65725f615877197375705f6f7261636c655f70656572403132372e302e302e3100000062000000006a6adcbb7706776f726b65726c00000001770c6f7261636c655f6368696c646a6a"
+reply_hex = "836c0000000168047708776f726b65725f615877197375705f6f7261636c655f70656572403132372e302e302e3100000062000000006a6adcbc7706776f726b65726c00000001770c6f7261636c655f6368696c646a6a"
 
 [[entry]]
 description = "which_children terminated child undefined state"
@@ -54,7 +54,7 @@ children = "sup_child:supervisor"
 setup_ops = ""
 bif = "which_children"
 call_args = "-"
-reply_hex = "836c00000001680477097375705f6368696c645877197375705f6f7261636c655f70656572403132372e302e302e310000006f000000006a6adcbb770a73757065727669736f726c00000001770c6f7261636c655f6368696c646a6a"
+reply_hex = "836c00000001680477097375705f6368696c645877197375705f6f7261636c655f70656572403132372e302e302e310000006f000000006a6adcbc770a73757065727669736f726c00000001770c6f7261636c655f6368696c646a6a"
 
 [[entry]]
 description = "which_child found"
@@ -63,7 +63,7 @@ children = "lookup_child:worker"
 setup_ops = ""
 bif = "which_child"
 call_args = "lookup_child"
-reply_hex = "83680277026f6b6804770c6c6f6f6b75705f6368696c645877197375705f6f7261636c655f70656572403132372e302e302e3100000075000000006a6adcbb7706776f726b65726c00000001770c6f7261636c655f6368696c646a"
+reply_hex = "83680277026f6b6804770c6c6f6f6b75705f6368696c645877197375705f6f7261636c655f70656572403132372e302e302e3100000075000000006a6adcbc7706776f726b65726c00000001770c6f7261636c655f6368696c646a"
 
 [[entry]]
 description = "which_child not_found"
@@ -73,6 +73,24 @@ setup_ops = ""
 bif = "which_child"
 call_args = "no_such_child"
 reply_hex = "83680277056572726f7277096e6f745f666f756e64"
+
+[[entry]]
+description = "check_childspecs valid"
+strategy = "one_for_one"
+children = "checked_child:worker"
+setup_ops = ""
+bif = "check_childspecs"
+call_args = "-"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "check_childspecs valid with auto_shutdown"
+strategy = "one_for_one"
+children = "checked_child:worker"
+setup_ops = ""
+bif = "check_childspecs_auto"
+call_args = "never"
+reply_hex = "8377026f6b"
 
 [[entry]]
 description = "count_children empty supervisor"
@@ -135,7 +153,7 @@ children = ""
 setup_ops = ""
 bif = "start_child"
 call_args = "-"
-reply_hex = "83680277026f6b5877197375705f6f7261636c655f70656572403132372e302e302e31000000a5000000006a6adcbb"
+reply_hex = "83680277026f6b5877197375705f6f7261636c655f70656572403132372e302e302e31000000b1000000006a6adcbc"
 
 [[entry]]
 description = "terminate_child ok"
@@ -162,4 +180,4 @@ children = "worker_g:worker"
 setup_ops = "terminate_child:worker_g"
 bif = "restart_child"
 call_args = "worker_g"
-reply_hex = "83680277026f6b5877197375705f6f7261636c655f70656572403132372e302e302e31000000ba000000006a6adcbb"
+reply_hex = "83680277026f6b5877197375705f6f7261636c655f70656572403132372e302e302e31000000c6000000006a6adcbc"

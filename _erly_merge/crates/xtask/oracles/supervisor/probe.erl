@@ -36,7 +36,8 @@
 %%                 terminate_child:ID  -- terminate_child(SupRef, list_to_atom(ID))
 %%                 delete_child:ID     -- delete_child(SupRef, list_to_atom(ID))
 %%               Empty string means no setup.
-%%   bif       : which_children | which_child | count_children | get_childspec |
+%%   bif       : which_children | which_child | check_childspecs |
+%%               check_childspecs_auto | count_children | get_childspec |
 %%               get_callback_module |
 %%               start_child | restart_child | terminate_child | delete_child
 %%   call_args : bif-specific:
@@ -170,7 +171,7 @@ run_scenario(Peer, PeerNode, Line, Idx) ->
     apply_setup_ops(Peer, SupRef, SetupOpsStr),
 
     %% Invoke the BIF via rpc:call so the reply has rpc exception-wrapping.
-    Reply = invoke_bif(PeerNode, SupRef, BifStr, CallArgs),
+    Reply = invoke_bif(PeerNode, SupRef, ChildSpecs, BifStr, CallArgs),
     ReplyHex = bin2hex(term_to_binary(Reply)),
 
     %% Stop the supervisor (best-effort; ignore errors on already-stopped sups).
@@ -238,28 +239,33 @@ apply_one_op(Peer, SupRef, Op) ->
 
 %% Invoke the BIF on the peer NODE (rpc:call takes a node atom) and return
 %% the raw rpc:call reply, including any exception wrapping.
-invoke_bif(PeerNode, SupRef, "which_children", _) ->
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "which_children", _) ->
     rpc:call(PeerNode, supervisor, which_children, [SupRef]);
-invoke_bif(PeerNode, SupRef, "which_child", IdStr) ->
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "which_child", IdStr) ->
     Id = list_to_atom(IdStr),
     rpc:call(PeerNode, supervisor, which_child, [SupRef, Id]);
-invoke_bif(PeerNode, SupRef, "count_children", _) ->
+invoke_bif(PeerNode, _SupRef, ChildSpecs, "check_childspecs", _) ->
+    rpc:call(PeerNode, supervisor, check_childspecs, [ChildSpecs]);
+invoke_bif(PeerNode, _SupRef, ChildSpecs, "check_childspecs_auto", AutoStr) ->
+    rpc:call(PeerNode, supervisor, check_childspecs,
+             [ChildSpecs, list_to_atom(AutoStr)]);
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "count_children", _) ->
     rpc:call(PeerNode, supervisor, count_children, [SupRef]);
-invoke_bif(PeerNode, SupRef, "get_childspec", IdStr) ->
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "get_childspec", IdStr) ->
     Id = list_to_atom(IdStr),
     rpc:call(PeerNode, supervisor, get_childspec, [SupRef, Id]);
-invoke_bif(PeerNode, SupRef, "get_callback_module", _) ->
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "get_callback_module", _) ->
     rpc:call(PeerNode, supervisor, get_callback_module, [SupRef]);
-invoke_bif(PeerNode, SupRef, "start_child", _) ->
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "start_child", _) ->
     %% simple_one_for_one: extra args list is [].
     rpc:call(PeerNode, supervisor, start_child, [SupRef, []]);
-invoke_bif(PeerNode, SupRef, "restart_child", IdStr) ->
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "restart_child", IdStr) ->
     Id = list_to_atom(IdStr),
     rpc:call(PeerNode, supervisor, restart_child, [SupRef, Id]);
-invoke_bif(PeerNode, SupRef, "terminate_child", IdStr) ->
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "terminate_child", IdStr) ->
     Id = list_to_atom(IdStr),
     rpc:call(PeerNode, supervisor, terminate_child, [SupRef, Id]);
-invoke_bif(PeerNode, SupRef, "delete_child", IdStr) ->
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "delete_child", IdStr) ->
     Id = list_to_atom(IdStr),
     rpc:call(PeerNode, supervisor, delete_child, [SupRef, Id]).
 

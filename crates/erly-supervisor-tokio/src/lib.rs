@@ -94,8 +94,9 @@ pub use error::SupervisorClientError;
 // Re-export codec types tool builders routinely need so they don't have to
 // depend on `erly-supervisor` directly for the common cases.
 pub use erly_supervisor::{
-    ChildCounts, ChildInfo, ChildMutationReason, ChildSpec, ChildSpecType, ChildStart, ChildState,
-    ChildType, Modules, Restart, RestartChildOk, Shutdown, StartChildResult,
+    AutoShutdown, ChildCounts, ChildInfo, ChildMutationReason, ChildSpec, ChildSpecType,
+    ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart, RestartChildOk,
+    Shutdown, StartChildResult,
 };
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
