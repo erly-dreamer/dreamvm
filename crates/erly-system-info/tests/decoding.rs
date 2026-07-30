@@ -188,7 +188,7 @@ fn apply_system_info_value_stores_new_keys() {
     let mut info = SystemInfo::default();
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::CompatRel,
+        &SystemInfoKey::CompatRel,
         SystemInfoValue::UnsignedInteger(29),
     );
     let os_type = OsType {
@@ -202,42 +202,42 @@ fn apply_system_info_value_stores_new_keys() {
     };
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::OsType,
+        &SystemInfoKey::OsType,
         SystemInfoValue::OsType(os_type.clone()),
     );
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::OsVersion,
+        &SystemInfoKey::OsVersion,
         SystemInfoValue::OsVersion(os_version),
     );
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::Endian,
+        &SystemInfoKey::Endian,
         SystemInfoValue::Endianness(Endianness::Little),
     );
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::BreakIgnored,
+        &SystemInfoKey::BreakIgnored,
         SystemInfoValue::Boolean(false),
     );
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::EtsReallocMoves,
+        &SystemInfoKey::EtsReallocMoves,
         SystemInfoValue::Boolean(true),
     );
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::EtsAlwaysCompress,
+        &SystemInfoKey::EtsAlwaysCompress,
         SystemInfoValue::Boolean(false),
     );
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::Snifs,
+        &SystemInfoKey::Snifs,
         SystemInfoValue::Snifs(snifs.clone()),
     );
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::SequentialTracer,
+        &SystemInfoKey::SequentialTracer,
         SystemInfoValue::SequentialTracer(SequentialTracer::Disabled),
     );
     assert_eq!(info.compat_rel, Some(29));
@@ -1904,7 +1904,7 @@ fn apply_system_info_value_string_otp_release() {
     let mut info = SystemInfo::default();
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::OtpRelease,
+        &SystemInfoKey::OtpRelease,
         SystemInfoValue::String("28".to_owned()),
     );
     assert_eq!(info.otp_release.as_deref(), Some("28"));
@@ -1915,7 +1915,7 @@ fn apply_system_info_value_unsigned_integer_schedulers() {
     let mut info = SystemInfo::default();
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::Schedulers,
+        &SystemInfoKey::Schedulers,
         SystemInfoValue::UnsignedInteger(8),
     );
     assert_eq!(info.schedulers, Some(8));
@@ -1926,7 +1926,7 @@ fn apply_system_info_value_boolean_smp_support() {
     let mut info = SystemInfo::default();
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::SmpSupport,
+        &SystemInfoKey::SmpSupport,
         SystemInfoValue::Boolean(true),
     );
     assert_eq!(info.smp_support, Some(true));
@@ -1937,7 +1937,7 @@ fn apply_system_info_value_logical_processors() {
     let mut info = SystemInfo::default();
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::LogicalProcessors,
+        &SystemInfoKey::LogicalProcessors,
         SystemInfoValue::LogicalProcessors(Some(4)),
     );
     assert_eq!(info.logical_processors, Some(Some(4)));
@@ -1950,10 +1950,23 @@ fn apply_system_info_value_wrong_variant_is_noop() {
     let mut info = SystemInfo::default();
     apply_system_info_value(
         &mut info,
-        SystemInfoKey::Schedulers,
+        &SystemInfoKey::Schedulers,
         SystemInfoValue::Boolean(true),
     );
     assert_eq!(info.schedulers, None);
+}
+
+#[test]
+fn apply_system_info_value_borrows_parameterized_key() {
+    let key = SystemInfoKey::AllocatorInfo(atom("binary_alloc"));
+    let mut info = SystemInfo::default();
+
+    apply_system_info_value(&mut info, &key, SystemInfoValue::OpaqueTerm(Term::Nil));
+
+    assert!(matches!(
+        key,
+        SystemInfoKey::AllocatorInfo(ref allocator) if allocator.as_str() == "binary_alloc"
+    ));
 }
 
 // ---------------------------------------------------------------------------

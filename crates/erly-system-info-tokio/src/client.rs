@@ -131,7 +131,7 @@ impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
         let mut info = SystemInfo::default();
         for key in keys {
             let val = self.system_info(key.clone()).await?;
-            apply_system_info_value(&mut info, key.clone(), val);
+            apply_system_info_value(&mut info, key, val);
         }
         Ok(info)
     }

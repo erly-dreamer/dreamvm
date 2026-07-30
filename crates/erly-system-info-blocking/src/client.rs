@@ -119,7 +119,7 @@ impl<A: Adapter> SystemInfoClient<A> {
         let mut info = SystemInfo::default();
         for key in keys {
             let val = self.system_info(key.clone())?;
-            apply_system_info_value(&mut info, key.clone(), val);
+            apply_system_info_value(&mut info, key, val);
         }
         Ok(info)
     }

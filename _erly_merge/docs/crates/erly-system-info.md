@@ -97,7 +97,9 @@ pub fn parse_system_flag_reply(
 ) -> Result<SystemFlagPrevious, SystemInfoError>;
 
 // Multi-call helper for live callers.
-pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: SystemInfoValue);
+pub fn apply_system_info_value(
+    info: &mut SystemInfo, key: &SystemInfoKey, val: SystemInfoValue,
+);
 ```
 
 ### Typed keys + values
@@ -314,7 +316,8 @@ bytes of a real OTP reply.
 - **Workload.** Encoder + decoder calls are microseconds.
 - **Budget.** "Don't be embarrassing." Decoders construct owned key context
   only for errors. List decoders allocate only their typed result and do not
-  clone key context per element.
+  clone key context per element. Batch accumulation borrows each key instead
+  of cloning it again after reply decoding.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
 
 ## Test strategy

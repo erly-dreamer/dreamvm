@@ -559,7 +559,10 @@ fn decode_build_kind(
 }
 
 /// Apply a decoded `SystemInfoValue` to a `SystemInfo` struct.
-pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: SystemInfoValue) {
+///
+/// Borrows `key` so callers that retain it for batch bookkeeping do not need
+/// to clone parameterized key payloads solely to select an accumulator field.
+pub fn apply_system_info_value(info: &mut SystemInfo, key: &SystemInfoKey, val: SystemInfoValue) {
     match key {
         SystemInfoKey::SystemVersion => {
             if let SystemInfoValue::String(s) = val {
