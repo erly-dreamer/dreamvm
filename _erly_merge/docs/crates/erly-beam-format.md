@@ -313,8 +313,11 @@ the functional surface is complete without them.
   `Atom::from_latin1` in `erly-symbols` so atom-length and
   encoding errors surface with the existing typed shape.
 - Structural decoders for `ExpT`, `ImpT`, `LocT`, `Line`, `Attr`,
-  `CInf`, `Dbgi`, `Docs`, `LitT`. Each tested against a real
-  fixture and an oracle entry (see Test strategy).
+  `CInf`, `Dbgi`, `Docs`, `LitT`. All but `Line` have oracle entries
+  that assert value-for-value equivalence against `beam_lib` /
+  `binary_to_term`; `Line` is exercised by round-trip and real-
+  fixture tests (see Test strategy for why `beam_lib` cannot serve
+  as its oracle).
 - Re-emit encoder (`encode() -> Result<Vec<u8>, EncodeError>`)
   that round-trips the in-scope fixtures byte-for-byte (modulo any
   pad-byte non-canonicalities, which the property tests assert do
@@ -335,11 +338,12 @@ the functional surface is complete without them.
   (`cross_lang_calls_gleam.beam`), and a standalone Elixir BEAM
   (`elixir_simple.beam`, compiled by Elixir 1.19.4 on OTP 28,
   exercising `DebugInfo::Elixir` with the `:elixir_erl` backend).
-  The OTP-28 uncompressed `LitT` branch is exercised via the
-  unit-test compressed-round-trip helper; none of the committed
-  real fixtures carry a non-empty `LitT` chunk (see Open
-  question 6). A pre-OTP-28 compressed-`LitT` BEAM is deferred -- see
-  Open questions.
+  `elixir_simple.beam` carries a non-empty OTP-28 uncompressed
+  `LitT` chunk (two literals), asserted value-for-value against
+  `beam_lib`'s `literals` decode in the oracle. The pre-OTP-28
+  compressed branch is exercised via the unit-test
+  compressed-round-trip helper; a real compressed-`LitT` BEAM is
+  deferred -- see Open questions.
 - Round-trip property test: parse -> encode -> equals original
   for every fixture in scope.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`
@@ -416,14 +420,24 @@ the functional surface is complete without them.
 - **Differential oracle (ADR 0008).**
   `crates/erly-beam-format/tests/fixtures/beam_oracle.toml`
   pinned by `cargo xtask gen-beam-format-oracle`. Inputs are
-  the committed BEAM fixtures; the probe runs
-  `beam_lib:chunks(File, [atoms, exports, imports, locals,
-  attributes, compile_info, debug_info, documentation,
-  literals, line])` on each and captures the structural
-  output. Test in `tests/beam_oracle.rs` asserts our decoders
-  produce equivalent values per chunk type. The oracle is the
-  proof that our chunk decoders match `beam_lib`; the realfixture
-  tests are the proof that we handle real-world variance.
+  the committed BEAM fixtures; the probe runs `beam_lib:chunks`
+  for `atoms`, `labeled_exports`, `imports`, `labeled_locals`, and
+  `literals` (structural) plus the raw `"Attr"`, `"CInf"`, `"Dbgi"`,
+  and `"Docs"` chunk binaries decoded via `binary_to_term`. The raw
+  read matters for two of those: `beam_lib`'s `attributes` name runs
+  the term through `attributes/1`, which key-sorts and groups it, and
+  its `debug_info` name runs the term through `anno_from_term/1`,
+  which rewrites the `erl_abstract_code` form list's location
+  annotations. Reading the chunk binary compares our decoder against
+  OTP's own ETF decoder over identical bytes instead.
+  Test in `tests/beam_oracle.rs` asserts value-for-value equivalence
+  for: atom table, exports, imports, locals, attributes, compile_info,
+  debug_info (backend dispatch plus payload), literals, chunk-id set,
+  module_md5, and documentation.
+  `Line` is the one decoder with no oracle entry: `beam_lib` cannot
+  decode the chunk at all, because `chunk_name_to_id/2` in
+  `lib/stdlib/src/beam_lib.erl` has no clause for `line`. It is
+  covered by round-trip and real-fixture tests.
 - **ADR 0018 probe tests** (`tests/probe.rs`, 12 tests):
   positive case on a real BEAM fixture; negative cases for six
   other format families (ETF, DETS, disk_log, Gleam cache,
@@ -482,13 +496,6 @@ who cannot.
    regeneration cycle that is not yet justified; the
    compression toggle is covered by the unit-test
    compressed-round-trip helper).
-
-6. **Non-trivial-literals real fixture.** Deferred (engineering
-   reason: the fixtures committed so far (`test_simple.beam`,
-   `cross_lang_calls_gleam.beam`, `elixir_simple.beam`) do not
-   exercise a non-empty `LitT`; adding a fixture with
-   compile-time literals requires a dedicated Erlang or Elixir
-   module compiled on the pinned toolchain).
 
 ## Notes on design choices
 

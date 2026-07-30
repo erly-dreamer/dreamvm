@@ -13,7 +13,7 @@
 //! as a hex string under the `module_md5` key. We assert our
 //! `ParsedBeam::module_md5()` produces the same 16 bytes.
 
-use erly_beam_format::ParsedBeam;
+use erly_beam_format::{DebugInfo, ParsedBeam};
 use erly_etf::Term;
 
 const ORACLE_TOML: &str = include_str!("fixtures/beam_oracle.toml");
@@ -284,6 +284,144 @@ fn beam_oracle_matches_our_decoder() {
                 assert!(
                     found,
                     "[{desc}] local ({name}, {arity}, label={label}) absent from our locals"
+                );
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // Attributes: oracle decodes the raw "Attr" chunk via
+        // binary_to_term so both sides hold the same ETF term (wire order,
+        // not beam_lib's sorted/grouped normalisation). Compare directly.
+        // The probe emits the atom `undefined` when the chunk is absent;
+        // our decoder returns None in that case, so skip the assertion.
+        // -----------------------------------------------------------------
+        if let Some(attr_term) = get("attributes")
+            && !matches!(&attr_term, Term::Atom(a) if a.as_str() == "undefined")
+        {
+            let our_attr = parsed
+                .attributes()
+                .unwrap_or_else(|| panic!("[{desc}] Attr chunk absent but oracle has attributes"))
+                .unwrap_or_else(|e| panic!("[{desc}] Attr ETF decode failed: {e:?}"));
+            assert!(
+                terms_match_unordered_maps(&our_attr, &attr_term),
+                "[{desc}] attributes mismatch:\n ours: {our_attr:?}\n oracle: {attr_term:?}"
+            );
+        }
+
+        // -----------------------------------------------------------------
+        // Compile_info: same raw-binary approach as attributes. beam_lib
+        // returns binary_to_term(Chunk) with no normalisation for CInf, so
+        // direct comparison is exact.
+        // -----------------------------------------------------------------
+        if let Some(cinf_term) = get("compile_info")
+            && !matches!(&cinf_term, Term::Atom(a) if a.as_str() == "undefined")
+        {
+            let our_cinf = parsed
+                .compile_info()
+                .unwrap_or_else(|| panic!("[{desc}] CInf chunk absent but oracle has compile_info"))
+                .unwrap_or_else(|e| panic!("[{desc}] CInf ETF decode failed: {e:?}"));
+            assert!(
+                terms_match_unordered_maps(&our_cinf, &cinf_term),
+                "[{desc}] compile_info mismatch:\n ours: {our_cinf:?}\n oracle: {cinf_term:?}"
+            );
+        }
+
+        // -----------------------------------------------------------------
+        // Debug info: oracle decodes the raw "Dbgi" chunk via
+        // binary_to_term, giving the wire tuple `{debug_info_v1, Backend,
+        // Data}`. Reading the raw binary bypasses beam_lib's
+        // `anno_from_term/1`, which rewrites the `erl_abstract_code` form
+        // list's location annotations and would make a value comparison
+        // against our decoder meaningless. Our `dbgi()` splits the wire
+        // tuple by backend, so rebuild the `Data` term per variant before
+        // comparing. The probe emits `undefined` for an absent, empty
+        // (`+strip`), or encrypted payload -- none of which is an ETF blob.
+        // -----------------------------------------------------------------
+        if let Some(dbgi_term) = get("debug_info")
+            && !matches!(&dbgi_term, Term::Atom(a) if a.as_str() == "undefined")
+        {
+            let wire = match &dbgi_term {
+                Term::Tuple(t) if t.len() == 3 => t,
+                _ => panic!("[{desc}] debug_info is not a 3-tuple: {dbgi_term:?}"),
+            };
+            assert_eq!(
+                as_atom_str(&wire[0], "dbgi tag"),
+                "debug_info_v1",
+                "[{desc}] debug_info tag is not debug_info_v1"
+            );
+            let oracle_backend = as_atom_str(&wire[1], "dbgi backend");
+            let our_dbgi = parsed
+                .dbgi()
+                .unwrap_or_else(|| panic!("[{desc}] Dbgi chunk absent but oracle has debug_info"))
+                .unwrap_or_else(|e| panic!("[{desc}] Dbgi decode failed: {e:?}"));
+            let (our_backend, our_data) = match our_dbgi {
+                DebugInfo::Erlang {
+                    abstract_code,
+                    compile_opts,
+                } => (
+                    "erl_abstract_code".to_string(),
+                    Term::Tuple(vec![abstract_code, compile_opts]),
+                ),
+                DebugInfo::Elixir {
+                    version,
+                    metadata,
+                    specs,
+                } => (
+                    "elixir_erl".to_string(),
+                    Term::Tuple(vec![Term::Atom(version), metadata, specs]),
+                ),
+                DebugInfo::Other { backend, data } => (backend.as_str().to_string(), data),
+                other => panic!("[{desc}] oracle has a decodable Dbgi but ours is {other:?}"),
+            };
+            assert_eq!(
+                our_backend, oracle_backend,
+                "[{desc}] debug_info backend mismatch"
+            );
+            assert!(
+                terms_match_unordered_maps(&our_data, &wire[2]),
+                "[{desc}] debug_info payload mismatch:\n ours: {our_data:?}\n oracle: {:?}",
+                wire[2]
+            );
+        }
+
+        // -----------------------------------------------------------------
+        // Literals: `LitT` is not a bare ETF blob (marker word plus an
+        // optionally zlib-compressed body of length-prefixed blobs), so
+        // the oracle uses beam_lib's `literals` structural decode. It
+        // yields `[{Index, Term}]` with contiguous 0-based indices, which
+        // line up with our `literals()` Vec positions.
+        // -----------------------------------------------------------------
+        if let Some(lits_term) = get("literals")
+            && !matches!(&lits_term, Term::Atom(a) if a.as_str() == "undefined")
+        {
+            let oracle_lits = list_elements(&lits_term, "literals list");
+            let our_lits = parsed
+                .literals()
+                .unwrap_or_else(|| panic!("[{desc}] LitT chunk absent but oracle has literals"))
+                .unwrap_or_else(|e| panic!("[{desc}] LitT decode failed: {e:?}"));
+            assert_eq!(
+                our_lits.len(),
+                oracle_lits.len(),
+                "[{desc}] literal-count mismatch: ours {}, oracle {}",
+                our_lits.len(),
+                oracle_lits.len()
+            );
+            for pair_term in &oracle_lits {
+                let pair = match pair_term {
+                    Term::Tuple(t) if t.len() == 2 => t,
+                    _ => panic!("[{desc}] literals entry not a 2-tuple: {pair_term:?}"),
+                };
+                let idx = as_u32(&pair[0], "literal index") as usize;
+                assert!(
+                    idx < our_lits.len(),
+                    "[{desc}] oracle literal index {idx} out of range for our {} literals",
+                    our_lits.len()
+                );
+                assert!(
+                    terms_match_unordered_maps(&our_lits[idx], &pair[1]),
+                    "[{desc}] literal[{idx}] mismatch:\n ours: {:?}\n oracle: {:?}",
+                    our_lits[idx],
+                    pair[1]
                 );
             }
         }

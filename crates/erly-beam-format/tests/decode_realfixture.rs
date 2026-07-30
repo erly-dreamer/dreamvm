@@ -415,9 +415,10 @@ fn test_simple_litt_decodes_successfully() {
     // LitT chunk per `build_literal_chunk`'s `{0,[]} -> []` arm.
     // `parsed.literals()` is therefore expected to return `None`.
     //
-    // A richer fixture exercising a non-empty LitT and a pre-OTP-28
-    // compressed LitT are deferred -- see the scope doc's Deferred section
-    // (items 5 and 6).
+    // The non-empty-LitT case is covered by `elixir_simple.beam` (see
+    // `elixir_simple_litt_decodes_two_literals` below and the oracle's
+    // `literals` assertion). A pre-OTP-28 compressed LitT real fixture is
+    // deferred -- see the scope doc's Open questions (item 5).
     use erly_etf::Term;
 
     let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
@@ -459,6 +460,50 @@ fn test_simple_litt_decodes_successfully() {
             }
         }
     }
+}
+
+#[test]
+fn elixir_simple_litt_decodes_two_literals() {
+    // elixir_simple.beam carries a non-empty OTP-28 uncompressed LitT:
+    // the `__info__/1` dispatch table's exports list and the module's
+    // MD5 binary. Values cross-checked against `beam_lib:chunks(File,
+    // [literals])`, which is also the oracle's source for this chunk.
+    use erly_etf::Term;
+
+    let parsed = ParsedBeam::parse(ELIXIR_SIMPLE).expect("elixir_simple.beam should parse");
+
+    let literals = parsed
+        .literals()
+        .expect("LitT chunk should be present in elixir_simple.beam")
+        .expect("LitT chunk should decode successfully");
+
+    assert_eq!(literals.len(), 2, "expected two literals, got {literals:?}");
+
+    // literal 0: [{add, 2}, {greet, 1}]
+    let Term::List { elements, tail } = &literals[0] else {
+        panic!("literal[0] should be a list, got {:?}", literals[0]);
+    };
+    assert!(matches!(**tail, Term::Nil), "literal[0] should be proper");
+    let pairs: Vec<(String, u8)> = elements
+        .iter()
+        .map(|e| match e {
+            Term::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
+                (Term::Atom(a), Term::SmallInteger(n)) => (a.as_str().to_string(), *n),
+                other => panic!("literal[0] entry has unexpected shape: {other:?}"),
+            },
+            other => panic!("literal[0] entry is not a 2-tuple: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![("add".to_string(), 2u8), ("greet".to_string(), 1u8)]
+    );
+
+    // literal 1: the 16-byte exports MD5 binary.
+    let Term::Binary(md5) = &literals[1] else {
+        panic!("literal[1] should be a binary, got {:?}", literals[1]);
+    };
+    assert_eq!(md5.len(), 16, "exports MD5 should be 16 bytes");
 }
 
 // ---------------------------------------------------------------------------
