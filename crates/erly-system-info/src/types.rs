@@ -220,6 +220,8 @@ pub struct SystemInfo {
     pub emu_type: Option<BuildKind>,
     /// `build_type`.
     pub build_type: Option<BuildKind>,
+    /// `compat_rel`.
+    pub compat_rel: Option<u64>,
 
     /// `process_count`.
     pub process_count: Option<u64>,

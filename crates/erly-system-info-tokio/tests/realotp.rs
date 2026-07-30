@@ -71,6 +71,7 @@ async fn system_info_tokio_methods_round_trip_against_real_otp() {
     let aggregate = client
         .system_info_many(&[
             SystemInfoKey::SchedulersOnline,
+            SystemInfoKey::CompatRel,
             SystemInfoKey::ProcessCount,
             SystemInfoKey::EtsReallocMoves,
             SystemInfoKey::EtsAlwaysCompress,
@@ -80,6 +81,7 @@ async fn system_info_tokio_methods_round_trip_against_real_otp() {
         .await
         .expect("system_info_many");
     assert!(aggregate.schedulers_online.is_some());
+    assert!(aggregate.compat_rel.is_some_and(|release| release > 0));
     assert!(aggregate.process_count.is_some());
     assert!(aggregate.ets_realloc_moves.is_some());
     assert!(aggregate.ets_always_compress.is_some());

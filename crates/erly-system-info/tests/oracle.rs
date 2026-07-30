@@ -94,6 +94,7 @@ fn key_from_str(s: &str) -> SystemInfoKey {
         "sequential_tracer" => SystemInfoKey::SequentialTracer,
         "emu_flavor" => SystemInfoKey::EmuFlavor,
         "build_type" => SystemInfoKey::BuildType,
+        "compat_rel" => SystemInfoKey::CompatRel,
         "logical_processors" => SystemInfoKey::LogicalProcessors,
         "time_offset" => SystemInfoKey::TimeOffset,
         "time_warp_mode" => SystemInfoKey::TimeWarpMode,
@@ -171,16 +172,16 @@ fn assert_system_info(entry: &Entry, reply: Term) {
         },
 
         // UnsignedInteger branch: schedulers must be > 0.
-        SystemInfoKey::Schedulers => match val {
+        SystemInfoKey::Schedulers | SystemInfoKey::CompatRel => match val {
             SystemInfoValue::UnsignedInteger(n) => {
                 assert!(
                     n > 0,
-                    "{}: schedulers must be > 0, got {n}",
+                    "{}: positive integer key must be > 0, got {n}",
                     entry.description
                 );
             }
             other => panic!(
-                "{}: expected SystemInfoValue::UnsignedInteger for schedulers, got {other:?}",
+                "{}: expected SystemInfoValue::UnsignedInteger, got {other:?}",
                 entry.description
             ),
         },

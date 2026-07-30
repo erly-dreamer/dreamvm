@@ -9,6 +9,7 @@
 # Branches covered:
 #   system_info -> String          (otp_release)
 #   system_info -> UnsignedInteger (schedulers)
+#   system_info -> UnsignedInteger (compat_rel key coverage)
 #   system_info -> Integer/signed  (creation)
 #   system_info -> Boolean         (smp_support)
 #   system_info -> Snifs           (snifs)
@@ -49,6 +50,11 @@ call_arg    = "otp_release"
 description = "system_info unsigned_integer: schedulers"
 bif         = "system_info"
 call_arg    = "schedulers"
+
+[[input]]
+description = "system_info unsigned_integer: compat_rel"
+bif         = "system_info"
+call_arg    = "compat_rel"
 
 [[input]]
 description = "system_info signed_integer: creation"

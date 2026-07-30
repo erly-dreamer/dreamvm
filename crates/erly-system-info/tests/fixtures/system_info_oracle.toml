@@ -35,10 +35,16 @@ call_arg = "schedulers"
 reply_hex = "836120"
 
 [[entry]]
+description = "system_info unsigned_integer: compat_rel"
+bif = "system_info"
+call_arg = "compat_rel"
+reply_hex = "83611d"
+
+[[entry]]
 description = "system_info signed_integer: creation"
 bif = "system_info"
 call_arg = "creation"
-reply_hex = "83626a6ad3a3"
+reply_hex = "83626a6ad3a4"
 
 [[entry]]
 description = "system_info boolean: smp_support"
@@ -134,19 +140,19 @@ reply_hex = "836100"
 description = "statistics pair: reductions"
 bif = "statistics"
 call_arg = "reductions"
-reply_hex = "836802620003300e62000009b8"
+reply_hex = "8368026200032eaf62000009bb"
 
 [[entry]]
 description = "statistics garbage_collection"
 bif = "statistics"
 call_arg = "garbage_collection"
-reply_hex = "836803620000015b62000647926100"
+reply_hex = "836803620000015a62000645596100"
 
 [[entry]]
 description = "statistics io"
 bif = "statistics"
 call_arg = "io"
-reply_hex = "83680268027705696e7075746200000e29680277066f75747075746200003c9b"
+reply_hex = "83680268027705696e7075746200000eb0680277066f75747075746200003d3d"
 
 [[entry]]
 description = "statistics integer_list: run_queue_lengths"
@@ -158,13 +164,13 @@ reply_hex = "836b002100000000000000000000000000000000000000000000000000000000000
 description = "memory/0 proplist"
 bif = "memory"
 call_arg = "-"
-reply_hex = "836c0000000968027705746f74616c6202f9d1806802770970726f6365737365736200d6d0606802770e70726f6365737365735f757365646200d65bf06802770673797374656d62022301206802770461746f6d62000470706802770961746f6d5f7573656462000470706802770662696e6172796200004e0868027704636f6465620059123f680277036574736200086c286a"
+reply_hex = "836c0000000968027705746f74616c6202f9abf06802770970726f6365737365736200d6a3e86802770e70726f6365737365735f757365646200d690d86802770673797374656d62022308086802770461746f6d62000470706802770961746f6d5f7573656462000470706802770662696e6172796200004e5868027704636f64656200591267680277036574736200086c106a"
 
 [[entry]]
 description = "memory/1 total"
 bif = "memory_one"
 call_arg = "total"
-reply_hex = "836202f8e130"
+reply_hex = "836202f99240"
 
 [[entry]]
 description = "nodes/0 list shape"

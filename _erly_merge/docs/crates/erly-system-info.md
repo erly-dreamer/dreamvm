@@ -112,6 +112,8 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   encode as bare atoms; parameterized keys encode as
   `{KeyAtom, ArgAtom}` 2-tuples per OTP dispatch at
   `erl_bif_info.c:2508-2545`.
+  `CompatRel` exposes the positive compatibility-release integer
+  returned by `system_info(compat_rel)`.
 - `CpuTopologyVariant` -- helper enum (`Defined`, `Detected`,
   `Used`) for the `{cpu_topology, Variant}` key arg.
 - `StatisticsKey` -- 19 variants covering the public surface
@@ -173,7 +175,8 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
 - `SystemInfo` -- assembled struct keyed by `SystemInfoKey`
   for multi-call accumulation (`apply_system_info_value`
   applies one decoded value to one field), including typed ETS
-  settings, SNIF entries, and the sequential tracer.
+  settings, compatibility release, SNIF entries, and the
+  sequential tracer.
 
 ### Error type
 

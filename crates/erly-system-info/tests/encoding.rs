@@ -143,6 +143,14 @@ fn system_info_key_build_type() {
 }
 
 #[test]
+fn system_info_key_compat_rel() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::CompatRel),
+        atom_term("compat_rel")
+    );
+}
+
+#[test]
 fn system_info_key_process_count() {
     assert_eq!(
         system_info_wire(SystemInfoKey::ProcessCount),

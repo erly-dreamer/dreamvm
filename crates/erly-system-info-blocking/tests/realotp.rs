@@ -169,6 +169,7 @@ fn system_info_many_returns_each_requested_key() {
 
     let keys = &[
         SystemInfoKey::SchedulersOnline,
+        SystemInfoKey::CompatRel,
         SystemInfoKey::ProcessCount,
         SystemInfoKey::EtsReallocMoves,
         SystemInfoKey::EtsAlwaysCompress,
@@ -184,6 +185,10 @@ fn system_info_many_returns_each_requested_key() {
     assert!(
         info.process_count.is_some(),
         "ProcessCount should be populated"
+    );
+    assert!(
+        info.compat_rel.is_some_and(|release| release > 0),
+        "CompatRel should be populated"
     );
     assert!(
         info.ets_realloc_moves.is_some(),

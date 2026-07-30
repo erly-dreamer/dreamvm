@@ -61,7 +61,8 @@ pub fn parse_system_info_reply(
         }
 
         // Unsigned integer (count/limit/scheduler counts/etc.)
-        SystemInfoKey::ProcessCount
+        SystemInfoKey::CompatRel
+        | SystemInfoKey::ProcessCount
         | SystemInfoKey::ProcessLimit
         | SystemInfoKey::PortCount
         | SystemInfoKey::PortLimit
@@ -532,6 +533,11 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
         SystemInfoKey::BuildType => {
             if let SystemInfoValue::BuildKind(bk) = val {
                 info.build_type = Some(bk);
+            }
+        }
+        SystemInfoKey::CompatRel => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.compat_rel = Some(n);
             }
         }
         SystemInfoKey::ProcessCount => {

@@ -188,6 +188,11 @@ fn apply_system_info_value_stores_new_keys() {
     let mut info = SystemInfo::default();
     apply_system_info_value(
         &mut info,
+        SystemInfoKey::CompatRel,
+        SystemInfoValue::UnsignedInteger(29),
+    );
+    apply_system_info_value(
+        &mut info,
         SystemInfoKey::EtsReallocMoves,
         SystemInfoValue::Boolean(true),
     );
@@ -206,6 +211,7 @@ fn apply_system_info_value_stores_new_keys() {
         SystemInfoKey::SequentialTracer,
         SystemInfoValue::SequentialTracer(SequentialTracer::Disabled),
     );
+    assert_eq!(info.compat_rel, Some(29));
     assert_eq!(info.ets_realloc_moves, Some(true));
     assert_eq!(info.ets_always_compress, Some(false));
     assert_eq!(info.snifs, Some(snifs));
@@ -242,6 +248,19 @@ fn system_info_process_count_integer() {
         val,
         erly_system_info::SystemInfoValue::UnsignedInteger(42)
     ));
+}
+
+#[test]
+fn system_info_compat_rel_integer() {
+    let val = parse_system_info_reply(uint(29), SystemInfoKey::CompatRel, SYSTEM_INFO).unwrap();
+    assert_eq!(val, SystemInfoValue::UnsignedInteger(29));
+}
+
+#[test]
+fn system_info_compat_rel_malformed() {
+    let err = parse_system_info_reply(atom_term("current"), SystemInfoKey::CompatRel, SYSTEM_INFO)
+        .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 #[test]

@@ -75,6 +75,8 @@ pub enum SystemInfoKey {
     EmuType,
     /// `build_type` -- same atom set as `EmuType`.
     BuildType,
+    /// `compat_rel` -- the active OTP compatibility release.
+    CompatRel,
 
     // ----- Counts / limits -----
     /// `process_count` -- `pos_integer()`.
@@ -282,6 +284,7 @@ impl SystemInfoKey {
         Self::EmuFlavor,
         Self::EmuType,
         Self::BuildType,
+        Self::CompatRel,
         Self::ProcessCount,
         Self::ProcessLimit,
         Self::PortCount,
@@ -377,6 +380,7 @@ impl SystemInfoKey {
             Self::EmuFlavor => "emu_flavor",
             Self::EmuType => "emu_type",
             Self::BuildType => "build_type",
+            Self::CompatRel => "compat_rel",
             Self::ProcessCount => "process_count",
             Self::ProcessLimit => "process_limit",
             Self::PortCount => "port_count",
