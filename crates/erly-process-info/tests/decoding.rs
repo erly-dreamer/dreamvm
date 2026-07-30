@@ -1329,6 +1329,38 @@ fn max_heap_size_bad_shape() {
     ));
 }
 
+#[test]
+fn max_heap_size_ignores_unknown_map_keys() {
+    let map = Term::Map(vec![
+        (atom_term("size"), Term::Integer(4096)),
+        (atom_term("future_option"), Term::Binary(vec![1, 2, 3])),
+        (Term::SmallInteger(1), atom_term("ignored")),
+    ]);
+    let reply = proplist_reply("max_heap_size", map);
+
+    let info = query_one(Item::MaxHeapSize, reply).unwrap();
+    let max_heap_size = info.max_heap_size.unwrap();
+    assert_eq!(max_heap_size.size, 4096);
+    assert!(!max_heap_size.kill);
+    assert!(!max_heap_size.error_logger);
+    assert!(!max_heap_size.include_shared_binaries);
+}
+
+#[test]
+fn max_heap_size_rejects_malformed_known_value() {
+    let map = Term::Map(vec![(atom_term("kill"), Term::SmallInteger(1))]);
+    let reply = proplist_reply("max_heap_size", map);
+
+    let error = query_one(Item::MaxHeapSize, reply).unwrap_err();
+    assert!(matches!(
+        error,
+        ProcessInfoError::DecodeItem {
+            item: Item::MaxHeapSize,
+            ..
+        }
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // current_location
 // ---------------------------------------------------------------------------

@@ -387,7 +387,8 @@ hardening.
   owned target pids so process sweeps do not clone caller-held
   identities. MFA and stack-location decoders borrow item context and
   clone it only when constructing a typed error. Bounded scalar integer
-  decoders use the same lazy error-context path.
+  decoders use the same lazy error-context path. `max_heap_size` map
+  dispatch borrows key atom names and allocates no intermediate strings.
 - **Budget.** "Don't be embarrassing." Per-item dispatch is a
   linear walk over the proplist.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger:

@@ -891,11 +891,11 @@ fn decode_max_heap_size(t: &Term, call: &'static str) -> Result<MaxHeapSize, Pro
     let mut error_logger = false;
     let mut include_shared_binaries = false;
     for (k, v) in pairs {
-        let key_atom = match k {
-            Term::Atom(a) => a.as_str().to_owned(),
+        let key = match k {
+            Term::Atom(atom) => atom.as_str(),
             _ => continue, // Unknown key shape; skip.
         };
-        match key_atom.as_str() {
+        match key {
             "size" => {
                 size = expect_nonneg_integer(v, Item::MaxHeapSize, call)?;
             }
