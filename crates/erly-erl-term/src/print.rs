@@ -15,6 +15,8 @@
 //! with `io:format("~p", [T])` or `erl_pp`; it aims for round-trip
 //! correctness through this crate's parser.
 
+use std::fmt::Write as _;
+
 use erly_etf::Term;
 use erly_etf::{BigInt, Sign};
 
@@ -44,8 +46,12 @@ pub fn print_terms(terms: &[Term]) -> String {
 fn write_term(term: &Term, out: &mut String) {
     match term {
         Term::Atom(a) => write_atom(a.as_str(), out),
-        Term::SmallInteger(v) => out.push_str(&v.to_string()),
-        Term::Integer(v) => out.push_str(&v.to_string()),
+        Term::SmallInteger(v) => {
+            let _ = write!(out, "{v}");
+        }
+        Term::Integer(v) => {
+            let _ = write!(out, "{v}");
+        }
         Term::BigInt(b) => write_bigint(b, out),
         Term::Float(f) => write_float(f.value(), out),
         Term::Nil => out.push_str("[]"),
@@ -64,7 +70,7 @@ fn write_term(term: &Term, out: &mut String) {
             out.push(':');
             write_atom(e.function.as_str(), out);
             out.push('/');
-            out.push_str(&e.arity.to_string());
+            let _ = write!(out, "{}", e.arity);
         }
         // The following variants are not produced by the parser; emit a
         // best-effort representation so the printer doesn't panic.
@@ -142,10 +148,10 @@ fn write_bigint(b: &BigInt, out: &mut String) {
         // is acceptable (the BigInt was constructed externally).
         out.push_str("16#");
         for d in b.digits.iter().rev() {
-            out.push_str(&format!("{d:02X}"));
+            let _ = write!(out, "{d:02X}");
         }
     } else {
-        out.push_str(&mag.to_string());
+        let _ = write!(out, "{mag}");
     }
 }
 
@@ -156,8 +162,7 @@ fn write_float(f: f64, out: &mut String) {
     // and the `e` form is accepted by our lexer's float path. This is not
     // a shortest-representation (Ryu-style) form -- it is deliberately
     // full-precision so every f64 survives the print -> parse cycle.
-    let s = format!("{f:.17e}");
-    out.push_str(&s);
+    let _ = write!(out, "{f:.17e}");
 }
 
 fn write_list(elements: &[Term], tail: &Term, out: &mut String) {
@@ -224,7 +229,7 @@ fn write_binary(bytes: &[u8], out: &mut String) {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&b.to_string());
+        let _ = write!(out, "{b}");
     }
     out.push_str(">>");
 }
@@ -248,11 +253,9 @@ fn write_bitbinary(bb: &erly_etf::BitBinary, out: &mut String) {
         if i == last && bits != 8 {
             // Final partial byte: emit only its significant high bits.
             let value = b >> (8 - bits);
-            out.push_str(&value.to_string());
-            out.push(':');
-            out.push_str(&bits.to_string());
+            let _ = write!(out, "{value}:{bits}");
         } else {
-            out.push_str(&b.to_string());
+            let _ = write!(out, "{b}");
         }
     }
     out.push_str(">>");

@@ -420,7 +420,8 @@ boundary.
   walk over tokens. Both are `O(n)` in input size. Map duplicate
   detection retains fingerprints while exact equality reads keys
   from the eventual pair vector, avoiding a temporary deep clone
-  of every map key.
+  of every map key. Numeric printing writes directly into the
+  result buffer without per-value temporary strings.
 - Benchmarks: deferred at v0.1. The crate is not in any
   hot loop; callers parse one source file per artefact per
   analysis pass. If a future incremental analyzer or LSP-
