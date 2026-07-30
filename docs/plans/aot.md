@@ -31,7 +31,9 @@ fallback. Separate generated releases prove specialization-miss replay for an
 ordinary retained entry and for a recursive group after native mutual-call
 descent. The retained recursive and fused deopt backstop retires complete
 publication groups until epoch reset. The remaining runtime-semantic
-certification is still open. AOT remains unavailable to users until the
+certification is still open. A generated release now also decodes a retained
+bit-syntax command material and executes the matching ordinary entry natively
+against pinned C BEAM. AOT remains unavailable to users until the
 product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
@@ -117,8 +119,10 @@ product-decision gate is complete.
 > pinned immediate receive-timeout result through typed bytecode.
 > A module with no admitted definitions emits no artifact, and its empty-catalog
 > generated release preserves pinned reference-tagged self-send and matched
-> selective-receive behavior through typed bytecode. Broader semantic modes
-> remain open.
+> selective-receive behavior through typed bytecode. A generated release
+> decodes the linked `bin_match:sum_words/1` bit-syntax command material,
+> completes the retained entry natively, and preserves the pinned C BEAM
+> result. Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -181,8 +185,12 @@ product-decision gate is complete.
   generations cannot bind retained text. A separate generated release proves
   that the retained `rec_mutual` fused wrapper enters native code, retains its
   complete fused-body context, completes without deoptimization, and returns
-  the pinned C BEAM result. A real `trace_events:call_add/2` artifact certifies
-  nonrecursive multi-definition roots remain typed fallback.
+  the pinned C BEAM result. Another generated release requires the retained
+  `bin_match:sum_words/1` definition to carry a linked bit-syntax command
+  material, decodes that material into the generation-owned context, completes
+  native execution, and returns the pinned C BEAM result. A real
+  `trace_events:call_add/2` artifact certifies nonrecursive multi-definition
+  roots remain typed fallback.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
   recursive, and fused retained entries. Focused runtime coverage proves
@@ -276,6 +284,9 @@ receive-timeout result.
 The unsupported `recv_marker_test` module produces an empty generated catalog
 and preserves pinned reference-tagged self-send and matched selective receive
 through typed bytecode.
+The retained `bin_match:sum_words/1` entry consumes its linked bit-syntax
+command material and preserves the pinned C BEAM integer result through native
+execution.
 Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
 fallback, with a real local-call artifact certifying the latter policy.
 
@@ -374,6 +385,10 @@ Generated-release selective-receive coverage proves an unsupported module emits
 no object or manifest, exposes an empty linked catalog, performs no retained
 execution, and preserves pinned reference-tagged self-send and message matching
 through typed bytecode.
+Generated-release bit-syntax coverage proves the retained manifest names the
+required command material, executable startup decodes the linked bytes into the
+exact code context, and the ordinary entry completes natively with the pinned
+C BEAM result.
 Broader runtime-semantic certification remains open.
 
 If object emission later widens to material-bearing plans, the

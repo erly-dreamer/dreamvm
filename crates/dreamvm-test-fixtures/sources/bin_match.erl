@@ -19,6 +19,7 @@
     parse_header/1,
     fixed_prefix/1,
     sum_words/1,
+    call_sum_words/1,
     signed_byte/1,
     little_word/1,
     %% v0.5 Z3 oracle-coverage pass: sub-byte field extraction + a skip command.
@@ -53,6 +54,11 @@ sum_words(<<A:16, B:16>>) ->
     A + B;
 sum_words(_) ->
     error.
+
+%% Bytecode wrapper for generated-release AOT certification. The wrapper stays
+%% interpreted and reaches the retained sum_words/1 entry through a local call.
+call_sum_words(Binary) ->
+    sum_words(Binary).
 
 %% Extract a single signed 8-bit value. Drives the signed flag.
 signed_byte(<<V:8/signed>>) ->

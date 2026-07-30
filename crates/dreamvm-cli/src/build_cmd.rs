@@ -4728,6 +4728,7 @@ mod tests {
     enum StaticExecutionArgument {
         Integer(i64),
         Atom(&'static str),
+        Binary(&'static [u8]),
     }
 
     impl StaticExecutionArgument {
@@ -4735,6 +4736,14 @@ mod tests {
             match self {
                 Self::Integer(value) => value.to_string(),
                 Self::Atom(name) => name.to_owned(),
+                Self::Binary(bytes) => format!(
+                    "<<{}>>",
+                    bytes
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             }
         }
 
@@ -4743,6 +4752,9 @@ mod tests {
                 Self::Integer(value) => format!("dreamvm::Term::from({value}i64)"),
                 Self::Atom(name) => {
                     format!("dreamvm::Term::atom({name:?}.parse().unwrap())")
+                }
+                Self::Binary(bytes) => {
+                    format!("dreamvm::Term::binary({bytes:?}.to_vec())")
                 }
             }
         }
@@ -4756,6 +4768,7 @@ mod tests {
         args: &'static [StaticExecutionArgument],
         expected_result: &'static str,
         artifact: StaticArtifactExpectation,
+        required_material_kind: Option<dreamvm_native_code::ArtifactMaterialKind>,
         entry_role: dreamvm_native_code::NativeFunctionRole,
         local_context_role: Option<dreamvm_native_code::NativeFunctionRole>,
         exact_source_fallback: bool,
@@ -5045,6 +5058,25 @@ mod tests {
                 "retained or rejected entries require an emitted static artifact"
             );
         }
+        if let Some(required_material_kind) = case.required_material_kind {
+            assert!(
+                artifact_manifest.as_ref().is_some_and(|manifest| {
+                    manifest
+                        .definitions()
+                        .iter()
+                        .filter(|definition| {
+                            definition.identity().entry_label() == retained.entry.0
+                                && definition.identity().role() == case.entry_role
+                        })
+                        .flat_map(|definition| definition.materials())
+                        .any(|material| material.kind() == required_material_kind)
+                }),
+                "{}:{}/{} must retain a {required_material_kind:?} material",
+                case.fixture,
+                case.retained_function,
+                arity,
+            );
+        }
         std::fs::write(
             generated.join("Cargo.toml"),
             format!(
@@ -5315,9 +5347,29 @@ mod tests {
             ],
             expected_result: "42",
             artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: true,
+            execution: StaticExecutionExpectation::Native,
+        });
+    }
+
+    #[test]
+    fn generated_static_catalog_executes_linked_bit_syntax_material() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "bin_match",
+            retained_function: "sum_words",
+            run_function: "call_sum_words",
+            args: &[StaticExecutionArgument::Binary(&[0, 20, 0, 22])],
+            expected_result: "42",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: Some(
+                dreamvm_native_code::ArtifactMaterialKind::BitSyntaxCommands,
+            ),
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
             execution: StaticExecutionExpectation::Native,
         });
     }
@@ -5334,6 +5386,7 @@ mod tests {
             ],
             expected_result: "42",
             artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5569,6 +5622,7 @@ mod tests {
             ],
             expected_result: "42",
             artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5588,6 +5642,7 @@ mod tests {
             ],
             expected_result: "42",
             artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5607,6 +5662,7 @@ mod tests {
             ],
             expected_result: "42",
             artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5626,6 +5682,7 @@ mod tests {
             ],
             expected_result: "error|badarith",
             artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5642,6 +5699,7 @@ mod tests {
             args: &[],
             expected_result: "badarity_caught",
             artifact: StaticArtifactExpectation::RejectedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5658,6 +5716,7 @@ mod tests {
             args: &[],
             expected_result: "no_message",
             artifact: StaticArtifactExpectation::RejectedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5674,6 +5733,7 @@ mod tests {
             args: &[StaticExecutionArgument::Atom("matched")],
             expected_result: "matched",
             artifact: StaticArtifactExpectation::NoArtifact,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5693,6 +5753,7 @@ mod tests {
             ],
             expected_result: "42",
             artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
