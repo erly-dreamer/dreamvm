@@ -4704,6 +4704,12 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
+    enum StaticExecutionExpectation {
+        Native,
+        TypedFallback,
+    }
+
+    #[derive(Clone, Copy)]
     struct StaticExecutionCase {
         fixture: &'static str,
         retained_function: &'static str,
@@ -4712,6 +4718,7 @@ mod tests {
         entry_role: dreamvm_native_code::NativeFunctionRole,
         local_context_role: Option<dreamvm_native_code::NativeFunctionRole>,
         exact_source_fallback: bool,
+        execution: StaticExecutionExpectation,
     }
 
     fn otp_static_fixture_output(fixture: &Path, case: StaticExecutionCase) -> Vec<u8> {
@@ -4920,6 +4927,20 @@ mod tests {
         } else {
             ""
         };
+        let execution_assertions = match case.execution {
+            StaticExecutionExpectation::Native => {
+                "\x20   assert!(attempts_after > attempts_before,\n\
+                 \x20       \"retained entry was not invoked\");\n\
+                 \x20   assert!(after > before,\n\
+                 \x20       \"retained entry invoked but deoptimized\");\n"
+            }
+            StaticExecutionExpectation::TypedFallback => {
+                "\x20   assert_eq!(attempts_after, attempts_before,\n\
+                 \x20       \"traced bytecode entered retained text\");\n\
+                 \x20   assert_eq!(after, before,\n\
+                 \x20       \"traced bytecode completed retained text\");\n"
+            }
+        };
         let probe_source = "mod aot {\n\
              \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
              }\n\
@@ -4960,10 +4981,7 @@ mod tests {
              \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
              \x20   let after =\n\
              \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
-             \x20   assert!(attempts_after > attempts_before,\n\
-             \x20       \"retained entry was not invoked\");\n\
-             \x20   assert!(after > before,\n\
-             \x20       \"retained entry invoked but deoptimized\");\n\
+             __EXECUTION_ASSERTIONS__\
              __EXACT_SOURCE_FALLBACK__\
              \x20   let current = rendered;\n\
              \x20   println!(\"{current}\");\n\
@@ -4972,6 +4990,7 @@ mod tests {
                 "__EXACT_SOURCE_FALLBACK__",
                 exact_source_fallback_source,
             )
+            .replace("__EXECUTION_ASSERTIONS__", execution_assertions)
             .replace("__MODULE__", case.fixture)
             .replace("__FUNCTION__", case.run_function)
             .replace("__ARG0__", &case.args[0].to_string())
@@ -5067,6 +5086,7 @@ mod tests {
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: true,
+            execution: StaticExecutionExpectation::Native,
         });
     }
 
@@ -5080,6 +5100,21 @@ mod tests {
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
+            execution: StaticExecutionExpectation::Native,
+        });
+    }
+
+    #[test]
+    fn generated_traced_static_catalog_uses_typed_bytecode_fallback() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "trace_events",
+            retained_function: "add",
+            run_function: "traced_call_add",
+            args: [20, 2],
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallback,
         });
     }
 

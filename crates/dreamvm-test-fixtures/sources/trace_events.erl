@@ -7,7 +7,7 @@
 %%   - erts/emulator/beam/erl_trace.c  (trace event shapes)
 %%   - erts/preloaded/src/erlang.erl   (trace/3 API)
 -module(trace_events).
--export([add/2, call_add/2, send_msg/2, recv_one/0, spawn_child/0, do_gc/0, do_nothing_exit/0]).
+-export([add/2, call_add/2, traced_call_add/2, send_msg/2, recv_one/0, spawn_child/0, do_gc/0, do_nothing_exit/0]).
 -export([enable_receive_trace/2, enable_send_trace/2]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
@@ -42,6 +42,13 @@ call_add(A, B) ->
     R1 = add(A, B),
     R2 = add(R1, A),
     R2.
+
+%% Enables a required semantic mode before reaching the same local arithmetic
+%% chain. Native tiers must step aside while process call tracing is active so
+%% the interpreter retains the call-observation seam.
+traced_call_add(A, B) ->
+    1 = erlang:trace(self(), true, [call]),
+    call_add(A, B).
 
 %% Sends a message to a pid and returns the message.
 send_msg(To, Msg) ->
