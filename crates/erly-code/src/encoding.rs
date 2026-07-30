@@ -430,11 +430,14 @@ pub fn encode_add_pathsz_cache_call(dirs: &[String], cache: PathCache) -> RpcEnv
 /// Deletes a directory from the code path, matched either by application
 /// name atom (`.../Name[-Vsn]/ebin`) or by full directory path.
 ///
+/// Takes ownership so an application-name atom can move directly into the
+/// request envelope without cloning.
+///
 /// Reference: `lib/kernel/src/code.erl:1209` (`del_path/1`).
-pub fn encode_del_path_call(name_or_dir: &PathNameOrDir) -> RpcEnvelope {
+pub fn encode_del_path_call(name_or_dir: PathNameOrDir) -> RpcEnvelope {
     let arg = match name_or_dir {
-        PathNameOrDir::Name(name) => Term::Atom(name.clone()),
-        PathNameOrDir::Dir(dir) => str_to_charlist(dir),
+        PathNameOrDir::Name(name) => Term::Atom(name),
+        PathNameOrDir::Dir(dir) => str_to_charlist(&dir),
     };
     RpcEnvelope {
         module: Atom::known("code"),

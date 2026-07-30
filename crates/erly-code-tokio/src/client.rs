@@ -454,10 +454,13 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// **Destructive.** Removes a directory from the code path, matched
     /// either by application name atom or by full directory path.
     ///
+    /// Takes ownership so the selected name or directory can move directly
+    /// into the request. Clone the value explicitly when it must be reused.
+    ///
     /// Reference: `lib/kernel/src/code.erl:1209`.
     pub async fn del_path(
         &self,
-        name_or_dir: &PathNameOrDir,
+        name_or_dir: PathNameOrDir,
     ) -> Result<DelPathOutcome, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_del_path_call(name_or_dir)).await?;
         parse_del_path_reply(reply).map_err(Into::into)

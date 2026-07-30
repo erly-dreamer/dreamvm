@@ -419,7 +419,7 @@ fn add_pathz_cache_args_carries_cache_atom() {
 
 #[test]
 fn del_path_dir_variant_encodes_charlist() {
-    let env = encode_del_path_call(&PathNameOrDir::Dir("/tmp".to_owned()));
+    let env = encode_del_path_call(PathNameOrDir::Dir("/tmp".to_owned()));
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "del_path");
     let elems = extract_list_elements(&env.args);
@@ -431,13 +431,27 @@ fn del_path_dir_variant_encodes_charlist() {
 #[test]
 fn del_path_name_variant_encodes_atom() {
     let name = make_atom("mnesia");
-    let env = encode_del_path_call(&PathNameOrDir::Name(name));
+    let env = encode_del_path_call(PathNameOrDir::Name(name));
     let elems = extract_list_elements(&env.args);
     assert!(
         matches!(&elems[0], Term::Atom(a) if a.as_str() == "mnesia"),
         "expected atom `mnesia`, got {:?}",
         elems[0]
     );
+}
+
+#[test]
+fn del_path_name_moves_atom_into_envelope() {
+    let name = make_atom("mnesia");
+    let name_ptr = name.as_str().as_ptr();
+
+    let env = encode_del_path_call(PathNameOrDir::Name(name));
+    let elems = extract_list_elements(&env.args);
+    let Term::Atom(encoded) = &elems[0] else {
+        panic!("expected application-name atom");
+    };
+
+    assert_eq!(encoded.as_str().as_ptr(), name_ptr);
 }
 
 // ---------------------------------------------------------------------------

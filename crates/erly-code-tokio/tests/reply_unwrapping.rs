@@ -224,7 +224,7 @@ async fn del_path_false_returns_not_found() {
     use erly_code_tokio::{DelPathOutcome, PathNameOrDir};
     let live = build_live(vec![atom_term("false")]);
     let result = live
-        .del_path(&PathNameOrDir::Dir("/does/not/exist".to_owned()))
+        .del_path(PathNameOrDir::Dir("/does/not/exist".to_owned()))
         .await
         .expect("del_path");
     assert_eq!(result, DelPathOutcome::NotFound);

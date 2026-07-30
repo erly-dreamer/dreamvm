@@ -148,7 +148,7 @@ round trip through an `Adapter`, and feeds replies to these decoders.
   `encode_add_pathsz_cache_call` -- explicit `PathCache` forms of the
   bulk path insertions. The default `add_paths/1` operation uses
   `nocache`.
-- `encode_del_path_call(name_or_dir: &PathNameOrDir) -> RpcEnvelope` --
+- `encode_del_path_call(name_or_dir: PathNameOrDir) -> RpcEnvelope` --
   the `code:del_path(NameOrDir)` form. `PathNameOrDir::Name` encodes an
   atom; `PathNameOrDir::Dir` encodes a charlist.
 - `encode_del_paths_call(names_or_dirs: &[PathNameOrDir]) -> RpcEnvelope`

@@ -436,7 +436,7 @@ fn set_path_cache_true_reply_returns_set() {
 fn del_path_false_reply_returns_not_found() {
     let mut live = build_live(vec![atom_term("false")]);
     let result = live
-        .del_path(&PathNameOrDir::Dir("/does/not/exist".to_owned()))
+        .del_path(PathNameOrDir::Dir("/does/not/exist".to_owned()))
         .expect("del_path");
     assert_eq!(result, DelPathOutcome::NotFound);
 }
