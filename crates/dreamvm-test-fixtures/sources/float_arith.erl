@@ -46,6 +46,7 @@
     fdiv_by_zero/0,
     %% v0.5 A3: argument-taking variants that defeat constant folding.
     fadd_args/2,
+    fadd_repeat/1,
     fsub_args/2,
     fmul_args/2,
     fdiv_args/2,
@@ -111,6 +112,14 @@ fdiv_by_zero() -> 1.0 / element(1, {0.0}).
 
 %% (A + 0.0) + (B + 0.0) =:= 5.0. Emits fconv A, fconv B, fadd, then `=:=`.
 fadd_args(A, B) -> ((A + 0.0) + (B + 0.0)) =:= 5.0.
+
+%% Sustained typed-bytecode workload for generated-release measurement. The
+%% positive runtime argument defeats constant folding, while the float-register
+%% instructions keep both static and dynamic native admission closed.
+fadd_repeat(0) -> true;
+fadd_repeat(N) when is_integer(N), N > 0 ->
+    true = ((N + 0.0) + 2.0) > 0.0,
+    fadd_repeat(N - 1).
 
 %% (A + 0.0) - (B + 0.0) =:= 5.0. fadd_args's sibling for fsub.
 fsub_args(A, B) -> ((A + 0.0) - (B + 0.0)) =:= 5.0.

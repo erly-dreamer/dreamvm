@@ -5798,12 +5798,9 @@ mod tests {
     fn generated_static_catalog_runs_float_arithmetic_through_typed_bytecode() {
         generated_static_catalog_executes_case(StaticExecutionCase {
             fixture: "float_arith",
-            retained_function: "fadd_args",
-            run_function: "fadd_args",
-            args: &[
-                StaticExecutionArgument::Integer(2),
-                StaticExecutionArgument::Integer(3),
-            ],
+            retained_function: "fadd_repeat",
+            run_function: "fadd_repeat",
+            args: &[StaticExecutionArgument::Integer(10_000)],
             expected_result: "true",
             artifact: StaticArtifactExpectation::RejectedEntry,
             required_material_kind: None,

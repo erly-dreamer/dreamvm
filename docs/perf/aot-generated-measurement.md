@@ -5,9 +5,10 @@ This runbook measures the private AOT boundary in the executable produced by
 supported AOT workflow or a user-facing capability claim.
 
 The harness uses the production generator and linker. It creates an explicit
-OTP application containing the committed `rec_mutual.beam` fixture, ejects the
-generated Rust crate, and measures the copied release executable. It does not
-call compiler internals or construct a test-only link probe.
+OTP application containing the committed `rec_mutual.beam` and
+`float_arith.beam` fixtures, ejects the generated Rust crate, and measures the
+copied release executable. It does not call compiler internals or construct a
+test-only link probe.
 
 ## Run
 
@@ -50,15 +51,25 @@ The report contains:
   alternating AOT/fallback order;
 - per-process minor faults, major faults, resident RSS, and peak RSS sampled
   from Linux procfs at the readiness handoff;
-- `instructions:u` for generated boot and `rec_mutual:mf(40)`, with the boot
-  count subtracted for both retained-AOT and fallback executables; and
-- the same workload and boot subtraction on the repository's pinned OTP with
-  `+S 1:1 +sbwt none`.
+- `instructions:u` for a retained `rec_mutual:mf(40)` workload and a sustained
+  typed-bytecode `float_arith:fadd_repeat(5000000)` workload, each with its
+  zero-work baseline subtracted for retained-AOT, fallback, and pinned OTP
+  executables; and
+- explicit execution classification and the generated-release certification
+  evidence that pins each workload to retained static text or typed bytecode.
 
-The fixture result must be `102334155` on retained-AOT DREAM, fallback DREAM,
-and OTP before counter rows run. The two generated executables use DREAM's
-default scheduler policy. The OTP scheduler pin follows the existing counter
-convention and prevents idle scheduler work from dominating its baseline.
+The retained fixture result must be `102334155` and the typed-fallback result
+must be `true` on retained-AOT DREAM, fallback DREAM, and OTP before counter
+rows run. The two generated executables use DREAM's default scheduler policy.
+The OTP scheduler pin follows the existing counter convention and prevents
+idle scheduler work from dominating its baseline.
+
+The release CLI intentionally exposes no native counters. Execution
+classification is therefore a gate-backed premise rather than a measurement
+mode: generated static-catalog tests observe native attempts and completions
+for retained mutual recursion, and prove the float-register loop is recorded
+as rejected with no native attempt or completion. Dynamic native admission
+rejects the same unsupported float-register instructions.
 
 The fallback control is built from the exact ejected project after temporarily
 replacing only its generated static catalog and link plan with valid empty
@@ -69,6 +80,11 @@ it does not force the interpreter or disable the generated runtime's ordinary
 dynamic JIT policy. The control therefore attributes the retained-AOT boundary
 against normal generated fallback behavior. The control build duration is an
 attribution setup diagnostic, not a generated product build-time row.
+
+For the retained row, the matched fallback may use ordinary dynamic JIT. For
+the float row, neither generated executable can admit native text, so their
+ratio is a direct measurement-control check for typed bytecode. A material
+departure from `1.0x` on that row invalidates attribution until explained.
 
 ## Interpretation
 

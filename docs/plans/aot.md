@@ -320,7 +320,11 @@ product-decision gate is complete.
   matched fallback control (`2.496944x`). After retained typed resume, the same
   seven-run boundary records `14,690,486,963` versus `15,726,835,230`
   (`0.934103x`), with workload relative standard deviations of `0.00%` and
-  `0.08%`. This closes that symptom but not the broader measurement gate.
+  `0.08%`. The reproducible generated-release harness now pairs that retained
+  row with a sustained float-register loop whose catalog rejection and zero
+  native attempts certify typed-bytecode execution. This closes the
+  retained-resume symptom and adds the representative fallback control, but
+  not the broader measurement gate.
 - [ ] Decide whether the evidence justifies a supported public AOT workflow;
   until then keep all user-facing capability claims absent.
 
@@ -500,9 +504,11 @@ its exact reduction total to equal the retained path.
 Generated-release map coverage proves a retained guarded entry accepts a
 heap-owned map, performs `put_map_assoc` through the indirect helper table, and
 returns the complete update to bytecode with the pinned C BEAM field values.
-Generated-release float coverage proves the exact dynamic float-register entry
-remains rejected from static retention, performs no retained execution, and
-preserves its pinned C BEAM `fconv` plus `fadd` result through typed bytecode.
+Generated-release float coverage proves the sustained dynamic float-register
+loop remains rejected from static retention, performs no retained execution,
+and preserves its pinned C BEAM `fconv` plus `fadd` result through typed
+bytecode. The A4 measurement harness uses the same certified loop as its
+representative typed-fallback instruction control.
 Generated-release stacktrace coverage proves an unsupported exception module
 emits no static artifact, exposes an empty linked catalog, performs no retained
 execution, and preserves a captured stack verbatim across `erlang:raise/3`

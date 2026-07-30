@@ -46,36 +46,61 @@ class PerfAotGeneratedTest(unittest.TestCase):
     def test_fixture_uses_real_beam_and_explicit_application(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
-            manifest, fixture = HARNESS.prepare_fixture(root)
+            manifest, fixtures = HARNESS.prepare_fixture(root)
 
-            self.assertEqual(fixture.read_bytes(), HARNESS.FIXTURE.read_bytes())
+            self.assertEqual(set(fixtures), {"float_arith", "rec_mutual"})
+            for workload in HARNESS.WORKLOADS:
+                self.assertEqual(
+                    fixtures[workload.fixture_name].read_bytes(),
+                    workload.fixture.read_bytes(),
+                )
             self.assertIn('profile = "otp"', manifest.read_text(encoding="ascii"))
             self.assertIn(
                 'path = "_build/prod/lib/aot_probe"',
                 manifest.read_text(encoding="ascii"),
             )
-            app = fixture.with_name("aot_probe.app").read_text(encoding="ascii")
-            self.assertIn("{modules, [rec_mutual]}", app)
+            app = (
+                next(iter(fixtures.values()))
+                .with_name("aot_probe.app")
+                .read_text(encoding="ascii")
+            )
+            self.assertIn("{modules, [float_arith, rec_mutual]}", app)
 
     def test_generated_and_otp_commands_keep_matched_workload(self) -> None:
+        workload = HARNESS.WORKLOADS[0]
         generated = HARNESS.generated_run_command(
-            pathlib.Path("/subject"), pathlib.Path("/fixture.beam"), "40"
+            pathlib.Path("/subject"),
+            pathlib.Path("/fixture.beam"),
+            workload,
+            workload.arguments,
         )
         otp = HARNESS.otp_run_command(
-            pathlib.Path("/otp/bin/erl"), pathlib.Path("/fixtures"), "40"
+            pathlib.Path("/otp/bin/erl"),
+            pathlib.Path("/fixtures"),
+            workload,
+            workload.arguments,
         )
 
-        self.assertEqual(generated[-2:], [HARNESS.WORKLOAD_MFA, "40"])
+        self.assertEqual(generated[-2:], [workload.mfa, "40"])
         self.assertIn("rec_mutual:mf(40)", otp[-1])
         self.assertEqual(otp[1:6], ["+S", "1:1", "+sbwt", "none", "-noshell"])
+
+    def test_workloads_cover_retained_and_typed_fallback_execution(self) -> None:
+        executions = {workload.execution for workload in HARNESS.WORKLOADS}
+
+        self.assertEqual(executions, {"retained-static", "typed-bytecode-fallback"})
+        fallback = next(
+            workload
+            for workload in HARNESS.WORKLOADS
+            if workload.execution == "typed-bytecode-fallback"
+        )
+        self.assertEqual(fallback.mfa, "float_arith:fadd_repeat/1")
+        self.assertIn("static-catalog certification", fallback.classification_evidence)
 
     def test_detached_runtime_env_removes_all_generated_selectors(self) -> None:
         inherited = {
             "PATH": "/bin",
-            **{
-                name: f"host-{name}"
-                for name in HARNESS.GENERATED_RUNTIME_ENV_VARS
-            },
+            **{name: f"host-{name}" for name in HARNESS.GENERATED_RUNTIME_ENV_VARS},
         }
 
         detached = HARNESS.detached_runtime_env(inherited)
@@ -89,12 +114,8 @@ class PerfAotGeneratedTest(unittest.TestCase):
     def test_checked_answer_forwards_generated_environment(self) -> None:
         completed = mock.Mock(stdout="102334155\n")
         generated_env = {"PATH": "/bin"}
-        with mock.patch.object(
-            HARNESS, "run", return_value=completed
-        ) as run_command:
-            answer = HARNESS.checked_answer(
-                ["/generated", "run"], env=generated_env
-            )
+        with mock.patch.object(HARNESS, "run", return_value=completed) as run_command:
+            answer = HARNESS.checked_answer(["/generated", "run"], env=generated_env)
 
         self.assertEqual(answer, "102334155")
         run_command.assert_called_once_with(
@@ -107,19 +128,13 @@ class PerfAotGeneratedTest(unittest.TestCase):
             artifact_root.mkdir(parents=True)
             link_plan = artifact_root / "link-plan.txt"
             catalog = artifact_root / "catalog.rs"
-            original_plan = (
-                HARNESS.EMPTY_LINK_PLAN + "object\tobjects/deadbeef.o\n"
-            )
-            original_catalog = (
-                "static DREAM_AOT_LINKED_ARTIFACTS: &[u8] = &[1];\n"
-            )
+            original_plan = HARNESS.EMPTY_LINK_PLAN + "object\tobjects/deadbeef.o\n"
+            original_catalog = "static DREAM_AOT_LINKED_ARTIFACTS: &[u8] = &[1];\n"
             link_plan.write_text(original_plan, encoding="ascii")
             catalog.write_text(original_catalog, encoding="ascii")
 
             with self.assertRaisesRegex(RuntimeError, "stop"):
-                with HARNESS.empty_static_artifact_inputs(
-                    pathlib.Path(directory)
-                ):
+                with HARNESS.empty_static_artifact_inputs(pathlib.Path(directory)):
                     self.assertEqual(
                         link_plan.read_text(encoding="ascii"),
                         HARNESS.EMPTY_LINK_PLAN,
@@ -130,12 +145,8 @@ class PerfAotGeneratedTest(unittest.TestCase):
                     )
                     raise RuntimeError("stop")
 
-            self.assertEqual(
-                link_plan.read_text(encoding="ascii"), original_plan
-            )
-            self.assertEqual(
-                catalog.read_text(encoding="ascii"), original_catalog
-            )
+            self.assertEqual(link_plan.read_text(encoding="ascii"), original_plan)
+            self.assertEqual(catalog.read_text(encoding="ascii"), original_catalog)
 
     def test_empty_static_inputs_require_retained_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -149,9 +160,7 @@ class PerfAotGeneratedTest(unittest.TestCase):
             )
 
             with self.assertRaisesRegex(ValueError, "no retained object"):
-                with HARNESS.empty_static_artifact_inputs(
-                    pathlib.Path(directory)
-                ):
+                with HARNESS.empty_static_artifact_inputs(pathlib.Path(directory)):
                     self.fail("empty generated inputs must be rejected")
 
     def test_resource_summary_keeps_each_boundary(self) -> None:
@@ -193,9 +202,7 @@ class PerfAotGeneratedTest(unittest.TestCase):
             mock.patch.object(
                 HARNESS.subprocess, "run", return_value=completed
             ) as run_command,
-            mock.patch.object(
-                HARNESS, "parse_perf_stat", return_value=parsed
-            ),
+            mock.patch.object(HARNESS, "parse_perf_stat", return_value=parsed),
         ):
             output = pathlib.Path(directory) / "perf.csv"
             measured = HARNESS.perf_instructions(
@@ -268,9 +275,7 @@ class PerfAotGeneratedTest(unittest.TestCase):
             self.assertEqual(sibling.read_text(encoding="ascii"), "retain")
 
     def test_proc_parser_reads_faults_and_ready_rss(self) -> None:
-        stat = (
-            "42 (generated dreamvm) R 1 2 3 4 5 6 700 8 9 10 11 12 13 14"
-        )
+        stat = "42 (generated dreamvm) R 1 2 3 4 5 6 700 8 9 10 11 12 13 14"
         status = "Name:\tdreamvm\nVmHWM:\t125000 kB\nVmRSS:\t124000 kB\n"
 
         parsed = HARNESS.parse_proc_startup_resources(stat, status)

@@ -2,8 +2,8 @@
 """Measure the private generated-executable AOT boundary.
 
 This is maintainer infrastructure, not a supported AOT user workflow. It
-assembles one real application through ``dreamvm build --eject``, verifies the
-established mutual-recursion workload against pinned OTP, and records build,
+assembles one real application through ``dreamvm build --eject``, verifies
+retained and typed-bytecode workloads against pinned OTP, and records build,
 artifact, startup, resource, and instruction evidence as JSON.
 """
 
@@ -24,16 +24,11 @@ import statistics
 import subprocess
 import sys
 import time
-from typing import Any, Iterator, Mapping, NoReturn, Sequence
+from typing import Any, Iterator, Mapping, NamedTuple, NoReturn, Sequence
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FIXTURE = ROOT / "crates/dreamvm-test-fixtures/fixtures/rec_mutual.beam"
-WORKLOAD_MFA = "rec_mutual:mf/1"
-WORKLOAD_ARG = "40"
-WORKLOAD_ANSWER = "102334155"
-BOOT_ARG = "0"
-BOOT_ANSWER = "0"
+FIXTURE_ROOT = ROOT / "crates/dreamvm-test-fixtures/fixtures"
 PERF_EVENT = "instructions:u"
 BASELINE_TARGET = "x86_64-unknown-linux-gnu"
 EMPTY_LINK_PLAN = "DREAM_AOT_LINK_PLAN_V1\n"
@@ -53,6 +48,66 @@ GENERATED_RUNTIME_ENV_VARS = (
     "DREAM_EMBED_OTP_BOOT_IMAGE",
     "DREAM_EMBED_OTP_ZIP_POLICY",
     "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE",
+)
+
+
+class Workload(NamedTuple):
+    name: str
+    fixture_name: str
+    mfa: str
+    arguments: tuple[str, ...]
+    boot_arguments: tuple[str, ...]
+    expected_answer: str
+    boot_answer: str
+    execution: str
+    classification_evidence: str
+
+    @property
+    def fixture(self) -> pathlib.Path:
+        return FIXTURE_ROOT / f"{self.fixture_name}.beam"
+
+    @property
+    def module(self) -> str:
+        return self.mfa.split(":", 1)[0]
+
+    @property
+    def function(self) -> str:
+        return self.mfa.split(":", 1)[1].split("/", 1)[0]
+
+    def otp_call(self, arguments: Sequence[str]) -> str:
+        return f"{self.module}:{self.function}({', '.join(arguments)})"
+
+
+WORKLOADS = (
+    Workload(
+        name="retained-mutual-recursion",
+        fixture_name="rec_mutual",
+        mfa="rec_mutual:mf/1",
+        arguments=("40",),
+        boot_arguments=("0",),
+        expected_answer="102334155",
+        boot_answer="0",
+        execution="retained-static",
+        classification_evidence=(
+            "generated static-catalog certification observes retained native "
+            "attempts and completions across scheduler slots"
+        ),
+    ),
+    Workload(
+        name="typed-fallback-float-loop",
+        fixture_name="float_arith",
+        mfa="float_arith:fadd_repeat/1",
+        arguments=("5000000",),
+        boot_arguments=("0",),
+        expected_answer="true",
+        boot_answer="true",
+        execution="typed-bytecode-fallback",
+        classification_evidence=(
+            "generated static-catalog certification records the entry as "
+            "rejected and observes no static native attempt or completion; "
+            "float-register instructions are outside dynamic native admission"
+        ),
+    ),
 )
 
 
@@ -85,9 +140,7 @@ def command_output(command: Sequence[os.PathLike[str] | str]) -> str:
 
 def cargo_target_dir() -> pathlib.Path:
     metadata = json.loads(
-        command_output(
-            ["cargo", "metadata", "--no-deps", "--format-version", "1"]
-        )
+        command_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
     )
     return pathlib.Path(metadata["target_directory"]).resolve()
 
@@ -114,15 +167,21 @@ def summarize(samples: Sequence[float | int]) -> dict[str, float | int]:
     }
 
 
-def prepare_fixture(work_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+def prepare_fixture(
+    work_root: pathlib.Path,
+) -> tuple[pathlib.Path, dict[str, pathlib.Path]]:
     input_root = work_root / "input"
     app_root = input_root / "_build/prod/lib/aot_probe"
     ebin = app_root / "ebin"
     ebin.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(FIXTURE, ebin / FIXTURE.name)
+    fixtures = {}
+    for workload in WORKLOADS:
+        destination = ebin / workload.fixture.name
+        shutil.copyfile(workload.fixture, destination)
+        fixtures[workload.fixture_name] = destination
+    modules = ", ".join(sorted(fixtures))
     (ebin / "aot_probe.app").write_text(
-        '{application, aot_probe, [{vsn, "1.0.0"}, '
-        "{modules, [rec_mutual]}]}.\n",
+        f'{{application, aot_probe, [{{vsn, "1.0.0"}}, {{modules, [{modules}]}}]}}.\n',
         encoding="ascii",
     )
     manifest = input_root / "dream.build.toml"
@@ -134,7 +193,7 @@ def prepare_fixture(work_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path
         'path = "_build/prod/lib/aot_probe"\n',
         encoding="ascii",
     )
-    return manifest, ebin / FIXTURE.name
+    return manifest, fixtures
 
 
 def timed_build(
@@ -168,9 +227,7 @@ def timed_build(
         )
     elapsed_ms = (time.monotonic_ns() - started) / 1_000_000
     if completed.returncode != 0:
-        fail(
-            f"generated build exited {completed.returncode}; inspect {log_path}"
-        )
+        fail(f"generated build exited {completed.returncode}; inspect {log_path}")
     return elapsed_ms
 
 
@@ -242,23 +299,27 @@ def checked_answer(
 
 
 def generated_run_command(
-    executable: pathlib.Path, fixture: pathlib.Path, argument: str
+    executable: pathlib.Path,
+    fixture: pathlib.Path,
+    workload: Workload,
+    arguments: Sequence[str],
 ) -> list[str]:
     return [
         os.fspath(executable),
         "run",
         os.fspath(fixture),
-        WORKLOAD_MFA,
-        argument,
+        workload.mfa,
+        *arguments,
     ]
 
 
 def otp_run_command(
-    erl: pathlib.Path, fixture_dir: pathlib.Path, argument: str
+    erl: pathlib.Path,
+    fixture_dir: pathlib.Path,
+    workload: Workload,
+    arguments: Sequence[str],
 ) -> list[str]:
-    expression = (
-        f'io:format("~p~n", [rec_mutual:mf({argument})]), erlang:halt(0).'
-    )
+    expression = f'io:format("~p~n", [{workload.otp_call(arguments)}]), erlang:halt(0).'
     return [
         os.fspath(erl),
         "+S",
@@ -282,9 +343,7 @@ def detached_runtime_env(
     return env
 
 
-def parse_proc_startup_resources(
-    stat_text: str, status_text: str
-) -> dict[str, int]:
+def parse_proc_startup_resources(stat_text: str, status_text: str) -> dict[str, int]:
     closing_parenthesis = stat_text.rfind(")")
     if closing_parenthesis < 0:
         raise ValueError("process stat has no command terminator")
@@ -462,9 +521,7 @@ def cpu_model() -> str:
 def artifact_inventory(eject: pathlib.Path, executable: pathlib.Path) -> dict[str, Any]:
     objects = sorted((eject / ".dreamvm/aot/objects").rglob("*.o"))
     manifests = sorted((eject / ".dreamvm/aot/manifests").glob("*"))
-    application_archives = sorted(
-        (eject / ".dreamvm/applications").glob("*.zip")
-    )
+    application_archives = sorted((eject / ".dreamvm/applications").glob("*.zip"))
     if not objects:
         fail(f"generated build emitted no AOT objects under {eject}")
     if not executable.is_file():
@@ -506,12 +563,8 @@ def resource_summary(rows: Sequence[dict[str, float | int]]) -> dict[str, Any]:
         "ready_ms": summarize([row["ready_ms"] for row in rows]),
         "minor_faults": summarize([row["minor_faults"] for row in rows]),
         "major_faults": summarize([row["major_faults"] for row in rows]),
-        "rss_at_ready_kb": summarize(
-            [row["rss_at_ready_kb"] for row in rows]
-        ),
-        "max_rss_at_ready_kb": summarize(
-            [row["max_rss_at_ready_kb"] for row in rows]
-        ),
+        "rss_at_ready_kb": summarize([row["rss_at_ready_kb"] for row in rows]),
+        "max_rss_at_ready_kb": summarize([row["max_rss_at_ready_kb"] for row in rows]),
     }
 
 
@@ -587,8 +640,9 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     for command in ("cargo", "git", "mise", "perf"):
         if shutil.which(command) is None:
             fail(f"required command not found: {command}")
-    if not FIXTURE.is_file():
-        fail(f"fixture not found: {FIXTURE}")
+    for workload in WORKLOADS:
+        if not workload.fixture.is_file():
+            fail(f"fixture not found: {workload.fixture}")
 
     target = cargo_target_dir()
     default_root = target / "perf-aot-generated"
@@ -608,7 +662,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     if not args.reuse_generated:
         work_root = reset_owned_work_root(work_root, target)
     work_root.mkdir(parents=True, exist_ok=True)
-    manifest, fixture = prepare_fixture(work_root)
+    manifest, fixtures = prepare_fixture(work_root)
     eject = work_root / "generated"
     executable = work_root / "generated-dreamvm"
     fallback_executable = work_root / "generated-fallback-dreamvm"
@@ -647,50 +701,70 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     elif not os.access(executable, os.X_OK) or not os.access(
         fallback_executable, os.X_OK
     ):
-        fail(
-            "--reuse-generated requires both "
-            f"{executable} and {fallback_executable}"
-        )
+        fail(f"--reuse-generated requires both {executable} and {fallback_executable}")
 
     generated_env = detached_runtime_env()
-    generated_answer = checked_answer(
-        generated_run_command(executable, fixture, WORKLOAD_ARG),
-        env=generated_env,
-    )
-    fallback_answer = checked_answer(
-        generated_run_command(fallback_executable, fixture, WORKLOAD_ARG),
-        env=generated_env,
-    )
     otp_root = pathlib.Path(command_output(["mise", "where", "erlang"]))
     erl = otp_root / "bin/erl"
     if not os.access(erl, os.X_OK):
         fail(f"pinned OTP erl not found: {erl}")
-    otp_answer = checked_answer(
-        otp_run_command(erl, fixture.parent, WORKLOAD_ARG)
-    )
-    if (
-        generated_answer != WORKLOAD_ANSWER
-        or fallback_answer != WORKLOAD_ANSWER
-        or otp_answer != WORKLOAD_ANSWER
-    ):
-        fail(
-            "mutual-recursion correctness mismatch: "
-            f"generated={generated_answer!r}, "
-            f"fallback={fallback_answer!r}, otp={otp_answer!r}, "
-            f"expected={WORKLOAD_ANSWER!r}"
-        )
-    boot_answer = checked_answer(
-        generated_run_command(executable, fixture, BOOT_ARG),
-        env=generated_env,
-    )
-    if boot_answer != BOOT_ANSWER:
-        fail(f"generated boot baseline returned {boot_answer!r}")
-    fallback_boot_answer = checked_answer(
-        generated_run_command(fallback_executable, fixture, BOOT_ARG),
-        env=generated_env,
-    )
-    if fallback_boot_answer != BOOT_ANSWER:
-        fail(f"generated fallback boot returned {fallback_boot_answer!r}")
+    answers: dict[str, dict[str, str]] = {}
+    for workload in WORKLOADS:
+        fixture = fixtures[workload.fixture_name]
+        workload_answers = {
+            "generated_aot": checked_answer(
+                generated_run_command(
+                    executable, fixture, workload, workload.arguments
+                ),
+                env=generated_env,
+            ),
+            "generated_fallback": checked_answer(
+                generated_run_command(
+                    fallback_executable,
+                    fixture,
+                    workload,
+                    workload.arguments,
+                ),
+                env=generated_env,
+            ),
+            "otp": checked_answer(
+                otp_run_command(erl, fixture.parent, workload, workload.arguments)
+            ),
+            "generated_aot_boot": checked_answer(
+                generated_run_command(
+                    executable, fixture, workload, workload.boot_arguments
+                ),
+                env=generated_env,
+            ),
+            "generated_fallback_boot": checked_answer(
+                generated_run_command(
+                    fallback_executable,
+                    fixture,
+                    workload,
+                    workload.boot_arguments,
+                ),
+                env=generated_env,
+            ),
+            "otp_boot": checked_answer(
+                otp_run_command(erl, fixture.parent, workload, workload.boot_arguments)
+            ),
+        }
+        expected = {
+            "generated_aot": workload.expected_answer,
+            "generated_fallback": workload.expected_answer,
+            "otp": workload.expected_answer,
+            "generated_aot_boot": workload.boot_answer,
+            "generated_fallback_boot": workload.boot_answer,
+            "otp_boot": workload.boot_answer,
+        }
+        mismatches = {
+            name: (workload_answers[name], answer)
+            for name, answer in expected.items()
+            if workload_answers[name] != answer
+        }
+        if mismatches:
+            fail(f"{workload.name} correctness mismatch: {mismatches}")
+        answers[workload.name] = workload_answers
 
     print(
         f"perf-aot-generated: measuring {args.repetitions} boot-to-ready starts",
@@ -722,54 +796,72 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         "perf-aot-generated: recording boot-subtracted instruction counts",
         file=sys.stderr,
     )
-    generated_boot = perf_instructions(
-        generated_run_command(executable, fixture, BOOT_ARG),
-        args.perf_repetitions,
-        work_root / "generated-boot-perf.csv",
-        env=generated_env,
-    )
-    generated_workload = perf_instructions(
-        generated_run_command(executable, fixture, WORKLOAD_ARG),
-        args.perf_repetitions,
-        work_root / "generated-workload-perf.csv",
-        env=generated_env,
-    )
-    fallback_boot = perf_instructions(
-        generated_run_command(fallback_executable, fixture, BOOT_ARG),
-        args.perf_repetitions,
-        work_root / "fallback-boot-perf.csv",
-        env=generated_env,
-    )
-    fallback_workload = perf_instructions(
-        generated_run_command(fallback_executable, fixture, WORKLOAD_ARG),
-        args.perf_repetitions,
-        work_root / "fallback-workload-perf.csv",
-        env=generated_env,
-    )
-    otp_boot = perf_instructions(
-        [
-            erl,
-            "+S",
-            "1:1",
-            "+sbwt",
-            "none",
-            "-noshell",
-            "-eval",
-            "erlang:halt(0).",
-        ],
-        args.perf_repetitions,
-        work_root / "otp-boot-perf.csv",
-    )
-    otp_workload = perf_instructions(
-        otp_run_command(erl, fixture.parent, WORKLOAD_ARG),
-        args.perf_repetitions,
-        work_root / "otp-workload-perf.csv",
-    )
-    generated_net = generated_workload["count"] - generated_boot["count"]
-    fallback_net = fallback_workload["count"] - fallback_boot["count"]
-    otp_net = otp_workload["count"] - otp_boot["count"]
-    if generated_net <= 0 or fallback_net <= 0 or otp_net <= 0:
-        fail("workload is too small for positive boot-subtracted instructions")
+    instruction_workloads: dict[str, dict[str, Any]] = {}
+    for workload in WORKLOADS:
+        fixture = fixtures[workload.fixture_name]
+        measured: dict[str, dict[str, Any]] = {}
+        subjects = (
+            ("generated_aot", executable, generated_env),
+            ("generated_fallback", fallback_executable, generated_env),
+        )
+        for subject, subject_executable, subject_env in subjects:
+            boot = perf_instructions(
+                generated_run_command(
+                    subject_executable,
+                    fixture,
+                    workload,
+                    workload.boot_arguments,
+                ),
+                args.perf_repetitions,
+                work_root / f"{workload.name}-{subject}-boot-perf.csv",
+                env=subject_env,
+            )
+            complete = perf_instructions(
+                generated_run_command(
+                    subject_executable,
+                    fixture,
+                    workload,
+                    workload.arguments,
+                ),
+                args.perf_repetitions,
+                work_root / f"{workload.name}-{subject}-workload-perf.csv",
+                env=subject_env,
+            )
+            measured[subject] = {
+                "boot": boot,
+                "workload": complete,
+                "net": complete["count"] - boot["count"],
+                "boot_share_percent": 100 * boot["count"] / complete["count"],
+            }
+        otp_boot = perf_instructions(
+            otp_run_command(erl, fixture.parent, workload, workload.boot_arguments),
+            args.perf_repetitions,
+            work_root / f"{workload.name}-otp-boot-perf.csv",
+        )
+        otp_complete = perf_instructions(
+            otp_run_command(erl, fixture.parent, workload, workload.arguments),
+            args.perf_repetitions,
+            work_root / f"{workload.name}-otp-workload-perf.csv",
+        )
+        measured["otp"] = {
+            "scheduler_flags": "+S 1:1 +sbwt none",
+            "boot": otp_boot,
+            "workload": otp_complete,
+            "net": otp_complete["count"] - otp_boot["count"],
+            "boot_share_percent": 100 * otp_boot["count"] / otp_complete["count"],
+        }
+        if any(subject["net"] <= 0 for subject in measured.values()):
+            fail(
+                f"{workload.name} is too small for positive "
+                "boot-subtracted instructions"
+            )
+        measured["aot_to_fallback_net_ratio"] = (
+            measured["generated_aot"]["net"] / measured["generated_fallback"]["net"]
+        )
+        measured["generated_to_otp_net_ratio"] = (
+            measured["generated_aot"]["net"] / measured["otp"]["net"]
+        )
+        instruction_workloads[workload.name] = measured
 
     load_after = os.getloadavg()
     artifacts = artifact_inventory(eject, executable)
@@ -779,11 +871,9 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         artifacts["executable_bytes"] - fallback_artifact["bytes"]
     )
     report: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "subject": "private-generated-executable-aot",
-        "generated_at_utc": time.strftime(
-            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
-        ),
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source": git_metadata(),
         "fallback_control": {
             "static_catalog": "empty",
@@ -822,15 +912,29 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             "load_average_before": list(load_before),
             "load_average_after": list(load_after),
         },
-        "fixture": {
-            "beam": str(FIXTURE.relative_to(ROOT)),
-            "beam_sha256": sha256_file(FIXTURE),
-            "application": "aot_probe-1.0.0",
-            "workload": f"{WORKLOAD_MFA} {WORKLOAD_ARG}",
-            "expected_answer": WORKLOAD_ANSWER,
-            "otp_answer": otp_answer,
-            "generated_answer": generated_answer,
-            "fallback_answer": fallback_answer,
+        "fixtures": [
+            {
+                "beam": str(workload.fixture.relative_to(ROOT)),
+                "beam_sha256": sha256_file(workload.fixture),
+            }
+            for workload in WORKLOADS
+        ],
+        "application": {
+            "name": "aot_probe-1.0.0",
+        },
+        "workloads": {
+            workload.name: {
+                "execution": workload.execution,
+                "classification_evidence": workload.classification_evidence,
+                "beam": str(workload.fixture.relative_to(ROOT)),
+                "mfa": workload.mfa,
+                "arguments": list(workload.arguments),
+                "boot_arguments": list(workload.boot_arguments),
+                "expected_answer": workload.expected_answer,
+                "boot_answer": workload.boot_answer,
+                "answers": answers[workload.name],
+            }
+            for workload in WORKLOADS
         },
         "build": build_evidence,
         "artifacts": artifacts,
@@ -844,33 +948,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         "instructions": {
             "event": PERF_EVENT,
             "repetitions": args.perf_repetitions,
-            "generated_aot": {
-                "boot": generated_boot,
-                "workload": generated_workload,
-                "net": generated_net,
-                "boot_share_percent": 100
-                * generated_boot["count"]
-                / generated_workload["count"],
-            },
-            "generated_fallback": {
-                "boot": fallback_boot,
-                "workload": fallback_workload,
-                "net": fallback_net,
-                "boot_share_percent": 100
-                * fallback_boot["count"]
-                / fallback_workload["count"],
-            },
-            "otp": {
-                "scheduler_flags": "+S 1:1 +sbwt none",
-                "boot": otp_boot,
-                "workload": otp_workload,
-                "net": otp_net,
-                "boot_share_percent": 100
-                * otp_boot["count"]
-                / otp_workload["count"],
-            },
-            "aot_to_fallback_net_ratio": generated_net / fallback_net,
-            "generated_to_otp_net_ratio": generated_net / otp_net,
+            "workloads": instruction_workloads,
         },
         "limitations": [
             "AOT remains an internal generated-build implementation detail.",
@@ -879,6 +957,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             "The fallback control build is a generated-project attribution step, not a product build-time row.",
             "RSS and faults are sampled from Linux procfs at READY=1.",
             "Instruction counts report physical work, not elapsed speed.",
+            "Execution classification is pinned by generated static-catalog tests; the release CLI does not expose native counters.",
             "The generated workload uses the default DREAM scheduler policy; OTP is pinned to one scheduler.",
         ],
     }
@@ -887,32 +966,25 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     print(f"perf-aot-generated: wrote {report_path}", file=sys.stderr)
-    print(
-        json.dumps(
-            {
-                "report": os.fspath(report_path),
-                "object_bytes": report["artifacts"]["object_bytes"],
-                "executable_bytes": report["artifacts"]["executable_bytes"],
-                "fallback_executable_bytes": fallback_artifact["bytes"],
-                "aot_executable_delta_bytes": artifacts[
-                    "aot_executable_delta_bytes"
-                ],
-                "ready_ms_median": report["boot_to_ready"]["aot"]["ready_ms"][
-                    "median"
-                ],
-                "generated_net_instructions": generated_net,
-                "fallback_net_instructions": fallback_net,
-                "otp_net_instructions": otp_net,
-                "aot_to_fallback_net_ratio": report["instructions"][
-                    "aot_to_fallback_net_ratio"
-                ],
-                "generated_to_otp_net_ratio": report["instructions"][
-                    "generated_to_otp_net_ratio"
-                ],
-            },
-            sort_keys=True,
-        )
-    )
+    summary = {
+        "report": os.fspath(report_path),
+        "object_bytes": report["artifacts"]["object_bytes"],
+        "executable_bytes": report["artifacts"]["executable_bytes"],
+        "fallback_executable_bytes": fallback_artifact["bytes"],
+        "aot_executable_delta_bytes": artifacts["aot_executable_delta_bytes"],
+        "ready_ms_median": report["boot_to_ready"]["aot"]["ready_ms"]["median"],
+        "workloads": {
+            name: {
+                "generated_net_instructions": measured["generated_aot"]["net"],
+                "fallback_net_instructions": measured["generated_fallback"]["net"],
+                "otp_net_instructions": measured["otp"]["net"],
+                "aot_to_fallback_net_ratio": measured["aot_to_fallback_net_ratio"],
+                "generated_to_otp_net_ratio": measured["generated_to_otp_net_ratio"],
+            }
+            for name, measured in instruction_workloads.items()
+        },
+    }
+    print(json.dumps(summary, sort_keys=True))
     return 0
 
 
