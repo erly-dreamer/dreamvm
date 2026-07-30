@@ -69,12 +69,12 @@ A single sans-io crate exposing:
   (`LeftAdjustedNewline`, `newline/4` has a `right` clause only).
   Rendering those rather than erroring would be coercion.
 
-`~w` and `~p` render every `Term` variant: integers, floats,
-atoms (quoted per `erl_scan` rules), tuples, lists (proper and
-improper), maps, binaries, bit-strings (`NativeRecord`, `BitBinary`,
-`Pid`, `Port`, `Reference`, `NewFun`, `Export`, `AtomCacheRef` all
-render structurally). See `write.rs::write_term` for the full
-dispatch.
+`~w` and `~p` render all seventeen `Term` variants: the three
+integer shapes (`SmallInteger`, `Integer`, `BigInt`), `Float`,
+`Atom` (quoted per `erl_scan` rules), `Tuple`, `Nil`, `List`
+(proper and improper), `Map`, `Binary`, `BitBinary`,
+`NativeRecord`, `Pid`, `Port`, `Reference`, `Export`, and
+`NewFun`. See `write.rs::write_term` for the full dispatch.
 
 Pids and ports render in OTP's field shape -- `<0.42.0>` and
 `#Port<0.3>`, three fields and two. The leading field is the
@@ -245,8 +245,8 @@ uncapped.
 - [x] Full control-sequence set (single-line `~p`).
 - [x] Typed `IoLibError` for malformed input (no coercion).
 - [x] Differential oracle against OTP `io_lib:format/2` +
-      `io_lib:write/1` (ADR 0008), self-skipping without a
-      toolchain.
+      `io_lib:write/1` (ADR 0008), runs by default on a committed
+      fixture (no toolchain needed at test time).
 - [x] Unit tests for the API surface and error paths.
 - [x] Layer registration in xtask; `check-layers` passes.
 - [x] Scope doc (this file).
