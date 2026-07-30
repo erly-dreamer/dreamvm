@@ -408,6 +408,46 @@ fn yielding_reverse_preserves_tail_return_and_late_badarg() {
     }
 }
 
+/// OTP's pure-Erlang sequence loop consumes four elements per recursive call.
+/// This real-bytecode probe verifies the native replacement resumes equivalent
+/// bounded work and permits a runnable sibling to progress before returning.
+#[test]
+fn yielding_seq_interleaves_and_preserves_result() {
+    let vm = build_vm();
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "seq_interleave",
+            &[
+                dreamvm_term::Term::int(40_000),
+                dreamvm_term::Term::int(0),
+                dreamvm_term::Term::int(-2),
+            ],
+        )
+        .expect("multi-slice lists:seq/3 completes");
+    let values = tuple(&result);
+    assert_eq!(int(&values[0]), 40_000);
+    assert_eq!(int(&values[1]), 0);
+    assert_eq!(int(&values[2]), 20_001);
+    assert!(
+        int(&values[3]) > 0,
+        "the installed sequence continuation must permit sibling progress"
+    );
+
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "seq_tail",
+            &[
+                dreamvm_term::Term::int(1),
+                dreamvm_term::Term::int(16_001),
+                dreamvm_term::Term::int(1),
+            ],
+        )
+        .expect("multi-slice lists:seq/3 completes through tail position");
+    assert_eq!(proper_list_len(&result), 16_001);
+}
+
 /// Once the direct continuation contract has established that a large miss
 /// yields in-call, this real-bytecode probe verifies that the scheduler
 /// re-enqueues the process, resumes the retained key/tail state, and permits

@@ -40,6 +40,7 @@
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
          subtract_interleave/2, subtract_tail/2, subtract_catch/2,
          reverse_interleave/1, reverse_tail/1, reverse_catch/1,
+         seq_interleave/3, seq_tail/3,
          keyfind_interleave/2, keyfind_tail/2, keyfind_catch/2,
          keymember_interleave/2, keymember_tail/2, keymember_catch/2,
          keysearch_interleave/2, keysearch_tail/2, keysearch_catch/2,
@@ -264,6 +265,22 @@ reverse_catch(List) ->
     catch
         error:badarg -> caught
     end.
+
+%% Exercise lists:seq/3 beyond one native continuation slice. OTP's stdlib
+%% implementation consumes four elements per recursive call; DREAM retains the
+%% partial result and resumes the equivalent bounded work through BIF dispatch.
+seq_interleave(First, Last, Inc) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = lists:seq(First, Last, Inc),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {hd(Result), lists:last(Result), length(Result), drain_markers(0)}.
+
+seq_tail(First, Last, Inc) ->
+    lists:seq(First, Last, Inc).
 
 %% Exercise a large lists:keyfind/3 miss through the real scheduler while a
 %% sibling remains runnable. The direct Rust continuation test separately pins

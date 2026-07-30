@@ -103,6 +103,9 @@ The verification layers answer different questions:
 - `dreamvm-bif-lists/tests/reverse_continuation.rs` pins the 160,000-cell
   `reverse/2` bound and the `reverse/1` clause handoff; the real-bytecode suite
   covers scheduled resumption, tail return, and a late `badarg`.
+- `dreamvm-bif-lists/tests/sequence_continuation.rs` pins `seq/2,3` to 4,000
+  stdlib loop calls per activation, including the two-, one-, and zero-element
+  terminal clauses; real bytecode covers resumption and exact result edges.
 - `dreamvm-bif-lists/tests/subtract_continuation.rs` pins OTP's 128,000-element
   length-stage boundary and checks every retained term is exposed as a root;
   the real-bytecode suite covers multi-stage fairness, tail return, and a late
@@ -133,6 +136,11 @@ structural key comparison remains indivisible.
 GC roots and build at most 160,000 result cells per activation, following OTP's
 40-cells-per-reduction allocation path. `reverse/1` preserves the stdlib's
 empty, singleton, and two-cell clause semantics before entering that state.
+`seq/2,3` compute and validate their bounds before allocation, then build from
+the final value toward the first while retaining only the partial list as a GC
+root. Each activation builds at most 16,000 cells, matching the pinned stdlib
+loop's four list elements per recursive call. Two-, one-, and zero-element
+terminal clauses retain their separate reduction calls.
 `subtract/2` validates both spines and retains its RHS values, kept LHS prefix,
 and stage cursors as explicit GC roots. Its length, removal-set, and result
 sweep stages use OTP's 32-elements, 16-insertions, and 8-checks-per-reduction

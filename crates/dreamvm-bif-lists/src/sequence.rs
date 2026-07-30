@@ -1,9 +1,12 @@
 //! Sequence BIFs: `seq/2`, `seq/3`.
 
-use dreamvm_error::Exception;
+use dreamvm_error::{
+    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
+    extra_reductions::charge_extra_reductions,
+};
 use dreamvm_term::{ReprView, Term};
 
-use crate::construction::vec_to_list;
+const SEQ_LOOP_CALLS_PER_SLICE: u32 = 4_000;
 
 /// Extract an i64 from a `seq/2,3` integer argument, accepting both the
 /// immediate small-int and the boxed-bignum representations.
@@ -39,8 +42,14 @@ fn seq_int_arg(t: &Term) -> Option<i64> {
 /// Contrast `seq/3`, which OTP terminates with an explicit
 /// `seq(First, Last, Inc) -> error(badarg, ...)` clause, so its shape failures
 /// stay `badarg`.
-#[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 2, cost = 3)]
-pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "seq",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_seq_2(first: Term, last: Term) -> Result<NativeOutcome, Exception> {
     let Some(f) = seq_int_arg(&first) else {
         return Err(Exception::function_clause_no_interner());
     };
@@ -55,7 +64,7 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
     }
     if f > l {
         // e.g. seq(1, 0) -> []  (First-1 =< Last holds, seq_loop(0,...) -> [])
-        return Ok(Term::nil());
+        return Ok(NativeOutcome::Return(Term::nil()));
     }
     // OTP computes the count with bignums, so it never overflows; an i64
     // overflow here means the sequence is larger than DREAM can represent.
@@ -65,16 +74,7 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
         Some(c) => c,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let mut elems: Vec<Term> = Vec::with_capacity(count as usize);
-    let mut v = f;
-    for _ in 0..count {
-        elems.push(Term::from(v));
-        v = match v.checked_add(1) {
-            Some(next) => next,
-            None => break,
-        };
-    }
-    Ok(vec_to_list(elems))
+    Ok(start_sequence(count as u64, l, 1))
 }
 
 // ---------------------------------------------------------------------------
@@ -91,8 +91,14 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
 ///
 /// Raises `badarg` on a non-integer argument, an invalid range for the sign of
 /// `Inc`, or `Inc = 0` with `First != Last`.
-#[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 3, cost = 3)]
-pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "seq",
+    arity = 3,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<NativeOutcome, Exception> {
     let Some(f) = seq_int_arg(&first) else {
         return Err(Exception::badarg_no_interner());
     };
@@ -105,7 +111,10 @@ pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<Term, Exception> 
     // OTP: seq(Same, Same, 0) -> [Same].
     if i == 0 {
         if f == l {
-            return Ok(Term::cons(Term::from(f), Term::nil()));
+            return Ok(NativeOutcome::Return(Term::cons(
+                Term::from(f),
+                Term::nil(),
+            )));
         } else {
             return Err(Exception::badarg_no_interner());
         }
@@ -133,18 +142,89 @@ pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<Term, Exception> 
         Some(n) => n,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let mut elems: Vec<Term> = Vec::with_capacity(n as usize);
-    let mut v = f;
-    for k in 0..n {
-        elems.push(Term::from(v));
-        // The last element does not need a successor; only advance if more
-        // remain, and treat overflow of `First + k*Inc` as `badarg`.
-        if k + 1 < n {
-            v = match v.checked_add(i) {
-                Some(next) => next,
-                None => return Err(Exception::badarg_no_interner()),
-            };
+    if n == 0 {
+        return Ok(NativeOutcome::Return(Term::nil()));
+    }
+    let final_value = i
+        .checked_mul(n - 1)
+        .and_then(|offset| f.checked_add(offset))
+        .ok_or_else(Exception::badarg_no_interner)?;
+    Ok(start_sequence(n as u64, final_value, i))
+}
+
+fn start_sequence(remaining: u64, next: i64, increment: i64) -> NativeOutcome {
+    let mut continuation = Box::new(SequenceContinuation {
+        remaining,
+        next,
+        increment,
+        result: Term::nil(),
+    });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
+        }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
         }
     }
-    Ok(vec_to_list(elems))
+}
+
+struct SequenceContinuation {
+    remaining: u64,
+    next: i64,
+    increment: i64,
+    result: Term,
+}
+
+impl YieldingBifContinuation for SequenceContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        let mut reductions = 0;
+        while reductions < SEQ_LOOP_CALLS_PER_SLICE {
+            reductions += 1;
+            let elements = match self.remaining {
+                0 => {
+                    return YieldingBifStep::Complete {
+                        result: Ok(std::mem::replace(&mut self.result, Term::nil())),
+                        reductions,
+                    };
+                }
+                1 => 1,
+                2 | 3 => 2,
+                _ => 4,
+            };
+
+            for _ in 0..elements {
+                let tail = std::mem::replace(&mut self.result, Term::nil());
+                self.result = Term::cons(Term::from(self.next), tail);
+                self.remaining -= 1;
+                if self.remaining > 0 {
+                    self.next = self
+                        .next
+                        .checked_sub(self.increment)
+                        .expect("validated sequence remains inside i64");
+                }
+            }
+            if elements == 1 {
+                return YieldingBifStep::Complete {
+                    result: Ok(std::mem::replace(&mut self.result, Term::nil())),
+                    reductions,
+                };
+            }
+        }
+
+        YieldingBifStep::Yielded { reductions }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new(std::iter::once(&mut self.result))
+    }
+
+    fn term_root_count(&self) -> usize {
+        1
+    }
 }
