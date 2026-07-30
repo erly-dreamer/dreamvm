@@ -440,7 +440,9 @@ sites `.map_err` to their own error type. Helpers:
     buffer. Numeric ordering uses borrowed or inline magnitude views and
     virtual bit shifts rather than allocating temporary normalization
     buffers. List ordering walks compact segments and list-valued tails with
-    borrowed cursors rather than cloning suffixes. Atoms reuse `Arc<str>` from
+    borrowed cursors rather than cloning suffixes. Map ordering sorts indices
+    in fixed storage through OTP's flatmap limit; larger maps share one heap
+    index buffer between both operands. Atoms reuse `Arc<str>` from
     `erly-symbols`. String extraction validates borrowed binary bytes before
     allocating its owned `String`, so malformed UTF-8 has no discarded payload
     allocation. Rare native-record and compiled-fun payloads are boxed so their

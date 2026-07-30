@@ -519,6 +519,8 @@ fn cmp_list(a: &Term, b: &Term, exact: bool) -> Ordering {
 // Maps
 // ---------------------------------------------------------------------------
 
+const FLATMAP_LIMIT: usize = 32;
+
 fn cmp_map(a: &[(Term, Term)], b: &[(Term, Term)], exact: bool) -> Ordering {
     match a.len().cmp(&b.len()) {
         Ordering::Equal => {}
@@ -528,24 +530,48 @@ fn cmp_map(a: &[(Term, Term)], b: &[(Term, Term)], exact: bool) -> Ordering {
         return Ordering::Equal;
     }
 
+    if a.len() <= FLATMAP_LIMIT {
+        let mut ai = [0; FLATMAP_LIMIT];
+        let mut bi = [0; FLATMAP_LIMIT];
+        for (index, slot) in ai[..a.len()].iter_mut().enumerate() {
+            *slot = index;
+        }
+        for (index, slot) in bi[..b.len()].iter_mut().enumerate() {
+            *slot = index;
+        }
+        return cmp_map_in_key_order(a, b, &mut ai[..a.len()], &mut bi[..b.len()], exact);
+    }
+
+    let mut indices = Vec::with_capacity(a.len().saturating_mul(2));
+    indices.extend(0..a.len());
+    indices.extend(0..b.len());
+    let (ai, bi) = indices.split_at_mut(a.len());
+    cmp_map_in_key_order(a, b, ai, bi, exact)
+}
+
+fn cmp_map_in_key_order(
+    a: &[(Term, Term)],
+    b: &[(Term, Term)],
+    ai: &mut [usize],
+    bi: &mut [usize],
+    exact: bool,
+) -> Ordering {
     // Keys are compared in exact order; sort each map's pairs by key
     // into that order first. Map keys are unique (the decoder rejects
     // duplicates), so the sort is unambiguous.
-    let mut ai: Vec<&(Term, Term)> = a.iter().collect();
-    let mut bi: Vec<&(Term, Term)> = b.iter().collect();
-    ai.sort_by(|p, q| cmp(&p.0, &q.0, true));
-    bi.sort_by(|p, q| cmp(&p.0, &q.0, true));
+    ai.sort_unstable_by(|&p, &q| cmp(&a[p].0, &a[q].0, true));
+    bi.sort_unstable_by(|&p, &q| cmp(&b[p].0, &b[q].0, true));
 
     // Keys first (exact), then values (ambient mode) -- matching OTP's
     // two-phase flatmap comparison.
-    for (pa, pb) in ai.iter().zip(&bi) {
-        let c = cmp(&pa.0, &pb.0, true);
+    for (&pa, &pb) in ai.iter().zip(bi.iter()) {
+        let c = cmp(&a[pa].0, &b[pb].0, true);
         if c != Ordering::Equal {
             return c;
         }
     }
-    for (pa, pb) in ai.iter().zip(&bi) {
-        let c = cmp(&pa.1, &pb.1, exact);
+    for (&pa, &pb) in ai.iter().zip(bi.iter()) {
+        let c = cmp(&a[pa].1, &b[pb].1, exact);
         if c != Ordering::Equal {
             return c;
         }
@@ -875,6 +901,14 @@ mod tests {
             (Term::SmallInteger(1), atom("a")),
         ]);
         eq(&o1, &o2);
+
+        // Maps above OTP's flatmap limit use the shared heap index buffer.
+        let wide_pairs: Vec<_> = (0..=FLATMAP_LIMIT)
+            .map(|n| (Term::Integer(n as i32), Term::Integer((n * 2) as i32)))
+            .collect();
+        let mut wide_reversed = wide_pairs.clone();
+        wide_reversed.reverse();
+        eq(&Term::Map(wide_pairs), &Term::Map(wide_reversed));
     }
 
     #[test]
