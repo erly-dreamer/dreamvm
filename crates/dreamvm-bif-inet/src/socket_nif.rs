@@ -4232,10 +4232,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
         None => return returned(err_atom("closed")),
     };
     let (level, name) = match option.view() {
-        ReprView::Tuple(e) if e.len() == 2 => (
-            atom_name(&e[0]).map(str::to_string),
-            atom_name(&e[1]).map(str::to_string),
-        ),
+        ReprView::Tuple(e) if e.len() == 2 => (atom_name(&e[0]), atom_name(&e[1])),
         _ => {
             return returned(err_invalid(Term::tuple(vec![
                 atom("socket_option"),
@@ -4250,7 +4247,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             value.clone(),
         ]))
     };
-    match (level.as_deref(), name.as_deref()) {
+    match (level, name) {
         (Some("otp"), Some("use_registry")) => {
             if atom_name(&value) != Some("true") {
                 return returned(invalid_value());
@@ -4279,15 +4276,14 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 _ => return returned(invalid_value()),
             };
             let state = slot.state.lock().expect("slot");
-            let result =
-                with_host_socket(&state, |socket| match (level.as_deref(), name.as_deref()) {
-                    (Some("socket"), Some("reuseaddr")) => socket.set_reuse_address(bool_value),
-                    (Some("socket"), Some("keepalive")) => socket.set_keepalive(bool_value),
-                    (Some("socket"), Some("broadcast")) => socket.set_broadcast(bool_value),
-                    (Some("ipv6"), Some("v6only")) => socket.set_only_v6(bool_value),
-                    (Some("tcp"), Some("nodelay")) => socket.set_nodelay(bool_value),
-                    _ => unreachable!("guarded by outer match"),
-                });
+            let result = with_host_socket(&state, |socket| match (level, name) {
+                (Some("socket"), Some("reuseaddr")) => socket.set_reuse_address(bool_value),
+                (Some("socket"), Some("keepalive")) => socket.set_keepalive(bool_value),
+                (Some("socket"), Some("broadcast")) => socket.set_broadcast(bool_value),
+                (Some("ipv6"), Some("v6only")) => socket.set_only_v6(bool_value),
+                (Some("tcp"), Some("nodelay")) => socket.set_nodelay(bool_value),
+                _ => unreachable!("guarded by outer match"),
+            });
             returned(match result {
                 Ok(()) => ok(),
                 Err(e) => io_err(&e),
@@ -4316,7 +4312,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             };
             let size = socket_option_buffer_size(value);
             let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| match name.as_deref() {
+            let result = with_host_socket(&state, |socket| match name {
                 Some("rcvbuf") => socket.set_recv_buffer_size(size),
                 Some("sndbuf") => socket.set_send_buffer_size(size),
                 _ => unreachable!("guarded by outer match"),
@@ -4496,10 +4492,7 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
         None => return Ok(err_atom("closed")),
     };
     let (level, name) = match option.view() {
-        ReprView::Tuple(e) if e.len() == 2 => (
-            atom_name(&e[0]).map(str::to_string),
-            atom_name(&e[1]).map(str::to_string),
-        ),
+        ReprView::Tuple(e) if e.len() == 2 => (atom_name(&e[0]), atom_name(&e[1])),
         _ => {
             return Ok(err_invalid(Term::tuple(vec![
                 atom("socket_option"),
@@ -4507,7 +4500,7 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             ])));
         }
     };
-    match (level.as_deref(), name.as_deref()) {
+    match (level, name) {
         (Some("otp"), Some("domain")) => {
             let d = match slot.domain {
                 SockDomain::Inet => "inet",
@@ -4540,15 +4533,14 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
         | (Some("ipv6"), Some("v6only"))
         | (Some("tcp"), Some("nodelay")) => {
             let state = slot.state.lock().expect("slot");
-            let result =
-                with_host_socket(&state, |socket| match (level.as_deref(), name.as_deref()) {
-                    (Some("socket"), Some("reuseaddr")) => socket.reuse_address(),
-                    (Some("socket"), Some("keepalive")) => socket.keepalive(),
-                    (Some("socket"), Some("broadcast")) => socket.broadcast(),
-                    (Some("ipv6"), Some("v6only")) => socket.only_v6(),
-                    (Some("tcp"), Some("nodelay")) => socket.nodelay(),
-                    _ => unreachable!("guarded by outer match"),
-                });
+            let result = with_host_socket(&state, |socket| match (level, name) {
+                (Some("socket"), Some("reuseaddr")) => socket.reuse_address(),
+                (Some("socket"), Some("keepalive")) => socket.keepalive(),
+                (Some("socket"), Some("broadcast")) => socket.broadcast(),
+                (Some("ipv6"), Some("v6only")) => socket.only_v6(),
+                (Some("tcp"), Some("nodelay")) => socket.nodelay(),
+                _ => unreachable!("guarded by outer match"),
+            });
             Ok(match result {
                 Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
                 Err(e) => io_err(&e),
@@ -4568,7 +4560,7 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
         }
         (Some("socket"), Some("rcvbuf" | "sndbuf")) => {
             let state = slot.state.lock().expect("slot");
-            let result = with_host_socket(&state, |socket| match name.as_deref() {
+            let result = with_host_socket(&state, |socket| match name {
                 Some("rcvbuf") => socket.recv_buffer_size(),
                 Some("sndbuf") => socket.send_buffer_size(),
                 _ => unreachable!("guarded by outer match"),

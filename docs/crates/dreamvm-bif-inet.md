@@ -390,7 +390,10 @@ claims that the behavior is permanently out of scope.
   path: `recvmsg` returns their control messages in OTP's `#{level, type, data,
   value}` shape (see below). As in OTP, a host that rejects an enable surfaces
   its errno unchanged (`hoplimit` is not settable on Linux and returns
-  `{error, enoprotoopt}`), and a non-atom value is `{invalid, value}`. The rest
+  `{error, enoprotoopt}`), and a non-atom value is `{invalid, value}`. Option
+  dispatch borrows level and name atoms from the input term, so
+  ordinary `setopt` and `getopt` calls do not allocate temporary Rust strings.
+  The rest
   of OTP's much larger option table is not implemented and returns the
   structured `invalid` socket-option error. Remaining common gaps include the
   IPv4 receive-ancillary controls on the modern host, timeouts, and the
