@@ -4826,7 +4826,7 @@ mod tests {
             _ => format!(
                 "{{ok, Bytes}} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
                  {{module, {module}}} = code:load_binary({module}, \"fixture\", Bytes), \
-                 io:format(\"~p~n\", [{call}]), halt().",
+                 io:format(\"~w~n\", [{call}]), halt().",
                 module = case.fixture,
             ),
         };
@@ -5407,6 +5407,23 @@ mod tests {
             expected_result: "three",
             artifact: StaticArtifactExpectation::RetainedEntry,
             required_material_kind: Some(dreamvm_native_code::ArtifactMaterialKind::SelectCases),
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::Native,
+        });
+    }
+
+    #[test]
+    fn generated_static_catalog_executes_linked_literal_material() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "bignum_literal",
+            retained_function: "pair",
+            run_function: "call_pair",
+            args: &[],
+            expected_result: "{1267650600228229401496703205376,-1606938044258990275541962092341162602522202993782792835301376}",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: Some(dreamvm_native_code::ArtifactMaterialKind::LiteralEtf),
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,

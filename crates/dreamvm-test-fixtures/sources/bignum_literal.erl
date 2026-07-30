@@ -6,7 +6,7 @@
 %% module forces `erly_etf_term_to_dream_term` to decode an `E::BigInt`,
 %% which is the path under test.
 -module(bignum_literal).
--export([pair/0]).
+-export([pair/0, call_pair/0]).
 
 %% Compound literal -> lands in LitT as a tuple of two bignums.
 %%
@@ -14,3 +14,8 @@
 %% wide-integer operand, which erly-beam-disasm rejects as IntegerTooWide --
 %% a separate decode concern from the LitT ETF-literal path under test here.
 pair() -> {1 bsl 100, -(1 bsl 200)}.
+
+%% Bytecode wrapper for generated-release AOT certification. The wrapper stays
+%% interpreted and reaches the retained pair/0 entry through a local call.
+call_pair() ->
+    pair().

@@ -32,9 +32,10 @@ ordinary retained entry and for a recursive group after native mutual-call
 descent. The retained recursive and fused deopt backstop retires complete
 publication groups until epoch reset. The remaining runtime-semantic
 certification is still open. A generated release now also decodes a retained
-bit-syntax command material and a retained select-case vector, then executes
-the matching ordinary entries natively against pinned C BEAM. AOT remains
-unavailable to users until the product-decision gate is complete.
+literal ETF, a retained bit-syntax command material, and a retained select-case
+vector, then executes the matching ordinary entries natively against pinned C
+BEAM. AOT remains unavailable to users until the product-decision gate is
+complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -124,7 +125,10 @@ unavailable to users until the product-decision gate is complete.
 > completes the retained entry natively, and preserves the pinned C BEAM
 > result. Another generated release decodes the exact linked select-case vector
 > for `select_arity_test:arity/1`, takes the three-element tuple branch natively,
-> and preserves the pinned C BEAM result. Broader semantic modes remain open.
+> and preserves the pinned C BEAM result. The retained
+> `bignum_literal:pair/0` entry likewise decodes its linked literal ETF into a
+> generation-owned term, completes natively, and preserves the pinned compound
+> bignum result. Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -193,7 +197,10 @@ unavailable to users until the product-decision gate is complete.
   native execution, and returns the pinned C BEAM result. The retained
   `select_arity_test:arity/1` definition likewise carries its exact linked
   select-case vector, takes the three-element tuple branch natively, and returns
-  the pinned C BEAM result. A real `trace_events:call_add/2` artifact certifies
+  the pinned C BEAM result. The retained `bignum_literal:pair/0` definition
+  carries its exact linked literal ETF, decodes the bytes into a
+  generation-owned term, completes natively, and returns the pinned compound
+  bignum result. A real `trace_events:call_add/2` artifact certifies
   nonrecursive multi-definition roots remain typed fallback.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
@@ -294,6 +301,9 @@ execution.
 The retained `select_arity_test:arity/1` entry consumes its linked select-case
 vector, selects the three-element tuple branch, and preserves the pinned C BEAM
 atom result through native execution.
+The retained `bignum_literal:pair/0` entry consumes its linked literal ETF,
+returns the decoded generation-owned tuple, and preserves both pinned C BEAM
+bignums through native execution.
 Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
 fallback, with a real local-call artifact certifying the latter policy.
 
@@ -399,6 +409,10 @@ C BEAM result.
 Generated-release select-case coverage proves the retained manifest names the
 exact control-flow vector, executable startup decodes its linked bytes into the
 matching code context, and the ordinary entry takes the expected branch
+natively with the pinned C BEAM result.
+Generated-release literal coverage proves the retained manifest names the exact
+ETF material, executable startup decodes its linked bytes into a
+generation-owned term, and the ordinary entry returns the compound bignum tuple
 natively with the pinned C BEAM result.
 Broader runtime-semantic certification remains open.
 
