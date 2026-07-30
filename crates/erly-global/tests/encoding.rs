@@ -231,6 +231,24 @@ fn extract_tuple_elements(t: &Term) -> &[Term] {
     }
 }
 
+fn assert_lock_id_storage_moved(encode: impl FnOnce(LockId) -> RpcEnvelope) {
+    let resource = vec![1, 2, 3];
+    let requester = vec![4, 5, 6];
+    let resource_ptr = resource.as_ptr();
+    let requester_ptr = requester.as_ptr();
+    let env = encode(LockId::new(Term::Binary(resource), Term::Binary(requester)));
+    let args = extract_list_elements(&env.args);
+    let id = extract_tuple_elements(&args[0]);
+    let Term::Binary(resource) = &id[0] else {
+        panic!("expected binary resource id");
+    };
+    let Term::Binary(requester) = &id[1] else {
+        panic!("expected binary requester id");
+    };
+    assert_eq!(resource.as_ptr(), resource_ptr);
+    assert_eq!(requester.as_ptr(), requester_ptr);
+}
+
 #[test]
 fn set_lock_module_and_function() {
     let env = encode_set_lock_call(sample_lock_id());
@@ -401,6 +419,17 @@ fn del_lock_nodes_args_is_list_with_id_and_node_list() {
 fn del_lock_nodes_label_is_arity_2() {
     let env = encode_del_lock_nodes_call(sample_lock_id(), vec![]);
     assert_eq!(env.label, "global:del_lock/2");
+}
+
+#[test]
+fn lock_encoders_move_owned_id_term_storage() {
+    assert_lock_id_storage_moved(encode_set_lock_call);
+    assert_lock_id_storage_moved(|id| encode_set_lock_nodes_call(id, vec![]));
+    assert_lock_id_storage_moved(|id| {
+        encode_set_lock_retries_call(id, vec![], LockRetries::Finite(0))
+    });
+    assert_lock_id_storage_moved(encode_del_lock_call);
+    assert_lock_id_storage_moved(|id| encode_del_lock_nodes_call(id, vec![]));
 }
 
 #[test]

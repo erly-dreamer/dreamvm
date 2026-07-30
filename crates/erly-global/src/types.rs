@@ -47,9 +47,10 @@ impl LockId {
         }
     }
 
-    /// Encode as the wire-shape `{ResourceId, LockRequesterId}` 2-tuple.
-    pub(crate) fn to_term(&self) -> Term {
-        Term::Tuple(vec![self.resource_id.clone(), self.requester_id.clone()])
+    /// Consume this id into the wire shape
+    /// `{ResourceId, LockRequesterId}`.
+    pub(crate) fn into_term(self) -> Term {
+        Term::Tuple(vec![self.resource_id, self.requester_id])
     }
 }
 
@@ -80,12 +81,12 @@ mod tests {
     use erly_symbols::Atom;
 
     #[test]
-    fn lock_id_to_term_is_two_tuple() {
+    fn lock_id_into_term_is_two_tuple() {
         let id = LockId::new(
             Term::Atom(Atom::known("my_resource")),
             Term::SmallInteger(1),
         );
-        let t = id.to_term();
+        let t = id.into_term();
         match &t {
             Term::Tuple(elems) => {
                 assert_eq!(elems.len(), 2);

@@ -150,7 +150,7 @@ pub fn encode_set_lock_call(id: LockId) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("set_lock"),
-        args: list1(id.to_term()),
+        args: list1(id.into_term()),
         label: "global:set_lock/1",
     }
 }
@@ -167,7 +167,7 @@ pub fn encode_set_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelo
     RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("set_lock"),
-        args: list2(id.to_term(), node_list(nodes)),
+        args: list2(id.into_term(), node_list(nodes)),
         label: "global:set_lock/2",
     }
 }
@@ -191,7 +191,7 @@ pub fn encode_set_lock_retries_call(
         module: Atom::known("global"),
         function: Atom::known("set_lock"),
         args: list3(
-            id.to_term(),
+            id.into_term(),
             node_list(nodes),
             match retries {
                 LockRetries::Finite(count) => nonneg_u64_to_term(count),
@@ -214,7 +214,7 @@ pub fn encode_del_lock_call(id: LockId) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("del_lock"),
-        args: list1(id.to_term()),
+        args: list1(id.into_term()),
         label: "global:del_lock/1",
     }
 }
@@ -228,7 +228,7 @@ pub fn encode_del_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelo
     RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("del_lock"),
-        args: list2(id.to_term(), node_list(nodes)),
+        args: list2(id.into_term(), node_list(nodes)),
         label: "global:del_lock/2",
     }
 }

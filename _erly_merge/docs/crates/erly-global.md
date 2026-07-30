@@ -397,7 +397,8 @@ expectations.
   but the BIF round-trip dominates total cost.
   `registered_names` on a busy cluster returns a list of all
   globally-registered names; decoding cost stays linear in
-  the wire size.
+  the wire size. Lock encoders consume `LockId` and move its
+  arbitrary term fields into the wire tuple without deep clones.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger
   is a workload that issues thousands of `global` queries per
