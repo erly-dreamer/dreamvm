@@ -276,32 +276,6 @@ fn bigint_counter_decodes_to_u64() {
 }
 
 #[test]
-fn data_thread_with_system_field_tolerated() {
-    // OTP never produces a `system` key on msacc_data threads, but the
-    // parser is documented to tolerate it for forward-compat.
-    let term = proper_list(vec![map(vec![
-        (
-            Term::Atom(Atom::known("$type")),
-            Term::Atom(Atom::known("msacc_data")),
-        ),
-        (
-            Term::Atom(Atom::known("type")),
-            Term::Atom(Atom::known("scheduler")),
-        ),
-        (Term::Atom(Atom::known("id")), Term::Integer(0)),
-        (
-            Term::Atom(Atom::known("system")),
-            Term::Float(EtfFloat::try_from(50.0).unwrap()),
-        ),
-        (Term::Atom(Atom::known("counters")), Term::Map(vec![])),
-    ])]);
-    let data = erly_msacc::parse_term(term).unwrap();
-    assert_eq!(data.kind(), MsaccKind::Data);
-    assert_eq!(data.threads().len(), 1);
-    assert_eq!(data.threads()[0].system_percent, None);
-}
-
-#[test]
 fn unknown_thread_type_rejected() {
     let term = proper_list(vec![data_thread_term(
         "future_thread_type",
@@ -537,6 +511,64 @@ fn stats_counter_unknown_key_returns_error() {
     match err {
         MsaccError::InvalidShape { ref detail } => {
             assert!(detail.contains("future_key_xyz"), "detail: {detail}");
+        }
+        other => panic!("expected InvalidShape, got {other:?}"),
+    }
+}
+
+// An unknown key in a thread map must surface as a typed error rather
+// than being silently dropped, matching the counters-map behaviour.
+#[test]
+fn thread_map_unknown_key_returns_error() {
+    let term = proper_list(vec![map(vec![
+        (
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_data")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(0)),
+        (Term::Atom(Atom::known("counters")), Term::Map(vec![])),
+        (Term::Atom(Atom::known("future_key_abc")), Term::Integer(1)),
+    ])]);
+    let err = erly_msacc::parse_term(term).unwrap_err();
+    match err {
+        MsaccError::InvalidShape { ref detail } => {
+            assert!(detail.contains("future_key_abc"), "detail: {detail}");
+        }
+        other => panic!("expected InvalidShape, got {other:?}"),
+    }
+}
+
+// `system` only ever appears alongside `'$type' => msacc_stats`: OTP adds
+// it in `get_thread_perc/2`, which rewrites `'$type'` in the same map
+// update. A `msacc_data` map carrying `system` is therefore a shape OTP
+// cannot emit, and the decoder rejects it rather than silently dropping
+// the field.
+#[test]
+fn data_thread_with_system_key_returns_error() {
+    let term = proper_list(vec![map(vec![
+        (
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_data")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(0)),
+        (Term::Atom(Atom::known("counters")), Term::Map(vec![])),
+        (
+            Term::Atom(Atom::known("system")),
+            Term::Float(EtfFloat::try_from(1.5).unwrap()),
+        ),
+    ])]);
+    let err = erly_msacc::parse_term(term).unwrap_err();
+    match err {
+        MsaccError::InvalidShape { ref detail } => {
+            assert!(detail.contains("`system`"), "detail: {detail}");
         }
         other => panic!("expected InvalidShape, got {other:?}"),
     }

@@ -69,7 +69,6 @@ fn decode_thread(mut term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError>
     // maps:remove(id, M0) at msacc.erl:443,469.  Per-thread entries from
     // msacc:stats/0 and realtime/runtime aggregation always carry an `id`.
     let mut id: Option<u32> = None;
-    let mut id_seen = false;
     let mut counters_term: Option<Term> = None;
     let mut system_percent: Option<f64> = None;
 
@@ -83,22 +82,19 @@ fn decode_thread(mut term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError>
             "$type" => kind = Some(decode_kind(v)?),
             "type" => thread_type = Some(decode_thread_type(v)?),
             "id" => {
-                id_seen = true;
                 id = Some(decode_u32(&v, "thread.id")?);
             }
             "counters" => counters_term = Some(v),
             "system" => {
                 system_percent = Some(decode_float(&v, "thread.system")?);
             }
-            _ => {
-                // Unknown thread-map key: forward-compatible ignore.
+            other => {
+                return Err(MsaccError::InvalidShape {
+                    detail: format!("thread map contains unknown key: {other}"),
+                });
             }
         }
     }
-
-    // Suppress the `id_seen` unused-variable warning; the flag documents
-    // intent (the absence of `id` is accepted, not an oversight).
-    let _ = id_seen;
 
     let kind = kind.ok_or_else(|| MsaccError::InvalidShape {
         detail: "thread map missing `$type` key".to_string(),
@@ -113,31 +109,31 @@ fn decode_thread(mut term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError>
 
     let counters = decode_counters(counters_term, kind)?;
 
-    // `system` is required for Stats and forbidden for Data.
-    match (kind, system_percent) {
-        (MsaccKind::Stats, Some(_)) => {}
+    // `system` is required for Stats and forbidden for Data. OTP only
+    // grows the key in `get_thread_perc/2`, which flips `'$type'` to
+    // `msacc_stats` in the same map update (msacc.erl), so a `msacc_data`
+    // map carrying `system` is a shape OTP cannot emit.
+    let system_percent = match (kind, system_percent) {
+        (MsaccKind::Stats, Some(pct)) => Some(pct),
         (MsaccKind::Stats, None) => {
             return Err(MsaccError::InvalidShape {
                 detail: "msacc_stats thread map missing `system` key".to_string(),
             });
         }
-        (MsaccKind::Data, None) => {}
+        (MsaccKind::Data, None) => None,
         (MsaccKind::Data, Some(_)) => {
-            // OTP itself never produces this; document and ignore.
-            // No reject; tolerant forward-compat.
+            return Err(MsaccError::InvalidShape {
+                detail: "msacc_data thread map carries a `system` key".to_string(),
+            });
         }
-    }
+    };
 
     Ok((
         kind,
         MsaccThread {
             thread_type,
             id,
-            system_percent: if matches!(kind, MsaccKind::Stats) {
-                system_percent
-            } else {
-                None
-            },
+            system_percent,
             counters,
         },
     ))

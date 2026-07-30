@@ -238,7 +238,21 @@ pub enum MsaccError {
   atom returns `MsaccError::InvalidShape`. When OTP adds a state,
   bump `mise.toml`, regenerate oracles, and add the variant.
 - `system` (only when `'$type'` is `msacc_stats`): float. The
-  per-thread system percentage.
+  per-thread system percentage. A `msacc_data` thread map carrying
+  `system` returns `MsaccError::InvalidShape`: OTP only grows the
+  key in `get_thread_perc/2` (`msacc.erl` lines 421-426), which
+  rewrites `'$type'` to `msacc_stats` in the same map update, so the
+  combination is a shape OTP cannot emit.
+
+An unknown thread-map key returns `MsaccError::InvalidShape`,
+matching the counters-map behaviour. The key set is closed at the
+C level: `erts_msacc_gather_stats` in
+`erts/emulator/beam/erl_msacc.c` builds a fixed three-key flatmap
+(`counters`, `id`, `type`; `map->size = 3`), and `msacc.erl` adds
+only `'$type'` and, for the percentage form, `system`. The
+`msacc_data_thread()` / `msacc_stats_thread()` type specs have
+carried the same keys unchanged across every OTP release in the
+supported peer range.
 
 All threads in the list must share the same `'$type'`; a list
 mixing `msacc_data` and `msacc_stats` threads is rejected as
