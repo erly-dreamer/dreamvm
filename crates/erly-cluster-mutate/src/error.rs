@@ -92,21 +92,6 @@ pub enum ReplyParseError {
         /// The call site label.
         call: &'static str,
     },
-    /// The remote call failed because the named application is not started.
-    NoSuchApplication {
-        /// The call site label.
-        call: &'static str,
-    },
-    /// The remote call failed because the application is already started.
-    AlreadyStarted {
-        /// The application atom that was already started.
-        app: erly_symbols::Atom,
-    },
-    /// The remote call failed because the name is already registered.
-    AlreadyRegistered {
-        /// The atom name that was already registered.
-        name: erly_symbols::Atom,
-    },
     /// The reply was a `{badrpc, Reason}` envelope.
     ///
     /// This is detected at the per-verb parser level before the success
@@ -145,15 +130,6 @@ impl fmt::Display for ReplyParseError {
             }
             Self::NoSuchProcess { call } => {
                 write!(f, "{call}: no such process")
-            }
-            Self::NoSuchApplication { call } => {
-                write!(f, "{call}: no such application")
-            }
-            Self::AlreadyStarted { app } => {
-                write!(f, "application {} is already started", app.as_str())
-            }
-            Self::AlreadyRegistered { name } => {
-                write!(f, "name {} is already registered", name.as_str())
             }
             Self::BadRpc { call, reason } => {
                 write!(f, "{call} returned {{badrpc, {reason:?}}}")
@@ -285,14 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn reply_parse_error_already_started_display() {
-        let app = erly_symbols::Atom::from_utf8(b"kernel").unwrap();
-        let e = ReplyParseError::AlreadyStarted { app };
-        let s = format!("{e}");
-        assert!(s.contains("kernel"), "got: {s}");
-    }
-
-    #[test]
     fn reply_parse_error_bad_rpc_display() {
         let e = ReplyParseError::BadRpc {
             call: "test_call",
@@ -336,25 +304,6 @@ mod tests {
         let s = format!("{e}");
         assert!(s.contains("suspend_process"), "got: {s}");
         assert!(s.contains("no such process"), "got: {s}");
-    }
-
-    #[test]
-    fn reply_parse_error_no_such_application_display() {
-        let e = ReplyParseError::NoSuchApplication {
-            call: "application:stop/1",
-        };
-        let s = format!("{e}");
-        assert!(s.contains("application:stop"), "got: {s}");
-        assert!(s.contains("no such application"), "got: {s}");
-    }
-
-    #[test]
-    fn reply_parse_error_already_registered_display() {
-        let name = erly_symbols::Atom::from_utf8(b"my_server").unwrap();
-        let e = ReplyParseError::AlreadyRegistered { name };
-        let s = format!("{e}");
-        assert!(s.contains("my_server"), "got: {s}");
-        assert!(s.contains("already registered"), "got: {s}");
     }
 
     #[test]

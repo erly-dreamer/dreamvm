@@ -185,8 +185,8 @@ OTP semantics documented per `application.erl:521-529`:
 
 `ensure_started(app)` / `ensure_started_typed(app, type)` are
 also in scope -- these wrap `application:ensure_started/1,2` and
-return `Ok(())` for already-started applications rather than
-`Err(AlreadyStarted)`. The same type-pair pattern applies.
+return `AppStartResult::AlreadyStarted` for already-started
+applications. The same type-pair pattern applies.
 
 ### 4. Relationship to `erly-authorization`
 
@@ -371,10 +371,10 @@ pub fn stop(rpc: &mut Rpc, app: Atom)
 `restart_type()` type (`application.erl:74`). See Q3 resolution
 above for the semantic differences between the three types.
 
-`AppStartResult` is `Ok` or a typed error:
+`AppStartResult` is `Started`, `AlreadyStarted`,
 `NotStarted { dep: Atom }` (missing required dependency),
-`AlreadyStarted`, `BadApplication`, or `OtherError(Term)` for
-unclassified OTP errors.
+`BadApplication`, or `OtherError(Term)` for unclassified OTP
+errors.
 
 `AppStopResult` mirrors the `{ok} | {error, Reason}` shape from
 `application:stop/1`. `NotStarted` is the primary error.
@@ -400,9 +400,8 @@ Both wrap `erlang:register/2` and `erlang:unregister/1`
 respectively. OTP returns `true` on success and raises `badarg`
 on failure (name already registered, pid not alive, name is an
 atom reserved by the system). The parsers surface:
-`MutateError::AlreadyRegistered`, `MutateError::NoSuchProcess`
-(pid not alive), `MutateError::BadArg` for system-reserved
-names.
+`ReplyParseError::BadArg` for all three cases because OTP's
+`badarg` exception does not distinguish them.
 
 `global` and `pg` registries are separate codec families
 (`erly-global` ships the read side; the mutation BIFs
@@ -626,9 +625,6 @@ pub enum ReplyParseError {
     UnexpectedShape { context: &'static str, got: TermDescription },
     BadAtomConstruction { source: erly_symbols::AtomError },
     NoSuchProcess { call: &'static str },
-    NoSuchApplication { call: &'static str },
-    AlreadyStarted { app: Atom },
-    AlreadyRegistered { name: Atom },
     BadArg { call: &'static str, reason: TermDescription },
     BadRpc { call: &'static str, reason: Box<Term> },
     /// Typed source from the delegated `erly-code` codec (purge,
