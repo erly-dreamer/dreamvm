@@ -796,6 +796,37 @@ fn export_ext_small_big_arity_is_accepted() {
 }
 
 #[test]
+fn export_ext_arity_over_255_is_rejected() {
+    // OTP's EXPORT_EXT decode validates only `is_small(temp) && arity >= 0`
+    // (external.c) and would accept 256. erly's `Export::arity` is `u8`, so
+    // the decoder rejects rather than truncating -- a divergence from OTP in
+    // the strict direction, pinned here so it stays deliberate.
+    let mut v = vec![113]; // EXPORT_EXT
+    v.extend_from_slice(&make_node_utf8_atom("erlang"));
+    v.extend_from_slice(&make_node_utf8_atom("abs"));
+    v.extend_from_slice(&[98]); // INTEGER_EXT tag
+    v.extend_from_slice(&256i32.to_be_bytes()); // arity = 256
+    assert!(matches!(
+        decode_with_prefix(&with_prefix(v)),
+        Err(DecodeError::InvalidExportArity)
+    ));
+}
+
+#[test]
+fn export_ext_negative_arity_is_rejected() {
+    // OTP rejects `arity < 0` too (external.c), so this one matches OTP.
+    let mut v = vec![113]; // EXPORT_EXT
+    v.extend_from_slice(&make_node_utf8_atom("erlang"));
+    v.extend_from_slice(&make_node_utf8_atom("abs"));
+    v.extend_from_slice(&[98]); // INTEGER_EXT tag
+    v.extend_from_slice(&(-1i32).to_be_bytes());
+    assert!(matches!(
+        decode_with_prefix(&with_prefix(v)),
+        Err(DecodeError::InvalidExportArity)
+    ));
+}
+
+#[test]
 fn new_fun_ext_small_big_old_fields_accepted_when_in_range() {
     // NEW_FUN_EXT with old_index / old_uniq encoded as SMALL_BIG_EXT. Both
     // values fit i32; both must decode successfully (fidelity with OTP's

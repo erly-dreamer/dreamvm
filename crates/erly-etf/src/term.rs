@@ -1502,8 +1502,11 @@ pub struct Export {
     pub module: Atom,
     /// Function name.
     pub function: Atom,
-    /// Arity. OTP caps function arity at 255; the wire format uses
-    /// a `SMALL_INTEGER_EXT` so the value is `0..=255`.
+    /// Arity, stored as `u8` so the value is `0..=255`. erly's encoder
+    /// emits this as `SMALL_INTEGER_EXT`. OTP's EXPORT_EXT decoder does
+    /// not impose an upper bound beyond `is_small && arity >= 0`
+    /// (external.c); the 255 cap reflects the `u8` storage, not OTP's
+    /// decode path.
     pub arity: u8,
 }
 

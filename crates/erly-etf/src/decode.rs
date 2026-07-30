@@ -905,8 +905,13 @@ impl<'a, 'b> Decoder<'a, 'b> {
         // OTP decodes arity via the generic term decoder, then validates
         // `is_small(temp) && arity >= 0` (external.c). SMALL_INTEGER_EXT and
         // INTEGER_EXT are both accepted; any non-integer or negative value is
-        // rejected. The OTP arity cap is 255 (MAX_ARG); values > 255 are also
-        // rejected.
+        // rejected. OTP's EXPORT_EXT decode imposes no upper bound; the 255
+        // cap here is erly's own design constraint. `Export::arity` is `u8`,
+        // matching the SMALL_INTEGER_EXT (0..=255) erly's encoder emits for
+        // this field. OTP's MAX_ARG (erl_vm.h) does appear in the ETF decode
+        // path, but it bounds NEW_FUN_EXT num_free in the sizing pass
+        // (external.c), mirrored by decode_new_fun below; it never bounds
+        // EXPORT_EXT arity.
         let arity_i32 = self
             .read_integer_term()
             .map_err(|_| DecodeError::InvalidExportArity)?;
