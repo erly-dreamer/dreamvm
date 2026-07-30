@@ -205,6 +205,7 @@ pub fn event_stream(bytes: &[u8]) -> EventStream<'_> {
 pub fn events(bytes: &[u8]) -> Events<'_> {
     Events {
         frames: Frames::new(bytes),
+        done: false,
     }
 }
 
@@ -293,22 +294,36 @@ pub fn probe(bytes: &[u8]) -> bool {
 /// Iterator returned by [`events`].
 pub struct Events<'a> {
     frames: Frames<'a>,
+    done: bool,
 }
 
 impl<'a> Iterator for Events<'a> {
     type Item = Result<TraceEvent, TraceError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         let frame = self.frames.next()?;
         match frame {
-            Err(e) => Some(Err(e)),
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
             Ok(Frame::Drop { dropped }) => Some(Ok(TraceEvent::Drop(dropped))),
             Ok(Frame::Term { payload }) => {
                 let term = match erly_etf::decode_with_prefix(payload) {
                     Ok(t) => t,
-                    Err(e) => return Some(Err(TraceError::Etf(e))),
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(TraceError::Etf(e)));
+                    }
                 };
-                Some(parse::parse_event(term))
+                let result = parse::parse_event(term);
+                if result.is_err() {
+                    self.done = true;
+                }
+                Some(result)
             }
         }
     }

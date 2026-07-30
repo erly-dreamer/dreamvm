@@ -1344,6 +1344,72 @@ fn etf_decode_error_on_invalid_body() {
     assert!(matches!(err, TraceError::Etf(_)), "got {err:?}");
 }
 
+/// Op=1 Drop frame with count 3 -- a frame `events` decodes cleanly,
+/// used as the "would have been yielded" tail in the halt tests.
+const GOOD_DROP_FRAME: &[u8] = &[0x01, 0x00, 0x00, 0x00, 0x03];
+
+fn assert_halts_then_stays_done(bytes: &[u8]) -> TraceError {
+    let mut events = erly_trace_events::events(bytes);
+    let first = events.next().expect("first item should be the error");
+    let err = match first {
+        Err(e) => e,
+        Ok(ev) => panic!("first item should be Err, got {ev:?}"),
+    };
+    // The halt is terminal, not a one-shot skip: every subsequent call
+    // returns None, so a caller that keeps polling never sees the
+    // frame behind the error.
+    for call in 0..3 {
+        let next = events.next();
+        assert!(
+            next.is_none(),
+            "call {call} after the error should be None, got {next:?}"
+        );
+    }
+    err
+}
+
+#[test]
+fn events_halts_after_etf_decode_error() {
+    // Frame 0: Op=0, Size=2, body [0xAA, 0xBB] -- not valid ETF.
+    // The fail-fast contract says the iterator must stop after the
+    // decode error, not yield the Drop frame behind it.
+    let bad_frame: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x02, 0xAA, 0xBB];
+    let err = assert_halts_then_stays_done(&[bad_frame, GOOD_DROP_FRAME].concat());
+    assert!(matches!(err, TraceError::Etf(_)), "got {err:?}");
+}
+
+#[test]
+fn events_halts_after_projection_error() {
+    // Frame 0: Op=0 carrying well-formed ETF that is not a trace term
+    // (the bare atom `nonsense`), so framing and ETF decode both
+    // succeed and only `parse_event` fails. That is the third error
+    // path, distinct from framing and from ETF decode.
+    let body: &[u8] = &[
+        0x83, 0x77, 0x08, b'n', b'o', b'n', b's', b'e', b'n', b's', b'e',
+    ];
+    let mut bad_frame = vec![0x00];
+    bad_frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    bad_frame.extend_from_slice(body);
+    let err = assert_halts_then_stays_done(&[&bad_frame[..], GOOD_DROP_FRAME].concat());
+    assert!(
+        !matches!(err, TraceError::Etf(_)),
+        "expected a projection error, not an ETF decode error: {err:?}"
+    );
+}
+
+#[test]
+fn events_halts_after_framing_error() {
+    // Frame 0: Op=0 declaring a 16-byte body but only 2 bytes follow.
+    // Frames::next already sets pos=end here; the assertion pins that
+    // the terminal state survives the extra polls too.
+    let truncated: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x10, 0xAA, 0xBB];
+    let err = assert_halts_then_stays_done(truncated);
+    assert!(
+        matches!(err, TraceError::TruncatedFrameBody { .. }),
+        "got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // TimestampUnit conversion helpers
 // ---------------------------------------------------------------------------
