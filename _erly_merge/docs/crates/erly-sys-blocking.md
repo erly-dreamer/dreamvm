@@ -28,9 +28,10 @@ layer 4); this crate owns the connection-driving wrapper:
   client to the Node-owned adapter, and returns
   `(SysClient, Pid)` so the caller can `recv` on the mailbox.
   See *Identity sources* below.
-- Ten typed methods, one per BIF (`get_status`, `get_state`,
-  `log`, `statistics`, `suspend`, `resume`, `terminate`,
-  `no_debug`, `change_code`, `remove`), each of which encodes its
+- Typed methods for `get_status`, `get_state`, `log`, `trace`,
+  `trace_with_timeout`, `get_log`, `statistics`, `suspend`,
+  `resume`, `terminate`, `no_debug`, `change_code`, and `remove`,
+  each of which encodes its
   arguments via the sans-io sibling's encoder, drives the RPC
   round trip, and decodes the reply via the sibling's decoder.
 - `get_status_many(&mut self, names: &[Term]) -> Vec<Result<SysStatus, SysClientError>>` --

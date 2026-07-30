@@ -16,7 +16,9 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_symbols::Pid;
 
-use erly_sys::{DateTime, LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState};
+use erly_sys::{
+    DateTime, LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState, SysTimeout, TraceFlag,
+};
 use erly_sys_blocking::{SysClient, SysClientError};
 
 fn build_live(replies: Vec<Term>) -> SysClient<MockAdapter> {
@@ -146,6 +148,41 @@ fn log_get_with_events_returns_events_variant() {
         LogReply::Events(evs) => assert_eq!(evs.len(), 2),
         other => panic!("expected Events([_, _]), got {other:?}"),
     }
+}
+
+#[test]
+fn trace_both_arities_and_get_log_round_trip() {
+    let events = vec![Term::Tuple(vec![atom_term("in"), Term::Integer(1)])];
+    let mut live = build_live(vec![
+        atom_term("ok"),
+        atom_term("ok"),
+        proper_list(events.clone()),
+    ]);
+    live.trace(atom_term("server"), TraceFlag::On)
+        .expect("trace/2");
+    live.trace_with_timeout(atom_term("server"), TraceFlag::Off, SysTimeout::Millis(250))
+        .expect("trace/3");
+    assert_eq!(
+        live.get_log(proper_list(vec![atom_term("opaque_debug")]))
+            .expect("get_log"),
+        events
+    );
+}
+
+#[test]
+fn trace_and_get_log_surface_reply_errors() {
+    let mut live = build_live(vec![
+        Term::Tuple(vec![atom_term("badrpc"), atom_term("noproc")]),
+        atom_term("not_a_list"),
+    ]);
+    assert!(matches!(
+        live.trace(atom_term("missing"), TraceFlag::On),
+        Err(SysClientError::BadRpc { .. })
+    ));
+    assert!(matches!(
+        live.get_log(Term::Nil),
+        Err(SysClientError::UnexpectedReply { .. })
+    ));
 }
 
 /// `statistics` with `Get` and `no_statistics` returns `NoStatistics`.

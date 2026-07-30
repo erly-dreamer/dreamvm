@@ -4,6 +4,8 @@
 //! - [`parse_get_status_reply`]: decodes `{status, Pid, {module, Mod}, [SItem]}`.
 //! - [`parse_get_state_reply`]: passes the raw state term through unchanged.
 //! - [`parse_log_reply`]: decodes `ok` or `{ok, [system_event()]}`.
+//! - [`parse_trace_reply`]: decodes `ok`.
+//! - [`parse_get_log_reply`]: decodes `[system_event()]`.
 //! - [`parse_statistics_reply`]: decodes `ok`, `{ok, no_statistics}`, or
 //!   `{ok, [StatTuple]}`.
 //! - [`parse_suspend_reply`]: decodes the bare `ok` from `sys:suspend/1`.
@@ -182,6 +184,34 @@ fn decode_sys_state(term: &Term, call: &'static str) -> Result<SysState, SysErro
 // erly-no-badrpc-check: State :: term() includes the legacy {badrpc, Reason} shape
 pub fn parse_get_state_reply(term: Term, _call: &'static str) -> Result<Term, SysError> {
     Ok(term)
+}
+
+/// Parse the `ok` reply from `sys:trace/2,3`.
+pub fn parse_trace_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    parse_bare_ok_reply(term, call)
+}
+
+/// Parse the event list returned by `sys:get_log/1`.
+///
+/// The input is a debug structure, usually [`crate::SysStatus::debug`].
+/// Events remain opaque because OTP's `system_event()` includes an open term.
+pub fn parse_get_log_reply(mut term: Term, call: &'static str) -> Result<Vec<Term>, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &mut term {
+        Term::Nil => Ok(Vec::new()),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            Ok(std::mem::take(elements))
+        }
+        _ => Err(SysError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------

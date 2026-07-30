@@ -19,7 +19,7 @@ this crate owns the async connection-driving client.
 
 A tool builder calls `SysTokioClient::connect(...).await` and gets typed
 `sys` information back without hand-assembling RPC envelopes or per-reply
-term decoding. Eleven methods cover the same eleven BIF surfaces present in
+term decoding. Its methods cover the same BIF surfaces present in
 `erly-sys-blocking`:
 
 Introspection queries:
@@ -29,6 +29,9 @@ Introspection queries:
   per-entry errors isolated in the returned `Vec`.
 - `get_state(name)`: the callback module's state as an opaque `Term`.
 - `log(name, flag)`: debug-log control and event retrieval.
+- `trace(name, flag)` / `trace_with_timeout(name, flag, timeout)`:
+  toggle event printing with the default or explicit timeout.
+- `get_log(debug)`: extract events from `SysStatus::debug`.
 - `statistics(name, flag)`: debug-statistics control and retrieval.
 
 Destructive verbs:

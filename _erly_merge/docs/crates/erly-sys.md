@@ -31,6 +31,11 @@ Query:
 - `sys:log/2` -- enable / disable / fetch the bounded log of
   system events the target process has recorded via
   `handle_debug/4`. The `get` flag returns the recorded events.
+- `sys:trace/2,3` -- enable or disable printing system events,
+  optionally with an explicit timeout.
+- `sys:get_log/1` -- extract recorded events from the opaque
+  debug structure returned by `get_status`; its argument is not
+  a process name.
 - `sys:statistics/2` -- enable / disable / fetch the per-process
   message + reduction counters the target's system-msg loop
   maintains. The `get` flag returns the typed statistics tuple.
@@ -102,6 +107,9 @@ References:
 pub fn encode_get_status_call(name: Term) -> RpcEnvelope;
 pub fn encode_get_state_call(name: Term) -> RpcEnvelope;
 pub fn encode_log_call(name: Term, flag: LogFlag) -> RpcEnvelope;
+pub fn encode_trace_call(name: Term, flag: TraceFlag) -> RpcEnvelope;
+pub fn encode_trace_with_timeout_call(name: Term, flag: TraceFlag, timeout: SysTimeout) -> RpcEnvelope;
+pub fn encode_get_log_call(debug: Term) -> RpcEnvelope;
 pub fn encode_statistics_call(name: Term, flag: StatisticsFlag) -> RpcEnvelope;
 
 // Destructive verbs.
@@ -136,6 +144,9 @@ pub enum StatisticsFlag {
     Off,  // 'false'
     Get,  // 'get'
 }
+
+pub enum TraceFlag { On, Off }
+pub enum SysTimeout { Millis(u64), Infinity }
 
 // Typed reply shapes.
 pub struct SysStatus {
@@ -192,6 +203,14 @@ pub fn parse_get_state_reply(
 pub fn parse_log_reply(
     term: Term, call: &'static str,
 ) -> Result<LogReply, SysError>;
+
+pub fn parse_trace_reply(
+    term: Term, call: &'static str,
+) -> Result<(), SysError>;
+
+pub fn parse_get_log_reply(
+    term: Term, call: &'static str,
+) -> Result<Vec<Term>, SysError>;
 
 pub fn parse_statistics_reply(
     term: Term, call: &'static str,

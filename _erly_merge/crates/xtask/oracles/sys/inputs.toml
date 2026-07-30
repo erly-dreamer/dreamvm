@@ -16,6 +16,7 @@
 #                     suspend  -- sys:suspend(Name)
 #                     log_on   -- sys:log(Name, true) (enable debug log)
 #                     state_badrpc -- set state to {badrpc, legitimate_state}
+#                     emit_event -- send one cast to the target
 #                   Empty string means no setup.
 #   bif          -- one of: get_status | get_status_pid | get_state |
 #                              suspend | resume | no_debug | terminate |
@@ -34,6 +35,28 @@
 description = "get_status named local gen_server"
 setup_ops   = ""
 bif         = "get_status"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# trace and debug-log utility scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "trace enables event printing"
+setup_ops   = ""
+bif         = "trace"
+call_args   = "true"
+
+[[input]]
+description = "trace timeout form disables event printing"
+setup_ops   = ""
+bif         = "trace_timeout"
+call_args   = "false|5000"
+
+[[input]]
+description = "get_log extracts recorded events from debug structure"
+setup_ops   = "log_on;emit_event"
+bif         = "get_log"
 call_args   = "-"
 
 [[input]]

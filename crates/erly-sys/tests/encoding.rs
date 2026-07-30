@@ -10,12 +10,13 @@
 use std::num::NonZeroU32;
 
 use erly_etf::Term;
-use erly_otp_harness::mock::{atom, atom_term};
+use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_symbols::{Atom, Pid};
 use erly_sys::{
-    LogFlag, RpcEnvelope, StatisticsFlag, encode_change_code_call, encode_get_state_call,
-    encode_get_status_call, encode_log_call, encode_no_debug_call, encode_remove_call,
-    encode_resume_call, encode_statistics_call, encode_suspend_call, encode_terminate_call,
+    LogFlag, RpcEnvelope, StatisticsFlag, SysTimeout, TraceFlag, encode_change_code_call,
+    encode_get_log_call, encode_get_state_call, encode_get_status_call, encode_log_call,
+    encode_no_debug_call, encode_remove_call, encode_resume_call, encode_statistics_call,
+    encode_suspend_call, encode_terminate_call, encode_trace_call, encode_trace_with_timeout_call,
     name_local, name_pid,
 };
 
@@ -194,6 +195,62 @@ fn log_flag_print_encodes_print() {
 fn log_label() {
     let env = encode_log_call(atom_term("s"), LogFlag::Get);
     assert_eq!(env.label, "sys:log");
+}
+
+#[test]
+fn trace_encodes_both_flags_and_arities() {
+    for (flag, expected) in [
+        (TraceFlag::On, atom_term("true")),
+        (TraceFlag::Off, atom_term("false")),
+    ] {
+        let two = encode_trace_call(atom_term("s"), flag);
+        assert_eq!(two.function.as_str(), "trace");
+        assert_eq!(
+            extract_list_elements(&two.args),
+            &[atom_term("s"), expected.clone()]
+        );
+
+        let three = encode_trace_with_timeout_call(atom_term("s"), flag, SysTimeout::Infinity);
+        assert_eq!(
+            extract_list_elements(&three.args),
+            &[atom_term("s"), expected, atom_term("infinity")]
+        );
+    }
+}
+
+#[test]
+fn trace_timeout_covers_zero_and_large_milliseconds() {
+    let zero = encode_trace_with_timeout_call(atom_term("s"), TraceFlag::On, SysTimeout::Millis(0));
+    assert_eq!(extract_list_elements(&zero.args)[2], Term::Integer(0));
+
+    for value in [i32::MAX as u64, i32::MAX as u64 + 1, u64::MAX] {
+        let env = encode_trace_with_timeout_call(
+            atom_term("s"),
+            TraceFlag::Off,
+            SysTimeout::Millis(value),
+        );
+        let timeout = &extract_list_elements(&env.args)[2];
+        if value == i32::MAX as u64 {
+            assert_eq!(timeout, &Term::Integer(i32::MAX));
+        } else {
+            assert!(
+                matches!(timeout, Term::BigInt(bigint) if bigint.sign == erly_etf::Sign::Positive)
+            );
+        }
+    }
+}
+
+#[test]
+fn get_log_passes_debug_structure_as_sole_argument() {
+    let debug = proper_list(vec![Term::Tuple(vec![
+        atom_term("log"),
+        atom_term("opaque"),
+    ])]);
+    let env = encode_get_log_call(debug.clone());
+    assert_eq!(env.module.as_str(), "sys");
+    assert_eq!(env.function.as_str(), "get_log");
+    assert_eq!(env.label, "sys:get_log");
+    assert_eq!(extract_list_elements(&env.args), &[debug]);
 }
 
 // ---------------------------------------------------------------------------

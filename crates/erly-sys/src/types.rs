@@ -8,6 +8,8 @@
 //! - [`Statistics`] -- the five-field stats struct inside `StatisticsReply::Stats`.
 //! - [`LogFlag`] -- the closed set of flag atoms for `sys:log/2`.
 //! - [`StatisticsFlag`] -- the closed set of flag atoms for `sys:statistics/2`.
+//! - [`TraceFlag`] -- enables or disables `sys:trace/2,3`.
+//! - [`SysTimeout`] -- finite milliseconds or `infinity`.
 //!
 //! These types live in their own module so the codec (encoding.rs) and decoder
 //! (decoding.rs) can both import them without a circular dependency.
@@ -16,6 +18,24 @@ use std::num::NonZeroU32;
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
+
+/// Whether `sys:trace/2,3` prints system events to `standard_io`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceFlag {
+    /// Enable event tracing (`true`).
+    On,
+    /// Disable event tracing (`false`).
+    Off,
+}
+
+/// A timeout accepted by timeout-bearing `sys` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysTimeout {
+    /// Wait at most this many milliseconds.
+    Millis(u64),
+    /// Wait without a deadline.
+    Infinity,
+}
 
 // ---------------------------------------------------------------------------
 // DateTime

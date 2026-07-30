@@ -20,7 +20,9 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;
 
-use erly_sys::{DateTime, LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState};
+use erly_sys::{
+    DateTime, LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState, SysTimeout, TraceFlag,
+};
 use erly_sys_tokio::{SysTokioClient, SysTokioClientError};
 
 fn atom(s: &str) -> erly_symbols::Atom {
@@ -176,6 +178,44 @@ async fn log_get_with_events_returns_events_variant() {
         LogReply::Events(evs) => assert_eq!(evs.len(), 2),
         other => panic!("expected Events([_, _]), got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn trace_both_arities_and_get_log_round_trip() {
+    let events = vec![Term::Tuple(vec![atom_term("in"), Term::Integer(1)])];
+    let live = build_live(vec![
+        atom_term("ok"),
+        atom_term("ok"),
+        proper_list(events.clone()),
+    ]);
+    live.trace(atom_term("server"), TraceFlag::On)
+        .await
+        .expect("trace/2");
+    live.trace_with_timeout(atom_term("server"), TraceFlag::Off, SysTimeout::Infinity)
+        .await
+        .expect("trace/3");
+    assert_eq!(
+        live.get_log(proper_list(vec![atom_term("opaque_debug")]))
+            .await
+            .expect("get_log"),
+        events
+    );
+}
+
+#[tokio::test]
+async fn trace_and_get_log_surface_reply_errors() {
+    let live = build_live(vec![
+        Term::Tuple(vec![atom_term("badrpc"), atom_term("noproc")]),
+        atom_term("not_a_list"),
+    ]);
+    assert!(matches!(
+        live.trace(atom_term("missing"), TraceFlag::On).await,
+        Err(SysTokioClientError::BadRpc { .. })
+    ));
+    assert!(matches!(
+        live.get_log(Term::Nil).await,
+        Err(SysTokioClientError::UnexpectedReply { .. })
+    ));
 }
 
 /// `statistics` with `Get` and `no_statistics` returns `NoStatistics`.

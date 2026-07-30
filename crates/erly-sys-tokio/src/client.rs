@@ -8,12 +8,13 @@ use erly_rpc::{LocalCaller, Rpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use erly_sys::{
-    LogFlag, StatisticsFlag, encode_change_code_call, encode_get_state_call,
-    encode_get_status_call, encode_log_call, encode_no_debug_call, encode_remove_call,
-    encode_resume_call, encode_statistics_call, encode_suspend_call, encode_terminate_call,
-    parse_change_code_reply, parse_get_state_reply, parse_get_status_reply, parse_log_reply,
-    parse_no_debug_reply, parse_remove_reply, parse_resume_reply, parse_statistics_reply,
-    parse_suspend_reply, parse_terminate_reply,
+    LogFlag, StatisticsFlag, SysTimeout, TraceFlag, encode_change_code_call, encode_get_log_call,
+    encode_get_state_call, encode_get_status_call, encode_log_call, encode_no_debug_call,
+    encode_remove_call, encode_resume_call, encode_statistics_call, encode_suspend_call,
+    encode_terminate_call, encode_trace_call, encode_trace_with_timeout_call,
+    parse_change_code_reply, parse_get_log_reply, parse_get_state_reply, parse_get_status_reply,
+    parse_log_reply, parse_no_debug_reply, parse_remove_reply, parse_resume_reply,
+    parse_statistics_reply, parse_suspend_reply, parse_terminate_reply, parse_trace_reply,
 };
 
 use crate::error::SysTokioClientError;
@@ -181,6 +182,39 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     ) -> Result<erly_sys::LogReply, SysTokioClientError> {
         let reply = self.0.run_rpc(encode_log_call(name, flag)).await?;
         parse_log_reply(reply, "sys:log").map_err(Into::into)
+    }
+
+    /// Enable or disable `sys` event tracing on the target process.
+    ///
+    /// Traced events are formatted by the target and printed to its
+    /// `standard_io`. Returns `Ok(())` for OTP's `ok` reply.
+    pub async fn trace(&self, name: Term, flag: TraceFlag) -> Result<(), SysTokioClientError> {
+        let reply = self.0.run_rpc(encode_trace_call(name, flag)).await?;
+        parse_trace_reply(reply, "sys:trace").map_err(Into::into)
+    }
+
+    /// Enable or disable tracing with an explicit peer-side timeout.
+    pub async fn trace_with_timeout(
+        &self,
+        name: Term,
+        flag: TraceFlag,
+        timeout: SysTimeout,
+    ) -> Result<(), SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_trace_with_timeout_call(name, flag, timeout))
+            .await?;
+        parse_trace_reply(reply, "sys:trace").map_err(Into::into)
+    }
+
+    /// Extract logged events from an opaque `sys` debug structure.
+    ///
+    /// Pass [`erly_sys::SysStatus::debug`] from [`Self::get_status`].
+    /// This wraps OTP's process-implementation utility `sys:get_log/1`;
+    /// the argument is not a process name.
+    pub async fn get_log(&self, debug: Term) -> Result<Vec<Term>, SysTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_log_call(debug)).await?;
+        parse_get_log_reply(reply, "sys:get_log").map_err(Into::into)
     }
 
     // ----- statistics -----

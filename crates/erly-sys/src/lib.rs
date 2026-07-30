@@ -74,7 +74,8 @@
 //!
 //! **Types**: [`SysStatus`] (the decoded `get_status` reply),
 //! [`SysState`], [`LogFlag`] / [`LogReply`], [`StatisticsFlag`] /
-//! [`StatisticsReply`] / [`Statistics`], [`DateTime`].
+//! [`StatisticsReply`] / [`Statistics`], [`TraceFlag`], [`SysTimeout`],
+//! [`DateTime`].
 //!
 //! **Errors**: [`SysError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error),
@@ -103,16 +104,19 @@ mod error;
 mod types;
 
 pub use decoding::{
-    decode_datetime, parse_change_code_reply, parse_get_state_reply, parse_get_status_reply,
-    parse_log_reply, parse_no_debug_reply, parse_remove_reply, parse_resume_reply,
-    parse_statistics_reply, parse_suspend_reply, parse_terminate_reply,
+    decode_datetime, parse_change_code_reply, parse_get_log_reply, parse_get_state_reply,
+    parse_get_status_reply, parse_log_reply, parse_no_debug_reply, parse_remove_reply,
+    parse_resume_reply, parse_statistics_reply, parse_suspend_reply, parse_terminate_reply,
+    parse_trace_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_change_code_call, encode_get_state_call, encode_get_status_call,
-    encode_log_call, encode_no_debug_call, encode_remove_call, encode_resume_call,
-    encode_statistics_call, encode_suspend_call, encode_terminate_call, name_local, name_pid,
+    RpcEnvelope, encode_change_code_call, encode_get_log_call, encode_get_state_call,
+    encode_get_status_call, encode_log_call, encode_no_debug_call, encode_remove_call,
+    encode_resume_call, encode_statistics_call, encode_suspend_call, encode_terminate_call,
+    encode_trace_call, encode_trace_with_timeout_call, name_local, name_pid,
 };
 pub use error::{SysError, TermDescription};
 pub use types::{
     DateTime, LogFlag, LogReply, Statistics, StatisticsFlag, StatisticsReply, SysState, SysStatus,
+    SysTimeout, TraceFlag,
 };

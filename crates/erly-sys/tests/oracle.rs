@@ -22,8 +22,9 @@
 
 use erly_etf::{Term, decode_with_prefix};
 use erly_sys::{
-    SysError, SysState, parse_change_code_reply, parse_get_state_reply, parse_get_status_reply,
-    parse_no_debug_reply, parse_resume_reply, parse_suspend_reply, parse_terminate_reply,
+    SysError, SysState, parse_change_code_reply, parse_get_log_reply, parse_get_state_reply,
+    parse_get_status_reply, parse_no_debug_reply, parse_resume_reply, parse_suspend_reply,
+    parse_terminate_reply, parse_trace_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/sys_oracle.toml");
@@ -85,6 +86,19 @@ fn sys_decoders_match_otp() {
         match entry.bif.as_str() {
             "get_status" | "get_status_pid" => assert_get_status(entry, reply),
             "get_state" => assert_get_state(entry, reply),
+            "trace" | "trace_timeout" => {
+                parse_trace_reply(reply, "sys:trace")
+                    .unwrap_or_else(|error| panic!("{}: {error:?}", entry.description));
+            }
+            "get_log" => {
+                let events = parse_get_log_reply(reply, "sys:get_log")
+                    .unwrap_or_else(|error| panic!("{}: {error:?}", entry.description));
+                assert!(
+                    !events.is_empty(),
+                    "{}: emitted event must be present",
+                    entry.description
+                );
+            }
             "suspend" => assert_suspend(entry, reply),
             "resume" => assert_resume(entry, reply),
             "no_debug" => assert_no_debug(entry, reply),

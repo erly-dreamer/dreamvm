@@ -35,6 +35,7 @@
 %%                 suspend  -- sys:suspend(Name)
 %%                 log_on   -- sys:log(Name, true) (enable debug log)
 %%                 state_badrpc -- set state to {badrpc, legitimate_state}
+%%                 emit_event -- send one cast to the target
 %%               Empty string means no setup.
 %%   bif       : get_status | get_status_pid | get_state | suspend |
 %%               resume | no_debug | terminate | change_code
@@ -168,6 +169,9 @@ apply_one_op(Peer, Name, "log_on") ->
 apply_one_op(Peer, Name, "state_badrpc") ->
     peer:call(Peer, gen_server, call,
               [Name, {set_state, {badrpc, legitimate_state}}]);
+apply_one_op(Peer, Name, "emit_event") ->
+    ok = peer:call(Peer, gen_server, cast, [Name, oracle_event]),
+    ok = peer:call(Peer, timer, sleep, [20]);
 apply_one_op(_Peer, _Name, Unknown) ->
     %% Fail loud: a typo'd setup op would otherwise capture a fixture
     %% without its setup and misattribute the reply shape.
@@ -184,6 +188,20 @@ invoke_bif(Peer, PeerNode, Name, "get_status_pid", _) ->
     rpc:call(PeerNode, sys, get_status, [Pid]);
 invoke_bif(_Peer, PeerNode, Name, "get_state", _) ->
     rpc:call(PeerNode, sys, get_state, [Name]);
+invoke_bif(_Peer, PeerNode, Name, "trace", FlagStr) ->
+    rpc:call(PeerNode, sys, trace, [Name, list_to_atom(FlagStr)]);
+invoke_bif(_Peer, PeerNode, Name, "trace_timeout", CallArgs) ->
+    [FlagStr, TimeoutStr] = string:split(CallArgs, "|", all),
+    Timeout = case TimeoutStr of
+                  "infinity" -> infinity;
+                  _ -> list_to_integer(TimeoutStr)
+              end,
+    rpc:call(PeerNode, sys, trace,
+             [Name, list_to_atom(FlagStr), Timeout]);
+invoke_bif(Peer, PeerNode, Name, "get_log", _) ->
+    {status, _Pid, {module, _Mod}, [_PDict, _State, _Parent, Debug, _Misc]} =
+        peer:call(Peer, sys, get_status, [Name]),
+    rpc:call(PeerNode, sys, get_log, [Debug]);
 invoke_bif(_Peer, PeerNode, Name, "suspend", _) ->
     rpc:call(PeerNode, sys, suspend, [Name]);
 invoke_bif(_Peer, PeerNode, Name, "resume", _) ->

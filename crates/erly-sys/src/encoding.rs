@@ -5,6 +5,9 @@
 //! - [`encode_get_status_call`] -- `sys:get_status(Name)`
 //! - [`encode_get_state_call`] -- `sys:get_state(Name)`
 //! - [`encode_log_call`] -- `sys:log(Name, Flag)`
+//! - [`encode_trace_call`] -- `sys:trace(Name, Flag)`
+//! - [`encode_trace_with_timeout_call`] -- `sys:trace(Name, Flag, Timeout)`
+//! - [`encode_get_log_call`] -- `sys:get_log(Debug)`
 //! - [`encode_statistics_call`] -- `sys:statistics(Name, Flag)`
 //! - [`encode_suspend_call`] -- `sys:suspend(Name)` (destructive)
 //! - [`encode_resume_call`] -- `sys:resume(Name)` (destructive)
@@ -28,7 +31,7 @@
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::{Atom, Pid};
 
-use crate::types::{LogFlag, StatisticsFlag};
+use crate::types::{LogFlag, StatisticsFlag, SysTimeout, TraceFlag};
 
 pub use erly_rpc::RpcEnvelope;
 
@@ -82,6 +85,48 @@ pub fn encode_log_call(name: Term, flag: LogFlag) -> RpcEnvelope {
         function: Atom::known("log"),
         args: list2(name, log_flag_term(flag)),
         label: "sys:log",
+    }
+}
+
+/// Encode `sys:trace(Name, Flag)`.
+///
+/// Enables or disables printing system events to `standard_io` on the target
+/// node. Returns `ok`.
+pub fn encode_trace_call(name: Term, flag: TraceFlag) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("sys"),
+        function: Atom::known("trace"),
+        args: list2(name, trace_flag_term(flag)),
+        label: "sys:trace",
+    }
+}
+
+/// Encode `sys:trace(Name, Flag, Timeout)`.
+///
+/// This is the timeout-bearing companion to [`encode_trace_call`].
+pub fn encode_trace_with_timeout_call(
+    name: Term,
+    flag: TraceFlag,
+    timeout: SysTimeout,
+) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("sys"),
+        function: Atom::known("trace"),
+        args: list3(name, trace_flag_term(flag), timeout_term(timeout)),
+        label: "sys:trace",
+    }
+}
+
+/// Encode `sys:get_log(Debug)`.
+///
+/// `Debug` is the opaque debug-options term returned in [`crate::SysStatus`],
+/// not a process name. OTP extracts and returns the logged system events.
+pub fn encode_get_log_call(debug: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("sys"),
+        function: Atom::known("get_log"),
+        args: list1(debug),
+        label: "sys:get_log",
     }
 }
 
@@ -270,6 +315,30 @@ fn statistics_flag_term(flag: StatisticsFlag) -> Term {
     }
 }
 
+fn trace_flag_term(flag: TraceFlag) -> Term {
+    match flag {
+        TraceFlag::On => known_atom_term("true"),
+        TraceFlag::Off => known_atom_term("false"),
+    }
+}
+
+fn timeout_term(timeout: SysTimeout) -> Term {
+    match timeout {
+        SysTimeout::Infinity => known_atom_term("infinity"),
+        SysTimeout::Millis(value) if value <= i32::MAX as u64 => Term::Integer(value as i32),
+        SysTimeout::Millis(value) => {
+            let mut digits = value.to_le_bytes().to_vec();
+            while digits.last() == Some(&0) {
+                digits.pop();
+            }
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits,
+            })
+        }
+    }
+}
+
 /// Encode a positive `u32` as either `Integer` (when it fits `i32`) or
 /// `BigInt`. Used by `LogFlag::OnLast` so values across the full `u32`
 /// range round-trip without panicking. (We do not bias towards
@@ -304,6 +373,14 @@ fn list1(elem: Term) -> Term {
 fn list2(a: Term, b: Term) -> Term {
     Term::List {
         elements: vec![a, b],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a three-element proper list.
+fn list3(a: Term, b: Term, c: Term) -> Term {
+    Term::List {
+        elements: vec![a, b, c],
         tail: Box::new(Term::Nil),
     }
 }

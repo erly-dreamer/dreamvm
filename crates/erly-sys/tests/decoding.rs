@@ -21,14 +21,16 @@ use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_symbols::{Atom, Pid};
 use erly_sys::{
     DateTime, LogReply, StatisticsReply, SysError, SysState, decode_datetime,
-    parse_change_code_reply, parse_get_state_reply, parse_get_status_reply, parse_log_reply,
-    parse_no_debug_reply, parse_remove_reply, parse_resume_reply, parse_statistics_reply,
-    parse_suspend_reply, parse_terminate_reply,
+    parse_change_code_reply, parse_get_log_reply, parse_get_state_reply, parse_get_status_reply,
+    parse_log_reply, parse_no_debug_reply, parse_remove_reply, parse_resume_reply,
+    parse_statistics_reply, parse_suspend_reply, parse_terminate_reply, parse_trace_reply,
 };
 
 const GET_STATUS: &str = "sys:get_status";
 const GET_STATE: &str = "sys:get_state";
 const LOG: &str = "sys:log";
+const TRACE: &str = "sys:trace";
+const GET_LOG: &str = "sys:get_log";
 const STATISTICS: &str = "sys:statistics";
 const SUSPEND: &str = "sys:suspend";
 const RESUME: &str = "sys:resume";
@@ -450,6 +452,51 @@ fn log_non_tuple_non_ok_atom_is_unexpected_reply() {
     let reply = Term::SmallInteger(99);
     let err = parse_log_reply(reply, LOG).expect_err("should fail");
     assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn trace_accepts_only_ok_and_detects_badrpc() {
+    parse_trace_reply(atom_term("ok"), TRACE).expect("ok");
+    assert!(matches!(
+        parse_trace_reply(atom_term("false"), TRACE),
+        Err(SysError::UnexpectedReply { .. })
+    ));
+    assert!(matches!(
+        parse_trace_reply(badrpc(atom_term("noproc")), TRACE),
+        Err(SysError::BadRpc { .. })
+    ));
+}
+
+#[test]
+fn get_log_decodes_empty_and_nonempty_proper_lists() {
+    assert_eq!(
+        parse_get_log_reply(Term::Nil, GET_LOG).expect("empty"),
+        Vec::<Term>::new()
+    );
+    let events = vec![
+        Term::Tuple(vec![atom_term("in"), Term::Integer(1)]),
+        atom_term("custom"),
+    ];
+    assert_eq!(
+        parse_get_log_reply(proper_list(events.clone()), GET_LOG).expect("events"),
+        events
+    );
+}
+
+#[test]
+fn get_log_rejects_malformed_lists_and_detects_badrpc() {
+    let improper = Term::List {
+        elements: vec![atom_term("event")],
+        tail: Box::new(atom_term("tail")),
+    };
+    assert!(matches!(
+        parse_get_log_reply(improper, GET_LOG),
+        Err(SysError::UnexpectedReply { .. })
+    ));
+    assert!(matches!(
+        parse_get_log_reply(badrpc(atom_term("nodedown")), GET_LOG),
+        Err(SysError::BadRpc { .. })
+    ));
 }
 
 // ===========================================================================
