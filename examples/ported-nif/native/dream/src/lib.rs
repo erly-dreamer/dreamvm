@@ -1227,34 +1227,47 @@ fn term_type_name(term: &Term) -> &'static str {
 }
 
 #[bif]
-fn inspect_term(
-    term: Term,
-) -> (
-    String,
-    String,
-    (bool, bool, bool, bool, bool, bool),
-    (bool, bool, bool, bool, bool, bool, bool),
-) {
-    let name = term_type_name(&term).to_owned();
-    (
+fn inspect_term(term: Term) -> Term {
+    let name = Term::binary(term_type_name(&term).as_bytes().to_vec());
+    let bool_term = |value| Term::atom(atom(if value { "true" } else { "false" }));
+    Term::tuple(vec![
         name.clone(),
         name,
-        (
-            term.is_atom(),
-            term.is_binary(),
-            matches!(term.view(), ReprView::Nil),
-            term.is_fun(),
-            term.is_list(),
-            term.is_map(),
-        ),
-        (
-            term.is_number(),
-            term.is_pid(),
-            term.is_port(),
-            term.is_reference(),
-            term.is_tuple(),
-            term.is_float(),
-            term.is_integer(),
-        ),
-    )
+        Term::tuple(vec![
+            bool_term(term.is_atom()),
+            bool_term(term.is_binary()),
+            bool_term(matches!(term.view(), ReprView::Nil)),
+            bool_term(term.is_fun()),
+            bool_term(term.is_list()),
+            bool_term(term.is_map()),
+        ]),
+        Term::tuple(vec![
+            bool_term(term.is_number()),
+            bool_term(term.is_pid()),
+            bool_term(term.is_port()),
+            bool_term(term.is_reference()),
+            bool_term(term.is_tuple()),
+            bool_term(term.is_float()),
+            bool_term(term.is_integer()),
+        ]),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_term_shares_the_type_name_binary() {
+        let input = Term::atom(atom("hello"));
+        let report = inspect_term_shim(std::slice::from_ref(&input))
+            .into_sync_result()
+            .expect("inspect term result");
+        let fields = report.as_tuple().expect("inspect term tuple");
+        let direct = fields[0].as_binary().expect("direct type name");
+        let dynamic = fields[1].as_binary().expect("dynamic type name");
+
+        assert_eq!(direct, b"Atom");
+        assert!(std::ptr::eq(direct.as_ptr(), dynamic.as_ptr()));
+    }
 }
