@@ -97,7 +97,8 @@
 //! **Errors**: [`PgError`] carries typed failures including `BadRpc`
 //! (the peer's RPC layer returned an error), `UnexpectedReply` (the
 //! reply did not match the expected shape), and `DecodeMember` (a
-//! member-list element was not a pid).
+//! member-list element was not a pid). `BadRpc` retains the peer's
+//! reason term verbatim without rebuilding its nested storage.
 //!
 //! ## Related crates
 //!

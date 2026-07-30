@@ -13,7 +13,7 @@
 //! distinguishes the two at the wire level (different function atoms).
 
 use erly_etf::Term;
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 use erly_symbols::Pid;
 
 use crate::error::{PgError, describe_term};
@@ -37,8 +37,8 @@ use crate::types::LeaveOutcome;
 /// `try`/`catch`** around it; an unknown scope therefore lets the ETS
 /// `badarg` escape, the rex worker exits, and OTP's `rpc:call/4` wraps
 /// the crash in `{badrpc, {'EXIT', {badarg, _}}}` (`rpc.erl::execute_call/3`
-/// lines 306-323). This decoder calls `is_badrpc` first and surfaces that
-/// envelope as `Err(PgError::BadRpc)`; it is **not** an empty-list reply.
+/// lines 306-323). This decoder extracts the badrpc reason first and surfaces
+/// that envelope as `Err(PgError::BadRpc)`; it is **not** an empty-list reply.
 /// Contrast with `get_members/2` (lines 369-375) and
 /// `get_local_members/2` (lines 391-398), which both wrap their
 /// `ets:lookup_element` in `try`/`catch error:badarg -> []` and so
@@ -52,10 +52,10 @@ use crate::types::LeaveOutcome;
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
 pub fn parse_which_groups_reply(mut term: Term, call: &'static str) -> Result<Vec<Term>, PgError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PgError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut term {
@@ -90,10 +90,10 @@ pub fn parse_which_groups_reply(mut term: Term, call: &'static str) -> Result<Ve
 ///
 /// Reference: `lib/kernel/src/pg.erl::get_members/2` spec, lines 357-375.
 pub fn parse_get_members_reply(mut term: Term, call: &'static str) -> Result<Vec<Pid>, PgError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PgError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elements: Vec<Term> = match &mut term {
@@ -138,11 +138,11 @@ pub fn parse_get_members_reply(mut term: Term, call: &'static str) -> Result<Vec
 /// other term surfaces as `UnexpectedReply`.
 ///
 /// Reference: `lib/kernel/src/pg.erl::join/3` spec, lines 235-238.
-pub fn parse_join_reply(term: Term, call: &'static str) -> Result<(), PgError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_join_reply(mut term: Term, call: &'static str) -> Result<(), PgError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PgError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {
@@ -171,11 +171,11 @@ pub fn parse_join_reply(term: Term, call: &'static str) -> Result<(), PgError> {
 /// (or any non-atom) surfaces as `UnexpectedReply`.
 ///
 /// Reference: `lib/kernel/src/pg.erl::leave/3` spec, lines 258-267.
-pub fn parse_leave_reply(term: Term, call: &'static str) -> Result<LeaveOutcome, PgError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_leave_reply(mut term: Term, call: &'static str) -> Result<LeaveOutcome, PgError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PgError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {

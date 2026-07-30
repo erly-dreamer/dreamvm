@@ -263,6 +263,27 @@ fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
+fn binary_reason() -> (Term, *const u8) {
+    let bytes = vec![1, 2, 3, 4];
+    let allocation = bytes.as_ptr();
+    (Term::Binary(bytes), allocation)
+}
+
+fn assert_binary_reason_moved(err: PgError, call: &'static str, allocation: *const u8) {
+    let PgError::BadRpc {
+        call: got_call,
+        reason,
+    } = err
+    else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(got_call, call);
+    let Term::Binary(bytes) = reason.as_ref() else {
+        panic!("expected binary reason");
+    };
+    assert_eq!(bytes.as_ptr(), allocation);
+}
+
 #[test]
 fn which_groups_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
@@ -277,6 +298,13 @@ fn which_groups_badrpc_nodedown_surfaces_bad_rpc() {
         ),
         "expected BadRpc, got {err:?}"
     );
+}
+
+#[test]
+fn which_groups_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err = parse_which_groups_reply(badrpc(reason), WHICH_GROUPS).unwrap_err();
+    assert_binary_reason_moved(err, WHICH_GROUPS, allocation);
 }
 
 #[test]
@@ -303,6 +331,13 @@ fn get_members_badrpc_nodedown_surfaces_bad_rpc() {
         ),
         "expected BadRpc, got {err:?}"
     );
+}
+
+#[test]
+fn get_members_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err = parse_get_members_reply(badrpc(reason), GET_MEMBERS).unwrap_err();
+    assert_binary_reason_moved(err, GET_MEMBERS, allocation);
 }
 
 #[test]
@@ -428,6 +463,13 @@ fn join_nolocal_badrpc_surfaces_bad_rpc() {
     assert_eq!(*got, reason);
 }
 
+#[test]
+fn join_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err = parse_join_reply(badrpc(reason), JOIN).unwrap_err();
+    assert_binary_reason_moved(err, JOIN, allocation);
+}
+
 // ===========================================================================
 // leave
 // ===========================================================================
@@ -454,6 +496,13 @@ fn leave_other_atom_is_unexpected_reply() {
 fn leave_non_atom_reply_is_unexpected_reply() {
     let err = parse_leave_reply(Term::SmallInteger(1), LEAVE).expect_err("should fail");
     assert!(matches!(err, PgError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn leave_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err = parse_leave_reply(badrpc(reason), LEAVE).unwrap_err();
+    assert_binary_reason_moved(err, LEAVE, allocation);
 }
 
 #[test]

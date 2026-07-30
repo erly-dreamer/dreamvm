@@ -194,7 +194,9 @@ these three variants verbatim and adds five blocking-only variants
 
 `BadRpc` fires when the reply carries a `{badrpc, Reason}`
 envelope -- OTP's `rpc:call/4` wraps remote crashes and nodedown
-in this shape (`rpc.erl::execute_call/3` lines 306-323).
+in this shape (`rpc.erl::execute_call/3` lines 306-323). The
+decoder moves the peer's reason term into the error verbatim,
+preserving nested term storage.
 `UnexpectedReply` fires when the reply is not a proper list and
 is not a badrpc envelope (malformed wire shape).
 `DecodeMember` fires when an element of the member list is not
@@ -239,8 +241,8 @@ so the encode path cannot fail.
    propagate, the rex worker exits, and OTP's `rpc:call/4`
    wraps the crash in `{badrpc, {'EXIT', {badarg, _}}}`
    (`rpc.erl::execute_call/3` lines 306-323). The decoder
-   calls `is_badrpc` before the shape-level match and surfaces
-   that envelope as `Err(PgError::BadRpc)`. This is the
+   extracts the badrpc reason before the shape-level match and
+   surfaces that envelope as `Err(PgError::BadRpc)`. This is the
    current, permanent OTP-23-through-29 behaviour -- the pg
    scope gen_server is not involved and does not crash. The
    asymmetry with item 3 lives in OTP, not in this codec;
