@@ -38,19 +38,20 @@ impl PersistentTermTokioClient<erly_erldist_tokio::DistConnection> {
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`erly_erldist_tokio::connect`], then synthesises the local
-    /// caller identity for the RPC state machine.
+    /// caller identity for the RPC state machine. A zero creation is
+    /// rejected before any network I/O.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, PersistentTermTokioClientError> {
+        let lc =
+            LocalCaller::try_from(local).map_err(PersistentTermTokioClientError::ZeroCreation)?;
         let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(PersistentTermTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc =
-            LocalCaller::try_from(local).map_err(PersistentTermTokioClientError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         let inner = AsyncClient::spawn(conn, rpc);
         Ok(Self(inner, peer_info))

@@ -176,6 +176,12 @@ live-client callers do not need a second dep to name these types.
   `src/error.rs`.
 - `ProcessInfoTokioClientError` display tests confirm call names appear
   in formatted output.
+- Lifecycle tests cover ordered reuse, decode-error recovery, and clean
+  driver shutdown.
+- Real-OTP tests exercise all four methods, including restoring
+  `save_calls` and the non-local-pid error.
+- Zero-creation tests prove invalid local identity is rejected before
+  network I/O.
 - All five workspace gates green.
 
 ## Trust model
@@ -206,11 +212,14 @@ per-process decode).
 - **Unit tests** (`src/error.rs`): `From<DriveError<E>>` and
   `From<ProcessInfoError>` conversions; display assertions for each
   error variant.
-- **Real-OTP integration**: deferred; per ADR 0016 (adapter-crate
-  oracle carve-out), no separate codec oracle. End-to-end realotp
-  coverage lives in `erly-process-info-blocking/tests/realotp.rs`.
-  The tokio sibling inherits confidence via the shared
-  `erly-process-info` codec correctness and the async mock suite.
+- **Lifecycle tests** (`tests/lifecycle.rs`): ordered sequential calls,
+  connection reuse after decode failure, and clean shutdown with no
+  extra RPC.
+- **Real-OTP integration** (`tests/realotp.rs`): all async methods run
+  through a real distribution connection against the pinned OTP,
+  including mutation restoration and `BadRpc`.
+- **Identity guard** (`tests/zero_creation.rs`): zero creation fails
+  before network I/O.
 
 ## ADR-0008 oracle posture
 

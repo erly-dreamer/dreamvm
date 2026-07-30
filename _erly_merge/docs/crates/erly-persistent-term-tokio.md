@@ -142,6 +142,11 @@ What this crate adds on top of the codec:
 - Error-type unit tests (`src/error.rs`) cover `From<DriveError<E>>` mapping
   for `Timeout`, `NodeDown`, and `Adapter`; `From<PersistentTermError>`
   flattening for `UnexpectedReply` and `MissingInfoKey`; display assertions.
+- Lifecycle tests cover ordered reuse, decode-error recovery, and clean
+  driver shutdown.
+- Real-OTP tests exercise all six BIF methods through the async adapter.
+- Zero-creation tests prove invalid local identity is rejected before
+  network I/O.
 - All five workspace gates green.
 - Scope-doc Status = `ready (v0.1)`.
 
@@ -169,11 +174,19 @@ earned (deferred-with-trigger per ADR 0015).
   async-driven surface.
 - **Error-type unit tests** (`src/error.rs`): verify `From<DriveError<E>>`
   and `From<PersistentTermError>` conversions inline; no real adapter needed.
+- **Lifecycle tests** (`tests/lifecycle.rs`): ordered sequential calls,
+  connection reuse after decode failure, and clean shutdown with no
+  extra RPC.
+- **Real-OTP tests** (`tests/realotp.rs`): exercise all query and
+  mutation methods through a real async distribution connection,
+  erasing the inserted key before shutdown.
+- **Identity guard** (`tests/zero_creation.rs`): zero creation fails
+  before network I/O.
 - **Oracle posture**: N/A per ADR 0016 (adapter-crate oracle carve-out). This
   crate introduces no new wire decoding -- it is a thin async driver over the
-  same codec as `erly-persistent-term-blocking`. The codec oracle is
-  `erly-persistent-term-blocking::tests::realotp`. No separate realotp test
-  in this crate (same carve-out rationale as other Wave 4 tokio siblings).
+  same codec as `erly-persistent-term-blocking`. The differential fixture
+  remains owned by `erly-persistent-term`; this adapter also carries a live
+  connection test for its own async drive path.
 
 ## Runtime stance
 
@@ -206,11 +219,9 @@ access across tasks does not require `Mutex`.
   `UnexpectedReply`, `MissingInfoKey`) rather than carrying a
   `Codec(PersistentTermError)` wrapper. `From<PersistentTermError>` flattens
   at the boundary so call sites use `?` naturally.
-- **No realotp test at this tier.** The async drive loop and the codec are
-  already validated by the blocking sibling's realotp test against OTP;
-  duplicating a network test that would exercise identical wire logic is
-  engineering cost without differential value. Per ADR 0016 (adapter-crate
-  oracle carve-out), an adapter crate inherits its codec's oracle discipline.
+- **Adapter-owned real-OTP smoke coverage.** The differential oracle remains
+  in the sans-io codec, while this crate validates that its independent async
+  connect and drive path reaches a real OTP node.
 - **Re-exporting codec surface.** `lib.rs` re-exports the sans-io codec's
   public functions and types so tokio callers do not need a separate
   `erly-persistent-term` dep. Per ADR 0017's API-stability commitment and

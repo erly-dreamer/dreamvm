@@ -162,6 +162,12 @@ Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
 - Re-exports of all codec types listed above.
 - `tests/reply_unwrapping.rs` present and passing; inline error unit
   tests in `src/error.rs`; all without `#[ignore]`.
+- `tests/lifecycle.rs` covers ordered reuse, recovery after decode
+  errors, and clean driver shutdown.
+- `tests/realotp.rs` exercises every public BIF method through a real
+  async distribution connection.
+- `tests/zero_creation.rs` proves invalid local identity is rejected
+  before EPMD or handshake I/O.
 - `("erly-system-info-tokio", 5)` in `crates/xtask/src/main.rs::layer_map`.
 - `crates/erly-system-info-tokio` in root `Cargo.toml` members.
 - All five preflight gates green.
@@ -188,6 +194,14 @@ Benchmarks deferred per ADR 0015.
 - **Inline error unit tests** (`src/error.rs`): display contract for all
   error variants; `From<DriveError>` and `From<SystemInfoError>` impls.
   Per-decoder edge cases live in `erly-system-info`'s `tests/decoding.rs`.
+- **Lifecycle tests** (`tests/lifecycle.rs`): ordered sequential calls,
+  connection reuse after decode failure, and clean shutdown with no
+  extra RPC.
+- **Real-OTP tests** (`tests/realotp.rs`): connect through the async
+  adapter and exercise every query and mutation method, restoring the
+  changed VM flag before shutdown.
+- **Identity guard** (`tests/zero_creation.rs`): zero creation fails
+  before network I/O.
 - **Oracle posture**: no oracle file. Per ADR 0016 (adapter-crate oracle
   carve-out), the wire-format oracle lives in `erly-system-info` and
   `erly-etf`.
