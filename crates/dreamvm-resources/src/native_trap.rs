@@ -32,7 +32,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Context, Poll};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::Term;
@@ -160,6 +160,124 @@ impl TrapProducer {
             Self::Fallback(handle) => handle.is_finished(),
         }
     }
+
+    fn poll_finished(&mut self, context: &mut Context<'_>) -> Poll<()> {
+        match self {
+            Self::Tokio(handle) => Pin::new(handle).poll(context).map(|_| ()),
+            Self::Fallback(handle) => Pin::new(handle).poll(context).map(|_| ()),
+        }
+    }
+}
+
+/// Failure to admit a cancellable blocking job.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockingSubmitError {
+    /// The VM's blocking workers and bounded queue are full.
+    Saturated,
+    /// The bounded fallback worker set is unavailable.
+    Closed,
+}
+
+/// A bounded blocking job whose result contains no process-owned terms.
+///
+/// This is the producer layer beneath [`trap_blocking_with`]. Runtime hosts
+/// use it when their own callback protocol, rather than a BIF trap, owns
+/// parking and completion. The caller owns the matching [`CancelOnDrop`]
+/// guard and must keep it for exactly as long as the operation's owner lives.
+#[doc(hidden)]
+pub struct BlockingTask<T> {
+    slot: Arc<Mutex<Option<T>>>,
+    producer: TrapProducer,
+}
+
+impl<T> Future for BlockingTask<T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        match poll_slot(&self.slot, || self.producer.is_finished()) {
+            SlotPoll::Ready(data) => Poll::Ready(Some(data)),
+            SlotPoll::Dead => Poll::Ready(None),
+            SlotPoll::Pending => {
+                if self.producer.poll_finished(context).is_pending() {
+                    return Poll::Pending;
+                }
+                match poll_slot(&self.slot, || true) {
+                    SlotPoll::Ready(data) => Poll::Ready(Some(data)),
+                    SlotPoll::Dead => Poll::Ready(None),
+                    SlotPoll::Pending => unreachable!("a completed producer is not pending"),
+                }
+            }
+        }
+    }
+}
+
+impl<T> BlockingTask<T> {
+    fn into_parts(self) -> (Arc<Mutex<Option<T>>>, TrapProducer) {
+        (self.slot, self.producer)
+    }
+}
+
+/// Submit plain blocking work through DREAM's bounded, cancellable worker path.
+///
+/// `accounting` identifies the owning VM even when the caller runs on a Tokio
+/// worker where scheduler thread-local attribution is unavailable. Pass
+/// [`crate::blocking_pool::current`] from scheduler-owned call sites. The
+/// operation receives a cooperative cancellation token and must check it
+/// between bounded units of work.
+#[doc(hidden)]
+pub fn submit_blocking_with<T, OP>(
+    accounting: Option<Arc<crate::blocking_pool::BlockingPoolAccounting>>,
+    cancel: CancelToken,
+    op: OP,
+) -> Result<BlockingTask<T>, BlockingSubmitError>
+where
+    T: Send + 'static,
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+{
+    let wake = socket_delivery::waker();
+    let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let producer = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let admission = crate::blocking_pool::admit_tokio(accounting.clone())
+                .map_err(|_| BlockingSubmitError::Saturated)?;
+            let store = Arc::clone(&slot);
+            let worker_wake = wake.clone();
+            let worker_cancel = cancel.clone();
+            let work = move || {
+                let _admission = admission;
+                if worker_cancel.is_cancelled() {
+                    worker_wake.wake();
+                    return;
+                }
+                crate::blocking_pool::run_tracked(accounting.as_deref(), move || {
+                    let result = op(worker_cancel);
+                    store_and_wake(&store, &worker_wake, result)
+                })
+            };
+            TrapProducer::Tokio(handle.spawn_blocking(work))
+        }
+        Err(_) => {
+            let store = Arc::clone(&slot);
+            let worker_wake = wake.clone();
+            let op_cancel = cancel.clone();
+            let task =
+                crate::blocking_pool::spawn_fallback(accounting.as_deref(), cancel, move || {
+                    let result = op(op_cancel);
+                    store_and_wake(&store, &worker_wake, result)
+                })
+                .map_err(|error| match error {
+                    crate::blocking_pool::FallbackSubmitError::Saturated => {
+                        BlockingSubmitError::Saturated
+                    }
+                    crate::blocking_pool::FallbackSubmitError::Closed => {
+                        BlockingSubmitError::Closed
+                    }
+                })?;
+            TrapProducer::Fallback(task)
+        }
+    };
+    Ok(BlockingTask { slot, producer })
 }
 
 /// Build the trap future that resolves off `slot` (the anti-latch core).
@@ -317,56 +435,16 @@ where
 
     let cancel = CancelToken::new();
     let guard = CancelOnDrop::new(cancel.clone());
-    let wake = socket_delivery::waker();
-    let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
     let blocking_pool = crate::blocking_pool::current();
-    let producer = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            let admission =
-                crate::blocking_pool::admit_tokio(blocking_pool.clone()).map_err(|error| {
-                    tracing::warn!(
-                        target: "dreamvm_resources::trap",
-                        ?error,
-                        "could not admit blocking trap to the Tokio worker pool"
-                    );
-                    Exception::system_limit()
-                })?;
-            let store = Arc::clone(&slot);
-            let worker_wake = wake.clone();
-            let worker_cancel = cancel.clone();
-            let work = move || {
-                let _admission = admission;
-                if worker_cancel.is_cancelled() {
-                    worker_wake.wake();
-                    return;
-                }
-                crate::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
-                    let result = op(worker_cancel);
-                    store_and_wake(&store, &worker_wake, result)
-                })
-            };
-            TrapProducer::Tokio(handle.spawn_blocking(work))
-        }
-        Err(_) => {
-            let store = Arc::clone(&slot);
-            let worker_wake = wake.clone();
-            let op_cancel = cancel.clone();
-            let task =
-                crate::blocking_pool::spawn_fallback(blocking_pool.as_deref(), cancel, move || {
-                    let result = op(op_cancel);
-                    store_and_wake(&store, &worker_wake, result)
-                })
-                .map_err(|error| {
-                    tracing::warn!(
-                        target: "dreamvm_resources::trap",
-                        ?error,
-                        "could not admit blocking trap to the fallback worker pool"
-                    );
-                    Exception::system_limit()
-                })?;
-            TrapProducer::Fallback(task)
-        }
-    };
+    let task = submit_blocking_with(blocking_pool, cancel, op).map_err(|error| {
+        tracing::warn!(
+            target: "dreamvm_resources::trap",
+            ?error,
+            "could not admit blocking trap to the worker pool"
+        );
+        Exception::system_limit()
+    })?;
+    let (slot, producer) = task.into_parts();
     tracing::trace!(target: "dreamvm_resources::trap", "trap_blocking_armed");
     Ok(finish_slot_trap(slot, producer, Some(guard), build, dead))
 }
@@ -682,6 +760,53 @@ mod tests {
             Some("worker_dead")
         );
         async_bif::clear_current_pid();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_blocking_job_leaves_scheduler_attribution_on_the_owner() {
+        async_bif::set_current_pid(test_pid());
+        let cancel = CancelToken::new();
+        let _guard = CancelOnDrop::new(cancel.clone());
+        let task =
+            submit_blocking_with(None, cancel, |_cancel| async_bif::owning_pid_attribution())
+                .expect("blocking work is admitted");
+
+        assert!(
+            task.await.expect("worker published its result").is_none(),
+            "blocking workers must not inherit scheduler pid attribution"
+        );
+        async_bif::clear_current_pid();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_blocking_job_observes_owner_cancellation() {
+        let cancel = CancelToken::new();
+        let guard = CancelOnDrop::new(cancel.clone());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let task = submit_blocking_with(None, cancel, move |cancel| {
+            started_tx.send(()).expect("announce worker start");
+            while !cancel.is_cancelled() {
+                std::thread::yield_now();
+            }
+            true
+        })
+        .expect("blocking work is admitted");
+
+        tokio::task::spawn_blocking(move || {
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker starts");
+        })
+        .await
+        .expect("start observer");
+        drop(guard);
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("cancelled worker finishes"),
+            Some(true)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

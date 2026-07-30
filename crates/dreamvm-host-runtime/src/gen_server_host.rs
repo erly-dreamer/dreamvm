@@ -860,7 +860,7 @@ pub(crate) fn spawn_raw_gen_server_with_limits<G: RawGenServer>(
     runtime: &Handle,
     pending_work_limits: PendingWorkLimits,
 ) -> Result<DreamPid, GenServerError<SubstrateError>> {
-    let reply_router = raw::ReplyRouter::from_scheduler(sched);
+    let reply_router = raw::ReplyRouter::from_scheduler(sched, runtime);
     spawn_gen_server_with_init_reason_driver::<FacadeAdapter<G>, FacadeDriver<G>, _, EtfTerm>(
         sched,
         registration,
@@ -1118,7 +1118,7 @@ pub(crate) fn spawn_raw_hibernating_gen_server_with_limits<G: raw::Hibernate>(
     hibernate_after: HibernateAfter,
     pending_work_limits: PendingWorkLimits,
 ) -> Result<DreamPid, GenServerError<SubstrateError>> {
-    let reply_router = raw::ReplyRouter::from_scheduler(sched);
+    let reply_router = raw::ReplyRouter::from_scheduler(sched, runtime);
     spawn_hibernating_gen_server_with_init_reason_driver::<
         FacadeAdapter<G>,
         FacadeDriver<G>,

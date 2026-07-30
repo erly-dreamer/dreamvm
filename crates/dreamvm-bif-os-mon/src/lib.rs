@@ -87,14 +87,15 @@ pub mod proc;
 pub mod util;
 
 pub use disksup::{
-    DiskUsage, Mount, df_capacity, enumerate_local_disks, parse_mounts, statvfs_usage,
-    usage_from_statvfs,
+    DiskUsage, Mount, df_capacity, enumerate_local_disks, enumerate_local_disks_cancellable,
+    parse_mounts, statvfs_usage, usage_from_statvfs,
 };
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, OS_MON_MODULES};
 pub use nif::{
     OsMonitorEnv, config_from_env, cpu_sup_util_for_process, disksup_disk_data,
-    disksup_disk_data_from, disksup_disk_info, disksup_disk_info_path, memory_total_alloc_bytes,
-    memsup_memory_data_tuple, memsup_system_memory_data,
+    disksup_disk_data_from, disksup_disk_info, disksup_disk_info_from, disksup_disk_info_path,
+    disksup_disk_info_path_from, memory_total_alloc_bytes, memsup_memory_data_tuple,
+    memsup_system_memory_data,
 };
 pub use proc::{
     CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,

@@ -73,7 +73,8 @@ capacity = ceil(100 * used / (used + available))
 Known network filesystems and `squashfs` are skipped. Local filesystems with a
 non-zero block count are retained. The mount parser preserves UTF-8 path bytes
 while decoding the four escapes emitted by `/proc/mounts` for spaces, tabs,
-newlines, and backslashes.
+newlines, and backslashes. The cancellable reader checks its owner between
+mounts, bounding abandoned work to the current kernel call.
 
 ### Metric shaping
 
@@ -129,6 +130,14 @@ process without borrowing a process table. A multi-scheduler runtime snapshots
 the shared live-pid set, routes an asynchronous memory lookup to each current
 owner, and sends the reduced result back as an ordinary service message.
 
+The native `disksup` worker keeps collection serialization, caching, timers,
+and alarm transitions in its gen-server callback loop. Mount-table reads and
+`statvfs` calls run through the VM's bounded cancellable blocking pool.
+Collection results return as internal service messages; immediate
+`get_disk_info/0,1` calls retain their original reply capabilities while the
+same worker path runs. Path arguments are decoded before blocking admission,
+and stopping or restarting the service cancels unfinished jobs.
+
 ## Non-Linux behavior
 
 Linux is the only metrics backend. On another host, the workers still start and
@@ -141,7 +150,8 @@ values remain available. These are explicit fallbacks, not fabricated metrics.
 The focused coverage is split by ownership:
 
 - unit tests in this crate feed fixed `/proc` and mount snapshots through the
-  parsers and term builders;
+  parsers and term builders, exercise cancellation between mount syscalls, and
+  verify a real local `statvfs` read;
 - `dreamvm-sched/tests/vm_os_mon_isolation.rs` checks that mutable monitoring
   configuration remains VM-owned; and
 - `dreamvm/tests/os_mon_callback_probe.rs` starts the real OTP application and

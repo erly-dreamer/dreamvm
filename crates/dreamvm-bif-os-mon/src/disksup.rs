@@ -20,6 +20,8 @@
 
 use std::io;
 
+use dreamvm_resources::cancel::CancelToken;
+
 /// Filesystem types we do NOT enumerate. This matches what OTP's
 /// `df -lk -x squashfs` actually lists on Linux, verified against `df` itself:
 ///
@@ -226,22 +228,51 @@ pub fn statvfs_usage(_path: &str) -> io::Result<DiskUsage> {
 /// On a non-Linux host or a `/proc/mounts` read failure, returns an empty vec
 /// so the BIF can emit OTP's `dummy_reply` shape.
 pub fn enumerate_local_disks() -> Vec<DiskUsage> {
+    enumerate_local_disks_cancellable(&CancelToken::never())
+}
+
+/// Read and stat local mounts with cooperative cancellation between syscalls.
+///
+/// The `/proc/mounts` read and each `statvfs` call are individually bounded
+/// kernel operations. Callers offload this function and cancellation limits
+/// abandoned work to the current syscall rather than the remaining mount set.
+#[doc(hidden)]
+pub fn enumerate_local_disks_cancellable(cancel: &CancelToken) -> Vec<DiskUsage> {
     if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    if cancel.is_cancelled() {
         return Vec::new();
     }
     let Ok(contents) = std::fs::read_to_string("/proc/mounts") else {
         return Vec::new();
     };
-    parse_mounts(&contents)
-        .into_iter()
-        .filter_map(|m| statvfs_usage(&m.mount_point).ok())
-        .filter(|u| u.total_kib > 0)
-        .collect()
+    enumerate_mounts_with(cancel, &contents, statvfs_usage)
+}
+
+fn enumerate_mounts_with(
+    cancel: &CancelToken,
+    contents: &str,
+    mut stat: impl FnMut(&str) -> io::Result<DiskUsage>,
+) -> Vec<DiskUsage> {
+    let mut disks = Vec::new();
+    for mount in parse_mounts(contents) {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Ok(usage) = stat(&mount.mount_point)
+            && usage.total_kib > 0
+        {
+            disks.push(usage);
+        }
+    }
+    disks
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_resources::cancel::CancelOnDrop;
 
     const MOUNTS_SNAPSHOT: &str = "\
 proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
@@ -339,5 +370,30 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
         let usage = usage_from_statvfs("/small".into(), 1, 0, 3, 512);
         assert_eq!(usage.total_kib, 1);
         assert_eq!(usage.available_kib, 2);
+    }
+
+    #[test]
+    fn mount_enumeration_stops_before_the_next_stat_after_cancellation() {
+        let cancel = CancelToken::new();
+        let mut guard = Some(CancelOnDrop::new(cancel.clone()));
+        let mut calls = 0;
+        let disks = enumerate_mounts_with(&cancel, MOUNTS_SNAPSHOT, |mount| {
+            calls += 1;
+            if calls == 1 {
+                drop(guard.take());
+            }
+            Ok(usage_from_statvfs(mount.to_owned(), 1, 0, 1, 1024))
+        });
+
+        assert_eq!(calls, 1);
+        assert_eq!(disks.len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn statvfs_reads_a_real_local_directory() {
+        let usage = statvfs_usage(".").expect("the crate directory is stat-able");
+        assert_eq!(usage.id, ".");
+        assert!(usage.total_kib > 0);
     }
 }

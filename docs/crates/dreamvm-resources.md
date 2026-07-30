@@ -421,12 +421,15 @@ Tokio's blocking workers when a runtime is entered, or on the VM's bounded
 standard-worker fallback otherwise. Both paths publish owned Rust data before
 waking the scheduler; the resumed process constructs its BEAM result while its
 arena is installed. Higher layers own operation-specific errors and result
-terms. Tokio's own blocking queue is unbounded, so DREAM admits at most the
+terms. Runtime hosts which already own a reply or mailbox protocol use the
+same plain-data producer below the trap wrapper, passing an explicit VM
+accounting handle and retaining the cancellation guard for the service's
+lifetime. Tokio's own blocking queue is unbounded, so DREAM admits at most the
 configured worker allowance plus a short per-VM queue; host-lent runtimes with
-an unknown ceiling receive only that queue allowance. The fallback lets sibling
-schedulers in one VM reuse four workers rather than creating one thread per
-operation. Both admission paths fail explicitly at capacity. This crate never
-performs filesystem, network, or cryptographic work itself.
+an unknown ceiling receive only that queue allowance. The fallback lets
+sibling schedulers in one VM reuse four workers rather than creating one
+thread per operation. Both admission paths fail explicitly at capacity. This
+crate never performs filesystem, network, or cryptographic work itself.
 
 The native-trap seam is internal infrastructure rather than an SDK extension
 point. Its synchronous future path is only for calls with no BEAM process to

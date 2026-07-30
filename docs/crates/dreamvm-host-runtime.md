@@ -441,6 +441,12 @@ The raw path converts at its declared ETF callback boundary; the typed path
 decodes and replies directly from DREAM terms, preserving alias tags and
 shared binary backing. Typed timeout fields and `HibernateAfter::After` accept
 `Duration`; typed stop, terminate, and resume-failure reasons use `OwnedTerm`.
+Internal raw services can submit plain-data blocking work through the same
+bounded cancellable producer used by native BIF traps. A completion either
+returns through the service mailbox or consumes an already validated raw reply
+capability. The service router owns cancellation, so process termination and
+VM shutdown stop queued work and checkpointing loops without detaching them
+from the service lifecycle.
 
 `SchedulerRuntime` treats a published trap continuation as runnable boundary
 work even when the bytecode run queue is empty. It parks only after

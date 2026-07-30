@@ -766,6 +766,11 @@ pub fn bif_disksup_get_disk_info_0() -> Result<Term, Exception> {
 /// Read local filesystems and shape the immediate `get_disk_info/0` value.
 pub fn disksup_disk_info() -> Term {
     let disks = disksup::enumerate_local_disks();
+    disksup_disk_info_from(&disks)
+}
+
+/// Shape immediate disk info from an already collected filesystem sample.
+pub fn disksup_disk_info_from(disks: &[DiskUsage]) -> Term {
     if disks.is_empty() {
         return list_of(vec![Term::tuple(vec![
             string_term("none"),
@@ -792,9 +797,15 @@ pub fn bif_disksup_get_disk_info_1(path: Term) -> Result<Term, Exception> {
 
 /// Shape the immediate `get_disk_info/1` value for one filesystem path.
 pub fn disksup_disk_info_path(path: &str) -> Term {
-    match disksup::statvfs_usage(path) {
-        Ok(u) => list_of(vec![disk_info_tuple(&u)]),
-        Err(_) => list_of(vec![Term::tuple(vec![
+    let usage = disksup::statvfs_usage(path).ok();
+    disksup_disk_info_path_from(path, usage.as_ref())
+}
+
+/// Shape one path's disk info from an already completed `statvfs` call.
+pub fn disksup_disk_info_path_from(path: &str, usage: Option<&DiskUsage>) -> Term {
+    match usage {
+        Some(usage) => list_of(vec![disk_info_tuple(usage)]),
+        None => list_of(vec![Term::tuple(vec![
             string_term(path),
             Term::int(0),
             Term::int(0),

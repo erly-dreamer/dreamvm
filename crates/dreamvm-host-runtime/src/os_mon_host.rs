@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use dreamvm_bif_os_mon::{
-    CpuStat, cpu_sup_util_for_process, disksup_disk_data_from, disksup_disk_info,
-    disksup_disk_info_path, enumerate_local_disks, memory_total_alloc_bytes,
-    memsup_system_memory_data, read_loadavg, sunify,
+    CpuStat, DiskUsage, cpu_sup_util_for_process, disksup_disk_data_from, disksup_disk_info_from,
+    disksup_disk_info_path_from, enumerate_local_disks_cancellable, memory_total_alloc_bytes,
+    memsup_system_memory_data, read_loadavg, statvfs_usage, sunify,
 };
 use dreamvm_resources::os_monitor::{OsMonitorConfig, OsMonitorState};
 use dreamvm_term::{Ref as DreamRef, Term as DreamTerm};
@@ -343,21 +343,50 @@ pub(crate) struct DiskState {
     cached: EtfTerm,
     timer: Option<DreamRef>,
     active_alarms: HashSet<String>,
+    collecting: bool,
 }
 
 impl DiskState {
-    fn collect(mut self, context: &mut Context<'_>) -> Self {
+    fn start_collection(mut self, context: &mut Context<'_>) -> Self {
+        if self.collecting {
+            return self;
+        }
         if let Some(timer) = self.timer.take() {
             let _ = context.cancel_timer(&timer);
         }
         let (interval_ms, threshold_percent) = disk_config(context.os_monitor_state());
         self.interval_ms = interval_ms;
         self.threshold_percent = threshold_percent;
-        let disks = enumerate_local_disks();
-        let full: HashSet<String> = disks
-            .iter()
-            .filter(|disk| disk.capacity >= self.threshold_percent.max(0) as u64)
-            .map(|disk| disk.id.clone())
+        let admitted = context.spawn_blocking_message(
+            "disksup collection",
+            |cancel| enumerate_local_disks_cancellable(&cancel),
+            |disks| disk_collection_message(disks.unwrap_or_default()),
+        );
+        if admitted.is_ok() {
+            self.collecting = true;
+            self
+        } else {
+            self.finish_collection(
+                dream_to_etf(disksup_disk_data_from(&[])),
+                Vec::new(),
+                context,
+            )
+        }
+    }
+
+    fn finish_collection(
+        mut self,
+        cached: EtfTerm,
+        usages: Vec<(String, u64)>,
+        context: &mut Context<'_>,
+    ) -> Self {
+        let (interval_ms, threshold_percent) = disk_config(context.os_monitor_state());
+        self.interval_ms = interval_ms;
+        self.threshold_percent = threshold_percent;
+        let full: HashSet<String> = usages
+            .into_iter()
+            .filter(|(_, capacity)| *capacity >= self.threshold_percent.max(0) as u64)
+            .map(|(mount, _)| mount)
             .collect();
 
         for mount in full.difference(&self.active_alarms) {
@@ -374,10 +403,58 @@ impl DiskState {
             );
         }
         self.active_alarms = full;
-        self.cached = dream_to_etf(disksup_disk_data_from(&disks));
+        self.cached = cached;
+        self.collecting = false;
         self.timer = arm_next(context, self.interval_ms, atom_term("timeout"));
         self
     }
+}
+
+fn disk_collection_message(disks: Vec<DiskUsage>) -> EtfTerm {
+    let cached = dream_to_etf(disksup_disk_data_from(&disks));
+    let usages = list(
+        disks
+            .into_iter()
+            .map(|disk| tuple(vec![charlist(&disk.id), integer(disk.capacity)]))
+            .collect(),
+    );
+    tuple(vec![
+        atom_term("$dreamvm_disksup_collection"),
+        cached,
+        usages,
+    ])
+}
+
+fn disk_collection_result(message: &EtfTerm) -> Option<(EtfTerm, Vec<(String, u64)>)> {
+    let EtfTerm::Tuple(parts) = message else {
+        return None;
+    };
+    let [EtfTerm::Atom(tag), cached, usages] = parts.as_slice() else {
+        return None;
+    };
+    if tag.as_str() != "$dreamvm_disksup_collection" {
+        return None;
+    }
+    let EtfTerm::List { elements, tail } = usages else {
+        return None;
+    };
+    if !matches!(tail.as_ref(), EtfTerm::Nil) {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(elements.len());
+    for usage in elements {
+        let EtfTerm::Tuple(parts) = usage else {
+            return None;
+        };
+        let [mount, capacity] = parts.as_slice() else {
+            return None;
+        };
+        decoded.push((
+            erly_etf::decode_string(mount).ok()?,
+            erly_etf::term_to_u64(capacity)?,
+        ));
+    }
+    Some((cached.clone(), decoded))
 }
 
 impl GenServer for DiskSup {
@@ -395,6 +472,7 @@ impl GenServer for DiskSup {
             cached: dream_to_etf(disksup_disk_data_from(&[])),
             timer: None,
             active_alarms: HashSet::new(),
+            collecting: false,
         })
     }
 
@@ -408,7 +486,7 @@ impl GenServer for DiskSup {
         context: &mut Context<'_>,
     ) -> ContinueReply<Self::State> {
         ContinueReply::NoReply {
-            state: state.collect(context),
+            state: state.start_collection(context),
         }
     }
 
@@ -421,7 +499,16 @@ impl GenServer for DiskSup {
         let reply = match &request {
             EtfTerm::Atom(value) if value.as_str() == "get_disk_data" => state.cached.clone(),
             EtfTerm::Atom(value) if value.as_str() == "get_disk_info" => {
-                dream_to_etf(disksup_disk_info())
+                let (_, _, reply_to) = call.into_parts();
+                let _ = context.spawn_blocking_reply(
+                    "disksup get_disk_info",
+                    reply_to,
+                    |cancel| enumerate_local_disks_cancellable(&cancel),
+                    |disks| {
+                        dream_to_etf(disksup_disk_info_from(disks.as_deref().unwrap_or_default()))
+                    },
+                );
+                return CallReply::Defer { state };
             }
             EtfTerm::Atom(value) if value.as_str() == "get_check_interval" => {
                 integer(disk_config(context.os_monitor_state()).0)
@@ -436,7 +523,27 @@ impl GenServer for DiskSup {
                 let Ok(path) = erly_etf::decode_string(&parts[1]) else {
                     return call.stop(atom_term("ok"), bad_request(request), state);
                 };
-                dream_to_etf(disksup_disk_info_path(&path))
+                let (_, _, reply_to) = call.into_parts();
+                let worker_path = path.clone();
+                let reply_path = path;
+                let _ = context.spawn_blocking_reply(
+                    "disksup get_disk_info path",
+                    reply_to,
+                    move |cancel| {
+                        if cancel.is_cancelled() {
+                            None
+                        } else {
+                            statvfs_usage(&worker_path).ok()
+                        }
+                    },
+                    move |usage| {
+                        dream_to_etf(disksup_disk_info_path_from(
+                            &reply_path,
+                            usage.as_ref().and_then(Option::as_ref),
+                        ))
+                    },
+                );
+                return CallReply::Defer { state };
             }
             EtfTerm::Tuple(parts)
                 if parts.len() == 2
@@ -499,7 +606,11 @@ impl GenServer for DiskSup {
     ) -> InfoReply<Self::State> {
         if matches!(msg, EtfTerm::Atom(ref value) if value.as_str() == "timeout") {
             InfoReply::Continue {
-                state: state.collect(context),
+                state: state.start_collection(context),
+            }
+        } else if let Some((cached, usages)) = disk_collection_result(&msg) {
+            InfoReply::Continue {
+                state: state.finish_collection(cached, usages, context),
             }
         } else {
             InfoReply::Continue { state }
