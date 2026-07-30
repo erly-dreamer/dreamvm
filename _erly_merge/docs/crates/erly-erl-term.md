@@ -170,6 +170,7 @@ pub enum ParseErrorKind {
     BadFloat { detail: String },
     BadBinarySegment { detail: String },
     BadMapKeyDuplicate { detail: String },  // strict for v0.1; see Deferred
+    NestingTooDeep { limit: usize },         // recursive-descent stack bound
     AtomTooLong { detail: String },         // OTP's 255-character cap (per erts/emulator/beam/atom.h::MAX_ATOM_CHARACTERS; erlang:atom_length/1 returns the character length, not byte length)
     UnsupportedSyntax { shape: &'static str },  // records, variables, expressions
     TrailingContent,                // for parse_term only
@@ -417,7 +418,8 @@ boundary.
   `.rel` file on a warm cache. Tokenizer is a single linear
   pass over the borrowed UTF-8 source without materializing a
   whole-input character vector; parser is a recursive-descent
-  walk over tokens. Both are `O(n)` in input size. Map duplicate
+  walk over tokens with a typed 128-level nesting bound. Both are
+  `O(n)` in input size. Map duplicate
   detection retains fingerprints while exact equality reads keys
   from the eventual pair vector, avoiding a temporary deep clone
   of every map key. Token payloads remain borrowed through atom,

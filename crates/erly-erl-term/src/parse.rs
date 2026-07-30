@@ -21,6 +21,8 @@ use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
 use crate::error::{ParseError, ParseErrorKind};
 use crate::tokenize::{Token, TokenKind, tokenize};
 
+const MAX_NESTING_DEPTH: usize = 128;
+
 /// Parse zero or more period-terminated Erlang terms from `bytes`.
 ///
 /// Returns a `Vec<Term>` in source order, or a typed `ParseError` on the
@@ -73,11 +75,16 @@ pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError> {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(tokens: &'a [Token]) -> Self {
-        Parser { tokens, pos: 0 }
+        Parser {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -152,6 +159,26 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_term_expr(&mut self) -> Result<Term, ParseError> {
+        if self.depth == MAX_NESTING_DEPTH {
+            let (line, col) = self
+                .peek()
+                .map(|token| (token.line, token.col))
+                .unwrap_or_else(|| (self.last_line(), self.last_col()));
+            return Err(ParseError {
+                line,
+                col,
+                kind: ParseErrorKind::NestingTooDeep {
+                    limit: MAX_NESTING_DEPTH,
+                },
+            });
+        }
+        self.depth += 1;
+        let result = self.parse_term_expr_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_term_expr_inner(&mut self) -> Result<Term, ParseError> {
         let t = match self.peek() {
             Some(t) => t,
             None => {

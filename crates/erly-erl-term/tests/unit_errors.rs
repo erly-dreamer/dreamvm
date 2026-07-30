@@ -299,6 +299,14 @@ fn parse_terms_two_terms() {
     assert_eq!(terms.len(), 2);
 }
 
+#[test]
+fn excessive_term_nesting_returns_typed_error() {
+    let depth = 129;
+    let source = format!("{}ok{}.", "{".repeat(depth), "}".repeat(depth));
+    let error = parse_term(source.as_bytes()).expect_err("nesting beyond the cap is rejected");
+    assert_eq!(error.kind, ParseErrorKind::NestingTooDeep { limit: 128 });
+}
+
 // ---------------------------------------------------------------------------
 // Comments stripped
 // ---------------------------------------------------------------------------
