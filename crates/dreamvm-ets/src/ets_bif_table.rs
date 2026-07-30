@@ -250,11 +250,11 @@ fn shim_whereis_1(
     // badarg; atom with no named table -> `undefined`; atom with a named
     // table -> the tid reference (N5; usable for every `ets:*` op).
     let name = match args[0].view() {
-        ReprView::Atom(idx) => idx.atom().as_str().to_string(),
+        ReprView::Atom(idx) => idx.atom().as_str(),
         _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     let guard = ets.read().expect("ets registry lock poisoned");
-    match guard.get_by_name(&name) {
+    match guard.get_by_name(name) {
         Some(arc) => {
             let id = TableId(arc.id);
             Ok(guard
@@ -449,7 +449,7 @@ fn shim_info_2(
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let key_str = match args[1].view() {
-        ReprView::Atom(idx) => idx.atom().as_str().to_string(),
+        ReprView::Atom(idx) => idx.atom().as_str(),
         _ => return Err(crate::EtsError::BadArg.into_exception()),
     };
     // OTP `erl_db.c::ets_info_2`: when the table does not exist, return the
@@ -460,7 +460,7 @@ fn shim_info_2(
     match ets
         .read()
         .expect("ets registry lock poisoned")
-        .info_item(&args[0], caller, &key_str)
+        .info_item(&args[0], caller, key_str)
     {
         Ok(v) => Ok(v),
         Err(crate::EtsError::NoSuchTable) => Ok(atom_term("undefined")),
