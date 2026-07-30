@@ -262,7 +262,7 @@ caveat applies.
 - Workload: per-invocation. An `erl_call` RPC result is a handful to a
   few hundred bytes of term. Single recursive descent, depth bounded
   by term nesting; one `String` allocation in `print_term` (none in
-  `write_term`).
+  `write_term`, including bignum rendering).
 - Budget: "don't be embarrassing" for a CLI result print -- well under
   a millisecond on any realistic result. Never in a hot loop (one
   print per `erl_call` invocation).

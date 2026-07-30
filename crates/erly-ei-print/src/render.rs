@@ -21,7 +21,7 @@ pub(crate) fn write_term<W: Write>(out: &mut W, term: &Term) -> fmt::Result {
     match term {
         Term::SmallInteger(n) => write!(out, "{n}"),
         Term::Integer(n) => write!(out, "{n}"),
-        Term::BigInt(b) => out.write_str(&big_to_str(b)),
+        Term::BigInt(b) => write_big(out, b),
         Term::Float(f) => write_float(out, f.value()),
         Term::Atom(a) => write_atom(out, a.as_str()),
         Term::Tuple(elems) => write_tuple(out, elems),
@@ -97,7 +97,7 @@ fn write_float<W: Write>(out: &mut W, d: f64) -> fmt::Result {
 /// (the value fits in 64 bits) it prints decimal with an optional
 /// leading `-`; otherwise it prints base-16 as `[-]16#HEX` with
 /// leading-zero suppression.
-fn big_to_str(b: &BigInt) -> String {
+fn write_big<W: Write>(out: &mut W, b: &BigInt) -> fmt::Result {
     let arity = b.digits.len();
     let no_digits = arity.div_ceil(2);
     let is_neg = matches!(b.sign, Sign::Negative);
@@ -110,20 +110,19 @@ fn big_to_str(b: &BigInt) -> String {
         }
         // `ei` prints "-" then the magnitude via `%llu`.
         if is_neg {
-            format!("-{val}")
+            write!(out, "-{val}")
         } else {
-            format!("{val}")
+            write!(out, "{val}")
         }
     } else {
         // Base-16, most-significant nibble first, leading zeros
         // suppressed (`ei`'s `printed` flag). `ei` walks 16-bit digits
         // high-to-low, four nibbles each; that is identical to walking
         // the base-256 bytes high-to-low, two nibbles each.
-        let mut s = String::with_capacity(arity * 2 + 4);
         if is_neg {
-            s.push('-');
+            out.write_char('-')?;
         }
-        s.push_str("16#");
+        out.write_str("16#")?;
         let mut printed = false;
         for &byte in b.digits.iter().rev() {
             for shift in [4u32, 0u32] {
@@ -134,18 +133,18 @@ fn big_to_str(b: &BigInt) -> String {
                     (b'A' + nibble - 10) as char
                 };
                 if printed {
-                    s.push(c);
+                    out.write_char(c)?;
                 } else if c != '0' {
-                    s.push(c);
+                    out.write_char(c)?;
                     printed = true;
                 }
             }
         }
         if !printed {
             // `ei`'s "very strange to encode zero like this" fallback.
-            s.push('0');
+            out.write_char('0')?;
         }
-        s
+        Ok(())
     }
 }
 
