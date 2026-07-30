@@ -1231,6 +1231,26 @@ fn which_children_badrpc_exit_preserves_reason() {
 }
 
 #[test]
+fn which_children_badrpc_moves_reason_from_owned_reply() {
+    let payload = vec![1, 2, 3, 4];
+    let payload_ptr = payload.as_ptr();
+    let reason = exit_tuple(Term::Binary(payload));
+
+    let err = parse_which_children_reply(badrpc(reason), WHICH_CHILDREN).unwrap_err();
+    let SupervisorError::BadRpc { reason, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    let Term::Tuple(fields) = reason.as_ref() else {
+        panic!("expected EXIT tuple");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary reason payload");
+    };
+
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
+#[test]
 fn count_children_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
     let err = parse_count_children_reply(reply, COUNT_CHILDREN).unwrap_err();

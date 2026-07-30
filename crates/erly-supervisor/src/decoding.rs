@@ -11,7 +11,7 @@
 //! not an error.
 
 use erly_etf::{Term, describe_term, term_to_u64};
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 use erly_symbols::{Atom, Pid};
 
 use crate::error::SupervisorError;
@@ -54,10 +54,10 @@ pub fn parse_which_children_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Vec<ChildInfo>, SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elements = match &mut term {
@@ -85,13 +85,13 @@ pub fn parse_which_children_reply(
 ///
 /// This query is available on OTP 28 and later.
 pub fn parse_which_child_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Option<ChildInfo>, SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -117,13 +117,13 @@ pub fn parse_which_child_reply(
 
 /// Parse `supervisor:check_childspecs/1,2`.
 pub fn parse_check_childspecs_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<ChildSpecValidation, SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -260,10 +260,10 @@ pub fn parse_count_children_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<ChildCounts, SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elements = match &mut term {
@@ -376,10 +376,10 @@ pub fn parse_get_childspec_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Option<Term>, SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     if matches!(
@@ -442,10 +442,10 @@ pub fn parse_start_child_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<StartChildResult, SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
 
@@ -571,10 +571,10 @@ pub fn parse_restart_child_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<RestartChildOk, SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
 
@@ -636,11 +636,14 @@ pub fn parse_restart_child_reply(
 /// OTP returns `ok | {error, not_found | simple_one_for_one}`.
 ///
 /// Reference: `lib/stdlib/src/supervisor.erl::terminate_child/2`.
-pub fn parse_terminate_child_reply(term: Term, call: &'static str) -> Result<(), SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_terminate_child_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<(), SupervisorError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -668,11 +671,11 @@ pub fn parse_terminate_child_reply(term: Term, call: &'static str) -> Result<(),
 /// simple_one_for_one}`.
 ///
 /// Reference: `lib/stdlib/src/supervisor.erl::delete_child/2`.
-pub fn parse_delete_child_reply(term: Term, call: &'static str) -> Result<(), SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_delete_child_reply(mut term: Term, call: &'static str) -> Result<(), SupervisorError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -698,11 +701,11 @@ pub fn parse_delete_child_reply(term: Term, call: &'static str) -> Result<(), Su
 ///
 /// OTP returns the atom `ok` after the supervisor and its process tree have
 /// stopped. RPC failures are lifted before reply-shape validation.
-pub fn parse_stop_reply(term: Term, call: &'static str) -> Result<(), SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_stop_reply(mut term: Term, call: &'static str) -> Result<(), SupervisorError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -723,13 +726,13 @@ pub fn parse_stop_reply(term: Term, call: &'static str) -> Result<(), Supervisor
 /// surfaces on this side as an RPC error, not as a decodeable reply.
 /// Any non-atom reply is therefore `UnexpectedReply`.
 pub fn parse_get_callback_module_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Atom, SupervisorError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SupervisorError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {

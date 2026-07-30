@@ -81,7 +81,8 @@
 //! **Errors**: [`SupervisorError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
 //! (the reply did not match the expected shape), and `DecodeX` variants
-//! for specific field mismatches.
+//! for specific field mismatches. `BadRpc` retains the peer's reason term
+//! verbatim.
 //!
 //! ## Related crates
 //!

@@ -386,6 +386,8 @@ pub enum SupervisorError {
 }
 ```
 
+`BadRpc` retains the peer's owned reason term verbatim.
+
 The blocking wrapping (`erly-supervisor-blocking::SupervisorClientError`) re-surfaces
 all six variants verbatim and adds four blocking-only variants (`Connect`,
 `Adapter`, `RpcTimeout`, `NodeDown`). `From<SupervisorError>` lets blocking
@@ -566,7 +568,7 @@ the `supervisor` codec.
 2. **`which_child/2` `BadRpc` payload is not pinned.** Calling a BIF
    absent on the peer raises `undef` server-side; OTP's `rpc:call/4`
    wraps that into `{badrpc, {'EXIT', {undef, _}}}`. The codec catches
-   the envelope via `erly_rpc::is_badrpc` in
+   the envelope via `erly_rpc::take_badrpc_reason` in
    `crates/erly-supervisor/src/decoding.rs` (each `parse_*_reply`
    short-circuits before pattern-matching the success shape) and
    surfaces it as `SupervisorError::BadRpc { call, reason }`. Nobody
