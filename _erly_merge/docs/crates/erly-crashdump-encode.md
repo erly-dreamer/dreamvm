@@ -206,6 +206,8 @@ same content the emulator would have written.
   the bar: linear in the snapshot size, one preallocated `String` grown
   in place. Process call histories, link lists, and port PID lists stream
   directly into that output without temporary joined collections.
+  Pid, port, process-state, and port-state formatting also writes
+  directly into the destination buffer.
 - No criterion bench earned at v0.1: the emit happens once, on the
   crash path, and is dominated by the disk write the caller does
   afterward.

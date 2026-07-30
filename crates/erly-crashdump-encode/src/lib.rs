@@ -202,8 +202,10 @@ fn encode_memory(out: &mut String, mem: &MemoryInfo) {
 /// `Internal State:` (423). The reader keys off the exact `Key: Value`
 /// text, so the spelling here must match OTP token-for-token.
 fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
-    let _ = writeln!(out, "=proc:{}", fmt_pid(&proc.pid));
-    let _ = writeln!(out, "State: {}", fmt_process_state(&proc.state));
+    out.push_str("=proc:");
+    write_pid(out, &proc.pid);
+    out.push('\n');
+    let _ = writeln!(out, "State: {}", process_state_text(&proc.state));
     if let Some(name) = &proc.registered_name {
         let _ = writeln!(out, "Name: {}", name.as_str());
     }
@@ -355,10 +357,16 @@ fn encode_link_list(out: &mut String, links: &[Pid], monitors: &[MonitorTarget])
 /// `Port controls <desc>: <driver>` (the driver-name line the reader
 /// keys off via the `Port controls ` prefix).
 fn encode_port(out: &mut String, port: &PortEntry<'_>) {
-    let _ = writeln!(out, "=port:{}", fmt_port(&port.port));
-    let _ = writeln!(out, "State: {}", fmt_port_state(&port.state));
+    out.push_str("=port:");
+    write_port(out, &port.port);
+    out.push('\n');
+    out.push_str("State: ");
+    write_port_state(out, &port.state);
+    out.push('\n');
     if let Some(pid) = &port.connected_pid {
-        let _ = writeln!(out, "Connected: {}", fmt_pid(pid));
+        out.push_str("Connected: ");
+        write_pid(out, pid);
+        out.push('\n');
     }
     if !port.links.is_empty() {
         out.push_str("Links: ");
@@ -422,15 +430,16 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>) {
 /// The reader stores ETS memory as `Words * 8`; we emit `Words:` by
 /// dividing back so the round-trip recovers `memory_bytes`.
 fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
-    let owner = table
-        .owner
-        .as_ref()
-        .map(fmt_pid)
+    out.push_str("=ets:");
+    if let Some(owner) = &table.owner {
+        write_pid(out, owner);
+    } else {
         // erl_db.c:5669 always prints the owner pid in the section tag;
         // a table with no recorded owner falls back to the canonical
         // local sentinel so the section still parses.
-        .unwrap_or_else(|| "<0.0.0>".to_string());
-    let _ = writeln!(out, "=ets:{owner}");
+        out.push_str("<0.0.0>");
+    }
+    out.push('\n');
     if let Some(id) = &table.table_id {
         let _ = writeln!(out, "Table: {id}");
     }
@@ -523,15 +532,11 @@ fn encode_schedulers(out: &mut String, dump: &CrashDump<'_>) {
             sched.run_queue_port_length
         );
         let _ = writeln!(out, "Run Queue Flags: {}", sched.run_queue_flags);
-        let _ = writeln!(
-            out,
-            "Current Process: {}",
-            sched
-                .current_process
-                .as_ref()
-                .map(fmt_pid)
-                .unwrap_or_default()
-        );
+        out.push_str("Current Process: ");
+        if let Some(pid) = &sched.current_process {
+            write_pid(out, pid);
+        }
+        out.push('\n');
         if let Some(state) = &sched.current_process_state {
             let _ = writeln!(out, "Current Process State: {state}");
         }
@@ -623,19 +628,19 @@ fn encode_atom_table_entry(out: &mut String, name: &str) {
 // Identity formatting -- OTP crashdump shapes, NOT erly Display.
 // ---------------------------------------------------------------------------
 
-/// Format a pid as OTP's crashdump shape `<0.id.serial>`.
+/// Write a pid in OTP's crashdump shape `<0.id.serial>`.
 ///
 /// The crashdump always prints node-id `0` for the local node; the
 /// reader's `parse_pid` discards the leading node-id field. The erly
 /// `Pid` Display prints the node *atom* (`<nonode@nohost.id.serial>`),
 /// which the reader would reject, so we format the OTP shape directly.
-fn fmt_pid(pid: &Pid) -> String {
-    format!("<0.{}.{}>", pid.id(), pid.serial())
+fn write_pid(out: &mut String, pid: &Pid) {
+    let _ = write!(out, "<0.{}.{}>", pid.id(), pid.serial());
 }
 
-/// Format a port as OTP's crashdump shape `#Port<0.id>`.
-fn fmt_port(port: &Port) -> String {
-    format!("#Port<0.{}>", port.id())
+/// Write a port in OTP's crashdump shape `#Port<0.id>`.
+fn write_port(out: &mut String, port: &Port) {
+    let _ = write!(out, "#Port<0.{}>", port.id());
 }
 
 /// Space-separated pid list, the shape the reader's port `Links:` /
@@ -647,10 +652,6 @@ fn write_pid_list_space(out: &mut String, pids: &[Pid]) {
         }
         write_pid(out, pid);
     }
-}
-
-fn write_pid(out: &mut String, pid: &Pid) {
-    let _ = write!(out, "<0.{}.{}>", pid.id(), pid.serial());
 }
 
 fn write_separator(out: &mut String, first: &mut bool, separator: &str) {
@@ -665,17 +666,17 @@ fn write_separator(out: &mut String, first: &mut bool, separator: &str) {
 ///
 /// `am_runnable` is written as `Scheduled` by the dumper
 /// (erl_process_dump.c::dump_process_state); the rest are 1:1.
-fn fmt_process_state(state: &ProcessState) -> String {
+fn process_state_text(state: &ProcessState) -> &str {
     match state {
-        ProcessState::Running => "Running".to_string(),
-        ProcessState::Scheduled => "Scheduled".to_string(),
-        ProcessState::Waiting => "Waiting".to_string(),
-        ProcessState::Suspended => "Suspended".to_string(),
-        ProcessState::Garbing => "Garbing".to_string(),
-        ProcessState::Exiting => "Exiting".to_string(),
-        ProcessState::NonExisting => "Non Existing".to_string(),
-        ProcessState::Undefined => "Undefined".to_string(),
-        ProcessState::Other(s) => s.clone(),
+        ProcessState::Running => "Running",
+        ProcessState::Scheduled => "Scheduled",
+        ProcessState::Waiting => "Waiting",
+        ProcessState::Suspended => "Suspended",
+        ProcessState::Garbing => "Garbing",
+        ProcessState::Exiting => "Exiting",
+        ProcessState::NonExisting => "Non Existing",
+        ProcessState::Undefined => "Undefined",
+        ProcessState::Other(state) => state,
     }
 }
 
@@ -683,20 +684,22 @@ fn fmt_process_state(state: &ProcessState) -> String {
 /// `dump_port_state` emits (io.c). When the source state carried a `raw`
 /// verbatim string (the no-flags `0x0` sentinel or unrecognised bits),
 /// emit it unchanged so the round-trip preserves it.
-fn fmt_port_state(state: &PortState) -> String {
+fn write_port_state(out: &mut String, state: &PortState) {
     if let Some(raw) = &state.raw {
-        return raw.clone();
+        out.push_str(raw);
+        return;
     }
     if state.flags.is_empty() {
         // No flags and no raw: the canonical no-flags sentinel.
-        return "0x0".to_string();
+        out.push_str("0x0");
+        return;
     }
-    state
-        .flags
-        .iter()
-        .map(|f| port_flag_token(*f))
-        .collect::<Vec<_>>()
-        .join("|")
+    for (index, flag) in state.flags.iter().copied().enumerate() {
+        if index != 0 {
+            out.push('|');
+        }
+        out.push_str(port_flag_token(flag));
+    }
 }
 
 /// The OTP token for one [`PortFlag`] (io.c `dump_port_state`).
