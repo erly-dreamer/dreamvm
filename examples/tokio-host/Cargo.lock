@@ -428,6 +428,7 @@ dependencies = [
  "erly-symbols",
  "erly-term-hash",
  "flate2",
+ "smallvec",
  "thiserror",
 ]
 
