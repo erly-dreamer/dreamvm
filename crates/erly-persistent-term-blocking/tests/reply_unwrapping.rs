@@ -119,6 +119,48 @@ fn put_ok_reply_returns_unit() {
         .expect("put");
 }
 
+/// `put_new` decodes the `ok` reply to `Ok(())`.
+#[test]
+fn put_new_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.put_new(atom_term("k"), Term::SmallInteger(1))
+        .expect("put_new");
+}
+
+/// `put_new` preserves existing-key `badarg` as `BadRpc`.
+#[test]
+fn put_new_badarg_reply_is_bad_rpc() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("badarg")]);
+    let reply = Term::Tuple(vec![atom_term("badrpc"), reason.clone()]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .put_new(atom_term("k"), Term::SmallInteger(2))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PersistentTermClientError::BadRpc {
+            call: "persistent_term:put_new/2",
+            reason: got,
+        } if *got == reason
+    ));
+}
+
+/// `put_new` rejects a malformed non-`ok` reply.
+#[test]
+fn put_new_malformed_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("error")]);
+    let err = live
+        .put_new(atom_term("k"), Term::SmallInteger(1))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PersistentTermClientError::UnexpectedReply {
+            call: "persistent_term:put_new/2",
+            ..
+        }
+    ));
+}
+
 /// `erase` of a present key decodes `true` to `Ok(true)`.
 #[test]
 fn erase_present_returns_true() {

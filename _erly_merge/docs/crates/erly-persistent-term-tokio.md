@@ -87,8 +87,7 @@ What this crate adds on top of the codec:
   `close`.
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
-- The six async methods that drive each BIF round trip through an
-  `AsyncAdapter`.
+- The async methods that drive each BIF round trip through an `AsyncAdapter`.
 - `PersistentTermTokioClientError` with nine variants: `Connect`, `Adapter`,
   `BadRpc`, `UnexpectedReply`, `MissingInfoKey`, `RpcTimeout`, `NodeDown`,
   `ZeroCreation`, `DriverGone`. Only `DriverGone` is async-only; the blocking
@@ -107,8 +106,6 @@ What this crate adds on top of the codec:
 - **Sans-io codec.** Encoders, decoders, typed shapes, and the codec error
   type all live in `erly-persistent-term`. Adding any of those here would
   re-introduce the conflation ADR 0017 split apart.
-- **`put_new/2`.** OTP-28.4+ only; the peer-OTP floor is 26+.
-  Same OTP-version blocker as `erly-supervisor`'s `which_child/2`.
 - **Wire-format hardening / DoS resistance.** This crate trusts its peer is
   cookie-authenticated. Adversarial-input handling is not a goal.
 - **Blocking runtime.** Handled by the sibling crate
@@ -125,9 +122,9 @@ What this crate adds on top of the codec:
 
 ## Definition of done for v0.1
 
-- All six methods (`get_all`, `get`, `get_with_default`, `info`, `put`,
-  `erase`) implemented and wiring encode -> `AsyncClient::run_rpc` -> decode
-  end-to-end.
+- All methods (`get_all`, `get`, `get_with_default`, `info`, `put`,
+  `put_new`, `erase`) implemented and wired from encode through
+  `AsyncClient::run_rpc` to decode.
 - `MockAsyncAdapter`-backed reply-unwrapping tests (`tests/reply_unwrapping.rs`)
   cover:
   - Happy path for each BIF.
@@ -144,7 +141,7 @@ What this crate adds on top of the codec:
   flattening for `UnexpectedReply` and `MissingInfoKey`; display assertions.
 - Lifecycle tests cover ordered reuse, decode-error recovery, and clean
   driver shutdown.
-- Real-OTP tests exercise all six BIF methods through the async adapter.
+- Real-OTP tests exercise all BIF methods through the async adapter.
 - Zero-creation tests prove invalid local identity is rejected before
   network I/O.
 - All five workspace gates green.

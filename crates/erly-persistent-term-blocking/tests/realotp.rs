@@ -132,6 +132,21 @@ fn persistent_term_live_against_real_otp() {
         "get after put should return the stored value"
     );
 
+    let put_new_key = Term::Atom(Atom::known("erly_pt_put_new_key"));
+    let put_new_value = Term::Integer(456);
+    live.put_new(put_new_key.clone(), put_new_value.clone())
+        .expect("put_new (new key)");
+    live.put_new(put_new_key.clone(), put_new_value)
+        .expect("put_new (same value)");
+    let err = live
+        .put_new(put_new_key.clone(), Term::Integer(789))
+        .expect_err("put_new (different existing value)");
+    assert!(
+        matches!(err, PersistentTermClientError::BadRpc { .. }),
+        "different existing value should surface badarg as BadRpc"
+    );
+    assert!(live.erase(put_new_key).expect("erase put_new key"));
+
     // -- erase(k) -> true (the key we just put), then false (now absent) --
     let removed = live.erase(mutate_key.clone()).expect("erase (present)");
     assert!(removed, "erase of the just-put key should return true");

@@ -9,6 +9,8 @@
 //!   from absent).
 //! - [`parse_info_reply`]: decodes `info/0` map reply into [`PersistentTermInfo`].
 //! - [`parse_put_reply`]: decodes `put/2` reply; expects the atom `ok`.
+//! - [`parse_put_new_reply`]: decodes `put_new/2` reply; expects `ok` and
+//!   preserves existing-key `badarg` exceptions as `BadRpc`.
 //! - [`parse_erase_reply`]: decodes `erase/1` reply; maps `true`/`false` to a
 //!   `bool`.
 //!
@@ -293,6 +295,28 @@ pub fn parse_info_reply(
 /// Reference: `erts/preloaded/src/persistent_term.erl::put/2` spec,
 /// lines 248-252.
 pub fn parse_put_reply(term: Term, call: &'static str) -> Result<(), PersistentTermError> {
+    parse_ok_reply(term, call)
+}
+
+// ---------------------------------------------------------------------------
+// put_new/2
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `persistent_term:put_new/2`.
+///
+/// OTP returns `ok` for a new key or an existing key with the same value. An
+/// existing key with a different value raises `badarg`; `rpc:call/4` wraps
+/// that exception as `{badrpc, Reason}`, which surfaces as `Err(BadRpc)`.
+/// Peers older than OTP 28.4 report `undef` through the same typed path.
+///
+/// Reference: `erts/preloaded/src/persistent_term.erl::put_new/2` spec,
+/// lines 254-269; implementation in
+/// `erts/emulator/beam/erl_bif_persistent.c::put_common`.
+pub fn parse_put_new_reply(term: Term, call: &'static str) -> Result<(), PersistentTermError> {
+    parse_ok_reply(term, call)
+}
+
+fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), PersistentTermError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(PersistentTermError::BadRpc {
             call,

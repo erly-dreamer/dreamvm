@@ -6,9 +6,9 @@ use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_persistent_term::{
     PersistentTermInfo, encode_erase_call, encode_get_all_call, encode_get_call,
-    encode_get_default_call, encode_info_call, encode_put_call, parse_erase_reply,
-    parse_get_all_reply, parse_get_default_reply, parse_get_reply, parse_info_reply,
-    parse_put_reply,
+    encode_get_default_call, encode_info_call, encode_put_call, encode_put_new_call,
+    parse_erase_reply, parse_get_all_reply, parse_get_default_reply, parse_get_reply,
+    parse_info_reply, parse_put_new_reply, parse_put_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
@@ -19,7 +19,7 @@ use crate::error::PersistentTermTokioClientError;
 /// An async connection to a remote BEAM node for `persistent_term` state.
 ///
 /// Wraps the query BIFs (`persistent_term:get/0`, `get/1`, `get/2`,
-/// `info/0`) and the mutation BIFs (`put/2`, `erase/1`) via the BEAM
+/// `info/0`) and the mutation BIFs (`put/2`, `put_new/2`, `erase/1`) via the BEAM
 /// distribution protocol.
 ///
 /// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
@@ -189,6 +189,24 @@ impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
     pub async fn put(&self, key: Term, value: Term) -> Result<(), PersistentTermTokioClientError> {
         let reply = self.0.run_rpc(encode_put_call(key, value)).await?;
         parse_put_reply(reply, "persistent_term:put/2").map_err(Into::into)
+    }
+
+    // ----- put_new/2 -----
+
+    /// Call `persistent_term:put_new/2`.
+    ///
+    /// Stores `value` only when `key` is absent. A new key or the same
+    /// existing value returns `Ok(())`; a different existing value raises
+    /// `badarg` and surfaces as [`PersistentTermTokioClientError::BadRpc`].
+    ///
+    /// Requires an OTP 28.4+ peer. Older peers surface `undef` as `BadRpc`.
+    pub async fn put_new(
+        &self,
+        key: Term,
+        value: Term,
+    ) -> Result<(), PersistentTermTokioClientError> {
+        let reply = self.0.run_rpc(encode_put_new_call(key, value)).await?;
+        parse_put_new_reply(reply, "persistent_term:put_new/2").map_err(Into::into)
     }
 
     // ----- erase/1 -----

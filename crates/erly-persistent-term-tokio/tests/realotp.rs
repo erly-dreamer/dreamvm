@@ -86,6 +86,24 @@ async fn persistent_term_tokio_methods_round_trip_against_real_otp() {
         client.get(key.clone()).await.expect("get present"),
         Some(value)
     );
+
+    let put_new_key = atom("erly_pt_tokio_put_new_key");
+    let put_new_value = Term::Integer(5678);
+    client
+        .put_new(put_new_key.clone(), put_new_value.clone())
+        .await
+        .expect("put_new new key");
+    client
+        .put_new(put_new_key.clone(), put_new_value)
+        .await
+        .expect("put_new same value");
+    let err = client
+        .put_new(put_new_key.clone(), Term::Integer(8765))
+        .await
+        .expect_err("put_new different existing value");
+    assert!(matches!(err, PersistentTermTokioClientError::BadRpc { .. }));
+    assert!(client.erase(put_new_key).await.expect("erase put_new key"));
+
     assert!(client.erase(key.clone()).await.expect("erase present"));
     assert!(!client.erase(key).await.expect("erase absent"));
 

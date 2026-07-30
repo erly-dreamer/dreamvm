@@ -8,8 +8,9 @@ use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_persistent_term::{
     encode_erase_call, encode_get_all_call, encode_get_call, encode_get_default_call,
-    encode_info_call, encode_put_call, parse_erase_reply, parse_get_all_reply,
-    parse_get_default_reply, parse_get_reply, parse_info_reply, parse_put_reply,
+    encode_info_call, encode_put_call, encode_put_new_call, parse_erase_reply, parse_get_all_reply,
+    parse_get_default_reply, parse_get_reply, parse_info_reply, parse_put_new_reply,
+    parse_put_reply,
 };
 use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
@@ -22,7 +23,7 @@ pub(crate) use erly_persistent_term::PersistentTermInfo;
 /// A live connection to a remote BEAM node for `persistent_term` state.
 ///
 /// Wraps the query BIFs (`persistent_term:get/0`, `get/1`, `get/2`,
-/// `info/0`) and the mutation BIFs (`put/2`, `erase/1`) via the BEAM
+/// `info/0`) and the mutation BIFs (`put/2`, `put_new/2`, `erase/1`) via the BEAM
 /// distribution protocol.
 ///
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
@@ -171,6 +172,20 @@ impl<A: Adapter> PersistentTermClient<A> {
     pub fn put(&mut self, key: Term, value: Term) -> Result<(), PersistentTermClientError> {
         let reply = self.0.run_rpc(encode_put_call(key, value))?;
         parse_put_reply(reply, "persistent_term:put/2").map_err(Into::into)
+    }
+
+    // ----- put_new/2 -----
+
+    /// Call `persistent_term:put_new/2`.
+    ///
+    /// Stores `value` only when `key` is absent. A new key or the same
+    /// existing value returns `Ok(())`; a different existing value raises
+    /// `badarg` and surfaces as [`PersistentTermClientError::BadRpc`].
+    ///
+    /// Requires an OTP 28.4+ peer. Older peers surface `undef` as `BadRpc`.
+    pub fn put_new(&mut self, key: Term, value: Term) -> Result<(), PersistentTermClientError> {
+        let reply = self.0.run_rpc(encode_put_new_call(key, value))?;
+        parse_put_new_reply(reply, "persistent_term:put_new/2").map_err(Into::into)
     }
 
     // ----- erase/1 -----

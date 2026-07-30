@@ -26,7 +26,7 @@
 //! OTP's `persistent_term` module is a process-local store for terms
 //! that change rarely and are read from many processes. A
 //! `put(Key, Value)` stores a term; `get(Key)` reads it back without
-//! copying. The six BIFs this codec covers:
+//! copying. The BIFs this codec covers:
 //!
 //! - `get/0` returns the entire dictionary as a list of `{Key, Value}`
 //!   2-tuples.
@@ -37,6 +37,8 @@
 //! - `info/0` returns `#{count, memory}` statistics as a typed
 //!   [`PersistentTermInfo`].
 //! - `put/2` stores a value under a key; returns `ok`.
+//! - `put_new/2` stores only when absent; returns `ok` for a new key or the
+//!   same existing value and raises `badarg` for a different existing value.
 //! - `erase/1` removes the term under a key; returns `true` if a term
 //!   was present, `false` otherwise.
 //!
@@ -50,12 +52,12 @@
 //! **Encoding** (build call terms):
 //! - [`encode_get_all_call`], [`encode_get_call`],
 //!   [`encode_get_default_call`], [`encode_info_call`],
-//!   [`encode_put_call`], [`encode_erase_call`].
+//!   [`encode_put_call`], [`encode_put_new_call`], [`encode_erase_call`].
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_get_all_reply`], [`parse_get_reply`],
 //!   [`parse_get_default_reply`], [`parse_info_reply`],
-//!   [`parse_put_reply`], [`parse_erase_reply`].
+//!   [`parse_put_reply`], [`parse_put_new_reply`], [`parse_erase_reply`].
 //!
 //! **Types**: [`PersistentTermInfo`] (the `info/0` reply struct).
 //!
@@ -75,8 +77,8 @@
 //! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
 //! connection management, no threads, no logging. The codec covers the
 //! query BIFs (`get/0`, `get/1`, `get/2`, `info/0`) and the mutation
-//! BIFs (`put/2`, `erase/1`). `put_new/2` is out of domain until the
-//! peer-OTP floor reaches 28.4+.
+//! BIFs (`put/2`, `put_new/2`, `erase/1`). `put_new/2` requires an OTP
+//! 28.4+ peer; older peers return their normal `undef` RPC error.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -88,11 +90,11 @@ mod types;
 
 pub use decoding::{
     parse_erase_reply, parse_get_all_reply, parse_get_default_reply, parse_get_reply,
-    parse_info_reply, parse_put_reply,
+    parse_info_reply, parse_put_new_reply, parse_put_reply,
 };
 pub use encoding::{
     RpcEnvelope, encode_erase_call, encode_get_all_call, encode_get_call, encode_get_default_call,
-    encode_info_call, encode_put_call,
+    encode_info_call, encode_put_call, encode_put_new_call,
 };
 pub use error::PersistentTermError;
 pub use types::PersistentTermInfo;

@@ -7,6 +7,7 @@
 //! - [`encode_get_default_call`] -- `persistent_term:get/2`
 //! - [`encode_info_call`] -- `persistent_term:info/0`
 //! - [`encode_put_call`] -- `persistent_term:put/2`
+//! - [`encode_put_new_call`] -- `persistent_term:put_new/2`
 //! - [`encode_erase_call`] -- `persistent_term:erase/1`
 //!
 //! All BIFs are implemented as NIFs in the BEAM runtime
@@ -19,6 +20,7 @@
 //! - `get/2` spec: lines 211-216 (returns Default when key absent)
 //! - `info/0` spec: lines 229-234 (returns `#{count, memory}` map)
 //! - `put/2` spec: lines 248-252 (returns `'ok'`)
+//! - `put_new/2` spec: lines 254-269 (returns `'ok'` or raises `badarg`)
 //! - `erase/1` spec: lines 160-164 (returns `boolean()`)
 
 use erly_etf::Term;
@@ -118,6 +120,27 @@ pub fn encode_put_call(key: Term, value: Term) -> RpcEnvelope {
         function: Atom::known("put"),
         args: list2(key, value),
         label: "persistent_term:put/2",
+    }
+}
+
+/// Encode a `persistent_term:put_new/2` envelope.
+///
+/// Stores `value` under `key` only when the key is absent. OTP returns `ok`
+/// for a new key and for an existing key with the same value. An existing key
+/// with a different value raises `badarg`, which `rpc:call/4` wraps in a
+/// `{badrpc, Reason}` envelope.
+///
+/// This BIF is available on OTP 28.4 and later.
+///
+/// Reference: `erts/preloaded/src/persistent_term.erl::put_new/2` spec,
+/// lines 254-269; implementation in
+/// `erts/emulator/beam/erl_bif_persistent.c::put_common`.
+pub fn encode_put_new_call(key: Term, value: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("persistent_term"),
+        function: Atom::known("put_new"),
+        args: list2(key, value),
+        label: "persistent_term:put_new/2",
     }
 }
 

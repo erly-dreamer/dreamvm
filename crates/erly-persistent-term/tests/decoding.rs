@@ -18,7 +18,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{atom_term, proper_list};
 use erly_persistent_term::{
     PersistentTermError, PersistentTermInfo, parse_erase_reply, parse_get_all_reply,
-    parse_get_default_reply, parse_get_reply, parse_info_reply, parse_put_reply,
+    parse_get_default_reply, parse_get_reply, parse_info_reply, parse_put_new_reply,
+    parse_put_reply,
 };
 
 const GET_ALL: &str = "persistent_term:get/0";
@@ -517,6 +518,57 @@ fn put_badrpc_system_limit_surfaces_bad_rpc() {
     };
     assert_eq!(call, PUT);
     assert_eq!(*got, reason);
+}
+
+// ===========================================================================
+// put_new/2
+// ===========================================================================
+
+const PUT_NEW: &str = "persistent_term:put_new/2";
+
+#[test]
+fn put_new_ok_reply_returns_unit() {
+    parse_put_new_reply(atom_term("ok"), PUT_NEW).expect("put_new/2 ok");
+}
+
+#[test]
+fn put_new_existing_different_value_badarg_surfaces_bad_rpc() {
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("badarg"), Term::Nil]),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("badrpc"), reason.clone()]);
+    let err = parse_put_new_reply(reply, PUT_NEW).unwrap_err();
+    assert!(matches!(
+        err,
+        PersistentTermError::BadRpc {
+            call: PUT_NEW,
+            reason: got,
+        } if *got == reason
+    ));
+}
+
+#[test]
+fn put_new_undef_on_older_peer_surfaces_bad_rpc() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("undef")]);
+    let reply = Term::Tuple(vec![atom_term("badrpc"), reason.clone()]);
+    let err = parse_put_new_reply(reply, PUT_NEW).unwrap_err();
+    assert!(matches!(
+        err,
+        PersistentTermError::BadRpc {
+            call: PUT_NEW,
+            reason: got,
+        } if *got == reason
+    ));
+}
+
+#[test]
+fn put_new_malformed_reply_is_unexpected_reply() {
+    let err = parse_put_new_reply(atom_term("error"), PUT_NEW).unwrap_err();
+    assert!(matches!(
+        err,
+        PersistentTermError::UnexpectedReply { call: PUT_NEW, .. }
+    ));
 }
 
 // ===========================================================================

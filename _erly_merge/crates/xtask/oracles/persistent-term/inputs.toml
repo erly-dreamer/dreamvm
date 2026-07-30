@@ -10,7 +10,7 @@
 #   setup_ops    -- ';'-separated 'put:KEY:VALUE' ops applied before the call;
 #                   VALUE is an integer if parseable as one, otherwise an atom.
 #                   Empty string "" means no setup.
-#   bif          -- one of: get_all | get | get_default | info | put | erase
+#   bif          -- get_all | get | get_default | info | put | put_new | erase
 #   call_args    -- for get / erase: KEY atom string
 #                   for get_default / put: KEY|VALUE (split on '|')
 #                   for get_all / info: ignored placeholder "-"
@@ -105,6 +105,28 @@ call_args   = "new_key|atom_value"
 description = "put/2 overwrite existing key returns ok"
 setup_ops   = "put:existing:old_value"
 bif         = "put"
+call_args   = "existing|new_value"
+
+# ---------------------------------------------------------------------------
+# put_new/2 scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "put_new/2 new key returns ok"
+setup_ops   = ""
+bif         = "put_new"
+call_args   = "new_key|atom_value"
+
+[[input]]
+description = "put_new/2 same existing value returns ok"
+setup_ops   = "put:existing:same_value"
+bif         = "put_new"
+call_args   = "existing|same_value"
+
+[[input]]
+description = "put_new/2 different existing value raises badarg"
+setup_ops   = "put:existing:old_value"
+bif         = "put_new"
 call_args   = "existing|new_value"
 
 # ---------------------------------------------------------------------------

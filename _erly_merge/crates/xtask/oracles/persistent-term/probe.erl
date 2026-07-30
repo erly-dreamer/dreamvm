@@ -26,7 +26,7 @@
 %%
 %%   setup_ops: ';'-separated 'put:KEY:VALUE' ops; KEY = atom, VALUE = integer
 %%              or atom. Empty string = no setup.
-%%   bif: one of get_all | get | get_default | info | put | erase
+%%   bif: one of get_all | get | get_default | info | put | put_new | erase
 %%   call_args: for get / erase: KEY atom string
 %%              for get_default / put: KEY|VALUE (split on '|'); VALUE is an
 %%                integer if parseable, otherwise an atom
@@ -143,6 +143,11 @@ invoke_bif(PeerNode, "put", CallArgs) ->
     Key = list_to_atom(KeyStr),
     Val = parse_value(ValStr),
     rpc:call(PeerNode, persistent_term, put, [Key, Val]);
+invoke_bif(PeerNode, "put_new", CallArgs) ->
+    [KeyStr, ValStr] = string:split(CallArgs, "|", all),
+    Key = list_to_atom(KeyStr),
+    Val = parse_value(ValStr),
+    rpc:call(PeerNode, persistent_term, put_new, [Key, Val]);
 invoke_bif(PeerNode, "erase", KeyStr) ->
     Key = list_to_atom(KeyStr),
     rpc:call(PeerNode, persistent_term, erase, [Key]).

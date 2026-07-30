@@ -12,7 +12,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock::atom_term;
 use erly_persistent_term::{
     RpcEnvelope, encode_erase_call, encode_get_all_call, encode_get_call, encode_get_default_call,
-    encode_info_call, encode_put_call,
+    encode_info_call, encode_put_call, encode_put_new_call,
 };
 
 fn extract_list_elements(t: &Term) -> &[Term] {
@@ -186,6 +186,26 @@ fn put_label() {
 }
 
 // ---------------------------------------------------------------------------
+// put_new/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn put_new_module_function_args_and_label() {
+    let key = Term::Tuple(vec![atom_term("my_app"), atom_term("cfg")]);
+    let value = Term::List {
+        elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+        tail: Box::new(Term::Nil),
+    };
+    let env = encode_put_new_call(key.clone(), value.clone());
+    let elems = extract_list_elements(&env.args);
+
+    assert_eq!(env.module.as_str(), "persistent_term");
+    assert_eq!(env.function.as_str(), "put_new");
+    assert_eq!(env.label, "persistent_term:put_new/2");
+    assert_eq!(elems, [key, value]);
+}
+
+// ---------------------------------------------------------------------------
 // erase/1
 // ---------------------------------------------------------------------------
 
@@ -218,17 +238,18 @@ fn erase_label() {
 }
 
 // ---------------------------------------------------------------------------
-// All six encoders produce distinct labels
+// All encoders produce distinct labels
 // ---------------------------------------------------------------------------
 
 #[test]
-fn six_encoders_produce_distinct_labels() {
+fn encoders_produce_distinct_labels() {
     let labels = [
         encode_get_all_call().label,
         encode_get_call(atom_term("k")).label,
         encode_get_default_call(atom_term("k"), atom_term("d")).label,
         encode_info_call().label,
         encode_put_call(atom_term("k"), atom_term("v")).label,
+        encode_put_new_call(atom_term("k"), atom_term("v")).label,
         encode_erase_call(atom_term("k")).label,
     ];
     for i in 0..labels.len() {

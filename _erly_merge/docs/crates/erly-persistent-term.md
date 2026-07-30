@@ -9,8 +9,7 @@ supported peer range; `get/2` since OTP 21.3)
 
 ## What this crate is
 
-The sans-io codec for the OTP `persistent_term` module -- both the query
-surface and the two mutation BIFs:
+The sans-io codec for the OTP `persistent_term` query and mutation surface:
 
 - `persistent_term:get/0` -- returns the entire persistent term dictionary
   as a list of `{Key, Value}` 2-tuples.
@@ -21,6 +20,9 @@ surface and the two mutation BIFs:
   caller-supplied default; never raises.
 - `persistent_term:info/0` -- returns `#{count, memory}` statistics.
 - `persistent_term:put/2` -- stores a value under a key; returns `ok`.
+- `persistent_term:put_new/2` -- stores only when absent; returns `ok` for a
+  new key or the same existing value and raises `badarg` for a different
+  existing value. Requires OTP 28.4+.
 - `persistent_term:erase/1` -- removes the term under a key; returns `true`
   if a term was present, `false` otherwise. Never raises for an absent key.
 
@@ -33,7 +35,7 @@ owns a `erly-erldist-blocking` adapter, calls these encoders, drives the RPC
 round trip, and feeds the reply through these decoders. Tool builders that
 want a synchronous client use that crate.
 
-All six BIFs are implemented as NIFs in the BEAM runtime
+These BIFs are implemented as NIFs in the BEAM runtime
 (`erts/preloaded/src/persistent_term.erl`); they are called via `rpc:call/4`
 like any other remote function call.
 
@@ -47,6 +49,8 @@ References:
   - `get/2` spec: lines 211-216 (returns Default when key absent)
   - `info/0` spec: lines 229-234 (returns `#{count, memory}` map)
   - `put/2` spec: lines 248-252 (returns `'ok'`)
+  - `put_new/2` docs and spec: lines 254-269; implementation in
+    `erts/emulator/beam/erl_bif_persistent.c::put_common`
   - `erase/1` spec: lines 160-164 (returns `boolean()`)
   - `key() :: term()` type alias: line 145
   - `value() :: term()` type alias: line 147
@@ -62,6 +66,7 @@ pub fn encode_get_call(key: Term) -> RpcEnvelope;
 pub fn encode_get_default_call(key: Term, default: Term) -> RpcEnvelope;
 pub fn encode_info_call() -> RpcEnvelope;
 pub fn encode_put_call(key: Term, value: Term) -> RpcEnvelope;
+pub fn encode_put_new_call(key: Term, value: Term) -> RpcEnvelope;
 pub fn encode_erase_call(key: Term) -> RpcEnvelope;
 
 pub struct RpcEnvelope {
@@ -95,6 +100,10 @@ pub fn parse_info_reply(
 ) -> Result<PersistentTermInfo, PersistentTermError>;
 
 pub fn parse_put_reply(
+    term: Term, call: &'static str,
+) -> Result<(), PersistentTermError>;
+
+pub fn parse_put_new_reply(
     term: Term, call: &'static str,
 ) -> Result<(), PersistentTermError>;
 
@@ -157,6 +166,14 @@ surface as `MissingInfoKey`.
 `Err(BadRpc)`; any other term surfaces as `UnexpectedReply`. Both Key and
 Value are arbitrary `term()`; the codec passes them through untouched.
 
+### `put_new/2` reply shape
+
+`persistent_term:put_new/2` returns `ok` when the key is absent and when the
+same value is already stored. An existing key with a different value raises
+`badarg`; the decoder preserves the resulting `{badrpc, Reason}` as
+`BadRpc`. The function was introduced in OTP 28.4. Calls to older supported
+peers return their normal `undef` RPC error through the same typed path.
+
 ### `erase/1` reply shape
 
 `persistent_term:erase/1` returns `true` when a term was associated with the
@@ -212,10 +229,6 @@ cannot fail.
   `RpcTimeout`, `NodeDown`, `ZeroCreation`) live in
   `erly-persistent-term-blocking`. ADR 0017 (broadened by ADR 0029) split
   that surface out so the sans-io property is preserved by construction.
-- **`put_new/2`.** OTP-28.4+ only; the peer-OTP floor is 26+.
-  Same OTP-version blocker shape as `erly-supervisor`'s
-  `which_child/2` deferral. Earns its place when the peer floor
-  moves to 28.4+.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation rule. Sans-io
   foundation tier; no runtime, no log calls.
 
@@ -234,10 +247,10 @@ then `get`.)
 
 ## Definition of done for v0.1
 
-- All six encoders return correctly-shaped `RpcEnvelope`s per the OTP
+- All encoders return correctly-shaped `RpcEnvelope`s per the OTP
   source citations above.
-- All six decoders implemented: `get_all`, `get` (with badarg EXIT
-  mapping), `get_default`, `info`, `put` (`ok` -> `()`), `erase`
+- All decoders implemented: `get_all`, `get` (with badarg EXIT mapping),
+  `get_default`, `info`, `put` and `put_new` (`ok` -> `()`), and `erase`
   (`true`/`false` -> `bool`).
 - Encoder unit tests pin the module / function / args shape
   (`tests/encoding.rs`).
@@ -247,15 +260,14 @@ then `get`.)
   undef surfaces as `BadRpc`); `get/2` (unconditional return apart from
   the badrpc envelope); `info/0` (happy path, missing count, missing
   memory, unknown key tolerated, non-map reply, nil reply); `put/2` (`ok`,
-  non-ok atom, non-atom, badrpc); `erase/1` (`true`, `false`, non-bool
+  non-ok atom, non-atom, badrpc); `put_new/2` (`ok`, existing-key badarg,
+  older-peer undef, malformed reply); `erase/1` (`true`, `false`, non-bool
   atom, non-atom, badrpc).
 - Differential oracle (ADR 0008 + ADR 0017): committed at
   `tests/fixtures/persistent_term_oracle.toml`, regenerated by
-  `cargo xtask gen-persistent-term-oracle`. Pins 14 wire-shape
-  scenarios (get/0 empty/one/multi/tuple-value, get/1 present-atom/
-  present-int/absent, get/2 present/absent, info/0, put/2 new/overwrite,
-  erase/1 present/absent) against the mise-pinned OTP 29. The `-blocking`
-  crate inherits per ADR 0016.
+  `cargo xtask gen-persistent-term-oracle`. Pins query, put, put-new, and
+  erase reply shapes against the mise-pinned OTP 29, including all three
+  `put_new/2` outcomes. The `-blocking` crate inherits per ADR 0016.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`; same-layer DAG
   over `erly-rpc` per ADR 0009.
 - All five workspace gates green.

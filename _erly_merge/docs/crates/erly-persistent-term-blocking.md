@@ -36,8 +36,9 @@ codec, layer 4); this crate owns the connection-driving wrapper:
   the Node's `ProcessRegistry`, wires this client to the Node-owned
   adapter, and returns `(PersistentTermClient, Pid)` so the caller
   can `recv` on the mailbox. See *Identity sources* below.
-- Six typed methods, one per BIF (`get_all`, `get`, `get_with_default`,
-  `info`, `put`, `erase`), each of which encodes its arguments via the
+- Typed methods for every codec operation (`get_all`, `get`,
+  `get_with_default`, `info`, `put`, `put_new`, `erase`), each of which
+  encodes its arguments via the
   sans-io sibling's encoder, drives the RPC round trip, and decodes the
   reply via the sibling's decoder.
 - `PersistentTermClientError` -- the blocking error type, with eight variants
@@ -124,8 +125,6 @@ What this crate adds on top of the codec:
 - **Sans-io codec.** Encoders, decoders, typed shapes, and the codec error
   type all live in `erly-persistent-term`. Adding any of those here would
   re-introduce the conflation ADR 0017 split apart.
-- **`put_new/2`.** OTP-28.4+ only; the peer-OTP floor is 26+.
-  Same OTP-version blocker as `erly-supervisor`'s `which_child/2`.
 - **Wire-format hardening / DoS resistance.** Per the trust model: this crate
   trusts its peer is cookie-authenticated. Adversarial-input handling is not
   a goal.
@@ -139,10 +138,10 @@ Status: ready per ADR 0028 / ADR 0029.
 
 ## Definition of done for v0.1
 
-- All six methods (`get_all`, `get`, `get_with_default`, `info`, `put`,
-  `erase`) work end-to-end against a real OTP node (realotp integration
-  test). The realotp test exercises the mutation round trip
-  (`put` -> `get` -> `erase` returns `true` then `false`).
+- All methods (`get_all`, `get`, `get_with_default`, `info`, `put`,
+  `put_new`, `erase`) work end-to-end against a real OTP node. The realotp
+  test exercises the mutation round trip and the new, same-value, and
+  conflicting-value `put_new` paths.
 - Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
   envelopes on drop, connection remains usable after a decoder error,
   `MockAdapter::dropping_after_send` surfaces as `NodeDown`.
@@ -177,7 +176,7 @@ loop (this crate) -- is microseconds. Benchmarks not earned
   the codec in `erly-persistent-term::tests::decoding`; this crate covers
   the live-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`, skips gracefully when
-  the OTP toolchain is absent): runs the six BIFs end-to-end against an ephemeral `erl` node from
+  the OTP toolchain is absent): runs the BIFs end-to-end against an ephemeral `erl` node from
   `erly-otp-harness::OtpFixture`. The realotp test uses a freshly-started
   peer with no pre-populated persistent terms. Assertions: `info()` returns
   count >= 0 and memory > 0; `get_all()` returns a Vec; `get_with_default`
@@ -213,7 +212,7 @@ Matches the rest of the live-node live family.
   `Codec(PersistentTermError)` wrapper. `From<PersistentTermError>` flattens
   at the boundary so call sites use `?` naturally.
 - **realotp test exercises both absent-key and present-value paths.** The
-  mutation BIFs (`put/2`, `erase/1`) let the realotp test round-trip a
+  mutation BIFs (`put/2`, `put_new/2`, `erase/1`) let the realotp test round-trip a
   known key/value pair: `put(k, v)` -> `get(k)` returns `Some(v)`, then
   `erase(k)` returns `true` (present) and `false` (now-absent). Combined
   with the absent-key `get/1` -> `None` and `get/2` -> default paths,
@@ -243,7 +242,7 @@ Foundation primitives this live crate composes with:
   sender suspension when the dist port is busy.
 - **Cleanup (note).** The query BIFs (`get_all`, `get`, `get_with_default`,
   `info`) install no peer-side state, so `erly-anchor` is not needed for
-  read-only callers. The mutation BIFs (`put/2`, `erase/1`) do install
+  read-only callers. The mutation BIFs (`put/2`, `put_new/2`, `erase/1`) do install
   peer-side state (a persistent-term entry that survives the RPC round
   trip). Callers that leave an installed entry behind on disconnect should
   pair the mutation with `erly-anchor`'s linked-anchor pattern so the

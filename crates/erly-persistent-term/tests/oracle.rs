@@ -29,8 +29,8 @@ use std::collections::HashMap;
 
 use erly_etf::{Term, decode_with_prefix};
 use erly_persistent_term::{
-    parse_erase_reply, parse_get_all_reply, parse_get_default_reply, parse_get_reply,
-    parse_info_reply, parse_put_reply,
+    PersistentTermError, parse_erase_reply, parse_get_all_reply, parse_get_default_reply,
+    parse_get_reply, parse_info_reply, parse_put_new_reply, parse_put_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/persistent_term_oracle.toml");
@@ -175,6 +175,13 @@ fn persistent_term_decoders_match_otp() {
             ),
             "info" => assert_info(entry, reply, &ops),
             "put" => assert_put(entry, reply),
+            "put_new" => assert_put_new(
+                entry,
+                reply,
+                key_str,
+                default_str.expect("put_new must have KEY|VALUE call_args"),
+                &map,
+            ),
             "erase" => assert_erase(entry, reply, key_str, &map),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
@@ -321,6 +328,26 @@ fn assert_info(entry: &Entry, reply: Term, ops: &[(Term, Term)]) {
 fn assert_put(entry: &Entry, reply: Term) {
     parse_put_reply(reply, "persistent_term:put/2")
         .unwrap_or_else(|e| panic!("{}: parse_put_reply failed: {e:?}", entry.description));
+}
+
+fn assert_put_new(
+    entry: &Entry,
+    reply: Term,
+    key_str: &str,
+    value_str: &str,
+    map: &HashMap<String, Term>,
+) {
+    let result = parse_put_new_reply(reply, "persistent_term:put_new/2");
+    let requested = parse_value_str(value_str);
+    match map.get(key_str) {
+        Some(existing) if existing != &requested => assert!(
+            matches!(result, Err(PersistentTermError::BadRpc { .. })),
+            "{}: different existing value must raise badarg, got {result:?}",
+            entry.description
+        ),
+        _ => result
+            .unwrap_or_else(|e| panic!("{}: parse_put_new_reply failed: {e:?}", entry.description)),
+    }
 }
 
 /// `erase/1` returns `true` when the key was present (put in setup_ops),

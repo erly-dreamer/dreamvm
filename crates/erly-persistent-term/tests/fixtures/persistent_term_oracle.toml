@@ -48,7 +48,7 @@ description = "get/0 multiple entries"
 setup_ops = "put:k1:1;put:k2:2;put:k3:3"
 bif = "get_all"
 call_args = "-"
-reply_hex = "836c00000003680277026b336103680277026b326102680277026b3161016a"
+reply_hex = "836c00000003680277026b326102680277026b336103680277026b3161016a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160
@@ -139,6 +139,36 @@ setup_ops = "put:existing:old_value"
 bif = "put"
 call_args = "existing|new_value"
 reply_hex = "8377026f6b"
+baseline_count = 0
+baseline_info_count = 0
+baseline_info_memory = 160
+
+[[entry]]
+description = "put_new/2 new key returns ok"
+setup_ops = ""
+bif = "put_new"
+call_args = "new_key|atom_value"
+reply_hex = "8377026f6b"
+baseline_count = 0
+baseline_info_count = 0
+baseline_info_memory = 160
+
+[[entry]]
+description = "put_new/2 same existing value returns ok"
+setup_ops = "put:existing:same_value"
+bif = "put_new"
+call_args = "existing|same_value"
+reply_hex = "8377026f6b"
+baseline_count = 0
+baseline_info_count = 0
+baseline_info_memory = 160
+
+[[entry]]
+description = "put_new/2 different existing value raises badarg"
+setup_ops = "put:existing:old_value"
+bif = "put_new"
+call_args = "existing|new_value"
+reply_hex = "83680277066261647270636802770445584954680277066261646172676c000000016804770f70657273697374656e745f7465726d77077075745f6e65776c0000000277086578697374696e6777096e65775f76616c75656a6c000000016802770a6572726f725f696e666f740000000177066d6f64756c65770f65726c5f657274735f6572726f72736a6a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160
