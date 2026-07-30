@@ -12,7 +12,7 @@ pub mod probe;
 pub mod tls_client;
 
 use std::ffi::OsString;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,20 +25,20 @@ use dreamvm_test_toolchain::OtpInstallation;
 
 /// Run a child with captured output and a wall-clock budget.
 ///
-/// Stdout and stderr are drained on dedicated threads so a chatty child cannot
+/// Stdout and stderr are redirected to anonymous files so a chatty child cannot
 /// block on a full pipe. The calling thread retains the [`Child`] handle,
-/// allowing it to kill and reap the process before returning on timeout. This
-/// is deliberately different from moving `Child` into a `wait_with_output`
-/// thread: once moved, a timed-out caller has no way to stop that process.
+/// allowing it to kill and reap the process before returning on timeout.
 pub fn run_command_with_input(
     mut command: Command,
     input: &[u8],
     budget: Duration,
 ) -> Option<String> {
+    let mut stdout = tempfile::tempfile().ok()?;
+    let mut stderr = tempfile::tempfile().ok()?;
     command
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(stdout.try_clone().ok()?))
+        .stderr(Stdio::from(stderr.try_clone().ok()?));
     let mut child = command.spawn().ok()?;
 
     if let Some(mut stdin) = child.stdin.take()
@@ -48,19 +48,6 @@ pub fn run_command_with_input(
         let _ = child.wait();
         return None;
     }
-
-    let mut stdout = child.stdout.take().expect("captured child stdout");
-    let stdout_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let mut stderr = child.stderr.take().expect("captured child stderr");
-    let stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
 
     let deadline = Instant::now() + budget;
     let completed = loop {
@@ -77,14 +64,19 @@ pub fn run_command_with_input(
         }
     };
 
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
     if !completed {
         return None;
     }
 
-    let mut output = String::from_utf8_lossy(&stdout).into_owned();
-    output.push_str(&String::from_utf8_lossy(&stderr));
+    stdout.rewind().ok()?;
+    stderr.rewind().ok()?;
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    stdout.read_to_end(&mut stdout_bytes).ok()?;
+    stderr.read_to_end(&mut stderr_bytes).ok()?;
+
+    let mut output = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    output.push_str(&String::from_utf8_lossy(&stderr_bytes));
     Some(output)
 }
 

@@ -9,6 +9,32 @@ use std::time::Duration;
 use harness::run_command_with_input;
 
 const MARKER_ENV: &str = "DREAM_ACCEPTANCE_TIMEOUT_MARKER";
+const CAPTURE_ENV: &str = "DREAM_ACCEPTANCE_CAPTURE_OUTPUT";
+
+#[test]
+fn captured_child_writes_both_streams() {
+    if std::env::var_os(CAPTURE_ENV).is_some() {
+        print!("captured stdout");
+        eprint!("captured stderr");
+    }
+}
+
+#[test]
+fn completed_command_captures_both_streams() {
+    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+    command
+        .args([
+            "--exact",
+            "captured_child_writes_both_streams",
+            "--nocapture",
+        ])
+        .env(CAPTURE_ENV, "1");
+
+    let output = run_command_with_input(command, &[], Duration::from_secs(5))
+        .expect("the child completes within its budget");
+    assert!(output.contains("captured stdout"));
+    assert!(output.contains("captured stderr"));
+}
 
 #[test]
 fn timed_out_child_would_write_marker_if_left_running() {
