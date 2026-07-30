@@ -10,14 +10,15 @@ use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
 use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildSpec, ChildSpecValidation, RestartChildOk,
-    StartChildResult, encode_check_childspecs_call,
+    StartChildResult, SupervisorTimeout, encode_check_childspecs_call,
     encode_check_childspecs_with_auto_shutdown_call, encode_count_children_call,
     encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
     encode_restart_child_call, encode_start_child_call, encode_start_child_call_typed,
-    encode_terminate_child_call, encode_which_child_call, encode_which_children_call,
-    parse_check_childspecs_reply, parse_count_children_reply, parse_delete_child_reply,
-    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
-    parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
+    encode_stop_call, encode_stop_with_reason_call, encode_terminate_child_call,
+    encode_which_child_call, encode_which_children_call, parse_check_childspecs_reply,
+    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
+    parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,
+    parse_stop_reply, parse_terminate_child_reply, parse_which_child_reply,
     parse_which_children_reply,
 };
 use erly_symbols::{Atom, NodeName, Pid};
@@ -262,6 +263,40 @@ impl<A: Adapter> SupervisorClient<A> {
     pub fn delete_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError> {
         let reply = self.0.run_rpc(encode_delete_child_call(sup_ref, id))?;
         parse_delete_child_reply(reply, "supervisor:delete_child").map_err(Into::into)
+    }
+
+    // ----- stop -----
+
+    /// **DESTRUCTIVE.** Stop a supervisor and its process tree.
+    ///
+    /// Calls `supervisor:stop(SupRef)`, which uses reason `normal` and waits
+    /// indefinitely. The call returns only after the supervisor has stopped.
+    ///
+    /// This operation requires an OTP 29 or later peer.
+    pub fn stop(&mut self, sup_ref: Term) -> Result<(), SupervisorClientError> {
+        let reply = self.0.run_rpc(encode_stop_call(sup_ref))?;
+        parse_stop_reply(reply, "supervisor:stop").map_err(Into::into)
+    }
+
+    /// **DESTRUCTIVE.** Stop a supervisor with an explicit reason and timeout.
+    ///
+    /// Calls `supervisor:stop(SupRef, Reason, Timeout)`. `reason` is any
+    /// Erlang term. `timeout` is a non-negative millisecond count or
+    /// [`SupervisorTimeout::Infinity`]. The call returns only after the
+    /// supervisor has stopped, or surfaces the peer's timeout exit as
+    /// [`SupervisorClientError::BadRpc`].
+    ///
+    /// This operation requires an OTP 29 or later peer.
+    pub fn stop_with_reason(
+        &mut self,
+        sup_ref: Term,
+        reason: Term,
+        timeout: SupervisorTimeout,
+    ) -> Result<(), SupervisorClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_stop_with_reason_call(sup_ref, reason, timeout))?;
+        parse_stop_reply(reply, "supervisor:stop").map_err(Into::into)
     }
 
     // ----- start_child -----

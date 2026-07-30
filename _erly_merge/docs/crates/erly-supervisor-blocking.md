@@ -5,6 +5,7 @@ Release: v0.1
 Layer: 5 (depends on `erly-supervisor`, `erly-symbols`, `erly-etf`,
 `erly-rpc`, `erly-erldist`, `erly-erldist-blocking`)
 Peer-OTP: 26.0+ (inherits from `erly-supervisor`)
+`stop/1,3` requires OTP 29+; older peers surface `BadRpc`.
 
 ## What this crate is
 
@@ -32,7 +33,8 @@ layer 4); this crate owns the connection-driving wrapper:
   `which_child`, `count_children`, `get_childspec`, and
   `get_callback_module` (the last
   takes a `pid()`, not a `sup_ref`), plus the destructive verbs
-  `restart_child`, `terminate_child`, `delete_child`, and `start_child`.
+  `restart_child`, `terminate_child`, `delete_child`, `start_child`,
+  `stop`, and `stop_with_reason`.
   Each encodes its arguments via the sans-io sibling's encoder, drives the
   RPC round trip, and decodes the reply via the sibling's decoder.
 - `SupervisorClientError`: the blocking error type, with eleven variants
@@ -141,6 +143,8 @@ impl<A: Adapter> SupervisorClient<A> {
     pub fn restart_child(&mut self, sup_ref: Term, id: Term) -> Result<RestartChildOk, SupervisorClientError>;
     pub fn terminate_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>;
     pub fn delete_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>;
+    pub fn stop(&mut self, sup_ref: Term) -> Result<(), SupervisorClientError>;
+    pub fn stop_with_reason(&mut self, sup_ref: Term, reason: Term, timeout: SupervisorTimeout) -> Result<(), SupervisorClientError>;
     pub fn start_child(&mut self, sup_ref: Term, child_spec_or_args: Term) -> Result<StartChildResult, SupervisorClientError>;
     /// Typed variant of `start_child`: constructs the wire envelope from a
     /// typed `erly_supervisor::ChildSpec` via `encode_start_child_call_typed`.

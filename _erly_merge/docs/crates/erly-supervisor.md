@@ -5,6 +5,7 @@ Release: v0.1
 Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default).
 `which_child/2` requires OTP 28+; older peers surface `BadRpc`.
+`stop/1,3` requires OTP 29+; older peers surface `BadRpc`.
 
 ## What this crate is
 
@@ -26,6 +27,8 @@ module covered at v0.1:
 - `supervisor:start_child/2` -- start a dynamic or regular child.
 - `supervisor:restart_child/2`, `terminate_child/2`, and
   `delete_child/2` -- mutate existing child specs.
+- `supervisor:stop/1,3` -- synchronously stop a supervisor and its
+  process tree, optionally with an explicit reason and timeout.
 
 This crate owns the wire encoders, the reply decoders, the typed reply
 shapes, and the codec error type. Pure functions over `erly_etf::Term`;
@@ -77,6 +80,12 @@ pub fn encode_start_child_call_typed(sup_ref: Term, spec: &ChildSpec) -> RpcEnve
 pub fn encode_restart_child_call(sup_ref: Term, id: Term) -> RpcEnvelope;
 pub fn encode_terminate_child_call(sup_ref: Term, id: Term) -> RpcEnvelope;
 pub fn encode_delete_child_call(sup_ref: Term, id: Term) -> RpcEnvelope;
+pub fn encode_stop_call(sup_ref: Term) -> RpcEnvelope;
+pub fn encode_stop_with_reason_call(
+    sup_ref: Term,
+    reason: Term,
+    timeout: SupervisorTimeout,
+) -> RpcEnvelope;
 
 pub fn sup_local(name: Atom) -> Term;   // bare atom form
 pub fn sup_pid(pid: Pid) -> Term;       // pid form
@@ -159,6 +168,11 @@ pub enum ChildMutationReason {
     Other(Box<Term>),
 }
 
+pub enum SupervisorTimeout {
+    Millis(u64),
+    Infinity,
+}
+
 // Decoders -- one per BIF.
 pub fn parse_which_children_reply(
     term: Term, call: &'static str,
@@ -199,7 +213,29 @@ pub fn parse_terminate_child_reply(
 pub fn parse_delete_child_reply(
     term: Term, call: &'static str,
 ) -> Result<(), SupervisorError>;
+
+pub fn parse_stop_reply(
+    term: Term, call: &'static str,
+) -> Result<(), SupervisorError>;
 ```
+
+### Stopping supervisors
+
+`stop/1` and `stop/3` are available on OTP 29 and later. Both calls
+return only after the supervisor has terminated its process tree.
+`stop/1` uses reason `normal` and timeout `infinity`.
+
+`stop_with_reason` preserves the reason as an arbitrary `Term` and
+accepts a typed `SupervisorTimeout`. Finite values are non-negative
+milliseconds and encode canonically across ETF integer widths.
+`Infinity` encodes as the atom `infinity`. If the supervisor does not
+stop before a finite timeout, or does not exist, `rpc:call` returns a
+`{badrpc, Reason}` envelope and the decoder returns
+`SupervisorError::BadRpc`.
+
+Do not call either operation from a child of the target supervisor.
+OTP documents that this deadlocks until the child shutdown timeout or
+the explicit stop timeout expires.
 
 ### SupRef and child_id representation
 

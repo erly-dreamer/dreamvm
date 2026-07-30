@@ -11,11 +11,12 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_supervisor::{
     AutoShutdown, ChildSpec, ChildSpecType, ChildStart, Modules, Restart, RpcEnvelope, Shutdown,
-    encode_check_childspecs_call, encode_check_childspecs_with_auto_shutdown_call,
-    encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
-    encode_get_childspec_call, encode_restart_child_call, encode_start_child_call_typed,
-    encode_terminate_child_call, encode_which_child_call, encode_which_children_call, sup_local,
-    sup_pid,
+    SupervisorTimeout, encode_check_childspecs_call,
+    encode_check_childspecs_with_auto_shutdown_call, encode_count_children_call,
+    encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
+    encode_restart_child_call, encode_start_child_call_typed, encode_stop_call,
+    encode_stop_with_reason_call, encode_terminate_child_call, encode_which_child_call,
+    encode_which_children_call, sup_local, sup_pid,
 };
 use erly_symbols::{Atom, Pid};
 
@@ -260,6 +261,65 @@ fn delete_child_module_and_function() {
     assert_eq!(env.function.as_str(), "delete_child");
     assert_eq!(env.label, "supervisor:delete_child");
     assert_eq!(extract_list_elements(&env.args).len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// stop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_default_encodes_one_argument() {
+    let sup_ref = atom_term("sup");
+    let env = encode_stop_call(sup_ref.clone());
+    assert_eq!(env.module.as_str(), "supervisor");
+    assert_eq!(env.function.as_str(), "stop");
+    assert_eq!(env.label, "supervisor:stop");
+    assert_eq!(extract_list_elements(&env.args), &[sup_ref]);
+}
+
+#[test]
+fn stop_with_reason_preserves_open_reason_and_encodes_timeout_options() {
+    let reason = Term::Tuple(vec![atom_term("shutdown"), Term::Integer(7)]);
+    for (timeout, expected) in [
+        (SupervisorTimeout::Millis(0), Term::Integer(0)),
+        (SupervisorTimeout::Millis(250), Term::Integer(250)),
+        (
+            SupervisorTimeout::Millis(i32::MAX as u64),
+            Term::Integer(i32::MAX),
+        ),
+        (SupervisorTimeout::Infinity, atom_term("infinity")),
+    ] {
+        let env = encode_stop_with_reason_call(atom_term("sup"), reason.clone(), timeout);
+        assert_eq!(env.module.as_str(), "supervisor");
+        assert_eq!(env.function.as_str(), "stop");
+        assert_eq!(env.label, "supervisor:stop");
+        assert_eq!(
+            extract_list_elements(&env.args),
+            &[atom_term("sup"), reason.clone(), expected]
+        );
+    }
+}
+
+#[test]
+fn stop_timeout_encodes_large_milliseconds_as_canonical_positive_bigints() {
+    for value in [i32::MAX as u64 + 1, u64::MAX] {
+        let env = encode_stop_with_reason_call(
+            atom_term("sup"),
+            atom_term("shutdown"),
+            SupervisorTimeout::Millis(value),
+        );
+        let timeout = &extract_list_elements(&env.args)[2];
+        let Term::BigInt(bigint) = timeout else {
+            panic!("expected BigInt for {value}, got {timeout:?}");
+        };
+        let mut expected_digits = value.to_le_bytes().to_vec();
+        while expected_digits.last() == Some(&0) {
+            expected_digits.pop();
+        }
+        assert_eq!(bigint.sign, erly_etf::Sign::Positive);
+        assert_eq!(bigint.digits, expected_digits);
+        assert_ne!(bigint.digits.last(), Some(&0));
+    }
 }
 
 // ---------------------------------------------------------------------------

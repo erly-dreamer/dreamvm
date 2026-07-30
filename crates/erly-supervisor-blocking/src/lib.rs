@@ -67,7 +67,8 @@
 //! - **Query methods**: `which_children`, `count_children`,
 //!   `get_childspec`, `get_callback_module`.
 //! - **Mutation methods**: `start_child`, `start_child_typed`,
-//!   `restart_child`, `terminate_child`, `delete_child`.
+//!   `restart_child`, `terminate_child`, `delete_child`, `stop`,
+//!   `stop_with_reason`.
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
@@ -105,7 +106,7 @@ pub use error::SupervisorClientError;
 pub use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpec,
     ChildSpecType, ChildSpecValidation, ChildState, ChildType, Modules, Restart, RestartChildOk,
-    RpcEnvelope, Shutdown, StartChildResult, SupervisorError, TermDescription,
+    RpcEnvelope, Shutdown, StartChildResult, SupervisorError, SupervisorTimeout, TermDescription,
     encode_check_childspecs_call, encode_check_childspecs_with_auto_shutdown_call,
     encode_count_children_call, encode_get_callback_module_call, encode_get_childspec_call,
     encode_start_child_call, encode_start_child_call_typed, encode_which_child_call,

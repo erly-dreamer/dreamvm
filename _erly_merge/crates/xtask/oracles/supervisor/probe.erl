@@ -267,7 +267,16 @@ invoke_bif(PeerNode, SupRef, _ChildSpecs, "terminate_child", IdStr) ->
     rpc:call(PeerNode, supervisor, terminate_child, [SupRef, Id]);
 invoke_bif(PeerNode, SupRef, _ChildSpecs, "delete_child", IdStr) ->
     Id = list_to_atom(IdStr),
-    rpc:call(PeerNode, supervisor, delete_child, [SupRef, Id]).
+    rpc:call(PeerNode, supervisor, delete_child, [SupRef, Id]);
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "stop", _) ->
+    rpc:call(PeerNode, supervisor, stop, [SupRef]);
+invoke_bif(PeerNode, SupRef, _ChildSpecs, "stop_with_reason", TimeoutStr) ->
+    Timeout = case TimeoutStr of
+                  "infinity" -> infinity;
+                  _ -> list_to_integer(TimeoutStr)
+              end,
+    rpc:call(PeerNode, supervisor, stop,
+             [SupRef, {shutdown, oracle}, Timeout]).
 
 %% -- Module compilation helpers --------------------------------------------
 

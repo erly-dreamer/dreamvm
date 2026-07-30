@@ -644,6 +644,26 @@ pub fn parse_delete_child_reply(term: Term, call: &'static str) -> Result<(), Su
     }
 }
 
+/// Parse the reply from `supervisor:stop/1,3`.
+///
+/// OTP returns the atom `ok` after the supervisor and its process tree have
+/// stopped. RPC failures are lifted before reply-shape validation.
+pub fn parse_stop_reply(term: Term, call: &'static str) -> Result<(), SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(atom) if atom.as_str() == "ok" => Ok(()),
+        _ => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
 /// Parse the reply from `supervisor:get_callback_module(Pid)`.
 ///
 /// OTP returns a bare `atom()` -- the callback module

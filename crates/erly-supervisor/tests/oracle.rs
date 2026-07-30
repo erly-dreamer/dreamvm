@@ -26,8 +26,8 @@ use erly_supervisor::{
     ChildModules, ChildSpecValidation, ChildState, ChildType, StartChildResult, SupervisorError,
     parse_check_childspecs_reply, parse_count_children_reply, parse_delete_child_reply,
     parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
-    parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
-    parse_which_children_reply,
+    parse_start_child_reply, parse_stop_reply, parse_terminate_child_reply,
+    parse_which_child_reply, parse_which_children_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/supervisor_oracle.toml");
@@ -140,6 +140,11 @@ fn supervisor_decoders_match_otp() {
             "terminate_child" => assert_terminate_child(entry, reply),
             "delete_child" => assert_delete_child(entry, reply),
             "restart_child" => assert_restart_child(entry, reply),
+            "stop" | "stop_with_reason" => {
+                parse_stop_reply(reply, "supervisor:stop").unwrap_or_else(|error| {
+                    panic!("{}: stop failed: {error:?}", entry.description)
+                });
+            }
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }

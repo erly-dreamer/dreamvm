@@ -196,3 +196,23 @@ children    = "worker_g:worker"
 setup_ops   = "terminate_child:worker_g"
 bif         = "restart_child"
 call_args   = "worker_g"
+
+# ---------------------------------------------------------------------------
+# stop scenarios (OTP 29+)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "stop default reason and timeout"
+strategy    = "one_for_one"
+children    = "worker_h:worker"
+setup_ops   = ""
+bif         = "stop"
+call_args   = "-"
+
+[[input]]
+description = "stop explicit reason and finite timeout"
+strategy    = "one_for_one"
+children    = "worker_i:worker"
+setup_ops   = ""
+bif         = "stop_with_reason"
+call_args   = "5000"

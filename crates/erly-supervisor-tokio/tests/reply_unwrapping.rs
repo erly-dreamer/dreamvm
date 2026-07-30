@@ -17,7 +17,7 @@ use erly_symbols::Pid;
 use erly_supervisor_tokio::{
     AutoShutdown, ChildCounts, ChildSpec, ChildSpecType, ChildSpecValidation, ChildStart,
     ChildState, ChildType, ClosedReason, Modules, Restart, Shutdown, StartChildResult,
-    SupervisorClient, SupervisorClientError,
+    SupervisorClient, SupervisorClientError, SupervisorTimeout,
 };
 
 fn atom(s: &str) -> erly_symbols::Atom {
@@ -404,6 +404,79 @@ async fn delete_child_running_surfaces_child_mutation_failed() {
         }
         other => panic!("expected ChildMutationFailed, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// stop
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stop_both_arities_return_unit() {
+    let (adapter, sent) = MockAsyncAdapter::new(vec![atom_term("ok"), atom_term("ok")]);
+    let live = SupervisorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    live.stop(atom_term("sup")).await.expect("stop/1");
+    let reason = Term::Tuple(vec![atom_term("shutdown"), atom_term("rolling")]);
+    live.stop_with_reason(
+        atom_term("sup"),
+        reason.clone(),
+        SupervisorTimeout::Millis(5_000),
+    )
+    .await
+    .expect("stop/3");
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 2);
+    for (index, expected_args) in [
+        proper_list(vec![atom_term("sup")]),
+        proper_list(vec![atom_term("sup"), reason, Term::Integer(5_000)]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let DistMessage::RegSend { message, .. } = &messages[index] else {
+            panic!("expected RegSend, got {:?}", messages[index]);
+        };
+        let Term::Tuple(envelope) = message else {
+            panic!("expected RPC envelope tuple");
+        };
+        let Term::Tuple(request) = &envelope[2] else {
+            panic!("expected RPC request tuple");
+        };
+        assert_eq!(request[1], atom_term("supervisor"));
+        assert_eq!(request[2], atom_term("stop"));
+        assert_eq!(request[3], expected_args);
+    }
+}
+
+#[tokio::test]
+async fn stop_malformed_reply_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("not_ok")]);
+    let err = live.stop(atom_term("sup")).await.unwrap_err();
+    assert!(
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_badrpc_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![
+        atom_term("badrpc"),
+        Term::Tuple(vec![atom_term("EXIT"), atom_term("timeout")]),
+    ]);
+    let live = build_live(vec![reply]);
+    let err = live
+        .stop_with_reason(
+            atom_term("sup"),
+            atom_term("shutdown"),
+            SupervisorTimeout::Infinity,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

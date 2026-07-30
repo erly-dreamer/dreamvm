@@ -6,6 +6,7 @@ Layer: 5 (depends on `erly-supervisor`, `erly-symbols`, `erly-etf`,
 `erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`;
 same-layer DAG over `erly-erldist-tokio` per ADR 0009)
 Peer-OTP: 26.0+ (inherits from `erly-supervisor`)
+`stop/1,3` requires OTP 29+; older peers surface `BadRpc`.
 
 ## What this crate is
 
@@ -35,6 +36,9 @@ Destructive:
 - `restart_child(sup_ref, id)`: restart a stopped child.
 - `terminate_child(sup_ref, id)`: terminate a running child.
 - `delete_child(sup_ref, id)`: remove a child spec from the supervisor.
+- `stop(sup_ref)`: synchronously stop a supervisor tree on OTP 29+.
+- `stop_with_reason(sup_ref, reason, timeout)`: stop a supervisor tree
+  with an explicit reason and typed finite or infinite timeout.
 - `start_child(sup_ref, child_spec_or_args)`: dynamically start a new child.
 - `start_child_typed(sup_ref, spec)`: dynamically start a child from
   the typed `ChildSpec` map builder.
@@ -109,6 +113,8 @@ sibling:
 - `restart_child(&self, sup_ref: Term, id: Term) -> Result<RestartChildOk, SupervisorClientError>` (**DESTRUCTIVE**)
 - `terminate_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` (**DESTRUCTIVE**)
 - `delete_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` (**DESTRUCTIVE**)
+- `stop(&self, sup_ref: Term) -> Result<(), SupervisorClientError>` (**DESTRUCTIVE**, OTP 29+)
+- `stop_with_reason(&self, sup_ref: Term, reason: Term, timeout: SupervisorTimeout) -> Result<(), SupervisorClientError>` (**DESTRUCTIVE**, OTP 29+)
 - `start_child(&self, sup_ref: Term, child_spec_or_args: Term) -> Result<StartChildResult, SupervisorClientError>` (**DESTRUCTIVE**)
 - `start_child_typed(&self, sup_ref: Term, spec: &ChildSpec) -> Result<StartChildResult, SupervisorClientError>` (**DESTRUCTIVE**)
 

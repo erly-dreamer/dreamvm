@@ -63,7 +63,7 @@
 //!   `get_childspec`, `get_callback_module`.
 //! - **Mutation methods** (all `async`): `start_child`,
 //!   `start_child_typed`, `restart_child`, `terminate_child`,
-//!   `delete_child`.
+//!   `delete_child`, `stop`, `stop_with_reason`.
 //! - `close` - async shutdown.
 //!
 //! The codec types are re-exported from [`erly_supervisor`] so you do
@@ -96,7 +96,7 @@ pub use error::SupervisorClientError;
 pub use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildMutationReason, ChildSpec, ChildSpecType,
     ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart, RestartChildOk,
-    Shutdown, StartChildResult,
+    Shutdown, StartChildResult, SupervisorTimeout,
 };
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /

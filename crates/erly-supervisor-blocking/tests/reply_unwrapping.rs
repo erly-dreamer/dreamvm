@@ -11,13 +11,14 @@
 //! - The three live-only error variants that the codec cannot exercise:
 //!   `Adapter`, `RpcTimeout`, and `NodeDown`.
 
+use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_symbols::Pid;
 
 use erly_supervisor_blocking::{
     AutoShutdown, ChildCounts, ChildSpecValidation, ChildState, ChildType, SupervisorClient,
-    SupervisorClientError,
+    SupervisorClientError, SupervisorTimeout,
 };
 
 fn build_live(replies: Vec<Term>) -> SupervisorClient<MockAdapter> {
@@ -420,6 +421,77 @@ fn delete_child_malformed_reply_is_unexpected_reply() {
     assert!(
         matches!(err, SupervisorClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// stop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_both_arities_return_unit() {
+    let (adapter, sent) = MockAdapter::new(vec![atom_term("ok"), atom_term("ok")]);
+    let mut live = SupervisorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    live.stop(atom_term("sup")).expect("stop/1");
+    let reason = Term::Tuple(vec![atom_term("shutdown"), atom_term("rolling")]);
+    live.stop_with_reason(
+        atom_term("sup"),
+        reason.clone(),
+        SupervisorTimeout::Millis(5_000),
+    )
+    .expect("stop/3");
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 2);
+    for (index, expected_args) in [
+        proper_list(vec![atom_term("sup")]),
+        proper_list(vec![atom_term("sup"), reason, Term::Integer(5_000)]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let DistMessage::RegSend { message, .. } = &messages[index] else {
+            panic!("expected RegSend, got {:?}", messages[index]);
+        };
+        let Term::Tuple(envelope) = message else {
+            panic!("expected RPC envelope tuple");
+        };
+        let Term::Tuple(request) = &envelope[2] else {
+            panic!("expected RPC request tuple");
+        };
+        assert_eq!(request[1], atom_term("supervisor"));
+        assert_eq!(request[2], atom_term("stop"));
+        assert_eq!(request[3], expected_args);
+    }
+}
+
+#[test]
+fn stop_malformed_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("not_ok")]);
+    let err = live.stop(atom_term("sup")).unwrap_err();
+    assert!(
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn stop_badrpc_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![
+        atom_term("badrpc"),
+        Term::Tuple(vec![atom_term("EXIT"), atom_term("timeout")]),
+    ]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .stop_with_reason(
+            atom_term("sup"),
+            atom_term("shutdown"),
+            SupervisorTimeout::Infinity,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
     );
 }
 

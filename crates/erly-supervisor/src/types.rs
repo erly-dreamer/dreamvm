@@ -12,6 +12,19 @@
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
+/// The timeout accepted by `supervisor:stop/3`.
+///
+/// OTP accepts a non-negative millisecond count or `infinity`. Milliseconds
+/// use `u64` so callers can represent the full non-negative range commonly
+/// used by erly capability clients without integer wrapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupervisorTimeout {
+    /// Wait at most this many milliseconds for the supervisor to stop.
+    Millis(u64),
+    /// Wait without a deadline.
+    Infinity,
+}
+
 /// The `auto_shutdown` mode accepted by `supervisor:check_childspecs/2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoShutdown {

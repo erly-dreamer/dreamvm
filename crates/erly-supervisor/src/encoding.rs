@@ -13,15 +13,15 @@
 //! - [`sup_local`] -- encode a locally-registered supervisor name.
 //! - [`sup_pid`] -- encode a supervisor by pid.
 //!
-//! All three BIFs always encode the exact arity defined in OTP's
+//! Every function always encodes the exact arity defined in OTP's
 //! `supervisor` module. `SupRef` is an open `Term` so all five wire
 //! forms (`Name :: atom()`, `{Name, Node}`, `{global, Name}`,
 //! `{via, Mod, Name}`, `pid()`) compose without conversion noise.
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::{Atom, Pid};
 
-use crate::AutoShutdown;
+use crate::{AutoShutdown, SupervisorTimeout};
 
 pub use erly_rpc::RpcEnvelope;
 
@@ -248,6 +248,42 @@ pub fn encode_delete_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode `supervisor:stop(SupRef)`.
+///
+/// **Destructive.** Synchronously stops the supervisor and its process tree
+/// with reason `normal` and timeout `infinity`. The reply is the atom `ok`.
+///
+/// This operation is available on OTP 29 and later.
+pub fn encode_stop_call(sup_ref: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("supervisor"),
+        function: Atom::known("stop"),
+        args: list1(sup_ref),
+        label: "supervisor:stop",
+    }
+}
+
+/// Encode `supervisor:stop(SupRef, Reason, Timeout)`.
+///
+/// **Destructive.** Synchronously stops the supervisor and its process tree.
+/// `reason` is preserved as the arbitrary Erlang term accepted by OTP.
+/// `timeout` is encoded as a non-negative millisecond integer or `infinity`.
+/// The reply is the atom `ok`.
+///
+/// This operation is available on OTP 29 and later.
+pub fn encode_stop_with_reason_call(
+    sup_ref: Term,
+    reason: Term,
+    timeout: SupervisorTimeout,
+) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("supervisor"),
+        function: Atom::known("stop"),
+        args: list3(sup_ref, reason, encode_timeout(timeout)),
+        label: "supervisor:stop",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ergonomic sup_ref helpers
 // ---------------------------------------------------------------------------
@@ -286,5 +322,32 @@ fn list2(a: Term, b: Term) -> Term {
     Term::List {
         elements: vec![a, b],
         tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a three-element proper list.
+fn list3(a: Term, b: Term, c: Term) -> Term {
+    Term::List {
+        elements: vec![a, b, c],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn encode_timeout(timeout: SupervisorTimeout) -> Term {
+    match timeout {
+        SupervisorTimeout::Infinity => Term::Atom(Atom::known("infinity")),
+        SupervisorTimeout::Millis(value) if value <= i32::MAX as u64 => Term::Integer(value as i32),
+        SupervisorTimeout::Millis(value) => {
+            let mut remaining = value;
+            let mut digits = Vec::new();
+            while remaining != 0 {
+                digits.push((remaining & 0xff) as u8);
+                remaining >>= 8;
+            }
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits,
+            })
+        }
     }
 }

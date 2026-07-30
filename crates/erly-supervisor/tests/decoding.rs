@@ -21,8 +21,8 @@ use erly_supervisor::{
     ChildCounts, ChildModules, ChildMutationReason, ChildSpecValidation, ChildState, ChildType,
     StartChildResult, SupervisorError, parse_check_childspecs_reply, parse_count_children_reply,
     parse_delete_child_reply, parse_get_callback_module_reply, parse_get_childspec_reply,
-    parse_restart_child_reply, parse_start_child_reply, parse_terminate_child_reply,
-    parse_which_child_reply, parse_which_children_reply,
+    parse_restart_child_reply, parse_start_child_reply, parse_stop_reply,
+    parse_terminate_child_reply, parse_which_child_reply, parse_which_children_reply,
 };
 use erly_symbols::Pid;
 
@@ -33,6 +33,7 @@ const GET_CHILDSPEC: &str = "supervisor:get_childspec";
 const RESTART_CHILD: &str = "supervisor:restart_child";
 const TERMINATE_CHILD: &str = "supervisor:terminate_child";
 const DELETE_CHILD: &str = "supervisor:delete_child";
+const STOP: &str = "supervisor:stop";
 const GET_CALLBACK_MODULE: &str = "supervisor:get_callback_module";
 
 fn make_pid() -> Pid {
@@ -817,6 +818,36 @@ fn delete_child_unknown_atom_routes_to_other() {
         },
         other => panic!("expected Other, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// stop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_ok_atom_returns_unit() {
+    parse_stop_reply(atom_term("ok"), STOP).expect("ok");
+}
+
+#[test]
+fn stop_rejects_non_ok_reply_without_fabricating_success() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("timeout")]);
+    let err = parse_stop_reply(reply.clone(), STOP).expect_err("unexpected shape");
+    assert!(matches!(
+        err,
+        SupervisorError::UnexpectedReply { call: STOP, term } if *term == reply
+    ));
+}
+
+#[test]
+fn stop_detects_badrpc_before_reply_shape() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("timeout")]);
+    let reply = Term::Tuple(vec![atom_term("badrpc"), reason.clone()]);
+    let err = parse_stop_reply(reply, STOP).expect_err("badrpc");
+    assert!(matches!(
+        err,
+        SupervisorError::BadRpc { call: STOP, reason: got } if *got == reason
+    ));
 }
 
 // ---------------------------------------------------------------------------

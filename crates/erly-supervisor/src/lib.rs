@@ -42,7 +42,8 @@
 //! - `get_callback_module/1` returns the supervisor's callback module.
 //!
 //! The codec also covers the mutating BIFs (`start_child/2`,
-//! `restart_child/2`, `terminate_child/2`, `delete_child/2`).
+//! `restart_child/2`, `terminate_child/2`, `delete_child/2`,
+//! `stop/1`, and `stop/3`).
 //!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever
@@ -59,7 +60,8 @@
 //!   [`encode_get_childspec_call`], [`encode_get_callback_module_call`].
 //! - Mutating: [`encode_start_child_call`] (typed via
 //!   [`encode_start_child_call_typed`]), [`encode_restart_child_call`],
-//!   [`encode_terminate_child_call`], [`encode_delete_child_call`].
+//!   [`encode_terminate_child_call`], [`encode_delete_child_call`],
+//!   [`encode_stop_call`], [`encode_stop_with_reason_call`].
 //! - [`sup_local`] / [`sup_pid`] build the supervisor reference (a
 //!   registered name or a pid) that the BIFs operate on.
 //!
@@ -68,12 +70,13 @@
 //!   [`parse_check_childspecs_reply`], [`parse_count_children_reply`],
 //!   [`parse_get_childspec_reply`], [`parse_get_callback_module_reply`].
 //! - Mutating: [`parse_start_child_reply`], [`parse_restart_child_reply`],
-//!   [`parse_terminate_child_reply`], [`parse_delete_child_reply`].
+//!   [`parse_terminate_child_reply`], [`parse_delete_child_reply`],
+//!   [`parse_stop_reply`].
 //!
 //! **Types**: [`ChildSpec`] and [`ChildStart`] (the builder for
 //! `start_child`), [`AutoShutdown`], [`ChildSpecValidation`],
 //! [`ChildCounts`], [`ChildInfo`], [`ChildState`], [`RestartChildOk`],
-//! [`StartChildResult`].
+//! [`StartChildResult`], [`SupervisorTimeout`].
 //!
 //! **Errors**: [`SupervisorError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
@@ -105,18 +108,19 @@ pub use child_spec::{ChildSpec, ChildSpecType, ChildStart, Modules, Restart, Shu
 pub use decoding::{
     parse_check_childspecs_reply, parse_count_children_reply, parse_delete_child_reply,
     parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
-    parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
-    parse_which_children_reply,
+    parse_start_child_reply, parse_stop_reply, parse_terminate_child_reply,
+    parse_which_child_reply, parse_which_children_reply,
 };
 pub use encoding::{
     RpcEnvelope, encode_check_childspecs_call, encode_check_childspecs_with_auto_shutdown_call,
     encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
     encode_get_childspec_call, encode_restart_child_call, encode_start_child_call,
-    encode_start_child_call_typed, encode_terminate_child_call, encode_which_child_call,
-    encode_which_children_call, sup_local, sup_pid,
+    encode_start_child_call_typed, encode_stop_call, encode_stop_with_reason_call,
+    encode_terminate_child_call, encode_which_child_call, encode_which_children_call, sup_local,
+    sup_pid,
 };
 pub use error::{SupervisorError, TermDescription};
 pub use types::{
     AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpecValidation,
-    ChildState, ChildType, RestartChildOk, StartChildResult,
+    ChildState, ChildType, RestartChildOk, StartChildResult, SupervisorTimeout,
 };
