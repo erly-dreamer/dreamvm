@@ -4,19 +4,14 @@
 # root). `cargo nextest run` from any directory in the workspace picks
 # it up; no `--config-file` needed.
 #
-# Why this exists: `cargo test --workspace` runs the 649 test binaries
-# one at a time, holding the machine to ~1 core while 31 sit idle.
-# nextest runs them in parallel across cores (~16.7 of 32 averaged,
-# ~31 of 32 at peak) and bounds hangs as timeouts so a stuck test
-# terminates the run instead of hanging it forever.
+# Why this exists: `cargo test --workspace` runs workspace test binaries
+# one at a time. Nextest runs independent binaries in parallel and bounds
+# hangs so a stuck child cannot hold the preflight indefinitely.
 #
-# slow-timeout: 60s period x 3 = 180s hard cap. The legit slow tail
-# (differential oracles like dream_filename_sweep_matches_otp and
-# dream_mnesia_advanced_matches_otp) sits at ~57-60s; a 60s period
-# lets those pass while a genuinely hung test (the 4 known hangs on
-# the test-perf branch) hits the 180s cap and is reported as a
-# bounded failure, not an infinite hang. terminate-after = 3 means
-# SIGTERM after the first period that exceeds the cap, then SIGKILL.
+# slow-timeout: nextest reports a slow test every 60 seconds and terminates
+# it after the third period, for a 180-second hard cap. The warning period is
+# deliberately separate from the kill boundary: a warning near 60 seconds is
+# not evidence that the test was cancelled.
 #
 # retries: deliberately unset (default 0). The project bar is
 # failure = bug: a flaky test is a defect to root-cause and fix, not
@@ -27,17 +22,15 @@
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # CLI integration tests frequently launch several DREAM, OTP, Mix, or rebar3
-# subprocesses apiece. Running 32 of those test binaries at once makes the
-# suite slower and can trip their own wall-clock guards even though each test
-# passes in isolation. Keep ordinary unit tests fully parallel while bounding
-# this process-heavy lane.
+# subprocesses apiece. Eight concurrent binaries pass under the cleaned
+# process lifecycle without saturating the host's PID cgroup. Keep ordinary
+# unit tests fully parallel while bounding this process-heavy lane.
 [test-groups.cli-subprocesses]
 max-threads = 8
 
-# Generated static-catalog tests each compile and link a standalone Cargo
-# workspace. Parallel instances contend on Cargo's package cache and saturate
-# the host long enough to trip unrelated test timeouts. Give these nested
-# builds one owner while leaving ordinary CLI subprocess tests concurrent.
+# Generated static-catalog tests compile and link standalone Cargo probes into
+# one shared target and output identity. Give that build state one owner while
+# leaving ordinary CLI subprocess tests concurrent.
 [test-groups.generated-cargo-builds]
 max-threads = 1
 
@@ -95,14 +88,8 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 # `just plt-check` for nightly / release-candidate validation, but it still
 # needs a scoped timeout when invoked with `--run-ignored only`: ~320s
 # wall-clock in isolation when every JIT compile succeeds, observed 390-520s
-# under full-workspace parallel load. Under ASLR the JIT may relocate-overflow
-# on a host-symbol call (cranelift 0.131 panics via `unwrap()` on i32 PC-rel
-# displacement >2 GiB); the panic is caught (`JitError::FinalizePanicked`),
-# the affected function degrades to interpreter, AND the compiler is poisoned
-# so every subsequent compile on that thread also degrades -- correctness
-# preserved, but the build slows toward the pure-interpreter floor. 60s x 12 =
-# 720s gives comfortable headroom for parallel contention + the worst-case full
-# bail-out without being generous.
+# under full-workspace parallel load. 60s x 12 = 720s leaves measured
+# contention headroom while still bounding this explicit release-only job.
 [[profile.default.overrides]]
 filter = 'test(dream_built_plt_matches_otp_analysis)'
 slow-timeout = { period = "60s", terminate-after = 12 }
