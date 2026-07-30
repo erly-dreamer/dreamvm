@@ -296,6 +296,69 @@ fn encodes_raw_action_verbatim() {
 }
 
 #[test]
+fn encodes_every_dbg_builtin_alias_verbatim() {
+    for alias in [
+        "c",
+        "x",
+        "cx",
+        "caller_trace",
+        "exception_trace",
+        "caller_exception_trace",
+    ] {
+        let raw = atom_term(alias);
+        let recipe = Recipe {
+            patterns: vec![Pattern::Mfa {
+                module: Atom::known("m"),
+                function: Atom::known("f"),
+                arity: 1,
+                action: PatternAction::Raw(raw.clone()),
+                scope: PatternScope::Exported,
+            }],
+            processes: ProcessSelector::All,
+            flags: ProcessFlags::default(),
+            limits: Limits {
+                max_events: None,
+                max_duration: None,
+                read_timeout: None,
+            },
+        };
+
+        let envs = encode_recipe_envelopes(&recipe).expect("built-in alias should encode");
+        let action = match &envs[0].args {
+            Term::List { elements, .. } => elements.last().expect("tp action"),
+            _ => panic!("expected list args"),
+        };
+        assert_eq!(action, &raw, "alias {alias}");
+    }
+}
+
+#[test]
+fn rejects_raw_action_with_unknown_atom_alias() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: Atom::known("m"),
+            function: Atom::known("f"),
+            arity: 1,
+            action: PatternAction::Raw(atom_term("unknown_pattern")),
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+
+    let error = encode_recipe_envelopes(&recipe).unwrap_err();
+    assert!(matches!(
+        error,
+        erly_trace_blocking::TraceClientError::InvalidRecipe(_)
+    ));
+}
+
+#[test]
 fn rejects_raw_action_with_non_list_body() {
     let raw = Term::SmallInteger(42); // bare integer is not a match spec
     let recipe = Recipe {

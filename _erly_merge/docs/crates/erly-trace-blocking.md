@@ -310,8 +310,9 @@ pub enum PatternAction {
     ReturnTrace,
     /// `[{'_', [], [{exception_trace}]}]` -- emit on exception.
     ExceptionTrace,
-    /// User-supplied raw match spec as an ETF term. Caller is
-    /// responsible for shape; we encode and forward verbatim.
+    /// A non-empty proper match-spec list or one of dbg's built-in
+    /// aliases: c, x, cx, caller_trace, exception_trace, or
+    /// caller_exception_trace. Encoded and forwarded verbatim.
     Raw(Term),
 }
 
@@ -537,9 +538,9 @@ disambiguation).
 
    **Footgun -- do NOT use dbg's `c` / `x` / `cx` shorthand
    atoms.** `dbg.erl` (verified at `dbg.erl:2790-2811` against the
-   mise-pinned OTP toolchain) accepts three pattern-table alias
-   atoms for `dbg:tp/4` whose names do not match the obvious
-   reading:
+   mise-pinned OTP toolchain) registers three built-in patterns
+   under both their long names and shorthand atoms for `dbg:tp/4`.
+   The shorthand names do not match the obvious reading:
    - `c`  -> `[{'_', [], [{message, {caller_line}}]}]` (`caller_trace`)
    - `x`  -> `[{'_', [], [{exception_trace}]}]`
    - `cx` -> `[{'_', [], [{exception_trace}, {message, {caller_line}}]}]`
@@ -830,10 +831,9 @@ opportunity, but per the trust model that is out of scope.
 
 ## Test strategy
 
-- **Recipe encoding** (`tests/recipe_encoding.rs`,
-  25 tests): golden ETF blobs for each `PatternAction`
-  variant, each `PatternScope` variant, each
-  `ProcessSelector` variant, limits encoding, and
+- **Recipe encoding** (`tests/recipe_encoding.rs`): golden ETF
+  blobs for each `PatternAction` variant, each `PatternScope`
+  variant, each `ProcessSelector` variant, limits encoding, and
   `Pattern::Raw(Term)` validation.
 - **Cleanup** (`tests/cleanup.rs`, 3 tests): `Drop`
   issues the `dbg:stop` RPC; explicit `stop()` issues

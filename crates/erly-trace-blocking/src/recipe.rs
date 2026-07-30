@@ -111,10 +111,10 @@ pub enum PatternAction {
     /// follow-on `return_from` (on normal return) or `exception_from`
     /// (when the call raises). Strict superset of `ReturnTrace`.
     ExceptionTrace,
-    /// User-supplied raw match spec as an ETF term. Caller is
-    /// responsible for shape; encoded and forwarded verbatim. Useful
-    /// for `caller_trace`, `caller_line`, message-action specs, or
-    /// any spec the named variants do not cover.
+    /// User-supplied raw match spec as an ETF term. Accepts a non-empty
+    /// proper list or one of dbg's built-in aliases: `c`, `x`, `cx`,
+    /// `caller_trace`, `exception_trace`, or `caller_exception_trace`.
+    /// The term is encoded and forwarded verbatim.
     Raw(Term),
 }
 
@@ -533,7 +533,8 @@ fn encode_action(action: &PatternAction) -> Result<Term, TraceClientError> {
             if !is_valid_match_spec_arg(term) {
                 return Err(TraceClientError::InvalidRecipe(
                     "Pattern::Raw must be a non-empty proper list of match-spec tuples \
-                     or an atom shorthand (c, x, cx); empty list [] matches nothing",
+                     or a dbg built-in alias (c, x, cx, caller_trace, exception_trace, \
+                     caller_exception_trace); empty list [] matches nothing",
                 ));
             }
             Ok(term.clone())
@@ -552,8 +553,8 @@ fn match_spec_with_body(body: Vec<Term>) -> Term {
 }
 
 /// Return `true` if `t` is a valid `Pattern::Raw` argument: either an atom
-/// shorthand (`c`, `x`, `cx`) or a non-empty proper list of match-spec
-/// clauses.
+/// registered by `dbg.erl:new_pattern_table/0` or a non-empty proper list of
+/// match-spec clauses.
 ///
 /// `Term::Nil` (the empty list `[]`) is explicitly rejected: an empty match
 /// spec matches nothing and silently traces nothing, which is almost never
@@ -561,7 +562,10 @@ fn match_spec_with_body(body: Vec<Term>) -> Term {
 fn is_valid_match_spec_arg(t: &Term) -> bool {
     match t {
         Term::Nil => false,
-        Term::Atom(_) => true,
+        Term::Atom(atom) => matches!(
+            atom.as_str(),
+            "c" | "x" | "cx" | "caller_trace" | "exception_trace" | "caller_exception_trace"
+        ),
         Term::List { tail, .. } => matches!(tail.as_ref(), Term::Nil),
         _ => false,
     }
