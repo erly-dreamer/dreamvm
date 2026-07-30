@@ -541,7 +541,9 @@ publishes the real compiled `trace_events:add/2` body for its exact raw-BEAM
 artifact and compares its budget delta with the same raw-BEAM generation
 represented by a BIF-incompatible artifact and executed through typed bytecode
 fallback. Admission rejection itself leaves the budget untouched, so fallback
-does not double-charge.
+does not double-charge. A retained specialization miss likewise restores the
+original arguments and leaves the live process budget unchanged before typed
+bytecode replay, making that replay the sole owner of the executed-path charge.
 
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
 estimate. That path is preemptible and fair, but its accounting is not yet as

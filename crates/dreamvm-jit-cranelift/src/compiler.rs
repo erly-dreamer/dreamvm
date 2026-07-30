@@ -20332,13 +20332,23 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
-    #[allow(unsafe_code)]
-    #[test]
-    fn retained_execution_and_typed_fallback_charge_equivalent_reductions() {
-        const BUDGET: i32 = 4_000;
+    struct RetainedAccountingFixture {
+        // Drop the registered binding before its compiler releases executable
+        // memory.
+        compiled: CompiledFunction,
+        _compiler: JitCompiler,
+        module: Arc<DreamModule>,
+        registration: &'static dreamvm_native_code::StaticArtifactRegistration,
+        function: AtomIndex,
+        arity: u32,
+        entry: NativeEntry,
+        bif_abi: Fingerprint,
+    }
 
-        let bif_table = Arc::new(BifTable::new());
-        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+    #[cfg(feature = "unsafe-jit")]
+    #[allow(unsafe_code)]
+    fn retained_accounting_fixture(bif_table: &Arc<BifTable>) -> RetainedAccountingFixture {
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(bif_table)
             .expect("dense test BIF table");
         let atoms = AtomTable::default();
         let source_module = lower(
@@ -20353,9 +20363,8 @@ mod tests {
             .iter()
             .find(|function| function.name.atom().as_str() == "add" && function.arity == 2)
             .expect("trace_events contains add/2");
-        let mut native_compiler =
-            JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler");
-        let compiled = native_compiler
+        let mut compiler = JitCompiler::new(Arc::clone(bif_table)).expect("test JIT compiler");
+        let compiled = compiler
             .compile_function(
                 &source_module,
                 source_function.name.clone(),
@@ -20365,36 +20374,54 @@ mod tests {
         // SAFETY: `compiled.code_ptr` is a finalized `main_sig` function with
         // exactly the persistent `NativeEntry` ABI, as enforced by
         // `JitCompiler::compile_function`.
-        let retained_entry: NativeEntry = unsafe { std::mem::transmute(compiled.code_ptr) };
-
+        let entry: NativeEntry = unsafe { std::mem::transmute(compiled.code_ptr) };
         let (module, registration, function, arity) =
             crate::static_catalog::tests::fixture_artifact_with_entry(
                 bif_abi,
                 "trace_events",
                 "add",
                 2,
-                retained_entry,
+                entry,
             );
         assert_eq!(
             module.metadata.source_identity, source_module.metadata.source_identity,
             "retained text and bytecode must name the same complete raw BEAM"
         );
-        let module = Arc::new(module);
+
+        RetainedAccountingFixture {
+            compiled,
+            _compiler: compiler,
+            module: Arc::new(module),
+            registration,
+            function,
+            arity,
+            entry,
+            bif_abi,
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_execution_and_typed_fallback_charge_equivalent_reductions() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_accounting_fixture(&bif_table);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
-        let retained_hook = retained_test_hook(&bif_table, registration);
+        let retained_hook = retained_test_hook(&bif_table, fixture.registration);
         retained_hook.sync_epoch(&epoch);
         assert_eq!(
             retained_hook.install_static_entry(
-                module.as_ref(),
-                Some(module.as_ref()),
-                &function,
-                arity,
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
                 &bif_table,
                 &epoch,
             ),
             StaticEntryInstall::Installed,
         );
-        let retained_key = cache_key(module.as_ref(), &function, arity);
+        let retained_key = cache_key(fixture.module.as_ref(), &fixture.function, fixture.arity);
         let retained_context = retained_hook
             .static_entries
             .borrow()
@@ -20403,7 +20430,7 @@ mod tests {
             .code_ctx();
         assert_ne!(
             retained_context,
-            compiled.entry_handle().code_ctx,
+            fixture.compiled.entry_handle().code_ctx,
             "retained execution must use the catalog-rebuilt code context"
         );
 
@@ -20412,14 +20439,14 @@ mod tests {
         let mut retained_fcalls = BUDGET;
         let retained_result = match dreamvm_interp::LeafJitHook::try_call(
             &retained_hook,
-            module.as_ref(),
-            &function,
-            arity,
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
             &mut retained_regs,
             &bif_table,
             &mut retained_fcalls,
             false,
-            Some(&module),
+            Some(&fixture.module),
             &epoch,
             None,
         ) {
@@ -20433,17 +20460,17 @@ mod tests {
         );
 
         let stale_bif_abi = Fingerprint::new([0xa5; 32]);
-        assert_ne!(stale_bif_abi, bif_abi);
+        assert_ne!(stale_bif_abi, fixture.bif_abi);
         let (fallback_module, fallback_registration, fallback_function, fallback_arity) =
             crate::static_catalog::tests::fixture_artifact_with_entry(
                 stale_bif_abi,
                 "trace_events",
                 "add",
                 2,
-                retained_entry,
+                fixture.entry,
             );
         assert_eq!(
-            fallback_module.metadata.source_identity, module.metadata.source_identity,
+            fallback_module.metadata.source_identity, fixture.module.metadata.source_identity,
             "typed rejection must preserve the exact raw-BEAM generation"
         );
         let fallback_hook = retained_test_hook(&bif_table, fallback_registration);
@@ -20504,6 +20531,72 @@ mod tests {
             retained_reductions, bytecode_reductions,
             "retained native completion and typed bytecode fallback must charge \
              the same executed path"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_specialization_miss_preserves_budget_for_bytecode_replay() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_accounting_fixture(&bif_table);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let retained_hook = retained_test_hook(&bif_table, fixture.registration);
+        retained_hook.sync_epoch(&epoch);
+        assert_eq!(
+            retained_hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+
+        let args = [Term::float(17.5), Term::float(24.5)];
+        let mut retained_regs = args.to_vec();
+        let mut retained_fcalls = BUDGET;
+        assert!(matches!(
+            dreamvm_interp::LeafJitHook::try_call(
+                &retained_hook,
+                fixture.module.as_ref(),
+                &fixture.function,
+                fixture.arity,
+                &mut retained_regs,
+                &bif_table,
+                &mut retained_fcalls,
+                false,
+                Some(&fixture.module),
+                &epoch,
+                None,
+            ),
+            LeafJitOutcome::NotCompiled
+        ));
+        assert_eq!(
+            &retained_regs[..args.len()],
+            &args,
+            "retained miss must restore the original bytecode arguments"
+        );
+        assert_eq!(
+            retained_fcalls, BUDGET,
+            "retained miss must not precharge the bytecode replay"
+        );
+
+        let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &args,
+            &bif_table,
+            BUDGET,
+        );
+        assert_eq!(bytecode_result, Term::float(42.0));
+        assert!(
+            bytecode_reductions > 0,
+            "bytecode replay must own the executed-path reduction charge"
         );
     }
 
