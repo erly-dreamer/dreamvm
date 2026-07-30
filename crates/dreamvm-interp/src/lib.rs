@@ -6510,12 +6510,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             }
             let mut bins: Vec<(erly_symbols::Atom, Vec<u8>)> = Vec::new();
             let mut mods: Vec<erly_symbols::Atom> = Vec::new();
-            let mut cur = args[0].clone();
+            let mut cur = &args[0];
             loop {
-                match cur.into_repr_owned() {
-                    ReprOwned::Nil => break,
-                    ReprOwned::Cons(cell_h, cell_t) => {
-                        let (head, tail) = (cell_h, cell_t);
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(head, tail) => {
                         let entry = match head.view() {
                             ReprView::Atom(a) => Some(Entry::Mod(a.atom().clone())),
                             ReprView::Tuple(elems) if elems.len() == 3 => {
@@ -17133,11 +17132,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("atomic_load", 1) => {
                 let mut binaries = Vec::new();
                 let mut modules = Vec::new();
-                let mut cursor = args[0].clone();
+                let mut cursor = &args[0];
                 loop {
-                    match cursor.into_repr_owned() {
-                        ReprOwned::Nil => break,
-                        ReprOwned::Cons(head, tail) => {
+                    match cursor.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(head, tail) => {
                             match head.view() {
                                 ReprView::Atom(atom) => {
                                     modules.push(AtomicLoadInput::Module(atom.atom().clone()));
