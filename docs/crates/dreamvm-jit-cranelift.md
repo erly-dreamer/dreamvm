@@ -497,7 +497,11 @@ against real retained ordinary, recursive, and fused artifacts under one shared
 epoch. Every hook publishes and executes through distinct target and context
 ownership, with ordinary dispatch slots and complete recursive local-context
 graphs also remaining scheduler-local. Dropping the hooks releases every
-generation pin.
+generation pin. A focused retained `map_ops_test:assoc_guarded/3` execution
+also proves an ordinary catalog entry uses its rebuilt generation-local context
+to reach `put_map_assoc` through the runtime-helper table. The heap-owned input
+remains unchanged, the returned map and reduction charge match exact typed
+bytecode, and the dynamic cache remains empty.
 The real `trace_events:call_add/2` local-call artifact separately certifies
 nonrecursive multi-definition roots remain typed fallback. Generated-release
 receive coverage has a focused runtime counterpart: retained

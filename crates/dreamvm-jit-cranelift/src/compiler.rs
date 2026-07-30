@@ -20543,21 +20543,34 @@ mod tests {
     #[cfg(feature = "unsafe-jit")]
     #[allow(unsafe_code)]
     fn retained_accounting_fixture(bif_table: &Arc<BifTable>) -> RetainedAccountingFixture {
+        retained_execution_fixture(bif_table, "trace_events", "add", 2)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[allow(unsafe_code)]
+    fn retained_execution_fixture(
+        bif_table: &Arc<BifTable>,
+        fixture_name: &str,
+        function_name: &str,
+        arity: u32,
+    ) -> RetainedAccountingFixture {
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(bif_table)
             .expect("dense test BIF table");
         let atoms = AtomTable::default();
         let source_module = lower(
-            &parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
-                .expect("trace_events fixture parses"),
+            &parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture_name))
+                .unwrap_or_else(|error| panic!("{fixture_name} fixture parses: {error}")),
             &TableLowerer(&atoms),
             bif_table.as_ref(),
         )
-        .expect("trace_events fixture lowers");
+        .unwrap_or_else(|error| panic!("{fixture_name} fixture lowers: {error}"));
         let source_function = source_module
             .functions
             .iter()
-            .find(|function| function.name.atom().as_str() == "add" && function.arity == 2)
-            .expect("trace_events contains add/2");
+            .find(|function| {
+                function.name.atom().as_str() == function_name && function.arity == arity
+            })
+            .unwrap_or_else(|| panic!("{fixture_name} contains {function_name}/{arity}"));
         let mut compiler = JitCompiler::new(Arc::clone(bif_table)).expect("test JIT compiler");
         let compiled = compiler
             .compile_function(
@@ -20565,7 +20578,9 @@ mod tests {
                 source_function.name.clone(),
                 source_function.arity,
             )
-            .expect("trace_events:add/2 compiles");
+            .unwrap_or_else(|error| {
+                panic!("{fixture_name}:{function_name}/{arity} compiles: {error}")
+            });
         // SAFETY: `compiled.code_ptr` is a finalized `main_sig` function with
         // exactly the persistent `NativeEntry` ABI, as enforced by
         // `JitCompiler::compile_function`.
@@ -20573,9 +20588,9 @@ mod tests {
         let (module, registration, function, arity) =
             crate::static_catalog::tests::fixture_artifact_with_entry(
                 bif_abi,
-                "trace_events",
-                "add",
-                2,
+                fixture_name,
+                function_name,
+                arity,
                 entry,
             );
         assert_eq!(
@@ -20857,6 +20872,86 @@ mod tests {
             retained_reductions, bytecode_reductions,
             "retained native completion and typed bytecode fallback must charge \
              the same executed path"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_map_assoc_executes_through_rebuilt_helper_context() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_execution_fixture(&bif_table, "map_ops_test", "assoc_guarded", 3);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, fixture.registration);
+        hook.sync_epoch(&epoch);
+        assert_eq!(
+            hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+        assert!(
+            hook.cache.borrow().compiled.is_empty(),
+            "retained map execution must not populate the dynamic cache"
+        );
+        let retained_key = cache_key(fixture.module.as_ref(), &fixture.function, fixture.arity);
+        let retained_context = hook
+            .static_entries
+            .borrow()
+            .get(&retained_key)
+            .expect("retained assoc_guarded/3 is published")
+            .code_ctx();
+        assert_ne!(
+            retained_context,
+            fixture.compiled.entry_handle().code_ctx,
+            "the retained map helper must use the catalog-rebuilt context"
+        );
+
+        let seed = Term::atom("seed".parse().expect("seed atom"));
+        let answer = Term::atom("answer".parse().expect("answer atom"));
+        let original = Term::map_from_pairs(vec![(seed.clone(), Term::int(1))]);
+        let args = [original.clone(), answer.clone(), Term::int(42)];
+        let expected = Term::map_from_pairs(vec![(seed, Term::int(1)), (answer, Term::int(42))]);
+        let mut retained_regs = args.to_vec();
+        let mut retained_fcalls = BUDGET;
+        let retained_result = match dreamvm_interp::LeafJitHook::try_call(
+            &hook,
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &mut retained_regs,
+            &bif_table,
+            &mut retained_fcalls,
+            false,
+            Some(&fixture.module),
+            &epoch,
+            None,
+        ) {
+            LeafJitOutcome::Ran(Ok(result)) => result,
+            _ => panic!("retained assoc_guarded/3 must complete natively"),
+        };
+        let retained_reductions = BUDGET - retained_fcalls;
+        let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &args,
+            &bif_table,
+            BUDGET,
+        );
+
+        assert_eq!(original, args[0], "native map association is persistent");
+        assert_eq!(retained_result, expected);
+        assert_eq!(retained_result, bytecode_result);
+        assert_eq!(
+            retained_reductions, bytecode_reductions,
+            "retained helper dispatch and typed bytecode must charge the same path"
         );
     }
 
