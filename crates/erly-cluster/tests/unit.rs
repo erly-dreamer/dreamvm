@@ -871,6 +871,18 @@ fn supervision_tree_child_bad_type_returns_error() {
     ));
 }
 
+#[test]
+fn supervision_tree_parser_classifies_badrpc() {
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(Atom::known("sup"));
+    let (_, _, parser) = erly_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "supervisor:which_children/1",
+        "nodedown",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // app::count_children
 // ---------------------------------------------------------------------------
@@ -918,6 +930,18 @@ fn count_children_missing_counter_returns_error() {
     ));
 }
 
+#[test]
+fn count_children_parser_classifies_badrpc() {
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(Atom::known("kernel_sup"));
+    let (_, _, parser) = erly_cluster::app::count_children(&mut rpc, root).expect("count_children");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "supervisor:count_children/1",
+        "nodedown",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // app::application_master
 // ---------------------------------------------------------------------------
@@ -941,6 +965,18 @@ fn application_master_parses_undefined() {
         .parse(Term::Atom(Atom::known("undefined")))
         .expect("parse undefined");
     assert_eq!(result, None);
+}
+
+#[test]
+fn application_master_parser_classifies_badrpc() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        erly_cluster::app::application_master(&mut rpc, Atom::known("kernel")).expect("get_master");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "application_controller:get_master/1",
+        "nodedown",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -992,6 +1028,19 @@ fn application_master_child_parses_error() {
     assert_eq!(result, None);
 }
 
+#[test]
+fn application_master_child_parser_classifies_badrpc() {
+    let mut rpc = test_rpc();
+    let master = test_pid();
+    let (_, _, parser) =
+        erly_cluster::app::application_master_child(&mut rpc, master).expect("get_child");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "application_master:get_child/1",
+        "nodedown",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ets::all
 // ---------------------------------------------------------------------------
@@ -1030,6 +1079,17 @@ fn ets_all_rejects_pid_in_list() {
             ..
         }
     ));
+}
+
+#[test]
+fn ets_all_parser_classifies_badrpc() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = erly_cluster::ets::all(&mut rpc).expect("ets:all");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "ets:all/0",
+        "nodedown",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1295,6 +1355,19 @@ fn ets_info_absent_key_leaves_field_none() {
         .expect("table exists");
     assert_eq!(result.size, Some(42));
     assert_eq!(result.memory, None);
+}
+
+#[test]
+fn ets_info_parser_classifies_badrpc() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(Atom::known("t"));
+    let (_, _, parser) =
+        erly_cluster::ets::info(&mut rpc, table, EtsInfoKeys::default_set()).expect("ets:info");
+    assert_badrpc(
+        parser.parse(badrpc("nodedown")).expect_err("badrpc"),
+        "ets:info/1",
+        "nodedown",
+    );
 }
 
 // ---------------------------------------------------------------------------

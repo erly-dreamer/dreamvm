@@ -282,6 +282,9 @@ pub fn all(
 }
 
 fn parse_all(t: Term) -> Result<Vec<EtsTableId>, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "ets:all/0") {
+        return Err(err);
+    }
     let items = expect_list(&t, "ets:all reply")?;
     let mut ids = Vec::with_capacity(items.len());
     for item in items {
@@ -328,6 +331,9 @@ pub fn info(
 }
 
 fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<Option<EtsInfo>, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "ets:info/1") {
+        return Err(err);
+    }
     // Table not found.
     if let Term::Atom(ref a) = t
         && a.as_str() == "undefined"

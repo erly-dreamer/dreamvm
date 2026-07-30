@@ -256,6 +256,9 @@ fn parse_which_children(
     mut t: Term,
     supervisor: SupervisorRef,
 ) -> Result<SupervisionTree, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "supervisor:which_children/1") {
+        return Err(err);
+    }
     expect_list(&t, "which_children reply")?;
     let items = match &mut t {
         Term::Nil => Vec::new(),
@@ -347,6 +350,9 @@ pub fn application_master(
 }
 
 fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "application_controller:get_master/1") {
+        return Err(err);
+    }
     match &t {
         Term::Atom(a) if a.as_str() == "undefined" => Ok(None),
         Term::Pid(p) => Ok(Some(p.clone())),
@@ -378,6 +384,9 @@ pub fn count_children(
 }
 
 fn parse_count_children(t: Term) -> Result<ChildCounts, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "supervisor:count_children/1") {
+        return Err(err);
+    }
     let mut counts = ChildCounts {
         specs: 0,
         active: 0,
@@ -446,6 +455,9 @@ pub fn application_master_child(
 }
 
 fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
+    if let Some(err) = crate::parsers::badrpc_error(&t, "application_master:get_child/1") {
+        return Err(err);
+    }
     match &t {
         Term::Atom(a) if a.as_str() == "error" => Ok(None),
         Term::Tuple(elements) if elements.len() == 2 => {
