@@ -3,7 +3,8 @@
 Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
-`erly-eprof`, `erly-rpc`, `erly-erldist-blocking`)
+`erly-eprof`, `erly-file`, `erly-rpc`, `erly-rpc-blocking`,
+`erly-erldist`, `erly-erldist-blocking`)
 Peer-OTP: R14B+ (eprof gen_server redesign landed in R14B; the
 `start_profiling/1,2,3` + `stop_profiling/0` + `analyze/2` surface
 wrapped here has been stable since that release; `since` annotation
@@ -456,8 +457,9 @@ out-of-scope per the stewardship trust model.
 ## Runtime stance
 
 I/O-allowed (Layer 5): owns a `DistConnection` (blocking I/O).
-Std-only plus `erly-symbols`, `erly-etf`, `erly-eprof`,
-`erly-rpc`, `erly-erldist-blocking`, and `thiserror`. No tokio,
+Std-only plus `erly-symbols`, `erly-etf`, `erly-eprof`, `erly-file`,
+`erly-rpc`, `erly-rpc-blocking`, `erly-erldist`,
+`erly-erldist-blocking`, and `thiserror`. No tokio,
 no async-std, no salsa, no logging. `Send`; not `Sync`.
 
 ## Open questions
