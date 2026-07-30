@@ -133,6 +133,15 @@ not the natural Rust-type boundary. Variants produced:
   which DOES consume a trailing exponent. So `1.0e5` parses to
   the double `100000.0` (NOT `1.0` with `e5` dangling). The
   parser mirrors C `strtod` semantics for the `.`-bearing case.
+  An overflowing literal (`1.0e999`) is rejected with `BadFloat`,
+  which is parity with `ei`, not a divergence: `sscanf("%lf")`
+  yields `HUGE_VAL` (infinity) and reports success, then
+  `ei_encode_double` returns `-1` for any non-finite value
+  ("Erlang does not handle Inf and NaN",
+  `lib/erl_interface/src/encode/encode_double.c`). `EtfFloat`
+  refuses non-finite values for the same reason, so the parser
+  surfaces a typed error rather than panicking or shortening the
+  prefix until it parses to a truncated mantissa.
   A bare `1e10` (no `.`) is an INTEGER scan: `pdigit` stops at
   `e`, `sscanf("%ld")` reads `1`, and `e10` is trailing.
 - `Term::Atom(Atom)` for bare atoms (`[A-Za-z0-9_@]*` starting
@@ -181,6 +190,7 @@ pub enum ParseErrorKind {
     BadList,           // plist returned -1 (e.g. [1,] or [1|2,3])
     BadTuple,          // ptuple returned -1 (e.g. {1,} or {,})
     BadMap,            // map structural failure (missing =>, bad separator)
+    BadFloat,          // float literal yields no finite f64 (ei's ei_encode_double rejects non-finite too)
 }
 ```
 

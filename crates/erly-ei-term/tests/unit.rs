@@ -141,6 +141,40 @@ fn float_followed_by_multibyte_utf8_does_not_panic() {
 }
 
 #[test]
+fn float_overflow_is_rejected_not_fabricated() {
+    // Rust's f64::from_str returns Ok(inf) on overflow, so the
+    // prefix-shortening loop accepts the whole run as infinity and the old
+    // `EtfFloat::try_from(value).expect(...)` panicked -- on the public API,
+    // on caller-supplied bytes. ei rejects the same literal
+    // (ei_encode_double returns -1 for non-finite), so BadFloat is parity.
+    assert_eq!(err("1.0e999"), ParseErrorKind::BadFloat);
+    assert_eq!(err("-1.0e999"), ParseErrorKind::BadFloat);
+    assert_eq!(err("+1.0e999"), ParseErrorKind::BadFloat);
+    // Nested inside collections: the element's own kind surfaces, not
+    // BadList / BadTuple / BadMap.
+    assert_eq!(err("[1.0e999]"), ParseErrorKind::BadFloat);
+    assert_eq!(err("{a,1.0e999}"), ParseErrorKind::BadFloat);
+    assert_eq!(err("#{a => 1.0e999}"), ParseErrorKind::BadFloat);
+}
+
+#[test]
+fn float_overflow_offset_names_the_literal() {
+    // The offset is the first byte of the literal, matching the crate's
+    // other span-anchored errors (AtomTooLong uses the atom's start).
+    let e = parse_term_only(b"[7,1.0e999]").expect_err("source rejected");
+    assert_eq!(e.kind, ParseErrorKind::BadFloat);
+    assert_eq!(e.offset, 3);
+}
+
+#[test]
+fn float_underflow_is_zero_not_an_error() {
+    // Underflow is not overflow: f64::from_str returns Ok(0.0), which is
+    // finite, and C strtod does the same. No error.
+    let p = parse_term(b"1.0e-999").unwrap();
+    assert_eq!(p.term, Term::Float(EtfFloat::try_from(0.0).unwrap()));
+}
+
+#[test]
 fn bare_exponent_int_is_integer_then_trailing() {
     // No `.`, so pdigit takes the integer path: "1e10" -> int 1, then
     // "e10" trailing.

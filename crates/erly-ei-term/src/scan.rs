@@ -347,7 +347,7 @@ impl Scanner<'_> {
             // matching `ei`). The VALUE is computed from `start..end`;
             // the CURSOR is left at `self.pos` (the mantissa end).
             let tail = &self.bytes[start..];
-            Ok(Term::Float(strtod_value(tail)))
+            Ok(Term::Float(strtod_value(tail, start)?))
         } else {
             Ok(int_to_term(scan_long(scanned)))
         }
@@ -643,7 +643,25 @@ fn scan_long(scanned: &[u8]) -> i64 {
 /// (sign, digits, `.`, `e`/`E`, exponent sign, exponent digits); it
 /// rejects the hex-float and `inf`/`nan` words that the `.`-gated
 /// `pdigit` path can never deliver.
-fn strtod_value(tail: &[u8]) -> EtfFloat {
+///
+/// # Overflow
+///
+/// Rust's `f64::from_str` returns `Ok(inf)` on overflow, not `Err`, so
+/// the loop below accepts the full run of `1.0e999` as infinity rather
+/// than shortening the prefix. That matches C `strtod`, which returns
+/// `HUGE_VAL` and sets `ERANGE` while still reporting a successful
+/// conversion to `sscanf`.
+///
+/// `ei` then rejects the value: `pdigit` hands the double to
+/// `ei_x_encode_double`, and `ei_encode_double` returns `-1` for any
+/// non-finite input ("Erlang does not handle Inf and NaN",
+/// `lib/erl_interface/src/encode/encode_double.c`). So does the BEAM's
+/// own ETF decoder, and so does `EtfFloat`. Surfacing
+/// [`ParseErrorKind::BadFloat`] is therefore parity with `ei`, not a
+/// divergence from it -- and the alternative, shortening the prefix
+/// until it parses finite, would fabricate a truncated mantissa from
+/// input the upstream refuses outright.
+fn strtod_value(tail: &[u8], offset: usize) -> Result<EtfFloat, ParseError> {
     // First take the maximal prefix of bytes that can appear in a
     // C decimal float (`strtod`): sign, digits, dot, `e`/`E`. This is
     // pure-ASCII, so the slicing below is always on char boundaries
@@ -667,13 +685,15 @@ fn strtod_value(tail: &[u8]) -> EtfFloat {
             break v;
         }
         if end == 0 {
-            // Unreachable: `pdigit` guarantees a `.`-bearing mantissa
-            // prefix that `from_str` accepts (e.g. "1.").
-            break 0.0;
+            // Unreachable today: `pdigit` is entered only on `[+-]?<digit>`,
+            // and every byte of that opener is in the `float_len` set, so
+            // `s[..1]` (or `s[..2]` with a sign) parses. Erroring rather
+            // than substituting `0.0` keeps it that way -- if a future
+            // change to `pdigit`'s entry condition ever reaches here, the
+            // parser fails loud instead of fabricating a zero.
+            return Err(ParseError::new(offset, ParseErrorKind::BadFloat));
         }
         end -= 1;
     };
-    // `pdigit` floats are always finite (no inf/nan literal reaches
-    // this path), so EtfFloat construction cannot fail.
-    EtfFloat::try_from(value).expect("pdigit float is finite")
+    EtfFloat::try_from(value).map_err(|_| ParseError::new(offset, ParseErrorKind::BadFloat))
 }

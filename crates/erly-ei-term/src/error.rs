@@ -61,6 +61,16 @@ pub enum ParseErrorKind {
     /// trailing comma.
     #[error("malformed map")]
     BadMap,
+    /// A float literal that does not yield a finite `f64` -- in practice one
+    /// whose magnitude overflows (e.g. `1.0e999`).
+    ///
+    /// `ei` rejects it too: `sscanf("%lf")` yields `HUGE_VAL` (infinity), and
+    /// `pdigit` hands that straight to `ei_x_encode_double`, whose
+    /// `ei_encode_double` returns `-1` for any non-finite value
+    /// (`lib/erl_interface/src/encode/encode_double.c` -- "Erlang does not
+    /// handle Inf and NaN"). The offset names the first byte of the literal.
+    #[error("float literal does not yield a finite f64")]
+    BadFloat,
 }
 
 impl ParseError {

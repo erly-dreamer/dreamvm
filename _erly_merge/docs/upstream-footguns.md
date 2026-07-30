@@ -1310,6 +1310,31 @@ maintainer action, never an agent one.
   pattern. Scope docs declaring `NodeError`-style variants should mirror
   this naming convention.
 
+### Rust's `f64::from_str` returns `Ok(inf)` on overflow, not `Err`
+
+- **Audit:** are you porting a C `strtod` / `sscanf("%lf")` path, or otherwise
+  feeding `str::parse::<f64>()` output into something that refuses non-finite
+  values (`EtfFloat`, ETF `NEW_FLOAT_EXT`, `ei_encode_double`)?
+- **What bit us:** `"1.0e999".parse::<f64>()` is `Ok(f64::INFINITY)`, not
+  `Err`. A prefix-shortening loop that treats `Err` as "shorten and retry"
+  therefore accepts the whole run and hands infinity onward. In
+  `erly-ei-term`'s `strtod_value` that infinity reached
+  `EtfFloat::try_from(value).expect("pdigit float is finite")` and panicked --
+  on the public `parse_term` API, on caller-supplied bytes, for a seven-byte
+  input. The comment justifying the `expect` reasoned about which *literals*
+  `pdigit` admits and never considered overflow of an admitted literal.
+  C `strtod` behaves the same way (`HUGE_VAL` plus `ERANGE`, and `sscanf`
+  still reports success), so the divergence is not with C -- it is with the
+  assumption that a parse failure shows up as a parse failure.
+- **Real upstream bug?** No -- both Rust and C document the behaviour. The
+  footgun is that neither surfaces it through the `Result`.
+- **Mitigation:** check finiteness explicitly at the boundary rather than
+  relying on the parse to fail. `crates/erly-ei-term/src/scan.rs`
+  (`strtod_value`) returns `ParseErrorKind::BadFloat`, which is parity with
+  `ei`: `ei_encode_double` returns `-1` for any non-finite input
+  (`lib/erl_interface/src/encode/encode_double.c`, "Erlang does not handle
+  Inf and NaN").
+
 ## Conventions
 
 - Each entry is a level-3 heading under the relevant domain.
