@@ -502,7 +502,10 @@ receive coverage has a focused runtime counterpart: retained
 `trace_events:recv_one/0` remains `NoCatalogEntry`, preserves the bytecode
 budget before its zero-timeout receive returns `no_message`, and does not
 prevent the same artifact's retained `add/2` sibling from publishing and
-executing natively. Generated-release
+executing natively. Rejected fun construction has the same focused runtime
+boundary: retained `fun_call_test:apply_badarity/0` remains `NoCatalogEntry`,
+publishes no retained text, preserves the pre-replay budget, and returns
+`badarity_caught` through exact bytecode. Generated-release
 coverage separately certifies ordinary and recursive process call tracing keeps
 retained text inactive, and that an ordinary specialization miss replays through
 typed bytecode. Focused retained-runtime tests use the real `rec_mutual`

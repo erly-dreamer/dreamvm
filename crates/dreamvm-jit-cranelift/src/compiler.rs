@@ -20853,6 +20853,84 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_fun_badarity_fallback_preserves_budget_and_exact_bytecode() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+            .expect("dense test BIF table");
+        let (module, registration) =
+            crate::static_catalog::tests::fixture_artifact_registration(bif_abi, "fun_call_test");
+        assert!(
+            !registration.entries().is_empty(),
+            "the real artifact must retain native siblings"
+        );
+        let (function, arity, entry_label) = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.name.atom().as_str() == "apply_badarity" && function.arity == 0
+            })
+            .map(|function| (function.name.clone(), function.arity, function.entry.0))
+            .expect("fun_call_test contains apply_badarity/0");
+        assert!(
+            registration
+                .entries()
+                .iter()
+                .all(|entry| entry.definition().entry_label() != entry_label),
+            "fun construction must remain absent from the retained catalog"
+        );
+
+        let module = Arc::new(module);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, registration);
+        hook.sync_epoch(&epoch);
+        let fallback = match hook.install_static_entry(
+            module.as_ref(),
+            Some(module.as_ref()),
+            &function,
+            arity,
+            &bif_table,
+            &epoch,
+        ) {
+            StaticEntryInstall::NonNative(reason @ StaticEntryFallback::NoCatalogEntry) => reason,
+            outcome => panic!("retained apply_badarity/0 must be typed fallback: {outcome:?}"),
+        };
+        hook.record_static_fallback(module.as_ref(), &function, arity, fallback);
+        assert!(hook.static_entries.borrow().is_empty());
+
+        let mut regs = Vec::new();
+        let mut fcalls = BUDGET;
+        assert!(matches!(
+            dreamvm_interp::LeafJitHook::try_call(
+                &hook,
+                module.as_ref(),
+                &function,
+                arity,
+                &mut regs,
+                &bif_table,
+                &mut fcalls,
+                false,
+                Some(&module),
+                &epoch,
+                None,
+            ),
+            LeafJitOutcome::InterpreterOnly
+        ));
+        assert!(regs.is_empty());
+        assert_eq!(
+            fcalls, BUDGET,
+            "fun fallback must leave bytecode's budget untouched"
+        );
+
+        let (result, reductions) =
+            retained_bytecode_execution(module.as_ref(), &function, arity, &[], &bif_table, BUDGET);
+        assert_eq!(result, Term::atom("badarity_caught".parse().expect("atom")));
+        assert!(reductions > 0);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_reductions(
         function_name: &str,
         arity: u32,

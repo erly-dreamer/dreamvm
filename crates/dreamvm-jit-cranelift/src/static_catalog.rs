@@ -812,6 +812,45 @@ pub(crate) mod tests {
         AtomIndex,
         u32,
     ) {
+        let (module, registration) =
+            fixture_artifact_registration_with_entries(bif_abi, fixture, entry_for);
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.name.atom().as_str() == function_name && function.arity == arity
+            })
+            .unwrap_or_else(|| panic!("{fixture} contains {function_name}/{arity}"));
+        assert!(
+            registration
+                .entries()
+                .iter()
+                .any(|entry| { entry.definition().entry_label() == function.entry.0 }),
+            "{fixture} has a catalog definition for {function_name}"
+        );
+        (
+            module.clone(),
+            registration,
+            function.name.clone(),
+            function.arity,
+        )
+    }
+
+    pub(crate) fn fixture_artifact_registration(
+        bif_abi: Fingerprint,
+        fixture: &str,
+    ) -> (DreamModule, &'static StaticArtifactRegistration) {
+        fixture_artifact_registration_with_entries(bif_abi, fixture, |_| Some(retained_entry))
+    }
+
+    fn fixture_artifact_registration_with_entries(
+        bif_abi: Fingerprint,
+        fixture: &str,
+        entry_for: impl Fn(
+            NativeFunctionIdentity,
+        )
+            -> Option<unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64>,
+    ) -> (DreamModule, &'static StaticArtifactRegistration) {
         let bif_table = BifTable::new();
         let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
@@ -826,13 +865,6 @@ pub(crate) mod tests {
         let product = crate::compiler::emit_static_module_artifact(&module, &key, &bif_table)
             .unwrap_or_else(|error| panic!("{fixture} artifact emission succeeds: {error}"))
             .unwrap_or_else(|| panic!("{fixture} has native definitions"));
-        let function = module
-            .functions
-            .iter()
-            .find(|function| {
-                function.name.atom().as_str() == function_name && function.arity == arity
-            })
-            .unwrap_or_else(|| panic!("{fixture} contains {function_name}/{arity}"));
         let plan = StaticArtifactRegistrationPlan::from_manifest(product.manifest());
         let entries: &'static [StaticEntryDescriptor] = Box::leak(
             plan.entries()
@@ -879,22 +911,7 @@ pub(crate) mod tests {
             materials,
             entries,
         )));
-        let definition = product
-            .manifest()
-            .definitions()
-            .iter()
-            .find(|definition| {
-                definition.identity().entry_label() == function.entry.0
-                    && definition.entry_ordinal().is_some()
-            })
-            .unwrap_or_else(|| panic!("{fixture} has a catalog definition for {function_name}"));
-        assert_eq!(definition.identity().entry_label(), function.entry.0);
-        (
-            module.clone(),
-            registration,
-            function.name.clone(),
-            function.arity,
-        )
+        (module, registration)
     }
 
     fn artifact(
