@@ -96,6 +96,13 @@ pub use error::CprofError;
 pub use probe::probe;
 pub use types::{CprofAnalysis, CprofFunction, CprofModule};
 
+// Re-export the term and identity types that appear in public field,
+// variant, and parameter positions (`CprofModule::module`,
+// `CprofFunction::mfa`, `CprofError::Etf`, `parse_term`) so callers do
+// not need direct deps on `erly-etf` / `erly-symbols`.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_symbols::{Atom, Mfa};
+
 /// Parse ETF-encoded bytes (with the 131 version prefix) of a
 /// `cprof:analyse/0`, `cprof:analyse/1`, or `cprof:analyse/2`
 /// return term.

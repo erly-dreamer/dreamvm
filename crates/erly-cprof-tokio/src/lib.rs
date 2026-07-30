@@ -116,6 +116,12 @@ pub use erly_erldist_tokio::ConnectOptions;
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
-// Re-export Term so callers pattern-matching on BadRpc { reason } or
-// UnexpectedReply { term } variants do not need a direct erly-etf dep.
-pub use erly_etf::Term;
+// Re-export the term, identity, and rpc-marker types carried by public
+// fields and error variants (`BadRpc { reason }`, `UnexpectedReply
+// { term }`, `CprofError::Etf`, `CprofScope::Module`,
+// `CprofFunction::mfa`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
+// pattern-matching them need no direct `erly-etf` / `erly-symbols` /
+// `erly-rpc` dependency.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+pub use erly_symbols::{Atom, Mfa};

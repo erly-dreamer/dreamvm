@@ -118,6 +118,16 @@ pub use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 
+// Re-export the term, identity, and rpc-marker types carried by public
+// fields and error variants (`BadRpc { reason }`, `UnexpectedReply
+// { term }`, `CprofError::Etf`, `CprofScope::Module`,
+// `CprofFunction::mfa`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
+// pattern-matching them need no direct `erly-etf` / `erly-symbols` /
+// `erly-rpc` dependency.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+pub use erly_symbols::{Atom, Mfa};
+
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
 /// Production callers should not depend on this module: shape and

@@ -228,6 +228,7 @@ pub enum CprofClientError {
     Decode { call: &'static str, source: CprofError },
     InvalidWindow(&'static str),
     SpawnNotNegotiated(SpawnNotNegotiated),
+    WireEncode(WireEncodeError),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str },
     ZeroCreation(erly_rpc::ZeroCreation),
@@ -336,6 +337,9 @@ pub enum CprofClientError {
 - `CprofScope` enum with `All`, `OnLoad`, `Module`, `Function`, `Mfa` variants.
 - `CprofClientError` defined with all listed variants.
 - `From<CprofError>` and `From<SpawnNotNegotiated>` implemented.
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`);
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`); `Atom`, `Mfa`
+  (from `erly-symbols`).
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:

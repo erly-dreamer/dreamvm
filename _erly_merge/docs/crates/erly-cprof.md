@@ -73,6 +73,13 @@ pub fn parse_bytes(bytes: &[u8])
 pub fn parse_term(term: erly_etf::Term)
     -> Result<CprofAnalysis, CprofError>;
 
+// ----- re-exports ---------------------------------------------------
+
+// The term and identity types carried by public fields, variants, and
+// parameters, so callers need no direct `erly-etf` / `erly-symbols` dep.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_symbols::{Atom, Mfa};
+
 // ----- types -------------------------------------------------------
 
 /// A parsed cprof analysis result.
@@ -250,6 +257,8 @@ cprof never produces fun-form MFAs.
 - `parse_bytes`, `parse_term`, `CprofAnalysis`,
   `CprofModule`, `CprofFunction`, `CprofError`
   implemented as documented (MFA values are `erly_symbols::Mfa`).
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`); `Atom`, `Mfa`
+  (from `erly-symbols`).
 - Real-fixture corpus committed under
   `crates/erly-cprof/tests/fixtures/`:
   - **typical-analyse-1/**: ETF bytes of `cprof:analyse(0)`

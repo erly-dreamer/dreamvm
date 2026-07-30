@@ -109,7 +109,11 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
 `CprofAnalysis`, `CprofError`, `CprofFunction`, `CprofModule` are
 re-exported from `erly-cprof`. `DFlags`, `HandshakeIdentity`, `HandshakeRole`,
 `PeerInfo` are re-exported from `erly-erldist`. `ConnectOptions` is
-re-exported from `erly-erldist-tokio`.
+re-exported from `erly-erldist-tokio`. `DecodeError` and `Term` are
+re-exported from `erly-etf`, `SpawnNotNegotiated` and `ZeroCreation`
+from `erly-rpc`, and `Atom` and `Mfa` from `erly-symbols`, so callers
+pattern-matching the error variants and analysis fields need no direct
+dependency on those crates.
 
 Note: all BIF methods take `&self` (not `&mut self`) because the async
 driver task owns the adapter; the client is a handle, not a state machine
@@ -260,6 +264,8 @@ itself exits unexpectedly mid-call.
 - `From<DriveError<E>>` implemented for `CprofTokioClientError`.
 - `CprofScope` and `WireEncodeError` re-exported from `erly-cprof-blocking`.
 - Analysis output types re-exported from `erly-cprof`.
+- `DecodeError`, `Term`, `SpawnNotNegotiated`, `ZeroCreation`, `Atom`,
+  and `Mfa` re-exported from their canonical crates.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:
