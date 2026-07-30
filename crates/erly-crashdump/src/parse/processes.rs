@@ -70,9 +70,9 @@ fn parse_proc_body<'a>(
     let mut monitors: Vec<MonitorTarget> = Vec::new();
     let mut reductions: u64 = 0;
     let mut memory_bytes: Option<u64> = None;
-    let mut program_counter: Option<String> = None;
-    let mut spawned_by: Option<String> = None;
-    let mut internal_state: Option<String> = None;
+    let mut program_counter: Option<&'a str> = None;
+    let mut spawned_by: Option<&'a str> = None;
+    let mut internal_state: Option<&'a str> = None;
     let mut heap_unused: Option<u64> = None;
     let mut old_heap_unused: Option<u64> = None;
     let mut bin_vheap: Option<u64> = None;
@@ -170,9 +170,9 @@ fn parse_proc_body<'a>(
                 monitors = m;
             }
             "Memory" => memory_bytes = val.trim_end().parse().ok(),
-            "Program counter" => program_counter = Some(val.trim_end().to_string()),
-            "Spawned by" => spawned_by = Some(val.trim_end().to_string()),
-            "Internal State" => internal_state = Some(val.trim_end().to_string()),
+            "Program counter" => program_counter = Some(val.trim_end()),
+            "Spawned by" => spawned_by = Some(val.trim_end()),
+            "Internal State" => internal_state = Some(val.trim_end()),
             "Heap unused" => heap_unused = val.trim_end().parse().ok(),
             "OldHeap unused" => old_heap_unused = val.trim_end().parse().ok(),
             "BinVHeap" => bin_vheap = val.trim_end().parse().ok(),

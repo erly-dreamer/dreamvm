@@ -50,7 +50,7 @@ fn sample_process() -> ProcessEntry<'static> {
         reductions: 987654,
         memory_bytes: Some(21000),
         program_counter: None,
-        spawned_by: Some("<0.41.0>".to_string()),
+        spawned_by: Some("<0.41.0>"),
         internal_state: None,
         heap_unused: Some(100),
         old_heap_unused: None,
@@ -138,7 +138,7 @@ fn builder_dump_encodes_and_reparses() {
     assert_eq!(p.heap_total_words, 2584);
     assert_eq!(p.old_heap_words, Some(6772));
     assert_eq!(p.memory_bytes, Some(21000));
-    assert_eq!(p.spawned_by.as_deref(), Some("<0.41.0>"));
+    assert_eq!(p.spawned_by, Some("<0.41.0>"));
     assert_eq!(p.links.len(), 1);
     assert_eq!(p.links[0].id(), 41);
     let mfa = p.spawned_as.as_ref().expect("spawned_as survives");

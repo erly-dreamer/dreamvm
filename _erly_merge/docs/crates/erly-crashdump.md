@@ -308,13 +308,13 @@ pub struct ProcessEntry<'a> {
     pub memory_bytes: Option<u64>,
     /// Program counter, verbatim from the `Program counter:` line
     /// (e.g. `"0x... (mod:fun/arity + offset)"`).
-    pub program_counter: Option<String>,
+    pub program_counter: Option<&'a str>,
     /// Pid of the process that spawned this one, verbatim from the
-    /// `Spawned by:` line. Carried as a string because OTP emits
+    /// `Spawned by:` line. Carried as text because OTP emits
     /// non-pid sentinels here for system processes (e.g. `"<>"`).
-    pub spawned_by: Option<String>,
+    pub spawned_by: Option<&'a str>,
     /// Internal state, verbatim from the `Internal State:` line.
-    pub internal_state: Option<String>,
+    pub internal_state: Option<&'a str>,
     /// Unused words on the young heap (from `Heap unused:`).
     pub heap_unused: Option<u64>,
     /// Unused words on the old heap (from `OldHeap unused:`).
@@ -822,7 +822,9 @@ via `is_truncated()`.
   projections retain source-order scans where diagnostic ordering
   is observable.
   Allocation is one `Vec` per typed projection plus a
-  `SectionIndex` of borrows.
+  `SectionIndex` of borrows. Verbatim process text, including
+  program counters, spawning identities, and internal state,
+  borrows directly from the source.
 - Budget: linear in file size, under 2 seconds per GB on a
   modern machine for the typed-projection pipeline. The
   section-index build is the hot path; per-line parsing of
