@@ -315,22 +315,25 @@ impl Encoder<'_> {
         }
         // mv0 / mv1: latin-1 ATOM_EXT when representable, else UTF-8.
         let s = atom.as_str();
-        let latin1_len = s.chars().count();
-        let is_latin1 = s.chars().all(|c| (c as u32) <= 0xFF);
+        let start = self.out.len();
+        self.push_u8(TAG_ATOM_EXT);
+        self.push_u16_be(0);
+        let mut latin1_len = 0u16;
         // OTP's latin-1 cap is 255 *characters*; a latin-1 atom has
         // at most 255 chars by construction (`Atom::from_latin1`),
         // but UTF-8 atoms can carry up to 255 codepoints that are all
         // <= U+00FF, which still fits. Guard defensively all the same.
-        if is_latin1 && latin1_len <= 255 {
-            self.push_u8(TAG_ATOM_EXT);
-            self.push_u16_be(latin1_len as u16);
-            // Each codepoint <= U+00FF maps to exactly one latin-1 byte.
-            for c in s.chars() {
-                self.push_u8(c as u8);
+        for c in s.chars() {
+            if (c as u32) > 0xFF || latin1_len == 255 {
+                self.out.truncate(start);
+                self.write_atom_utf8(atom);
+                return;
             }
-        } else {
-            self.write_atom_utf8(atom);
+            // Each codepoint <= U+00FF maps to exactly one latin-1 byte.
+            self.push_u8(c as u8);
+            latin1_len += 1;
         }
+        self.out[start + 1..start + 3].copy_from_slice(&latin1_len.to_be_bytes());
     }
 
     /// Emit an atom in the canonical OTP-26+ UTF-8 form.
