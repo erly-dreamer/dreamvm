@@ -62,7 +62,8 @@
 //! - **Query methods** (all `async`): `which_children`, `count_children`,
 //!   `get_childspec`, `get_callback_module`.
 //! - **Mutation methods** (all `async`): `start_child`,
-//!   `restart_child`, `terminate_child`, `delete_child`.
+//!   `start_child_typed`, `restart_child`, `terminate_child`,
+//!   `delete_child`.
 //! - `close` - async shutdown.
 //!
 //! The codec types are re-exported from [`erly_supervisor`] so you do
@@ -93,8 +94,8 @@ pub use error::SupervisorClientError;
 // Re-export codec types tool builders routinely need so they don't have to
 // depend on `erly-supervisor` directly for the common cases.
 pub use erly_supervisor::{
-    ChildCounts, ChildInfo, ChildMutationReason, ChildState, ChildType, RestartChildOk,
-    StartChildResult,
+    ChildCounts, ChildInfo, ChildMutationReason, ChildSpec, ChildSpecType, ChildStart, ChildState,
+    ChildType, Modules, Restart, RestartChildOk, Shutdown, StartChildResult,
 };
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /

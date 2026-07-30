@@ -33,6 +33,8 @@ Destructive:
 - `terminate_child(sup_ref, id)`: terminate a running child.
 - `delete_child(sup_ref, id)`: remove a child spec from the supervisor.
 - `start_child(sup_ref, child_spec_or_args)`: dynamically start a new child.
+- `start_child_typed(sup_ref, spec)`: dynamically start a child from
+  the typed `ChildSpec` map builder.
 
 Caller profile: same as `erly-supervisor`: deployment orchestration
 tools, HCR safety auditors, supervision-tree walkers. The tokio client
@@ -56,8 +58,8 @@ test strategy).
 ### Crate-wide shape
 
 One struct (`SupervisorClient<A: AsyncAdapter + Send + 'static>`), two
-entry-point constructors, eight async BIF-wrapper methods, two timeout
-accessors, one peer accessor, one graceful shutdown method, one error type
+entry-point constructors, nine async client methods over eight BIFs, two
+timeout accessors, one peer accessor, one graceful shutdown method, one error type
 (`SupervisorClientError`), and re-exports of the codec's public surface.
 
 ### Entry points
@@ -102,6 +104,12 @@ sibling:
 - `terminate_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` (**DESTRUCTIVE**)
 - `delete_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` (**DESTRUCTIVE**)
 - `start_child(&self, sup_ref: Term, child_spec_or_args: Term) -> Result<StartChildResult, SupervisorClientError>` (**DESTRUCTIVE**)
+- `start_child_typed(&self, sup_ref: Term, spec: &ChildSpec) -> Result<StartChildResult, SupervisorClientError>` (**DESTRUCTIVE**)
+
+`start_child_typed` encodes the builder to OTP's canonical map form and
+returns the same result variants as `start_child`. The raw method remains
+available for legacy tuple-form specifications and `simple_one_for_one`
+extra-argument lists.
 
 `sup_ref` is an arbitrary `Term` encoding one of the five `sup_ref()` forms;
 use `erly_supervisor::sup_local` or `erly_supervisor::sup_pid` for the two
@@ -208,9 +216,10 @@ variants. Explicit `match` arm (not `#[from]`) per the family convention.
 - [x] `SupervisorClient::connect`, `with_adapter` present; `connect`
   performs dist handshake + local-caller synthesis via `erly-erldist-tokio`
   per ADR 0022.
-- [x] All eight async BIF methods implemented: `which_children`,
+- [x] All eight async BIFs implemented: `which_children`,
   `count_children`, `get_childspec`, `get_callback_module`, `restart_child`,
-  `terminate_child`, `delete_child`, `start_child`.
+  `terminate_child`, `delete_child`, and `start_child`, with both raw and
+  typed child-spec methods for `start_child/2`.
 - [x] Destructive verbs have doc-comments marking them destructive.
 - [x] `SupervisorClientError` implements `From<DriveError<A::Error>>` and
   `From<SupervisorError>`; lifts `BadRpc` top-level; adds `Connect`,
@@ -253,6 +262,8 @@ Happy-path drive-loop sanity tests for each of the eight BIFs via
 `MockAsyncAdapter`. Mirrors the blocking sibling's `tests/reply_unwrapping.rs`
 with async shapes. Also covers:
 
+- `start_child_typed` sends the complete typed child-spec option map and
+  preserves `StartChildResult` failures.
 - `get_childspec` with `{error, not_found}` returns `Ok(None)`.
 - Malformed reply paths for `which_children`, `count_children`, and
   `get_childspec` surface as `UnexpectedReply`.

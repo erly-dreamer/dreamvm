@@ -9,12 +9,14 @@
 //! - The `{error, not_found}` `get_childspec` case (`Ok(None)`).
 //! - The live-only error variants: `Adapter`, `RpcTimeout`, `NodeDown`.
 
+use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;
 
 use erly_supervisor_tokio::{
-    ChildCounts, ChildState, ChildType, ClosedReason, SupervisorClient, SupervisorClientError,
+    ChildCounts, ChildSpec, ChildSpecType, ChildStart, ChildState, ChildType, ClosedReason,
+    Modules, Restart, Shutdown, StartChildResult, SupervisorClient, SupervisorClientError,
 };
 
 fn atom(s: &str) -> erly_symbols::Atom {
@@ -371,13 +373,73 @@ async fn start_child_ok_pid_returns_started() {
 /// `start_child` with `{error, already_present}` returns `AlreadyPresent`.
 #[tokio::test]
 async fn start_child_already_present_returns_already_present() {
-    use erly_supervisor_tokio::StartChildResult;
     let reply = Term::Tuple(vec![atom_term("error"), atom_term("already_present")]);
     let live = build_live(vec![reply]);
     let result = live
         .start_child(atom_term("sup"), atom_term("child_spec"))
         .await
         .expect("start_child already_present is a typed result, not an error");
+    assert_eq!(result, StartChildResult::AlreadyPresent);
+}
+
+/// `start_child_typed` sends the complete child-spec map and decodes success.
+#[tokio::test]
+async fn start_child_typed_encodes_options_and_returns_started() {
+    let pid = make_pid();
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
+    let (adapter, sent) = MockAsyncAdapter::new(vec![reply]);
+    let live = SupervisorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let spec = ChildSpec::new(
+        atom_term("worker"),
+        ChildStart::new(
+            atom("worker_mod"),
+            atom("start_link"),
+            vec![Term::Integer(7)],
+        ),
+    )
+    .with_restart(Restart::Transient)
+    .with_shutdown(Shutdown::Millis(250))
+    .with_child_type(ChildSpecType::Worker)
+    .with_modules(Modules::List(vec![atom("worker_mod")]));
+
+    let result = live
+        .start_child_typed(atom_term("sup"), &spec)
+        .await
+        .expect("typed start_child");
+    assert_eq!(result, StartChildResult::Started { child: Some(pid) });
+
+    let messages = sent.lock().unwrap();
+    let DistMessage::RegSend { message, .. } = &messages[0] else {
+        panic!("expected RegSend, got {:?}", messages[0]);
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected RPC envelope tuple");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("expected RPC request tuple");
+    };
+    assert_eq!(request[1], atom_term("supervisor"));
+    assert_eq!(request[2], atom_term("start_child"));
+    assert_eq!(
+        request[3],
+        proper_list(vec![atom_term("sup"), spec.encode()])
+    );
+}
+
+/// `start_child_typed` retains the structured already-present result.
+#[tokio::test]
+async fn start_child_typed_already_present_returns_already_present() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("already_present")]);
+    let live = build_live(vec![reply]);
+    let spec = ChildSpec::new(
+        atom_term("worker"),
+        ChildStart::new(atom("worker_mod"), atom("start_link"), vec![]),
+    );
+
+    let result = live
+        .start_child_typed(atom_term("sup"), &spec)
+        .await
+        .expect("typed already_present is a result");
     assert_eq!(result, StartChildResult::AlreadyPresent);
 }
 

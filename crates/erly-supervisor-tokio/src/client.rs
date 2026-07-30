@@ -7,12 +7,13 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_supervisor::{
-    ChildCounts, ChildInfo, RestartChildOk, StartChildResult, encode_count_children_call,
-    encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
-    encode_restart_child_call, encode_start_child_call, encode_terminate_child_call,
-    encode_which_children_call, parse_count_children_reply, parse_delete_child_reply,
-    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
-    parse_start_child_reply, parse_terminate_child_reply, parse_which_children_reply,
+    ChildCounts, ChildInfo, ChildSpec, RestartChildOk, StartChildResult,
+    encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
+    encode_get_childspec_call, encode_restart_child_call, encode_start_child_call,
+    encode_start_child_call_typed, encode_terminate_child_call, encode_which_children_call,
+    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
+    parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,
+    parse_terminate_child_reply, parse_which_children_reply,
 };
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -237,6 +238,26 @@ impl<A: AsyncAdapter + Send + 'static> SupervisorClient<A> {
         let reply = self
             .0
             .run_rpc(encode_start_child_call(sup_ref, child_spec_or_args))
+            .await?;
+        parse_start_child_reply(reply, "supervisor:start_child").map_err(Into::into)
+    }
+
+    /// **DESTRUCTIVE.** `supervisor:start_child(SupRef, ChildSpec)` from a
+    /// typed [`ChildSpec`] builder.
+    ///
+    /// Encodes `spec` to OTP's map form. Use [`Self::start_child`] for a
+    /// legacy tuple-form child specification or `simple_one_for_one`
+    /// extra-argument list.
+    ///
+    /// Reference: `lib/stdlib/src/supervisor.erl::start_child/2`.
+    pub async fn start_child_typed(
+        &self,
+        sup_ref: Term,
+        spec: &ChildSpec,
+    ) -> Result<StartChildResult, SupervisorClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_start_child_call_typed(sup_ref, spec))
             .await?;
         parse_start_child_reply(reply, "supervisor:start_child").map_err(Into::into)
     }
