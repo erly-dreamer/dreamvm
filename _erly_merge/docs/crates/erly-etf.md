@@ -439,14 +439,16 @@ sites `.map_err` to their own error type. Helpers:
     map, binary). Reference ID words decode in a fixed five-word stack
     buffer. Numeric ordering uses borrowed or inline magnitude views and
     virtual bit shifts rather than allocating temporary normalization
-    buffers. List ordering walks compact segments and list-valued tails with
-    borrowed cursors rather than cloning suffixes. Map ordering sorts indices
-    in fixed storage through OTP's flatmap limit; larger maps share one heap
-    index buffer between both operands. Atoms reuse `Arc<str>` from
-    `erly-symbols`. String extraction validates borrowed binary bytes before
-    allocating its owned `String`, so malformed UTF-8 has no discarded payload
-    allocation. Rare native-record and compiled-fun payloads are boxed so their
-    fields do not inflate every `Term`; the 64-bit layout is pinned at 56 bytes.
+    buffers. Legacy float encoding formats through its fixed wire-field buffer
+    without temporary strings. List ordering walks compact segments and
+    list-valued tails with borrowed cursors rather than cloning suffixes. Map
+    ordering sorts indices in fixed storage through OTP's flatmap limit; larger
+    maps share one heap index buffer between both operands. Atoms reuse
+    `Arc<str>` from `erly-symbols`. String extraction validates borrowed binary
+    bytes before allocating its owned `String`, so malformed UTF-8 has no
+    discarded payload allocation. Rare native-record and compiled-fun payloads
+    are boxed so their fields do not inflate every `Term`; the 64-bit layout is
+    pinned at 56 bytes.
 - Benchmarks: Criterion target in `crates/erly-etf/benches/etf.rs`,
   three input sizes (small term, 1 KB, 1 MB) for both decode and
   encode, a maximum-size 64 KB `STRING_EXT` decode workload, plus an

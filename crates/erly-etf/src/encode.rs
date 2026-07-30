@@ -54,6 +54,8 @@
 //! take a direct path so ordinary encoding does not allocate a continuation
 //! stack.
 
+use core::fmt::{self, Write as _};
+
 use erly_symbols::Atom;
 
 use crate::Term;
@@ -550,11 +552,31 @@ impl Encoder<'_> {
     /// digits, `e`, a sign, and at least two exponent digits -- e.g.
     /// `3.14` -> `"3.14000000000000012434e+00"`.
     fn write_float_ext(&mut self, f: f64) {
-        let s = format_c_double_e20(f);
-        debug_assert!(s.len() <= 31, "FLOAT_EXT field overflow: {s:?}");
+        let mut formatted = FixedFormat::<31>::new();
+        write!(&mut formatted, "{f:.20e}").expect("finite f64 fits FLOAT_EXT field");
+        let rust = formatted.as_bytes();
+        let exponent = rust
+            .iter()
+            .position(|&byte| byte == b'e')
+            .expect("{:e} formatting always contains an 'e'");
+        let raw_exponent = &rust[exponent + 1..];
+        let (sign, digits) = match raw_exponent.strip_prefix(b"-") {
+            Some(rest) => (b'-', rest),
+            None => (
+                b'+',
+                raw_exponent.strip_prefix(b"+").unwrap_or(raw_exponent),
+            ),
+        };
+
         let start = self.out.len();
         self.push_u8(TAG_FLOAT_EXT);
-        self.push_bytes(s.as_bytes());
+        self.push_bytes(&rust[..=exponent]);
+        self.push_u8(sign);
+        if digits.len() < 2 {
+            self.push_u8(b'0');
+        }
+        self.push_bytes(digits);
+        debug_assert!(self.out.len() - start - 1 <= 31, "FLOAT_EXT field overflow");
         // Zero-pad to the fixed 31-byte payload (OTP's sys_memset).
         self.out.resize(start + 1 + 31, 0);
     }
@@ -718,29 +740,30 @@ impl Encoder<'_> {
     }
 }
 
-/// Format a finite `f64` the way C's `printf("%.20e", f)` does, which
-/// is what OTP writes into a `FLOAT_EXT` field.
-///
-/// Rust's `{:.20e}` produces the same mantissa (one leading digit,
-/// `.`, 20 fractional digits, rounded half-to-even on the IEEE
-/// value) but a bare exponent (`e0`, `e-1`, `e300`). C's `%e`
-/// formats the exponent with an explicit sign and at least two
-/// digits (`e+00`, `e-01`, `e+300`). This rewrites only the exponent
-/// to match.
-///
-/// `EtfFloat` rejects non-finite values at construction, so the
-/// input is always finite; no NaN/Infinity handling is needed.
-fn format_c_double_e20(f: f64) -> String {
-    let rust = format!("{f:.20e}");
-    // Split on the 'e'. The mantissa is byte-identical to C's; only
-    // the exponent representation differs.
-    let (mantissa, exp) = rust
-        .split_once('e')
-        .expect("{:e} formatting always contains an 'e'");
-    let (sign, digits) = match exp.strip_prefix('-') {
-        Some(rest) => ('-', rest),
-        None => ('+', exp.strip_prefix('+').unwrap_or(exp)),
-    };
-    // C pads the exponent to a minimum of two digits.
-    format!("{mantissa}e{sign}{digits:0>2}")
+struct FixedFormat<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedFormat<N> {
+    fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl<const N: usize> fmt::Write for FixedFormat<N> {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let end = self.len.checked_add(value.len()).ok_or(fmt::Error)?;
+        let target = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
+        target.copy_from_slice(value.as_bytes());
+        self.len = end;
+        Ok(())
+    }
 }
