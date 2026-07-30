@@ -605,12 +605,12 @@
 //!                              `oracles/pg/probe.erl`: starts one real OTP peer node, starts
 //!                              a named pg scope, spawns two long-lived member pids, joins them
 //!                              into known groups, and captures raw rpc:call replies as
-//!                              `term_to_binary` hex. 9 scenarios covering all decoder branches
+//!                              `term_to_binary` hex. 12 scenarios covering all five decoders
 //!                              (which_groups populated/empty/unknown-badrpc, get_members
 //!                              multi/single/absent/unknown-scope, get_local_members
-//!                              populated/absent). Writes `pg_oracle.toml` under
-//!                              `crates/erly-pg/tests/fixtures/`. Requires `mise` and a
-//!                              reachable `epmd`.
+//!                              populated/absent, join ok, leave ok, leave not_joined). Writes
+//!                              `pg_oracle.toml` under `crates/erly-pg/tests/fixtures/`.
+//!                              Requires `mise` and a reachable `epmd`.
 //!   gen-pg-host-oracle         Regenerate the erly-pg-host peer-broadcast oracle by driving
 //!                              `oracles/pg-host/probe.erl`: two `peer`-started OTP nodes run
 //!                              the real `pg` / `data_publisher` protocol; captures the
