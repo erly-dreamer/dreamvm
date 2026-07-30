@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erly_erl_ast::{Form, RecordFieldDecl, SpecTarget};
+use erly_erl_ast::{Form, SpecTarget};
 use erly_etf::Term;
 use erly_symbols::{Atom, FunctionRef, ModuleRef};
 
@@ -267,57 +267,79 @@ fn diff_absform(
     right_module: &ModuleRef,
     right: &[Form],
 ) -> AbsformDiff {
+    let left = project_absform(left_module, left);
+    let right = project_absform(right_module, right);
     AbsformDiff {
-        records: diff_records(left, right),
-        callbacks_present: diff_callbacks(left_module, left, right_module, right),
-        functions_present: diff_functions(left_module, left, right_module, right),
+        records: diff_records(&left.records, &right.records),
+        callbacks_present: diff_callbacks(&left.callbacks, &right.callbacks),
+        functions_present: diff_functions(&left.functions, &right.functions),
     }
 }
 
-/// Extract `(record_name -> field-name list)` in source order.
+#[derive(Default)]
+struct AbsformProjection {
+    records: BTreeMap<Atom, Vec<Atom>>,
+    callbacks: BTreeSet<FunctionRef>,
+    functions: BTreeSet<FunctionRef>,
+}
+
+/// Extract records, callbacks, and functions in one form traversal.
 ///
-/// Handles both `Form::Record` (user `-record` declarations) and
-/// `Form::NativeRecord` (EEP-79 native-implemented records, OTP 29+).
-/// Both carry the same `name: Atom, fields: Vec<RecordFieldDecl>` shape;
-/// the parser already emits both, so the diff must handle them too.
-fn records_map(forms: &[Form]) -> BTreeMap<Atom, Vec<Atom>> {
-    let mut out: BTreeMap<Atom, Vec<Atom>> = BTreeMap::new();
+/// Record field names retain source order. Callback and function arities
+/// outside `FunctionRef`'s `u8` range are omitted as before.
+fn project_absform(home: &ModuleRef, forms: &[Form]) -> AbsformProjection {
+    let mut out = AbsformProjection::default();
     for form in forms {
-        let (name, fields) = match form {
-            Form::Record { name, fields, .. } => (name, fields),
-            Form::NativeRecord { name, fields, .. } => (name, fields),
-            _ => continue,
-        };
-        out.insert(
-            name.clone(),
-            fields
-                .iter()
-                .map(|f: &RecordFieldDecl| f.name.clone())
-                .collect(),
-        );
+        match form {
+            Form::Record { name, fields, .. } | Form::NativeRecord { name, fields, .. } => {
+                out.records.insert(
+                    name.clone(),
+                    fields.iter().map(|field| field.name.clone()).collect(),
+                );
+            }
+            Form::Spec {
+                target: SpecTarget::Callback,
+                name,
+                arity,
+                ..
+            } => {
+                if let Ok(arity) = u8::try_from(*arity) {
+                    out.callbacks
+                        .insert(FunctionRef::new(home.clone(), name.clone(), arity));
+                }
+            }
+            Form::Function { name, arity, .. } => {
+                if let Ok(arity) = u8::try_from(*arity) {
+                    out.functions
+                        .insert(FunctionRef::new(home.clone(), name.clone(), arity));
+                }
+            }
+            _ => {}
+        }
     }
     out
 }
 
-fn diff_records(left: &[Form], right: &[Form]) -> RecordsDiff {
-    let l = records_map(left);
-    let r = records_map(right);
+fn diff_records(
+    left: &BTreeMap<Atom, Vec<Atom>>,
+    right: &BTreeMap<Atom, Vec<Atom>>,
+) -> RecordsDiff {
     let mut diff = RecordsDiff::default();
 
-    for (name, lf) in &l {
-        match r.get(name) {
+    for (name, left_fields) in left {
+        match right.get(name) {
             None => {
                 diff.removed.insert(name.clone());
             }
-            Some(rf) => {
-                if let Some(field_diff) = compare_record_fields(lf, rf) {
+            Some(right_fields) => {
+                if let Some(field_diff) = compare_record_fields(left_fields, right_fields) {
                     diff.changed.insert(name.clone(), field_diff);
                 }
             }
         }
     }
-    for name in r.keys() {
-        if !l.contains_key(name) {
+    for name in right.keys() {
+        if !left.contains_key(name) {
             diff.added.insert(name.clone());
         }
     }
@@ -347,60 +369,23 @@ fn compare_record_fields(left: &[Atom], right: &[Atom]) -> Option<RecordFieldsDi
     })
 }
 
-fn callback_set(home: &ModuleRef, forms: &[Form]) -> BTreeSet<FunctionRef> {
-    let mut out = BTreeSet::new();
-    for form in forms {
-        if let Form::Spec {
-            target: SpecTarget::Callback,
-            name,
-            arity,
-            ..
-        } = form
-            && let Ok(a) = u8::try_from(*arity)
-        {
-            out.insert(FunctionRef::new(home.clone(), name.clone(), a));
-        }
-    }
-    out
-}
-
 fn diff_callbacks(
-    left_module: &ModuleRef,
-    left: &[Form],
-    right_module: &ModuleRef,
-    right: &[Form],
+    left: &BTreeSet<FunctionRef>,
+    right: &BTreeSet<FunctionRef>,
 ) -> CallbacksPresenceDiff {
-    let l = callback_set(left_module, left);
-    let r = callback_set(right_module, right);
     CallbacksPresenceDiff {
-        added: r.difference(&l).cloned().collect(),
-        removed: l.difference(&r).cloned().collect(),
+        added: right.difference(left).cloned().collect(),
+        removed: left.difference(right).cloned().collect(),
     }
-}
-
-fn function_set(home: &ModuleRef, forms: &[Form]) -> BTreeSet<FunctionRef> {
-    let mut out = BTreeSet::new();
-    for form in forms {
-        if let Form::Function { name, arity, .. } = form
-            && let Ok(a) = u8::try_from(*arity)
-        {
-            out.insert(FunctionRef::new(home.clone(), name.clone(), a));
-        }
-    }
-    out
 }
 
 fn diff_functions(
-    left_module: &ModuleRef,
-    left: &[Form],
-    right_module: &ModuleRef,
-    right: &[Form],
+    left: &BTreeSet<FunctionRef>,
+    right: &BTreeSet<FunctionRef>,
 ) -> FunctionsPresenceDiff {
-    let l = function_set(left_module, left);
-    let r = function_set(right_module, right);
     FunctionsPresenceDiff {
-        added: r.difference(&l).cloned().collect(),
-        removed: l.difference(&r).cloned().collect(),
+        added: right.difference(left).cloned().collect(),
+        removed: left.difference(right).cloned().collect(),
     }
 }
 

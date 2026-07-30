@@ -391,7 +391,9 @@ user diffing their own modules.
   via `BTreeMap` insertion + lookup; the log-factor is
   invisible against decode cost upstream. Attribute and
   compile-info grouping borrows decoded terms, cloning only
-  values that appear in the owned diff result.
+  values that appear in the owned diff result. Absform records,
+  callbacks, and functions are projected in one traversal per
+  module before comparison.
 - Benchmarks: not earned at v0.1. The crate is downstream of
   expensive decode work; callers measure end-to-end (decode
   + diff) and the diff layer is rarely the bottleneck. Adding
