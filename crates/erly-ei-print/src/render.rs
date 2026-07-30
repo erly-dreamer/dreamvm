@@ -8,7 +8,7 @@
 
 use std::fmt::{self, Write};
 
-use erly_etf::{BigInt, BitBinary, Export, NativeRecord, NewFun, Sign, Term};
+use erly_etf::{BigInt, BitBinary, Export, NewFun, Sign, Term};
 use erly_symbols::{Pid, Port, Ref};
 
 /// `BINPRINTSIZE` from `ei_printterm.c`. Binaries and bitstrings
@@ -16,27 +16,90 @@ use erly_symbols::{Pid, Port, Ref};
 /// `,...`.
 const BINPRINTSIZE: usize = 30;
 
+enum RenderFrame<'a> {
+    Term(&'a Term),
+    Atom(&'a str),
+    Text(&'static str),
+}
+
 /// Render `term` into `out`, reproducing `ei_print_term` arm for arm.
 pub(crate) fn write_term<W: Write>(out: &mut W, term: &Term) -> fmt::Result {
-    match term {
-        Term::SmallInteger(n) => write!(out, "{n}"),
-        Term::Integer(n) => write!(out, "{n}"),
-        Term::BigInt(b) => write_big(out, b),
-        Term::Float(f) => write_float(out, f.value()),
-        Term::Atom(a) => write_atom(out, a.as_str()),
-        Term::Tuple(elems) => write_tuple(out, elems),
-        Term::Nil => out.write_str("[]"),
-        Term::List { elements, tail } => write_list(out, elements, tail),
-        Term::Binary(bytes) => write_binary(out, bytes),
-        Term::BitBinary(bb) => write_bitstring(out, bb),
-        Term::Map(pairs) => write_map(out, pairs),
-        Term::Pid(p) => write_pid(out, p),
-        Term::Port(p) => write_port(out, p),
-        Term::Reference(r) => write_ref(out, r),
-        Term::Export(e) => write_export(out, e),
-        Term::NewFun(nf) => write_newfun(out, nf),
-        Term::NativeRecord(rec) => write_native_record(out, rec),
+    let mut frames = vec![RenderFrame::Term(term)];
+    while let Some(frame) = frames.pop() {
+        match frame {
+            RenderFrame::Atom(name) => write_atom(out, name)?,
+            RenderFrame::Text(text) => out.write_str(text)?,
+            RenderFrame::Term(Term::SmallInteger(n)) => write!(out, "{n}")?,
+            RenderFrame::Term(Term::Integer(n)) => write!(out, "{n}")?,
+            RenderFrame::Term(Term::BigInt(b)) => write_big(out, b)?,
+            RenderFrame::Term(Term::Float(f)) => write_float(out, f.value())?,
+            RenderFrame::Term(Term::Atom(a)) => write_atom(out, a.as_str())?,
+            RenderFrame::Term(Term::Tuple(elems)) => {
+                out.write_char('{')?;
+                frames.push(RenderFrame::Text("}"));
+                for (index, element) in elems.iter().enumerate().rev() {
+                    frames.push(RenderFrame::Term(element));
+                    if index > 0 {
+                        frames.push(RenderFrame::Text(", "));
+                    }
+                }
+            }
+            RenderFrame::Term(Term::Nil) => out.write_str("[]")?,
+            RenderFrame::Term(Term::List { elements, tail }) => {
+                if is_string_shape(elements, tail) {
+                    write_string(out, elements)?;
+                    continue;
+                }
+                out.write_char('[')?;
+                frames.push(RenderFrame::Text("]"));
+                if !matches!(tail.as_ref(), Term::Nil) {
+                    frames.push(RenderFrame::Term(tail));
+                    frames.push(RenderFrame::Text(" | "));
+                }
+                for (index, element) in elements.iter().enumerate().rev() {
+                    frames.push(RenderFrame::Term(element));
+                    if index > 0 {
+                        frames.push(RenderFrame::Text(", "));
+                    }
+                }
+            }
+            RenderFrame::Term(Term::Binary(bytes)) => write_binary(out, bytes)?,
+            RenderFrame::Term(Term::BitBinary(bb)) => write_bitstring(out, bb)?,
+            RenderFrame::Term(Term::Map(pairs)) => {
+                out.write_str("#{")?;
+                frames.push(RenderFrame::Text("}"));
+                for (index, (key, value)) in pairs.iter().enumerate().rev() {
+                    frames.push(RenderFrame::Term(value));
+                    frames.push(RenderFrame::Text(" => "));
+                    frames.push(RenderFrame::Term(key));
+                    if index > 0 {
+                        frames.push(RenderFrame::Text(", "));
+                    }
+                }
+            }
+            RenderFrame::Term(Term::Pid(pid)) => write_pid(out, pid)?,
+            RenderFrame::Term(Term::Port(port)) => write_port(out, port)?,
+            RenderFrame::Term(Term::Reference(reference)) => write_ref(out, reference)?,
+            RenderFrame::Term(Term::Export(export)) => write_export(out, export)?,
+            RenderFrame::Term(Term::NewFun(fun)) => write_newfun(out, fun)?,
+            RenderFrame::Term(Term::NativeRecord(record)) => {
+                // `ei` has no RECORD_EXT arm. Preserve this crate's
+                // documented additive structural rendering.
+                out.write_str("#Record{")?;
+                write_atom(out, record.module.as_str())?;
+                out.write_char(':')?;
+                write_atom(out, record.name.as_str())?;
+                frames.push(RenderFrame::Text("}"));
+                for (name, value) in record.fields.iter().rev() {
+                    frames.push(RenderFrame::Term(value));
+                    frames.push(RenderFrame::Text(" => "));
+                    frames.push(RenderFrame::Atom(name.as_str()));
+                    frames.push(RenderFrame::Text(", "));
+                }
+            }
+        }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -149,21 +212,6 @@ fn write_big<W: Write>(out: &mut W, b: &BigInt) -> fmt::Result {
 }
 
 // ---------------------------------------------------------------------------
-// Tuples
-// ---------------------------------------------------------------------------
-
-fn write_tuple<W: Write>(out: &mut W, elems: &[Term]) -> fmt::Result {
-    out.write_char('{')?;
-    for (i, e) in elems.iter().enumerate() {
-        if i > 0 {
-            out.write_str(", ")?;
-        }
-        write_term(out, e)?;
-    }
-    out.write_char('}')
-}
-
-// ---------------------------------------------------------------------------
 // Lists -- including the STRING_EXT-vs-LIST_EXT tag-dispatch model and
 // improper tails (` | TAIL`)
 // ---------------------------------------------------------------------------
@@ -177,27 +225,6 @@ fn is_string_shape(elements: &[Term], tail: &Term) -> bool {
         && matches!(tail, Term::Nil)
         && elements.len() <= u16::MAX as usize
         && elements.iter().all(|e| matches!(e, Term::SmallInteger(_)))
-}
-
-fn write_list<W: Write>(out: &mut W, elements: &[Term], tail: &Term) -> fmt::Result {
-    if is_string_shape(elements, tail) {
-        return write_string(out, elements);
-    }
-
-    out.write_char('[')?;
-    for (i, e) in elements.iter().enumerate() {
-        if i > 0 {
-            out.write_str(", ")?;
-        }
-        write_term(out, e)?;
-    }
-    // `ei`'s LIST_EXT arm: after the elements, if the tail tag is not
-    // NIL it prints " | " then the tail term.
-    if !matches!(tail, Term::Nil) {
-        out.write_str(" | ")?;
-        write_term(out, tail)?;
-    }
-    out.write_char(']')
 }
 
 /// Port of `print_string` (`ei_printterm.c`): `"`, then each byte,
@@ -319,23 +346,6 @@ fn write_bitstring<W: Write>(out: &mut W, bb: &BitBinary) -> fmt::Result {
 }
 
 // ---------------------------------------------------------------------------
-// Maps
-// ---------------------------------------------------------------------------
-
-fn write_map<W: Write>(out: &mut W, pairs: &[(Term, Term)]) -> fmt::Result {
-    out.write_str("#{")?;
-    for (i, (k, v)) in pairs.iter().enumerate() {
-        write_term(out, k)?;
-        out.write_str(" => ")?;
-        write_term(out, v)?;
-        if i + 1 < pairs.len() {
-            out.write_str(", ")?;
-        }
-    }
-    out.write_char('}')
-}
-
-// ---------------------------------------------------------------------------
 // Pids / ports / refs
 // ---------------------------------------------------------------------------
 
@@ -422,31 +432,6 @@ fn write_newfun<W: Write>(out: &mut W, nf: &NewFun) -> fmt::Result {
         nf.index,
         nf.old_uniq as u32
     )
-}
-
-// ---------------------------------------------------------------------------
-// Native records (no ei_print_term arm) -- documented divergence
-// ---------------------------------------------------------------------------
-
-/// `RECORD_EXT` (OTP 29) has NO `ei_print_term` arm: `ei`'s formatter
-/// predates it and falls through to its error return (printing
-/// nothing / failing). `erl_call` RPC results do not carry native
-/// records in practice. To avoid emitting empty output for a value
-/// that did reach us, render the structural shape as a tuple-flavoured
-/// `#Record{...}`. This is an additive rendering, not an `ei`
-/// reproduction.
-fn write_native_record<W: Write>(out: &mut W, rec: &NativeRecord) -> fmt::Result {
-    out.write_str("#Record{")?;
-    write_atom(out, rec.module.as_str())?;
-    out.write_char(':')?;
-    write_atom(out, rec.name.as_str())?;
-    for (name, value) in &rec.fields {
-        out.write_str(", ")?;
-        write_atom(out, name.as_str())?;
-        out.write_str(" => ")?;
-        write_term(out, value)?;
-    }
-    out.write_char('}')
 }
 
 // ---------------------------------------------------------------------------
@@ -785,6 +770,57 @@ mod tests {
             proper(vec![Term::Tuple(vec![atom("name"), charlist("alice")])]),
         ]);
         assert_eq!(p(&t), "{ok, [{name, \"alice\"}]}");
+    }
+
+    #[test]
+    fn deeply_nested_compounds_render_on_a_small_stack() {
+        fn nested_tuple(mut term: Term, depth: usize) -> Term {
+            for _ in 0..depth {
+                term = Term::Tuple(vec![term]);
+            }
+            term
+        }
+
+        fn nested_list(mut term: Term, depth: usize) -> Term {
+            for _ in 0..depth {
+                term = Term::List {
+                    elements: vec![term],
+                    tail: Box::new(Term::Nil),
+                };
+            }
+            term
+        }
+
+        fn nested_map(mut term: Term, depth: usize) -> Term {
+            for _ in 0..depth {
+                term = Term::Map(vec![(atom("key"), term)]);
+            }
+            term
+        }
+
+        let tuple = nested_tuple(atom("ok"), 20_000);
+        let list = nested_list(atom("ok"), 10_000);
+        let map = nested_map(atom("ok"), 5_000);
+
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                assert_eq!(
+                    p(&tuple),
+                    format!("{}ok{}", "{".repeat(20_000), "}".repeat(20_000))
+                );
+                assert_eq!(
+                    p(&list),
+                    format!("{}ok{}", "[".repeat(10_000), "]".repeat(10_000))
+                );
+                assert_eq!(
+                    p(&map),
+                    format!("{}ok{}", "#{key => ".repeat(5_000), "}".repeat(5_000))
+                );
+            })
+            .expect("spawn small-stack formatter")
+            .join()
+            .expect("small-stack formatter completes");
     }
 
     // ----- write_term infallibility via print_term -----
