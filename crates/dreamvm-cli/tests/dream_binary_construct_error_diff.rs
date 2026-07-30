@@ -173,7 +173,10 @@ fn binary_construct_errors_match_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(40));
+    // The DREAM half takes about 14 seconds in isolation but has exceeded
+    // 40 seconds under the eight-way CLI subprocess lane in a full sweep.
+    // Keep the child bound below nextest's 180-second whole-test watchdog.
+    let actual = run_bounded(dream, Duration::from_secs(120));
 
     assert!(
         !actual.timed_out,
