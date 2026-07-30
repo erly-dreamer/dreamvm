@@ -440,10 +440,12 @@ sites `.map_err` to their own error type. Helpers:
     buffer. Numeric ordering uses borrowed or inline magnitude views and
     virtual bit shifts rather than allocating temporary normalization
     buffers. Legacy float encoding formats through its fixed wire-field buffer
-    without temporary strings. List ordering walks compact segments and
-    list-valued tails with borrowed cursors rather than cloning suffixes. Map
-    ordering sorts indices in fixed storage through OTP's flatmap limit; larger
-    maps share one heap index buffer between both operands. Atoms reuse
+    without temporary strings. Encoder and decoder continuation frames remain
+    inline for common nesting depths and spill to the heap only for deeper
+    terms. List ordering walks compact segments and list-valued tails with
+    borrowed cursors rather than cloning suffixes. Map ordering sorts indices
+    in fixed storage through OTP's flatmap limit; larger maps share one heap
+    index buffer between both operands. Atoms reuse
     `Arc<str>` from `erly-symbols`, and legacy atom transcoding validates and
     emits Latin-1 in one character pass with header backpatching. String
     extraction validates borrowed binary bytes before allocating its owned

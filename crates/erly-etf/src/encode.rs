@@ -57,6 +57,7 @@
 use core::fmt::{self, Write as _};
 
 use erly_symbols::Atom;
+use smallvec::SmallVec;
 
 use crate::Term;
 use crate::term::{BigInt, Export, NewFun, Sign};
@@ -367,7 +368,7 @@ impl Encoder<'_> {
         let Some(mut active) = self.begin_compound(root) else {
             return;
         };
-        let mut parents = Vec::new();
+        let mut parents: SmallVec<[EncodeFrame<'_>; 8]> = SmallVec::new();
 
         loop {
             if let Some(child) = active.next_child(self) {

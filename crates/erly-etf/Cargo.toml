@@ -28,6 +28,7 @@ erly-term-hash = { path = "../erly-term-hash", version = "0.1.0" }
 # libz. Compressed-wrapper decoding is enabled by default per the scope
 # doc's open-question lean (Dbgi blobs observed in real BEAMs use tag 80).
 flate2 = "1"
+smallvec = "1"
 thiserror.workspace = true
 # Optional, gated by the `serde` feature per ADR 0014.
 serde = { workspace = true, optional = true }

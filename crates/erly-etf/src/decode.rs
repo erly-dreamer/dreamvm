@@ -10,6 +10,7 @@ use std::hash::BuildHasher as _;
 use std::io::Read as _;
 
 use erly_symbols::{ConstructionError, Pid, Port, Ref};
+use smallvec::SmallVec;
 
 use crate::Term;
 use crate::error::DecodeError;
@@ -398,7 +399,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
     }
 
     fn read_requested_term(&mut self, mut request: Request) -> Result<Term, DecodeError> {
-        let mut frames = Vec::new();
+        let mut frames: SmallVec<[BuildFrame; 4]> = SmallVec::new();
 
         'decode: loop {
             let mut term = match self.decode_request(request)? {
