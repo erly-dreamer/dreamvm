@@ -4703,21 +4703,34 @@ mod tests {
         );
     }
 
-    fn otp_static_fixture_output(fixture: &Path) -> Vec<u8> {
+    #[derive(Clone, Copy)]
+    struct StaticExecutionCase {
+        fixture: &'static str,
+        retained_function: &'static str,
+        run_function: &'static str,
+        args: [i64; 2],
+        entry_role: dreamvm_native_code::NativeFunctionRole,
+        local_context_role: Option<dreamvm_native_code::NativeFunctionRole>,
+        exact_source_fallback: bool,
+    }
+
+    fn otp_static_fixture_output(fixture: &Path, case: StaticExecutionCase) -> Vec<u8> {
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
             .expect("discover the repository's pinned OTP installation");
         let erl = otp
             .executable("erl")
             .expect("the pinned OTP installation supplies erl");
+        let eval = format!(
+            "{{ok, Bytes}} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
+             {{module, {module}}} = code:load_binary({module}, \"fixture\", Bytes), \
+             io:format(\"~p~n\", [{module}:{function}({arg0}, {arg1})]), halt().",
+            module = case.fixture,
+            function = case.run_function,
+            arg0 = case.args[0],
+            arg1 = case.args[1],
+        );
         let output = std::process::Command::new(erl)
-            .args([
-                "-noshell",
-                "-eval",
-                "{ok, Bytes} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
-                 {module, trace_events} = \
-                 code:load_binary(trace_events, \"fixture\", Bytes), \
-                 io:format(\"~p~n\", [trace_events:call_add(20, 2)]), halt().",
-            ])
+            .args(["-noshell", "-eval", &eval])
             .env("DREAM_AOT_FIXTURE", fixture)
             .output()
             .expect("run pinned C BEAM fixture oracle");
@@ -4729,8 +4742,7 @@ mod tests {
         output.stdout
     }
 
-    #[test]
-    fn generated_static_catalog_executes_exact_fixture() {
+    fn generated_static_catalog_executes_case(case: StaticExecutionCase) {
         use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
         let dir = tempfile::tempdir().unwrap();
@@ -4738,7 +4750,7 @@ mod tests {
         let generated = dir.path().join("generated");
         let manifest = static_artifact_test_manifest(
             &application_root,
-            dreamvm_test_fixtures::fixture_bytes("trace_events"),
+            dreamvm_test_fixtures::fixture_bytes(case.fixture),
         );
         let bundle = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
         materialize_static_application_artifacts(
@@ -4764,36 +4776,45 @@ mod tests {
         let native_code = workspace_root.join("crates/dreamvm-native-code");
         let fixture_dir = generated.join(".dreamvm/aot-test");
         std::fs::create_dir_all(&fixture_dir).unwrap();
-        let current_fixture = dreamvm_test_fixtures::fixture_path("trace_events");
+        let current_fixture = dreamvm_test_fixtures::fixture_path(case.fixture);
         std::fs::copy(&current_fixture, fixture_dir.join("current.beam")).unwrap();
-        let variant_fixture = with_ignored_beam_chunk(
-            dreamvm_test_fixtures::fixture_bytes("trace_events"),
-            *b"DvID",
-            b"generated-release-fallback",
-        );
-        let current_repr =
-            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
-                .unwrap();
-        let variant_repr = dreamvm_loader::parse_beam(&variant_fixture).unwrap();
-        assert_eq!(current_repr.md5, variant_repr.md5);
-        assert_ne!(
-            current_repr.source_identity, variant_repr.source_identity,
-            "ignored BEAM chunk must change exact raw source identity"
-        );
-        std::fs::write(fixture_dir.join("variant.beam"), variant_fixture).unwrap();
-        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
-            .unwrap();
+        if case.exact_source_fallback {
+            let variant_fixture = with_ignored_beam_chunk(
+                dreamvm_test_fixtures::fixture_bytes(case.fixture),
+                *b"DvID",
+                b"generated-release-fallback",
+            );
+            let current_repr =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(case.fixture))
+                    .unwrap();
+            let variant_repr = dreamvm_loader::parse_beam(&variant_fixture).unwrap();
+            assert_eq!(current_repr.md5, variant_repr.md5);
+            assert_ne!(
+                current_repr.source_identity, variant_repr.source_identity,
+                "ignored BEAM chunk must change exact raw source identity"
+            );
+            std::fs::write(fixture_dir.join("variant.beam"), variant_fixture).unwrap();
+        }
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(case.fixture)).unwrap();
         let atoms = dreamvm_atom_table::AtomTable::default();
         for atom in &repr.atoms {
             atoms.intern(atom.as_str()).unwrap();
         }
         let bif_table = crate::build_bif_table();
         let lowered = dreamvm_ir::lower(&repr, &crate::IrAtomLowerer(&atoms), &bif_table).unwrap();
-        let add = lowered
+        let retained = lowered
             .functions
             .iter()
-            .find(|function| function.name.atom().as_str() == "add" && function.arity == 2)
-            .expect("trace fixture exports add/2");
+            .find(|function| {
+                function.name.atom().as_str() == case.retained_function && function.arity == 2
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} must contain retained {}/2",
+                    case.fixture, case.retained_function
+                )
+            });
         let artifact_root = generated.join(".dreamvm/aot");
         let manifest_path = std::fs::read_dir(artifact_root.join("manifests"))
             .unwrap()
@@ -4810,18 +4831,38 @@ mod tests {
             .definitions()
             .iter()
             .filter(|definition| {
-                definition.identity().entry_label() == add.entry.0
+                definition.identity().entry_label() == retained.entry.0
                     && definition.entry_ordinal().is_some()
-                    && definition.identity().role()
-                        == dreamvm_native_code::NativeFunctionRole::Entry
-                    && definition.local_contexts().is_empty()
+                    && definition.identity().role() == case.entry_role
+                    && match case.local_context_role {
+                        None => definition.local_contexts().is_empty(),
+                        Some(_) => !definition.local_contexts().is_empty(),
+                    }
             })
             .collect();
         assert_eq!(
             bindable.len(),
             1,
-            "trace_events:add/2 must have one bindable retained entry"
+            "{}:{}/2 must have one bindable retained entry",
+            case.fixture,
+            case.retained_function
         );
+        if let Some(local_context_role) = case.local_context_role {
+            assert_eq!(
+                bindable[0].local_contexts().len(),
+                1,
+                "the recursive wrapper must bind its shared body context"
+            );
+            let body_identity = bindable[0].local_contexts()[0];
+            assert_eq!(body_identity.role(), local_context_role);
+            assert!(
+                artifact_manifest
+                    .definitions()
+                    .iter()
+                    .any(|definition| definition.identity() == body_identity),
+                "the recursive wrapper's local body must be retained"
+            );
+        }
         std::fs::write(
             generated.join("Cargo.toml"),
             format!(
@@ -4850,9 +4891,36 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::write(
-            generated.join("src/main.rs"),
-            "mod aot {\n\
+        let exact_source_fallback_source = if case.exact_source_fallback {
+            "\x20   vm.load_bytes(include_bytes!(concat!(\n\
+             \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
+             \x20       \"/.dreamvm/aot-test/variant.beam\",\n\
+             \x20   ))).unwrap();\n\
+             \x20   let fallback_attempts_before =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+             \x20   let fallback_completions_before =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+             \x20   let fallback = vm.run_scheduled(\n\
+             \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
+             \x20           dreamvm::Term::from(__ARG0__i64),\n\
+             \x20           dreamvm::Term::from(__ARG1__i64),\n\
+             \x20       ],\n\
+             \x20   ).unwrap();\n\
+             \x20   assert_eq!(fallback.to_string(), \"42\");\n\
+             \x20   assert_eq!(\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_attempts(),\n\
+             \x20       fallback_attempts_before,\n\
+             \x20       \"different raw BEAM generation entered retained text\",\n\
+             \x20   );\n\
+             \x20   assert_eq!(\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_completions(),\n\
+             \x20       fallback_completions_before,\n\
+             \x20       \"different raw BEAM generation completed retained text\",\n\
+             \x20   );\n"
+        } else {
+            ""
+        };
+        let probe_source = "mod aot {\n\
              \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
              }\n\
              fn main() {\n\
@@ -4881,9 +4949,9 @@ mod tests {
              \x20   let before =\n\
              \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
              \x20   let current = vm.run_scheduled(\n\
-             \x20       \"trace_events\", \"call_add\", &[\n\
-             \x20           dreamvm::Term::from(20i64),\n\
-             \x20           dreamvm::Term::from(2i64),\n\
+             \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
+             \x20           dreamvm::Term::from(__ARG0__i64),\n\
+             \x20           dreamvm::Term::from(__ARG1__i64),\n\
              \x20       ],\n\
              \x20   ).unwrap();\n\
              \x20   let rendered = current.to_string();\n\
@@ -4896,36 +4964,19 @@ mod tests {
              \x20       \"retained entry was not invoked\");\n\
              \x20   assert!(after > before,\n\
              \x20       \"retained entry invoked but deoptimized\");\n\
-             \x20   vm.load_bytes(include_bytes!(concat!(\n\
-             \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
-             \x20       \"/.dreamvm/aot-test/variant.beam\",\n\
-             \x20   ))).unwrap();\n\
-             \x20   let fallback_attempts_before =\n\
-             \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
-             \x20   let fallback_completions_before =\n\
-             \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
-             \x20   let fallback = vm.run_scheduled(\n\
-             \x20       \"trace_events\", \"call_add\", &[\n\
-             \x20           dreamvm::Term::from(20i64),\n\
-             \x20           dreamvm::Term::from(2i64),\n\
-             \x20       ],\n\
-             \x20   ).unwrap();\n\
-             \x20   let fallback = fallback.to_string();\n\
-             \x20   assert_eq!(fallback, \"42\");\n\
-             \x20   assert_eq!(\n\
-             \x20       dreamvm_jit_cranelift::static_entry_native_attempts(),\n\
-             \x20       fallback_attempts_before,\n\
-             \x20       \"different raw BEAM generation entered retained text\",\n\
-             \x20   );\n\
-             \x20   assert_eq!(\n\
-             \x20       dreamvm_jit_cranelift::static_entry_native_completions(),\n\
-             \x20       fallback_completions_before,\n\
-             \x20       \"different raw BEAM generation completed retained text\",\n\
-             \x20   );\n\
-             \x20   println!(\"{fallback}\");\n\
-             }\n",
-        )
-        .unwrap();
+             __EXACT_SOURCE_FALLBACK__\
+             \x20   let current = rendered;\n\
+             \x20   println!(\"{current}\");\n\
+             }\n"
+            .replace(
+                "__EXACT_SOURCE_FALLBACK__",
+                exact_source_fallback_source,
+            )
+            .replace("__MODULE__", case.fixture)
+            .replace("__FUNCTION__", case.run_function)
+            .replace("__ARG0__", &case.args[0].to_string())
+            .replace("__ARG1__", &case.args[1].to_string());
+        std::fs::write(generated.join("src/main.rs"), probe_source).unwrap();
         let lock = std::process::Command::new("cargo")
             .args(["generate-lockfile", "--offline"])
             .current_dir(&generated)
@@ -4999,11 +5050,37 @@ mod tests {
             "generated static execution probe failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let oracle = otp_static_fixture_output(&current_fixture);
+        let oracle = otp_static_fixture_output(&current_fixture, case);
         assert_eq!(
             output.stdout, oracle,
             "generated static result diverged from C BEAM"
         );
+    }
+
+    #[test]
+    fn generated_static_catalog_executes_exact_fixture() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "trace_events",
+            retained_function: "add",
+            run_function: "call_add",
+            args: [20, 2],
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: true,
+        });
+    }
+
+    #[test]
+    fn generated_recursive_static_catalog_executes_exact_fixture() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "rec_mutual",
+            retained_function: "hev",
+            run_function: "hev",
+            args: [12, 42],
+            entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
+            local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
+            exact_source_fallback: false,
+        });
     }
 
     #[test]

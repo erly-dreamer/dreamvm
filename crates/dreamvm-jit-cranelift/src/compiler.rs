@@ -16116,6 +16116,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     demote_recursion_set(&mut cache, module, func, arity, &scc_group);
                 }
             }
+            if runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
+                STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return outcome;
         }
 
