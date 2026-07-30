@@ -71,7 +71,7 @@ pub enum SystemInfoKey {
     NifVersion,
     /// `emu_flavor` -- `emu | jit`.
     EmuFlavor,
-    /// `emu_type` -- `opt | debug | gcov | valgrind | gprof | lcnt | frmptr`.
+    /// `emu_type` -- `opt | debug | gcov | valgrind | asan | gprof | lcnt | frmptr`.
     EmuType,
     /// `build_type` -- same atom set as `EmuType`.
     BuildType,

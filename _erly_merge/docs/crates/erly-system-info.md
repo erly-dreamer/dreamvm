@@ -166,6 +166,10 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
     `SystemInfoValue::MultiScheduling`; decoded from
     `system_info(multi_scheduling)`. Variants: `Enabled`,
     `Blocked`, `BlockedNormal`, `Disabled`.
+  - `BuildKind` -- `opt`, `debug`, `gcov`, `valgrind`,
+    `asan`, `gprof`, `lcnt`, or `frmptr`. The `asan` arm
+    follows the OTP C runtime; OTP 29.0.1's Erlang type spec
+    omits the atom even though an AddressSanitizer build emits it.
   - `SystemLogger` -- payload of `SystemInfoValue::SystemLogger`;
     decoded from `system_info(system_logger)`. Variants:
     `Logger`, `Undefined`, `Pid(Pid)`.

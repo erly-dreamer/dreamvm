@@ -360,6 +360,20 @@ fn system_info_emu_type_debug() {
 }
 
 #[test]
+fn system_info_build_type_asan() {
+    let val =
+        parse_system_info_reply(atom_term("asan"), SystemInfoKey::BuildType, SYSTEM_INFO).unwrap();
+    assert_eq!(val, SystemInfoValue::BuildKind(BuildKind::Asan));
+}
+
+#[test]
+fn system_info_emu_type_asan() {
+    let val =
+        parse_system_info_reply(atom_term("asan"), SystemInfoKey::EmuType, SYSTEM_INFO).unwrap();
+    assert_eq!(val, SystemInfoValue::BuildKind(BuildKind::Asan));
+}
+
+#[test]
 fn system_info_build_type_malformed() {
     let err = parse_system_info_reply(
         atom_term("warp_drive"),

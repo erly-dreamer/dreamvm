@@ -266,6 +266,7 @@ fn assert_system_info(entry: &Entry, reply: Term) {
                             | BuildKind::Debug
                             | BuildKind::Gcov
                             | BuildKind::Valgrind
+                            | BuildKind::Asan
                             | BuildKind::Gprof
                             | BuildKind::Lcnt
                             | BuildKind::Frmptr

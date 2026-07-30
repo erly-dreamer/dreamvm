@@ -471,6 +471,7 @@ fn decode_build_kind(
         "debug" => Ok(BuildKind::Debug),
         "gcov" => Ok(BuildKind::Gcov),
         "valgrind" => Ok(BuildKind::Valgrind),
+        "asan" => Ok(BuildKind::Asan),
         "gprof" => Ok(BuildKind::Gprof),
         "lcnt" => Ok(BuildKind::Lcnt),
         "frmptr" => Ok(BuildKind::Frmptr),

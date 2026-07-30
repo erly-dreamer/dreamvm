@@ -34,6 +34,8 @@ pub enum BuildKind {
     Gcov,
     /// Valgrind-instrumented build (`valgrind`).
     Valgrind,
+    /// AddressSanitizer-instrumented build (`asan`).
+    Asan,
     /// gprof-instrumented build (`gprof`).
     Gprof,
     /// Lock-count build (`lcnt`).
