@@ -508,7 +508,10 @@ publishes no retained text, preserves the pre-replay budget, and returns
 `badarity_caught` through exact bytecode. Opt-in process-op local calls preserve
 the same AOT-first ordering: retained `add/2` runs without populating the dynamic
 process cache, while rejected `apply_badarity/0` remains typed fallback instead
-of compiling replacement text. Generated-release
+of compiling replacement text. That process path also records staged candidates
+and replaced retained generations as typed generation fallback before dynamic
+cache admission, leaving exact bytecode to own execution and reductions.
+Generated-release
 coverage separately certifies ordinary and recursive process call tracing keeps
 retained text inactive, and that an ordinary specialization miss replays through
 typed bytecode. Focused retained-runtime tests use the real `rec_mutual`

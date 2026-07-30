@@ -21081,6 +21081,87 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_process_calls_reject_staged_and_replaced_generations() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let retained = retained_accounting_fixture(&bif_table);
+        let replacement_source = lower(
+            &parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "delete_reload_target_v2",
+            ))
+            .expect("replacement fixture parses"),
+            &TableLowerer(&AtomTable::default()),
+            bif_table.as_ref(),
+        )
+        .expect("replacement fixture lowers");
+        let mut replacement = retained.module.as_ref().clone();
+        replacement.metadata.source_identity = replacement_source.metadata.source_identity;
+        let dreamvm_ir::BeamSourceIdentity::RawBeam(artifact_generation) =
+            retained.module.metadata.source_identity
+        else {
+            panic!("retained fixture must preserve raw BEAM identity");
+        };
+        let dreamvm_ir::BeamSourceIdentity::RawBeam(replacement_generation) =
+            replacement.metadata.source_identity
+        else {
+            panic!("replacement fixture must preserve raw BEAM identity");
+        };
+        assert_ne!(artifact_generation, replacement_generation);
+
+        for (boundary, current, expected_current) in [
+            ("staged", None, None),
+            ("replaced", Some(&replacement), Some(replacement_generation)),
+        ] {
+            let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+            let hook = retained_test_hook(&bif_table, retained.registration);
+            hook.sync_epoch(&epoch);
+            let mut regs = vec![Term::int(19), Term::int(23)];
+            let mut fcalls = BUDGET;
+            assert!(
+                matches!(
+                    hook.try_retained_process_call(
+                        retained.module.as_ref(),
+                        current,
+                        &retained.function,
+                        retained.arity,
+                        &mut regs,
+                        &bif_table,
+                        &mut fcalls,
+                        false,
+                        Some(&retained.module),
+                        &epoch,
+                        None,
+                    ),
+                    Some(LeafJitOutcome::InterpreterOnly)
+                ),
+                "{boundary} retained process calls must stay typed fallback"
+            );
+            let key = cache_key(retained.module.as_ref(), &retained.function, retained.arity);
+            assert!(matches!(
+                hook.static_fallbacks.borrow().get(&key),
+                Some(StaticEntryFallback::Generation { artifact, current })
+                    if *artifact == artifact_generation && *current == expected_current
+            ));
+            assert_eq!(fcalls, BUDGET);
+            assert!(hook.static_entries.borrow().is_empty());
+            assert!(hook.cache.borrow().compiled.is_empty());
+        }
+
+        let (result, reductions) = retained_bytecode_execution(
+            retained.module.as_ref(),
+            &retained.function,
+            retained.arity,
+            &[Term::int(19), Term::int(23)],
+            &bif_table,
+            BUDGET,
+        );
+        assert_eq!(result, Term::int(42));
+        assert!(reductions > 0);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_reductions(
         function_name: &str,
         arity: u32,
