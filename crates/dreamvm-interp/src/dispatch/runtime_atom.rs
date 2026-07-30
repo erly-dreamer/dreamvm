@@ -65,6 +65,7 @@ enum NameParse {
 /// `MAX_ATOM_CHARACTERS` is `TooLong`.
 fn parse_charlist(list: &Term) -> NameParse {
     let mut name = String::new();
+    let mut char_count = 0;
     let mut cur = list.clone();
     loop {
         match cur.into_repr_owned() {
@@ -78,10 +79,11 @@ fn parse_charlist(list: &Term) -> NameParse {
                     Some(c) => c,
                     None => return NameParse::BadArg,
                 };
-                name.push(ch);
-                if name.chars().count() > ATOM_MAX_CHARS {
+                char_count += 1;
+                if char_count > ATOM_MAX_CHARS {
                     return NameParse::TooLong;
                 }
+                name.push(ch);
                 cur = tail;
             }
             _ => return NameParse::BadArg,
@@ -116,11 +118,8 @@ fn parse_encoding(encoding: &Term) -> Option<Encoding> {
 /// Returns `None` for a non-binary (or sub-byte bitstring) argument, which the
 /// caller maps to `badarg` (OTP `erts_get_aligned_binary_bytes` returning
 /// `NULL`).
-fn binary_bytes(binary: &Term) -> Option<Vec<u8>> {
-    match binary.view() {
-        ReprView::Binary(b) => Some(b.to_vec()),
-        _ => None,
-    }
+fn binary_bytes(binary: &Term) -> Option<&[u8]> {
+    binary.as_binary()
 }
 
 // ---------------------------------------------------------------------------
@@ -177,7 +176,7 @@ pub(crate) fn dispatch_binary_to_atom_2(
     };
     match enc {
         Encoding::Utf8 => {
-            let name = match std::str::from_utf8(&bytes) {
+            let name = match std::str::from_utf8(bytes) {
                 Ok(s) => s,
                 Err(_) => return Err(Exception::badarg_no_interner()),
             };
@@ -190,7 +189,7 @@ pub(crate) fn dispatch_binary_to_atom_2(
                 .map_err(intern_error_to_exception)
         }
         Encoding::Latin1 => atom_table
-            .intern_latin1(&bytes)
+            .intern_latin1(bytes)
             .map(Term::atom_indexed)
             .map_err(intern_error_to_exception),
     }
@@ -205,7 +204,7 @@ pub(crate) fn dispatch_binary_to_atom_1(
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let name = match std::str::from_utf8(&bytes) {
+    let name = match std::str::from_utf8(bytes) {
         Ok(s) => s,
         Err(_) => return Err(Exception::badarg_no_interner()),
     };
@@ -267,11 +266,11 @@ pub(crate) fn dispatch_binary_to_existing_atom_2(
         // invalid UTF-8 could never have been interned (intern stores str), so
         // it is simply absent -> badarg. Decode first so an over-cap or
         // invalid sequence resolves to None, matching erts_atom_get's miss.
-        Encoding::Utf8 => match std::str::from_utf8(&bytes) {
+        Encoding::Utf8 => match std::str::from_utf8(bytes) {
             Ok(name) => atom_table.existing(name),
             Err(_) => None,
         },
-        Encoding::Latin1 => atom_table.existing_latin1(&bytes),
+        Encoding::Latin1 => atom_table.existing_latin1(bytes),
     };
     found
         .map(Term::atom_indexed)
@@ -287,7 +286,7 @@ pub(crate) fn dispatch_binary_to_existing_atom_1(
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let found = match std::str::from_utf8(&bytes) {
+    let found = match std::str::from_utf8(bytes) {
         Ok(name) => atom_table.existing(name),
         Err(_) => None,
     };
@@ -421,6 +420,16 @@ mod tests {
     }
 
     #[test]
+    fn list_to_atom_accepts_255_multibyte_codepoints() {
+        let table = AtomTable::default();
+        let name = "\u{00e9}".repeat(ATOM_MAX_CHARS);
+
+        let atom = dispatch_list_to_atom(&[charlist(&name)], &table).unwrap();
+
+        assert_eq!(atom_name(&atom).as_deref(), Some(name.as_str()));
+    }
+
+    #[test]
     fn list_to_atom_vm_cap_is_a_process_system_limit() {
         let table = AtomTable::new(1);
         table.intern("already_full").unwrap();
@@ -506,6 +515,15 @@ mod tests {
         let a = dispatch_binary_to_atom_2(&[bin(b"hello"), enc("utf8")], &table).unwrap();
         assert_eq!(atom_name(&a).as_deref(), Some("hello"));
         assert!(table.existing("hello").is_some());
+    }
+
+    #[test]
+    fn binary_atom_input_borrows_term_storage() {
+        let binary = bin(b"borrowed");
+        let expected = binary.as_binary().unwrap();
+        let actual = binary_bytes(&binary).unwrap();
+
+        assert_eq!(actual.as_ptr(), expected.as_ptr());
     }
 
     #[test]
