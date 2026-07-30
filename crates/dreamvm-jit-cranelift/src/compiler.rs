@@ -15374,6 +15374,15 @@ pub struct CraneliftLeafJit {
     epoch: std::cell::RefCell<Option<(Arc<dreamvm_interp::CodeLoadEpoch>, u64)>>,
 }
 
+#[cfg(feature = "unsafe-jit")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticEntryInstall {
+    Absent,
+    NonNative(StaticEntryFallback),
+    Installed,
+    EpochChanged,
+}
+
 /// Calls before a leaf is JIT-compiled (the tiered "compile-on-Nth" threshold).
 /// Low enough that a hot loop's leaf warms up in a handful of iterations, high
 /// enough that a function called once or twice is never compiled.
@@ -15711,6 +15720,69 @@ impl CraneliftLeafJit {
             *self.epoch.borrow_mut() = Some((Arc::clone(epoch), current));
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_static_entry(
+        &self,
+        module: &DreamModule,
+        current: Option<&DreamModule>,
+        func: &AtomIndex,
+        arity: u32,
+        bif_table: &BifTable,
+        epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
+    ) -> StaticEntryInstall {
+        let Some(generation) = self
+            .epoch
+            .borrow()
+            .as_ref()
+            .filter(|(owner, _)| Arc::ptr_eq(owner, epoch))
+            .map(|(_, generation)| *generation)
+        else {
+            return StaticEntryInstall::EpochChanged;
+        };
+        let graph = match self.static_catalog.bind_entry(
+            module,
+            current,
+            func,
+            arity,
+            bif_table,
+            Arc::clone(epoch),
+        ) {
+            StaticEntryAdmission::Absent => return StaticEntryInstall::Absent,
+            StaticEntryAdmission::NonNative(reason) => {
+                return StaticEntryInstall::NonNative(reason);
+            }
+            StaticEntryAdmission::Bound(graph) => graph,
+        };
+
+        // Binding materializes the complete recursive context closure. A code
+        // transition during that work invalidates the current-module snapshot,
+        // so discard the unpublished graph and retry under the next epoch.
+        if epoch.load() != generation {
+            self.sync_epoch(epoch);
+            return StaticEntryInstall::EpochChanged;
+        }
+
+        for entry in graph.into_entries() {
+            let entry_key = cache_key(module, entry.function(), entry.arity());
+            if entry.ext_callable() {
+                self.cache.borrow_mut().dispatch.install_target(
+                    &entry_key.mfa(),
+                    entry.target(),
+                    generation,
+                );
+            }
+            self.static_entries.borrow_mut().insert(entry_key, entry);
+        }
+
+        // A transition may race the short publication loop. Retire the whole
+        // graph and any dispatch targets before native text can be selected.
+        if epoch.load() != generation {
+            self.sync_epoch(epoch);
+            return StaticEntryInstall::EpochChanged;
+        }
+        StaticEntryInstall::Installed
+    }
 }
 
 /// Demote a recursion unit to `interpreter_only`. For a MUTUAL-recursion member
@@ -15793,16 +15865,16 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 .and_then(|ctx| ctx.module_table.as_ref())
                 .and_then(|module_table| module_table.get(&module.name))
                 .map(Arc::as_ref);
-            match self.static_catalog.bind_entry(
+            match self.install_static_entry(
                 module,
                 current,
                 func,
                 arity,
                 bif_table,
-                Arc::clone(code_load_epoch),
+                code_load_epoch,
             ) {
-                StaticEntryAdmission::Absent => {}
-                StaticEntryAdmission::NonNative(reason) => {
+                StaticEntryInstall::Absent => {}
+                StaticEntryInstall::NonNative(reason) => {
                     self.static_fallbacks
                         .borrow_mut()
                         .insert(key.clone(), reason);
@@ -15811,20 +15883,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         .mark_interpreter_only(module, func, arity);
                     return LeafJitOutcome::InterpreterOnly;
                 }
-                StaticEntryAdmission::Bound(graph) => {
-                    let generation = code_load_epoch.load();
-                    for entry in graph.into_entries() {
-                        let entry_key = cache_key(module, entry.function(), entry.arity());
-                        if entry.ext_callable() {
-                            self.cache.borrow_mut().dispatch.install_target(
-                                &entry_key.mfa(),
-                                entry.target(),
-                                generation,
-                            );
-                        }
-                        self.static_entries.borrow_mut().insert(entry_key, entry);
-                    }
-                }
+                StaticEntryInstall::Installed => {}
+                StaticEntryInstall::EpochChanged => return LeafJitOutcome::NotCompiled,
             }
         }
         let static_code = self.static_entries.borrow().get(&key).map(|entry| {
@@ -20180,6 +20240,159 @@ mod tests {
             !static_module_is_current(&retained, None),
             "standalone calls cannot substitute for code-server commitment"
         );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn assert_retained_recursive_publication_lifecycle(function_name: &str, arity: u32) {
+        let bif_table = Arc::new(BifTable::new());
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+            .expect("dense test BIF table");
+        let (module, registration, function, arity) =
+            crate::static_catalog::tests::fixture_artifact(
+                bif_abi,
+                "rec_mutual",
+                function_name,
+                arity,
+            );
+        let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("recursive retained catalog");
+        let hook = CraneliftLeafJit {
+            cache: std::cell::RefCell::new(JitCache::new()),
+            compiler: std::cell::RefCell::new(
+                JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler"),
+            ),
+            static_catalog,
+            static_entries: std::cell::RefCell::new(HashMap::new()),
+            static_fallbacks: std::cell::RefCell::new(HashMap::new()),
+            call_counts: std::cell::RefCell::new(HashMap::new()),
+            deopt_counts: std::cell::RefCell::new(HashMap::new()),
+            epoch: std::cell::RefCell::new(None),
+        };
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        hook.sync_epoch(&epoch);
+
+        let publish_exact = || {
+            assert_eq!(
+                hook.install_static_entry(
+                    &module,
+                    Some(&module),
+                    &function,
+                    arity,
+                    &bif_table,
+                    &epoch,
+                ),
+                StaticEntryInstall::Installed,
+            );
+            assert!(
+                hook.static_entries.borrow().len() > 1,
+                "{function_name}/{arity} publishes its complete recursive group"
+            );
+        };
+        let retire = || {
+            epoch.bump();
+            hook.sync_epoch(&epoch);
+            assert!(
+                hook.static_entries.borrow().is_empty(),
+                "an epoch transition retires every recursive publication"
+            );
+            assert!(
+                hook.static_fallbacks.borrow().is_empty(),
+                "generation-local fallback state retires with publication"
+            );
+        };
+
+        let atoms = AtomTable::default();
+        let replacement_source = lower(
+            &parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "delete_reload_target_v2",
+            ))
+            .expect("replacement fixture parses"),
+            &TableLowerer(&atoms),
+            bif_table.as_ref(),
+        )
+        .expect("replacement fixture lowers");
+        let mut replacement = module.clone();
+        replacement.metadata.source_identity = replacement_source.metadata.source_identity;
+
+        epoch.bump();
+        assert_eq!(
+            hook.install_static_entry(
+                &module,
+                Some(&module),
+                &function,
+                arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::EpochChanged,
+            "a transition during graph admission must retry without publication"
+        );
+        assert!(hook.static_entries.borrow().is_empty());
+
+        publish_exact();
+        retire();
+        assert!(matches!(
+            hook.install_static_entry(
+                &module,
+                Some(&replacement),
+                &function,
+                arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::NonNative(StaticEntryFallback::Generation {
+                current: Some(_),
+                ..
+            })
+        ));
+        assert!(
+            hook.static_entries.borrow().is_empty(),
+            "reload cannot republish the retained old generation"
+        );
+
+        retire();
+        publish_exact();
+        retire();
+        assert!(matches!(
+            hook.install_static_entry(&module, None, &function, arity, &bif_table, &epoch,),
+            StaticEntryInstall::NonNative(StaticEntryFallback::Generation { current: None, .. })
+        ));
+        assert!(
+            hook.static_entries.borrow().is_empty(),
+            "delete cannot republish the generation moved to old"
+        );
+
+        retire();
+        publish_exact();
+        let retired_targets: Vec<_> = hook
+            .static_entries
+            .borrow()
+            .values()
+            .map(StaticBoundEntry::target)
+            .collect();
+        let retired_contexts: HashSet<_> = retired_targets
+            .iter()
+            .map(|target| target.target.code_ctx as usize)
+            .collect();
+        retire();
+        publish_exact();
+        let rebound_contexts: HashSet<_> = hook
+            .static_entries
+            .borrow()
+            .values()
+            .map(|entry| entry.code_ctx() as usize)
+            .collect();
+        assert!(
+            retired_contexts.is_disjoint(&rebound_contexts),
+            "purge epoch must rebuild generation-owned recursive contexts"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_publication_retires_across_code_transitions() {
+        assert_retained_recursive_publication_lifecycle("ta", 1);
+        assert_retained_recursive_publication_lifecycle("hev", 2);
     }
 
     /// S3d TRANSITIVE PURITY GATE (the ratified soundness invariant): a region

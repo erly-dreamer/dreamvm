@@ -22,11 +22,11 @@ at the private runtime-certification boundary. Canonical recipes, complete
 module emission, strict import validation, deterministic objects and manifests,
 static archive retention, exact descriptor discovery, and ordinary retained
 execution in a generated release are landed. Recursive SCC and fused-wrapper
-catalog entries now bind their complete generation-local context group.
-Generated release execution now proves that broader binding through a retained
-fused wrapper and body. The remaining runtime-semantic certification is still
-open. AOT remains unavailable to users until the product-decision gate is
-complete.
+catalog entries bind their complete generation-local context group and execute
+natively in the generated release proof. Scheduler-local reload, delete, and
+purge retirement is certified for both recursive and fused publication. The
+remaining runtime-semantic certification is still open. AOT remains
+unavailable to users until the product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -94,7 +94,9 @@ complete.
 > generation-owned group before any member is published. A separate generated
 > release proves retained fused-wrapper and fused-body execution against pinned
 > C BEAM. Unsupported roles and nonrecursive multi-definition roots remain
-> typed bytecode fallback.
+> typed bytecode fallback. Reload, delete, and purge retirement are certified
+> for recursive and fused publication. Tracing, deoptimization, and old-code
+> execution are the next runtime boundaries.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -159,9 +161,11 @@ complete.
   complete fused-body context, completes without deoptimization, and returns
   the pinned C BEAM result. Nonrecursive multi-definition policy remains open.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
-  typed non-native fallback. Epoch reset coverage and typed fallback are in
-  place for the initial ordinary subset; complete retained-entry coverage and
-  certification remain open.
+  typed non-native fallback. Epoch reset and typed fallback cover ordinary,
+  recursive, and fused retained entries. Focused runtime coverage proves
+  reload, delete, and purge retire complete recursive graphs, reject old
+  generations, and rebuild current bindings under the new epoch. Old-code
+  execution and tracing/deopt certification remain open.
 
 ### A4 — certification and product decision
 
@@ -224,8 +228,10 @@ immutable descriptor inventory. Scheduler-local reconciliation rejects a
 changed BIF inventory as typed bytecode fallback. Binding constructs a
 generation-specific `CodeCtx` for an ordinary independent entry or a complete
 recursive context group only when its raw BEAM digest is the committed current
-module-table generation. The existing dispatch epoch retires that publication
-on reload.
+module-table generation. The existing dispatch epoch retires complete ordinary,
+recursive, and fused publications on reload, delete, and purge. Admission that
+races an epoch move discards its unpublished graph and retries. An old or
+deleted generation remains typed non-native and cannot republish retained text.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -275,9 +281,9 @@ material decoding are complete. Generated Rust directly references retained
 material symbols and embeds the matching canonical manifest, so runtime needs
 no filesystem sidecar to validate them. Runtime publication, construction of a
 generation-owned material store and `CodeCtx`, dispatch binding, and execution
-are complete for the ordinary independent entry subset. Recursive SCC and
-fused-wrapper context binding are complete at the catalog boundary; executable
-execution certification and nonrecursive multi-definition policy remain open.
+are complete for ordinary, recursive SCC, and fused-wrapper catalog entries.
+Reload, delete, and purge retirement are certified for those entries.
+Nonrecursive multi-definition policy remains open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

@@ -475,21 +475,24 @@ object and manifest identities through the production assembly seam. A
 generated-project fixture proves transactional exact object/manifest
 materialization and fail-closed preservation of the last complete set. The CLI
 consumer now proves direct static linking and descriptor retention in a final
-release ELF. The first runtime binding slice admits only an ordinary catalog
-entry with no local-context graph, reconstructs its typed materials, owns an
-immutable `CodeCtx`, and retains its target in the existing scheduler-local JIT
-cache. Admission additionally requires the exact raw BEAM identity to be the
-module table's committed current generation. An ext-call-safe entry installs
-through the existing per-MFA dispatch slot, whose epoch reset retires it on
-reload. A BIF mismatch, rejected entry, unsupported role, local-context graph,
-staged candidate, old generation, or absent artifact does not run retained
-text. Exact-artifact incompatibilities are typed bytecode fallback; an absent
-artifact leaves the ordinary JIT policy unchanged. A generated release probe
-now executes the committed `trace_events` fixture through a retained
-current-generation entry and compares its result with the pinned C BEAM
-installation. Focused generation-identity tests separately prove staged and
-replacement generations cannot bind retained text. Recursive and fused
-binding, complete local-context graphs, and broader certification remain open.
+release ELF. Runtime binding admits ordinary entries and complete recursive SCC
+or fused-wrapper context groups, reconstructs typed materials, owns immutable
+generation-local `CodeCtx` allocations, and retains each target in the existing
+scheduler-local JIT cache. Admission additionally requires the exact raw BEAM
+identity to be the module table's committed current generation. Ext-call-safe
+ordinary entries install through the existing per-MFA dispatch slot. Epoch
+reset retires complete ordinary, recursive, and fused publications on reload,
+delete, and purge. Admission that observes an epoch transition while binding a
+graph discards it and retries under the new epoch before retained text can be
+selected. A BIF mismatch, rejected entry, unsupported role, staged candidate,
+old generation, or absent artifact does not run retained text. Exact-artifact
+incompatibilities are typed bytecode fallback; an absent artifact leaves the
+ordinary JIT policy unchanged. Separate generated release probes execute the
+committed `trace_events` ordinary entry and `rec_mutual` fused entry and compare
+their results with the pinned C BEAM installation. Focused lifecycle tests use
+the real recursive fixture to prove reload and delete cannot republish an old
+generation and purge rebuilds generation-owned recursive and fused contexts.
+Old-code execution and tracing/deopt certification remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

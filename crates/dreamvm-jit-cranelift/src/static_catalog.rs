@@ -728,7 +728,7 @@ fn classify_material_error(_source: &StaticArtifactMaterialDecodeError) -> Stati
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use dreamvm_atom_table::AtomTable;
@@ -765,7 +765,7 @@ mod tests {
         }
     }
 
-    fn fixture_artifact(
+    pub(crate) fn fixture_artifact(
         bif_abi: Fingerprint,
         fixture: &str,
         function_name: &str,
