@@ -499,8 +499,11 @@ retained text inactive, and that an ordinary specialization miss replays through
 typed bytecode. Focused retained-runtime tests use the real `rec_mutual`
 recursive and fused publication graphs with a controlled native unwind to prove
 persistent deoptimization retires every group member as typed bytecode fallback
-and only epoch reset permits fresh binding. Old-code execution and differential
-recursive deopt equivalence remain open.
+and only epoch reset permits fresh binding. A separate old-code execution test
+uses those same retained recursive and fused graphs to prove a generation that
+no longer matches committed current code cannot enter retained text and still
+returns the pinned result through its exact bytecode. Differential recursive
+deopt equivalence remains open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

@@ -15821,6 +15821,21 @@ impl CraneliftLeafJit {
         let mut cache = self.cache.borrow_mut();
         demote_recursion_set(&mut cache, module, func, arity, scc_group);
     }
+
+    fn record_static_fallback(
+        &self,
+        module: &DreamModule,
+        func: &AtomIndex,
+        arity: u32,
+        reason: StaticEntryFallback,
+    ) {
+        self.static_fallbacks
+            .borrow_mut()
+            .insert(cache_key(module, func, arity), reason);
+        self.cache
+            .borrow_mut()
+            .mark_interpreter_only(module, func, arity);
+    }
 }
 
 /// Demote a recursion unit to `interpreter_only`. For a MUTUAL-recursion member
@@ -15913,12 +15928,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             ) {
                 StaticEntryInstall::Absent => {}
                 StaticEntryInstall::NonNative(reason) => {
-                    self.static_fallbacks
-                        .borrow_mut()
-                        .insert(key.clone(), reason);
-                    self.cache
-                        .borrow_mut()
-                        .mark_interpreter_only(module, func, arity);
+                    self.record_static_fallback(module, func, arity, reason);
                     return LeafJitOutcome::InterpreterOnly;
                 }
                 StaticEntryInstall::Installed => {}
@@ -20432,12 +20442,25 @@ mod tests {
         std::sync::atomic::AtomicU64::new(0);
 
     #[cfg(feature = "unsafe-jit")]
+    static RETAINED_OLD_GENERATION_ATTEMPTS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(feature = "unsafe-jit")]
     unsafe extern "C" fn retained_unwind_entry(
         _frame: *mut NativeFrame,
         _ctx: *const dreamvm_native_code::CodeCtx,
     ) -> u64 {
         RETAINED_TEST_UNWINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         JITFRAME_UNWIND as u64
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    unsafe extern "C" fn retained_old_generation_entry(
+        _frame: *mut NativeFrame,
+        _ctx: *const dreamvm_native_code::CodeCtx,
+    ) -> u64 {
+        RETAINED_OLD_GENERATION_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        JITFRAME_OK as u64
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -20577,6 +20600,139 @@ mod tests {
     fn retained_recursive_deopt_retires_complete_publication_until_epoch_reset() {
         assert_retained_recursive_deopt_retirement("ta", 1);
         assert_retained_recursive_deopt_retirement("hev", 2);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn assert_retained_old_generation_falls_back(
+        function_name: &str,
+        arity: u32,
+        args: &[Term],
+        expected: Term,
+    ) {
+        let bif_table = Arc::new(BifTable::new());
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+            .expect("dense test BIF table");
+        let (module, registration, function, arity) =
+            crate::static_catalog::tests::fixture_artifact_with_entry(
+                bif_abi,
+                "rec_mutual",
+                function_name,
+                arity,
+                retained_old_generation_entry,
+            );
+        let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("recursive retained catalog");
+        let hook = CraneliftLeafJit {
+            cache: std::cell::RefCell::new(JitCache::new()),
+            compiler: std::cell::RefCell::new(
+                JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler"),
+            ),
+            static_catalog,
+            static_entries: std::cell::RefCell::new(HashMap::new()),
+            static_fallbacks: std::cell::RefCell::new(HashMap::new()),
+            call_counts: std::cell::RefCell::new(HashMap::new()),
+            deopt_counts: std::cell::RefCell::new(HashMap::new()),
+            epoch: std::cell::RefCell::new(None),
+        };
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        hook.sync_epoch(&epoch);
+
+        let replacement_source = lower(
+            &parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "delete_reload_target_v2",
+            ))
+            .expect("replacement fixture parses"),
+            &TableLowerer(&AtomTable::default()),
+            bif_table.as_ref(),
+        )
+        .expect("replacement fixture lowers");
+        let mut current = module.clone();
+        current.metadata.source_identity = replacement_source.metadata.source_identity;
+        let dreamvm_ir::BeamSourceIdentity::RawBeam(artifact_generation) =
+            module.metadata.source_identity
+        else {
+            panic!("retained fixture must preserve raw BEAM identity");
+        };
+        let dreamvm_ir::BeamSourceIdentity::RawBeam(current_generation) =
+            current.metadata.source_identity
+        else {
+            panic!("replacement fixture must preserve raw BEAM identity");
+        };
+        assert_ne!(
+            artifact_generation, current_generation,
+            "old and committed current generations must name different raw BEAM bytes"
+        );
+
+        let reason = match hook.install_static_entry(
+            &module,
+            Some(&current),
+            &function,
+            arity,
+            &bif_table,
+            &epoch,
+        ) {
+            StaticEntryInstall::NonNative(
+                reason @ StaticEntryFallback::Generation {
+                    artifact,
+                    current: Some(current),
+                },
+            ) if artifact == artifact_generation && current == current_generation => reason,
+            other => panic!("old retained generation must stay non-native, got {other:?}"),
+        };
+        hook.record_static_fallback(&module, &function, arity, reason);
+
+        let attempts = RETAINED_OLD_GENERATION_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed);
+        let owned_module = Arc::new(module);
+        let mut x_regs = args.to_vec();
+        let mut fcalls = 100;
+        assert!(matches!(
+            dreamvm_interp::LeafJitHook::try_call(
+                &hook,
+                &owned_module,
+                &function,
+                arity,
+                &mut x_regs,
+                &bif_table,
+                &mut fcalls,
+                false,
+                Some(&owned_module),
+                &epoch,
+                None,
+            ),
+            LeafJitOutcome::InterpreterOnly
+        ));
+        assert_eq!(
+            RETAINED_OLD_GENERATION_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed),
+            attempts,
+            "typed old-code fallback must not enter retained text"
+        );
+
+        let result = dreamvm_interp::call_function_shared_with_epoch_and_bif_table(
+            owned_module,
+            function,
+            args,
+            &bif_table,
+            epoch,
+        )
+        .expect("the exact old generation remains executable as bytecode");
+        assert_eq!(result, expected, "old bytecode must match pinned C BEAM");
+        assert_eq!(
+            RETAINED_OLD_GENERATION_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed),
+            attempts,
+            "old bytecode execution must not re-enter retained text"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_old_generations_execute_exact_bytecode_without_native_reentry() {
+        assert_retained_old_generation_falls_back("ta", 1, &[Term::int(9)], Term::int(9));
+
+        let held = Term::tuple(vec![
+            Term::int(4),
+            Term::cons(Term::int(8), Term::cons(Term::int(15), Term::nil())),
+        ]);
+        assert_retained_old_generation_falls_back("hev", 2, &[Term::int(9), held.clone()], held);
     }
 
     /// S3d TRANSITIVE PURITY GATE (the ratified soundness invariant): a region
