@@ -826,6 +826,8 @@ via `is_truncated()`.
   program counters, spawning identities, and internal state,
   borrows directly from the source. The process projection
   reserves its result vector from the process-tag bucket length.
+  Process and port link-list entries stream from source slices
+  without a temporary split vector.
 - Budget: linear in file size, under 2 seconds per GB on a
   modern machine for the typed-projection pipeline. The
   section-index build is the hot path; per-line parsing of

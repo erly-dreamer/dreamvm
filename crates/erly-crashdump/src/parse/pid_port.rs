@@ -124,33 +124,43 @@ pub fn parse_link_list(raw: &str, local_node: &Atom) -> (Vec<Pid>, Vec<MonitorTa
 /// Split a link-list inner string on ", " boundaries, but only when the
 /// comma is at bracket depth 0.  This prevents splitting inside tuple
 /// elements like `{to,<0.1.0>,#Ref<0.0.0.1>}`.
-fn split_link_entries(s: &str) -> Vec<&str> {
-    let mut result: Vec<&str> = Vec::new();
-    let mut depth: i32 = 0;
-    let mut start = 0usize;
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' | b'<' | b'[' => depth += 1,
-            b'}' | b'>' | b']' => depth -= 1,
-            b',' if depth == 0 => {
-                // Check for ", " (comma-space delimiter).
-                if i + 1 < bytes.len() && bytes[i + 1] == b' ' {
-                    result.push(&s[start..i]);
-                    start = i + 2;
-                    i += 2;
-                    continue;
-                }
-            }
-            _ => {}
+fn split_link_entries(s: &str) -> LinkEntries<'_> {
+    LinkEntries { remaining: s }
+}
+
+struct LinkEntries<'a> {
+    remaining: &'a str,
+}
+
+impl<'a> Iterator for LinkEntries<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining.is_empty() {
+            return None;
         }
-        i += 1;
+
+        let bytes = self.remaining.as_bytes();
+        let mut depth: i32 = 0;
+        for (index, byte) in bytes.iter().copied().enumerate() {
+            match byte {
+                b'{' | b'<' | b'[' => depth += 1,
+                b'}' | b'>' | b']' => depth -= 1,
+                b',' if depth == 0 => {
+                    if bytes.get(index + 1) == Some(&b' ') {
+                        let entry = &self.remaining[..index];
+                        self.remaining = &self.remaining[index + 2..];
+                        return Some(entry);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let entry = self.remaining;
+        self.remaining = "";
+        Some(entry)
     }
-    if start < s.len() {
-        result.push(&s[start..]);
-    }
-    result
 }
 
 /// Parse the module:function/arity_or_args portion of a "Spawned as:" line.
