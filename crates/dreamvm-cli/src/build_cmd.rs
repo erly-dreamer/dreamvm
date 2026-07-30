@@ -4729,6 +4729,7 @@ mod tests {
         Integer(i64),
         Atom(&'static str),
         Binary(&'static [u8]),
+        List(&'static [StaticExecutionArgument]),
         Tuple(&'static [StaticExecutionArgument]),
     }
 
@@ -4742,6 +4743,15 @@ mod tests {
                     bytes
                         .iter()
                         .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Self::List(elements) => format!(
+                    "[{}]",
+                    elements
+                        .iter()
+                        .copied()
+                        .map(StaticExecutionArgument::otp_source)
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
@@ -4766,6 +4776,17 @@ mod tests {
                 Self::Binary(bytes) => {
                     format!("dreamvm::Term::binary({bytes:?}.to_vec())")
                 }
+                Self::List(elements) => format!(
+                    "vec![{}].into_iter().rev().fold(\
+                     dreamvm::Term::nil(), |tail, head| \
+                     dreamvm::Term::cons(head, tail))",
+                    elements
+                        .iter()
+                        .copied()
+                        .map(StaticExecutionArgument::generated_source)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 Self::Tuple(elements) => format!(
                     "dreamvm::Term::tuple(vec![{}])",
                     elements
@@ -5443,6 +5464,26 @@ mod tests {
             required_material_kind: Some(
                 dreamvm_native_code::ArtifactMaterialKind::OperandEncoding,
             ),
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::Native,
+        });
+    }
+
+    #[test]
+    fn generated_static_catalog_executes_runtime_helper_callout() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "callext_bif_loop",
+            retained_function: "run",
+            run_function: "call_run",
+            args: &[
+                StaticExecutionArgument::Integer(4),
+                StaticExecutionArgument::List(&[StaticExecutionArgument::Atom("seed")]),
+            ],
+            expected_result: "[seed]",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,

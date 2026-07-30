@@ -20,8 +20,13 @@
 %% Used by `crates/dreamvm/benches/jit_call_paths.rs` (the `callext_bif`
 %% leg) and the `callext_bif` row in `scripts/perf-throughput.sh`.
 -module(callext_bif_loop).
--export([run/2]).
+-export([run/2, call_run/2]).
 
 run(0, Acc) -> Acc;
 run(N, Acc) when is_integer(N), N > 0 ->
     run(N - 1, Acc ++ []).
+
+%% Bytecode wrapper for generated-release AOT certification. The wrapper stays
+%% interpreted and reaches the retained self-tail loop through a local call.
+call_run(N, Acc) ->
+    run(N, Acc).

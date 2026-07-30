@@ -206,8 +206,11 @@ remains unavailable to users until the product-decision gate is complete.
   bignum result. The retained `jit_shared_callout_literals:wrap/1` definition
   carries its exact linked operand vector, resolves dense literal ordinals and
   the live argument register, completes natively, and returns the pinned tuple
-  result. A real `trace_events:call_add/2` artifact certifies nonrecursive
-  multi-definition roots remain typed fallback.
+  result. A retained `callext_bif_loop:run/2` self-tail loop repeatedly reaches
+  the pinned `erlang:++/2` implementation through the generated executable's
+  indirect runtime-helper table, completes natively, and preserves the pinned
+  C BEAM list result. A real `trace_events:call_add/2` artifact certifies
+  nonrecursive multi-definition roots remain typed fallback.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
   recursive, and fused retained entries. Focused runtime coverage proves
@@ -427,6 +430,9 @@ Generated-release operand coverage proves the retained manifest names the exact
 operand vector, executable startup resolves its dense literal references into
 generation-owned terms, and the ordinary entry combines them with a live
 register operand natively with the pinned C BEAM result.
+Generated-release runtime-helper coverage proves a retained self-tail loop
+repeatedly calls `erlang:++/2` through the executable's indirect helper table,
+completes natively, and preserves the pinned C BEAM list result.
 Broader runtime-semantic certification remains open.
 
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
