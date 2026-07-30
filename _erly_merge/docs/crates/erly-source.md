@@ -135,6 +135,12 @@ pub struct ParseError {
     pub message: String,
 }
 
+/// `ParseError` implements `Display` (message plus byte span)
+/// and `std::error::Error`, so downstream crates can hold it in
+/// a `#[source]` field instead of flattening it to a `String`.
+impl std::fmt::Display for ParseError { /* ... */ }
+impl std::error::Error for ParseError {}
+
 pub struct ParseOptions {
     /// Optional previous tree to build on for incremental re-parse.
     /// The caller is responsible for calling `tree_sitter::Tree::edit`
