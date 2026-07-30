@@ -97,7 +97,11 @@ matching `maps:from_list/1`, while the first equal key occupies the retained
 slot. Equality and hashing traverse that storage directly. Comparison borrows
 the same storage and keeps its bounded atom-index permutation inline, so these
 operations do not allocate temporary pair vectors. Maps above the 32-entry
-flat-map limit use the HAMT representation.
+flat-map limit use the HAMT representation. HAMTs with lifecycle-stable keys
+lazily retain one canonical key schedule shared by unchanged clones, avoiding
+temporary sorting on repeated comparison and hashing. A HAMT key containing a
+VM-local pid, port, or reference instead uses an allocation-free current-order
+scan, because distribution activation can change that identity's visible node.
 
 The private tagged kernel is the crate's canonical representation. Its pointer
 tagging, provenance recovery, allocation, cloning, and destruction operations
@@ -383,12 +387,15 @@ window.
 Each HAMT storage object may lazily retain an immutable representation-order
 snapshot for bounded map iteration. The snapshot clones only recursively
 detached HAMT entries, so it is stable across collection and destination-aware
-copying. Unchanged `Term` clones share it; persistent mutation always creates
-fresh storage with an empty snapshot. Equality, ordering, and hashing project
-only the underlying map and never consult cache state. If detached storage is
-shared across threads through `OffHeapTerm`, racing builders publish through
-one `OnceLock`: exactly one complete immutable snapshot wins, and every other
-builder reuses that identity.
+copying. A separate canonical key schedule amortizes comparison and hash
+ordering only when every key has lifecycle-stable ordering. VM-local identity
+keys bypass that schedule and scan the current visible order without
+allocating. Unchanged `Term` clones share both caches; persistent mutation
+always creates fresh storage with empty caches. The caches affect traversal
+cost only, never map identity or the emitted comparison and hash streams. If
+detached storage is shared across threads through `OffHeapTerm`, racing
+builders publish through `OnceLock`, and every caller reuses the winning
+immutable value.
 
 The representation threshold is not part of ordinary immutable value identity:
 a HAMT that shrinks below 33 entries can equal a freshly constructed flat map,

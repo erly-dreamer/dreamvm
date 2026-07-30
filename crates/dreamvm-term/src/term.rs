@@ -80,6 +80,7 @@ const MAP_SMALL_MAP_LIMIT: usize = 32;
 pub(crate) struct HamtMapStorage {
     pub(crate) map: imbl::HashMap<Term, Term>,
     iteration: OnceLock<Arc<HamtIterationSnapshotData>>,
+    canonical_order: OnceLock<Option<Arc<HamtCanonicalOrder>>>,
 }
 
 impl HamtMapStorage {
@@ -94,7 +95,51 @@ impl HamtMapStorage {
         Arc::new(Self {
             map,
             iteration: OnceLock::new(),
+            canonical_order: OnceLock::new(),
         })
+    }
+
+    fn canonical_order(&self) -> Option<Arc<HamtCanonicalOrder>> {
+        self.canonical_order
+            .get_or_init(|| HamtCanonicalOrder::build(&self.map))
+            .clone()
+    }
+}
+
+/// Canonical key schedules shared by repeated HAMT comparison and hashing.
+#[derive(Debug)]
+struct HamtCanonicalOrder {
+    keys: Box<[Term]>,
+    comparison_indices: Box<[usize]>,
+}
+
+impl HamtCanonicalOrder {
+    fn build(map: &imbl::HashMap<Term, Term>) -> Option<Arc<Self>> {
+        if !map.keys().all(term_order_is_stable) {
+            return None;
+        }
+
+        let mut keys: Vec<_> = map.keys().cloned().collect();
+        keys.sort_unstable();
+        let mut comparison_indices: Vec<_> = (0..keys.len()).collect();
+        let atom_start = keys.partition_point(|key| !matches!(key.view(), ReprView::Atom(_)));
+        let atom_end = atom_start
+            + keys[atom_start..].partition_point(|key| matches!(key.view(), ReprView::Atom(_)));
+        comparison_indices[atom_start..atom_end].sort_unstable_by_key(|index| {
+            let ReprView::Atom(atom) = keys[*index].view() else {
+                unreachable!("atom partition contains non-atom")
+            };
+            atom.index()
+        });
+
+        // Keys come exclusively from recursively detached HAMT storage. As
+        // with the iteration snapshot, OffHeapTerm remains the public
+        // cross-thread boundary for this intentionally atomic owner.
+        #[allow(clippy::arc_with_non_send_sync)]
+        Some(Arc::new(Self {
+            keys: keys.into_boxed_slice(),
+            comparison_indices: comparison_indices.into_boxed_slice(),
+        }))
     }
 }
 
@@ -2308,15 +2353,20 @@ impl Term {
 /// make that order stale. Only its contiguous atom partition needs a separate
 /// logical order: OTP compares those keys by atom-table index rather than
 /// lexical atom order. The partition is bounded by the flat-map limit, so its
-/// slot permutation fits inline without allocating. HAMTs have no retained
-/// flat order and still require a sorted borrowed-pair vector.
+/// slot permutation fits inline without allocating. HAMTs reuse a canonical
+/// key schedule when their key order is lifecycle-stable. A HAMT containing a
+/// VM-local identity key scans for each next key in current visible order.
 enum ComparisonMapPairs<'a> {
     Flat {
         pairs: &'a [(Term, Term)],
         atom_start: usize,
         atom_order: SmallVec<[u8; MAP_SMALL_MAP_LIMIT]>,
     },
-    Hamt(Vec<(&'a Term, &'a Term)>),
+    Hamt {
+        map: &'a imbl::HashMap<Term, Term>,
+        order: Option<Arc<HamtCanonicalOrder>>,
+        previous: Option<&'a Term>,
+    },
 }
 
 impl<'a> ComparisonMapPairs<'a> {
@@ -2343,20 +2393,23 @@ impl<'a> ComparisonMapPairs<'a> {
         }
     }
 
-    fn hamt(hamt: &'a imbl::HashMap<Term, Term>) -> Self {
-        let mut pairs = sorted_hamt_pair_refs(hamt);
-        reorder_atom_partition_by_index(&mut pairs);
-        Self::Hamt(pairs)
+    fn hamt(term: &'a Term, map: &'a imbl::HashMap<Term, Term>) -> Self {
+        let storage = tagged::hamt_storage(term).expect("HAMT view has HAMT storage");
+        Self::Hamt {
+            map,
+            order: storage.canonical_order(),
+            previous: None,
+        }
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Flat { pairs, .. } => pairs.len(),
-            Self::Hamt(pairs) => pairs.len(),
+            Self::Hamt { map, .. } => map.len(),
         }
     }
 
-    fn pair(&self, index: usize) -> (&'a Term, &'a Term) {
+    fn next_pair(&mut self, index: usize) -> (&'a Term, &'a Term) {
         match self {
             Self::Flat {
                 pairs,
@@ -2372,7 +2425,30 @@ impl<'a> ComparisonMapPairs<'a> {
                 let (key, value) = &pairs[physical_index];
                 (key, value)
             }
-            Self::Hamt(pairs) => pairs[index],
+            Self::Hamt {
+                map,
+                order: Some(order),
+                ..
+            } => {
+                let key = &order.keys[order.comparison_indices[index]];
+                map.get_key_value(key)
+                    .expect("cached HAMT key belongs to its source map")
+            }
+            Self::Hamt {
+                map,
+                order: None,
+                previous,
+            } => {
+                let pair = next_hamt_pair(map, *previous, compare_map_keys);
+                *previous = Some(pair.0);
+                pair
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Self::Hamt { previous, .. } = self {
+            *previous = None;
         }
     }
 }
@@ -2561,8 +2637,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             let size_cmp = a.len().cmp(&b.len());
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
-                                    ComparisonMapPairs::hamt(a),
-                                    ComparisonMapPairs::hamt(b),
+                                    ComparisonMapPairs::hamt(left, a),
+                                    ComparisonMapPairs::hamt(right, b),
                                     exact,
                                     &mut pending,
                                 );
@@ -2574,7 +2650,7 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
                                     ComparisonMapPairs::flat(a.as_slice()),
-                                    ComparisonMapPairs::hamt(b),
+                                    ComparisonMapPairs::hamt(right, b),
                                     exact,
                                     &mut pending,
                                 );
@@ -2585,7 +2661,7 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             let size_cmp = a.len().cmp(&b.len());
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
-                                    ComparisonMapPairs::hamt(a),
+                                    ComparisonMapPairs::hamt(left, a),
                                     ComparisonMapPairs::flat(b.as_slice()),
                                     exact,
                                     &mut pending,
@@ -2700,14 +2776,16 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                 Ordering::Equal
             }
             CompareTask::MapPairs {
-                left,
-                right,
+                mut left,
+                mut right,
                 index,
                 values,
                 exact,
             } => {
                 if index == left.len() {
                     if !values {
+                        left.reset();
+                        right.reset();
                         pending.push(CompareTask::MapPairs {
                             left,
                             right,
@@ -2718,8 +2796,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                     }
                     Ordering::Equal
                 } else {
-                    let (a_key, a_value) = left.pair(index);
-                    let (b_key, b_value) = right.pair(index);
+                    let (a_key, a_value) = left.next_pair(index);
+                    let (b_key, b_value) = right.next_pair(index);
                     if values {
                         pending.push(CompareTask::MapPairs {
                             left,
@@ -5394,14 +5472,14 @@ impl Hash for Term {
             }
             ReprView::HamtMap(hamt) => {
                 7u8.hash(state);
-                // Normalise to sorted order so equal maps hash equal (Eq/Hash contract).
-                let pairs = sorted_hamt_pair_refs(hamt);
                 // Match SortedMap's slice hash exactly, including its length
                 // prefix before the per-pair tuple stream. A HAMT can persist
                 // after shrinking below the flat-map limit and compare equal
                 // to a freshly built SortedMap.
-                pairs.len().hash(state);
-                for (key, value) in pairs {
+                hamt.len().hash(state);
+                let mut pairs = HamtHashPairs::new(self, hamt);
+                for index in 0..pairs.len() {
+                    let (key, value) = pairs.next_pair(index);
                     hash_term_iterative(key, state);
                     hash_term_iterative(value, state);
                 }
@@ -5486,11 +5564,54 @@ impl Hash for Term {
     }
 }
 
+enum HamtHashPairs<'a> {
+    Cached {
+        map: &'a imbl::HashMap<Term, Term>,
+        order: Arc<HamtCanonicalOrder>,
+    },
+    Scanning {
+        map: &'a imbl::HashMap<Term, Term>,
+        previous: Option<&'a Term>,
+    },
+}
+
+impl<'a> HamtHashPairs<'a> {
+    fn new(term: &'a Term, map: &'a imbl::HashMap<Term, Term>) -> Self {
+        let storage = tagged::hamt_storage(term).expect("HAMT view has HAMT storage");
+        match storage.canonical_order() {
+            Some(order) => Self::Cached { map, order },
+            None => Self::Scanning {
+                map,
+                previous: None,
+            },
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Cached { map, .. } | Self::Scanning { map, .. } => map.len(),
+        }
+    }
+
+    fn next_pair(&mut self, index: usize) -> (&'a Term, &'a Term) {
+        match self {
+            Self::Cached { map, order } => map
+                .get_key_value(&order.keys[index])
+                .expect("cached HAMT key belongs to its source map"),
+            Self::Scanning { map, previous } => {
+                let pair = next_hamt_pair(map, *previous, Term::cmp);
+                *previous = Some(pair.0);
+                pair
+            }
+        }
+    }
+}
+
 enum HashTask<'a> {
     Term(&'a Term),
     Elements(&'a [Term], usize),
     FlatMapPairs(&'a [(Term, Term)], usize),
-    MapPairs(Vec<(&'a Term, &'a Term)>, usize),
+    HamtPairs(HamtHashPairs<'a>, usize),
     RecordFields(&'a [(AtomIndex, Term)], usize),
 }
 
@@ -5565,9 +5686,8 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 }
                 ReprView::HamtMap(map) => {
                     7u8.hash(state);
-                    let pairs = sorted_hamt_pair_refs(map);
-                    pairs.len().hash(state);
-                    pending.push(HashTask::MapPairs(pairs, 0));
+                    map.len().hash(state);
+                    pending.push(HashTask::HamtPairs(HamtHashPairs::new(term, map), 0));
                 }
                 ReprView::Nil => 8u8.hash(state),
                 ReprView::Cons(head, tail) => {
@@ -5607,10 +5727,10 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                     pending.push(HashTask::Term(key));
                 }
             }
-            HashTask::MapPairs(pairs, index) => {
+            HashTask::HamtPairs(mut pairs, index) => {
                 if index < pairs.len() {
-                    let (key, value) = pairs[index];
-                    pending.push(HashTask::MapPairs(pairs, index + 1));
+                    let (key, value) = pairs.next_pair(index);
+                    pending.push(HashTask::HamtPairs(pairs, index + 1));
                     pending.push(HashTask::Term(value));
                     pending.push(HashTask::Term(key));
                 }
@@ -6372,30 +6492,59 @@ fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
     a.cmp(b)
 }
 
-/// Borrow and exact-sort a HAMT map without cloning its term graphs.
-fn sorted_hamt_pair_refs(hamt: &imbl::HashMap<Term, Term>) -> Vec<(&Term, &Term)> {
-    let mut pairs: Vec<_> = hamt.iter().collect();
-    pairs.sort_by(|(a_key, _), (b_key, _)| a_key.cmp(b_key));
-    pairs
+fn compare_map_keys(left: &Term, right: &Term) -> Ordering {
+    match (left.view(), right.view()) {
+        (ReprView::Atom(left), ReprView::Atom(right)) => left.index().cmp(&right.index()),
+        _ => left.cmp(right),
+    }
 }
 
-/// Put the contiguous atom-key partition into OTP's atom-index order.
-///
-/// All other keys remain in exact term order. Comparison then consumes every
-/// key before any value, matching `erts_cmp_compound`'s two-phase map walk.
-fn reorder_atom_partition_by_index(pairs: &mut [(&Term, &Term)]) {
-    let atom_start = pairs.partition_point(|(key, _)| !matches!(key.view(), ReprView::Atom(_)));
-    let atom_end = atom_start
-        + pairs[atom_start..].partition_point(|(key, _)| matches!(key.view(), ReprView::Atom(_)));
-    pairs[atom_start..atom_end].sort_unstable_by(|(a_key, _), (b_key, _)| {
-        let ReprView::Atom(a_atom) = a_key.view() else {
-            unreachable!("atom partition contains non-atom")
-        };
-        let ReprView::Atom(b_atom) = b_key.view() else {
-            unreachable!("atom partition contains non-atom")
-        };
-        a_atom.index().cmp(&b_atom.index())
-    });
+fn next_hamt_pair<'a>(
+    map: &'a imbl::HashMap<Term, Term>,
+    previous: Option<&Term>,
+    compare: fn(&Term, &Term) -> Ordering,
+) -> (&'a Term, &'a Term) {
+    map.iter()
+        .filter(|(key, _)| previous.is_none_or(|previous| compare(key, previous).is_gt()))
+        .min_by(|(left, _), (right, _)| compare(left, right))
+        .expect("HAMT pair cursor stays within the map length")
+}
+
+fn term_order_is_stable(root: &Term) -> bool {
+    let mut pending = SmallVec::<[&Term; 16]>::new();
+    pending.push(root);
+
+    while let Some(term) = pending.pop() {
+        match term.view() {
+            ReprView::Ref(reference) if reference.is_internal() => return false,
+            ReprView::Pid(pid) if pid.is_internal() => return false,
+            ReprView::Port(port) if port.is_internal() => return false,
+            ReprView::Fun(fun) => pending.extend(fun.env.iter()),
+            ReprView::Tuple(elements) => pending.extend(elements),
+            ReprView::Map(map) => {
+                for (key, value) in map {
+                    pending.push(key);
+                    pending.push(value);
+                }
+            }
+            ReprView::HamtMap(map) => {
+                for (key, value) in map {
+                    pending.push(key);
+                    pending.push(value);
+                }
+            }
+            ReprView::Cons(head, tail) => {
+                pending.push(head);
+                pending.push(tail);
+            }
+            ReprView::NativeRecord(record) => {
+                pending.extend(record.fields.iter().map(|(_, value)| value));
+            }
+            _ => {}
+        }
+    }
+
+    true
 }
 
 /// Binary comparison (placeholder for v0.1).
