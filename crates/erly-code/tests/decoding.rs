@@ -17,7 +17,7 @@ use erly_code::{
     parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
     parse_soft_purge_reply, parse_where_is_file_reply, parse_which_reply,
 };
-use erly_etf::Term;
+use erly_etf::{Term, TermDescription};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -969,6 +969,24 @@ fn replace_path_unknown_error_atom_is_unknown_atom_value() {
         ),
         "{result:?}"
     );
+}
+
+#[test]
+fn replace_path_malformed_badarg_tuple_reports_shape() {
+    let reason = Term::Tuple(vec![
+        atom_term("not_badarg"),
+        Term::Binary(vec![1, 2, 3, 4]),
+    ]);
+    let result = parse_replace_path_reply(error_tuple(reason));
+
+    assert!(matches!(
+        result,
+        Err(CodeError::WrongValueType {
+            key: "reason",
+            got: TermDescription::Tuple(2),
+            ..
+        })
+    ));
 }
 
 // ---------------------------------------------------------------------------

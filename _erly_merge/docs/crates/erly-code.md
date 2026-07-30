@@ -500,7 +500,9 @@ decoder is allocation-proportional to the module count and the charlist
 path lengths; `Vec::with_capacity` on known-length lists. Extracting a
 module atom in `all_loaded` and bulk `module_status` replies retains one
 shared-backing clone because `Term`'s stack-safe `Drop` prevents moving
-variant fields in safe Rust.
+variant fields in safe Rust. Error diagnostics describe malformed
+`replace_path` reason tuples through borrowed terms without cloning their
+payloads.
 
 **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a second
 caller whose performance profile makes the codec a bottleneck.

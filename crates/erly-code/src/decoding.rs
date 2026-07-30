@@ -819,12 +819,12 @@ pub fn parse_replace_path_reply(term: Term) -> Result<ReplacePathOutcome, CodeEr
                         call,
                     }),
                 },
-                Term::Tuple(inner) if inner.len() == 2 => match &inner[0] {
+                reason @ Term::Tuple(inner) if inner.len() == 2 => match &inner[0] {
                     Term::Atom(tag) if tag.as_str() == "badarg" => Ok(ReplacePathOutcome::BadArg),
                     _ => Err(CodeError::WrongValueType {
                         key: "reason",
                         call,
-                        got: describe_term(&Term::Tuple(inner.clone())),
+                        got: describe_term(reason),
                     }),
                 },
                 other => Err(CodeError::WrongValueType {
