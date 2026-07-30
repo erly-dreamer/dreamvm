@@ -235,8 +235,8 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
   Node-bound entry point lives on `erly-node-tokio`, not on
   `ClusterTokioClient`. The Node owns the adapter and process
   registry; the constructor borrows a real local pid from the Node
-  and wires the client to the Node-owned adapter. Permanent
-  ownership cut, not a deferral.
+  and wires the client to the Node-owned adapter. The Node method is
+  shipped; its placement remains a permanent ownership cut.
 
 ### Deferred (with engineering reason)
 

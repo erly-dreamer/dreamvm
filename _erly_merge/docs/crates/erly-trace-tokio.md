@@ -179,9 +179,8 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
   not on this client. The layer rule prevents this crate (layer
   5) from depending on the node crate (layer 7); the Node-bound
   entry point cannot live here without violating that rule. The
-  host-crate binding is part of the host-tier buildout; the
-  standalone `connect` constructor above is the only entry point
-  this crate ships.
+  Node method is shipped for callers that need a real local pid and
+  shared peer connection.
 - **Differential oracle.** Adapter-crate per ADR 0016
   (adapter-crate oracle carve-out); the wire-format oracle lives
   in `erly-trace-events` and `erly-etf`.

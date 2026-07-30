@@ -84,10 +84,9 @@ impl InstrumentTokioClient<DistConnection> {
     ) -> Result<Self, InstrumentTokioClientError>;
 
     /// Node-bound construction lives on the host crate per ADR 0025:
-    /// see `Node::start_instrument_tokio` in `erly-node-tokio` (not yet
-    /// implemented; see Deferred section). Borrows a real local pid
-    /// from the Node's ProcessRegistry and returns
-    /// `(InstrumentTokioClient, Pid)`.
+    /// `erly_node_tokio::Node::start_instrument_tokio` borrows a real
+    /// local pid and mailbox from the Node's process registry and returns
+    /// `(InstrumentTokioClient, Pid, AsyncMailbox)`.
 }
 
 impl<A: AsyncAdapter + Send + 'static> InstrumentTokioClient<A> {
@@ -148,9 +147,8 @@ These are forwarded verbatim to the same `encode_allocations_call`
 
 Per ADR 0022. The standalone `connect` constructor synthesises a
 fabricated `self_pid` from the supplied `HandshakeIdentity`
-(creation must be non-zero per ADR 0012). Node-bound construction
-(`Node::start_instrument_tokio`) is not yet implemented on
-`erly-node-tokio` (see Deferred section).
+(creation must be non-zero per ADR 0012). Node-bound construction is
+available as `erly_node_tokio::Node::start_instrument_tokio`.
 
 ### Error type
 
@@ -233,11 +231,6 @@ deltas:
 
 ### Deferred (with engineering reason)
 
-- **Node-bound construction (`Node::start_instrument_tokio`).**
-  Lives on `erly-node-tokio` per ADR 0025. *Engineering reason:*
-  the entry point is not yet implemented on the tokio node;
-  the standalone `connect` constructor covers Mode-A
-  initiator-only callers today.
 - **Criterion benchmarks.** Per ADR 0015. Hot-path cost is the
   network round-trip and ETF decode owned by `erly-etf` /
   `erly-instrument`; the wrapper overhead is one `AsyncClient`

@@ -185,10 +185,8 @@ until the reply arrives. Bounded by `FPROF_RPC_TIMEOUT`; returns
 
 - **Node-bound construction.** The node-bound entry point lives on the
   host crate per ADR 0025 (the layer rule forbids it here: this crate
-  is layer 5, `erly-node-tokio` is layer 7). `erly-node-tokio` has
-  shipped (ADR 0028) but has not yet wired a `start_fprof_tokio`
-  entry point mirroring `erly-node-blocking::Node::start_fprof_blocking`;
-  that gap belongs on the `erly-node-tokio` side, not here.
+  is layer 5, `erly-node-tokio` is layer 7). The shipped entry point is
+  `erly_node_tokio::Node::start_fprof_tokio`.
 - **Differential oracle.** Not applicable; this is an adapter crate
   per ADR 0016. The wire-format oracle lives in `erly-fprof` and
   `erly-etf`.

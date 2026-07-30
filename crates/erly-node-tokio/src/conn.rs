@@ -242,6 +242,9 @@ fn route_pid_message(core: &mut NodeCore, to: ErlPid, message: Term) {
 
 fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
     use erly_erldist::{AltactTarget, DistMessage};
+    if core.route_client_message(peer_name, &msg) {
+        return;
+    }
     match msg {
         DistMessage::Send { to, message, .. } => {
             route_pid_message(core, to, message);

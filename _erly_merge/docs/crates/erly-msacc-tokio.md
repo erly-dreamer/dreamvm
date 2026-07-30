@@ -135,8 +135,7 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
 
 Per ADR 0022, the standalone constructor synthesises a fabricated
 `self_pid` against the supplied `HandshakeIdentity`. The Node-
-bound constructor (anticipated on `erly-node-tokio` per ADR 0025)
-is deferred; see Out of scope / Deferred.
+bound constructor is `erly_node_tokio::Node::start_msacc_tokio`.
 
 ### Error type
 
@@ -232,13 +231,6 @@ over unchanged:
 
 ### Deferred (with engineering reason)
 
-- **Node-bound construction (`Node::start_msacc_tokio`).** Per
-  ADR 0025, the Node-bound constructor lives on `erly-node-tokio`
-  at layer 7; this crate is layer 5 and cannot carry that dep.
-  *Engineering reason:* the `start_msacc_tokio` entry point has
-  not been added to `erly-node-tokio`. The blocking sibling's
-  `start_msacc_blocking` shipped on `erly-node-blocking`; the
-  tokio equivalent follows the same pattern when added.
 - **Standalone `start` / `stop` / `reset` with per-instance
   lifecycle ownership.** Same engineering reason as the blocking
   sibling: per-instance RAII cannot solve the "two callers,

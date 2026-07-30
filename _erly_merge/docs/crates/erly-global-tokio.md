@@ -83,10 +83,8 @@ re-exported argument types (`LockId`, `LockRetries`), and one error type
   RPC timeout (default 5 s). Applies to every async BIF method.
 - **Node-bound construction** lives on the node crate per ADR 0025
   (the layer rule prevents this crate at layer 5 from depending on
-  `erly-node-tokio` at layer 7). The blocking sibling's counterpart
-  (`Node::start_global_blocking`) shipped on `erly-node-blocking`;
-  the tokio counterpart has not yet been added to `erly-node-tokio`.
-  See *Out of scope* below.
+  `erly-node-tokio` at layer 7). The shipped entry point is
+  `erly_node_tokio::Node::start_global_tokio`.
 
 ### Async BIF methods
 
@@ -169,10 +167,8 @@ client does not add verbs beyond the codec.
 - **Node-bound construction.** Per ADR 0025 and the layer rule, the
   Node-hosted entry point lives on `erly-node-tokio` (layer 7), not
   here (layer 5). This crate provides the standalone constructors;
-  the Node-bound shape is the node crate's responsibility. The
-  blocking counterpart shipped on `erly-node-blocking`; the tokio
-  counterpart has not yet been added to `erly-node-tokio` and is
-  tracked in that crate's scope.
+  the Node-bound shape is available as
+  `erly_node_tokio::Node::start_global_tokio`.
 
 ### Deferred (with engineering reason)
 

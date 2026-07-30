@@ -519,3 +519,15 @@ The complete shipped surface: `Node::start_rpc`,
 `Node::start_trace_blocking`. New owned-adapter `-blocking`
 families adopt the same `Node::start_X_blocking` shape from day
 one.
+
+The tokio sibling now applies the same decision through
+`erly_node_tokio::NodeClientAdapter`. Each
+`Node::start_X_tokio` method allocates a real pid and
+`AsyncMailbox`, gives the client a private inbound RPC route over
+the Node's existing peer task, and returns
+`(Client, Pid, AsyncMailbox)`. Ordinary messages and peer-side IO
+continue to the mailbox; alias, spawn, and monitor replies reach
+the client's `Rpc`. Adapter drop and peer disconnect both run
+normal process teardown. The complete tokio family inventory is
+maintained in `docs/crates/erly-node-tokio.md`; new owned-adapter
+tokio families adopt that shape from day one.

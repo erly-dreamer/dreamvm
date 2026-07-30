@@ -202,8 +202,7 @@ arm (not `#[from]`) per the family convention.
   pinned by `erly-sys`'s committed oracle. No duplicate oracle file is
   needed at this adapter tier.
 - **Node-bound construction.** Per ADR 0025, the entry point lives on
-  `erly-node-tokio::Node`. Deferred until `erly-node-tokio` reaches the same
-  readiness level as `erly-node-blocking`; sequenced per ADR 0028.
+  `erly-node-tokio::Node` as `Node::start_sys_tokio`; it is shipped.
 
 ### Deferred (inherited from the codec, with engineering reason)
 

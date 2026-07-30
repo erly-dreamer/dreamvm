@@ -97,6 +97,11 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
 }
 ```
 
+Node-bound construction lives on `erly-node-tokio` as
+`Node::start_anchor_tokio`. It reuses an existing Node peer connection and
+returns `(AsyncAnchorClient<NodeClientAdapter>, Pid, AsyncMailbox)` with a
+real local process identity.
+
 ### Error type
 
 ```text

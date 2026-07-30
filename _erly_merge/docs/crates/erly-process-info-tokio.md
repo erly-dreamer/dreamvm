@@ -41,8 +41,8 @@ wrapper:
   `From<ProcessInfoError>`.
 - **Node-bound construction** lives on `erly-node-tokio` (layer 7)
   per ADR 0025; the layer rule blocks this crate (layer 5) from
-  depending on the node crate. The tokio equivalent has not yet
-  shipped on `erly-node-tokio`.
+  depending on the node crate. The shipped entry point is
+  `erly_node_tokio::Node::start_process_info_tokio`.
 
 Per ADR 0017, the sans-io codec is `erly-process-info`. The blocking
 alternative is `erly-process-info-blocking`.
@@ -149,10 +149,8 @@ live-client callers do not need a second dep to name these types.
   or compose at the pool tier.
 - **Node-bound construction** (`Node::start_process_info_tokio`).
   Belongs on `erly-node-tokio` (layer 7) per the layer rule; this
-  crate is layer 5 and cannot depend on the node crate. The
-  blocking sibling's `Node::start_process_info_blocking` has
-  shipped on `erly-node-blocking`; the tokio equivalent has not
-  yet been implemented on `erly-node-tokio`.
+  crate is layer 5 and cannot depend on the node crate. The Node method is
+  shipped for callers that need a real local pid and shared peer connection.
 
 ### Deferred (with engineering reason)
 

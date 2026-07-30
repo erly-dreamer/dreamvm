@@ -69,7 +69,8 @@ peer accessor, one graceful shutdown method, and one error type
   this client. The layer rule prevents this crate at layer 5 from depending
   on `erly-node-tokio` at layer 7; ADR 0025 places the Node-bound constructor
   on the node crate regardless of layer, so a BIF-specific client does not
-  grow a Node-typed entry point. See *Out of domain* below.
+  grow a Node-typed entry point. The shipped entry point is
+  `erly_node_tokio::Node::start_pg_tokio`.
 
 ### Async BIF methods
 
@@ -150,7 +151,7 @@ codec's five.
 - **Node-bound construction.** Per ADR 0025, the Node-bound entry point
   lives on `erly-node-tokio` (layer 7), not on this layer-5 client. The
   layer rule enforces the separation: this crate cannot depend on
-  `erly-node-tokio`.
+  `erly-node-tokio`. The Node method is shipped.
 - **Connection pooling.** Out of domain; compose with
   `erly-dist-pool-tokio`.
 - **TLS transport.** Out of domain; pass a TLS adapter via `with_adapter`

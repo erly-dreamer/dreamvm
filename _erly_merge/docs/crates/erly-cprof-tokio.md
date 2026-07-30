@@ -211,11 +211,8 @@ itself exits unexpectedly mid-call.
 
 - **Node-bound construction.** Lives on `erly-node-tokio`
   (layer 7) per ADR 0025; the layer rule prevents
-  `CprofTokioClient` (layer 5) from depending on it. The
-  blocking sibling's `Node::start_cprof_blocking` is shipped on
-  `erly-node-blocking`; the tokio counterpart
-  (`Node::start_cprof_tokio`) is not yet implemented on
-  `erly-node-tokio`.
+  `CprofTokioClient` (layer 5) from depending on it. The shipped
+  entry point is `erly_node_tokio::Node::start_cprof_tokio`.
 - **Differential oracle** -- not applicable; this is an adapter
   crate per ADR 0016. The wire-format oracle lives in `erly-cprof`
   and `erly-etf`.

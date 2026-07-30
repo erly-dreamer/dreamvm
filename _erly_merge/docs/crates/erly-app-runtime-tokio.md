@@ -88,10 +88,8 @@ authority for the full list, including the deferred `load/2`
 - **Node-bound construction** -- lives on the node host
   (`erly-node-tokio`) per ADR 0025, same reason as the blocking
   sibling: the layer rule prevents this crate (layer 5) from
-  depending on the node crate (layer 7). The blocking sibling's
-  `Node::start_app_runtime_blocking` is shipped on
-  `erly-node-blocking`; the tokio counterpart is not yet on
-  `erly-node-tokio` (track there).
+  depending on the node crate (layer 7). The shipped tokio entry point is
+  `erly_node_tokio::Node::start_app_runtime_tokio`.
 - **Differential oracle** -- not applicable; this is an adapter-crate
   per ADR 0016 (adapter-crate oracle carve-out); the wire-format oracle
   is owned by `erly-app-runtime`.

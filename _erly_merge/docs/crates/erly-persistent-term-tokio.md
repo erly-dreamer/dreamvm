@@ -61,11 +61,10 @@ hosting node's `ProcessRegistry` is the source of truth for the local pid).
   registered with any peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader divergence (see
   `docs/by-design.md`). Mode-A initiator-only callers with no
-  `erly-node-tokio` use this path. This is the only constructor shipping today.
+  `erly-node-tokio` use this path.
 
-- **Node-bound** (`Node::start_persistent_term_tokio`, anticipated; hosted on
-  `erly-node-tokio` per ADR 0025). Lands when `erly-node-tokio` reaches ready
-  and a Node-hosted caller materialises. The layer rule (this crate is
+- **Node-bound** (`Node::start_persistent_term_tokio`, hosted on
+  `erly-node-tokio` per ADR 0025). The layer rule (this crate is
   layer 5; `erly-node-tokio` is layer 7) prevents the Node-bound constructor
   from living here.
 
@@ -113,9 +112,6 @@ What this crate adds on top of the codec:
 
 ### Deferred (with engineering reason)
 
-- **Node-bound construction.** Anticipated on `erly-node-tokio` as
-  `Node::start_persistent_term_tokio` per ADR 0025. Deferred until
-  `erly-node-tokio` reaches ready and stabilises its API surface (ADR 0028).
 - **Connection re-use across multiple BIF families.** A shared-connection
   abstraction earns its place when a caller surfaces multi-wrapper
   composition; not earned at v0.1.
@@ -192,12 +188,6 @@ via `erly-rpc-tokio::AsyncClient::spawn`; all BIF methods are `async fn` that
 `await` the drive loop's reply channel. `PersistentTermTokioClient` is `Send`
 (all fields are `Send`; no `Rc`, no `RefCell`); methods take `&self` so shared
 access across tasks does not require `Mutex`.
-
-## Open questions
-
-1. **Node-bound construction.** Anticipated as `Node::start_persistent_term_tokio`
-   on `erly-node-tokio` per ADR 0025. Blocked on `erly-node-tokio` reaching
-   ready. Not a v0.1 gap; noted for tracking.
 
 ## Notes on design choices
 

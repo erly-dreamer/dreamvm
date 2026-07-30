@@ -52,6 +52,9 @@ All wire encoding and reply decoding remains in `erly-file`.
 ## Definition of done for v0.1
 
 - [x] Standalone and caller-supplied adapter constructors.
+- [x] Node-bound construction through
+  `erly_node_tokio::Node::start_file_tokio`, returning the client, a real
+  local pid, and its `AsyncMailbox`.
 - [x] Method parity with `erly-file-blocking`.
 - [x] Typed options for write and file-info calls.
 - [x] Typed codec, timeout, node-down, adapter, and driver errors.

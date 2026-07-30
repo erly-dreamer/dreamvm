@@ -13,20 +13,43 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole, MonitorTarget};
+use erly_anchor_tokio::AsyncAnchorClient;
+use erly_app_runtime_tokio::AppRuntimeClient;
+use erly_cluster_tokio::ClusterTokioClient;
+use erly_code_tokio::CodeTokioClient;
+use erly_cover_tokio::CoverTokioClient;
+use erly_cprof_tokio::CprofTokioClient;
+use erly_eprof_tokio::EprofTokioClient;
+use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo};
 use erly_erldist_tokio::{
     AcceptDecision, AcceptOptions, ConnectOptions, DistConnection, DistListener,
     DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
 };
 use erly_etf::Term;
+use erly_file_tokio::FileTokioClient;
+use erly_fprof_tokio::FprofTokioClient;
+use erly_global_tokio::GlobalClient;
+use erly_instrument_tokio::InstrumentTokioClient;
+use erly_msacc_tokio::MsaccTokioClient;
+use erly_net_kernel_tokio::NetKernelClient;
+use erly_persistent_term_tokio::PersistentTermTokioClient;
+use erly_pg_tokio::PgClient;
+use erly_port_info_tokio::PortInfoTokioClient;
+use erly_process_info_tokio::ProcessInfoTokioClient;
+use erly_rpc::{LocalCaller, Rpc};
+use erly_supervisor_tokio::SupervisorClient;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
+use erly_sys_tokio::SysTokioClient;
+use erly_system_info_tokio::SystemInfoTokioClient;
+use erly_trace_tokio::TraceTokioClient;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time;
 
+use crate::client_host::NodeClientAdapter;
 use crate::config::{NodeConfig, NodeMode};
 use crate::conn::{PeerConnError, run_peer_task};
-use crate::core::{NodeCore, PeerSender, RegisterPeer, next_peer_token};
+use crate::core::{ClientRegistration, NodeCore, PeerSender, RegisterPeer, next_peer_token};
 use crate::error::NodeError;
 use crate::events::{NodeEvent, PeerDirection};
 use crate::gen_call::GenCallEnvelope;
@@ -656,8 +679,332 @@ impl Node {
     }
 
     // -----------------------------------------------------------------------
+    // Node-bound capability clients
+    // -----------------------------------------------------------------------
+
+    /// Start a Node-bound RPC state machine targeting a connected peer.
+    pub async fn start_rpc(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(Rpc, NodeClientAdapter, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, _, mailbox) = self.start_client_parts(peer, true).await?;
+        Ok((rpc, adapter, pid, mailbox))
+    }
+
+    /// Start a Node-bound async application-runtime client.
+    pub async fn start_app_runtime_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(AppRuntimeClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            AppRuntimeClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async anchor client.
+    pub async fn start_anchor_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(AsyncAnchorClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            AsyncAnchorClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async cluster client.
+    pub async fn start_cluster_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(ClusterTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            ClusterTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async code client.
+    pub async fn start_code_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(CodeTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            CodeTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async cover client.
+    pub async fn start_cover_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(CoverTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            CoverTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async cprof client.
+    pub async fn start_cprof_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(CprofTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            CprofTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async eprof client.
+    pub async fn start_eprof_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(EprofTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            EprofTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async file client.
+    pub async fn start_file_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(FileTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            FileTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async fprof client.
+    pub async fn start_fprof_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(FprofTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            FprofTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async global client.
+    pub async fn start_global_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(GlobalClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            GlobalClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async instrument client.
+    pub async fn start_instrument_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(InstrumentTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            InstrumentTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async msacc client.
+    pub async fn start_msacc_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(MsaccTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            MsaccTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async net-kernel client.
+    pub async fn start_net_kernel_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(NetKernelClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            NetKernelClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async persistent-term client.
+    pub async fn start_persistent_term_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<
+        (
+            PersistentTermTokioClient<NodeClientAdapter>,
+            Pid,
+            AsyncMailbox,
+        ),
+        NodeError,
+    > {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            PersistentTermTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async pg client.
+    pub async fn start_pg_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(PgClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            PgClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async port-info client.
+    pub async fn start_port_info_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(PortInfoTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            PortInfoTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async process-info client.
+    pub async fn start_process_info_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(ProcessInfoTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            ProcessInfoTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async supervisor client.
+    pub async fn start_supervisor_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(SupervisorClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            SupervisorClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async sys client.
+    pub async fn start_sys_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(SysTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            SysTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async system-info client.
+    pub async fn start_system_info_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(SystemInfoTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            SystemInfoTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound async trace client.
+    pub async fn start_trace_tokio(
+        &self,
+        peer: &NodeName,
+    ) -> Result<(TraceTokioClient<NodeClientAdapter>, Pid, AsyncMailbox), NodeError> {
+        let (rpc, adapter, pid, peer_info, mailbox) = self.start_client_parts(peer, false).await?;
+        Ok((
+            TraceTokioClient::with_adapter(adapter, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
+
+    async fn start_client_parts(
+        &self,
+        peer: &NodeName,
+        enable_spawn: bool,
+    ) -> Result<(Rpc, NodeClientAdapter, Pid, PeerInfo, AsyncMailbox), NodeError> {
+        let ClientRegistration {
+            pid,
+            peer_tx,
+            events,
+            dflags: negotiated_flags,
+            peer_info,
+            mailbox,
+        } = self.core.lock().await.register_client_route(peer)?;
+        let local = LocalCaller::try_from_raw(self.name.clone(), self.creation)
+            .expect("Node creation is non-zero by construction");
+        let rpc = Rpc::with_self_pid(
+            local,
+            enable_spawn && negotiated_flags.contains(DFlag::Spawn),
+            pid.clone(),
+        );
+        let adapter = NodeClientAdapter::new(
+            Arc::clone(&self.core),
+            peer.clone(),
+            pid.clone(),
+            peer_tx,
+            events,
+            negotiated_flags,
+        );
+        Ok((rpc, adapter, pid, peer_info, mailbox))
+    }
 
     fn connect_options(&self) -> ConnectOptions {
         ConnectOptions {
@@ -935,12 +1282,14 @@ async fn register_and_spawn_peer(
     let (tx, rx) = tokio::sync::mpsc::channel(outbound_queue_capacity);
     let token = next_peer_token();
     let live = Arc::new(AtomicBool::new(true));
+    let peer_info = conn.peer().clone();
     let sender = PeerSender {
         token,
         tx: tx.clone(),
         live: Arc::clone(&live),
         task_abort: None,
         dflags: conn.negotiated_flags(),
+        peer_info,
         direction,
     };
 
@@ -1021,6 +1370,11 @@ impl Drop for PendingOutboundGuard<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+
+    use erly_erldist::AsyncAdapter;
+
     use super::*;
 
     fn raw_message() -> erly_erldist::DistMessage {
@@ -1059,5 +1413,160 @@ mod tests {
         handle
             .send_raw(raw_message())
             .expect("send succeeds after capacity drains");
+    }
+
+    #[tokio::test]
+    async fn node_bound_constructors_cover_every_owned_tokio_client() {
+        let node = Node::new(NodeConfig {
+            name: NodeName::parse("local@127.0.0.1").expect("local node"),
+            cookie: "cookie".to_owned(),
+            creation: 1,
+            ..NodeConfig::default()
+        })
+        .expect("node");
+        let peer = NodeName::parse("peer@127.0.0.1").expect("peer node");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        node.core.lock().await.register_peer(
+            peer.clone(),
+            PeerSender {
+                token: 1,
+                tx,
+                live: Arc::new(AtomicBool::new(true)),
+                task_abort: None,
+                dflags: DFlags::default(),
+                peer_info: PeerInfo {
+                    name: peer.clone(),
+                    creation: 7,
+                },
+                direction: PeerDirection::Outbound,
+            },
+        );
+
+        let mut pids = HashSet::new();
+        let (rpc, adapter, pid, mut mailbox) = node.start_rpc(&peer).await.expect("rpc");
+        assert_eq!(rpc.self_pid(), &pid);
+        assert_eq!(mailbox.pid(), &pid);
+        assert!(adapter.negotiated_flags().contains(DFlag::Spawn));
+        assert!(pids.insert(pid.clone()));
+        drop(adapter);
+        assert!(!node.is_process_alive(&pid).await);
+        assert!(mailbox.try_recv().is_err());
+
+        macro_rules! check_client {
+            ($method:ident) => {{
+                let (client, pid, mut mailbox) =
+                    node.$method(&peer).await.expect(stringify!($method));
+                assert!(node.is_process_alive(&pid).await);
+                assert_eq!(mailbox.pid(), &pid);
+                assert!(pids.insert(pid.clone()), "every client gets a unique pid");
+                let shutdown = client.close().await;
+                assert!(shutdown.clean);
+                assert!(!node.is_process_alive(&pid).await);
+                assert!(mailbox.try_recv().is_err());
+            }};
+        }
+
+        check_client!(start_app_runtime_tokio);
+        check_client!(start_anchor_tokio);
+        check_client!(start_code_tokio);
+        check_client!(start_cover_tokio);
+        check_client!(start_cprof_tokio);
+        check_client!(start_eprof_tokio);
+        check_client!(start_file_tokio);
+        check_client!(start_fprof_tokio);
+        check_client!(start_global_tokio);
+        check_client!(start_instrument_tokio);
+        check_client!(start_msacc_tokio);
+        check_client!(start_net_kernel_tokio);
+        check_client!(start_persistent_term_tokio);
+        check_client!(start_pg_tokio);
+        check_client!(start_port_info_tokio);
+        check_client!(start_process_info_tokio);
+        check_client!(start_supervisor_tokio);
+        check_client!(start_sys_tokio);
+        check_client!(start_system_info_tokio);
+        check_client!(start_trace_tokio);
+
+        let (client, pid, mut mailbox) = node
+            .start_cluster_tokio(&peer)
+            .await
+            .expect("start_cluster_tokio");
+        assert!(node.is_process_alive(&pid).await);
+        assert_eq!(mailbox.pid(), &pid);
+        assert!(pids.insert(pid.clone()), "every client gets a unique pid");
+        client.close().await;
+        assert!(!node.is_process_alive(&pid).await);
+        assert!(mailbox.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn node_bound_constructor_rejects_missing_peer() {
+        let node = Node::new(NodeConfig {
+            name: NodeName::parse("local@127.0.0.1").expect("local node"),
+            cookie: "cookie".to_owned(),
+            creation: 1,
+            ..NodeConfig::default()
+        })
+        .expect("node");
+        let peer = NodeName::parse("missing@127.0.0.1").expect("peer node");
+
+        let error = match node.start_process_info_tokio(&peer).await {
+            Err(error) => error,
+            Ok(_) => panic!("missing peer should fail"),
+        };
+        assert!(matches!(error, NodeError::PeerNotConnected { node } if node == peer));
+    }
+
+    #[test]
+    fn node_client_adapter_drop_waits_for_core_lock_outside_tokio() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (node, adapter, pid, mut mailbox, _peer_rx) = runtime.block_on(async {
+            let node = Node::new(NodeConfig {
+                name: NodeName::parse("local@127.0.0.1").expect("local node"),
+                cookie: "cookie".to_owned(),
+                creation: 1,
+                ..NodeConfig::default()
+            })
+            .expect("node");
+            let peer = NodeName::parse("peer@127.0.0.1").expect("peer node");
+            let (tx, peer_rx) = tokio::sync::mpsc::channel(64);
+            node.core.lock().await.register_peer(
+                peer.clone(),
+                PeerSender {
+                    token: 1,
+                    tx,
+                    live: Arc::new(AtomicBool::new(true)),
+                    task_abort: None,
+                    dflags: DFlags::default(),
+                    peer_info: PeerInfo {
+                        name: peer.clone(),
+                        creation: 7,
+                    },
+                    direction: PeerDirection::Outbound,
+                },
+            );
+            let (_, adapter, pid, mailbox) = node.start_rpc(&peer).await.expect("start rpc");
+            (node, adapter, pid, mailbox, peer_rx)
+        });
+        drop(runtime);
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let core = Arc::clone(&node.core);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = core.blocking_lock();
+            locked_tx.send(()).expect("signal held core lock");
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        locked_rx.recv().expect("wait for held core lock");
+
+        drop(adapter);
+        holder.join().expect("core lock holder");
+
+        assert!(!node.core.blocking_lock().is_process_alive(&pid));
+        assert!(mailbox.try_recv().is_err());
     }
 }

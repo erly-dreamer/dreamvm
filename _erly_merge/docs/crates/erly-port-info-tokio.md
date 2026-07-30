@@ -68,7 +68,7 @@ tests.
 
 Node-bound construction belongs on `erly-node-tokio` because this
 layer-5 crate cannot depend upward on the layer-7 node crate. That
-entry point is not part of this bounded adapter addition.
+entry point is shipped as `Node::start_port_info_tokio`.
 
 ## Out of scope
 

@@ -151,6 +151,11 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 // LineCoverage, BranchCoverage, BranchKind, BranchLabel, TermDescription.
 ```
 
+Node-bound construction lives on `erly-node-tokio` as
+`Node::start_cover_tokio`. It reuses an existing Node peer connection and
+returns `(CoverTokioClient<NodeClientAdapter>, Pid, AsyncMailbox)` with a
+real local process identity.
+
 `TermDescription` is the canonical type from `erly-etf`
 (`pub use erly_etf::TermDescription;` in this crate's `error.rs`).
 

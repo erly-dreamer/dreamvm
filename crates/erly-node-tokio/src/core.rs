@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use erly_erldist::{DFlag, DFlags, DistMessage, MonitorTarget, SpawnReplyFlags, SpawnResult};
+use erly_erldist::{
+    AltactTarget, DFlag, DFlags, DistEvent, DistMessage, MonitorTarget, NodeDownReason, PeerInfo,
+    SpawnReplyFlags, SpawnResult,
+};
 use erly_etf::Term;
 #[cfg(test)]
 use erly_node_substrate::monitor_target_to_term;
@@ -57,6 +60,7 @@ pub(crate) struct PeerSender {
     /// Negotiated capability flags. Retained for Mode B/C when we need to
     /// inspect dflags for conditional protocol message encoding.
     pub(crate) dflags: DFlags,
+    pub(crate) peer_info: PeerInfo,
     pub(crate) direction: PeerDirection,
 }
 
@@ -72,6 +76,20 @@ impl PeerSender {
 pub(crate) enum RegisterPeer {
     Inserted,
     Existing(tokio::sync::mpsc::Sender<DistMessage>),
+}
+
+pub(crate) struct ClientRoute {
+    pub(crate) peer: NodeName,
+    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<DistEvent>,
+}
+
+pub(crate) struct ClientRegistration {
+    pub(crate) pid: Pid,
+    pub(crate) peer_tx: tokio::sync::mpsc::Sender<DistMessage>,
+    pub(crate) events: tokio::sync::mpsc::UnboundedReceiver<DistEvent>,
+    pub(crate) dflags: DFlags,
+    pub(crate) peer_info: PeerInfo,
+    pub(crate) mailbox: AsyncMailbox,
 }
 
 static NEXT_PEER_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -92,6 +110,18 @@ fn next_peer_token_from(counter: &AtomicU64) -> u64 {
         {
             return current;
         }
+    }
+}
+
+fn wire_node_down_reason(reason: &NodeDownCause) -> NodeDownReason {
+    match reason {
+        NodeDownCause::Closed => NodeDownReason::ConnectionClosed,
+        NodeDownCause::PeerNotResponding | NodeDownCause::TickTimeout => {
+            NodeDownReason::NetTickTimeout
+        }
+        NodeDownCause::Error(source) => NodeDownReason::SendNetTickFailed {
+            source: Arc::clone(source),
+        },
     }
 }
 
@@ -116,6 +146,8 @@ pub(crate) struct NodeCore {
     /// Per-peer outbound senders, keyed by peer name. Drive tasks register here
     /// after a successful handshake and deregister on close.
     pub(crate) peer_senders: HashMap<NodeName, PeerSender>,
+    /// Node-bound capability clients keyed by their real local pid.
+    pub(crate) client_routes: HashMap<Pid, ClientRoute>,
     /// Caller-facing events queued during routing (disconnects, etc.).
     pub(crate) pending_events: VecDeque<crate::events::NodeEvent>,
     /// Wakes any caller awaiting [`crate::Node::pending_events_notified`]
@@ -206,6 +238,7 @@ impl NodeCore {
             mailbox_manager: MailboxManager::new(),
             mailbox_overflow_default,
             peer_senders: HashMap::new(),
+            client_routes: HashMap::new(),
             pending_events: VecDeque::new(),
             events_notify,
             monitor_registry: HashMap::new(),
@@ -303,7 +336,7 @@ impl NodeCore {
     /// liveness of remote pids is the responsibility of the owning node.
     pub(crate) fn is_process_alive(&self, pid: &Pid) -> bool {
         if self.is_local_pid(pid) {
-            self.mailbox_manager.contains(pid)
+            self.mailbox_manager.contains(pid) || self.client_routes.contains_key(pid)
         } else {
             true
         }
@@ -372,6 +405,7 @@ impl NodeCore {
 
         if let Some(old) = self.peer_senders.remove(&name) {
             old.abort_task();
+            self.close_client_routes(&name, NodeDownReason::ConnectionClosed);
             self.push_peer_disconnected(name.clone(), NodeDownCause::Closed);
             self.pending_spawn_requests.retain(|_, h| h.peer != name);
             self.on_peer_disconnect(&name);
@@ -419,6 +453,7 @@ impl NodeCore {
         }
         if let Some(current) = self.peer_senders.remove(name) {
             current.live.store(false, Ordering::Release);
+            self.close_client_routes(name, wire_node_down_reason(&reason));
             self.push_peer_disconnected(name.clone(), reason);
             self.pending_spawn_requests.retain(|_, h| h.peer != *name);
             self.on_peer_disconnect(name);
@@ -429,6 +464,109 @@ impl NodeCore {
         self.pending_events
             .push_back(crate::events::NodeEvent::PeerDisconnected { node, reason });
         self.events_notify.notify_one();
+    }
+
+    pub(crate) fn register_client_route(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<ClientRegistration, NodeError> {
+        let Some(sender) = self.peer_senders.get(peer) else {
+            return Err(NodeError::PeerNotConnected { node: peer.clone() });
+        };
+        let peer_tx = sender.tx.clone();
+        let dflags = sender.dflags;
+        let peer_info = sender.peer_info.clone();
+        let pid = self.process_registry.allocate_pid();
+        let mailbox = self.mailbox_manager.subscribe(
+            pid.clone(),
+            MailboxOptions {
+                policy: self.mailbox_overflow_default.clone(),
+                trap_exit: false,
+            },
+        );
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.client_routes.insert(
+            pid.clone(),
+            ClientRoute {
+                peer: peer.clone(),
+                tx: event_tx,
+            },
+        );
+        Ok(ClientRegistration {
+            pid,
+            peer_tx,
+            events: event_rx,
+            dflags,
+            peer_info,
+            mailbox,
+        })
+    }
+
+    pub(crate) fn unregister_client_route(&mut self, pid: &Pid) {
+        if self.client_routes.remove(pid).is_some() {
+            self.terminate_local(pid);
+        }
+    }
+
+    pub(crate) fn route_client_message(&self, peer: &NodeName, message: &DistMessage) -> bool {
+        let direct_pid = match message {
+            DistMessage::SpawnReply { to, .. }
+            | DistMessage::MonitorPExit { to, .. }
+            | DistMessage::PayloadMonitorPExit { to, .. } => Some(to),
+            _ => None,
+        };
+        if let Some(pid) = direct_pid
+            && let Some(route) = self.client_routes.get(pid)
+            && route.peer == *peer
+        {
+            return route
+                .tx
+                .send(DistEvent::Message(Box::new(message.clone())))
+                .is_ok();
+        }
+
+        let broadcast = matches!(
+            message,
+            DistMessage::AliasSend { .. }
+                | DistMessage::AltactSigSend {
+                    to: AltactTarget::Alias(_),
+                    is_exit: false,
+                    ..
+                }
+        );
+        if broadcast {
+            let mut delivered = false;
+            for route in self
+                .client_routes
+                .values()
+                .filter(|route| route.peer == *peer)
+            {
+                delivered |= route
+                    .tx
+                    .send(DistEvent::Message(Box::new(message.clone())))
+                    .is_ok();
+            }
+            return delivered;
+        }
+
+        false
+    }
+
+    fn close_client_routes(&mut self, peer: &NodeName, reason: NodeDownReason) {
+        let pids: Vec<Pid> = self
+            .client_routes
+            .iter()
+            .filter(|(_, route)| route.peer == *peer)
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        for pid in pids {
+            if let Some(route) = self.client_routes.remove(&pid) {
+                let _ = route.tx.send(DistEvent::Closed {
+                    reason: reason.clone(),
+                });
+                self.terminate_local(&pid);
+            }
+        }
     }
 
     /// Record an inbound `MONITOR_P` with a `Pid` or unresolvable `Name` target.
@@ -1912,10 +2050,87 @@ mod tests {
                 live: Arc::new(AtomicBool::new(true)),
                 task_abort: None,
                 dflags: DFlags::default(),
+                peer_info: PeerInfo {
+                    name: node_name("peer@127.0.0.1"),
+                    creation: 1,
+                },
                 direction,
             },
             rx,
         )
+    }
+
+    #[test]
+    fn client_routes_receive_pid_alias_and_disconnect_events() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (sender, _peer_rx) = sender(1, PeerDirection::Outbound);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+        let ClientRegistration {
+            pid,
+            peer_tx: _,
+            mut events,
+            dflags,
+            peer_info,
+            mut mailbox,
+        } = core.register_client_route(&peer).expect("client route");
+        assert_eq!(dflags, DFlags::default());
+        assert_eq!(peer_info.name, peer);
+        assert!(core.is_process_alive(&pid));
+        assert_eq!(mailbox.pid(), &pid);
+
+        let direct = DistMessage::Send {
+            to: pid.clone(),
+            message: Term::Atom(Atom::known("direct")),
+            trace_token: None,
+        };
+        assert!(!core.route_client_message(&peer, &direct));
+        assert!(events.try_recv().is_err());
+        core.deliver_local(
+            &pid,
+            MailboxEvent::Message(Term::Atom(Atom::known("direct"))),
+        );
+        assert!(matches!(
+            mailbox.try_recv(),
+            Ok(Some(MailboxEvent::Message(Term::Atom(ref atom)))) if atom.as_str() == "direct"
+        ));
+
+        let alias = DistMessage::AliasSend {
+            from: Pid::new(Atom::known("peer@127.0.0.1"), 1, 0, 1),
+            alias: core.local_ref(),
+            message: Term::Atom(Atom::known("reply")),
+            trace_token: None,
+        };
+        assert!(core.route_client_message(&peer, &alias));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(DistEvent::Message(message)) if *message == alias
+        ));
+
+        let monitor_exit = DistMessage::MonitorPExit {
+            from: MonitorTarget::Pid(Pid::new(Atom::known("peer@127.0.0.1"), 2, 0, 1)),
+            to: pid.clone(),
+            ref_: core.local_ref(),
+            reason: Term::Atom(Atom::known("normal")),
+        };
+        assert!(core.route_client_message(&peer, &monitor_exit));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(DistEvent::Message(message)) if *message == monitor_exit
+        ));
+
+        core.deregister_peer(&peer, 1, NodeDownCause::TickTimeout);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(DistEvent::Closed {
+                reason: NodeDownReason::NetTickTimeout
+            })
+        ));
+        assert!(!core.is_process_alive(&pid));
+        assert!(mailbox.try_recv().is_err());
     }
 
     #[test]

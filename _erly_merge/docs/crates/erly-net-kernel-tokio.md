@@ -63,12 +63,10 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 ### Out of domain
 
 - **Node-bound construction** lives on the host crate as
-  `Node::start_net_kernel` on `erly-node-tokio` (ADR 0025). The
+  `Node::start_net_kernel_tokio` on `erly-node-tokio` (ADR 0025). The
   layer rule prevents this crate (layer 5) from depending on the
-  node crate (layer 7); same shape as `Node::start_rpc` on
-  `erly-node-blocking`. `erly-node-tokio` itself defers
-  Node-hosted capability clients to its Wave 7 buildout; until
-  that lands, tokio callers use the standalone `connect` path.
+  node crate (layer 7). The Node method is shipped for callers that
+  need a real local pid and a shared peer connection.
 - **Differential oracle** -- not applicable; this is an adapter-crate
   per ADR 0016 (adapter-crate oracle carve-out); the wire-format oracle
   lives in `erly-net-kernel` and `erly-etf`.

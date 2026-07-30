@@ -99,8 +99,8 @@ accessors, one peer accessor, one graceful shutdown method, one error type
   RPC timeout (default 5 s). Applies to every async BIF method.
 - **Node-bound construction** lives on the node crate per ADR 0025 (the
   layer rule prevents this crate at layer 5 from depending on
-  `erly-node-tokio` at layer 7). Lands when the first node-hosted
-  tokio caller materialises.
+  `erly-node-tokio` at layer 7). The shipped entry point is
+  `erly_node_tokio::Node::start_code_tokio`.
 
 ### Async BIF methods
 
@@ -208,10 +208,6 @@ exposes.
   codec without reinterpreting the wire format. Wire-format correctness is
   pinned by `erly-code`'s committed oracle. No duplicate oracle file is
   needed at this adapter tier.
-- **Node-bound construction.** Deferred per ADR 0025; lands when
-  `erly-node-tokio` reaches the same readiness level as `erly-node-blocking`
-  and a Node-hosted tokio caller materialises.
-
 ## Definition of done for v0.1
 
 - [x] `CodeTokioClient::connect`, `with_adapter` present; `connect`

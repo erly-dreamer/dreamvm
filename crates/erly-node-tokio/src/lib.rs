@@ -56,6 +56,9 @@
 //!   (EPMD-registered, accepts inbound peers).
 //! - [`AsyncMailbox`] - per-pid async message queue, obtained via
 //!   [`Node::spawn_local`] or [`Node::subscribe`].
+//! - [`NodeClientAdapter`] - a private inbound route and Node-owned pid over
+//!   an existing peer connection. Obtain one through [`Node::start_rpc`] or
+//!   use a typed `Node::start_<family>_tokio` capability constructor.
 //! - [`NodeEvent`] - peer lifecycle events (connect, disconnect, inbound
 //!   spawn requests). Drain with [`Node::take_pending_events`] or await
 //!   [`Node::pending_events_notified`].
@@ -78,12 +81,15 @@
 //! Limitations: the node models the distribution signal surface (send, link,
 //! monitor, exit, spawn_request) but does not run BEAM bytecode, so an
 //! inbound `request_apply` returns [`NodeError::ApplyUnsupported`]. Inbound
-//! alias-addressed messages are dropped (no alias registry). Only the
-//! `Unbounded` mailbox overflow policy is wired.
+//! alias-addressed messages for ordinary mailboxes are dropped (no public
+//! alias registry); Node-bound capability clients correlate their own RPC
+//! aliases through [`NodeClientAdapter`]. Only the `Unbounded` mailbox
+//! overflow policy is wired.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod client_host;
 mod config;
 mod conn;
 mod core;
@@ -102,6 +108,7 @@ mod spawn;
 pub mod substrate_event;
 pub mod substrate_impl;
 
+pub use client_host::NodeClientAdapter;
 pub use config::{NodeConfig, NodeMode};
 pub use conn::PeerConnError;
 pub use error::NodeError;

@@ -219,9 +219,7 @@ variants. Explicit `match` arm (not `#[from]`) per the family convention.
   Lands when the async drive loop grows behaviour (timer cancellation,
   multi-call interleaving) that the mock cannot exercise faithfully.
 - **Node-bound construction.** Per ADR 0025, the entry point lives on
-  `erly-node-tokio::Node` as `Node::start_supervisor_tokio`. Deferred until
-  `erly-node-tokio` reaches the same readiness level as `erly-node-blocking`;
-  sequenced per ADR 0028.
+  `erly-node-tokio::Node` as `Node::start_supervisor_tokio`; it is shipped.
 
 ## Definition of done for v0.1
 

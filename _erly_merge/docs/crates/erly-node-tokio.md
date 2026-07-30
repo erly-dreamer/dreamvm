@@ -42,6 +42,15 @@ loop.
   spawned per-peer drive task. Returns a `NodePeerHandle`.
 - `Node::connect_to_addr(peer, addr)` -- direct address variant
   (bypasses EPMD; used in tests).
+- `Node::start_rpc(peer)` allocates a real local pid and mailbox, then
+  returns `(Rpc, NodeClientAdapter, Pid, AsyncMailbox)` over the existing
+  peer connection.
+- `Node::start_<family>_tokio(peer)` starts any owned-adapter tokio
+  capability client over the existing peer connection and returns
+  `(Client, Pid, AsyncMailbox)`. The shipped families are app-runtime,
+  anchor, cluster, code, cover, cprof, eprof, file, fprof, global,
+  instrument, msacc, net-kernel, persistent-term, pg, port-info,
+  process-info, supervisor, sys, system-info, and trace.
 - `Node::local_pid()` / `Node::local_ref()` -- identity allocation.
 - `Node::is_local_pid(pid)` -- creation-aware locality check (node atom
   AND creation must match). `Node::is_process_alive(pid)` -- erly's
@@ -162,6 +171,13 @@ loop.
   `CapturedSend`, `CapturedMessage`,
   `NodeSubstrate` (re-export from `erly-node-substrate`),
   `NodeSubstrateGuard`, `LinkTarget` (re-export).
+- `NodeClientAdapter` is the async adapter owned by a Node-bound capability
+  client. Each adapter has a real Node pid and private inbound event route,
+  while all adapters for a peer share that peer task's ordered outbound
+  queue. Ordinary messages and peer-side group-leader IO go to the returned
+  `AsyncMailbox`; RPC alias, spawn, and monitor replies go to the adapter.
+  Client close or drop performs normal process teardown; peer disconnect
+  sends a typed close event and removes every route and mailbox for that peer.
 
 **Route from sans-io**: uses `erly_erldist_tokio::connect` /
 `connect_at` for outbound handshakes and
@@ -177,9 +193,6 @@ intake and `AsyncAdapter::poll().await`.
 - TLS distribution. A different protocol on top of the plaintext
   dist handshake; the TLS path composes `erly-erldist-tls-tokio`
   and belongs in a TLS-aware node, not this crate.
-- Node-hosted capability clients (`Node::start_X`, ADR 0025) --
-  these land in the genserver-tokio / supervisor-host-tokio
-  buildout (Wave 7).
 
 **Deferred**:
 
@@ -192,55 +205,29 @@ intake and `AsyncAdapter::poll().await`.
   `MailboxOverflowPolicy` until that design lands; only `Unbounded`
   is wired. **Trigger**: a caller with a real bounded-mailbox
   backpressure workload.
-- **Alias-targeted signal delivery** (alias registry / RPC-reply
-  correlation): routing an alias-targeted signal to the local pid
-  that minted the alias. node-tokio has no alias-minting API and no
-  alias registry, so an inbound signal whose target is an alias
-  reference is dropped. This covers both wire shapes:
+- **General alias-targeted signal delivery** (alias registry for ordinary
+  Node mailboxes): Node-bound capability clients own private alias-aware
+  routes and receive their RPC replies through `NodeClientAdapter`. The
+  remaining deferred work is routing caller-minted aliases to ordinary
+  `AsyncMailbox` pids. node-tokio has no public alias-minting API and no
+  general alias registry, so an inbound signal whose target is an alias
+  reference and does not match a capability route is dropped. This covers
+  both wire shapes:
   - `AliasSend` (op 33), the OTP-24+ alias path.
   - `AltactSigSend` (op 37) with `AltactTarget::Alias`, the
     OTP-28+ path negotiated by default via `DFLAG_ALTACT_SIG`.
 
   Pid- and registered-name-targeted `AltactSigSend` (message and
   exit) **are** routed (mirroring `Send` / `RegSend` / `Exit2`);
-  only the *alias* target is deferred. This deferral is what blocks
-  OTP-28+ alias-targeted `rpc:call` / `gen_server:call` reply
-  delivery **on the node-hosted mailbox path** -- a reply addressed
+  only the general alias target is deferred. This blocks OTP-28+
+  alias-targeted `rpc:call` / `gen_server:call` reply delivery
+  **on the ordinary mailbox path**. A reply addressed
   to a local pid's alias arrives as `AltactSigSend(Alias, ..)` and
-  is dropped, so a caller awaiting it on a `Node` mailbox never
-  sees it.
-
-  This does **not** affect the `erly-rpc-tokio` client path: that
-  client's sans-io driver (`erly_rpc::Rpc::on_event`) correlates
-  alias replies for both op 33 and op 37 against its own pending
-  table, independently of the node mailbox (see
-  `erly-rpc/src/state.rs` `correlate_alias_reply` and the op-37
-  arm of `on_event`). The hang applies only when a caller hosts
-  the reply target as a `Node` mailbox pid, not when it issues the
-  call through `erly-rpc-tokio`.
+  is dropped if no capability route owns it.
 
   **Trigger**: build the alias registry (alias-minting API +
-  alias -> pid index + RPC-reply correlation), mirroring
-  `erly-node-blocking`'s alias-correlation (`is_rpc_reply` +
-  `alias_outstanding`), then route `AliasSend` / `AltactSigSend`
-  alias targets through it.
-- **Mailbox-slot cleanup on peer/handle teardown**: `MailboxManager::
-  unsubscribe` is wired -- `NodeCore::terminate_local` calls it when a
-  local pid dies, so process-lifecycle cleanup is complete. What is
-  deferred is *peer-driven* teardown: there is no automatic unsubscribe
-  on peer churn, and none is currently owed. Local pids are minted
-  through the *caller-facing* surface (`Node::spawn_local`,
-  `spawn_local_named`, `subscribe`) and owned by the caller, not by a
-  peer connection; a peer-driven `SpawnRequest` is accepted with a
-  caller-allocated pid (via `Node::reply_spawn_request`), so the node
-  never subscribes a mailbox of its own to leak on peer churn.
-  `NodePeerHandle` holds only a peer name and an mpsc sender -- it does
-  not track which pids (if any) a future Mode B/C hosted client would
-  want torn down with the connection. Wiring unsubscribe into handle
-  `Drop` / `deregister_peer` is therefore blocked on that hosted-client
-  design: the handle has to first track the pid set a teardown should
-  reclaim. The existing `unsubscribe` primitive is the wiring point once
-  that design lands.
+  alias -> pid index), then route unmatched `AliasSend` /
+  `AltactSigSend` alias targets through it.
 ## Design notes
 
 ### Ownership model (ADR 0028)
