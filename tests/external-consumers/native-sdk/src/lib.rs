@@ -1,3 +1,5 @@
+//! External compile and runtime proof for the one-dependency native SDK.
+
 use sdk::process::ServiceContext as SvcCtx;
 
 use sdk::process::raw::Context as Ctx;
@@ -113,10 +115,12 @@ pub async fn trap_winch_async(ctx: &mut AsyncCtx) -> Result<(), ProcessEffectErr
     ctx.trap_signal(Sig::Winch).await
 }
 
+/// Subscribe a thread process to window-change signals.
 pub fn trap_winch_thread(ctx: &mut ThreadCtx) -> Result<(), ProcessEffectError> {
     ctx.trap_signal(Sig::Winch)
 }
 
+/// Subscribe a fiber process to window-change signals.
 pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), ProcessEffectError> {
     fiber.trap_signal(Sig::Winch)
 }
@@ -129,10 +133,12 @@ pub async fn exit_async(
     ctx.exit(target, (atom("shutdown"), 42_i64)).await
 }
 
+/// Send the fixture exit reason from a thread process.
 pub fn exit_thread(ctx: &mut ThreadCtx, target: Pid) -> Result<(), ProcessEffectError> {
     ctx.exit(target, (atom("shutdown"), 42_i64))
 }
 
+/// Send the fixture exit reason from a fiber process.
 pub fn exit_fiber(fiber: &mut Fiber<'_>, target: Pid) -> Result<(), ProcessEffectError> {
     fiber.exit(target, (atom("shutdown"), 42_i64))
 }
@@ -513,23 +519,29 @@ pub fn named_node_distribution_source(error: &NamedNodeBootError) -> &'static st
     }
 }
 
+/// Typed request carrying a sequence through the SDK service fixture.
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Pong)]
 pub struct Ping {
+    /// Sequence copied into the reply.
     pub sequence: u64,
 }
 
+/// Typed response returned by the SDK service fixture.
 #[derive(Clone, Debug, Decode, Encode, Inspect)]
 #[term(tuple)]
 pub struct Pong {
+    /// Sequence copied from the request.
     pub sequence: u64,
 }
 
+/// Raw request whose integer value is added to service state.
 #[derive(Clone, Debug, Encode, Request)]
 #[term(tuple)]
 #[reply(i64)]
 pub struct RawAdd {
+    /// Integer added to the current service state.
     pub value: i64,
 }
 
@@ -544,6 +556,7 @@ impl Encode for ManualPong {
     }
 }
 
+/// Round-trip a typed reply through detached SDK term storage.
 pub fn own_protocol_term(value: &Pong) -> Result<Pong, ConvError> {
     OwnedTerm::encode(value).decode()
 }
@@ -599,8 +612,10 @@ pub fn reply_from_bif_env(
     from.reply_in_env(env, value)
 }
 
+/// Borrowed text field decoded without allocating an owned string.
 #[derive(Debug, DecodeRef)]
 pub struct BorrowedLabel<'a> {
+    /// Label borrowed from the source binary.
     pub label: &'a str,
 }
 
@@ -647,6 +662,7 @@ fn borrowed_header_size(header: borrowed_codec::Header<'_>) -> u64 {
 /// Generic protocol types receive their codec bounds from the facade derives.
 #[derive(Debug, Decode, Encode)]
 pub struct Envelope<T> {
+    /// Generic protocol payload.
     pub value: T,
 }
 
@@ -672,10 +688,13 @@ impl<'a, T> DecodeRef<'a> for WireMarker<T> {
     }
 }
 
+/// Marker proving generic derives do not require unused codec bounds.
 pub struct MarkerWithoutCodec;
 
+/// Envelope whose wire field supplies the only required codec bound.
 #[derive(Decode, DecodeRef, Encode)]
 pub struct FieldBoundEnvelope<T> {
+    /// Marker wrapper with an unconditional wire contract.
     pub marker: WireMarker<T>,
 }
 
@@ -690,8 +709,10 @@ pub fn field_bound_derive_contract() -> Result<(), ConvError> {
     Ok(())
 }
 
+/// Nested numeric rows used to verify structured conversion paths.
 #[derive(Debug, Decode)]
 pub struct NestedNumbers {
+    /// Rows whose map values must decode as unsigned integers.
     pub rows: Vec<std::collections::HashMap<String, u64>>,
 }
 
@@ -710,7 +731,9 @@ pub fn is_first_row_value(path: &[ConvErrorPathSegment]) -> bool {
 /// A borrowed view may expose fields with distinct output lifetimes.
 #[derive(Debug, DecodeRef)]
 pub struct BorrowedPair<'left, 'right> {
+    /// Text borrowed with the left output lifetime.
     pub left: &'left str,
+    /// Bytes borrowed with the right output lifetime.
     pub right: &'right [u8],
 }
 
@@ -718,7 +741,9 @@ pub struct BorrowedPair<'left, 'right> {
 /// binaries in a derived mixed-language protocol.
 #[derive(Debug, PartialEq, Decode, Encode)]
 pub struct ByteShapes {
+    /// Binary wire field.
     pub binary: Bytes,
+    /// Explicit proper-list byte field.
     #[term(byte_list)]
     pub byte_list: Vec<u8>,
 }
@@ -758,11 +783,14 @@ pub fn lookup_byte_wrappers<'a>(
     [binaries.get(key), byte_lists.get(key), iodata.get(key)]
 }
 
+/// Typed imports from the BEAM `erlang` module.
 #[beam_module("erlang")]
 pub mod beam {
+    /// Return the length of a proper list.
     #[import]
     pub fn length(value: Vec<u64>) -> u64;
 
+    /// Return the absolute value of an integer through inline dispatch.
     #[import(inline)]
     pub fn abs(value: i64) -> i64;
 }
@@ -874,8 +902,10 @@ pub fn inline_abs(env: &mut dyn EnvOps, value: i64) -> Result<i64, ImportError> 
     beam::abs(&EnvImportHost::new(env), value)
 }
 
+/// Typed application environment readers for the fixture application.
 #[app_env("native_sdk_consumer")]
 pub mod config {
+    /// Read the configured worker pool size.
     #[env]
     pub fn pool_size() -> u64;
 }
@@ -902,6 +932,7 @@ fn configured_pool_size(env: &mut dyn EnvOps) -> Result<u64, Exception> {
     })
 }
 
+/// Resource used to prove owner-bound SDK resource operations.
 #[resource(name = "native_sdk_consumer_cache")]
 pub struct Cache;
 
@@ -909,31 +940,41 @@ impl OnOwnerDown for Cache {
     fn on_owner_down(&self, _owner: &Pid) {}
 }
 
+/// Allocate a cache resource owned by the supplied capability.
 pub fn make_owned_cache(owner: &ResourceOwner) -> Result<Resource<Cache>, ResourceOwnerError> {
     Resource::new_owned(Cache, owner)
 }
 
+/// Capture the resource owner of the current native process.
 pub fn capture_resource_owner() -> Result<ResourceOwner, ResourceOwnerError> {
     ResourceOwner::current()
 }
 
+/// Erase a typed cache resource into its public untyped reference.
 pub fn erase_cache(resource: &Resource<Cache>) -> ResourceRef {
     resource.as_resource_ref()
 }
 
+/// Read a cache resource through its guarded typed value.
 pub fn read_cache(resource: &Resource<Cache>) -> Result<(), ResourceError> {
     resource.with_value(|_| ())
 }
 
+/// Compile proof for the complete public resource-state contract.
 pub fn assert_resource_contract<T: ResourceState + NifResource>() {}
 
+/// Canonical process identities exposed together through the SDK.
 #[derive(Clone, Debug, Decode, Encode)]
 pub struct ProcessIdentity {
+    /// Process identifier.
     pub pid: Pid,
+    /// Reference identifier.
     pub reference: Ref,
+    /// Port identifier.
     pub port: Port,
 }
 
+/// Convert a spawned process handle into a node destination.
 pub fn spawned_process_as_destination(process: ProcessHandle) -> NodeDest {
     process.into_node_dest()
 }
@@ -952,6 +993,7 @@ pub fn inspect_fiber_multi_call<T>(
     outcome.into_parts()
 }
 
+/// Send a typed request directly to a spawned process handle.
 pub async fn send_to_spawned(process: &ProcessHandle, message: &Ping) -> Result<(), SendError> {
     process.send(message).await
 }
@@ -1030,6 +1072,7 @@ pub fn process_memory_blocking(node: &Node) -> Result<MemoryStats, Introspection
     node.memory_stats_blocking()
 }
 
+/// Extract the source pid from an exit delivery.
 pub fn exited_pid(delivery: Delivery<Ping>) -> Option<Pid> {
     match delivery {
         Delivery::Exit { pid, .. } => Some(pid),
@@ -1037,6 +1080,7 @@ pub fn exited_pid(delivery: Delivery<Ping>) -> Option<Pid> {
     }
 }
 
+/// Extract the monitor reference from a down delivery.
 pub fn monitor_ref(delivery: Delivery<Ping>) -> Option<Ref> {
     match delivery {
         Delivery::Down { mref, .. } => Some(mref),
@@ -1054,6 +1098,7 @@ pub fn detached_delivery_value(delivery: &Delivery<Ping>) -> Option<&OwnedTerm> 
     }
 }
 
+/// Borrow the open name carried by a global or via destination.
 pub fn destination_name(destination: &Dest) -> Option<&OwnedTerm> {
     match destination {
         Dest::Global(name) | Dest::Via(_, name) => Some(name),
@@ -1061,12 +1106,14 @@ pub fn destination_name(destination: &Dest) -> Option<&OwnedTerm> {
     }
 }
 
+/// Borrow the open name carried by a node-level global or via destination.
 pub fn node_destination_name(destination: &NodeDest) -> Option<&OwnedTerm> {
     destination
         .as_global()
         .or_else(|| destination.as_via().map(|(_, name)| name))
 }
 
+/// Borrow an open node-down reason that the SDK does not classify.
 pub fn unknown_node_down_reason(info: &NodeInfo) -> Option<&OwnedTerm> {
     match &info.reason {
         Some(NodeDownReason::Foreign(reason)) => Some(reason),
@@ -1074,6 +1121,7 @@ pub fn unknown_node_down_reason(info: &NodeInfo) -> Option<&OwnedTerm> {
     }
 }
 
+/// Borrow the server exit reason from a failed fiber call.
 pub fn fiber_server_down_reason(error: &FiberCallError) -> Option<&OwnedTerm> {
     match error {
         FiberCallError::ServerDown(reason) => Some(reason),
@@ -1081,6 +1129,7 @@ pub fn fiber_server_down_reason(error: &FiberCallError) -> Option<&OwnedTerm> {
     }
 }
 
+/// Compile proof that SDK error types implement the standard error contract.
 pub fn assert_public_error_contracts() {
     fn assert_error<E: std::error::Error>() {}
 
@@ -1222,6 +1271,7 @@ pub fn invalid_eval_reply(error: &EvalError) -> Option<&OwnedTerm> {
     }
 }
 
+/// Borrow an invalid dynamic call reply for caller-side inspection.
 pub fn invalid_call_reply(error: &CallError) -> Option<&OwnedTerm> {
     match error {
         CallError::InvalidReply(reply) => Some(reply),
@@ -1229,6 +1279,7 @@ pub fn invalid_call_reply(error: &CallError) -> Option<&OwnedTerm> {
     }
 }
 
+/// Borrow an invalid generated-import reply for caller-side inspection.
 pub fn invalid_import_reply(error: &ImportError) -> Option<&OwnedTerm> {
     match error {
         ImportError::InvalidReply(reply) => Some(reply),
@@ -1252,6 +1303,7 @@ pub fn classify_import_error(error: &ImportError) -> &'static str {
     }
 }
 
+/// Borrow the module and non-pid value returned by a registry resolver.
 pub fn non_pid_resolver_reply(error: &ResolveError) -> Option<(&Atom, &OwnedTerm)> {
     match error {
         ResolveError::NotPid { module, returned } => Some((module, returned)),
@@ -1275,6 +1327,7 @@ pub fn missing_native_imports(error: &BootError) -> Option<&NativeImportTargets>
     }
 }
 
+/// Borrow the first missing native import reported during boot validation.
 pub fn first_missing_native_import(error: &BootError) -> Option<&Mfa> {
     missing_native_imports(error)?.iter().next()
 }
@@ -1292,6 +1345,7 @@ pub fn application_boot_reason(error: &BootError) -> Option<&OwnedTerm> {
     }
 }
 
+/// Recover the typed kernel application metadata failure behind boot.
 pub fn kernel_application_source(error: &BootError) -> Option<&AppKeysLoadError> {
     match error {
         BootError::Beam(source) => source.as_kernel_application_source(),
@@ -1299,6 +1353,7 @@ pub fn kernel_application_source(error: &BootError) -> Option<&AppKeysLoadError>
     }
 }
 
+/// Recover an invalid application name and its atom conversion failure.
 pub fn invalid_application_name_source(error: &BootError) -> Option<(&str, &AtomError)> {
     match error {
         BootError::Beam(source) => Some((
@@ -1370,6 +1425,7 @@ pub fn shutdown_outcome_name(outcome: ShutdownOutcome) -> &'static str {
     }
 }
 
+/// Typed service state exposed through the SDK inspection contract.
 #[derive(Inspect)]
 pub struct Counter {
     calls: u64,
@@ -1497,6 +1553,7 @@ impl GenServer for RawPlanner {
 
 register_native_gen_server!(typed_planner, RawPlanner);
 
+/// Native fiber fixture registered through the public SDK facade.
 pub struct Watcher;
 
 impl NativeFiber for Watcher {
