@@ -1,0 +1,57 @@
+//! Async tokio client for OTP whole-file, metadata, mutation, and link calls.
+//!
+//! [`FileTokioClient`] drives the sans-io `erly-file` codec over a tokio
+//! distribution adapter. Its operation names match `erly-file-blocking`, but
+//! calls await a shared background driver instead of blocking the current
+//! thread.
+//!
+//! ## Quick start
+//!
+//! ```no_run
+//! use erly_file_tokio::{
+//!     ConnectOptions, DFlags, FileTokioClient, HandshakeIdentity,
+//!     HandshakeRole,
+//! };
+//! use erly_symbols::NodeName;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1")?,
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1")?;
+//! let client = FileTokioClient::connect(
+//!     &local,
+//!     &peer,
+//!     "cookie",
+//!     &ConnectOptions::default(),
+//! )
+//! .await?;
+//! let bytes = client.read_file("/etc/hostname").await?;
+//! assert!(!bytes.is_empty());
+//! let _ = client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! All public async calls are cancellation-state-safe. Dropping a call future
+//! leaves the client usable, though the peer may finish an already-sent RPC.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod client;
+mod error;
+
+pub use client::{DEFAULT_MAX_BYTES, FileTokioClient};
+pub use error::FileTokioClientError;
+
+pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_file::{
+    Access, FileDateTime, FileError, FileInfo, FileInfoOptions, FileTime, FileTimeFormat, FileType,
+    PosixError, RpcEnvelope, TermDescription, WriteFileOption,
+};
+pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

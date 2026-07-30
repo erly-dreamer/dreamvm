@@ -656,7 +656,7 @@ when the crate actually lands. Scope docs at
 | `erly-port-info` + `-blocking`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-code` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-code-tokio`                 | 5    | 4     | ready (v0.1) |
-| `erly-file` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-file` + `-{blocking,tokio}` | 4+5  | 9.5   | ready (v0.1) |
 | `erly-childspec`              | 5    | 10    | ready (v0.1) |
 | `erly-types`                  | 2    | 10    | ready (v0.1) |
 | `erly-spec-lower`             | 4    | 10    | ready (v0.1) |

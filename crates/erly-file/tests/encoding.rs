@@ -6,8 +6,14 @@
 
 use erly_etf::Term;
 use erly_file::{
-    FileTimeFormat, RpcEnvelope, encode_list_dir_call, encode_read_file_call,
-    encode_read_file_info_call, encode_read_file_info_with_opts_call,
+    FileDateTime, FileInfoOptions, FileTimeFormat, RpcEnvelope, WriteFileOption,
+    encode_change_mode_call, encode_change_owner_call, encode_change_time_call,
+    encode_del_dir_call, encode_delete_call, encode_list_dir_call, encode_make_dir_call,
+    encode_make_link_call, encode_make_symlink_call, encode_read_file_call,
+    encode_read_file_info_call, encode_read_file_info_with_options_call,
+    encode_read_file_info_with_opts_call, encode_read_link_call, encode_read_link_info_call,
+    encode_read_link_info_with_options_call, encode_rename_call, encode_write_file_call,
+    encode_write_file_with_options_call,
 };
 
 fn extract_list_elements(t: &Term) -> &[Term] {
@@ -234,4 +240,144 @@ fn all_encoders_target_file_module() {
 fn rpc_envelope_is_clone() {
     let env: RpcEnvelope = encode_read_file_call("/tmp");
     let _clone = env.clone();
+}
+
+#[test]
+fn write_file_encodes_path_and_binary() {
+    let env = encode_write_file_call("/tmp/data", b"abc");
+    assert_eq!(env.function.as_str(), "write_file");
+    assert_eq!(env.label, "file:write_file/2");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(charlist_to_str(&args[0]), "/tmp/data");
+    assert_eq!(args[1], Term::Binary(b"abc".to_vec()));
+}
+
+#[test]
+fn write_file_options_encode_every_supported_mode() {
+    let env = encode_write_file_with_options_call(
+        "/tmp/data",
+        b"x",
+        &[
+            WriteFileOption::Append,
+            WriteFileOption::Exclusive,
+            WriteFileOption::Raw,
+            WriteFileOption::Sync,
+            WriteFileOption::DelayedWrite,
+            WriteFileOption::DelayedWriteWith {
+                size: u64::from(i32::MAX as u32) + 1,
+                delay: 250,
+            },
+            WriteFileOption::Compressed,
+            WriteFileOption::CompressedOne,
+        ],
+    );
+    assert_eq!(env.label, "file:write_file/3");
+    let args = extract_list_elements(&env.args);
+    let options = extract_list_elements(&args[2]);
+    assert_eq!(options.len(), 8);
+    let atom_names: Vec<_> = options[..5]
+        .iter()
+        .map(|term| match term {
+            Term::Atom(atom) => atom.as_str(),
+            other => panic!("expected atom mode, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        atom_names,
+        ["append", "exclusive", "raw", "sync", "delayed_write"]
+    );
+    match &options[5] {
+        Term::Tuple(fields) => {
+            assert_eq!(fields.len(), 3);
+            assert!(matches!(&fields[1], Term::BigInt(_)));
+            assert_eq!(fields[2], Term::Integer(250));
+        }
+        other => panic!("expected delayed_write tuple, got {other:?}"),
+    }
+    assert!(matches!(&options[6], Term::Atom(atom) if atom.as_str() == "compressed"));
+    assert!(matches!(&options[7], Term::Atom(atom) if atom.as_str() == "compressed_one"));
+}
+
+#[test]
+fn file_info_options_encode_time_and_raw() {
+    for encode in [
+        encode_read_file_info_with_options_call,
+        encode_read_link_info_with_options_call,
+    ] {
+        let env = encode(
+            "/tmp/link",
+            FileInfoOptions {
+                time_format: FileTimeFormat::Posix,
+                raw: true,
+            },
+        );
+        let args = extract_list_elements(&env.args);
+        let options = extract_list_elements(&args[1]);
+        assert_eq!(options.len(), 2);
+        assert!(matches!(&options[0], Term::Tuple(fields)
+            if matches!(&fields[1], Term::Atom(atom) if atom.as_str() == "posix")));
+        assert!(matches!(&options[1], Term::Atom(atom) if atom.as_str() == "raw"));
+    }
+}
+
+#[test]
+fn unary_path_mutations_and_link_queries_have_exact_labels() {
+    let calls = [
+        (encode_delete_call("/x"), "delete", "file:delete/1"),
+        (encode_make_dir_call("/x"), "make_dir", "file:make_dir/1"),
+        (encode_del_dir_call("/x"), "del_dir", "file:del_dir/1"),
+        (encode_read_link_call("/x"), "read_link", "file:read_link/1"),
+        (
+            encode_read_link_info_call("/x"),
+            "read_link_info",
+            "file:read_link_info/1",
+        ),
+    ];
+    for (env, function, label) in calls {
+        assert_eq!(env.function.as_str(), function);
+        assert_eq!(env.label, label);
+        assert_eq!(charlist_to_str(&extract_list_elements(&env.args)[0]), "/x");
+    }
+}
+
+#[test]
+fn two_path_operations_preserve_argument_order() {
+    for env in [
+        encode_rename_call("/from", "/to"),
+        encode_make_link_call("/from", "/to"),
+        encode_make_symlink_call("/from", "/to"),
+    ] {
+        let args = extract_list_elements(&env.args);
+        assert_eq!(charlist_to_str(&args[0]), "/from");
+        assert_eq!(charlist_to_str(&args[1]), "/to");
+    }
+}
+
+#[test]
+fn owner_mode_and_time_encode_typed_values() {
+    let owner = encode_change_owner_call("/x", 1001);
+    let owner_args = extract_list_elements(&owner.args);
+    assert_eq!(owner_args[1], Term::Integer(1001));
+
+    let mode = encode_change_mode_call("/x", 0o640);
+    let mode_args = extract_list_elements(&mode.args);
+    assert_eq!(mode_args[1], Term::Integer(0o640));
+
+    let time = encode_change_time_call("/x", FileDateTime::new(2026, 7, 30, 12, 34, 56));
+    let time_args = extract_list_elements(&time.args);
+    assert_eq!(
+        time_args[1],
+        Term::Tuple(vec![
+            Term::Tuple(vec![
+                Term::Integer(2026),
+                Term::Integer(7),
+                Term::Integer(30),
+            ]),
+            Term::Tuple(vec![
+                Term::Integer(12),
+                Term::Integer(34),
+                Term::Integer(56),
+            ]),
+        ])
+    );
 }

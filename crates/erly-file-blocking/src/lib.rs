@@ -1,8 +1,8 @@
 //! Blocking client for OTP file-system queries.
 //!
 //! Connects to a BEAM node over the Erlang distribution protocol and reads
-//! files, lists directories, and stats paths with typed results. Owns the
-//! dist connection; each method is a synchronous round-trip.
+//! files, mutates paths, and manages links with typed results. Owns the dist
+//! connection; each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
@@ -52,7 +52,10 @@
 //!   [`FileClient::connect`] (standalone) or [`FileClient::with_adapter`]
 //!   (pre-existing transport).
 //! - **Query methods**: `read_file`, `read_file_with_max`, `list_dir`,
-//!   `read_file_info`, `read_file_info_with_opts`.
+//!   `read_file_info`, `read_link`, `read_link_info`.
+//! - **Mutation methods**: `write_file`, `delete`, `rename`, `make_dir`,
+//!   `del_dir`, `change_owner`, `change_mode`, `change_time`, `make_link`,
+//!   `make_symlink`.
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
@@ -64,6 +67,7 @@
 //!
 //! - `erly-file` - the sans-io codec. Use directly if you drive your own
 //!   transport.
+//! - `erly-file-tokio` - async sibling with the same operation surface.
 //!
 //! ## Runtime stance
 //!
@@ -82,7 +86,10 @@ mod client;
 mod error;
 
 pub use client::{DEFAULT_MAX_BYTES, FileClient};
-pub use erly_file::{Access, FileError, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
+pub use erly_file::{
+    Access, FileDateTime, FileError, FileInfo, FileInfoOptions, FileTime, FileTimeFormat, FileType,
+    PosixError, WriteFileOption,
+};
 pub use error::FileClientError;
 
 // Re-export the upstream dist / connection types callers compose with, so a

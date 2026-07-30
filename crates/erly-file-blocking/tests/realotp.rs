@@ -15,8 +15,10 @@
 
 use std::time::Duration;
 
-use erly_file::{Access, FileError, FileType, PosixError};
-use erly_file_blocking::{FileClient, FileClientError};
+use erly_file::{Access, FileError, FileTime, FileType, PosixError};
+use erly_file_blocking::{
+    FileClient, FileClientError, FileDateTime, FileInfoOptions, FileTimeFormat, WriteFileOption,
+};
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> FileClient {
@@ -39,6 +41,10 @@ fn connect_to_fixture(fixture: &OtpFixture) -> FileClient {
             },
         )
         .expect("warmed FileClient within 10s")
+}
+
+fn path_str(path: &std::path::Path) -> &str {
+    path.to_str().expect("UTF-8 temp path")
 }
 
 /// End-to-end test: read_file / list_dir / read_file_info against a real OTP node.
@@ -154,5 +160,115 @@ fn file_live_against_real_otp() {
         info.uid, info.gid, info.mode, info.major_device, info.minor_device
     );
 
+    live.close();
+}
+
+#[test]
+fn file_mutations_and_links_against_real_otp() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("filemutation")) {
+        Some(fixture) => fixture,
+        None => return,
+    };
+    let mut live = connect_to_fixture(&fixture);
+    let root = tempfile::tempdir().expect("temporary root");
+    let remote_dir = root.path().join("remote");
+    let original = remote_dir.join("original.bin");
+    let renamed = remote_dir.join("renamed.bin");
+    let hard_link = remote_dir.join("hard.bin");
+    let symlink = remote_dir.join("symbolic.bin");
+    live.make_dir(path_str(&remote_dir)).expect("make_dir");
+    live.write_file(path_str(&original), b"first")
+        .expect("write_file");
+    live.write_file_with_options(path_str(&original), b"+second", &[WriteFileOption::Append])
+        .expect("append");
+    assert_eq!(
+        live.read_file(path_str(&original))
+            .expect("read appended file"),
+        b"first+second"
+    );
+
+    let error = live
+        .write_file_with_options(
+            path_str(&original),
+            b"replace",
+            &[WriteFileOption::Exclusive],
+        )
+        .expect_err("exclusive write should reject existing path");
+    assert!(matches!(
+        error,
+        FileClientError::Codec(FileError::Posix {
+            reason: PosixError::Eexist,
+            ..
+        })
+    ));
+
+    live.change_mode(path_str(&original), 0o640)
+        .expect("change_mode");
+    live.change_time(path_str(&original), FileDateTime::new(2020, 1, 2, 3, 4, 5))
+        .expect("change_time");
+    let info = live
+        .read_file_info_with_options(
+            path_str(&original),
+            FileInfoOptions {
+                time_format: FileTimeFormat::Local,
+                raw: true,
+            },
+        )
+        .expect("read raw file info");
+    assert_eq!(info.mode.map(|mode| mode & 0o777), Some(0o640));
+    assert_eq!(
+        info.mtime,
+        Some(FileTime::Calendar {
+            year: 2020,
+            month: 1,
+            day: 2,
+            hour: 3,
+            minute: 4,
+            second: 5,
+        })
+    );
+
+    live.rename(path_str(&original), path_str(&renamed))
+        .expect("rename");
+    live.make_link(path_str(&renamed), path_str(&hard_link))
+        .expect("make_link");
+    live.make_symlink(path_str(&renamed), path_str(&symlink))
+        .expect("make_symlink");
+    assert_eq!(
+        live.read_link(path_str(&symlink)).unwrap(),
+        path_str(&renamed)
+    );
+    assert_eq!(
+        live.read_link_info_with_options(
+            path_str(&symlink),
+            FileInfoOptions {
+                time_format: FileTimeFormat::Posix,
+                raw: false,
+            },
+        )
+        .unwrap()
+        .file_type,
+        Some(FileType::Symlink)
+    );
+    assert_eq!(
+        live.read_file_info(path_str(&symlink)).unwrap().file_type,
+        Some(FileType::Regular)
+    );
+
+    let error = live
+        .del_dir(path_str(&remote_dir))
+        .expect_err("non-empty directory");
+    assert!(matches!(
+        error,
+        FileClientError::Codec(FileError::Posix {
+            reason: PosixError::Eexist | PosixError::Enotdir,
+            ..
+        })
+    ));
+
+    live.delete(path_str(&symlink)).expect("delete symlink");
+    live.delete(path_str(&hard_link)).expect("delete hard link");
+    live.delete(path_str(&renamed)).expect("delete file");
+    live.del_dir(path_str(&remote_dir)).expect("del_dir");
     live.close();
 }

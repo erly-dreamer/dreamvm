@@ -143,6 +143,7 @@ members = [
     "crates/erly-port-info-blocking",
     "crates/erly-file",
     "crates/erly-file-blocking",
+    "crates/erly-file-tokio",
     "crates/erly-process-info",
     "crates/erly-process-info-blocking",
     "crates/erly-process-info-tokio",

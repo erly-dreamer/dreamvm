@@ -3,22 +3,26 @@
 Status: ready
 Release: v0.1
 Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
-Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
-the three BIFs covered here have been stable since OTP R12B / OTP 17.)
+Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default)
 
 ## What this crate is
 
-The sans-io codec half of the ADR-0017 pair for OTP's file-system
-inspection BIFs. Covers three BIFs from the `file` module:
+The sans-io codec in the OTP file capability triplet. It covers
+whole-file, directory, metadata, and link operations:
 
 - `file:read_file/1` -- read a file's byte contents.
+- `file:write_file/2,3` -- replace, append, or exclusively create a file.
 - `file:list_dir/1` -- list a directory's entries.
-- `file:read_file_info/1` -- stat a file or directory.
+- `file:read_file_info/1,2` -- stat a file or directory.
+- `file:delete/1`, `rename/2`, `make_dir/1`, `del_dir/1` -- mutate paths.
+- `file:change_owner/2`, `change_mode/2`, `change_time/2` -- update metadata.
+- `file:read_link/1`, `read_link_info/1,2`, `make_link/2`,
+  `make_symlink/2` -- inspect and create links.
 
 No static-analysis counterpart. The wire shapes are straightforward
 enough that this crate is at once the codec and the offline
-representation. The live caller `erly-file-blocking` wraps this crate
-to drive the RPC round trips.
+representation. The live callers `erly-file-blocking` and
+`erly-file-tokio` drive the RPC round trips.
 
 Caller profile: tool builders writing deployment agents, observability
 sidecars, forensic tools, configuration introspection utilities, or any
@@ -27,24 +31,23 @@ a remote BEAM node. The sans-io shape lets the same encoders and
 decoders appear in offline / replayed contexts without pulling in the
 blocking-I/O stack.
 
-Reference: `kernel/src/file.erl:1075-1076` (`read_file/1`),
-`kernel/src/file.erl:1044-1045` (`list_dir/1`),
-`kernel/src/file.erl:665-666` (`read_file_info/1`), and
-`kernel/include/file.hrl` (the `#file_info{}` record).
+Reference: pinned OTP 29.0.1 `kernel/src/file.erl:201-227`,
+`481-623`, `655-1017`, `1120-1235`, `2604-2673`, and
+`kernel/include/file.hrl`.
 
 ## Scope
 
 ### Crate-wide shape
 
-Four public encoders, three public decoders, three typed result types
-(`Vec<u8>` for `read_file`, `Vec<String>` for `list_dir`, `FileInfo`
-for `read_file_info`), supporting types (`FileType`, `Access`,
-`FileTime`, `FileTimeFormat`, `PosixError`), and one error type
-(`FileError`). All functions are pure: `Term` in, `Result<T, FileError>`
-out. No I/O, no `Adapter`, no connection management.
+Public encoders cover every operation listed above. Decoders return
+`Vec<u8>`, `Vec<String>`, `String`, `FileInfo`, or `()`. Supporting
+types include `FileType`, `Access`, `FileTime`, `FileTimeFormat`,
+`FileInfoOptions`, `FileDateTime`, `WriteFileOption`, and
+`PosixError`. All functions are pure. No I/O, no `Adapter`, no
+connection management.
 
-The live caller `erly-file-blocking` calls these encoders, drives the
-round trip through an `Adapter`, and feeds replies to these decoders.
+The blocking and tokio clients call these encoders, drive one round
+trip, and feed replies to these decoders.
 
 ### Encoders
 
@@ -62,6 +65,32 @@ round trip through an `Adapter`, and feeds replies to these decoders.
   a `{time, local | universal | posix}` option. Use
   `FileTimeFormat::Posix` to request POSIX epoch seconds in the time
   fields. Reference: `kernel/src/file.erl:342-343, 655-666`.
+- `encode_read_file_info_with_options_call` and
+  `encode_read_link_info_with_options_call` encode `{time, Format}` and
+  optional `raw` file-info options.
+- `encode_write_file_call` and `encode_write_file_with_options_call`
+  encode bytes as an Erlang binary. `WriteFileOption` covers append,
+  exclusive, raw, sync, delayed-write, and compression modes. OTP
+  implicitly adds `write` and `binary`.
+- Path mutation and link encoders use charlist paths. Two-path
+  operations preserve OTP argument order.
+- `FileDateTime` encodes the calendar tuple accepted by
+  `change_time/2`; invalid values remain peer-side `badarg` results.
+
+### Mutation and link replies
+
+`parse_mutation_reply` decodes the bare `ok | {error, Reason}` shape
+shared by file mutations. The caller supplies the exact call label so
+errors retain the originating function and arity.
+
+`parse_read_link_reply` decodes `{ok, Filename}` to `String`.
+`read_link/1` does not return raw binary names; OTP reports `einval`
+when a target cannot be translated. Malformed apparent successes
+become `FileError::InvalidFilename`.
+
+`parse_file_info_reply` handles both stat and lstat replies.
+`read_link_info` reports `FileType::Symlink` instead of following the
+link.
 
 ### Per-BIF reply shapes
 
@@ -257,7 +286,7 @@ change. Surfacing it as `WrongFieldType` forces the caller to notice.
 
 **Why charlist encoding for path arguments?**
 
-OTP's `file_name/1` coercion (used internally by all three BIFs) accepts
+OTP's `file_name/1` coercion (used internally by the path BIFs) accepts
 both charlists and binaries for named paths, but charlists are the
 canonical dist-safe form and are used consistently by all existing
 live-node codec crates in this codebase. Binaries would also work for
@@ -280,13 +309,6 @@ when they asked for epoch seconds.
 
 ### Out of domain
 
-- **Write operations.** `file:write_file/2`, `file:make_dir/1`,
-  `file:delete/1`, `file:rename/2`, etc. This crate is a read-only
-  file-system inspection tool. Write operations require a separate
-  safety and ownership design -- especially over dist, where a stray
-  write to the wrong path on a production node is a serious incident.
-  Permanently out of domain for `erly-file`; write operations belong
-  in a purpose-built crate with explicit "this is destructive" framing.
 - **Streaming / chunked reads.** `file:open/2` + `file:read/2` introduce
   a file-handle state machine, a server-side file descriptor, and
   explicit close semantics. This is a separate protocol concern, not a
@@ -294,10 +316,8 @@ when they asked for epoch seconds.
   separate, well-scoped ADR-0017 pair.
 - **Native OS file handles.** `std::fs` or OS-level file I/O. This crate
   is a BEAM distribution protocol codec; direct OS I/O is not in scope.
-- **`file:read_link/1`, `file:altname/1`.** Symlink and alternate-name
-  queries. Standalone BIFs; not part of the read-file / list-dir /
-  file-info trio. Out of domain.
-- **Async / tokio.** ADR 0002 deferral.
+- **`file:altname/1`.** Windows alternate-name lookup is outside the
+  portable whole-file and path surface.
 - **Salsa.** ADR 0003.
 
 ### Deferred (with engineering reason)

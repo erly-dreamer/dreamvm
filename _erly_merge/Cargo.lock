@@ -1536,6 +1536,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "tempfile",
  "thiserror",
 ]
 
@@ -1577,6 +1578,22 @@ dependencies = [
  "erly-node-tokio",
  "erly-symbols",
  "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-file-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-file",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
  "thiserror",
  "tokio",
 ]

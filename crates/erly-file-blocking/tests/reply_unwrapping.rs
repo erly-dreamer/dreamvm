@@ -18,7 +18,9 @@ use erly_otp_harness::mock::{
 };
 
 use erly_file::{FileError, FileTime, FileType, PosixError};
-use erly_file_blocking::{FileClient, FileClientError, FileTimeFormat};
+use erly_file_blocking::{
+    FileClient, FileClientError, FileInfoOptions, FileTimeFormat, WriteFileOption,
+};
 
 fn build_live(replies: Vec<Term>) -> FileClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -397,5 +399,67 @@ fn node_down_error_displays_call_name() {
     assert!(
         msg.contains("file:read_file/1"),
         "NodeDown should display the call name: {msg}"
+    );
+}
+
+#[test]
+fn mutation_methods_accept_ok_replies_in_order() {
+    let replies = vec![atom_term("ok"); 11];
+    let mut live = build_live(replies);
+    live.write_file("/tmp/a", b"a").unwrap();
+    live.write_file_with_options("/tmp/a", b"b", &[WriteFileOption::Append])
+        .unwrap();
+    live.rename("/tmp/a", "/tmp/b").unwrap();
+    live.make_dir("/tmp/d").unwrap();
+    live.change_mode("/tmp/b", 0o600).unwrap();
+    live.change_owner("/tmp/b", 1000).unwrap();
+    live.change_time(
+        "/tmp/b",
+        erly_file_blocking::FileDateTime::new(2026, 7, 30, 12, 0, 0),
+    )
+    .unwrap();
+    live.make_link("/tmp/b", "/tmp/hard").unwrap();
+    live.make_symlink("/tmp/b", "/tmp/sym").unwrap();
+    live.delete("/tmp/b").unwrap();
+    live.del_dir("/tmp/d").unwrap();
+}
+
+#[test]
+fn mutation_error_preserves_operation_label() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("eexist")]);
+    let mut live = build_live(vec![reply]);
+    let error = live.make_symlink("/tmp/a", "/tmp/b").unwrap_err();
+    assert!(matches!(
+        error,
+        FileClientError::Codec(FileError::Posix {
+            call: "file:make_symlink/2",
+            reason: PosixError::Eexist,
+        })
+    ));
+}
+
+#[test]
+fn link_queries_decode_target_and_symlink_metadata() {
+    let mut live = build_live(vec![
+        ok_reply(charlist("../target")),
+        make_file_info_reply(9, "symlink"),
+        make_file_info_reply(9, "symlink"),
+    ]);
+    assert_eq!(live.read_link("/tmp/sym").unwrap(), "../target");
+    assert_eq!(
+        live.read_link_info("/tmp/sym").unwrap().file_type,
+        Some(FileType::Symlink)
+    );
+    assert_eq!(
+        live.read_link_info_with_options(
+            "/tmp/sym",
+            FileInfoOptions {
+                time_format: FileTimeFormat::Local,
+                raw: true,
+            },
+        )
+        .unwrap()
+        .file_type,
+        Some(FileType::Symlink)
     );
 }

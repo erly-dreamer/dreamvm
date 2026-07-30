@@ -8,8 +8,8 @@ Peer-OTP: 26.0+ (inherits from `erly-file`)
 
 ## What this crate is
 
-The blocking client half of the ADR-0017 pair for OTP's file-system
-inspection BIFs. Pairs with `erly-file` (the sans-io codec, layer 4);
+The blocking client in the OTP file capability triplet. It pairs with
+`erly-file` (the sans-io codec, layer 4);
 this crate owns the connection-driving wrapper:
 
 - `FileClient<A: Adapter>` -- a connection-owning client generic over the
@@ -21,10 +21,9 @@ this crate owns the connection-driving wrapper:
 - `FileClient::with_adapter(adapter, rpc, peer_info)` -- caller-built
   adapter, fabricated identity. First-class entry point for TLS dist
   and tests per ADR 0024.
-- Five typed methods: `read_file`, `read_file_with_max`, `list_dir`,
-  `read_file_info`, `read_file_info_with_opts`. Each encodes its arguments
-  via the sans-io sibling's encoder, drives the RPC round trip, and
-  decodes the reply via the sibling's decoder.
+- Typed methods cover whole-file reads and writes, path mutation,
+  metadata, and hard and symbolic links. Each delegates wire work to
+  the sans-io sibling.
 - `FileClientError` -- lifts `FileError::BadRpc` into a family-uniform
   top-level `BadRpc` variant, wraps all other sans-io errors in `Codec`,
   and adds the live-only variants: `Connect`, `Adapter`, `RpcTimeout`,
@@ -34,11 +33,8 @@ Per ADR 0017, the sans-io codec is `erly-file`. Tool builders that want
 only the encoders / decoders without the I/O stack compose against that
 crate directly.
 
-This crate is the blocking client half of the `erly-file` capability
-triplet (ADR 0029). The sans-io codec is `erly-file`; the tokio sibling
-`erly-file-tokio` is queued (no scope doc yet). The blocking and
-sans-io halves share their wire shape and method names with the future
-tokio sibling.
+The sans-io codec is `erly-file`; `erly-file-tokio` exposes the same
+operation names for async callers.
 
 See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
 conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
@@ -119,15 +115,13 @@ configuration). The limit prevents runaway heap growth from a misdialled
 path pointing at a large binary. `read_file_with_max` escapes the default
 for callers who know their bound.
 
-**Cleanup story.** File queries are read-only; no cleanup RPCs are
-issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
+**Cleanup story.** Calls retain no peer-side handle. Drop closes the
+dist connection via `DistConnection`'s `Drop`.
 
 ## Out of scope
 
 ### Out of domain
 
-- **Write operations.** `file:write_file/2`, `file:make_dir/1`,
-  `file:delete/1`, etc. Read-only crate. Permanently out of domain.
 - **Streaming / chunked reads.** `file:open/2` + `file:read/2` state
   machine. See `erly-file.md`; this is a separate protocol concern.
 - **Native OS file handles.** Not applicable to dist-over-RPC.

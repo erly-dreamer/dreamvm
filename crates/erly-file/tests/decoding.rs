@@ -7,8 +7,9 @@
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_file::{
-    Access, FileError, FileInfo, FileTime, FileType, PosixError, parse_list_dir_reply,
-    parse_read_file_info_reply, parse_read_file_reply,
+    Access, FileError, FileInfo, FileTime, FileType, PosixError, parse_file_info_reply,
+    parse_list_dir_reply, parse_mutation_reply, parse_read_file_info_reply, parse_read_file_reply,
+    parse_read_link_reply,
 };
 use erly_otp_harness::mock::{atom_term, charlist, ok_reply, proper_list};
 
@@ -1001,4 +1002,133 @@ fn read_file_info_badrpc_exit_preserves_reason() {
         panic!("expected BadRpc");
     };
     assert_eq!(*got, reason);
+}
+
+#[test]
+fn mutation_reply_accepts_ok_for_every_new_call() {
+    for call in [
+        "file:write_file/2",
+        "file:write_file/3",
+        "file:delete/1",
+        "file:rename/2",
+        "file:make_dir/1",
+        "file:del_dir/1",
+        "file:change_owner/2",
+        "file:change_mode/2",
+        "file:change_time/2",
+        "file:make_link/2",
+        "file:make_symlink/2",
+    ] {
+        parse_mutation_reply(atom_term("ok"), call).unwrap_or_else(|error| {
+            panic!("{call} should accept ok, got {error:?}");
+        });
+    }
+}
+
+#[test]
+fn mutation_reply_routes_documented_errors_and_preserves_call() {
+    let cases = [
+        ("badarg", "file:change_mode/2"),
+        ("terminated", "file:write_file/2"),
+        ("system_limit", "file:write_file/3"),
+        ("eexist", "file:make_symlink/2"),
+        ("enoent", "file:delete/1"),
+    ];
+    for (reason, call) in cases {
+        let error = parse_mutation_reply(error_reply(atom_term(reason)), call).unwrap_err();
+        match (reason, error) {
+            ("badarg", FileError::BadArg { call: got })
+            | ("terminated", FileError::Terminated { call: got })
+            | ("system_limit", FileError::SystemLimit { call: got }) => assert_eq!(got, call),
+            (
+                "eexist" | "enoent",
+                FileError::Posix {
+                    call: got,
+                    reason: _,
+                },
+            ) => assert_eq!(got, call),
+            (_, other) => panic!("wrong error for {call}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn mutation_reply_rejects_wrong_success_and_error_shapes() {
+    let error = parse_mutation_reply(atom_term("true"), "file:delete/1").unwrap_err();
+    assert!(matches!(error, FileError::UnexpectedReply { .. }));
+
+    let error = parse_mutation_reply(
+        Term::Tuple(vec![atom_term("error"), Term::Tuple(vec![])]),
+        "file:rename/2",
+    )
+    .unwrap_err();
+    assert!(matches!(error, FileError::UnexpectedErrorReason { .. }));
+}
+
+#[test]
+fn mutation_reply_detects_badrpc_before_shape_decoding() {
+    let error = parse_mutation_reply(badrpc(atom_term("nodedown")), "file:make_dir/1").unwrap_err();
+    assert!(matches!(
+        error,
+        FileError::BadRpc {
+            call: "file:make_dir/1",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn read_link_decodes_unicode_and_empty_targets() {
+    assert_eq!(
+        parse_read_link_reply(ok_reply(charlist("../caf\u{e9}"))).unwrap(),
+        "../caf\u{e9}"
+    );
+    assert_eq!(parse_read_link_reply(ok_reply(Term::Nil)).unwrap(), "");
+}
+
+#[test]
+fn read_link_routes_errors_and_rejects_non_charlists() {
+    let error = parse_read_link_reply(error_reply(atom_term("einval"))).unwrap_err();
+    assert!(matches!(
+        error,
+        FileError::Posix {
+            call: "file:read_link/1",
+            reason: PosixError::Einval,
+        }
+    ));
+
+    let error = parse_read_link_reply(ok_reply(Term::Binary(b"raw".to_vec()))).unwrap_err();
+    assert!(matches!(
+        error,
+        FileError::InvalidFilename {
+            call: "file:read_link/1",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn read_link_detects_badrpc() {
+    let error = parse_read_link_reply(badrpc(atom_term("nodedown"))).unwrap_err();
+    assert!(matches!(error, FileError::BadRpc { .. }));
+}
+
+#[test]
+fn read_link_info_decodes_symlink_and_exact_call_label() {
+    let info = parse_file_info_reply(
+        ok_reply(file_info_tuple(7, "symlink", "read_write", 2026)),
+        "file:read_link_info/2",
+    )
+    .unwrap();
+    assert_eq!(info.file_type, Some(FileType::Symlink));
+
+    let error = parse_file_info_reply(error_reply(atom_term("enoent")), "file:read_link_info/2")
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        FileError::Posix {
+            call: "file:read_link_info/2",
+            reason: PosixError::Enoent,
+        }
+    ));
 }

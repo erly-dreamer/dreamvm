@@ -12,6 +12,29 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 
+/// Options accepted by `file:read_file_info/2` and
+/// `file:read_link_info/2`.
+///
+/// `time_format` controls the representation of the record's time fields.
+/// `raw` bypasses the peer's file server and calls `prim_file` directly,
+/// matching OTP's `raw` file-info option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileInfoOptions {
+    /// The requested time representation.
+    pub time_format: FileTimeFormat,
+    /// Whether OTP should bypass its file server.
+    pub raw: bool,
+}
+
+impl Default for FileInfoOptions {
+    fn default() -> Self {
+        Self {
+            time_format: FileTimeFormat::Local,
+            raw: false,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FileTimeFormat
 // ---------------------------------------------------------------------------
@@ -48,6 +71,85 @@ impl FileTimeFormat {
         let time_val = Atom::from_utf8(atom_str.as_bytes()).expect("static atom");
         Term::Tuple(vec![Term::Atom(time_key), Term::Atom(time_val)])
     }
+}
+
+/// A calendar timestamp accepted by `file:change_time/2,3`.
+///
+/// OTP validates the calendar after receiving the tuple. This type preserves
+/// the tuple's integer fields without assuming a timezone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileDateTime {
+    /// Calendar year.
+    pub year: i32,
+    /// Calendar month.
+    pub month: i32,
+    /// Calendar day.
+    pub day: i32,
+    /// Hour.
+    pub hour: i32,
+    /// Minute.
+    pub minute: i32,
+    /// Second.
+    pub second: i32,
+}
+
+impl FileDateTime {
+    /// Construct a calendar timestamp.
+    pub const fn new(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> Self {
+        Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        }
+    }
+
+    pub(crate) fn to_term(self) -> Term {
+        Term::Tuple(vec![
+            Term::Tuple(vec![
+                Term::Integer(self.year),
+                Term::Integer(self.month),
+                Term::Integer(self.day),
+            ]),
+            Term::Tuple(vec![
+                Term::Integer(self.hour),
+                Term::Integer(self.minute),
+                Term::Integer(self.second),
+            ]),
+        ])
+    }
+}
+
+/// Additional modes accepted by `file:write_file/3`.
+///
+/// OTP implicitly prepends `binary` and `write`, so those modes are not
+/// represented here. Read-only modes and text encodings are likewise omitted
+/// because they conflict with the whole-file binary write operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFileOption {
+    /// Append to the file instead of truncating it.
+    Append,
+    /// Fail with `eexist` when the path already exists.
+    Exclusive,
+    /// Bypass OTP's file server.
+    Raw,
+    /// Synchronize file data before the call returns.
+    Sync,
+    /// Enable OTP's default delayed-write buffering.
+    DelayedWrite,
+    /// Enable delayed-write buffering with explicit byte and delay bounds.
+    DelayedWriteWith {
+        /// Buffer size in bytes.
+        size: u64,
+        /// Maximum delay in milliseconds.
+        delay: u64,
+    },
+    /// Read or write a gzip-compressed file.
+    Compressed,
+    /// Write one compressed member.
+    CompressedOne,
 }
 
 // ---------------------------------------------------------------------------
