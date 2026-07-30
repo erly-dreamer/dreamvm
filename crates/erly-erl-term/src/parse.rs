@@ -213,8 +213,7 @@ impl<'a> Parser<'a> {
     fn parse_atom_term(&mut self) -> Result<Term, ParseError> {
         let t = self.advance().unwrap();
         let name = match &t.kind {
-            TokenKind::Atom(s) => s.clone(),
-            TokenKind::QuotedAtom(s) => s.clone(),
+            TokenKind::Atom(s) | TokenKind::QuotedAtom(s) => s.as_str(),
             _ => unreachable!(),
         };
         let atom = Atom::from_utf8(name.as_bytes()).map_err(|_| ParseError {
@@ -234,37 +233,37 @@ impl<'a> Parser<'a> {
     fn parse_integer_token(&mut self) -> Result<Term, ParseError> {
         let t = self.advance().unwrap();
         let raw = match &t.kind {
-            TokenKind::Integer(s) => s.clone(),
+            TokenKind::Integer(s) => s.as_str(),
             _ => unreachable!(),
         };
-        parse_integer_str(&raw, t.line, t.col)
+        parse_integer_str(raw, t.line, t.col)
     }
 
     fn parse_negative_integer_token(&mut self) -> Result<Term, ParseError> {
         let t = self.advance().unwrap();
         let raw = match &t.kind {
-            TokenKind::NegativeInteger(s) => s.clone(),
+            TokenKind::NegativeInteger(s) => s.as_str(),
             _ => unreachable!(),
         };
-        parse_integer_str(&raw, t.line, t.col)
+        parse_integer_str(raw, t.line, t.col)
     }
 
     fn parse_float_token(&mut self) -> Result<Term, ParseError> {
         let t = self.advance().unwrap();
         let raw = match &t.kind {
-            TokenKind::Float(s) => s.clone(),
+            TokenKind::Float(s) => s.as_str(),
             _ => unreachable!(),
         };
-        parse_float_str(&raw, t.line, t.col)
+        parse_float_str(raw, t.line, t.col)
     }
 
     fn parse_negative_float_token(&mut self) -> Result<Term, ParseError> {
         let t = self.advance().unwrap();
         let raw = match &t.kind {
-            TokenKind::NegativeFloat(s) => s.clone(),
+            TokenKind::NegativeFloat(s) => s.as_str(),
             _ => unreachable!(),
         };
-        parse_float_str(&raw, t.line, t.col)
+        parse_float_str(raw, t.line, t.col)
     }
 
     // -----------------------------------------------------------------------
@@ -273,8 +272,8 @@ impl<'a> Parser<'a> {
 
     fn parse_string_token(&mut self) -> Result<Term, ParseError> {
         let t = self.advance().unwrap();
-        let mut codepoints = match t.kind.clone() {
-            TokenKind::StringLit(cps) => cps,
+        let first = match &t.kind {
+            TokenKind::StringLit(cps) => cps.as_slice(),
             _ => unreachable!(),
         };
         // OTP erl_parse.yrl:619-621: adjacent whitespace-separated string
@@ -283,13 +282,18 @@ impl<'a> Parser<'a> {
         // tokenizer (erl_scan.erl:1502-1505, scan_string_concat/6), so any
         // StringLit token reached here is guaranteed to be
         // whitespace-separated from its predecessor.
+        if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::StringLit(_))) {
+            return Ok(codepoints_to_term(first));
+        }
+
+        let mut codepoints = first.to_vec();
         while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::StringLit(_))) {
             let next = self.advance().unwrap();
-            if let TokenKind::StringLit(cps) = next.kind.clone() {
-                codepoints.extend(cps);
+            if let TokenKind::StringLit(cps) = &next.kind {
+                codepoints.extend_from_slice(cps);
             }
         }
-        Ok(codepoints_to_term(codepoints))
+        Ok(codepoints_to_term(&codepoints))
     }
 
     // -----------------------------------------------------------------------
@@ -639,7 +643,7 @@ impl<'a> Parser<'a> {
                 let t = self.advance().unwrap();
                 let (line, col) = (t.line, t.col);
                 let cps = match &t.kind {
-                    TokenKind::StringLit(cps) => cps.clone(),
+                    TokenKind::StringLit(cps) => cps.as_slice(),
                     _ => unreachable!(),
                 };
                 SegValue::Str { cps, line, col }
@@ -648,10 +652,10 @@ impl<'a> Parser<'a> {
                 let t = self.advance().unwrap();
                 let (line, col) = (t.line, t.col);
                 let raw = match &t.kind {
-                    TokenKind::Integer(s) | TokenKind::NegativeInteger(s) => s.clone(),
+                    TokenKind::Integer(s) | TokenKind::NegativeInteger(s) => s.as_str(),
                     _ => unreachable!(),
                 };
-                let value = parse_integer_value_i128(&raw, line, col)?;
+                let value = parse_integer_value_i128(raw, line, col)?;
                 SegValue::Int { value, line, col }
             }
             Some(TokenKind::CharLit(_)) => {
@@ -701,7 +705,7 @@ impl<'a> Parser<'a> {
             let size_tok = self.expect("size after ':'")?;
             let (sl, sc) = (size_tok.line, size_tok.col);
             let size_raw = match &size_tok.kind {
-                TokenKind::Integer(s) => s.clone(),
+                TokenKind::Integer(s) => s.as_str(),
                 other => {
                     return Err(ParseError {
                         line: sl,
@@ -712,7 +716,7 @@ impl<'a> Parser<'a> {
                     });
                 }
             };
-            Some(parse_integer_value_usize(&size_raw, sl, sc)?)
+            Some(parse_integer_value_usize(size_raw, sl, sc)?)
         } else {
             None
         };
@@ -748,7 +752,7 @@ impl<'a> Parser<'a> {
             let tok = self.expect("binary type specifier")?;
             let (l, c) = (tok.line, tok.col);
             let name = match &tok.kind {
-                TokenKind::Atom(s) => s.clone(),
+                TokenKind::Atom(s) => s.as_str(),
                 other => {
                     return Err(bad_seg(
                         l,
@@ -757,10 +761,10 @@ impl<'a> Parser<'a> {
                     ));
                 }
             };
-            match name.as_str() {
+            match name {
                 "integer" | "float" | "binary" | "bytes" | "bitstring" | "bits" | "utf8"
                 | "utf16" | "utf32" => {
-                    let new_ty = match name.as_str() {
+                    let new_ty = match name {
                         "integer" => SegType::Integer,
                         "float" => SegType::Float,
                         "binary" | "bytes" => SegType::Binary,
@@ -830,7 +834,7 @@ impl<'a> Parser<'a> {
                     let n_tok = self.expect("integer after 'unit:'")?;
                     let (nl, nc) = (n_tok.line, n_tok.col);
                     let n_raw = match &n_tok.kind {
-                        TokenKind::Integer(s) => s.clone(),
+                        TokenKind::Integer(s) => s.as_str(),
                         other => {
                             return Err(bad_seg(
                                 nl,
@@ -839,7 +843,7 @@ impl<'a> Parser<'a> {
                             ));
                         }
                     };
-                    let n = parse_integer_value_usize(&n_raw, nl, nc)?;
+                    let n = parse_integer_value_usize(n_raw, nl, nc)?;
                     // OTP erl_bits.erl: unit must be in 1..=256.
                     if !(1..=256).contains(&n) {
                         return Err(bad_seg(nl, nc, format!("unit must be in 1..=256, got {n}")));
@@ -1142,9 +1146,9 @@ struct SegSpecs {
 }
 
 /// A binary segment's value, before size/type resolution.
-enum SegValue {
+enum SegValue<'a> {
     Int { value: i128, line: u32, col: u32 },
-    Str { cps: Vec<u32>, line: u32, col: u32 },
+    Str { cps: &'a [u32], line: u32, col: u32 },
 }
 
 /// A bit-granular accumulator for binary construction.
@@ -1296,7 +1300,7 @@ fn push_u32(buf: &mut BitBuf, v: u32, little: bool) {
 /// Resolve defaults and emit one segment's bits into `buf`.
 fn emit_segment(
     buf: &mut BitBuf,
-    value: SegValue,
+    value: SegValue<'_>,
     size: Option<usize>,
     specs: SegSpecs,
 ) -> Result<(), ParseError> {
@@ -1310,7 +1314,7 @@ fn emit_segment(
     let _ = sign;
     match value {
         SegValue::Str { cps, line, col } => {
-            emit_string_segment(buf, &cps, size, ty, unit, endian, line, col)
+            emit_string_segment(buf, cps, size, ty, unit, endian, line, col)
         }
         SegValue::Int { value, line, col } => {
             emit_int_segment(buf, value, size, ty, unit, endian, line, col)
@@ -1795,7 +1799,7 @@ fn parse_float_str(raw: &str, line: u32, col: u32) -> Result<Term, ParseError> {
 /// For non-empty strings, returns `Term::List` with a `Nil` tail.
 /// The ETF encoder will emit STRING_EXT for proper lists of SmallIntegers
 /// up to 65535 elements, matching OTP's `erl_parse` output.
-pub(crate) fn codepoints_to_term(codepoints: Vec<u32>) -> Term {
+pub(crate) fn codepoints_to_term(codepoints: &[u32]) -> Term {
     if codepoints.is_empty() {
         return Term::Nil;
     }
