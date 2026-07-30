@@ -7,8 +7,9 @@
 //! name.
 //!
 //! Self-skips when:
-//! - The committed cert fixtures are absent (run
-//!   `cargo xtask gen-erldist-tls-fixtures` to generate them).
+//! - The committed cert fixtures are absent (regenerate via the
+//!   `gen_certs` module; see `crates/erly-erldist-tls-blocking/
+//!   tests/fixtures/tls/README.md`).
 //! - `epmd` / `erl` are absent (`OtpFixture::start` returns `None`).
 //!
 //! Run directly:
@@ -55,7 +56,8 @@ fn with_tls_boots_node_and_rpc_returns_node_name() {
     if !fixtures.join("ca.pem").exists() {
         eprintln!(
             "hint: TLS fixture certs not found under {}; \
-             run `cargo xtask gen-erldist-tls-fixtures` to generate them; \
+             regenerate via the gen_certs module (see \
+             crates/erly-erldist-tls-blocking/tests/fixtures/tls/README.md); \
              skipping",
             fixtures.display()
         );

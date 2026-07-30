@@ -21,8 +21,9 @@
 //! 4. Poll `Node::poll` until `PeerConnected { direction: Inbound }`.
 //!
 //! Self-skips when:
-//! - The committed cert fixtures are absent (run
-//!   `cargo xtask gen-erldist-tls-fixtures`).
+//! - The committed cert fixtures are absent (regenerate via the
+//!   `gen_certs` module; see `crates/erly-erldist-tls-blocking/
+//!   tests/fixtures/tls/README.md`).
 //! - `epmd` / `erl` are absent on PATH.
 //!
 //! Run directly:
@@ -101,7 +102,8 @@ fn otp_tls_node_dials_erly_tls_listener() {
     if !fixtures.join("ca.pem").exists() {
         eprintln!(
             "hint: TLS fixture certs not found under {}; \
-             run `cargo xtask gen-erldist-tls-fixtures` to generate them; \
+             regenerate via the gen_certs module (see \
+             crates/erly-erldist-tls-blocking/tests/fixtures/tls/README.md); \
              skipping",
             fixtures.display()
         );

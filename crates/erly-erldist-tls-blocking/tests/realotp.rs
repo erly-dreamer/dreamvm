@@ -57,7 +57,8 @@ fn connect_tls_and_rpc_call_returns_node_name() {
     if !fixtures.join("ca.pem").exists() {
         eprintln!(
             "hint: TLS fixture certs not found under {}; \
-             run `cargo xtask gen-erldist-tls-fixtures` to generate them",
+             regenerate via the gen_certs module (see \
+             crates/erly-erldist-tls-blocking/tests/fixtures/tls/README.md)",
             fixtures.display()
         );
         return;
