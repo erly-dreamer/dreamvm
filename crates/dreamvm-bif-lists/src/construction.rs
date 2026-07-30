@@ -791,21 +791,157 @@ pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Raises `badarg` on non-list arguments.
-#[dreamvm_bif_macro::bif(module = "lists", name = "suffix", arity = 2, cost = 3)]
-pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<Term, Exception> {
-    let suf = term_to_vec(&suffix).ok_or_else(Exception::badarg_no_interner)?;
-    let lst = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    let suf_len = suf.len();
-    let lst_len = lst.len();
-    if suf_len > lst_len {
-        return Ok(false_term());
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "suffix",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<NativeOutcome, Exception> {
+    Ok(start_suffix(suffix, list))
+}
+
+const SUFFIX_CELLS_PER_REDUCTION: usize = 16;
+const SUFFIX_REDUCTIONS_PER_SLICE: usize = 4_000;
+const SUFFIX_CELLS_PER_SLICE: usize = SUFFIX_CELLS_PER_REDUCTION * SUFFIX_REDUCTIONS_PER_SLICE;
+
+fn start_suffix(suffix: Term, list: Term) -> NativeOutcome {
+    let mut continuation = Box::new(SuffixContinuation {
+        stage: SuffixStage::ReverseList,
+        list,
+        suffix,
+        reversed_list: Term::nil(),
+        reversed_suffix: Term::nil(),
+    });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
+        }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
     }
-    let delta = lst_len - suf_len;
-    let tail = &lst[delta..];
-    if tail == suf.as_slice() {
-        Ok(true_term())
-    } else {
-        Ok(false_term())
+}
+
+#[derive(Clone, Copy)]
+enum SuffixStage {
+    ReverseList,
+    ReverseSuffix,
+    Compare,
+}
+
+struct SuffixContinuation {
+    stage: SuffixStage,
+    list: Term,
+    suffix: Term,
+    reversed_list: Term,
+    reversed_suffix: Term,
+}
+
+impl SuffixContinuation {
+    fn complete(result: Result<Term, Exception>, cells: usize) -> YieldingBifStep {
+        YieldingBifStep::Complete {
+            result,
+            reductions: (cells / SUFFIX_CELLS_PER_REDUCTION) as u32,
+        }
+    }
+
+    fn consume_reverse(cursor: &mut Term, reversed: &mut Term) {
+        let current = std::mem::replace(cursor, Term::nil());
+        let ReprOwned::Cons(head, tail) = current.into_repr_owned() else {
+            unreachable!("caller validated a cons cursor");
+        };
+        let acc = std::mem::replace(reversed, Term::nil());
+        *reversed = Term::cons(head, acc);
+        *cursor = tail;
+    }
+}
+
+impl YieldingBifContinuation for SuffixContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        let mut cells = 0;
+        loop {
+            match self.stage {
+                SuffixStage::ReverseList => match self.list.view() {
+                    ReprView::Nil => self.stage = SuffixStage::ReverseSuffix,
+                    ReprView::Cons(_, _) if cells == SUFFIX_CELLS_PER_SLICE => {
+                        return YieldingBifStep::Yielded {
+                            reductions: SUFFIX_REDUCTIONS_PER_SLICE as u32,
+                        };
+                    }
+                    ReprView::Cons(_, _) => {
+                        Self::consume_reverse(&mut self.list, &mut self.reversed_list);
+                        cells += 1;
+                    }
+                    _ => {
+                        return Self::complete(Err(Exception::badarg_no_interner()), cells);
+                    }
+                },
+                SuffixStage::ReverseSuffix => match self.suffix.view() {
+                    ReprView::Nil => self.stage = SuffixStage::Compare,
+                    ReprView::Cons(_, _) if cells == SUFFIX_CELLS_PER_SLICE => {
+                        return YieldingBifStep::Yielded {
+                            reductions: SUFFIX_REDUCTIONS_PER_SLICE as u32,
+                        };
+                    }
+                    ReprView::Cons(_, _) => {
+                        Self::consume_reverse(&mut self.suffix, &mut self.reversed_suffix);
+                        cells += 1;
+                    }
+                    _ => {
+                        return Self::complete(Err(Exception::badarg_no_interner()), cells);
+                    }
+                },
+                SuffixStage::Compare => match self.reversed_suffix.view() {
+                    ReprView::Nil => return Self::complete(Ok(true_term()), cells),
+                    ReprView::Cons(_, _) if cells == SUFFIX_CELLS_PER_SLICE => {
+                        return YieldingBifStep::Yielded {
+                            reductions: SUFFIX_REDUCTIONS_PER_SLICE as u32,
+                        };
+                    }
+                    ReprView::Cons(_, _) => {
+                        let suffix = std::mem::replace(&mut self.reversed_suffix, Term::nil());
+                        let ReprOwned::Cons(suffix_head, suffix_tail) = suffix.into_repr_owned()
+                        else {
+                            unreachable!("validated reversed suffix changed representation");
+                        };
+                        let list = std::mem::replace(&mut self.reversed_list, Term::nil());
+                        let ReprOwned::Cons(list_head, list_tail) = list.into_repr_owned() else {
+                            return Self::complete(Ok(false_term()), cells);
+                        };
+                        if suffix_head != list_head {
+                            return Self::complete(Ok(false_term()), cells + 1);
+                        }
+                        self.reversed_suffix = suffix_tail;
+                        self.reversed_list = list_tail;
+                        cells += 1;
+                    }
+                    _ => unreachable!("reversed suffix is always a proper list"),
+                },
+            }
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new(
+            [
+                &mut self.list,
+                &mut self.suffix,
+                &mut self.reversed_list,
+                &mut self.reversed_suffix,
+            ]
+            .into_iter(),
+        )
+    }
+
+    fn term_root_count(&self) -> usize {
+        4
     }
 }
 

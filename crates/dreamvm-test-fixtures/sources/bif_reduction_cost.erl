@@ -41,6 +41,7 @@
          subtract_interleave/2, subtract_tail/2, subtract_catch/2,
          reverse_interleave/1, reverse_tail/1, reverse_catch/1,
          seq_interleave/3, seq_tail/3,
+         suffix_interleave/2, suffix_tail/2, suffix_catch/2,
          keyfind_interleave/2, keyfind_tail/2, keyfind_catch/2,
          keymember_interleave/2, keymember_tail/2, keymember_catch/2,
          keysearch_interleave/2, keysearch_tail/2, keysearch_catch/2,
@@ -195,6 +196,29 @@ common_prefix_interleave(Binaries) ->
 
 common_suffix_tail(Binaries) ->
     binary:longest_common_suffix(Binaries).
+
+%% DREAM's native suffix implementation reverses both owned list spines in
+%% bounded chunks and compares the reversed suffix as a prefix. These probes
+%% cover installed continuation resumption and the late improper-list error.
+suffix_interleave(Suffix, List) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = lists:suffix(Suffix, List),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {Result, drain_markers(0)}.
+
+suffix_tail(Suffix, List) ->
+    lists:suffix(Suffix, List).
+
+suffix_catch(Suffix, List) ->
+    try lists:suffix(Suffix, List) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
+    end.
 
 %% CRC32 follows OTP's 10-bytes-per-reduction, 40,000-byte scheduler slice.
 %% These probes prove the checksum continuation resumes through ordinary call

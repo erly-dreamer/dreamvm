@@ -73,6 +73,25 @@ fn bool_atom(t: &dreamvm_term::Term) -> bool {
     }
 }
 
+fn int_list(values: &[i64]) -> dreamvm_term::Term {
+    values
+        .iter()
+        .rev()
+        .fold(dreamvm_term::Term::nil(), |tail, value| {
+            dreamvm_term::Term::cons(dreamvm_term::Term::int(*value), tail)
+        })
+}
+
+fn repeated_list(
+    count: usize,
+    value: dreamvm_term::Term,
+    tail: dreamvm_term::Term,
+) -> dreamvm_term::Term {
+    (0..count).fold(tail, |tail, _| {
+        dreamvm_term::Term::cons(value.clone(), tail)
+    })
+}
+
 fn proper_list_len(term: &dreamvm_term::Term) -> usize {
     let mut current = term;
     let mut count = 0usize;
@@ -263,6 +282,50 @@ fn yielding_longest_common_binary_interleaves_and_preserves_direction() {
         .run_scheduled("bif_reduction_cost", "common_suffix_tail", &[suffix_bins])
         .expect("multi-slice common suffix completes through tail position");
     assert_eq!(int(&result), 5_001);
+}
+
+/// The native suffix override reverses owned list spines in bounded chunks,
+/// preserving element ownership without temporary host vectors.
+#[test]
+fn yielding_suffix_interleaves_and_reports_late_badarg() {
+    let vm = build_vm();
+    let suffix = int_list(&[2, 3]);
+    let list = repeated_list(64_001, dreamvm_term::Term::int(1), int_list(&[2, 3]));
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "suffix_interleave", &[suffix, list])
+        .expect("multi-slice suffix check completes");
+    let values = tuple(&result);
+    assert!(bool_atom(&values[0]));
+    assert!(
+        int(&values[1]) > 0,
+        "the installed suffix continuation must permit sibling progress"
+    );
+
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "suffix_tail",
+            &[int_list(&[1]), int_list(&[1, 2, 3])],
+        )
+        .expect("tail-position suffix check completes");
+    assert!(!bool_atom(&result));
+
+    let improper = repeated_list(
+        64_001,
+        dreamvm_term::Term::int(1),
+        dreamvm_term::Term::int(9),
+    );
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "suffix_catch",
+            &[dreamvm_term::Term::nil(), improper],
+        )
+        .expect("late suffix badarg re-enters catch");
+    let ReprView::Atom(atom) = result.view() else {
+        panic!("expected caught atom");
+    };
+    assert_eq!(atom.atom().as_str(), "caught");
 }
 
 /// OTP processes at most 40,000 CRC32 bytes per scheduler turn. This fixture
