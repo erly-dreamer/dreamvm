@@ -93,6 +93,7 @@ erly-etf = { workspace = true }
 # Same test-only dev-dep stance as the runtime crates above.
 erly-erldist-tokio = { workspace = true }
 erly-erldist = { workspace = true }
+erly-epmd-blocking = { workspace = true }
 # Live 2-daemon outbound exit/link/unlink differential (`dist_exit_link_e2e.rs`):
 # the probe drives each daemon via `rpc:call` with the same AsyncClient machinery
 # `dreamvm-cli::cluster_cmd` uses, capturing pid terms from one daemon and acting

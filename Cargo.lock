@@ -1216,6 +1216,7 @@ dependencies = [
  "dreamvm-test-epmd",
  "dreamvm-test-fixtures",
  "dreamvm-test-toolchain",
+ "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",

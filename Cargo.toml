@@ -265,6 +265,7 @@ erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
 # sibling of erly-erldist-tokio: same dist handshake + codec, run over a
 # tokio-rustls socket with mTLS + check_ip peer authentication.
 erly-erldist-tls-tokio = { path = "../erly/crates/erly-erldist-tls-tokio" }
+erly-epmd-blocking = { path = "../erly/crates/erly-epmd-blocking" }
 erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
 # The erly-OWNED EPMD daemon (sans-io core + tokio listener). DREAM embeds this
 # to self-host EPMD instead of depending on an external `epmd` binary, and the
