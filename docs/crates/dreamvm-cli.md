@@ -562,6 +562,12 @@ and recursive, fused, or multi-definition context graphs remain typed
 bytecode fallback. These are internal build products; no public AOT capability
 is implemented or advertised.
 
+Generated-project certification also drives an admitted self-tail loop across
+a scheduler slot in the release executable. It requires retained native
+completion, the pinned C BEAM result, and the exact same reduction charge as
+the same committed fixture with a mismatched raw source identity. That second
+generation must remain typed bytecode fallback without a retained attempt.
+
 Non-ejected builds use a self-cleaning workspace under
 `$XDG_CACHE_HOME/dreamvm/build` or `$HOME/.cache/dreamvm/build`; they never
 silently place the generated Cargo target in the system temporary directory.
@@ -703,9 +709,10 @@ Tests are grouped by the boundary they protect:
 - CLI integration tests cover help, output streams, exit status, compatibility
   entry behavior, generated native projects, builds, and real `.beam`
   execution;
-- generated-project AOT tests release-link the committed
-  `trace_events` fixture and prove its retained current-generation entry
-  completes natively with the pinned C BEAM result;
+- generated-project AOT tests release-link committed fixtures, prove retained
+  current-generation entries complete natively with pinned C BEAM results, and
+  compare scheduler-scale retained reduction charging with exact-source typed
+  fallback;
 - differential tests compare language tools and runtime behavior with the
   pinned OTP and Elixir versions;
 - daemon and acceptance tests exercise PTYs, signals, EPMD, distribution,

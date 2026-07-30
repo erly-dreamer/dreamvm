@@ -31,18 +31,19 @@ fallback. Separate generated releases prove specialization-miss replay for an
 ordinary retained entry and for a recursive group after native mutual-call
 descent. The retained recursive and fused deopt backstop retires complete
 publication groups until epoch reset. The remaining runtime-semantic
-certification is still open. A generated release now also decodes a retained
-literal ETF, a retained bit-syntax command material, and a retained select-case
-vector, plus a retained operand vector with dense literal references, then
-executes the matching ordinary entries natively against pinned C BEAM. A
-retained map-association entry also accepts and returns heap-owned maps across
-the native boundary while preserving pinned C BEAM behavior. Dynamic
-float-register entries remain rejected from static retention, with a generated
-release preserving their typed bytecode behavior against pinned C BEAM. A
-generated release also keeps an unsupported exception and stacktrace module
-out of the static catalog while typed bytecode preserves its verbatim re-raise
-behavior. AOT remains unavailable to users until the product-decision gate is
-complete.
+certification is still open. A generated release now proves a retained
+self-tail loop crosses a scheduler slot with the same exact reduction charge as
+typed bytecode fallback. It also decodes a retained literal ETF, a retained
+bit-syntax command material, and a retained select-case vector, plus a retained
+operand vector with dense literal references, then executes the matching
+ordinary entries natively against pinned C BEAM. A retained map-association
+entry also accepts and returns heap-owned maps across the native boundary while
+preserving pinned C BEAM behavior. Dynamic float-register entries remain
+rejected from static retention, with a generated release preserving their typed
+bytecode behavior against pinned C BEAM. A generated release also keeps an
+unsupported exception and stacktrace module out of the static catalog while
+typed bytecode preserves its verbatim re-raise behavior. AOT remains
+unavailable to users until the product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -141,6 +142,9 @@ complete.
 > A retained `map_ops_test:assoc_guarded/3` entry updates a heap-owned map
 > through the indirect runtime-helper table, returns the complete map to its
 > bytecode wrapper, and preserves the pinned C BEAM field values.
+> The retained `callext_bif_loop:run/2` self-tail loop also crosses a scheduler
+> slot in the generated release, preserves the pinned result, and charges the
+> exact same reductions as typed bytecode for a raw-source-mismatched generation.
 > A generated release records `float_arith:fadd_args/2` as rejected, observes
 > no retained execution, and preserves real `fconv` plus `fadd` behavior
 > through typed bytecode against pinned C BEAM.
@@ -225,11 +229,13 @@ complete.
   result. A retained `callext_bif_loop:run/2` self-tail loop repeatedly reaches
   the pinned `erlang:++/2` implementation through the generated executable's
   indirect runtime-helper table, completes natively, and preserves the pinned
-  C BEAM list result. A retained `map_ops_test:assoc_guarded/3` entry invokes
-  `put_map_assoc` through that table, preserves an existing field, inserts the
-  requested field, and returns the heap-owned map to bytecode with the pinned
-  C BEAM result. A real `trace_events:call_add/2` artifact certifies
-  nonrecursive multi-definition roots remain typed fallback.
+  C BEAM list result. At scheduler-scale depth, that retained loop crosses a
+  slot and charges the exact same reductions as exact-source typed fallback,
+  which cannot enter retained text. A retained `map_ops_test:assoc_guarded/3`
+  entry invokes `put_map_assoc` through that table, preserves an existing
+  field, inserts the requested field, and returns the heap-owned map to bytecode
+  with the pinned C BEAM result. A real `trace_events:call_add/2` artifact
+  certifies nonrecursive multi-definition roots remain typed fallback.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
   recursive, and fused retained entries. Focused runtime coverage proves
@@ -459,7 +465,10 @@ generation-owned terms, and the ordinary entry combines them with a live
 register operand natively with the pinned C BEAM result.
 Generated-release runtime-helper coverage proves a retained self-tail loop
 repeatedly calls `erlang:++/2` through the executable's indirect helper table,
-completes natively, and preserves the pinned C BEAM list result.
+completes natively, crosses a scheduler slot, and preserves the pinned C BEAM
+list result. The same generated executable runs a raw-source-mismatched
+generation through typed bytecode without entering retained text and requires
+its exact reduction total to equal the retained path.
 Generated-release map coverage proves a retained guarded entry accepts a
 heap-owned map, performs `put_map_assoc` through the indirect helper table, and
 returns the complete update to bytecode with the pinned C BEAM field values.
