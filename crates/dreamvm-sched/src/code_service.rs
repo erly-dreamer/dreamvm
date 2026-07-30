@@ -1242,6 +1242,7 @@ impl Scheduler {
             Ok(token) => token,
             Err(error) => {
                 let reason = match error {
+                    StageModuleError::StickyDirectory { .. } => "sticky_directory",
                     StageModuleError::NotPurged { .. } => "not_purged",
                     StageModuleError::PendingCandidate { .. } => "pending_on_load",
                 };
@@ -1343,6 +1344,9 @@ impl Scheduler {
                 Some(candidate.source),
             ) {
                 Ok(token) => staged.push((token, candidate.module, candidate.candidate)),
+                Err(StageModuleError::StickyDirectory { .. }) => {
+                    errors.push((module, "sticky_directory"));
+                }
                 Err(StageModuleError::NotPurged { .. }) => {
                     errors.push((module, "not_purged"));
                 }
@@ -1439,7 +1443,14 @@ impl Scheduler {
                     );
                     return;
                 }
-                Err(_) => errors.push((module, "not_purged")),
+                Err(error) => {
+                    let reason = match error {
+                        StageModuleError::StickyDirectory { .. } => "sticky_directory",
+                        StageModuleError::NotPurged { .. } => "not_purged",
+                        StageModuleError::PendingCandidate { .. } => "pending_on_load",
+                    };
+                    errors.push((module, reason));
+                }
             }
         }
         self.finish_code_operation(code_reply(

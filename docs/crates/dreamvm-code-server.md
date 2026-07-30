@@ -43,9 +43,10 @@ and at most one non-callable pending candidate per module. Hook-aware loaders
 use an explicit transaction:
 
 - `stage_module` installs a pending candidate without changing `curr` or
-  `old`. A pending candidate or two occupied callable slots rejects the stage
-  without mutation. A deleted module has only `old`, so its empty current slot
-  remains available for reload.
+  `old`. A loaded sticky module, a pending candidate, or two occupied callable
+  slots rejects the stage without mutation. A deleted module has only `old`, so
+  its empty current slot remains available for reload. As in OTP, a sticky flag
+  alone does not block the first load of a module that is not yet loaded.
 - `pending_module` lets the hook runner inspect the candidate without making it
   current.
 - `commit_staged_module` moves the complete current generation to `old`, when
@@ -96,11 +97,16 @@ normalize both cases to OTP's public `nofile` or `error` result. Boot and direct
 ERTS preloaded modules are current before OTP starts the code server. DREAM
 registers their loaded-state and decoded export metadata during runtime setup,
 so `code:is_loaded/1`, `code:all_loaded/0`, and `function_exported/3` see them
-immediately. Executable Erlang wrapper bodies remain lazily lowered on first
-dispatch; native BIFs do not need those bodies. Installing such a wrapper
-without a more specific loaded filename does not hide the module's `preloaded`
-identity from `code:is_loaded/1` or `code:which/1`. An explicitly recorded path
-or atom still takes precedence.
+immediately. Registration also marks them sticky, matching OTP's code-server
+startup table. Executable Erlang wrapper bodies remain lazily lowered on first
+dispatch; native BIFs do not need those bodies. That first internal wrapper
+activation is not a code replacement and may populate the empty current slot
+without clearing stickiness, whether scheduler autoload or eager
+`ensure_loaded` performs it. Once the current slot is populated, replacing
+preloaded code through the ordinary loading surface requires explicitly
+unsticking the module. An installed wrapper without a more specific loaded
+filename retains the module's `preloaded` identity for `code:is_loaded/1` and
+`code:which/1`; an explicitly recorded path or atom still takes precedence.
 
 ## Purge and `on_load`
 

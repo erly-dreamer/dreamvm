@@ -370,6 +370,12 @@ pub enum LoadResult {
 /// Why [`CodeServer::stage_module`] rejected a candidate.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum StageModuleError {
+    /// The module is loaded and carries OTP's sticky flag.
+    #[error("module {module} resides in a sticky directory")]
+    StickyDirectory {
+        /// Loaded module whose sticky flag rejects replacement.
+        module: Atom,
+    },
     /// The old generation is still resident and must be purged first.
     #[error("old generation for module {module} has not been purged")]
     NotPurged {
@@ -772,6 +778,11 @@ impl CodeServer {
         source_path: Option<LoadedFilename>,
     ) -> Result<StagedModuleToken, StageModuleError> {
         let name = info.name.clone();
+        let activates_preloaded_wrapper =
+            self.preloaded_set.contains(&name) && !self.is_curr_loaded(&name);
+        if self.is_sticky(&name) && !activates_preloaded_wrapper {
+            return Err(StageModuleError::StickyDirectory { module: name });
+        }
         if let Some(entry) = self.modules.get(&name) {
             if entry.pending.is_some() {
                 return Err(StageModuleError::PendingCandidate { module: name });
@@ -1662,8 +1673,10 @@ impl CodeServer {
     /// starts and reports them via `code:all_loaded/0` with `{M, preloaded}`.
     /// DREAM intercepts their BIFs natively without loading a `.beam`, so they
     /// are never passed through `load_module/2`. Registering them here makes
-    /// `code:is_loaded/1` and `code:all_loaded/0` report them correctly.
+    /// `code:is_loaded/1` and `code:all_loaded/0` report them correctly. OTP
+    /// marks every preloaded module sticky as part of the same startup insert.
     pub fn register_preloaded(&mut self, name: Atom) {
+        self.sticky_modules.insert(name.clone());
         self.preloaded_set.insert(name);
     }
 
@@ -2055,6 +2068,8 @@ mod tests {
         let mut cs = CodeServer::new();
         let name = make_atom("preloaded_module");
         cs.register_preloaded(name.clone());
+        assert!(cs.is_flagged_sticky(&name));
+        assert!(cs.is_sticky(&name));
 
         let (module, info) = make_module("preloaded_module");
         assert_eq!(cs.load_module(module, info), LoadResult::Loaded);
@@ -2064,6 +2079,15 @@ mod tests {
             "an installed wrapper generation does not hide the preloaded identity"
         );
 
+        let (blocked, blocked_info) = make_module("preloaded_module");
+        assert_eq!(
+            cs.stage_module(blocked, blocked_info, None)
+                .expect_err("a populated preloaded module rejects replacement"),
+            StageModuleError::StickyDirectory {
+                module: name.clone()
+            }
+        );
+
         let recorded = LoadedFilename::Atom("cover_compiled".to_owned());
         cs.set_loaded_filename(&name, recorded.clone());
         assert_eq!(
@@ -2071,6 +2095,69 @@ mod tests {
             Some(&recorded),
             "an explicit current-generation filename takes precedence"
         );
+    }
+
+    #[test]
+    fn stage_rejects_a_loaded_sticky_module_without_mutation() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (current, current_info) = make_module("m");
+        let current_ptr = Arc::clone(&current);
+        assert_eq!(cs.load_module(current, current_info), LoadResult::Loaded);
+        cs.stick_module(name.clone());
+
+        let (candidate, candidate_info) = make_module("m");
+        assert_eq!(
+            cs.stage_module(candidate, candidate_info, None)
+                .expect_err("a loaded sticky module rejects a candidate"),
+            StageModuleError::StickyDirectory {
+                module: name.clone()
+            }
+        );
+        assert!(Arc::ptr_eq(
+            &cs.lookup_current(&name).expect("current remains installed"),
+            &current_ptr
+        ));
+        assert!(cs.pending_module(&name).is_none());
+        assert!(!cs.has_old_code(&name));
+    }
+
+    #[test]
+    fn stage_allows_a_flagged_module_that_is_not_loaded() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        cs.stick_module(name.clone());
+        assert!(!cs.is_sticky(&name));
+
+        let (candidate, candidate_info) = make_module("m");
+        let token = cs
+            .stage_module(candidate, candidate_info, None)
+            .expect("OTP allows the first load of an unloaded flagged module");
+        assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Loaded));
+        assert!(cs.is_sticky(&name));
+    }
+
+    #[test]
+    fn ensure_loaded_can_activate_a_preloaded_wrapper_without_unsticking() {
+        let module = make_atom("on_load_test");
+        let atoms = AtomTable::default();
+        let bifs = BifTable::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("on_load_test.beam"), ON_LOAD_TEST_BEAM).unwrap();
+        let mut server = CodeServer::new();
+        server.register_preloaded(module.clone());
+
+        assert_eq!(
+            server.ensure_loaded(
+                &module,
+                &CodePath::from_dirs([dir.path().to_path_buf()]),
+                &TableLowerer(&atoms),
+                &bifs,
+            ),
+            Ok(EnsureLoaded::Loaded)
+        );
+        assert!(server.lookup_current(&module).is_some());
+        assert!(server.is_sticky(&module));
     }
 
     #[test]

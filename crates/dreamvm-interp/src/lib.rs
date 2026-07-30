@@ -52017,21 +52017,14 @@ mod tests {
     // code path but never called `stick_dir` on them. So even after `lists`
     // is auto-loaded, `code:is_sticky(lists)` returned `false`.
     //
-    // This unit test validates the combined contract: a module in a directory
-    // that has been stuck (via the code-server's stick-module set, matching
-    // what `configure_code_path` will do after the fix) is reported sticky once
-    // it is loaded. The ERTS preloaded module path is also covered: if `erlang`
-    // is both register_preloaded and stick_module'd, `is_sticky(erlang)` must
-    // be true (OTP: preloaded modules are sticky by default).
+    // This unit test validates the ERTS preloaded path: registering `erlang`
+    // must make `is_sticky(erlang)` true without a separate stick operation.
     // -----------------------------------------------------------------------
 
-    // A module that is both flagged sticky AND loaded (via register_preloaded)
-    // is reported sticky by dispatch_code_bif("is_sticky").
-    //
-    // This exercises the module_is_sticky "preloaded_set counts as loaded" path
-    // that the fix adds to module_is_sticky.
+    // This exercises both halves of the startup registration: preloaded_set
+    // counts as loaded and register_preloaded installs the sticky flag.
     #[test]
-    fn dispatch_code_bif_is_sticky_true_for_preloaded_and_flagged_module() {
+    fn dispatch_code_bif_is_sticky_true_for_preloaded_module() {
         use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
         use dreamvm_code_server::{CodePath, CodeServer};
         use dreamvm_process::{ProcessTable, SpawnOpts};
@@ -52049,13 +52042,10 @@ mod tests {
         let init_args = InitArgs::new();
 
         let erlang_atom = erly_symbols::Atom::from_utf8(b"erlang").expect("atom from utf8: erlang");
-        {
-            let mut cs = code_server.lock().unwrap();
-            // Register as preloaded (counts as "module_loaded").
-            cs.register_preloaded(erlang_atom.clone());
-            // Flag as sticky.
-            cs.stick_module(erlang_atom.clone());
-        }
+        code_server
+            .lock()
+            .unwrap()
+            .register_preloaded(erlang_atom.clone());
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(std::sync::Arc::clone(&code_server));
@@ -52072,8 +52062,7 @@ mod tests {
         // OTP: `code:is_sticky(erlang)` => `true` (erlang is preloaded + sticky).
         assert!(
             matches!(term.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "true"),
-            "code:is_sticky(erlang) must be true when erlang is preloaded + flagged sticky \
-             (OTP: preloaded modules in the erts dir are sticky by default)"
+            "code:is_sticky(erlang) must be true after preloaded registration"
         );
     }
 
