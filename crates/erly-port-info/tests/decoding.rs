@@ -605,6 +605,27 @@ fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
+fn binary_reason() -> (Term, *const u8) {
+    let bytes = vec![1, 2, 3, 4];
+    let allocation = bytes.as_ptr();
+    (Term::Binary(bytes), allocation)
+}
+
+fn assert_binary_reason_moved(error: PortInfoError, call: &'static str, allocation: *const u8) {
+    let PortInfoError::BadRpc {
+        call: got_call,
+        reason,
+    } = error
+    else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(got_call, call);
+    let Term::Binary(bytes) = reason.as_ref() else {
+        panic!("expected binary reason");
+    };
+    assert_eq!(bytes.as_ptr(), allocation);
+}
+
 #[test]
 fn ports_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
@@ -619,6 +640,13 @@ fn ports_badrpc_nodedown_surfaces_bad_rpc() {
         ),
         "expected BadRpc, got {err:?}"
     );
+}
+
+#[test]
+fn ports_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_ports_reply(badrpc(reason), "erlang:ports").unwrap_err();
+    assert_binary_reason_moved(error, "erlang:ports", allocation);
 }
 
 #[test]
@@ -648,6 +676,13 @@ fn port_info_badrpc_nodedown_surfaces_bad_rpc() {
 }
 
 #[test]
+fn port_info_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_port_info_reply(badrpc(reason), "erlang:port_info/1").unwrap_err();
+    assert_binary_reason_moved(error, "erlang:port_info/1", allocation);
+}
+
+#[test]
 fn port_info_badrpc_exit_preserves_reason() {
     let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
     let err = parse_port_info_reply(badrpc(reason.clone()), "erlang:port_info/1").unwrap_err();
@@ -671,6 +706,14 @@ fn port_info_item_badrpc_nodedown_surfaces_bad_rpc() {
         ),
         "expected BadRpc, got {err:?}"
     );
+}
+
+#[test]
+fn port_info_item_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error =
+        parse_port_info_item_reply(badrpc(reason), &Item::Id, "erlang:port_info/2").unwrap_err();
+    assert_binary_reason_moved(error, "erlang:port_info/2", allocation);
 }
 
 #[test]

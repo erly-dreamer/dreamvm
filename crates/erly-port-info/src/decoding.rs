@@ -15,7 +15,7 @@ use erly_etf::{
     Term, expect_atom as etf_expect_atom, expect_bool as etf_expect_bool,
     expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
 };
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 use erly_symbols::{Atom, Pid, Port};
 
 use crate::error::{PortInfoError, describe_term};
@@ -37,10 +37,10 @@ use crate::types::{Locking, PortInfo, PortInfoItem};
 ///
 /// Reference: `erts/preloaded/src/erlang.erl:5085-5087`.
 pub fn parse_ports_reply(mut term: Term, call: &'static str) -> Result<Vec<Port>, PortInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PortInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elements = match &mut term {
@@ -97,10 +97,10 @@ pub fn parse_port_info_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Option<PortInfo>, PortInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PortInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -166,10 +166,10 @@ pub fn parse_port_info_item_reply(
     item: &Item,
     call: &'static str,
 ) -> Result<Option<PortInfoItem>, PortInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PortInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {

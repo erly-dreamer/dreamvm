@@ -61,7 +61,9 @@
 //! **Errors**: [`PortInfoError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error),
 //! `UnexpectedReply` (the reply did not match the expected shape), and
-//! `WrongValueType` for a value that did not match its key.
+//! `WrongValueType` for a value that did not match its key. `BadRpc`
+//! retains the peer's reason term verbatim without rebuilding its
+//! nested storage.
 //!
 //! ## Related crates
 //!

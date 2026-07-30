@@ -129,7 +129,8 @@ Decoded to `Option<PortInfoItem>`:
 
 `PortInfoError` covers the codec-side failure modes:
 - `BadRpc { call, reason }` -- `{badrpc, Reason}` remote-crash envelope
-  from `rpc:call/4`; preserves the full reason term.
+  from `rpc:call/4`; moves the full reason term into the error verbatim,
+  preserving its nested storage.
 - `UnexpectedReply { call, got }` -- wrong top-level shape (not a list,
   not `undefined`, etc.).
 - `MalformedPropertyList { call, got }` -- proplist entry is not a
