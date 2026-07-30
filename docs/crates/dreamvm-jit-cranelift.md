@@ -498,6 +498,11 @@ publishes and executes through distinct target, context, and dispatch-slot
 ownership, then releases its generation pins on drop.
 The real `trace_events:call_add/2` local-call artifact separately certifies
 nonrecursive multi-definition roots remain typed fallback. Generated-release
+receive coverage has a focused runtime counterpart: retained
+`trace_events:recv_one/0` remains `NoCatalogEntry`, preserves the bytecode
+budget before its zero-timeout receive returns `no_message`, and does not
+prevent the same artifact's retained `add/2` sibling from publishing and
+executing natively. Generated-release
 coverage separately certifies ordinary and recursive process call tracing keeps
 retained text inactive, and that an ordinary specialization miss replays through
 typed bytecode. Focused retained-runtime tests use the real `rec_mutual`

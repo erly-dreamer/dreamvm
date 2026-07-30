@@ -20747,6 +20747,112 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_mixed_catalog_rejects_receive_without_poisoning_native_sibling() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_accounting_fixture(&bif_table);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, fixture.registration);
+        hook.sync_epoch(&epoch);
+        let receive = fixture
+            .module
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "recv_one" && function.arity == 0)
+            .expect("trace_events contains recv_one/0");
+
+        let fallback = match hook.install_static_entry(
+            fixture.module.as_ref(),
+            Some(fixture.module.as_ref()),
+            &receive.name,
+            receive.arity,
+            &bif_table,
+            &epoch,
+        ) {
+            StaticEntryInstall::NonNative(reason @ StaticEntryFallback::NoCatalogEntry) => reason,
+            outcome => panic!("retained recv_one/0 must be typed fallback: {outcome:?}"),
+        };
+        hook.record_static_fallback(
+            fixture.module.as_ref(),
+            &receive.name,
+            receive.arity,
+            fallback,
+        );
+        assert!(hook.static_entries.borrow().is_empty());
+
+        let mut receive_regs = Vec::new();
+        let mut receive_fcalls = BUDGET;
+        assert!(matches!(
+            dreamvm_interp::LeafJitHook::try_call(
+                &hook,
+                fixture.module.as_ref(),
+                &receive.name,
+                receive.arity,
+                &mut receive_regs,
+                &bif_table,
+                &mut receive_fcalls,
+                false,
+                Some(&fixture.module),
+                &epoch,
+                None,
+            ),
+            LeafJitOutcome::InterpreterOnly
+        ));
+        assert!(receive_regs.is_empty());
+        assert_eq!(
+            receive_fcalls, BUDGET,
+            "receive fallback must leave bytecode's budget untouched"
+        );
+
+        let (receive_result, receive_reductions) = retained_bytecode_execution(
+            fixture.module.as_ref(),
+            &receive.name,
+            receive.arity,
+            &[],
+            &bif_table,
+            BUDGET,
+        );
+        assert_eq!(
+            receive_result,
+            Term::atom("no_message".parse().expect("atom"))
+        );
+        assert!(receive_reductions > 0);
+
+        assert_eq!(
+            hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+            "a rejected receive must not poison its retained sibling"
+        );
+        let mut add_regs = vec![Term::int(17), Term::int(25)];
+        let mut add_fcalls = BUDGET;
+        match dreamvm_interp::LeafJitHook::try_call(
+            &hook,
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &mut add_regs,
+            &bif_table,
+            &mut add_fcalls,
+            false,
+            Some(&fixture.module),
+            &epoch,
+            None,
+        ) {
+            LeafJitOutcome::Ran(Ok(result)) => assert_eq!(result, Term::int(42)),
+            _ => panic!("retained add/2 sibling must run natively"),
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_reductions(
         function_name: &str,
         arity: u32,
