@@ -506,9 +506,8 @@ impl PartialEq for SortedMap {
         if self.len() != other.len() {
             return false;
         }
-        flat_map_pair_refs(self.as_slice())
-            .into_iter()
-            .zip(flat_map_pair_refs(other.as_slice()))
+        self.iter()
+            .zip(other.iter())
             .all(|((left_key, left_value), (right_key, right_value))| {
                 compare_terms_iterative(left_key, right_key, true) == Ordering::Equal
                     && compare_terms_iterative(left_value, right_value, true) == Ordering::Equal
@@ -520,9 +519,8 @@ impl Eq for SortedMap {}
 
 impl Hash for SortedMap {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let pairs = flat_map_pair_refs(self.as_slice());
-        pairs.len().hash(state);
-        for (key, value) in pairs {
+        self.len().hash(state);
+        for (key, value) in self.iter() {
             hash_term_iterative(key, state);
             hash_term_iterative(value, state);
         }
@@ -2304,6 +2302,81 @@ impl Term {
     }
 }
 
+/// Borrowed map pairs in the order OTP uses for map comparison.
+///
+/// A flat map retains its physical order even when identity lifecycle changes
+/// make that order stale. Only its contiguous atom partition needs a separate
+/// logical order: OTP compares those keys by atom-table index rather than
+/// lexical atom order. The partition is bounded by the flat-map limit, so its
+/// slot permutation fits inline without allocating. HAMTs have no retained
+/// flat order and still require a sorted borrowed-pair vector.
+enum ComparisonMapPairs<'a> {
+    Flat {
+        pairs: &'a [(Term, Term)],
+        atom_start: usize,
+        atom_order: SmallVec<[u8; MAP_SMALL_MAP_LIMIT]>,
+    },
+    Hamt(Vec<(&'a Term, &'a Term)>),
+}
+
+impl<'a> ComparisonMapPairs<'a> {
+    fn flat(pairs: &'a [(Term, Term)]) -> Self {
+        debug_assert!(pairs.len() <= MAP_SMALL_MAP_LIMIT);
+
+        let atom_start = pairs.partition_point(|(key, _)| !matches!(key.view(), ReprView::Atom(_)));
+        let atom_end = atom_start
+            + pairs[atom_start..]
+                .partition_point(|(key, _)| matches!(key.view(), ReprView::Atom(_)));
+        let mut atom_order: SmallVec<[u8; MAP_SMALL_MAP_LIMIT]> =
+            (atom_start..atom_end).map(|index| index as u8).collect();
+        atom_order.sort_unstable_by_key(|index| {
+            let ReprView::Atom(atom) = pairs[usize::from(*index)].0.view() else {
+                unreachable!("atom partition contains non-atom")
+            };
+            atom.index()
+        });
+
+        Self::Flat {
+            pairs,
+            atom_start,
+            atom_order,
+        }
+    }
+
+    fn hamt(hamt: &'a imbl::HashMap<Term, Term>) -> Self {
+        let mut pairs = sorted_hamt_pair_refs(hamt);
+        reorder_atom_partition_by_index(&mut pairs);
+        Self::Hamt(pairs)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat { pairs, .. } => pairs.len(),
+            Self::Hamt(pairs) => pairs.len(),
+        }
+    }
+
+    fn pair(&self, index: usize) -> (&'a Term, &'a Term) {
+        match self {
+            Self::Flat {
+                pairs,
+                atom_start,
+                atom_order,
+            } => {
+                let physical_index =
+                    if index >= *atom_start && index < *atom_start + atom_order.len() {
+                        usize::from(atom_order[index - *atom_start])
+                    } else {
+                        index
+                    };
+                let (key, value) = &pairs[physical_index];
+                (key, value)
+            }
+            Self::Hamt(pairs) => pairs[index],
+        }
+    }
+}
+
 /// One suspended step in the non-recursive compound-term comparator.
 enum CompareTask<'a> {
     Terms(&'a Term, &'a Term, bool),
@@ -2314,8 +2387,8 @@ enum CompareTask<'a> {
         exact: bool,
     },
     MapPairs {
-        left: Vec<(&'a Term, &'a Term)>,
-        right: Vec<(&'a Term, &'a Term)>,
+        left: ComparisonMapPairs<'a>,
+        right: ComparisonMapPairs<'a>,
         index: usize,
         values: bool,
         exact: bool,
@@ -2476,8 +2549,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             let size_cmp = a.len().cmp(&b.len());
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
-                                    flat_map_pair_refs(a.as_slice()),
-                                    flat_map_pair_refs(b.as_slice()),
+                                    ComparisonMapPairs::flat(a.as_slice()),
+                                    ComparisonMapPairs::flat(b.as_slice()),
                                     exact,
                                     &mut pending,
                                 );
@@ -2488,8 +2561,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             let size_cmp = a.len().cmp(&b.len());
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
-                                    sorted_hamt_pair_refs(a),
-                                    sorted_hamt_pair_refs(b),
+                                    ComparisonMapPairs::hamt(a),
+                                    ComparisonMapPairs::hamt(b),
                                     exact,
                                     &mut pending,
                                 );
@@ -2500,8 +2573,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             let size_cmp = a.len().cmp(&b.len());
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
-                                    flat_map_pair_refs(a.as_slice()),
-                                    sorted_hamt_pair_refs(b),
+                                    ComparisonMapPairs::flat(a.as_slice()),
+                                    ComparisonMapPairs::hamt(b),
                                     exact,
                                     &mut pending,
                                 );
@@ -2512,8 +2585,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             let size_cmp = a.len().cmp(&b.len());
                             if size_cmp == Ordering::Equal {
                                 schedule_map_comparison(
-                                    sorted_hamt_pair_refs(a),
-                                    flat_map_pair_refs(b.as_slice()),
+                                    ComparisonMapPairs::hamt(a),
+                                    ComparisonMapPairs::flat(b.as_slice()),
                                     exact,
                                     &mut pending,
                                 );
@@ -2645,8 +2718,8 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                     }
                     Ordering::Equal
                 } else {
-                    let (a_key, a_value) = left[index];
-                    let (b_key, b_value) = right[index];
+                    let (a_key, a_value) = left.pair(index);
+                    let (b_key, b_value) = right.pair(index);
                     if values {
                         pending.push(CompareTask::MapPairs {
                             left,
@@ -2737,14 +2810,12 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
 }
 
 fn schedule_map_comparison<'a>(
-    mut left: Vec<(&'a Term, &'a Term)>,
-    mut right: Vec<(&'a Term, &'a Term)>,
+    left: ComparisonMapPairs<'a>,
+    right: ComparisonMapPairs<'a>,
     exact: bool,
     pending: &mut SmallVec<[CompareTask<'a>; 8]>,
 ) {
     debug_assert_eq!(left.len(), right.len());
-    reorder_atom_partition_by_index(&mut left);
-    reorder_atom_partition_by_index(&mut right);
     pending.push(CompareTask::MapPairs {
         left,
         right,
@@ -5315,9 +5386,8 @@ impl Hash for Term {
             }
             ReprView::Map(sm) => {
                 7u8.hash(state);
-                let pairs = flat_map_pair_refs(sm.as_slice());
-                pairs.len().hash(state);
-                for (key, value) in pairs {
+                sm.len().hash(state);
+                for (key, value) in sm.iter() {
                     hash_term_iterative(key, state);
                     hash_term_iterative(value, state);
                 }
@@ -5419,6 +5489,7 @@ impl Hash for Term {
 enum HashTask<'a> {
     Term(&'a Term),
     Elements(&'a [Term], usize),
+    FlatMapPairs(&'a [(Term, Term)], usize),
     MapPairs(Vec<(&'a Term, &'a Term)>, usize),
     RecordFields(&'a [(AtomIndex, Term)], usize),
 }
@@ -5489,9 +5560,8 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 }
                 ReprView::Map(map) => {
                     7u8.hash(state);
-                    let pairs = flat_map_pair_refs(map.as_slice());
-                    pairs.len().hash(state);
-                    pending.push(HashTask::MapPairs(pairs, 0));
+                    map.len().hash(state);
+                    pending.push(HashTask::FlatMapPairs(map.as_slice(), 0));
                 }
                 ReprView::HamtMap(map) => {
                     7u8.hash(state);
@@ -5527,6 +5597,14 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                 if index < elements.len() {
                     pending.push(HashTask::Elements(elements, index + 1));
                     pending.push(HashTask::Term(&elements[index]));
+                }
+            }
+            HashTask::FlatMapPairs(pairs, index) => {
+                if index < pairs.len() {
+                    let (key, value) = &pairs[index];
+                    pending.push(HashTask::FlatMapPairs(pairs, index + 1));
+                    pending.push(HashTask::Term(value));
+                    pending.push(HashTask::Term(key));
                 }
             }
             HashTask::MapPairs(pairs, index) => {
@@ -6292,16 +6370,6 @@ fn compare_ports(a: &Port, b: &Port) -> Ordering {
 /// comparison without needing OTP's internal/external representation split.
 fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
     a.cmp(b)
-}
-
-/// Borrow a flat map in its retained physical slot order.
-///
-/// Distribution activation can change where an internal pid/port/ref sorts
-/// relative to external identities while OTP preserves the retained flat
-/// map's physical enumeration. Equality, ordering, and hashing consume that
-/// same stale order, matching OTP's flat-map comparison path.
-fn flat_map_pair_refs(pairs: &[(Term, Term)]) -> Vec<(&Term, &Term)> {
-    pairs.iter().map(|(key, value)| (key, value)).collect()
 }
 
 /// Borrow and exact-sort a HAMT map without cloning its term graphs.

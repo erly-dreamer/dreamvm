@@ -94,7 +94,10 @@ Small maps use `SortedMap`, a flat vector in strict BEAM key order.
 `SortedMap::new` stable-sorts unsorted pairs and deduplicates them in place,
 retaining the input vector's backing allocation. A later duplicate value wins,
 matching `maps:from_list/1`, while the first equal key occupies the retained
-slot. Maps above the 32-entry flat-map limit use the HAMT representation.
+slot. Equality and hashing traverse that storage directly. Comparison borrows
+the same storage and keeps its bounded atom-index permutation inline, so these
+operations do not allocate temporary pair vectors. Maps above the 32-entry
+flat-map limit use the HAMT representation.
 
 The private tagged kernel is the crate's canonical representation. Its pointer
 tagging, provenance recovery, allocation, cloning, and destruction operations
