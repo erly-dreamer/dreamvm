@@ -19,7 +19,7 @@ use std::time::Duration;
 use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
 use erly_erldist_blocking::ConnectOptions;
 use erly_etf::Term;
-use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use erly_otp_harness::mock::{MockAdapter, MockError, atom_term, mock_peer_info, mock_rpc};
 use erly_symbols::NodeName;
 
 use erly_cluster_blocking::{ClusterClient, ClusterClientError};
@@ -189,29 +189,29 @@ fn sequential_calls_send_envelopes_in_order() {
 
 /// `MockAdapter::failing()` surfaces as `ClusterClientError::Adapter`.
 ///
-/// `SessionError::Adapter(e)` is promoted to the top-level `Adapter(Box<dyn
-/// Error>)` variant by `map_session_error`, so the adapter error is erased
-/// into a `Box` -- not nested inside `Cluster(SessionError::Adapter(...))`.
-/// This lets the generic `ClusterClient<A>` work with any adapter error type.
+/// `SessionError::Adapter(e)` is promoted to the top-level `Adapter` variant
+/// with its call label and boxed typed source.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.probe().unwrap_err();
-    assert!(
-        matches!(err, ClusterClientError::Adapter(_)),
-        "expected top-level Adapter(_), got {err:?}"
-    );
+    let ClusterClientError::Adapter { call, source } = err else {
+        panic!("expected top-level Adapter, got {err:?}");
+    };
+    assert_eq!(call, "probe");
+    assert!(source.downcast_ref::<MockError>().is_some());
 }
 
-/// `process_list` send failure also surfaces as `Adapter(_)`.
+/// `process_list` preserves its own call label on adapter failure.
 #[test]
 fn process_list_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.process_list().unwrap_err();
-    assert!(
-        matches!(err, ClusterClientError::Adapter(_)),
-        "expected top-level Adapter(_), got {err:?}"
-    );
+    let ClusterClientError::Adapter { call, source } = err else {
+        panic!("expected top-level Adapter, got {err:?}");
+    };
+    assert_eq!(call, "process_list");
+    assert!(source.downcast_ref::<MockError>().is_some());
 }
 
 /// `MockAdapter::dropping_after_send` surfaces as `ClusterClientError::NodeDown`.

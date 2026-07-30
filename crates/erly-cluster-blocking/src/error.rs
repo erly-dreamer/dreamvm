@@ -37,13 +37,18 @@ pub enum ClusterClientError {
     #[error("cluster session error: {0}")]
     Cluster(SessionError<DistBlockingError>),
 
-    /// The transport adapter returned an error.
+    /// The transport adapter returned an error while executing `call`.
     ///
     /// Adapter errors from session verbs are type-erased to
     /// `Box<dyn Error>` so the generic `ClusterClient<A>` works with any
     /// adapter implementation.
-    #[error("adapter error: {0}")]
-    Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
+    #[error("adapter error during {call}: {source}")]
+    Adapter {
+        /// Name of the `ClusterClient` method that encountered the error.
+        call: &'static str,
+        /// Typed adapter error.
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
 
     /// The per-call timeout elapsed before a reply arrived.
     ///
@@ -86,7 +91,7 @@ pub enum ClusterClientError {
 /// Variant mapping:
 /// - `Timeout`        -> [`RpcTimeout`](ClusterClientError::RpcTimeout) `{ call }`
 /// - `NodeDown`       -> [`NodeDown`](ClusterClientError::NodeDown) `{ call, reason }`
-/// - `Adapter(e)`     -> [`Adapter`](ClusterClientError::Adapter) (type-erased)
+/// - `Adapter(e)`     -> [`Adapter`](ClusterClientError::Adapter) `{ call, source }`
 /// - `Cluster(e)`     -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::Cluster(e))`
 /// - `BadReply { r }` -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::BadReply { reason: r })`
 /// - `BadRpc(term)`   -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::BadRpc(term))`
@@ -101,7 +106,10 @@ where
     match err {
         SessionError::Timeout => ClusterClientError::RpcTimeout { call },
         SessionError::NodeDown { reason } => ClusterClientError::NodeDown { call, reason },
-        SessionError::Adapter(e) => ClusterClientError::Adapter(Box::new(e)),
+        SessionError::Adapter(e) => ClusterClientError::Adapter {
+            call,
+            source: Box::new(e),
+        },
         SessionError::Cluster(e) => ClusterClientError::Cluster(SessionError::Cluster(e)),
         SessionError::BadReply { reason } => {
             ClusterClientError::Cluster(SessionError::BadReply { reason })

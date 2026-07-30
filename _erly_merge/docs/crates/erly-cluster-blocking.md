@@ -170,7 +170,10 @@ cannot validate `peer_info` independently.
 pub enum ClusterClientError {
     Connect(erly_erldist_blocking::DistBlockingError),
     Cluster(SessionError<erly_erldist_blocking::DistBlockingError>),
-    Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
+    Adapter {
+        call: &'static str,
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
     ZeroCreation(erly_rpc::ZeroCreation),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str, reason: Option<NodeDownReason> },
@@ -181,7 +184,8 @@ pub enum ClusterClientError {
 through `Cluster(SessionError::BadRpc/BadReply)` unchanged. The
 explicit `Adapter` arm exists for parity with other `-blocking` crates
 even though `Session` already wraps adapter errors via
-`SessionError::Adapter`. `ZeroCreation` is returned by `connect` when
+`SessionError::Adapter`; it retains both the originating method name and
+the typed source. `ZeroCreation` is returned by `connect` when
 the caller-supplied `HandshakeIdentity` has `creation == 0`; the check
 runs before the network attempt so no live peer is required to trigger
 it. `NodeDown` carries the OTP-`nodedown_reason`-faithful coarse cause
