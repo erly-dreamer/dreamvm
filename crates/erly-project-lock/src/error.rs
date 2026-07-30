@@ -45,10 +45,34 @@ pub enum LockfileError {
         detail: String,
     },
 
-    /// ETF / source-text parse failed at the byte boundary.
-    #[error("parse error: {detail}")]
-    Parse {
-        /// Human-readable parse diagnostic from the underlying parser.
-        detail: String,
+    /// rebar.lock: the Erlang term-file (ETF) parse failed at the byte
+    /// boundary. The typed [`erly_erl_term::ParseError`] is preserved so
+    /// callers can inspect the source position (`line`, `col`) and failure
+    /// kind without string-parsing a message.
+    #[error("rebar.lock parse error: {source}")]
+    RebarParse {
+        /// The structured ETF parse error, including source position and kind.
+        #[source]
+        source: erly_erl_term::ParseError,
+    },
+
+    /// mix.lock: the bytes are not valid UTF-8. The typed
+    /// [`std::str::Utf8Error`] is preserved so callers can locate the
+    /// offending byte offset.
+    #[error("mix.lock is not valid UTF-8: {source}")]
+    MixUtf8 {
+        /// The underlying UTF-8 decode failure.
+        #[source]
+        source: std::str::Utf8Error,
+    },
+
+    /// mix.lock: tree-sitter reported syntax errors in the Elixir map
+    /// literal. Carries the first [`erly_source::ParseError`] (byte span
+    /// plus message) so callers can locate the offending bytes.
+    #[error("mix.lock syntax error: {source}")]
+    MixSyntax {
+        /// The first tree-sitter syntax error recovered from the source.
+        #[source]
+        source: erly_source::ParseError,
     },
 }

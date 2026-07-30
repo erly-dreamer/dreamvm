@@ -38,9 +38,7 @@ use crate::types::{LockedPackage, Lockfile, PackageSource};
 /// empty-list variant that rebar3 writes when there are no dependencies.
 pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
     // rebar.lock is consumed by file:consult/1 -- parse as a sequence of terms.
-    let terms = parse_terms(bytes).map_err(|e| LockfileError::Parse {
-        detail: e.to_string(),
-    })?;
+    let terms = parse_terms(bytes).map_err(|source| LockfileError::RebarParse { source })?;
 
     if terms.is_empty() {
         // Completely empty file -- treat as empty lockfile with no version.

@@ -257,11 +257,19 @@ fn error_not_lockfile_tuple_on_atom() {
 }
 
 #[test]
-fn error_parse_on_invalid_erlang() {
+fn error_rebar_parse_on_invalid_erlang() {
     let err = parse_rebar_lock(b"{{{{not valid erlang").expect_err("should error");
     assert!(
-        matches!(err, LockfileError::Parse { .. }),
-        "expected Parse, got {err:?}"
+        matches!(err, LockfileError::RebarParse { .. }),
+        "expected RebarParse, got {err:?}"
+    );
+    // The typed source chain must survive: callers downcast through
+    // Error::source() to erly_erl_term::ParseError, not a String.
+    let src =
+        std::error::Error::source(&err).and_then(|s| s.downcast_ref::<erly_erl_term::ParseError>());
+    assert!(
+        src.is_some(),
+        "RebarParse source must downcast to erly_erl_term::ParseError"
     );
 }
 

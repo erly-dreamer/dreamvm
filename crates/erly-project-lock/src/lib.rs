@@ -115,7 +115,7 @@ pub use types::{LockedPackage, Lockfile, PackageSource};
 ///
 /// # Errors
 ///
-/// Returns [`LockfileError::Parse`] when the bytes are not a valid
+/// Returns [`LockfileError::RebarParse`] when the bytes are not a valid
 /// Erlang term sequence, [`LockfileError::NotLockfileTuple`] when the
 /// top-level term is neither a 2-tuple nor a list, and
 /// [`LockfileError::BadDepEntry`] when a dep entry is malformed.
@@ -142,10 +142,11 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 ///
 /// # Errors
 ///
-/// Returns [`LockfileError::Parse`] when the bytes are not valid UTF-8
-/// or are not valid Elixir syntax, [`LockfileError::NotMixMap`] when
-/// the top-level expression is not a map literal, and
-/// [`LockfileError::BadMixEntry`] when an entry tuple is malformed.
+/// Returns [`LockfileError::MixUtf8`] when the bytes are not valid UTF-8,
+/// [`LockfileError::MixSyntax`] when the input is not valid Elixir
+/// syntax, [`LockfileError::NotMixMap`] when the top-level expression is
+/// not a map literal, and [`LockfileError::BadMixEntry`] when an entry
+/// tuple is malformed.
 pub fn parse_mix_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
     mix::parse_mix_lock(bytes)
 }

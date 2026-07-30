@@ -164,12 +164,25 @@ pub enum LockfileError {
     /// tuple shape.
     BadMixEntry { name: String, detail: String },
 
-    /// ETF / source-text parse failed at the byte boundary.
-    Parse { detail: String },
+    /// rebar.lock: the Erlang term-file (ETF) parse failed at
+    /// the byte boundary. Typed source preserved end-to-end.
+    RebarParse { source: erly_erl_term::ParseError },
+
+    /// mix.lock: the bytes are not valid UTF-8. Typed source
+    /// preserved end-to-end.
+    MixUtf8 { source: std::str::Utf8Error },
+
+    /// mix.lock: tree-sitter reported syntax errors in the
+    /// Elixir map literal. First recovered error carried as a
+    /// typed source.
+    MixSyntax { source: erly_source::ParseError },
 }
 ```
 
-`TermDescription` is re-exported from `erly-etf`.
+`TermDescription` is re-exported from `erly-etf`. The three parse-failure
+variants carry typed `#[source]` fields rather than a flattened `String`,
+matching the closed-adapter per-variant typed-source pattern used by
+`erly-appup`, `erly-relup`, `erly-release`, and `erly-app-resource`.
 
 ### Behavioural guarantees
 
@@ -311,7 +324,7 @@ never panics).
 
 - **`tests/rebar_lock.rs`** (15 tests): per-shape decode tests
   with hand-constructed source bytes; per-error-variant tests.
-- **`tests/mix_lock.rs`** (17 tests): per-shape decode tests
+- **`tests/mix_lock.rs`** (18 tests): per-shape decode tests
   with hand-constructed source bytes; per-error-variant tests.
 - **`tests/realfixture.rs`** (5 tests): committed lock
   files, parsed and asserted per the DoD.

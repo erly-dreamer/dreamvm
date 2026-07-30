@@ -63,19 +63,13 @@ struct MixEntry {
 ///
 /// Returns `Ok(Lockfile { packages: vec![], .. })` for an empty `%{}`.
 pub fn parse_mix_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
-    let source = std::str::from_utf8(bytes).map_err(|e| LockfileError::Parse {
-        detail: format!("mix.lock is not valid UTF-8: {e}"),
-    })?;
+    let source = std::str::from_utf8(bytes).map_err(|source| LockfileError::MixUtf8 { source })?;
 
     let parsed = parse(Language::Elixir, source);
 
     if !parsed.errors.is_empty() {
-        let e = &parsed.errors[0];
-        return Err(LockfileError::Parse {
-            detail: format!(
-                "syntax error in mix.lock at bytes {}..{}: {}",
-                e.span.start, e.span.end, e.message
-            ),
+        return Err(LockfileError::MixSyntax {
+            source: parsed.errors[0].clone(),
         });
     }
 

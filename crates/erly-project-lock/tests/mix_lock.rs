@@ -187,12 +187,36 @@ fn error_not_mix_map_on_plain_string() {
 }
 
 #[test]
-fn error_parse_on_invalid_utf8() {
+fn error_mix_utf8_on_invalid_utf8() {
     // Invalid UTF-8 bytes.
     let err = parse_mix_lock(b"\xff\xfe").expect_err("should error");
     assert!(
-        matches!(err, LockfileError::Parse { .. }),
-        "expected Parse, got {err:?}"
+        matches!(err, LockfileError::MixUtf8 { .. }),
+        "expected MixUtf8, got {err:?}"
+    );
+    // The typed Utf8Error must survive for callers to downcast.
+    let src = std::error::Error::source(&err).and_then(|s| s.downcast_ref::<std::str::Utf8Error>());
+    assert!(
+        src.is_some(),
+        "MixUtf8 source must downcast to std::str::Utf8Error"
+    );
+}
+
+#[test]
+fn error_mix_syntax_on_garbage_input() {
+    // A map literal with an incomplete entry: tree-sitter flags a syntax
+    // error (missing value after `=>`).
+    let err = parse_mix_lock(b"%{ \"a\" => }").expect_err("should error");
+    assert!(
+        matches!(err, LockfileError::MixSyntax { .. }),
+        "expected MixSyntax, got {err:?}"
+    );
+    // The typed erly_source::ParseError must survive for callers to downcast.
+    let src =
+        std::error::Error::source(&err).and_then(|s| s.downcast_ref::<erly_source::ParseError>());
+    assert!(
+        src.is_some(),
+        "MixSyntax source must downcast to erly_source::ParseError"
     );
 }
 
@@ -291,7 +315,7 @@ fn mixed_arrow_and_colon_syntax_in_same_file() {
             assert!(names.contains(&"decimal"), "decimal must be present");
             assert!(names.contains(&"telemetry"), "telemetry must be present");
         }
-        Err(LockfileError::Parse { .. }) => {
+        Err(LockfileError::MixSyntax { .. }) => {
             // tree-sitter rejected the mixed syntax -- not a parser bug on our side.
         }
         Err(e) => panic!("unexpected error: {e:?}"),
