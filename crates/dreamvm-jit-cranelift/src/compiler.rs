@@ -20455,12 +20455,10 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
-    fn resume_retained_unwind(
+    fn reconstruct_retained_unwind(
         process: &mut dreamvm_interp::Process,
         frames: Vec<dreamvm_interp::UnwoundFrame>,
-        module: &DreamModule,
-        bif_table: &BifTable,
-    ) -> Result<Term, dreamvm_interp::InterpError> {
+    ) {
         let frame_count = frames.len();
         for (index, activation) in frames.into_iter().rev().enumerate() {
             let y_len = activation.y_frame.len();
@@ -20487,9 +20485,45 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn resume_retained_unwind(
+        process: &mut dreamvm_interp::Process,
+        frames: Vec<dreamvm_interp::UnwoundFrame>,
+        module: &DreamModule,
+        bif_table: &BifTable,
+    ) -> Result<Term, dreamvm_interp::InterpError> {
+        reconstruct_retained_unwind(process, frames);
         dreamvm_interp::Dispatcher::new(process, module, bif_table, None)
             .with_preemptible(true)
             .run()
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn run_bytecode_slots(
+        process: &mut dreamvm_interp::Process,
+        module: &DreamModule,
+        bif_table: &BifTable,
+        slot_budget: i32,
+        mut reductions: i32,
+    ) -> (Result<Term, dreamvm_interp::InterpError>, i32, usize) {
+        let mut yields = 0;
+        loop {
+            let before = process.fcalls;
+            let outcome = dreamvm_interp::Dispatcher::new(process, module, bif_table, None)
+                .with_preemptible(true)
+                .run();
+            reductions += before - process.fcalls;
+            match outcome {
+                Err(dreamvm_interp::InterpError::Yielded { resume_ip }) => {
+                    yields += 1;
+                    process.ip = resume_ip;
+                    process.fcalls = slot_budget;
+                }
+                outcome => return (outcome, reductions, yields),
+            }
+        }
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -21443,6 +21477,139 @@ mod tests {
             &[Term::int(24)],
             NativeFunctionRole::FusedEntry,
         );
+        let held = Term::tuple(vec![Term::int(11), Term::int(31)]);
+        assert_retained_recursive_reductions(
+            "hev",
+            2,
+            &[Term::int(24), held],
+            NativeFunctionRole::FusedEntry,
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn assert_retained_recursive_budget_unwind(function_name: &str, args: &[Term]) {
+        const SLOT_BUDGET: i32 = 7;
+
+        let bif_table = Arc::new(BifTable::new());
+        let arity = args.len() as u32;
+        let fixture = retained_recursive_accounting_fixture(&bif_table, function_name, arity);
+        assert_eq!(fixture.role, NativeFunctionRole::FusedEntry);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, fixture.registration);
+        hook.sync_epoch(&epoch);
+        assert_eq!(
+            hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+        assert!(
+            hook.static_entries.borrow().len() > 1,
+            "{function_name}/{arity} must publish its complete retained SCC"
+        );
+        assert!(hook.cache.borrow().compiled.is_empty());
+
+        let node = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("node atom");
+        let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
+        let mut retained_process = dreamvm_interp::Process::new(pid.clone());
+        retained_process.set_args(args);
+        retained_process.fcalls = SLOT_BUDGET;
+        let outcome = dreamvm_interp::LeafJitHook::try_call(
+            &hook,
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &mut retained_process.x_regs,
+            &bif_table,
+            &mut retained_process.fcalls,
+            true,
+            Some(&fixture.module),
+            &epoch,
+            None,
+        );
+        let LeafJitOutcome::Unwound { frames } = outcome else {
+            panic!(
+                "retained {function_name}/{arity} must preserve bytecode \
+                 continuations at its scheduler budget"
+            );
+        };
+        assert!(
+            !frames.is_empty(),
+            "the retained budget unwind must preserve live recursive activations"
+        );
+        let retained_prefix_reductions = SLOT_BUDGET - retained_process.fcalls;
+        assert!(
+            retained_prefix_reductions >= SLOT_BUDGET,
+            "the retained prefix must exhaust the scheduler budget"
+        );
+        reconstruct_retained_unwind(&mut retained_process, frames);
+        let mut retained_boundary_yields = 0;
+        if retained_process.fcalls <= 0 {
+            retained_boundary_yields = 1;
+            retained_process.fcalls = SLOT_BUDGET;
+        }
+        let (retained_outcome, retained_reductions, retained_resumed_yields) = run_bytecode_slots(
+            &mut retained_process,
+            fixture.module.as_ref(),
+            &bif_table,
+            SLOT_BUDGET,
+            retained_prefix_reductions,
+        );
+        let retained_yields = retained_boundary_yields + retained_resumed_yields;
+
+        let mut bytecode_process = dreamvm_interp::Process::new(pid);
+        bytecode_process.set_args(args);
+        bytecode_process.ip = fixture
+            .module
+            .resolve_function(&fixture.function, fixture.arity)
+            .expect("fixture entry resolves");
+        bytecode_process.fcalls = SLOT_BUDGET;
+        let (bytecode_outcome, bytecode_reductions, bytecode_yields) = run_bytecode_slots(
+            &mut bytecode_process,
+            fixture.module.as_ref(),
+            &bif_table,
+            SLOT_BUDGET,
+            0,
+        );
+
+        assert_retained_outcome_matches(
+            retained_outcome,
+            &bytecode_outcome,
+            &format!(
+                "retained {function_name}/{arity} budget unwind must preserve \
+                 the typed bytecode result"
+            ),
+        );
+        assert!(
+            retained_reductions.abs_diff(bytecode_reductions) <= 1,
+            "retained {function_name}/{arity} must stay within the documented \
+             fused-unwind boundary approximation: retained={retained_reductions}, \
+             bytecode={bytecode_reductions}"
+        );
+        assert!(
+            retained_yields.abs_diff(bytecode_yields) <= 1,
+            "retained {function_name}/{arity} must stay within one scheduler \
+             boundary: retained={retained_yields}, bytecode={bytecode_yields}"
+        );
+        assert!(
+            retained_yields > 0 && bytecode_yields > 0,
+            "both executions must cross at least one scheduler slot"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_budget_unwind_preserves_scheduler_contract() {
+        assert_retained_recursive_budget_unwind("ta", &[Term::int(24)]);
+        let held = Term::tuple(vec![Term::int(11), Term::int(31)]);
+        assert_retained_recursive_budget_unwind("hev", &[Term::int(24), held]);
     }
 
     #[cfg(feature = "unsafe-jit")]

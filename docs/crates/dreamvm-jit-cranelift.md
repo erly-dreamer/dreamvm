@@ -572,15 +572,20 @@ does not double-charge. A retained specialization miss likewise restores the
 original arguments and leaves the live process budget unchanged before typed
 bytecode replay, making that replay the sole owner of the executed-path charge.
 Focused recursive retained coverage maps the real finalized wrappers for
-`rec_mutual:mf/1` and `rec_mutual:ta/1` into their exact emitted catalog
-descriptors. Both rebuilt fused context graphs complete natively with the same
-result and reduction delta as typed bytecode fallback. BIF-incompatible
-admission leaves the recursive budget untouched before that fallback. A real
-`deopt_ev/2` retained group also descends through native mutual calls before an
-overflow miss. The charged native prefix plus reconstructed bytecode
-continuations consume the same reductions as the complete all-bytecode path.
-The equivalent retained `rev/2` path preserves that exact accounting while
-also reproducing the complete bytecode `badarith` exception and stack data.
+`rec_mutual:mf/1`, `rec_mutual:ta/1`, and heap-in-Y `rec_mutual:hev/2` into
+their exact emitted catalog descriptors. Each rebuilt fused context graph
+completes natively with the same result and reduction delta as typed bytecode
+fallback. BIF-incompatible admission leaves the recursive budget untouched
+before that fallback. Low-budget retained `ta/1` and `hev/2` executions also
+exhaust a scheduler slot, reconstruct every live continuation, and preserve
+the typed result while remaining preemptible across repeated refills. Their
+total charge and refill cadence stay within the documented single-boundary
+recursive-burst approximation. A real `deopt_ev/2` retained group also
+descends through native mutual calls before an overflow miss. The charged
+native prefix plus reconstructed bytecode continuations consume the same
+reductions as the complete all-bytecode path. The equivalent retained `rev/2`
+path preserves that exact accounting while also reproducing the complete
+bytecode `badarith` exception and stack data.
 
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
 estimate. The bounded `mf/1` and `ta/1` completion paths above are exact. Deeper
