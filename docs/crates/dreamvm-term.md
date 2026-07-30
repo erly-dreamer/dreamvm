@@ -309,6 +309,13 @@ the rare slab registration and final reclamation paths serialize publication
 of a new snapshot. A reader holding an older snapshot also retains that slab's
 storage, preserving the allocating-thread-dies-first lifetime guarantee.
 
+Detached tuple updates preserve value semantics without re-detaching the
+complete stored graph. A unique outer tuple is updated in place. Under the
+arena representation, a shared outer root copies only its tuple slots into a
+new atomic box; immutable nested detached terms retain their existing storage.
+Allocation regressions pin zero allocations for a unique immediate-field
+update and one new outer box for a shared-root update.
+
 ## Checked boundaries
 
 The interpreter often validates operands before calling this crate, but the

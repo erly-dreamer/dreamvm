@@ -13,7 +13,7 @@
 //! Without `unsafe-arena`, detaching has the same observable value semantics as
 //! cloning because terms already use independently owned cells.
 
-use crate::arena::Arena;
+use crate::arena::{Arena, OffHeapScope};
 use crate::term::Term;
 
 /// A [`Term`] detached from every process-owned collectable region.
@@ -91,6 +91,9 @@ impl OffHeapTerm {
     /// or process-local boxed payload.
     #[inline]
     pub fn detach(t: &Term) -> OffHeapTerm {
+        if !crate::tagged::is_heap_word(t.raw_word()) {
+            return OffHeapTerm(Term::from_raw_word(t.raw_word()));
+        }
         let off = t.copy_into(&mut Arena::off_heap());
         off.debug_assert_off_heap("OffHeapTerm::detach");
         OffHeapTerm(off)
@@ -110,25 +113,20 @@ impl OffHeapTerm {
         self.0
     }
 
-    /// Replace tuple element `pos` (1-based) with `val`, detaching both the
-    /// tuple and the replacement first. The fresh root preserves value
-    /// semantics when another [`OffHeapTerm`] clone shares the old root.
+    /// Replace tuple element `pos` (1-based) with `val`, detaching the
+    /// replacement first.
+    ///
+    /// A uniquely owned tuple is updated in place. When another
+    /// [`OffHeapTerm`] shares the outer tuple under `unsafe-arena`, this copies
+    /// only the tuple slots into a fresh atomic root. Nested detached values
+    /// remain immutable and may be shared.
     ///
     /// This is the only mutation used by ETS `update_element` and
     /// `update_counter`. Invalid term types and positions are reported without
     /// changing the stored value.
     #[inline]
     pub fn set_tuple_element(&mut self, pos: usize, val: &Term) -> Result<(), TupleElementError> {
-        // Under `unsafe-arena`, cloning an off-heap boxed term shares its
-        // atomic `Arc<Boxed>` root. An `&mut OffHeapTerm` is therefore not by
-        // itself proof that the pointed-to tuple is unique. Re-detaching makes
-        // a fresh root before `view_mut` creates a mutable payload reference.
-        let mut root = Self::detach(&self.0).into_term();
-        let replacement = Self::detach(val).into_term();
-        // `root` came from a fresh detach and has one atomic root owner. Use the
-        // crate-private projection directly so public `Term::view_mut`'s COW
-        // step does not turn this off-heap value back into process-local storage.
-        let crate::repr_view::ReprViewMut::Tuple(elems) = crate::tagged::view_mut(&mut root) else {
+        let crate::repr_view::ReprView::Tuple(elems) = self.0.view() else {
             return Err(TupleElementError::NotTuple);
         };
         let arity = elems.len();
@@ -138,8 +136,27 @@ impl OffHeapTerm {
                 arity,
             });
         };
-        elems[index] = replacement;
-        self.0 = root;
+
+        let replacement = Self::detach(val).into_term();
+        if crate::tagged::boxed_strong_count(self.0.raw_word()) == 1 {
+            let crate::repr_view::ReprViewMut::Tuple(elems) = crate::tagged::view_mut(&mut self.0)
+            else {
+                unreachable!("tuple validation and mutable projection disagree");
+            };
+            elems[index] = replacement;
+            return Ok(());
+        }
+
+        // Only the arena representation can reach this branch. Its clone is a
+        // shallow atomic-owner bump, so copying the tuple slots is O(arity)
+        // rather than a traversal of every nested term.
+        let crate::repr_view::ReprView::Tuple(elems) = self.0.view() else {
+            unreachable!("tuple validation and shared projection disagree");
+        };
+        let mut copied: crate::tagged::TupleElems = elems.iter().cloned().collect();
+        copied[index] = replacement;
+        let _off_heap = OffHeapScope::enter();
+        self.0 = crate::tagged::tuple_from_elems(copied);
         Ok(())
     }
 }

@@ -565,6 +565,16 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
     (addr as u64) | TAG_BOXED
 }
 
+/// Build a tuple from its internal element store without converting through a
+/// temporary `Vec`.
+///
+/// Callers that need an atomically owned off-heap box enter
+/// [`crate::OffHeapScope`] before calling this helper.
+#[inline]
+pub(crate) fn tuple_from_elems(elems: TupleElems) -> Term {
+    Term::from_raw_word(boxed_alloc(Boxed::Tuple(elems)))
+}
+
 /// Allocate a cons cell, expose its provenance, and return the tagged word.
 /// See [`boxed_alloc`] for the provenance discipline.
 ///
