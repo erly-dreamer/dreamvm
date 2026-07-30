@@ -112,7 +112,7 @@ Identity types and their construction / conversion helpers:
   queried with a canonical node atom's `&str` without parsing or
   allocating another `NodeName`.
   `NodeNameError` variants: `BadAtCount`, `EmptyName`, `EmptyHost`,
-  `Whitespace`.
+  `Whitespace`, `TooLong`.
 - **`FunctionRef`** -- an `M:F/A` triple naming an
   Erlang/Elixir/Gleam function. Fields private; construct via
   `FunctionRef::new(module: ModuleRef, name: Atom, arity: u8)`.
@@ -463,9 +463,10 @@ implemented or classified as out-of-domain above.
   - `tests/serde_roundtrip.rs` (10 tests): `Atom`, `NodeName`,
     `Pid`, `Port`, `Ref`, `MonitorTarget`, `Mfa` serde feature
     round-trips (requires `features = ["serde"]`).
-- **Inline tests in source files** (46 tests total):
-  `src/atom_quoting.rs` (19), `src/function_ref.rs` (10),
-  `src/mfa.rs` (9), `src/type_ref.rs` (7), `src/node_name.rs` (1).
+- **Inline tests in source files** (83 tests total):
+  `src/atom_quoting.rs` (30), `src/function_ref.rs` (11),
+  `src/mfa.rs` (18), `src/type_ref.rs` (8), `src/node_name.rs` (4),
+  `src/atom.rs` (2), `src/pid.rs` (5), `src/port.rs` (5).
 - **Fuzz targets.** Not in v0.1. Atom construction is finite
   (length-capped, single decode rule); ModuleRef conversions are
   pure string manipulation. Revisit if a real caller surfaces
