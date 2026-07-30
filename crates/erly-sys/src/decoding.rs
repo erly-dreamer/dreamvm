@@ -311,30 +311,35 @@ pub fn parse_remove_reply(term: Term, call: &'static str) -> Result<(), SysError
 /// verbatim. Any other shape surfaces as `UnexpectedReply`.
 ///
 /// Reference: `lib/stdlib/src/sys.erl::change_code/4` spec, lines 517-524.
-pub fn parse_change_code_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+pub fn parse_change_code_reply(mut term: Term, call: &'static str) -> Result<(), SysError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(SysError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
-    match &term {
-        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "error" => Err(SysError::ChangeCodeFailed {
-                call,
-                reason: Box::new(fields[1].clone()),
-            }),
-            _ => Err(SysError::UnexpectedReply {
-                call,
-                term: Box::new(term),
-            }),
-        },
-        _ => Err(SysError::UnexpectedReply {
-            call,
-            term: Box::new(term),
-        }),
+    if matches!(&term, Term::Atom(atom) if atom.as_str() == "ok") {
+        return Ok(());
     }
+    if matches!(
+        &term,
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error")
+    ) {
+        let Term::Tuple(fields) = &mut term else {
+            unreachable!("validated change_code error tuple");
+        };
+        let reason = fields.pop().expect("validated change_code error reason");
+        return Err(SysError::ChangeCodeFailed {
+            call,
+            reason: Box::new(reason),
+        });
+    }
+    Err(SysError::UnexpectedReply {
+        call,
+        term: Box::new(term),
+    })
 }
 
 // ---------------------------------------------------------------------------

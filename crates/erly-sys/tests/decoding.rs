@@ -1112,6 +1112,26 @@ fn change_code_error_tuple_is_change_code_failed() {
 }
 
 #[test]
+fn change_code_moves_error_reason_from_owned_reply() {
+    let payload = vec![1, 2, 3, 4];
+    let payload_ptr = payload.as_ptr();
+    let reason = Term::Tuple(vec![atom_term("callback_failed"), Term::Binary(payload)]);
+    let reply = Term::Tuple(vec![atom_term("error"), reason]);
+
+    let err = parse_change_code_reply(reply, CHANGE_CODE).expect_err("error tuple should fail");
+    let SysError::ChangeCodeFailed { reason, .. } = err else {
+        panic!("expected ChangeCodeFailed");
+    };
+    let Term::Tuple(fields) = &*reason else {
+        panic!("expected tuple reason");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary payload");
+    };
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
+#[test]
 fn change_code_wrong_tag_tuple_is_unexpected_reply() {
     let reply = Term::Tuple(vec![atom_term("not_error"), atom_term("reason")]);
     let err = parse_change_code_reply(reply, CHANGE_CODE).expect_err("should fail");

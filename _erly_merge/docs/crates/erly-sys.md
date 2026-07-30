@@ -638,6 +638,8 @@ adversarial-input expectations.
   walk or clone the opaque `PDict`, `Debug`, and `Misc` sub-trees.
   The decoder moves those terms from its owned reply allocation.
   `log(get)` likewise moves opaque events from the owned event list.
+  `change_code` moves its arbitrary failure reason from the owned
+  reply tuple.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is
   a workload that issues hundreds of `get_status` calls per
