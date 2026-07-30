@@ -21162,6 +21162,63 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_process_call_retries_after_publication_epoch_race() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let retained = retained_accounting_fixture(&bif_table);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, retained.registration);
+        hook.sync_epoch(&epoch);
+
+        epoch.bump();
+        let mut raced_regs = vec![Term::int(19), Term::int(23)];
+        let mut raced_fcalls = BUDGET;
+        assert!(matches!(
+            hook.try_retained_process_call(
+                retained.module.as_ref(),
+                Some(retained.module.as_ref()),
+                &retained.function,
+                retained.arity,
+                &mut raced_regs,
+                &bif_table,
+                &mut raced_fcalls,
+                false,
+                Some(&retained.module),
+                &epoch,
+                None,
+            ),
+            Some(LeafJitOutcome::NotCompiled)
+        ));
+        assert_eq!(raced_fcalls, BUDGET);
+        assert!(hook.static_entries.borrow().is_empty());
+        assert!(hook.static_fallbacks.borrow().is_empty());
+        assert!(hook.cache.borrow().compiled.is_empty());
+
+        let mut retry_regs = vec![Term::int(19), Term::int(23)];
+        let mut retry_fcalls = BUDGET;
+        match hook.try_retained_process_call(
+            retained.module.as_ref(),
+            Some(retained.module.as_ref()),
+            &retained.function,
+            retained.arity,
+            &mut retry_regs,
+            &bif_table,
+            &mut retry_fcalls,
+            false,
+            Some(&retained.module),
+            &epoch,
+            None,
+        ) {
+            Some(LeafJitOutcome::Ran(Ok(result))) => assert_eq!(result, Term::int(42)),
+            _ => panic!("the exact-current retry must execute retained add/2"),
+        }
+        assert!(!hook.static_entries.borrow().is_empty());
+        assert!(hook.cache.borrow().compiled.is_empty());
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_reductions(
         function_name: &str,
         arity: u32,
