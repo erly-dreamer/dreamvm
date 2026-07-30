@@ -237,8 +237,12 @@ pulling in a full `std::fs::FileType` re-export. There is no
 - **Permission tests.** Construct a cookie file in a temp
   directory, set mode to known values (`0o400`, `0o600`,
   `0o644`, `0o400 | 0o010`), verify that only modes
-  satisfying `mode & 0o077 == 0` pass on Unix. Skip on
-  Windows.
+  satisfying `mode & 0o077 == 0` pass on Unix. The
+  `home_dependent_entry_points` test also exercises the
+  `read_default_ignore_perms` routing layer: it reads the HOME
+  and XDG paths identically to `read_default`, and (Unix only)
+  succeeds on a `0o644` file that `read_default` rejects.
+  Skip on Windows.
 - **Creation tests.** `create_at_path` produces a 20-char
   uppercase string, file mode `0o400` on Unix, and the created
   file round-trips through `read_from_path`. Missing parent

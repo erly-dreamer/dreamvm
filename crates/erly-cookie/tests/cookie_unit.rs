@@ -7,7 +7,9 @@
 use std::io::Write as _;
 use std::path::Path;
 
-use erly_cookie::{CookieError, create_at_path, read_default, read_from_path};
+use erly_cookie::{
+    CookieError, create_at_path, read_default, read_default_ignore_perms, read_from_path,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -260,6 +262,8 @@ fn read_mode_with_group_bit_rejected() {
 ///  6. HOME unset, XDG_CONFIG_HOME set, missing -> ensure_default creates at XDG.
 ///  7. HOME unset, XDG_CONFIG_HOME unset -> NoHomeAndNoXdg from both read_default
 ///     and ensure_default.
+///  8. (Unix) HOME set, bad-perms cookie at HOME -> read_default rejects,
+///     read_default_ignore_perms reads it anyway.
 #[test]
 fn home_dependent_entry_points() {
     use erly_cookie::ensure_default;
@@ -294,6 +298,9 @@ fn home_dependent_entry_points() {
         }
         let cookie = read_default().expect("phase 1: read_default should succeed");
         assert_eq!(atom_value(&cookie), "testcookie", "phase 1");
+        let cookie = read_default_ignore_perms()
+            .expect("phase 1: read_default_ignore_perms should succeed on valid perms");
+        assert_eq!(atom_value(&cookie), "testcookie", "phase 1 ignore_perms");
     }
 
     // Phase 2: HOME set, missing at HOME, file at $XDG_CONFIG_HOME/erlang ->
@@ -318,6 +325,9 @@ fn home_dependent_entry_points() {
             "xdgcookie",
             "phase 2: should read XDG cookie"
         );
+        let cookie = read_default_ignore_perms()
+            .expect("phase 2: read_default_ignore_perms should fall through to XDG");
+        assert_eq!(atom_value(&cookie), "xdgcookie", "phase 2 ignore_perms");
     }
 
     // Phase 3: HOME set, missing at both, ensure_default -> creates at HOME.
@@ -420,6 +430,40 @@ fn home_dependent_entry_points() {
             matches!(err, CookieError::NoHomeAndNoXdg),
             "phase 7: expected NoHomeAndNoXdg from ensure_default, got {err:?}"
         );
+        let err = read_default_ignore_perms()
+            .expect_err("phase 7: read_default_ignore_perms should fail with no HOME or XDG");
+        assert!(
+            matches!(err, CookieError::NoHomeAndNoXdg),
+            "phase 7: expected NoHomeAndNoXdg from read_default_ignore_perms, got {err:?}"
+        );
+    }
+
+    // Phase 8 (Unix): HOME set, bad-perms (0o644) cookie at HOME.
+    // read_default rejects with BadPermissions; read_default_ignore_perms
+    // skips the perm check and reads the value, proving the routing layer
+    // reaches the HOME path and honours the ignore-perms flag.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cookie_path = dir.path().join(".erlang.cookie");
+        write_cookie(&cookie_path, b"laxperms");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o644))
+                .expect("set bad mode");
+        }
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        let err = read_default().expect_err("phase 8: read_default should reject 0o644");
+        assert!(
+            matches!(err, CookieError::BadPermissions { .. }),
+            "phase 8: expected BadPermissions from read_default, got {err:?}"
+        );
+        let cookie = read_default_ignore_perms()
+            .expect("phase 8: read_default_ignore_perms must skip bad perms");
+        assert_eq!(atom_value(&cookie), "laxperms", "phase 8");
     }
 
     // Restore the original env vars so subsequent tests / processes are unaffected.
