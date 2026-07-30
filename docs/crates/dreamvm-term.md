@@ -232,6 +232,8 @@ rebuilds process-owned structure in the destination while retaining immutable
 off-heap sharing where that is safe. Structural cloning and destination copying
 walk cons cells, tuples, flat maps, fun environments, and native-record values
 iteratively, so accepted term depth does not depend on the native thread stack.
+Flat-map copying drains completed children directly into the destination pair
+vector; it does not allocate an intermediate child vector.
 
 Final-owner destruction is stack-safe across the complete term graph, not only
 along a proper list tail. Nested cons heads, tuples, flat and HAMT maps, fun

@@ -2429,6 +2429,7 @@ dependencies = [
  "num-traits",
  "proptest",
  "smallvec",
+ "stats_alloc",
 ]
 
 [[package]]

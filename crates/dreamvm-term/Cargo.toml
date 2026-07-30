@@ -31,6 +31,7 @@ bytes = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
+stats_alloc = "0.1"
 
 # Per-message term-copy cost (the Gate-2 messaging lever): measures
 # `Term::copy_into` -- the cross-boundary deep copy a message send pays into the

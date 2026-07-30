@@ -1382,8 +1382,7 @@ fn finish_compound(source: u64, kind: CopyKind, first_result: usize, results: &m
             boxed_alloc(Boxed::Tuple(elems))
         }
         CopyKind::Map => {
-            let copied: Vec<Term> = results.drain(first_result..).collect();
-            let mut children = copied.into_iter();
+            let mut children = results.drain(first_result..);
             let mut pairs = Vec::with_capacity(copy_child_count(source, kind) / 2);
             while let Some(key) = children.next() {
                 let value = children.next().expect("copied map value");
