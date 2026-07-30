@@ -58,6 +58,13 @@ pub struct NodeName {
     at: usize,
 }
 
+impl From<NodeName> for Atom {
+    /// Recover the canonical node atom without validation or allocation.
+    fn from(n: NodeName) -> Self {
+        n.raw
+    }
+}
+
 #[cfg(feature = "serde")]
 impl From<NodeName> for String {
     fn from(n: NodeName) -> Self {
@@ -249,5 +256,16 @@ mod tests {
         let node = NodeName::from_atom(atom).expect("valid node atom");
 
         assert_eq!(node.as_atom().as_str().as_ptr(), original);
+    }
+
+    #[test]
+    fn into_atom_retains_backing_storage() {
+        let node = nn("peer@host");
+        let original = node.as_atom().as_str().as_ptr();
+
+        let atom: Atom = node.into();
+
+        assert_eq!(atom.as_str(), "peer@host");
+        assert_eq!(atom.as_str().as_ptr(), original);
     }
 }

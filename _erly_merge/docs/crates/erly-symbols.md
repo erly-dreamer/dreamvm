@@ -106,6 +106,8 @@ Identity types and their construction / conversion helpers:
   hostnames are accepted; structural host parsing is out of scope.
   Accessors: `name() -> &str`, `host() -> &str`, `as_str() -> &str`,
   `as_atom() -> &Atom`.
+  Consuming conversion `Atom::from(node_name)` recovers the canonical
+  atom without validation, allocation, or reference-count churn.
   Implements `Borrow<str>`, so maps keyed by `NodeName` can be
   queried with a canonical node atom's `&str` without parsing or
   allocating another `NodeName`.
@@ -353,8 +355,8 @@ implemented or classified as out-of-domain above.
   codepoint walk; longer UTF-8 inputs stop as soon as a 256th
   codepoint proves the atom cap was exceeded.
   `NodeName::from_atom` performs the same structural validation while
-  retaining the atom's `Arc<str>` allocation; `as_atom` lets term
-  producers clone that allocation rather than reconstructing an atom.
+  retaining the atom's `Arc<str>` allocation; conversion into `Atom`
+  moves that allocation into an owned term without cloning.
 - Measured numbers (rustc 1.92.0, OTP 28, x86_64 Linux, 2026-05-07):
 
   | Operation          | short (10 B) | medium (50 B) | long (250 B) |

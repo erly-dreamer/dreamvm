@@ -516,8 +516,6 @@ foundation-tier for the `global` codec.
 - **`Vec<NodeName>`, not `Vec<Atom>`, for `set_lock`/`del_lock`'s
   `Nodes` argument.** `NodeName` is the workspace's validated
   node-identifier type (`erly-symbols`); encoding accepts it
-  directly and converts to `Atom` internally
-  (`node_name_to_atom`), so callers do not have to know that
-  `node()` is wire-represented as an atom. The conversion cannot
-  fail: `NodeName`'s 255-codepoint cap matches `Atom::from_utf8`'s
-  cap by construction (documented on `NodeName` itself).
+  directly and moves its canonical `Atom` into the request, so callers
+  do not have to know that `node()` is wire-represented as an atom.
+  The conversion is infallible and does not revalidate or allocate.

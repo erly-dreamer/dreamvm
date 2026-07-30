@@ -299,6 +299,21 @@ fn set_lock_nodes_args_is_list_with_id_and_node_list() {
 }
 
 #[test]
+fn set_lock_nodes_moves_canonical_node_atom_into_envelope() {
+    let node = NodeName::parse("peer@127.0.0.1").expect("valid node name");
+    let node_ptr = node.as_atom().as_str().as_ptr();
+
+    let env = encode_set_lock_nodes_call(sample_lock_id(), vec![node]);
+    let args = extract_list_elements(&env.args);
+    let nodes = extract_list_elements(&args[1]);
+    let Term::Atom(encoded) = &nodes[0] else {
+        panic!("expected node atom");
+    };
+
+    assert_eq!(encoded.as_str().as_ptr(), node_ptr);
+}
+
+#[test]
 fn set_lock_nodes_empty_list_is_nil() {
     let env = encode_set_lock_nodes_call(sample_lock_id(), vec![]);
     let elems = extract_list_elements(&env.args);

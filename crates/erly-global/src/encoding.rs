@@ -319,24 +319,18 @@ fn nonneg_u64_to_term(n: u64) -> Term {
 /// Build a proper list of node-name atoms from `[node()]` per OTP's
 /// `Nodes :: [node()]` type.
 ///
-/// `NodeName`'s 255-codepoint cap matches `Atom::from_utf8`'s cap exactly
-/// (`node_name.rs` documents the invariant: "a node name must fit in an
-/// Atom"), so the conversion cannot fail for any valid `NodeName`.
+/// Consuming each `NodeName` moves its canonical atom directly into the
+/// request term without revalidation or allocation.
 fn node_list(nodes: Vec<NodeName>) -> Term {
     if nodes.is_empty() {
         return Term::Nil;
     }
     let elements = nodes
         .into_iter()
-        .map(|n| Term::Atom(node_name_to_atom(n)))
+        .map(|node| Term::Atom(node.into()))
         .collect();
     Term::List {
         elements,
         tail: Box::new(Term::Nil),
     }
-}
-
-fn node_name_to_atom(n: NodeName) -> Atom {
-    Atom::from_utf8(n.as_str().as_bytes())
-        .expect("NodeName's 255-codepoint cap matches Atom::from_utf8's cap")
 }
