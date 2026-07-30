@@ -9,6 +9,8 @@
 //! transactions) closes the socket. Reference: `epmd_srv.c::reply`
 //! writes exactly `len` bytes with no framing.
 
+use std::io::Write as _;
+
 use erly_epmd::tags;
 
 use crate::registry::NodeRecord;
@@ -83,7 +85,11 @@ where
     let mut buf = Vec::new();
     buf.extend_from_slice(&u32::from(epmd_port).to_be_bytes());
     for (name, port) in entries {
-        buf.extend_from_slice(format!("name {name} at port {port}\n").as_bytes());
+        // Format straight into the reply buffer instead of allocating a
+        // temporary String per registered node. `writeln!` into a Vec<u8>
+        // dispatches to `std::io::Write::write_fmt`, which is infallible
+        // for Vec (it cannot fail short of a capacity-overflow OOM).
+        writeln!(&mut buf, "name {name} at port {port}").expect("write to Vec is infallible");
     }
     buf
 }
