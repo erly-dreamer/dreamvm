@@ -8,20 +8,14 @@
 //! toolchain). If either binary is absent the harness skips the test
 //! gracefully.
 //!
-//! NOTE (BIF-codec-mutation-gap arc): this file's mutation round-trip
-//! (`register_name`/`unregister_name`/`re_register_name`/`set_lock`/
-//! `del_lock`, added alongside the query-only assertions below) has been
-//! written but NOT executed in this session -- running it requires
-//! spawning `epmd`/`erl`, which the implementing agent was instructed not
-//! to do. The orchestrator runs this serially with the other BEAM-backed
-//! gates.
-//!
 //! Per the scope doc Definition of done:
 //! - `registered_names()` -> contains `my_global_name`.
 //! - `whereis_name(my_global_name)` -> returns `Some(pid)`.
 //! - `whereis_name(erly_no_such_global_name_xyz)` -> returns `None`.
 //! - Mutation round-trip: `register_name` (yes then no), `unregister_name`,
 //!   `re_register_name`, `set_lock`/`del_lock`.
+//! - Cluster state: `sync/0`, `sync/1` with an empty node subset, and the
+//!   opaque `info/0` result.
 //!
 //! The ephemeral node is started with an `-eval` expression that:
 //! 1. Spawns a long-lived process that blocks forever on `receive`.
@@ -150,6 +144,17 @@ fn global_live_against_real_otp() {
     assert!(
         none_result.is_none(),
         "whereis_name for unknown name should return None"
+    );
+
+    // Synchronizing against the peer's known nodes and an explicit empty
+    // subset both complete successfully. The private state record returned
+    // by info/0 remains opaque, but real OTP confirms it is transported.
+    live.sync().expect("sync");
+    live.sync_nodes(vec![]).expect("sync_nodes(empty)");
+    let info = live.info().expect("info");
+    assert!(
+        matches!(info, Term::Tuple(_)),
+        "global:info/0 should return OTP's state record; got {info:?}"
     );
 
     // -- mutation round-trip: register_name/unregister_name/

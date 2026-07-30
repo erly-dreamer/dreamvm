@@ -15,10 +15,10 @@ use erly_etf::Term;
 /// Errors returned by the sans-io codec for the `global` BIF family.
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
-/// remote-crash envelope (`BadRpc`) and decoder-shape mismatches
-/// (`UnexpectedReply`). The blocking-drive-loop failures (Connect, Adapter,
-/// RpcTimeout, NodeDown) live in `erly_global_blocking::GlobalClientError`,
-/// which wraps this type.
+/// remote-crash envelope (`BadRpc`), `global:sync/0,1` failures
+/// (`SyncFailed`), and decoder-shape mismatches (`UnexpectedReply`). The
+/// blocking-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown) live
+/// in `erly_global_blocking::GlobalClientError`, which wraps this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GlobalError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
@@ -34,6 +34,15 @@ pub enum GlobalError {
         call: &'static str,
         /// The reason term from `{badrpc, Reason}`. Boxed so this variant
         /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
+    /// `global:sync/0,1` returned `{error, Reason}`.
+    #[error("global synchronization failed in {call}: {reason:?}")]
+    SyncFailed {
+        /// The sync call and arity.
+        call: &'static str,
+        /// The full reason term returned by OTP.
         reason: Box<Term>,
     },
 
@@ -65,6 +74,17 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("global:registered_names"), "{msg}");
+    }
+
+    #[test]
+    fn sync_failed_displays_call_and_reason() {
+        let err = GlobalError::SyncFailed {
+            call: "global:sync/0",
+            reason: Box::new(Term::Atom(Atom::known("bad_config"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("global:sync/0"), "{msg}");
+        assert!(msg.contains("bad_config"), "{msg}");
     }
 
     #[test]

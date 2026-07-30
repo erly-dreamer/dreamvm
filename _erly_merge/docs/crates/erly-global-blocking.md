@@ -28,20 +28,22 @@ connection-driving wrapper:
   wires this client to the Node-owned adapter, and returns
   `(GlobalClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
-- Nine typed methods, one per BIF (`registered_names`,
+- Typed methods for the codec's full RPC-capable surface (`registered_names`,
   `whereis_name`, `register_name`, `unregister_name`,
   `re_register_name`, `set_lock`, `set_lock_nodes`, `del_lock`,
-  `del_lock_nodes`), each of which encodes its arguments via the
+  `del_lock_nodes`, `sync`, `sync_nodes`, `disconnect`, `info`),
+  each of which encodes its arguments via the
   sans-io sibling's encoder, drives the RPC round trip, and
   decodes the reply via the sibling's decoder.
-- `GlobalClientError` -- the live error type, with seven variants
+- `GlobalClientError` -- the live error type
   covering both codec-side failures (re-surfaced via
   `From<GlobalError>`) and live-only failures (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`). Includes
   `BadRpc` lifted from the codec so remote crash envelopes are
   visible at the top level. No new variants were needed for the
-  mutation methods -- they reuse `BadRpc` / `UnexpectedReply`,
-  same as the query methods.
+  existing name and lock mutations. Synchronization additionally
+  lifts `SyncFailed` so OTP's `{error, Reason}` remains distinct
+  from malformed replies.
 
 Per ADR 0017, the sans-io codec is `erly-global`. Tool builders
 that want only the encoders / decoders without the I/O stack
@@ -101,14 +103,15 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
-- The nine blocking methods that drive each BIF round trip through
+- The blocking methods that drive each BIF round trip through
   an `Adapter`: `registered_names`, `whereis_name`,
   `register_name`, `unregister_name`, `re_register_name`,
-  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`.
+  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`,
+  `sync`, `sync_nodes`, `disconnect`, `info`.
 - Five blocking-only `GlobalClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus
-  `BadRpc` and `UnexpectedReply` lifted from the codec for
-  top-level visibility.
+  `BadRpc`, `SyncFailed`, and `UnexpectedReply` lifted from the
+  codec for top-level visibility.
 - `From<GlobalError> for GlobalClientError` so codec errors
   flatten naturally into the blocking error during `?`
   propagation.
@@ -158,17 +161,19 @@ ergonomics: the functional surface is complete without them.
 
 ## Definition of done for v0.1
 
-- All nine methods (`registered_names`, `whereis_name`,
+- All methods (`registered_names`, `whereis_name`,
   `register_name`, `unregister_name`, `re_register_name`,
-  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`)
-  work end-to-end against a real OTP node (realotp integration
-  test).
+  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`,
+  `sync`, `sync_nodes`, `info`) work end-to-end against a real OTP
+  node. `disconnect` is exercised through the mock adapter because
+  its documented purpose is to tear down the live topology.
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,
   no extra envelopes on drop, connection remains usable after
   a decoder error.
 - Reply-unwrapping tests cover the happy and malformed paths
   for each BIF (including the `undefined`-atom `whereis_name`
-  case and the always-single-atom mutation replies).
+  case, synchronization errors, disconnect node validation,
+  opaque info terms, and the always-single-atom mutation replies).
 - `From<GlobalError>` flattens each codec variant into the
   matching blocking variant.
 - All five workspace gates green.
@@ -193,16 +198,15 @@ trigger per ADR 0015).
 ## Test strategy
 
 - **Mock-adapter unit / lifecycle tests**
-  (`tests/lifecycle.rs` (7 tests),
-  `tests/reply_unwrapping.rs` (25 tests)): drive each
+  (`tests/lifecycle.rs`, `tests/reply_unwrapping.rs`): drive each
   blocking method through `erly_otp_harness::mock::MockAdapter`
   with canned replies; assert lifecycle invariants and reply-shape
   envelopes for both the query and mutation methods. Pure decoder
   edge-cases live next to the codec in `erly-global::tests::
   decoding`; this crate covers the blocking-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`, 1 test,
+- **Real-OTP integration test** (`tests/realotp.rs`,
   self-skips via `OtpFixture::start` when `epmd`/`erl` are
-  absent): runs all nine methods end-to-end against an ephemeral
+  absent): runs the non-disruptive methods end-to-end against an ephemeral
   `erl` node from `erly-otp-harness::OtpFixture`. The realotp
   test boots the peer with an `-eval` expression that spawns a
   long-lived process and globally-registers it under a known
@@ -217,11 +221,15 @@ trigger per ADR 0015).
   `register_name` on the now-taken name returns `false`,
   `re_register_name` re-affirms the mapping, `unregister_name`
   removes it again, and an uncontested `set_lock`/`del_lock`
-  pair rounds out the lock BIFs. Per ADR 0016, no separate
+  pair rounds out the lock BIFs. It also checks `sync/0`, empty-node
+  `sync/1`, and the opaque `info/0` state. `disconnect/0` remains
+  mock-driven because it intentionally disconnects the peer from
+  its known nodes. Per ADR 0016, no separate
   oracle file.
-- **Inline error tests** (`src/error.rs`, 7 tests): per-variant
+- **Inline error tests** (`src/error.rs`): per-variant
   `Display` and `From` impl coverage for `GlobalClientError`,
   including `from_global_error_lifts_bad_rpc`,
+  `from_global_error_lifts_sync_failed`,
   `from_global_error_flattens_unexpected_reply`, and
   `connect_error_displays_source_message`.
 

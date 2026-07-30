@@ -58,10 +58,11 @@
 //! - [`GlobalClient`] - the async client handle. Construct via
 //!   [`GlobalClient::connect`] (standalone) or
 //!   [`GlobalClient::with_adapter`] (pre-existing transport).
-//! - **Query methods** (all `async`): `registered_names`, `whereis_name`.
+//! - **Query methods** (all `async`): `registered_names`, `whereis_name`,
+//!   `info`.
 //! - **Mutation methods** (all `async`): `register_name`, `unregister_name`,
 //!   `re_register_name`, `set_lock` / `set_lock_nodes`, `del_lock` /
-//!   `del_lock_nodes`.
+//!   `del_lock_nodes`, `sync` / `sync_nodes`, `disconnect`.
 //! - `close` - async shutdown.
 //!
 //! ## Related crates
@@ -97,11 +98,13 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // commitment.
 pub use erly_global::{
     GlobalError, LockId, RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call,
-    encode_re_register_name_call, encode_register_name_call, encode_registered_names_call,
-    encode_set_lock_call, encode_set_lock_nodes_call, encode_unregister_name_call,
-    encode_whereis_name_call, parse_del_lock_reply, parse_re_register_name_reply,
+    encode_disconnect_call, encode_info_call, encode_re_register_name_call,
+    encode_register_name_call, encode_registered_names_call, encode_set_lock_call,
+    encode_set_lock_nodes_call, encode_sync_call, encode_sync_nodes_call,
+    encode_unregister_name_call, encode_whereis_name_call, parse_del_lock_reply,
+    parse_disconnect_reply, parse_info_reply, parse_re_register_name_reply,
     parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
-    parse_unregister_name_reply, parse_whereis_name_reply,
+    parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
 };
 
 // Re-export dist / connection types callers compose with, matching the

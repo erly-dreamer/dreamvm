@@ -11,12 +11,12 @@
 
 use erly_etf::Term;
 use erly_global::{
-    GlobalError, parse_del_lock_reply, parse_re_register_name_reply, parse_register_name_reply,
-    parse_registered_names_reply, parse_set_lock_reply, parse_unregister_name_reply,
-    parse_whereis_name_reply,
+    GlobalError, parse_del_lock_reply, parse_disconnect_reply, parse_info_reply,
+    parse_re_register_name_reply, parse_register_name_reply, parse_registered_names_reply,
+    parse_set_lock_reply, parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
 };
 use erly_otp_harness::mock::{atom, atom_term, proper_list};
-use erly_symbols::Pid;
+use erly_symbols::{NodeName, Pid};
 
 const REGISTERED_NAMES: &str = "global:registered_names";
 const WHEREIS_NAME: &str = "global:whereis_name";
@@ -25,6 +25,9 @@ const UNREGISTER_NAME: &str = "global:unregister_name";
 const RE_REGISTER_NAME: &str = "global:re_register_name";
 const SET_LOCK: &str = "global:set_lock/1";
 const DEL_LOCK: &str = "global:del_lock/1";
+const SYNC: &str = "global:sync/0";
+const DISCONNECT: &str = "global:disconnect/0";
+const INFO: &str = "global:info/0";
 
 fn make_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 0, 0, 1)
@@ -32,6 +35,151 @@ fn make_pid() -> Pid {
 
 fn pid_term() -> Term {
     Term::Pid(make_pid())
+}
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+// ---------------------------------------------------------------------------
+// sync, disconnect, and info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sync_ok_returns_unit() {
+    parse_sync_reply(atom_term("ok"), SYNC).expect("sync");
+}
+
+#[test]
+fn sync_error_preserves_reason() {
+    let reason = Term::Tuple(vec![
+        atom_term("global_groups_definition_error"),
+        atom_term("bad_config"),
+    ]);
+    let err = parse_sync_reply(Term::Tuple(vec![atom_term("error"), reason.clone()]), SYNC)
+        .expect_err("sync should fail");
+    assert_eq!(
+        err,
+        GlobalError::SyncFailed {
+            call: SYNC,
+            reason: Box::new(reason),
+        }
+    );
+}
+
+#[test]
+fn sync_rejects_malformed_reply() {
+    let reply = atom_term("true");
+    let err = parse_sync_reply(reply.clone(), SYNC).expect_err("sync should reject reply");
+    assert_eq!(
+        err,
+        GlobalError::UnexpectedReply {
+            call: SYNC,
+            term: Box::new(reply),
+        }
+    );
+}
+
+#[test]
+fn sync_badrpc_takes_precedence() {
+    let reason = atom_term("nodedown");
+    let err = parse_sync_reply(badrpc(reason.clone()), SYNC).expect_err("sync should fail");
+    assert_eq!(
+        err,
+        GlobalError::BadRpc {
+            call: SYNC,
+            reason: Box::new(reason),
+        }
+    );
+}
+
+#[test]
+fn disconnect_decodes_empty_list() {
+    let nodes = parse_disconnect_reply(Term::Nil, DISCONNECT).expect("disconnect");
+    assert!(nodes.is_empty());
+}
+
+#[test]
+fn disconnect_decodes_node_names_in_order() {
+    let reply = proper_list(vec![atom_term("a@127.0.0.1"), atom_term("b@127.0.0.1")]);
+    let nodes = parse_disconnect_reply(reply, DISCONNECT).expect("disconnect");
+    assert_eq!(
+        nodes,
+        vec![
+            NodeName::parse("a@127.0.0.1").expect("valid node"),
+            NodeName::parse("b@127.0.0.1").expect("valid node"),
+        ]
+    );
+}
+
+#[test]
+fn disconnect_rejects_improper_list() {
+    let reply = Term::List {
+        elements: vec![atom_term("a@127.0.0.1")],
+        tail: Box::new(atom_term("tail")),
+    };
+    let err =
+        parse_disconnect_reply(reply, DISCONNECT).expect_err("disconnect should reject reply");
+    assert!(matches!(err, GlobalError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn disconnect_rejects_non_atom_element() {
+    let reply = proper_list(vec![Term::SmallInteger(1)]);
+    let err =
+        parse_disconnect_reply(reply, DISCONNECT).expect_err("disconnect should reject reply");
+    assert_eq!(
+        err,
+        GlobalError::UnexpectedReply {
+            call: DISCONNECT,
+            term: Box::new(Term::SmallInteger(1)),
+        }
+    );
+}
+
+#[test]
+fn disconnect_rejects_invalid_node_name() {
+    let reply = proper_list(vec![atom_term("missing-at-sign")]);
+    let err =
+        parse_disconnect_reply(reply, DISCONNECT).expect_err("disconnect should reject reply");
+    assert!(matches!(err, GlobalError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn disconnect_badrpc_surfaces_bad_rpc() {
+    let reason = atom_term("nodedown");
+    let err = parse_disconnect_reply(badrpc(reason.clone()), DISCONNECT)
+        .expect_err("disconnect should fail");
+    assert_eq!(
+        err,
+        GlobalError::BadRpc {
+            call: DISCONNECT,
+            reason: Box::new(reason),
+        }
+    );
+}
+
+#[test]
+fn info_preserves_opaque_state_term() {
+    let state = Term::Tuple(vec![
+        atom_term("state"),
+        Term::SmallInteger(1),
+        proper_list(vec![atom_term("known")]),
+    ]);
+    assert_eq!(parse_info_reply(state.clone(), INFO).expect("info"), state);
+}
+
+#[test]
+fn info_badrpc_surfaces_bad_rpc() {
+    let reason = atom_term("undef");
+    let err = parse_info_reply(badrpc(reason.clone()), INFO).expect_err("info should fail");
+    assert_eq!(
+        err,
+        GlobalError::BadRpc {
+            call: INFO,
+            reason: Box::new(reason),
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -345,10 +493,6 @@ fn del_lock_false_is_unexpected_reply() {
 // ===========================================================================
 
 /// Build a `{badrpc, Reason}` envelope.
-fn badrpc(reason: Term) -> Term {
-    Term::Tuple(vec![atom_term("badrpc"), reason])
-}
-
 #[test]
 fn registered_names_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));

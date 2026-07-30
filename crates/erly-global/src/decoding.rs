@@ -19,9 +19,94 @@
 
 use erly_etf::Term;
 use erly_rpc::is_badrpc;
-use erly_symbols::Pid;
+use erly_symbols::{NodeName, Pid};
 
 use crate::error::GlobalError;
+
+/// Parse `global:sync/0,1`.
+pub fn parse_sync_reply(mut term: Term, call: &'static str) -> Result<(), GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &mut term {
+        Term::Atom(atom) if atom.as_str() == "ok" => Ok(()),
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error") =>
+        {
+            let mut fields = std::mem::take(fields);
+            Err(GlobalError::SyncFailed {
+                call,
+                reason: Box::new(fields.remove(1)),
+            })
+        }
+        _ => Err(GlobalError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
+/// Parse the node list returned by `global:disconnect/0`.
+pub fn parse_disconnect_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<Vec<NodeName>, GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    let elements = match &mut term {
+        Term::Nil => return Ok(Vec::new()),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => std::mem::take(elements),
+        _ => {
+            return Err(GlobalError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            });
+        }
+    };
+    let mut nodes = Vec::with_capacity(elements.len());
+    for element in elements {
+        let node = match &element {
+            Term::Atom(atom) => NodeName::parse(atom.as_str()),
+            _ => {
+                return Err(GlobalError::UnexpectedReply {
+                    call,
+                    term: Box::new(element),
+                });
+            }
+        };
+        let Ok(node) = node else {
+            return Err(GlobalError::UnexpectedReply {
+                call,
+                term: Box::new(element),
+            });
+        };
+        nodes.push(node);
+    }
+    Ok(nodes)
+}
+
+/// Return the opaque internal state from `global:info/0`.
+///
+/// OTP marks this call undocumented and returns its private `#state{}`
+/// record. The codec only strips `{badrpc, Reason}` and otherwise preserves
+/// the term so OTP can evolve that record without a false stable Rust type.
+pub fn parse_info_reply(term: Term, call: &'static str) -> Result<Term, GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    Ok(term)
+}
 
 // ---------------------------------------------------------------------------
 // registered_names

@@ -13,7 +13,7 @@
 
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
-use erly_symbols::Pid;
+use erly_symbols::{NodeName, Pid};
 
 use erly_global_blocking::{GlobalClient, GlobalClientError, LockId};
 
@@ -168,6 +168,41 @@ fn del_lock_nodes_true_reply_returns_unit() {
     live.del_lock_nodes(id, vec![]).expect("del_lock_nodes");
 }
 
+/// `sync` with `ok` decodes to `Ok(())`.
+#[test]
+fn sync_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.sync().expect("sync");
+}
+
+/// `sync_nodes` accepts an explicit node subset.
+#[test]
+fn sync_nodes_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    let nodes = vec![NodeName::parse("peer@127.0.0.1").expect("valid node")];
+    live.sync_nodes(nodes).expect("sync_nodes");
+}
+
+/// `disconnect` decodes the node list returned by OTP.
+#[test]
+fn disconnect_reply_returns_nodes() {
+    let reply = proper_list(vec![atom_term("peer@127.0.0.1")]);
+    let mut live = build_live(vec![reply]);
+    let nodes = live.disconnect().expect("disconnect");
+    assert_eq!(
+        nodes,
+        vec![NodeName::parse("peer@127.0.0.1").expect("valid node")]
+    );
+}
+
+/// `info` preserves OTP's private state record as an opaque term.
+#[test]
+fn info_reply_returns_opaque_term() {
+    let reply = Term::Tuple(vec![atom_term("state"), Term::SmallInteger(1)]);
+    let mut live = build_live(vec![reply.clone()]);
+    assert_eq!(live.info().expect("info"), reply);
+}
+
 // ---------------------------------------------------------------------------
 // Malformed reply paths
 // ---------------------------------------------------------------------------
@@ -268,6 +303,36 @@ fn del_lock_bad_reply_is_unexpected_reply() {
         matches!(err, GlobalClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
+}
+
+/// `sync` preserves OTP's `{error, Reason}` as `SyncFailed`.
+#[test]
+fn sync_error_reply_is_sync_failed() {
+    let reason = Term::Tuple(vec![atom_term("bad_config"), Term::SmallInteger(1)]);
+    let reply = Term::Tuple(vec![atom_term("error"), reason.clone()]);
+    let mut live = build_live(vec![reply]);
+    let err = live.sync().unwrap_err();
+    assert!(matches!(
+        err,
+        GlobalClientError::SyncFailed {
+            call: "global:sync/0",
+            reason: got,
+        } if *got == reason
+    ));
+}
+
+/// `disconnect` rejects a list entry that is not a node-name atom.
+#[test]
+fn disconnect_bad_node_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![proper_list(vec![Term::SmallInteger(1)])]);
+    let err = live.disconnect().unwrap_err();
+    assert!(matches!(
+        err,
+        GlobalClientError::UnexpectedReply {
+            call: "global:disconnect/0",
+            ..
+        }
+    ));
 }
 
 // ---------------------------------------------------------------------------

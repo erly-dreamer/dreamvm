@@ -7,12 +7,13 @@ use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_global::{
-    LockId, encode_del_lock_call, encode_del_lock_nodes_call, encode_re_register_name_call,
-    encode_register_name_call, encode_registered_names_call, encode_set_lock_call,
-    encode_set_lock_nodes_call, encode_unregister_name_call, encode_whereis_name_call,
-    parse_del_lock_reply, parse_re_register_name_reply, parse_register_name_reply,
-    parse_registered_names_reply, parse_set_lock_reply, parse_unregister_name_reply,
-    parse_whereis_name_reply,
+    LockId, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
+    encode_info_call, encode_re_register_name_call, encode_register_name_call,
+    encode_registered_names_call, encode_set_lock_call, encode_set_lock_nodes_call,
+    encode_sync_call, encode_sync_nodes_call, encode_unregister_name_call,
+    encode_whereis_name_call, parse_del_lock_reply, parse_disconnect_reply, parse_info_reply,
+    parse_re_register_name_reply, parse_register_name_reply, parse_registered_names_reply,
+    parse_set_lock_reply, parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
 };
 use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
@@ -21,12 +22,14 @@ use erly_symbols::{NodeName, Pid};
 use crate::error::GlobalClientError;
 
 /// A live connection to a remote BEAM node for `global` name
-/// registrations and locks.
+/// registrations, locks, and cluster synchronization.
 ///
 /// Wraps the query BIFs (`global:registered_names/0`,
 /// `global:whereis_name/1`) and the mutation BIFs (`register_name/2`,
 /// `unregister_name/1`, `re_register_name/2`, `set_lock/1,2`,
-/// `del_lock/1,2`) via the BEAM distribution protocol.
+/// `del_lock/1,2`, `sync/0,1`, `disconnect/0`) via the BEAM
+/// distribution protocol. The undocumented `info/0` diagnostic is also
+/// available as an opaque [`Term`].
 ///
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
@@ -232,5 +235,44 @@ impl<A: Adapter> GlobalClient<A> {
     ) -> Result<(), GlobalClientError> {
         let reply = self.0.run_rpc(encode_del_lock_nodes_call(id, nodes))?;
         parse_del_lock_reply(reply, "global:del_lock/2").map_err(Into::into)
+    }
+
+    // ----- sync -----
+
+    /// Synchronize the connected node's global name table with every
+    /// currently connected node via `global:sync/0`.
+    ///
+    /// OTP returns `ok` after synchronization or `{error, Reason}` when
+    /// its `global_groups` configuration is invalid.
+    pub fn sync(&mut self) -> Result<(), GlobalClientError> {
+        let reply = self.0.run_rpc(encode_sync_call())?;
+        parse_sync_reply(reply, "global:sync/0").map_err(Into::into)
+    }
+
+    /// Synchronize the connected node's global name table with `nodes`
+    /// via the undocumented `global:sync/1`.
+    ///
+    /// An empty vector is encoded as the empty Erlang list.
+    pub fn sync_nodes(&mut self, nodes: Vec<NodeName>) -> Result<(), GlobalClientError> {
+        let reply = self.0.run_rpc(encode_sync_nodes_call(nodes))?;
+        parse_sync_reply(reply, "global:sync/1").map_err(Into::into)
+    }
+
+    /// Disconnect every node currently known to the peer's `global`
+    /// name server via `global:disconnect/0`.
+    ///
+    /// Returns the nodes from which OTP attempted to disconnect.
+    pub fn disconnect(&mut self) -> Result<Vec<NodeName>, GlobalClientError> {
+        let reply = self.0.run_rpc(encode_disconnect_call())?;
+        parse_disconnect_reply(reply, "global:disconnect/0").map_err(Into::into)
+    }
+
+    /// Return the undocumented internal state from `global:info/0`.
+    ///
+    /// OTP exposes its private `#state{}` record here. The result remains
+    /// an opaque [`Term`] because that record is not a public contract.
+    pub fn info(&mut self) -> Result<Term, GlobalClientError> {
+        let reply = self.0.run_rpc(encode_info_call())?;
+        parse_info_reply(reply, "global:info/0").map_err(Into::into)
     }
 }

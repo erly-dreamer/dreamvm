@@ -9,9 +9,10 @@
 
 use erly_etf::Term;
 use erly_global::{
-    LockId, RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call,
-    encode_re_register_name_call, encode_register_name_call, encode_registered_names_call,
-    encode_set_lock_call, encode_set_lock_nodes_call, encode_unregister_name_call,
+    LockId, RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
+    encode_info_call, encode_re_register_name_call, encode_register_name_call,
+    encode_registered_names_call, encode_set_lock_call, encode_set_lock_nodes_call,
+    encode_sync_call, encode_sync_nodes_call, encode_unregister_name_call,
     encode_whereis_name_call,
 };
 use erly_otp_harness::mock::{atom, atom_term};
@@ -346,4 +347,58 @@ fn del_lock_nodes_label_is_arity_2() {
 fn register_name_rpc_envelope_is_clone() {
     let env: RpcEnvelope = encode_register_name_call(atom_term("x"), make_pid());
     let _clone = env.clone();
+}
+
+// ---------------------------------------------------------------------------
+// sync, disconnect, and info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sync_zero_arity_envelope() {
+    let env = encode_sync_call();
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "sync");
+    assert_eq!(env.args, Term::Nil);
+    assert_eq!(env.label, "global:sync/0");
+}
+
+#[test]
+fn sync_nodes_encodes_non_empty_node_list() {
+    let nodes = vec![
+        NodeName::parse("a@127.0.0.1").expect("valid node name"),
+        NodeName::parse("b@127.0.0.1").expect("valid node name"),
+    ];
+    let env = encode_sync_nodes_call(nodes);
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 1);
+    assert_eq!(
+        extract_list_elements(&args[0]),
+        [atom_term("a@127.0.0.1"), atom_term("b@127.0.0.1")]
+    );
+    assert_eq!(env.label, "global:sync/1");
+}
+
+#[test]
+fn sync_nodes_encodes_empty_node_list_as_nil_argument() {
+    let env = encode_sync_nodes_call(vec![]);
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, [Term::Nil]);
+}
+
+#[test]
+fn disconnect_zero_arity_envelope() {
+    let env = encode_disconnect_call();
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "disconnect");
+    assert_eq!(env.args, Term::Nil);
+    assert_eq!(env.label, "global:disconnect/0");
+}
+
+#[test]
+fn info_zero_arity_envelope() {
+    let env = encode_info_call();
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "info");
+    assert_eq!(env.args, Term::Nil);
+    assert_eq!(env.label, "global:info/0");
 }

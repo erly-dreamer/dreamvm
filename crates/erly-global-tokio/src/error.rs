@@ -41,6 +41,15 @@ pub enum GlobalClientError {
         reason: Box<Term>,
     },
 
+    /// `global:sync/0,1` returned `{error, Reason}`.
+    #[error("global synchronization failed in {call}: {reason:?}")]
+    SyncFailed {
+        /// The sync call and arity.
+        call: &'static str,
+        /// The reason preserved from OTP.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape (e.g. a non-list from
     /// `registered_names`, or a non-pid/non-undefined from `whereis_name`).
     #[error("unexpected reply to {call}: {term:?}")]
@@ -112,6 +121,7 @@ impl From<GlobalError> for GlobalClientError {
     fn from(e: GlobalError) -> Self {
         match e {
             GlobalError::BadRpc { call, reason } => Self::BadRpc { call, reason },
+            GlobalError::SyncFailed { call, reason } => Self::SyncFailed { call, reason },
             GlobalError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
         }
     }
@@ -177,6 +187,24 @@ mod tests {
             ),
             "expected BadRpc, got {live_err:?}"
         );
+    }
+
+    #[test]
+    fn from_global_error_lifts_sync_failed() {
+        use erly_etf::Term;
+        use erly_symbols::Atom;
+        let codec_err = GlobalError::SyncFailed {
+            call: "global:sync/1",
+            reason: Box::new(Term::Atom(Atom::known("bad_config"))),
+        };
+        let live_err: GlobalClientError = codec_err.into();
+        assert!(matches!(
+            live_err,
+            GlobalClientError::SyncFailed {
+                call: "global:sync/1",
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -17,7 +17,7 @@ A tool builder calls `GlobalClient::connect(...).await` and gets typed
 `global` results back without hand-assembling RPC envelopes or
 per-reply term decoding.
 
-Nine BIF methods:
+The client exposes the codec's RPC-capable BIF surface:
 
 - `registered_names()` -- list of all globally-registered names in the
   cluster. Names are arbitrary `Term` values per OTP (`Name :: term()`).
@@ -32,6 +32,13 @@ Nine BIF methods:
   cluster-wide lock identified by `LockId`; `Ok(bool)`.
 - `del_lock(id)` / `del_lock_nodes(id, nodes)` -- releases the lock;
   always `Ok(())` (`true`).
+- `sync()` / `sync_nodes(nodes)` -- synchronizes global state with
+  every connected node or an explicit subset; `{error, Reason}`
+  surfaces as `GlobalClientError::SyncFailed`.
+- `disconnect()` -- disconnects every node known to the peer's global
+  name server and returns the disconnected node names.
+- `info()` -- returns OTP's undocumented private state record as an
+  opaque `Term`.
 
 Caller profile: same as `erly-global` -- cluster topology tools,
 name-registry dashboards, distributed debugging aids, cluster-wide
@@ -54,7 +61,7 @@ shape conventions (entry points, BadRpc lifting, test strategy).
 ### Crate-wide shape
 
 One struct (`GlobalClient<A: AsyncAdapter + Send + 'static>`), two
-entry-point constructors, nine async BIF-wrapper methods, two timeout
+entry-point constructors, async BIF-wrapper methods, two timeout
 accessors, one peer accessor, one graceful shutdown method, one
 re-exported type (`LockId`), and one error type (`GlobalClientError`).
 
@@ -80,7 +87,7 @@ re-exported type (`LockId`), and one error type (`GlobalClientError`).
 
 ### Async BIF methods
 
-All nine methods are `async fn`, taking `&self`. Each encodes via the
+All methods are `async fn`, taking `&self`. Each encodes via the
 codec's encoder, drives the round trip via `AsyncClient::run_rpc`,
 and decodes the reply via the codec's decoder:
 
@@ -93,6 +100,10 @@ and decodes the reply via the codec's decoder:
 - `set_lock_nodes(&self, id: LockId, nodes: Vec<NodeName>) -> Result<bool, GlobalClientError>`
 - `del_lock(&self, id: LockId) -> Result<(), GlobalClientError>`
 - `del_lock_nodes(&self, id: LockId, nodes: Vec<NodeName>) -> Result<(), GlobalClientError>`
+- `sync(&self) -> Result<(), GlobalClientError>`
+- `sync_nodes(&self, nodes: Vec<NodeName>) -> Result<(), GlobalClientError>`
+- `disconnect(&self) -> Result<Vec<NodeName>, GlobalClientError>`
+- `info(&self) -> Result<Term, GlobalClientError>`
 
 `set_lock` / `set_lock_nodes` can await indefinitely against a
 contested lock: both arities default `Retries` to `infinity` on the
@@ -102,7 +113,7 @@ OTP side. Size `set_rpc_timeout` accordingly.
 
 `GlobalClientError` mirrors `GlobalClientError` from the blocking
 sibling, replacing `DistBlockingError` with `DistTokioError` and adding
-one variant for async-specific failure. Eight variants:
+one variant for async-specific failure:
 
 - `Connect(DistTokioError)` -- dist handshake failed.
 - `Adapter(Box<dyn Error + Send + Sync>)` -- mid-call control-plane
@@ -110,6 +121,8 @@ one variant for async-specific failure. Eight variants:
 - `BadRpc { call, reason: Box<Term> }` -- the remote node returned a
   `{badrpc, Reason}` envelope. Lifted top-level from
   `GlobalError::BadRpc` per the capability-family-shape convention.
+- `SyncFailed { call, reason: Box<Term> }` -- `global:sync/0,1`
+  returned `{error, Reason}`. Lifted from `GlobalError::SyncFailed`.
 - `UnexpectedReply { call, term: Box<Term> }` -- reply was neither a
   list (for `registered_names`) nor a `pid()` / `undefined` (for
   `whereis_name`). Lifted from `GlobalError::UnexpectedReply`.
@@ -126,7 +139,7 @@ one variant for async-specific failure. Eight variants:
   error type.
 
 `From<DriveError<A::Error>>` and `From<GlobalError>` are both
-implemented; `BadRpc` and `UnexpectedReply` are lifted top-level by
+implemented; `BadRpc`, `SyncFailed`, and `UnexpectedReply` are lifted top-level by
 the `From<GlobalError>` impl.
 
 ## Out of scope
@@ -134,10 +147,10 @@ the `From<GlobalError>` impl.
 See `docs/crates/erly-global.md` *Out of scope*; the codec's
 out-of-domain entries (`register_name/3` / `re_register_name/3`
 explicit-resolver forms, `register_name_external` /
-`unregister_name_external`, `trans/2,3,4`, `send/2`, cluster
-sync/disconnect, conflict-resolution callbacks, `info/0`,
+`unregister_name_external`, `trans/2,3,4`, `send/2`, global server
+lifecycle, conflict-resolution callbacks,
 `global_group`/`global_search`) apply equally here. The tokio
-client does not add any verb beyond the codec's seven.
+client does not add verbs beyond the codec.
 
 ### Out of domain
 
@@ -178,24 +191,27 @@ client does not add any verb beyond the codec's seven.
 - [x] `GlobalClient::connect` and `with_adapter` present; `connect`
   performs dist handshake + local-caller synthesis via
   `erly-erldist-tokio` per ADR 0022.
-- [x] All nine methods (`registered_names`, `whereis_name`,
+- [x] All methods (`registered_names`, `whereis_name`,
   `register_name`, `unregister_name`, `re_register_name`,
-  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`)
-  implemented and tested.
+  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`,
+  `sync`, `sync_nodes`, `disconnect`, `info`) implemented and tested.
 - [x] `GlobalClientError` implements `From<DriveError<A::Error>>` and
-  `From<GlobalError>`; lifts `BadRpc` and `UnexpectedReply` top-level;
+  `From<GlobalError>`; lifts `BadRpc`, `SyncFailed`, and
+  `UnexpectedReply` top-level;
   adds `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`,
-  `DriverGone`. No new variants were needed for the mutation methods.
-- [x] `tests/reply_unwrapping.rs` (25 async tests) -- async tests
+  `DriverGone`.
+- [x] `tests/reply_unwrapping.rs` contains async tests
   covering happy-path drive-loop sanity per BIF (query and mutation),
   `undefined`-atom `whereis_name` (`Ok(None)`), tuple name argument,
   malformed reply paths (`UnexpectedReply` for non-list,
-  non-pid/undefined, other-atom cases per BIF), adapter send error
+  non-pid/undefined, other-atom cases per BIF, and invalid disconnect
+  nodes), synchronization errors, opaque info terms, adapter send error
   (`NodeDown`), `BadRpc` detection, and `NodeDown` display assertion.
-- [x] `src/error.rs` inline tests (8 tests) -- `From` impl round-trips
+- [x] `src/error.rs` inline tests cover `From` impl round-trips
   (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
-  NodeDown`, `GlobalError::BadRpc -> BadRpc`, `GlobalError::UnexpectedReply
-  -> UnexpectedReply`), display assertions, and `Connect` error
+  NodeDown`, `GlobalError::BadRpc -> BadRpc`, `GlobalError::SyncFailed
+  -> SyncFailed`, `GlobalError::UnexpectedReply -> UnexpectedReply`),
+  display assertions, and `Connect` error
   propagation.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
@@ -224,7 +240,7 @@ deferred-with-trigger per ADR 0015.
 
 ## Test strategy
 
-**`tests/reply_unwrapping.rs`** (25 async tests, `MockAsyncAdapter`).
+**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`).
 Happy-path drive-loop sanity tests for each BIF (query and mutation)
 via `MockAsyncAdapter`. Mirrors the blocking sibling's
 `tests/reply_unwrapping.rs` with async shapes. Also covers the
@@ -241,8 +257,11 @@ critical async-specific failure paths:
   round-trip.
 - `unregister_name` / `re_register_name` / `del_lock` malformed-atom
   paths surface as `UnexpectedReply`.
+- `sync` / `sync_nodes`, `disconnect`, and `info` cover successful
+  replies, explicit node options, synchronization failure, invalid
+  disconnect nodes, and opaque state preservation.
 
-**`src/error.rs` inline tests** (8 tests). Unit-level coverage of
+**`src/error.rs` inline tests**. Unit-level coverage of
 `From` impl round-trips (`DriveError::Timeout -> RpcTimeout`,
 `DriveError::NodeDown -> NodeDown`, `GlobalError::BadRpc -> BadRpc`,
 `GlobalError::UnexpectedReply -> UnexpectedReply`), display assertions,

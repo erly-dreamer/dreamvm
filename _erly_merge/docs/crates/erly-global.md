@@ -24,6 +24,12 @@ The sans-io codec for the query and mutation surface of the OTP
 - `global:set_lock/1,2` -- acquires a cluster-wide lock identified
   by `{ResourceId, LockRequesterId}` (`boolean()`).
 - `global:del_lock/1,2` -- releases the lock (always `true`).
+- `global:sync/0,1` -- synchronizes global state with every connected
+  node or an explicit node subset (`ok | {error, Reason}`).
+- `global:disconnect/0` -- disconnects every node known to the peer's
+  global name server and returns the disconnected node names.
+- `global:info/0` -- returns OTP's undocumented private state record,
+  preserved as an opaque `Term`.
 
 This crate owns the wire encoders, the reply decoders, the typed
 reply shapes, and the codec error type. Pure functions over
@@ -68,11 +74,16 @@ References:
     spec lines 626-630
   - `del_lock/1` spec lines 652-653; `del_lock/2` spec lines
     658-660
+  - `sync/0` spec and implementation lines 327-344; undocumented
+    `sync/1` lines 346-354
+  - `info/0` lines 711-713 and its private-state reply in
+    `handle_call/3` lines 1103-1104
+  - `disconnect/0` documentation, spec, and implementation lines
+    715-764
   - `id()` lock-identity type, line 577
   - `register_name_external/2,3` marked `-doc false` lines 552, 556;
     `unregister_name_external/1` marked `-doc false` line 572
   - Public export list lines 131-140
-  - `info/0` marked `-doc false` line 711
 - `~/github/erlang/otp/lib/kernel/doc/references/global.md` --
   canonical module documentation.
 
@@ -91,6 +102,10 @@ pub fn encode_set_lock_call(id: LockId) -> RpcEnvelope;
 pub fn encode_set_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelope;
 pub fn encode_del_lock_call(id: LockId) -> RpcEnvelope;
 pub fn encode_del_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelope;
+pub fn encode_sync_call() -> RpcEnvelope;
+pub fn encode_sync_nodes_call(nodes: Vec<NodeName>) -> RpcEnvelope;
+pub fn encode_disconnect_call() -> RpcEnvelope;
+pub fn encode_info_call() -> RpcEnvelope;
 
 pub struct RpcEnvelope {
     pub module: Atom,
@@ -132,6 +147,18 @@ pub fn parse_set_lock_reply(
 pub fn parse_del_lock_reply(
     term: Term, call: &'static str,
 ) -> Result<(), GlobalError>;
+
+pub fn parse_sync_reply(
+    term: Term, call: &'static str,
+) -> Result<(), GlobalError>;
+
+pub fn parse_disconnect_reply(
+    term: Term, call: &'static str,
+) -> Result<Vec<NodeName>, GlobalError>;
+
+pub fn parse_info_reply(
+    term: Term, call: &'static str,
+) -> Result<Term, GlobalError>;
 ```
 
 ### Name representation
@@ -151,6 +178,7 @@ caller that wants the discrimination yet.
 ```text
 pub enum GlobalError {
     BadRpc { call: &'static str, reason: Box<Term> },
+    SyncFailed { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
 }
 ```
@@ -168,6 +196,11 @@ wraps remote crashes and nodedown failures in this shape at
 `rpc.erl::rpcify_exception/1` lines 540-563. The `reason` field
 preserves the full reason term so callers can distinguish
 `nodedown` from `{'EXIT', system_limit}` and other crash shapes.
+
+`SyncFailed` preserves the `Reason` from `{error, Reason}` returned
+by `sync/0,1`. OTP 29.0.1 documents the only `sync/0` reason as
+`{"global_groups definition error", Error}`; the decoder does not
+freeze that nested term into a Rust enum.
 
 `UnexpectedReply` fires when the reply is neither a list (for
 `registered_names`) nor a `pid()` / `undefined` (for
@@ -264,8 +297,8 @@ deletes. Dropped before ship.
   facility's entire purpose is representing a peer that is not a
   BEAM node running our dist protocol, which is outside this
   toolbox's "talk to a live BEAM node over dist" domain -- same
-  class of exclusion as `info/0` below, plus the `-doc false`
-  signal that OTP itself does not consider this public API.
+  non-BEAM peer class of exclusion, plus the `-doc false` signal
+  that OTP itself does not consider this public API.
 - **`trans/2,3,4`.** Transaction primitive that takes a `fun()`
   argument. *Engineering reason:* serialising a Rust closure as
   an Erlang fun across the dist channel is not supported (same
@@ -277,15 +310,13 @@ deletes. Dropped before ship.
   wraps (fire-and-forget vs RPC reply). Out of domain; the
   equivalent can be built by combining `whereis_name` +
   low-level `dist` message injection.
-- **Cluster sync / disconnect.** `sync/0,1`, `disconnect/0`,
-  `start/0`, `start_link/0`, `stop/0` are lifecycle / cluster-
-  coordination operations, not queries.
+- **Global server lifecycle.** `start/0`, `start_link/0`, and
+  `stop/0` control OTP's locally supervised `global_name_server`.
+  Remote callers must not replace kernel's supervision lifecycle.
 - **Conflict-resolution callbacks.** `random_exit_name/3`,
   `random_notify_name/3`, `notify_all_name/3` are functions
   registered as conflict-resolution callbacks during
   `register_name/3`; they are not point queries themselves.
-- **`info/0`.** Marked `-doc false` in `global.erl` line 711.
-  Internal API; out of domain for a toolbox crate.
 - **`global_group` and `global_search`.** Sibling modules
   outside `global`'s own surface. Out of domain here; would
   warrant their own crate if built.
@@ -305,17 +336,20 @@ deletes. Dropped before ship.
 
 ## Definition of done for v0.1
 
-- All nine encoders return correctly-shaped `RpcEnvelope`s per
+- All encoders return correctly-shaped `RpcEnvelope`s per
   the OTP source citations above.
-- All seven decoders implemented.
+- All reply decoders implemented.
 - Encoder unit tests pin the module / function / args shape
   (`tests/encoding.rs`), including the lock-id tuple shape and
-  the `Nodes` list encoding (non-empty and empty -> `Nil`).
+  the `Nodes` list encoding (non-empty and empty -> `Nil`) for
+  lock and synchronization options.
 - Decoder unit tests cover happy + malformed + `BadRpc` paths
   (`tests/decoding.rs`), including the `undefined`-atom
   `whereis_name` path and the always-single-atom mutation
   replies (`unregister_name`, `re_register_name`, `del_lock`)
-  rejecting any atom other than their one legal reply.
+  rejecting any atom other than their one legal reply. Sync
+  errors, malformed disconnect lists, invalid node names, and
+  opaque info terms are covered explicitly.
 - Differential oracle (ADR 0008 + ADR 0017): committed at
   `crates/erly-global/tests/fixtures/global_oracle.toml`,
   generated by `cargo xtask gen-global-oracle`. The probe starts
@@ -362,12 +396,12 @@ expectations.
 
 ## Test strategy
 
-- **Unit tests of decoders** (`tests/decoding.rs`, 38 tests):
+- **Unit tests of decoders** (`tests/decoding.rs`):
   construct reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape,
   including a `BadRpc`-detection test per decoder. Sans-io; no
   `Adapter`, no `GlobalClient`.
-- **Unit tests of encoders** (`tests/encoding.rs`, 35 tests): call
+- **Unit tests of encoders** (`tests/encoding.rs`): call
   `encode_*_call` and assert the `(module, function, args)`
   shape directly, including the lock-id 2-tuple shape and the
   `Nodes` list encoding. Sans-io.
@@ -385,7 +419,10 @@ expectations.
   name, `register_name` it fresh under a new name (`true`),
   `register_name` again on the now-taken name (`false`),
   `re_register_name`, `unregister_name` again, and an
-  uncontested `set_lock`/`del_lock` pair. The `-blocking` crate
+  uncontested `set_lock`/`del_lock` pair. It also invokes
+  `sync/0`, empty-node `sync/1`, and `info/0`; `disconnect/0`
+  remains mock-driven because its intended effect is to tear
+  down live topology. The `-blocking` crate
   inherits oracle discipline per ADR 0016 (adapter-crate
   carve-out).
 - **Differential oracle** (`tests/oracle.rs`, 1 test): decodes the
@@ -405,7 +442,7 @@ expectations.
   decoders (pre-existing); the mutation decoders' reply space is
   small enough (a handful of fixed atoms) that the hand-curated
   unit tests in `tests/decoding.rs` already cover it exhaustively.
-- **Inline error tests** (`src/error.rs`, 2 tests):
+- **Inline error tests** (`src/error.rs`):
   `GlobalError` display and derive correctness.
 
 ## Runtime stance
@@ -438,12 +475,11 @@ foundation-tier for the `global` codec.
   `erly-symbols`, `erly-etf`, and `erly-rpc`. Same-layer
   DAG over `erly-rpc` per ADR 0009. The live sibling pulls
   in the dist stack.
-- **Seven BIFs, seven decoders -- not collapsed.** Unlike
-  `erly-pg`'s `get_members` / `get_local_members` sharing a wire
-  shape, every `global` reply shape here is distinct: list of
-  terms, pid-or-undefined, `yes`/`no`, always-`ok`, always-`yes`,
-  `boolean()`, always-`true`. Seven pure-function decoders, no
-  aliasing.
+- **Decoders follow reply contracts.** The two synchronization
+  arities intentionally share `parse_sync_reply` because OTP gives
+  them the same `ok | {error, Reason}` contract. Other operations
+  retain dedicated parsers for their list, pid-or-undefined,
+  always-atom, boolean, node-list, and opaque-term contracts.
 - **`register_name` returns a plain `bool`, not an outcome
   enum.** Unlike `erly-pg`'s `LeaveOutcome` (which names two
   distinct atoms, `ok`/`not_joined`), `register_name`'s

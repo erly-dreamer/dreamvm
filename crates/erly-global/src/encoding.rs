@@ -203,6 +203,46 @@ pub fn encode_del_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelo
     }
 }
 
+/// Encode `global:sync()`.
+pub fn encode_sync_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("sync"),
+        args: Term::Nil,
+        label: "global:sync/0",
+    }
+}
+
+/// Encode `global:sync(Nodes)`.
+pub fn encode_sync_nodes_call(nodes: Vec<NodeName>) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("sync"),
+        args: list1(node_list(nodes)),
+        label: "global:sync/1",
+    }
+}
+
+/// Encode `global:disconnect()`.
+pub fn encode_disconnect_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("disconnect"),
+        args: Term::Nil,
+        label: "global:disconnect/0",
+    }
+}
+
+/// Encode the undocumented `global:info()` diagnostic call.
+pub fn encode_info_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("info"),
+        args: Term::Nil,
+        label: "global:info/0",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------

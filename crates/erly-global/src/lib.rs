@@ -52,6 +52,10 @@
 //!   different pid (always `yes`).
 //! - `set_lock/1,2` and `del_lock/1,2` set/delete a cluster-wide lock
 //!   identified by `{ResourceId, LockRequesterId}` (see [`LockId`]).
+//! - `sync/0,1` synchronizes global state with every connected node or an
+//!   explicit node subset.
+//! - `disconnect/0` disconnects the peer from every node known to `global`.
+//! - `info/0` returns OTP's undocumented internal state as an opaque term.
 //!
 //! Note that `register_name/2` and `re_register_name/2` use OTP's default
 //! conflict-resolution fun internally -- the fun runs on the peer node and
@@ -77,6 +81,10 @@
 //!   lock.
 //! - [`encode_del_lock_call`] / [`encode_del_lock_nodes_call`] release a
 //!   lock.
+//! - [`encode_sync_call`] / [`encode_sync_nodes_call`] synchronize global
+//!   state.
+//! - [`encode_disconnect_call`] disconnects every node known to `global`.
+//! - [`encode_info_call`] requests OTP's internal diagnostic state.
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_registered_names_reply`] decodes the name list into
@@ -88,9 +96,14 @@
 //! - [`parse_re_register_name_reply`] decodes the always-`yes` reply.
 //! - [`parse_set_lock_reply`] decodes the `boolean()` lock-acquired reply.
 //! - [`parse_del_lock_reply`] decodes the always-`true` reply.
+//! - [`parse_sync_reply`] decodes `ok` or preserves `{error, Reason}`.
+//! - [`parse_disconnect_reply`] validates the returned node-name list.
+//! - [`parse_info_reply`] preserves the private state record as an opaque
+//!   term.
 //!
 //! **Errors**: [`GlobalError`] carries typed failures: `BadRpc` (the
-//! peer's RPC layer returned a `{badrpc, Reason}` envelope) and
+//! peer's RPC layer returned a `{badrpc, Reason}` envelope),
+//! `SyncFailed` (`global:sync/0,1` returned `{error, Reason}`), and
 //! `UnexpectedReply` (the reply did not match the expected shape).
 //!
 //! **Types**: [`LockId`] models the `{ResourceId, LockRequesterId}`
@@ -109,7 +122,9 @@
 //! connection management, no threads, no logging. This crate covers the
 //! `global` query BIFs (`registered_names`, `whereis_name`) and the
 //! mutation BIFs (`register_name/2`, `unregister_name/1`,
-//! `re_register_name/2`, `set_lock/1,2`, `del_lock/1,2`).
+//! `re_register_name/2`, `set_lock/1,2`, `del_lock/1,2`, `sync/0,1`,
+//! `disconnect/0`). The undocumented `info/0` diagnostic is preserved
+//! without interpreting OTP's private record.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -120,14 +135,16 @@ mod error;
 mod types;
 
 pub use decoding::{
-    parse_del_lock_reply, parse_re_register_name_reply, parse_register_name_reply,
-    parse_registered_names_reply, parse_set_lock_reply, parse_unregister_name_reply,
-    parse_whereis_name_reply,
+    parse_del_lock_reply, parse_disconnect_reply, parse_info_reply, parse_re_register_name_reply,
+    parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
+    parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call, encode_re_register_name_call,
-    encode_register_name_call, encode_registered_names_call, encode_set_lock_call,
-    encode_set_lock_nodes_call, encode_unregister_name_call, encode_whereis_name_call,
+    RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
+    encode_info_call, encode_re_register_name_call, encode_register_name_call,
+    encode_registered_names_call, encode_set_lock_call, encode_set_lock_nodes_call,
+    encode_sync_call, encode_sync_nodes_call, encode_unregister_name_call,
+    encode_whereis_name_call,
 };
 pub use error::GlobalError;
 pub use types::LockId;
