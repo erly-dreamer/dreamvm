@@ -52,7 +52,7 @@
 //!         Box::pin(async move {
 //!             connect(&local, &peer, "cookie", &ConnectOptions::default())
 //!                 .await
-//!                 .map_err(|e| ConnectError::Underlying(e.to_string()))
+//!                 .map_err(ConnectError::new)
 //!         })
 //!     },
 //! );
@@ -150,8 +150,8 @@ pub use pool::{EventStream, Pool};
 
 // Re-export shared pool types so callers need only this crate.
 pub use erly_dist_pool_types::{
-    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig,
-    PoolError, PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
+    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerSnapshot, PeerState,
+    PoolConfig, PoolError, PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
 };
 
 // Re-export the async adapter trait and LocalCaller for convenience.

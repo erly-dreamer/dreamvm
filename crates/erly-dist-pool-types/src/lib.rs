@@ -42,7 +42,7 @@
 //! - [`ReconnectPolicy`] - reconnect schedule after a peer drops.
 //! - [`PoolEvent`] - lifecycle event (peer up / down, reconnect
 //!   attempts, queue overflow).
-//! - [`PeerDownReason`], [`PeerState`], [`PeerSnapshot`] - per-peer
+//! - [`PeerDownReason`], [`PeerFailure`], [`PeerState`], [`PeerSnapshot`] - per-peer
 //!   observability.
 //! - [`FanOutResult`], [`FanOutError`], [`SkipReason`] - the return
 //!   shape of `Pool::fan_out`.
@@ -73,6 +73,6 @@ pub mod types;
 
 pub use error::{ConnectError, PoolError};
 pub use types::{
-    FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig, PoolEvent,
-    ReconnectPolicy, ShutdownResult, SkipReason,
+    FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerSnapshot, PeerState, PoolConfig,
+    PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
 };

@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use erly_symbols::NodeName;
 
+use crate::error::ConnectError;
+
 // ---------------------------------------------------------------------------
 // ReconnectPolicy
 // ---------------------------------------------------------------------------
@@ -190,8 +192,8 @@ pub enum PoolEvent {
         node: NodeName,
         /// One-indexed attempt number.
         attempt: u32,
-        /// Stringified error from the connector.
-        error: String,
+        /// Typed error from the connector or liveness probe.
+        error: ConnectError,
         /// When the failure was observed.
         at: Instant,
     },
@@ -321,12 +323,55 @@ impl fmt::Display for PeerDownReason {
     }
 }
 
+impl std::error::Error for PeerDownReason {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AdapterError { source } | Self::SendNetTickFailed { source } => {
+                Some(source.as_ref())
+            }
+            Self::PeerNotResponding | Self::Closed | Self::Panicked(_) | Self::Disconnect => None,
+        }
+    }
+}
+
+/// Most recent failure that moved a peer out of the `Up` state.
+///
+/// Connector and liveness-probe failures retain their typed
+/// [`ConnectError`] source. Failures after a connection reached `Up` retain
+/// the typed [`PeerDownReason`] emitted with the corresponding
+/// [`PoolEvent::PeerDown`].
+#[derive(Debug, Clone)]
+pub enum PeerFailure {
+    /// A connector or liveness probe failed before the peer reached `Up`.
+    Connect(ConnectError),
+    /// An established connection went down.
+    Down(PeerDownReason),
+}
+
+impl fmt::Display for PeerFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect(error) => error.fmt(f),
+            Self::Down(reason) => reason.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PeerFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Connect(error) => Some(error),
+            Self::Down(reason) => Some(reason),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PeerState / PeerSnapshot
 // ---------------------------------------------------------------------------
 
 /// Current lifecycle state of a peer managed by the pool.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum PeerState {
     /// Initial connection is in progress (handshake not yet complete).
     Connecting,
@@ -338,24 +383,21 @@ pub enum PeerState {
         attempt: u32,
         /// When the next reconnect will be attempted.
         next_try_at: Instant,
-        /// Stringified error from the most recent failed attempt (the
-        /// cause of the current `Reconnecting` state). Mirrors
-        /// `PeerState::Failed::last_error`: a caller can observe why
-        /// a peer is mid-backoff, not only why it gave up.
-        last_error: String,
+        /// Typed failure that caused the current reconnect backoff.
+        last_error: PeerFailure,
     },
     /// The peer has failed and will not be retried (either
     /// `ReconnectPolicy::None`, or `max_attempts` exhausted).
     Failed {
         /// When the peer entered the `Failed` state.
         since: Instant,
-        /// Stringified last error.
-        last_error: String,
+        /// Typed failure that exhausted reconnect attempts.
+        last_error: PeerFailure,
     },
 }
 
 /// Snapshot of a single peer's state for observability.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PeerSnapshot {
     /// The peer's node name.
     pub node: NodeName,

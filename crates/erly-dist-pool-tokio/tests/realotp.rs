@@ -56,7 +56,7 @@ impl PeerConnectInfo {
             HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default());
         erly_erldist_tokio::connect(&identity, &self.peer, &self.cookie, &self.options)
             .await
-            .map_err(|error| ConnectError::Underlying(error.to_string()))
+            .map_err(ConnectError::new)
     }
 }
 
@@ -80,7 +80,7 @@ fn make_connector(
         Box::pin(async move {
             match info {
                 Some(info) => info.connect().await,
-                None => Err(ConnectError::Underlying(format!("unknown peer: {node}"))),
+                None => Err(ConnectError::message(format!("unknown peer: {node}"))),
             }
         })
     }

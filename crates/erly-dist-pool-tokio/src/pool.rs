@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use erly_dist_pool_types::{
-    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig,
-    PoolError, PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
+    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerSnapshot, PeerState,
+    PoolConfig, PoolError, PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
 };
 use erly_erldist::{AsyncAdapter, DFlag};
 use erly_rpc::{LocalCaller, Rpc};
@@ -64,11 +64,11 @@ enum PeerInternalState<A: AsyncAdapter> {
     Reconnecting {
         attempt: u32,
         next_try_at: Instant,
-        last_error: String,
+        last_error: PeerFailure,
     },
     Failed {
         since: Instant,
-        last_error: String,
+        last_error: PeerFailure,
     },
 }
 
@@ -1300,11 +1300,11 @@ fn on_connect_failure_inner<A>(
     A::Error: Send + Sync + 'static,
 {
     let now = Instant::now();
-    let error_str = error.to_string();
+    let failure = PeerFailure::Connect(error.clone());
 
     let mut inner_g = inner.lock().unwrap();
     let jitter_rand = sample_jitter_rand(inner_g.config.jitter_seed);
-    let next_state = compute_next_state(reconnect, attempt, error_str.clone(), now, jitter_rand);
+    let next_state = compute_next_state(reconnect, attempt, failure.clone(), now, jitter_rand);
     if !inner_g.peers.contains_key(node) {
         return;
     }
@@ -1313,7 +1313,7 @@ fn on_connect_failure_inner<A>(
     let failed_event = PoolEvent::ReconnectFailed {
         node: node.clone(),
         attempt,
-        error: error_str.clone(),
+        error,
         at: now,
     };
 
@@ -1358,7 +1358,7 @@ fn on_connect_failure_inner<A>(
         NextState::Failed => {
             entry.state = PeerInternalState::Failed {
                 since: now,
-                last_error: error_str,
+                last_error: failure,
             };
         }
     }
@@ -1400,7 +1400,7 @@ fn on_peer_exit_inner<A>(
     A::Error: Send + Sync + 'static,
 {
     let now = Instant::now();
-    let reason_str = reason.to_string();
+    let failure = PeerFailure::Down(reason.clone());
 
     let mut inner_g = inner.lock().unwrap();
     let jitter_rand = sample_jitter_rand(inner_g.config.jitter_seed);
@@ -1419,7 +1419,7 @@ fn on_peer_exit_inner<A>(
 
     let reconnect = entry.reconnect.clone();
     entry.failure_count = entry.failure_count.saturating_add(1);
-    let next_state = compute_next_state(&reconnect, 1, reason_str.clone(), now, jitter_rand);
+    let next_state = compute_next_state(&reconnect, 1, failure.clone(), now, jitter_rand);
 
     let (new_state, retry_after, follow_event) = match &next_state {
         NextState::Reconnecting {
@@ -1445,7 +1445,7 @@ fn on_peer_exit_inner<A>(
         NextState::Failed => (
             PeerInternalState::Failed {
                 since: now,
-                last_error: reason_str,
+                last_error: failure,
             },
             None,
             PoolEvent::ReconnectGaveUp {
@@ -1682,7 +1682,7 @@ enum NextState {
     Reconnecting {
         attempt: u32,
         next_try_at: Instant,
-        last_error: String,
+        last_error: PeerFailure,
     },
     Failed,
 }
@@ -1690,7 +1690,7 @@ enum NextState {
 fn compute_next_state(
     policy: &ReconnectPolicy,
     current_attempt: u32,
-    last_error: String,
+    last_error: PeerFailure,
     now: Instant,
     jitter_sample: f32,
 ) -> NextState {
@@ -1854,7 +1854,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 mod tests {
     use super::{NextState, Pool, PoolLayout, compute_next_state, emit_clean_disconnect};
     use erly_dist_pool_types::{
-        ConnectError, PeerDownReason, PoolConfig, PoolEvent, ReconnectPolicy,
+        ConnectError, PeerDownReason, PeerFailure, PoolConfig, PoolEvent, ReconnectPolicy,
     };
     use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
     use erly_symbols::NodeName;
@@ -2050,7 +2050,7 @@ mod tests {
                 max_attempts: None,
             },
             u32::MAX,
-            "still down".to_owned(),
+            PeerFailure::Connect(ConnectError::message("still down")),
             Instant::now(),
             0.0,
         );
@@ -2072,7 +2072,7 @@ mod tests {
                 max_attempts: None,
             },
             u32::MAX,
-            "still down".to_owned(),
+            PeerFailure::Connect(ConnectError::message("still down")),
             Instant::now(),
             0.0,
         );

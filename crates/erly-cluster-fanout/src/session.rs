@@ -384,7 +384,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .ok_or_else(|| ConnectError::Underlying("queue empty".to_owned()))
+                .ok_or_else(|| ConnectError::message("queue empty".to_owned()))
         });
         pool.add_peer(peer.clone());
 

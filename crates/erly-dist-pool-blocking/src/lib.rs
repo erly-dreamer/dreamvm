@@ -38,7 +38,7 @@
 //!
 //! let mut pool = Pool::with_connector(config, local_caller, move |peer| {
 //!     connect(&local_identity, peer, "cookie", &ConnectOptions::default())
-//!         .map_err(|e| ConnectError::Underlying(e.to_string()))
+//!         .map_err(ConnectError::new)
 //! });
 //!
 //! let target = NodeName::parse("target@127.0.0.1").unwrap();
@@ -121,6 +121,6 @@ pub use erly_rpc::LocalCaller;
 pub use error::{ConnectError, PoolError};
 pub use pool::Pool;
 pub use types::{
-    FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig, PoolEvent,
-    ReconnectPolicy, ShutdownResult, SkipReason,
+    FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerSnapshot, PeerState, PoolConfig,
+    PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
 };

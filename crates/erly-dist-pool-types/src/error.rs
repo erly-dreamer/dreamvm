@@ -1,5 +1,8 @@
 //! Error types shared by the dist-pool crates.
 
+use std::fmt;
+use std::sync::Arc;
+
 use erly_symbols::NodeName;
 
 use crate::types::PeerState;
@@ -11,16 +14,58 @@ use crate::types::PeerState;
 /// Error returned by a connector closure.
 ///
 /// The pool calls `connector(&NodeName) -> Result<A, ConnectError>` each
-/// time it (re)connects a peer. The error carries the stringified
-/// underlying detail; callers that need the typed adapter error keep
-/// their own copy in the closure's environment.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ConnectError {
-    /// The underlying adapter or network returned an error. The original
-    /// typed error is stringified here; the closure environment is the
-    /// right place to retain the typed error for inspection.
-    #[error("connect failed: {0}")]
-    Underlying(String),
+/// time it (re)connects a peer. The typed source is retained in an [`Arc`]
+/// so reconnect events and peer snapshots can remain cloneable.
+#[derive(Debug, Clone)]
+pub struct ConnectError {
+    source: Arc<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+impl ConnectError {
+    /// Wrap a typed connector, network, handshake, or liveness-probe error.
+    pub fn new<E>(source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self {
+            source: Arc::new(source),
+        }
+    }
+
+    /// Construct a connector error when no richer typed source exists.
+    ///
+    /// Real adapter and network errors should use [`ConnectError::new`].
+    pub fn message(message: impl Into<String>) -> Self {
+        Self::new(ConnectMessage(message.into()))
+    }
+
+    /// Borrow the typed source for inspection or downcasting.
+    pub fn source_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self.source.as_ref()
+    }
+}
+
+#[derive(Debug)]
+struct ConnectMessage(String);
+
+impl fmt::Display for ConnectMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ConnectMessage {}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "connect failed: {}", self.source)
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -28,7 +73,7 @@ pub enum ConnectError {
 // ---------------------------------------------------------------------------
 
 /// Errors returned by pool methods.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum PoolError {
     /// The named peer is not registered with this pool.
     #[error("no such peer: {node}")]

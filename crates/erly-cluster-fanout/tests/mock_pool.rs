@@ -79,7 +79,7 @@ fn make_pool(adapters: Vec<Result<MockAdapter, ConnectError>>) -> Pool<MockAdapt
         q.lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(Err(ConnectError::Underlying("queue empty".to_owned())))
+            .unwrap_or(Err(ConnectError::message("queue empty".to_owned())))
     })
 }
 
@@ -102,7 +102,7 @@ fn make_pool_by_node(adapters: Vec<(NodeName, MockAdapter)>) -> Pool<MockAdapter
             .lock()
             .unwrap()
             .remove(node)
-            .ok_or_else(|| ConnectError::Underlying(format!("no adapter for {node}")))
+            .ok_or_else(|| ConnectError::message(format!("no adapter for {node}")))
     })
 }
 
@@ -304,7 +304,7 @@ fn fan_out_connecting_peer_is_skipped() {
         if *node == n_up_clone {
             Ok(healthy_adapter())
         } else {
-            Err(ConnectError::Underlying("refused".to_owned()))
+            Err(ConnectError::message("refused".to_owned()))
         }
     });
 
@@ -351,7 +351,7 @@ fn fan_out_connecting_peer_is_skipped() {
 fn fan_out_empty_pool_all_empty() {
     let local = mock_local_caller();
     let mut pool: Pool<MockAdapter> = Pool::with_connector(PoolConfig::default(), local, |_| {
-        Err(ConnectError::Underlying("no peers".to_owned()))
+        Err(ConnectError::message("no peers".to_owned()))
     });
 
     let mut fleet = FleetSession::new(&mut pool);
@@ -536,7 +536,7 @@ fn whereis_anywhere_no_peers_all_skipped() {
     };
     let local = mock_local_caller();
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, local.clone(), move |_| {
-        Err(ConnectError::Underlying("refused".to_owned()))
+        Err(ConnectError::message("refused".to_owned()))
     });
     pool.add_peer(n1.clone());
     pool.add_peer(n2.clone());
@@ -593,7 +593,7 @@ fn partition_view_surfaces_unreachable_and_skipped() {
         if *node == n_up_clone {
             Ok(healthy_adapter())
         } else {
-            Err(ConnectError::Underlying("refused".to_owned()))
+            Err(ConnectError::message("refused".to_owned()))
         }
     });
 
@@ -657,7 +657,7 @@ fn partition_view_no_peers_all_skipped() {
     };
     let local = mock_local_caller();
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, local.clone(), move |_| {
-        Err(ConnectError::Underlying("refused".to_owned()))
+        Err(ConnectError::message("refused".to_owned()))
     });
     pool.add_peer(n1.clone());
     pool.add_peer(n2.clone());

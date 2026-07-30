@@ -58,7 +58,7 @@ pub use erly_erldist::AsyncAdapter;
 pub use erly_rpc::LocalCaller;
 
 pub use erly_dist_pool_types::{
-    ConnectError, FanOutError, FanOutResult, PeerDownReason,
+    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerFailure,
     PeerSnapshot, PeerState, PoolConfig, PoolError, PoolEvent,
     ReconnectPolicy, ShutdownResult, SkipReason,
 };

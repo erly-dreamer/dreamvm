@@ -138,7 +138,7 @@ impl PeerConnectInfo {
         // enforced form of the "connector must return a live connection"
         // contract.
         erly_erldist_blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
-            .map_err(|e| ConnectError::Underlying(e.to_string()))
+            .map_err(ConnectError::new)
     }
 }
 
@@ -159,7 +159,7 @@ fn make_connector_3(
         } else if *node == info3.peer {
             info3.connect()
         } else {
-            Err(ConnectError::Underlying(format!("unknown peer: {node}")))
+            Err(ConnectError::message(format!("unknown peer: {node}")))
         }
     }
 }
@@ -233,7 +233,7 @@ fn make_pool(
         |conn: &mut DistConnection| {
             conn.health_check(Duration::from_secs(2))
                 .map(|_| ())
-                .map_err(|e| ConnectError::Underlying(format!("health_check: {e}")))
+                .map_err(ConnectError::new)
         },
     );
     pool.add_peer(peer1.clone());

@@ -11,7 +11,8 @@ Shared sans-io types for the pool tier. Holds the public types
 that both `erly-dist-pool-blocking` and `erly-dist-pool-tokio`
 expose: `PoolConfig`, `PoolEvent`, `PeerDownReason`,
 `PeerSnapshot`, `PeerState`, `ReconnectPolicy`, `FanOutResult`,
-`SkipReason`, `PoolError`, `ConnectError`, `ShutdownResult`.
+`SkipReason`, `PoolError`, `ConnectError`, `PeerFailure`,
+`ShutdownResult`.
 
 Extracted so the two runtime-specific pool crates are SIBLINGS
 of each other (not one being upstream of the other). Both depend
@@ -48,6 +49,10 @@ pub struct PoolConfig {
 pub enum ReconnectPolicy { /* per the dist-pool scope docs */ }
 pub enum PoolEvent { /* ... */ }
 pub enum PeerDownReason { /* ... */ }
+pub enum PeerFailure {
+    Connect(ConnectError),
+    Down(PeerDownReason),
+}
 pub struct PeerSnapshot { /* ... */ }
 pub enum PeerState { /* ... */ }
 pub struct FanOutResult<R, E> {
@@ -65,8 +70,15 @@ pub enum PoolError {
     PeerUnavailable { node: NodeName, state: PeerState },
     PeerExited { node: NodeName },
 }
-pub enum ConnectError {
-    Underlying(String),
+pub struct ConnectError { /* typed source behind Arc */ }
+impl ConnectError {
+    pub fn new<E: std::error::Error + Send + Sync + 'static>(
+        source: E,
+    ) -> Self;
+    pub fn message(message: impl Into<String>) -> Self;
+    pub fn source_ref(
+        &self,
+    ) -> &(dyn std::error::Error + Send + Sync + 'static);
 }
 pub struct ShutdownResult { /* ... */ }
 ```
@@ -76,8 +88,9 @@ pub struct ShutdownResult { /* ... */ }
 - All shared type declarations.
 - `impl Display` / `impl Debug` for the error and event
   types.
-- `PartialEq` / `Eq` where stable (event variants without
-  Instant fields can be Eq; events with Instant fields can't).
+- `PartialEq` / `Eq` where stable. Events, snapshots, and
+  connector failures carry clocks or typed errors and are not
+  structurally comparable.
 
 ### Out of scope
 

@@ -70,7 +70,7 @@ impl PeerConnectInfo {
         let identity =
             HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default());
         erly_erldist_blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
-            .map_err(|e| ConnectError::Underlying(e.to_string()))
+            .map_err(ConnectError::new)
     }
 }
 
@@ -92,7 +92,7 @@ fn make_connector_3(
         } else if *node == info3.peer {
             info3.connect()
         } else {
-            Err(ConnectError::Underlying(format!("unknown peer: {node}")))
+            Err(ConnectError::message(format!("unknown peer: {node}")))
         }
     }
 }

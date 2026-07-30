@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use erly_dist_pool_tokio::{
-    ConnectError, FanOutError, LocalCaller, PeerDownReason, PeerState, Pool, PoolConfig, PoolError,
-    PoolEvent, PoolLayout, SkipReason,
+    ConnectError, FanOutError, LocalCaller, PeerDownReason, PeerFailure, PeerState, Pool,
+    PoolConfig, PoolError, PoolEvent, PoolLayout, SkipReason,
 };
 use erly_dist_pool_types::ReconnectPolicy;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
@@ -32,6 +32,19 @@ fn no_reconnect_config() -> PoolConfig {
         ..Default::default()
     }
 }
+
+#[derive(Debug)]
+struct MarkerConnectError {
+    code: u16,
+}
+
+impl std::fmt::Display for MarkerConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "marker connect error {}", self.code)
+    }
+}
+
+impl std::error::Error for MarkerConnectError {}
 
 /// Build a pool whose connector always returns a MockAsyncAdapter in reply mode.
 /// `replies` is the list of terms the mock will send back per call.
@@ -64,7 +77,7 @@ fn failing_pool_with_layout(layout: PoolLayout) -> Pool<MockAsyncAdapter> {
         layout,
         |_node| {
             futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                ConnectError::Underlying("refused".to_owned()),
+                ConnectError::message("refused".to_owned()),
             ))
         },
     )
@@ -1225,9 +1238,9 @@ async fn connect_failure_emits_reconnect_events() {
         test_local_caller(),
         PoolLayout::TaskPerPeer,
         |_node| {
-            futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                ConnectError::Underlying("injected failure".into()),
-            ))
+            futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(ConnectError::new(
+                MarkerConnectError { code: 111 },
+            )))
         },
     );
 
@@ -1258,6 +1271,43 @@ async fn connect_failure_emits_reconnect_events() {
         event_kinds.contains(&"ReconnectGaveUp"),
         "expected ReconnectGaveUp after max_attempts=1; got: {event_kinds:?}"
     );
+
+    let event_error = events
+        .iter()
+        .find_map(|event| match event {
+            PoolEvent::ReconnectFailed { error, .. } => Some(error),
+            _ => None,
+        })
+        .expect("typed reconnect failure");
+    assert_eq!(
+        event_error
+            .source_ref()
+            .downcast_ref::<MarkerConnectError>()
+            .expect("event preserves connector error")
+            .code,
+        111
+    );
+
+    let snapshot = pool
+        .peers()
+        .into_iter()
+        .find(|snapshot| snapshot.node == node)
+        .expect("failed peer remains registered");
+    let PeerState::Failed {
+        last_error: PeerFailure::Connect(error),
+        ..
+    } = snapshot.state
+    else {
+        panic!("expected typed connector failure in snapshot");
+    };
+    assert_eq!(
+        error
+            .source_ref()
+            .downcast_ref::<MarkerConnectError>()
+            .expect("snapshot preserves connector error")
+            .code,
+        111
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1282,7 +1332,7 @@ async fn gave_up_fires_when_max_attempts_greater_than_one() {
         PoolLayout::TaskPerPeer,
         |_node| {
             futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                ConnectError::Underlying("permanent failure".into()),
+                ConnectError::message("permanent failure"),
             ))
         },
     );
@@ -1321,7 +1371,7 @@ async fn add_peer_with_policy_overrides_pool_reconnect_policy() {
             let attempt = attempts_for_connector.fetch_add(1, Ordering::SeqCst);
             if attempt == 0 {
                 futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                    ConnectError::Underlying("first failure".into()),
+                    ConnectError::message("first failure"),
                 ))
             } else {
                 let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
@@ -1365,7 +1415,7 @@ async fn max_attempts_zero_fails_without_reconnect_attempt() {
         PoolLayout::TaskPerPeer,
         |_node| {
             futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                ConnectError::Underlying("permanent failure".into()),
+                ConnectError::message("permanent failure"),
             ))
         },
     );
@@ -1420,7 +1470,7 @@ async fn reconnecting_snapshot_exposes_last_error() {
         PoolLayout::TaskPerPeer,
         |_node| {
             futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                ConnectError::Underlying("dns lookup failed".into()),
+                ConnectError::message("dns lookup failed"),
             ))
         },
     );
@@ -1442,7 +1492,7 @@ async fn reconnecting_snapshot_exposes_last_error() {
 
     let last_error = last_error.expect("peer should be Reconnecting with a last_error");
     assert!(
-        last_error.contains("dns lookup failed"),
+        last_error.to_string().contains("dns lookup failed"),
         "Reconnecting.last_error should carry the connect failure detail; got: {last_error:?}"
     );
 }
@@ -1478,7 +1528,7 @@ async fn pool_drop_aborts_pending_reconnect_timer() {
         PoolLayout::TaskPerPeer,
         |_node| {
             futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                ConnectError::Underlying("force-failure".into()),
+                ConnectError::message("force-failure"),
             ))
         },
     );
@@ -1647,7 +1697,7 @@ async fn exponential_backoff_delay_follows_power_of_two_scaling() {
         PoolLayout::TaskPerPeer,
         |_node| {
             futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                ConnectError::Underlying("always fails".into()),
+                ConnectError::message("always fails"),
             ))
         },
     );
@@ -1736,7 +1786,7 @@ async fn jitter_seed_produces_reproducible_delays() {
             PoolLayout::TaskPerPeer,
             |_node| {
                 futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                    ConnectError::Underlying("always fails".into()),
+                    ConnectError::message("always fails"),
                 ))
             },
         );

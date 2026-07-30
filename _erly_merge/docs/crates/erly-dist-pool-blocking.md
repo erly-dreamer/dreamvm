@@ -40,7 +40,7 @@ pub use erly_rpc::LocalCaller;
 // Shared types from erly-dist-pool-types (sans-io).
 pub use erly_dist_pool_types::{
     PoolConfig, ReconnectPolicy, PoolEvent, PeerDownReason,
-    PeerSnapshot, PeerState, FanOutResult, FanOutError,
+    PeerFailure, PeerSnapshot, PeerState, FanOutResult, FanOutError,
     SkipReason, PoolError, ConnectError, ShutdownResult,
 };
 
@@ -72,7 +72,7 @@ pub enum PoolEvent {
     PeerDown { node: NodeName, reason: PeerDownReason, at: Instant },
     ReconnectAttempt { node: NodeName, attempt: u32, at: Instant },
     ReconnectFailed {
-        node: NodeName, attempt: u32, error: String, at: Instant
+        node: NodeName, attempt: u32, error: ConnectError, at: Instant
     },
     ReconnectGaveUp { node: NodeName, attempts: u32, at: Instant },
     EventsDropped { dropped: usize, at: Instant },
@@ -101,8 +101,12 @@ pub struct PeerSnapshot {
 pub enum PeerState {
     Connecting,
     Up,
-    Reconnecting { attempt: u32, next_try_at: Instant, last_error: String },
-    Failed { since: Instant, last_error: String },
+    Reconnecting {
+        attempt: u32,
+        next_try_at: Instant,
+        last_error: PeerFailure,
+    },
+    Failed { since: Instant, last_error: PeerFailure },
 }
 
 pub struct FanOutResult<R, E> {
@@ -122,9 +126,11 @@ pub enum PoolError {
     PeerExited { node: NodeName },
 }
 
-pub enum ConnectError {
-    #[error("connect failed: {0}")]
-    Underlying(String),
+pub struct ConnectError { /* typed source behind Arc */ }
+
+pub enum PeerFailure {
+    Connect(ConnectError),
+    Down(PeerDownReason),
 }
 
 pub struct ShutdownResult {

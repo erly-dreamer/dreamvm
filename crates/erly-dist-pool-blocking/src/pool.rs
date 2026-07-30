@@ -28,8 +28,8 @@ use rand::{Rng as _, SeedableRng as _};
 
 use crate::error::{ConnectError, PoolError};
 use crate::types::{
-    FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig, PoolEvent,
-    ReconnectPolicy, ShutdownResult, SkipReason,
+    FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerSnapshot, PeerState, PoolConfig,
+    PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
 };
 
 // ---------------------------------------------------------------------------
@@ -99,7 +99,7 @@ enum WorkerEvent {
     ReconnectFailed {
         node: NodeName,
         attempt: u32,
-        error: String,
+        error: ConnectError,
         at: Instant,
     },
     ReconnectGaveUp {
@@ -195,12 +195,13 @@ enum WorkerState {
     Reconnecting {
         attempt: u32,
         next_try_at: Instant,
-        last_error: String,
+        last_error: PeerFailure,
     },
     Failed {
         since: Instant,
-        last_error: String,
+        last_error: PeerFailure,
     },
+    Shutdown,
 }
 
 /// Attempt one connection. Returns the next state for the worker loop.
@@ -237,16 +238,15 @@ where
             // Verify liveness before declaring Up.
             let probe_err = liveness_probe.and_then(|p| p(&mut adapter).err());
             if let Some(e) = probe_err {
-                let error_str = e.to_string();
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::ReconnectFailed {
                     node: node.clone(),
                     attempt,
-                    error: error_str.clone(),
+                    error: e.clone(),
                     at: now,
                 });
-                let new_state = make_reconnect_state(config, attempt, error_str, now);
+                let new_state = make_reconnect_state(config, attempt, PeerFailure::Connect(e), now);
                 if matches!(new_state, WorkerState::Failed { .. }) {
                     emit_snapshot(event_tx, node, &new_state, *failure_count, None);
                     let _ = event_tx.send(WorkerEvent::ReconnectGaveUp {
@@ -293,16 +293,15 @@ where
             )
         }
         Err(e) => {
-            let error_str = e.to_string();
             let now = Instant::now();
             *failure_count = failure_count.saturating_add(1);
             let _ = event_tx.send(WorkerEvent::ReconnectFailed {
                 node: node.clone(),
                 attempt,
-                error: error_str.clone(),
+                error: e.clone(),
                 at: now,
             });
-            let new_state = make_reconnect_state(config, attempt, error_str, now);
+            let new_state = make_reconnect_state(config, attempt, PeerFailure::Connect(e), now);
             if matches!(new_state, WorkerState::Failed { .. }) {
                 emit_snapshot(event_tx, node, &new_state, *failure_count, None);
                 let _ = event_tx.send(WorkerEvent::ReconnectGaveUp {
@@ -319,12 +318,8 @@ where
 }
 
 /// Main poll loop. Returns the next `WorkerState` after the connection drops
-/// or a Shutdown command arrives. `true` exit is indicated by returning
-/// `WorkerState::Failed { last_error: "shutdown" }` from a Shutdown command.
-///
-/// Uses a convention: returns `WorkerState::Failed { last_error: "shutdown" }`
-/// when the caller should exit the outer loop. The outer loop checks for
-/// `"shutdown"` and returns from `run_worker`.
+/// or a shutdown command arrives. [`WorkerState::Shutdown`] tells the outer
+/// loop to exit.
 fn poll_loop<A>(
     node: &NodeName,
     adapter: &mut A,
@@ -342,16 +337,15 @@ where
         let events = match adapter.poll(WORKER_POLL_TIMEOUT) {
             Ok(evs) => evs,
             Err(e) => {
-                let msg = e.to_string();
                 let reason = map_adapter_error(e);
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::PeerDown {
                     node: node.clone(),
-                    reason,
+                    reason: reason.clone(),
                     at: now,
                 });
-                let ns = make_reconnect_state(config, 1, msg, now);
+                let ns = make_reconnect_state(config, 1, PeerFailure::Down(reason), now);
                 emit_snapshot(event_tx, node, &ns, *failure_count, None);
                 if matches!(ns, WorkerState::Failed { .. }) {
                     let _ = event_tx.send(WorkerEvent::ReconnectGaveUp {
@@ -372,16 +366,15 @@ where
         // Flush outbound messages the Rpc produced.
         while let Some(out) = rpc.take_outbound() {
             if let Err(e) = adapter.send(out) {
-                let msg = e.to_string();
                 let reason = map_adapter_error(e);
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::PeerDown {
                     node: node.clone(),
-                    reason,
+                    reason: reason.clone(),
                     at: now,
                 });
-                let ns = make_reconnect_state(config, 1, msg, now);
+                let ns = make_reconnect_state(config, 1, PeerFailure::Down(reason), now);
                 emit_snapshot(event_tx, node, &ns, *failure_count, None);
                 if matches!(ns, WorkerState::Failed { .. }) {
                     let _ = event_tx.send(WorkerEvent::ReconnectGaveUp {
@@ -397,16 +390,15 @@ where
         // Check for Closed event.
         for ev in &events {
             if let DistEvent::Closed { reason } = ev {
-                let detail = nodedown_detail(reason);
                 let peer_reason = map_nodedown_reason(reason.clone());
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::PeerDown {
                     node: node.clone(),
-                    reason: peer_reason,
+                    reason: peer_reason.clone(),
                     at: now,
                 });
-                let ns = make_reconnect_state(config, 1, detail.to_owned(), now);
+                let ns = make_reconnect_state(config, 1, PeerFailure::Down(peer_reason), now);
                 emit_snapshot(event_tx, node, &ns, *failure_count, None);
                 if matches!(ns, WorkerState::Failed { .. }) {
                     let _ = event_tx.send(WorkerEvent::ReconnectGaveUp {
@@ -426,11 +418,7 @@ where
                     f(adapter, rpc);
                 }
                 Ok(PeerCmd::Shutdown) | Err(TryRecvError::Disconnected) => {
-                    // Signal to outer loop to exit.
-                    return WorkerState::Failed {
-                        since: Instant::now(),
-                        last_error: "__shutdown__".to_owned(),
-                    };
+                    return WorkerState::Shutdown;
                 }
                 Err(TryRecvError::Empty) => break,
             }
@@ -477,6 +465,7 @@ fn emit_snapshot(
             },
             None,
         ),
+        WorkerState::Shutdown => return,
     };
     let snapshot = PeerSnapshot {
         node: node.clone(),
@@ -493,7 +482,7 @@ fn emit_snapshot(
 fn make_reconnect_state(
     config: &PoolConfig,
     attempt: u32,
-    error: String,
+    error: PeerFailure,
     now: Instant,
 ) -> WorkerState {
     let jitter = sample_jitter_rand(config.jitter_seed);
@@ -654,108 +643,112 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         let config = self.config.clone();
         let node_for_thread = node.clone();
 
-        let worker = thread::Builder::new()
-            .name(format!("pool-{}", node))
-            .spawn(move || {
-                // `AssertUnwindSafe` is justified here: the captured state
-                // (Arc'd connector/probe, LocalCaller, crossbeam Sender/Receiver,
-                // PoolConfig) is logically safe to use after a panic in another
-                // part of the closure -- each capture is either a reference-
-                // counted handle or a plain-data config. A panic inside the
-                // worker loop does not leave any of these in a partially-mutated
-                // state that would be unsound to observe. The mutable state
-                // (`failure_count`, `state`) is local to the closure and is
-                // discarded when the closure exits.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut state = WorkerState::Connecting;
-                    let mut failure_count: u64 = 0;
+        let worker =
+            thread::Builder::new()
+                .name(format!("pool-{}", node))
+                .spawn(move || {
+                    // `AssertUnwindSafe` is justified here: the captured state
+                    // (Arc'd connector/probe, LocalCaller, crossbeam Sender/Receiver,
+                    // PoolConfig) is logically safe to use after a panic in another
+                    // part of the closure -- each capture is either a reference-
+                    // counted handle or a plain-data config. A panic inside the
+                    // worker loop does not leave any of these in a partially-mutated
+                    // state that would be unsound to observe. The mutable state
+                    // (`failure_count`, `state`) is local to the closure and is
+                    // discarded when the closure exits.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut state = WorkerState::Connecting;
+                        let mut failure_count: u64 = 0;
 
-                    loop {
-                        match state {
-                            WorkerState::Connecting => {
-                                state = do_connect(
-                                    &node_for_thread,
-                                    &connector,
-                                    liveness_probe.as_deref(),
-                                    &local_caller,
-                                    &cmd_rx,
-                                    &event_tx,
-                                    &worker_waker,
-                                    &config,
-                                    1,
-                                    false,
-                                    &mut failure_count,
-                                );
-                                if matches!(&state, WorkerState::Failed { last_error, .. } if last_error == "__shutdown__") {
+                        loop {
+                            match state {
+                                WorkerState::Connecting => {
+                                    state = do_connect(
+                                        &node_for_thread,
+                                        &connector,
+                                        liveness_probe.as_deref(),
+                                        &local_caller,
+                                        &cmd_rx,
+                                        &event_tx,
+                                        &worker_waker,
+                                        &config,
+                                        1,
+                                        false,
+                                        &mut failure_count,
+                                    );
+                                }
+
+                                WorkerState::Up { .. } => {
+                                    // Should not be reached; poll_loop is entered from do_connect.
+                                    // If somehow reached, treat as terminal.
                                     return;
                                 }
-                            }
 
-                            WorkerState::Up { .. } => {
-                                // Should not be reached; poll_loop is entered from do_connect.
-                                // If somehow reached, treat as terminal.
-                                return;
-                            }
-
-                            WorkerState::Reconnecting { attempt, next_try_at, .. } => {
-                                let sleep_dur = next_try_at.saturating_duration_since(Instant::now());
-                                if !sleep_dur.is_zero() {
-                                    match cmd_rx.recv_timeout(sleep_dur) {
-                                        Ok(PeerCmd::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                                            return;
-                                        }
-                                        Ok(PeerCmd::WithAdapter(f)) => drop(f),
-                                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                                    }
-                                }
-                                state = do_connect(
-                                    &node_for_thread,
-                                    &connector,
-                                    liveness_probe.as_deref(),
-                                    &local_caller,
-                                    &cmd_rx,
-                                    &event_tx,
-                                    &worker_waker,
-                                    &config,
+                                WorkerState::Reconnecting {
                                     attempt,
-                                    true,
-                                    &mut failure_count,
-                                );
-                                if matches!(&state, WorkerState::Failed { last_error, .. } if last_error == "__shutdown__") {
+                                    next_try_at,
+                                    ..
+                                } => {
+                                    let sleep_dur =
+                                        next_try_at.saturating_duration_since(Instant::now());
+                                    if !sleep_dur.is_zero() {
+                                        match cmd_rx.recv_timeout(sleep_dur) {
+                                            Ok(PeerCmd::Shutdown)
+                                            | Err(
+                                                crossbeam_channel::RecvTimeoutError::Disconnected,
+                                            ) => {
+                                                return;
+                                            }
+                                            Ok(PeerCmd::WithAdapter(f)) => drop(f),
+                                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                                        }
+                                    }
+                                    state = do_connect(
+                                        &node_for_thread,
+                                        &connector,
+                                        liveness_probe.as_deref(),
+                                        &local_caller,
+                                        &cmd_rx,
+                                        &event_tx,
+                                        &worker_waker,
+                                        &config,
+                                        attempt,
+                                        true,
+                                        &mut failure_count,
+                                    );
+                                }
+
+                                WorkerState::Failed { .. } => {
+                                    drain_until_shutdown(&cmd_rx);
                                     return;
                                 }
-                            }
-
-                            WorkerState::Failed { .. } => {
-                                drain_until_shutdown(&cmd_rx);
-                                return;
+                                WorkerState::Shutdown => return,
                             }
                         }
+                    }));
+
+                    if let Err(panic_payload) = result {
+                        // Extract a human-readable string from the panic payload.
+                        // Standard panic!("msg") gives &str or String; everything
+                        // else is represented as a fixed placeholder.
+                        let payload = panic_payload
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| {
+                                panic_payload
+                                    .downcast_ref::<&str>()
+                                    .map(|s| (*s).to_owned())
+                            })
+                            .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+
+                        let _ = event_tx.send(WorkerEvent::Panicked {
+                            node: node_for_thread,
+                            payload,
+                            at: Instant::now(),
+                        });
                     }
-                }));
-
-                if let Err(panic_payload) = result {
-                    // Extract a human-readable string from the panic payload.
-                    // Standard panic!("msg") gives &str or String; everything
-                    // else is represented as a fixed placeholder.
-                    let payload = panic_payload
-                        .downcast_ref::<String>()
-                        .cloned()
-                        .or_else(|| {
-                            panic_payload
-                                .downcast_ref::<&str>()
-                                .map(|s| (*s).to_owned())
-                        })
-                        .unwrap_or_else(|| "<non-string panic payload>".to_owned());
-
-                    let _ = event_tx.send(WorkerEvent::Panicked {
-                        node: node_for_thread,
-                        payload,
-                        at: Instant::now(),
-                    });
-                }
-            })
-            .expect("failed to spawn pool worker thread");
+                })
+                .expect("failed to spawn pool worker thread");
 
         let snapshot = PeerSnapshot {
             node: node.clone(),
@@ -1243,7 +1236,7 @@ enum NextReconnect {
     Reconnecting {
         attempt: u32,
         next_try_at: Instant,
-        last_error: String,
+        last_error: PeerFailure,
     },
     Failed,
 }
@@ -1251,7 +1244,7 @@ enum NextReconnect {
 fn compute_next_state(
     policy: &ReconnectPolicy,
     current_attempt: u32,
-    last_error: String,
+    last_error: PeerFailure,
     now: Instant,
     jitter_sample: f32,
 ) -> NextReconnect {
@@ -1333,14 +1326,6 @@ fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
         NodeDownReason::SendNetTickFailed { source } => {
             PeerDownReason::SendNetTickFailed { source }
         }
-    }
-}
-
-fn nodedown_detail(reason: &NodeDownReason) -> &'static str {
-    match reason {
-        NodeDownReason::NetTickTimeout => "net tick timeout",
-        NodeDownReason::ConnectionClosed => "connection closed",
-        NodeDownReason::SendNetTickFailed { .. } => "send net tick failed",
     }
 }
 
@@ -1449,7 +1434,7 @@ mod tests {
                 max_attempts: None,
             },
             u32::MAX,
-            "still down".to_owned(),
+            PeerFailure::Connect(ConnectError::message("still down")),
             Instant::now(),
             0.0,
         );
@@ -1471,7 +1456,7 @@ mod tests {
                 max_attempts: None,
             },
             u32::MAX,
-            "still down".to_owned(),
+            PeerFailure::Connect(ConnectError::message("still down")),
             Instant::now(),
             0.0,
         );

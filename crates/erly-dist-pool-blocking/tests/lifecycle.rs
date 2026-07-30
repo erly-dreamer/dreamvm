@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use erly_dist_pool_blocking::Pool;
 use erly_dist_pool_blocking::{
-    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerState, PoolConfig, PoolError,
-    PoolEvent, ReconnectPolicy, SkipReason,
+    ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerState, PoolConfig,
+    PoolError, PoolEvent, ReconnectPolicy, SkipReason,
 };
 use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
 use erly_symbols::NodeName;
@@ -26,6 +26,19 @@ use erly_symbols::NodeName;
 const BUDGET: Duration = Duration::from_secs(30);
 /// Short budget for tests that expect rapid transitions.
 const SHORT: Duration = Duration::from_millis(1);
+
+#[derive(Debug)]
+struct MarkerConnectError {
+    code: u16,
+}
+
+impl std::fmt::Display for MarkerConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "marker connect error {}", self.code)
+    }
+}
+
+impl std::error::Error for MarkerConnectError {}
 
 fn node(s: &str) -> NodeName {
     NodeName::parse(s).unwrap()
@@ -54,7 +67,7 @@ fn pool_from_list(
         q.lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(Err(ConnectError::Underlying("queue empty".to_owned())))
+            .unwrap_or(Err(ConnectError::message("queue empty".to_owned())))
     })
 }
 
@@ -119,7 +132,7 @@ fn connecting_to_up_on_success() {
 #[test]
 fn connecting_to_failed_on_none_policy() {
     let mut pool = pool_from_list(
-        vec![Err(ConnectError::Underlying("refused".to_owned()))],
+        vec![Err(ConnectError::new(MarkerConnectError { code: 61 }))],
         ReconnectPolicy::None,
     );
     let n = node("fail_none@127.0.0.1");
@@ -130,14 +143,39 @@ fn connecting_to_failed_on_none_policy() {
         events.iter().any(is_reconnect_failed),
         "expected ReconnectFailed"
     );
+    let event_error = events
+        .iter()
+        .find_map(|event| match event {
+            PoolEvent::ReconnectFailed { error, .. } => Some(error),
+            _ => None,
+        })
+        .expect("typed reconnect failure");
+    assert_eq!(
+        event_error
+            .source_ref()
+            .downcast_ref::<MarkerConnectError>()
+            .expect("event preserves connector error")
+            .code,
+        61
+    );
     assert!(events.iter().any(is_gave_up), "expected ReconnectGaveUp");
 
     let peers = pool.peers();
     let snap = peers.iter().find(|p| p.node == n).unwrap();
-    assert!(
-        matches!(snap.state, PeerState::Failed { .. }),
-        "expected Failed; got {:?}",
-        snap.state
+    let PeerState::Failed {
+        last_error: PeerFailure::Connect(error),
+        ..
+    } = &snap.state
+    else {
+        panic!("expected typed connector failure; got {:?}", snap.state);
+    };
+    assert_eq!(
+        error
+            .source_ref()
+            .downcast_ref::<MarkerConnectError>()
+            .expect("snapshot preserves connector error")
+            .code,
+        61
     );
 }
 
@@ -146,7 +184,7 @@ fn connecting_to_failed_on_none_policy() {
 fn reconnecting_to_up_after_one_failure() {
     let mut pool = pool_from_list(
         vec![
-            Err(ConnectError::Underlying("blip".to_owned())),
+            Err(ConnectError::message("blip".to_owned())),
             Ok(healthy_adapter()),
         ],
         ReconnectPolicy::FixedDelay {
@@ -177,8 +215,8 @@ fn reconnecting_to_up_after_one_failure() {
 fn gave_up_after_max_attempts() {
     let mut pool = pool_from_list(
         vec![
-            Err(ConnectError::Underlying("fail1".to_owned())),
-            Err(ConnectError::Underlying("fail2".to_owned())),
+            Err(ConnectError::message("fail1".to_owned())),
+            Err(ConnectError::message("fail2".to_owned())),
         ],
         ReconnectPolicy::FixedDelay {
             delay: Duration::ZERO,
@@ -364,9 +402,9 @@ fn fan_out_failed_peer_is_skipped() {
         if *node == n_up_c {
             Ok(healthy_adapter())
         } else if *node == n_fail_c {
-            Err(ConnectError::Underlying("refused".to_owned()))
+            Err(ConnectError::message("refused".to_owned()))
         } else {
-            Err(ConnectError::Underlying("unknown peer".to_owned()))
+            Err(ConnectError::message("unknown peer".to_owned()))
         }
     });
     pool.add_peer(n_up.clone());
@@ -405,7 +443,7 @@ fn fan_out_failed_peer_is_skipped() {
 fn fan_out_empty_pool() {
     let local = mock_local_caller();
     let mut pool: Pool<MockAdapter> = Pool::with_connector(PoolConfig::default(), local, |_| {
-        Err(ConnectError::Underlying("empty".to_owned()))
+        Err(ConnectError::message("empty".to_owned()))
     });
 
     let result: FanOutResult<u32, FanOutError> = pool.fan_out(|_node, _adapter, _rpc| 0u32, BUDGET);
@@ -485,7 +523,7 @@ fn erpc_disabled_when_spawn_not_negotiated() {
 fn with_peer_unknown_returns_no_such_peer() {
     let local = mock_local_caller();
     let mut pool: Pool<MockAdapter> = Pool::with_connector(PoolConfig::default(), local, |_| {
-        Err(ConnectError::Underlying("no".to_owned()))
+        Err(ConnectError::message("no".to_owned()))
     });
     let n = node("ghost@127.0.0.1");
 
@@ -511,7 +549,7 @@ fn with_peer_registered_non_up_returns_peer_unavailable() {
         jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, local, |_| {
-        Err(ConnectError::Underlying("refused".to_owned()))
+        Err(ConnectError::message("refused".to_owned()))
     });
     let n = node("unavailable@127.0.0.1");
     pool.add_peer(n.clone());
@@ -536,7 +574,7 @@ fn with_peer_registered_non_up_returns_peer_unavailable() {
 fn poll_events_zero_returns_immediately() {
     let local = mock_local_caller();
     let mut pool: Pool<MockAdapter> = Pool::with_connector(PoolConfig::default(), local, |_| {
-        Err(ConnectError::Underlying("no".to_owned()))
+        Err(ConnectError::message("no".to_owned()))
     });
     let start = Instant::now();
     let events = pool.poll_events(Duration::ZERO);
@@ -582,7 +620,7 @@ fn remove_peer_up_emits_disconnect() {
 #[test]
 fn remove_peer_non_up_no_event() {
     let mut pool = pool_from_list(
-        vec![Err(ConnectError::Underlying("refused".to_owned()))],
+        vec![Err(ConnectError::message("refused".to_owned()))],
         ReconnectPolicy::None,
     );
     let n = node("rm_fail@127.0.0.1");
@@ -649,8 +687,8 @@ fn liveness_probe_failure_does_not_emit_peer_down() {
     };
     let pool = Pool::with_connector(config, local, |_| Ok(healthy_adapter()));
     // Attach a probe that always fails with a typed ConnectError.
-    let mut pool = pool
-        .with_liveness_probe(|_adapter| Err(ConnectError::Underlying("probe refused".to_owned())));
+    let mut pool =
+        pool.with_liveness_probe(|_adapter| Err(ConnectError::message("probe refused".to_owned())));
 
     let n = node("probe_fail@127.0.0.1");
     pool.add_peer(n.clone());

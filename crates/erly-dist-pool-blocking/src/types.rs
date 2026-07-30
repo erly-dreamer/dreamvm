@@ -5,6 +5,6 @@
 //! rather than one being upstream of the other.
 
 pub use erly_dist_pool_types::{
-    FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig, PoolEvent,
-    ReconnectPolicy, ShutdownResult, SkipReason,
+    FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerSnapshot, PeerState, PoolConfig,
+    PoolEvent, ReconnectPolicy, ShutdownResult, SkipReason,
 };
