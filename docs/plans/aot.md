@@ -36,8 +36,10 @@ literal ETF, a retained bit-syntax command material, and a retained select-case
 vector, plus a retained operand vector with dense literal references, then
 executes the matching ordinary entries natively against pinned C BEAM. A
 retained map-association entry also accepts and returns heap-owned maps across
-the native boundary while preserving pinned C BEAM behavior. AOT remains
-unavailable to users until the product-decision gate is complete.
+the native boundary while preserving pinned C BEAM behavior. Dynamic
+float-register entries remain rejected from static retention, with a generated
+release preserving their typed bytecode behavior against pinned C BEAM. AOT
+remains unavailable to users until the product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -136,6 +138,9 @@ unavailable to users until the product-decision gate is complete.
 > A retained `map_ops_test:assoc_guarded/3` entry updates a heap-owned map
 > through the indirect runtime-helper table, returns the complete map to its
 > bytecode wrapper, and preserves the pinned C BEAM field values.
+> A generated release records `float_arith:fadd_args/2` as rejected, observes
+> no retained execution, and preserves real `fconv` plus `fadd` behavior
+> through typed bytecode against pinned C BEAM.
 > Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
@@ -256,7 +261,10 @@ unavailable to users until the product-decision gate is complete.
   unsupported by static AOT, proves assembly emits no object or manifest,
   exposes an empty linked catalog, observes no retained execution, and
   preserves the pinned reference-tagged self-send and matched selective-receive
-  result through typed bytecode. Broader semantic-mode coverage remains open.
+  result through typed bytecode. A generated release records the exact
+  `float_arith:fadd_args/2` float-register entry as rejected, observes no
+  retained execution, and preserves its pinned `fconv` plus `fadd` result
+  through typed bytecode. Broader semantic-mode coverage remains open.
 
 ### A4 — certification and product decision
 
@@ -444,6 +452,9 @@ completes natively, and preserves the pinned C BEAM list result.
 Generated-release map coverage proves a retained guarded entry accepts a
 heap-owned map, performs `put_map_assoc` through the indirect helper table, and
 returns the complete update to bytecode with the pinned C BEAM field values.
+Generated-release float coverage proves the exact dynamic float-register entry
+remains rejected from static retention, performs no retained execution, and
+preserves its pinned C BEAM `fconv` plus `fadd` result through typed bytecode.
 Broader runtime-semantic certification remains open.
 
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

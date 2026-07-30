@@ -5543,6 +5543,26 @@ mod tests {
     }
 
     #[test]
+    fn generated_static_catalog_runs_float_arithmetic_through_typed_bytecode() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "float_arith",
+            retained_function: "fadd_args",
+            run_function: "fadd_args",
+            args: &[
+                StaticExecutionArgument::Integer(2),
+                StaticExecutionArgument::Integer(3),
+            ],
+            expected_result: "true",
+            artifact: StaticArtifactExpectation::RejectedEntry,
+            required_material_kind: None,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallback,
+        });
+    }
+
+    #[test]
     fn generated_recursive_static_catalog_executes_exact_fixture() {
         generated_static_catalog_executes_case(StaticExecutionCase {
             fixture: "rec_mutual",
