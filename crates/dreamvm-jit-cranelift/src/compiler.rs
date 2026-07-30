@@ -21009,6 +21009,131 @@ mod tests {
 
     #[cfg(feature = "unsafe-jit")]
     #[test]
+    fn retained_recursive_deopt_replay_matches_bytecode_until_group_demotion() {
+        const BUDGET: i32 = 100_000_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_recursive_accounting_fixture(&bif_table, "deopt_ev", 2);
+        assert_eq!(fixture.role, NativeFunctionRole::FusedEntry);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, fixture.registration);
+        hook.sync_epoch(&epoch);
+        assert_eq!(
+            hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+        let publication_len = hook.static_entries.borrow().len();
+        assert!(
+            publication_len > 1,
+            "deopt_ev/2 publishes its complete retained SCC"
+        );
+
+        let args = [Term::int(8), Term::int(1_i64 << 40)];
+        let (bytecode_outcome, bytecode_reductions) = retained_bytecode_outcome(
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &args,
+            &bif_table,
+            BUDGET,
+        );
+        let bytecode_result = bytecode_outcome.expect("all-bytecode overflow completes");
+
+        for attempt in 0..JIT_DEOPT_DEMOTE_THRESHOLD {
+            let node = "nonode@nohost"
+                .parse::<erly_symbols::Atom>()
+                .expect("node atom");
+            let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
+            let mut process = dreamvm_interp::Process::new(pid);
+            process.set_args(&args);
+            process.fcalls = BUDGET;
+            let outcome = dreamvm_interp::LeafJitHook::try_call(
+                &hook,
+                fixture.module.as_ref(),
+                &fixture.function,
+                fixture.arity,
+                &mut process.x_regs,
+                &bif_table,
+                &mut process.fcalls,
+                false,
+                Some(&fixture.module),
+                &epoch,
+                None,
+            );
+            let LeafJitOutcome::Unwound { frames } = outcome else {
+                panic!("deopt attempt {attempt} must unwind into bytecode");
+            };
+            let resumed =
+                resume_retained_unwind(&mut process, frames, fixture.module.as_ref(), &bif_table)
+                    .expect("unwound overflow completes");
+            assert_eq!(resumed, bytecode_result);
+            assert_eq!(
+                BUDGET - process.fcalls,
+                bytecode_reductions,
+                "deopt attempt {attempt} must charge the all-bytecode path"
+            );
+            if attempt + 1 < JIT_DEOPT_DEMOTE_THRESHOLD {
+                assert_eq!(
+                    hook.static_entries.borrow().len(),
+                    publication_len,
+                    "the retained SCC stays complete before its demotion threshold"
+                );
+            }
+        }
+
+        assert!(
+            hook.static_entries.borrow().is_empty(),
+            "the threshold retires the complete retained SCC"
+        );
+        assert_eq!(hook.static_fallbacks.borrow().len(), publication_len);
+        assert!(
+            hook.static_fallbacks
+                .borrow()
+                .values()
+                .all(|reason| *reason == StaticEntryFallback::RuntimeDeopt)
+        );
+
+        let mut fallback_regs = args.to_vec();
+        let mut fallback_fcalls = BUDGET;
+        assert!(matches!(
+            dreamvm_interp::LeafJitHook::try_call(
+                &hook,
+                fixture.module.as_ref(),
+                &fixture.function,
+                fixture.arity,
+                &mut fallback_regs,
+                &bif_table,
+                &mut fallback_fcalls,
+                false,
+                Some(&fixture.module),
+                &epoch,
+                None,
+            ),
+            LeafJitOutcome::InterpreterOnly
+        ));
+        assert_eq!(&fallback_regs[..args.len()], &args);
+        assert_eq!(fallback_fcalls, BUDGET);
+        let (fallback_result, fallback_reductions) = retained_bytecode_execution(
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &fallback_regs[..args.len()],
+            &bif_table,
+            fallback_fcalls,
+        );
+        assert_eq!(fallback_result, bytecode_result);
+        assert_eq!(fallback_reductions, bytecode_reductions);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
     fn retained_specialization_miss_preserves_budget_for_bytecode_replay() {
         const BUDGET: i32 = 4_000;
 

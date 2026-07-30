@@ -507,7 +507,10 @@ and only epoch reset permits fresh binding. A separate old-code execution test
 uses those same retained recursive and fused graphs to prove a generation that
 no longer matches committed current code cannot enter retained text and still
 returns the pinned result through its exact bytecode. Differential recursive
-deopt equivalence remains open.
+deopt coverage drives the real retained `deopt_ev/2` group through the complete
+demotion threshold. Every reconstructed continuation matches typed bytecode in
+result and exact reductions, and post-demotion fallback cannot re-enter retained
+text.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples
