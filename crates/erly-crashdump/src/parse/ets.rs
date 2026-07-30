@@ -44,7 +44,7 @@ fn parse_ets_body<'a>(
     let mut size: u64 = 0;
     let mut memory_bytes: u64 = 0;
     let mut protection: &'a str = "";
-    let mut table_id: Option<String> = None;
+    let mut table_id: Option<&'a str> = None;
     let mut buckets: Option<u64> = None;
     let mut chain_length_avg: Option<f64> = None;
     let mut chain_length_max: Option<u64> = None;
@@ -53,7 +53,7 @@ fn parse_ets_body<'a>(
     let mut chain_length_expected_std_dev: Option<f64> = None;
     let mut fixed: Option<bool> = None;
     let mut compressed: Option<bool> = None;
-    let mut write_concurrency: Option<String> = None;
+    let mut write_concurrency: Option<&'a str> = None;
     let mut read_concurrency: Option<bool> = None;
 
     // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
@@ -94,7 +94,7 @@ fn parse_ets_body<'a>(
                 memory_bytes = words.saturating_mul(8);
             }
             "Protection" => protection = val.trim_end(),
-            "Table" => table_id = Some(val.trim_end().to_string()),
+            "Table" => table_id = Some(val.trim_end()),
             "Buckets" => buckets = val.trim_end().parse().ok(),
             "Chain Length Avg" => chain_length_avg = val.trim_end().parse().ok(),
             "Chain Length Max" => chain_length_max = val.trim_end().parse().ok(),
@@ -105,7 +105,7 @@ fn parse_ets_body<'a>(
             }
             "Fixed" => fixed = Some(val.trim_end() == "true"),
             "Compressed" => compressed = Some(val.trim_end() == "true"),
-            "Write Concurrency" => write_concurrency = Some(val.trim_end().to_string()),
+            "Write Concurrency" => write_concurrency = Some(val.trim_end()),
             "Read Concurrency" => read_concurrency = Some(val.trim_end() == "true"),
             _ => {}
         }

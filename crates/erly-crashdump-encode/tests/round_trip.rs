@@ -818,7 +818,7 @@ fn synthetic_ets_optional_fields_round_trip() {
         size: 0,
         memory_bytes: 0,
         protection: "private",
-        table_id: Some("#Ref<0.0.0.42>".to_string()),
+        table_id: Some("#Ref<0.0.0.42>"),
         buckets: Some(3),
         chain_length_avg: Some(1.5),
         chain_length_max: Some(2),
@@ -827,7 +827,7 @@ fn synthetic_ets_optional_fields_round_trip() {
         chain_length_expected_std_dev: Some(0.25),
         fixed: Some(true),
         compressed: Some(false),
-        write_concurrency: Some("auto".to_string()),
+        write_concurrency: Some("auto"),
         read_concurrency: Some(false),
     });
 
@@ -837,7 +837,7 @@ fn synthetic_ets_optional_fields_round_trip() {
         .ets_tables
         .tables
         .iter()
-        .find(|t| t.table_id.as_deref() == Some("#Ref<0.0.0.42>"))
+        .find(|t| t.table_id == Some("#Ref<0.0.0.42>"))
         .expect("synthetic ETS table round-trips");
     assert_eq!(encoded.owner.as_ref().map(|p| p.id()), Some(0));
     assert_eq!(encoded.table_type, "ordered_set");
@@ -845,7 +845,7 @@ fn synthetic_ets_optional_fields_round_trip() {
     assert_eq!(encoded.buckets, Some(3));
     assert_eq!(encoded.chain_length_max, Some(2));
     assert_eq!(encoded.fixed, Some(true));
-    assert_eq!(encoded.write_concurrency.as_deref(), Some("auto"));
+    assert_eq!(encoded.write_concurrency, Some("auto"));
     assert_eq!(encoded.read_concurrency, Some(false));
 }
 

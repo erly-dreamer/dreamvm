@@ -394,9 +394,8 @@ pub struct EtsTableEntry<'a> {
     /// Protection level: "public", "protected", or "private".
     pub protection: &'a str,
     /// Table identifier verbatim from the `Table:` line. Either a
-    /// named-table atom or a `#Ref<...>` reference; carried as a
-    /// string because the format mixes both shapes.
-    pub table_id: Option<String>,
+    /// named-table atom or a `#Ref<...>` reference.
+    pub table_id: Option<&'a str>,
     /// Number of hash buckets (from `Buckets:`).
     pub buckets: Option<u64>,
     /// Average chain length across all buckets
@@ -418,7 +417,7 @@ pub struct EtsTableEntry<'a> {
     pub compressed: Option<bool>,
     /// Write-concurrency setting verbatim: `"true"`, `"false"`,
     /// or `"auto"` (from `Write Concurrency:`).
-    pub write_concurrency: Option<String>,
+    pub write_concurrency: Option<&'a str>,
     /// Whether read concurrency is enabled
     /// (from `Read Concurrency:`).
     pub read_concurrency: Option<bool>,
@@ -827,7 +826,8 @@ via `is_truncated()`.
   borrows directly from the source. The process projection
   reserves its result vector from the process-tag bucket length.
   Process and port link-list entries stream from source slices
-  without a temporary split vector.
+  without a temporary split vector. Verbatim ETS table identities
+  and write-concurrency settings also borrow from their sections.
 - Budget: linear in file size, under 2 seconds per GB on a
   modern machine for the typed-projection pipeline. The
   section-index build is the hot path; per-line parsing of

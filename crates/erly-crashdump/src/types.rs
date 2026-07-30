@@ -952,9 +952,8 @@ pub struct EtsTableEntry<'a> {
     /// Protection level: "public", "protected", "private".
     pub protection: &'a str,
     /// Table identifier, verbatim from the `Table:` line. Either an
-    /// atom name (named table) or a `#Ref<...>` reference. Carried as
-    /// a string because the format mixes both shapes.
-    pub table_id: Option<String>,
+    /// atom name (named table) or a `#Ref<...>` reference.
+    pub table_id: Option<&'a str>,
     /// Number of hash buckets in the table (from `Buckets:`).
     pub buckets: Option<u64>,
     /// Average chain length across all buckets (from `Chain Length Avg:`).
@@ -975,7 +974,7 @@ pub struct EtsTableEntry<'a> {
     pub compressed: Option<bool>,
     /// Write-concurrency setting verbatim: `"true"`, `"false"`, or
     /// `"auto"` (from `Write Concurrency:`).
-    pub write_concurrency: Option<String>,
+    pub write_concurrency: Option<&'a str>,
     /// Whether read concurrency is enabled (from `Read Concurrency:`).
     pub read_concurrency: Option<bool>,
 }
