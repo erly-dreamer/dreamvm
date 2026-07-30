@@ -84,8 +84,10 @@ fn sys_decoders_match_otp() {
     for entry in &entries {
         let reply = decode_reply(entry);
         match entry.bif.as_str() {
-            "get_status" | "get_status_pid" => assert_get_status(entry, reply),
-            "get_state" => assert_get_state(entry, reply),
+            "get_status" | "get_status_pid" | "get_status_timeout" => {
+                assert_get_status(entry, reply)
+            }
+            "get_state" | "get_state_timeout" => assert_get_state(entry, reply),
             "trace" | "trace_timeout" => {
                 parse_trace_reply(reply, "sys:trace")
                     .unwrap_or_else(|error| panic!("{}: {error:?}", entry.description));
@@ -103,7 +105,7 @@ fn sys_decoders_match_otp() {
             "resume" => assert_resume(entry, reply),
             "no_debug" => assert_no_debug(entry, reply),
             "terminate" => assert_terminate(entry, reply),
-            "change_code" => assert_change_code(entry, reply),
+            "change_code" | "change_code_timeout" => assert_change_code(entry, reply),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }

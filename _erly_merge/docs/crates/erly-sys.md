@@ -105,20 +105,30 @@ References:
 ```text
 // Encoders -- one per BIF plus two name helpers.
 pub fn encode_get_status_call(name: Term) -> RpcEnvelope;
+pub fn encode_get_status_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_get_state_call(name: Term) -> RpcEnvelope;
+pub fn encode_get_state_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_log_call(name: Term, flag: LogFlag) -> RpcEnvelope;
+pub fn encode_log_with_timeout_call(name: Term, flag: LogFlag, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_trace_call(name: Term, flag: TraceFlag) -> RpcEnvelope;
 pub fn encode_trace_with_timeout_call(name: Term, flag: TraceFlag, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_get_log_call(debug: Term) -> RpcEnvelope;
 pub fn encode_statistics_call(name: Term, flag: StatisticsFlag) -> RpcEnvelope;
+pub fn encode_statistics_with_timeout_call(name: Term, flag: StatisticsFlag, timeout: SysTimeout) -> RpcEnvelope;
 
 // Destructive verbs.
 pub fn encode_suspend_call(name: Term) -> RpcEnvelope;
+pub fn encode_suspend_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_resume_call(name: Term) -> RpcEnvelope;
+pub fn encode_resume_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_terminate_call(name: Term, reason: Term) -> RpcEnvelope;
+pub fn encode_terminate_with_timeout_call(name: Term, reason: Term, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_no_debug_call(name: Term) -> RpcEnvelope;
+pub fn encode_no_debug_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_change_code_call(name: Term, module: Atom, old_vsn: Term, extra: Term) -> RpcEnvelope;
+pub fn encode_change_code_with_timeout_call(name: Term, module: Atom, old_vsn: Term, extra: Term, timeout: SysTimeout) -> RpcEnvelope;
 pub fn encode_remove_call(name: Term, func_or_func_id: Term) -> RpcEnvelope;
+pub fn encode_remove_with_timeout_call(name: Term, func_or_func_id: Term, timeout: SysTimeout) -> RpcEnvelope;
 
 pub fn name_local(name: Atom) -> Term;   // bare atom form
 pub fn name_pid(pid: Pid) -> Term;       // pid form
@@ -235,6 +245,16 @@ forms. No `SysName` enum -- the open-Term approach matches
 `SupRef = Term` in `erly-supervisor` and `Group = Term` in
 `erly-pg`, and avoids boxing all four variants for no benefit at
 v0.1.
+
+### Peer and transport timeouts
+
+Every surfaced `sys` process operation has a `_with_timeout` encoder
+and client method matching OTP's explicit timeout arity. `SysTimeout`
+controls how long the target-side `sys` call waits for its system
+message response. The blocking or Tokio client's RPC timeout separately
+controls the complete distribution round trip. Either deadline can
+expire first, and callers should configure both deliberately for slow
+or congested targets.
 
 ### `get_status` reply shape
 
@@ -556,16 +576,6 @@ path cannot fail.
   embedded terms; a typed decoder would carry significant
   maintenance surface for a shape that varies across callback
   modules.
-- **`sys:get_status/2` and `sys:get_state/2` (timeout
-  overloads).** OTP exposes `/2` versions taking an explicit
-  `Timeout`. *Engineering reason:* the erly-rpc layer enforces
-  its own per-call timeout (`DEFAULT_RPC_TIMEOUT`); a per-BIF
-  timeout overload would be a second timeout knob. Speculative
-  ergonomics.
-- **`sys:log/3` and `sys:statistics/3` (timeout overloads).**
-  Same engineering reason as the get_status / get_state /2
-  overloads.
-
 ## Definition of done for v0.1
 
 - All query encoders (`get_status`, `get_state`, `log`,

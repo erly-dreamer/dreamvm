@@ -183,11 +183,15 @@ apply_one_op(_Peer, _Name, Unknown) ->
 %% pid crashes the probe rather than fabricating a stale value).
 invoke_bif(_Peer, PeerNode, Name, "get_status", _) ->
     rpc:call(PeerNode, sys, get_status, [Name]);
+invoke_bif(_Peer, PeerNode, Name, "get_status_timeout", TimeoutStr) ->
+    rpc:call(PeerNode, sys, get_status, [Name, timeout(TimeoutStr)]);
 invoke_bif(Peer, PeerNode, Name, "get_status_pid", _) ->
     Pid = peer:call(Peer, erlang, whereis, [Name]),
     rpc:call(PeerNode, sys, get_status, [Pid]);
 invoke_bif(_Peer, PeerNode, Name, "get_state", _) ->
     rpc:call(PeerNode, sys, get_state, [Name]);
+invoke_bif(_Peer, PeerNode, Name, "get_state_timeout", TimeoutStr) ->
+    rpc:call(PeerNode, sys, get_state, [Name, timeout(TimeoutStr)]);
 invoke_bif(_Peer, PeerNode, Name, "trace", FlagStr) ->
     rpc:call(PeerNode, sys, trace, [Name, list_to_atom(FlagStr)]);
 invoke_bif(_Peer, PeerNode, Name, "trace_timeout", CallArgs) ->
@@ -216,7 +220,16 @@ invoke_bif(_Peer, PeerNode, Name, "change_code", CallArgs) ->
     Mod = list_to_atom(ModStr),
     OldVsn = list_to_atom(OldVsnStr),
     Extra = list_to_atom(ExtraStr),
-    rpc:call(PeerNode, sys, change_code, [Name, Mod, OldVsn, Extra]).
+    rpc:call(PeerNode, sys, change_code, [Name, Mod, OldVsn, Extra]);
+invoke_bif(_Peer, PeerNode, Name, "change_code_timeout", CallArgs) ->
+    [ModStr, OldVsnStr, ExtraStr, TimeoutStr] =
+        string:split(CallArgs, "|", all),
+    rpc:call(PeerNode, sys, change_code,
+             [Name, list_to_atom(ModStr), list_to_atom(OldVsnStr),
+              list_to_atom(ExtraStr), timeout(TimeoutStr)]).
+
+timeout("infinity") -> infinity;
+timeout(Value) -> list_to_integer(Value).
 
 %% -- Module compilation helpers --------------------------------------------
 

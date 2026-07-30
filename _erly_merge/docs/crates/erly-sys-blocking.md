@@ -34,6 +34,9 @@ layer 4); this crate owns the connection-driving wrapper:
   each of which encodes its
   arguments via the sans-io sibling's encoder, drives the RPC
   round trip, and decodes the reply via the sibling's decoder.
+  Every process operation also has a `_with_timeout` companion
+  that sets OTP's peer-side system-message deadline independently
+  of this client's distribution round-trip timeout.
 - `get_status_many(&mut self, names: &[Term]) -> Vec<Result<SysStatus, SysClientError>>` --
   sequential batched dispatch over `get_status`; per-entry errors
   are isolated in the returned `Vec` rather than aborting the batch.

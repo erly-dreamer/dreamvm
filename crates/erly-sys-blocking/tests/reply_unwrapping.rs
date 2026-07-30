@@ -185,6 +185,61 @@ fn trace_and_get_log_surface_reply_errors() {
     ));
 }
 
+#[test]
+fn timeout_methods_drive_all_supported_operations() {
+    let mut live = build_live(vec![
+        status_reply("callback"),
+        atom_term("state"),
+        atom_term("ok"),
+        atom_term("ok"),
+        atom_term("ok"),
+        atom_term("ok"),
+        atom_term("ok"),
+        atom_term("ok"),
+        atom_term("ok"),
+        atom_term("ok"),
+    ]);
+    let timeout = SysTimeout::Millis(500);
+    live.get_status_with_timeout(atom_term("s"), timeout)
+        .expect("get_status");
+    live.get_state_with_timeout(atom_term("s"), timeout)
+        .expect("get_state");
+    live.log_with_timeout(atom_term("s"), LogFlag::Off, timeout)
+        .expect("log");
+    live.statistics_with_timeout(atom_term("s"), StatisticsFlag::Off, timeout)
+        .expect("statistics");
+    live.suspend_with_timeout(atom_term("s"), timeout)
+        .expect("suspend");
+    live.resume_with_timeout(atom_term("s"), timeout)
+        .expect("resume");
+    live.terminate_with_timeout(atom_term("s"), atom_term("shutdown"), timeout)
+        .expect("terminate");
+    live.no_debug_with_timeout(atom_term("s"), timeout)
+        .expect("no_debug");
+    live.change_code_with_timeout(
+        atom_term("s"),
+        erly_symbols::Atom::known("callback"),
+        atom_term("old"),
+        atom_term("extra"),
+        timeout,
+    )
+    .expect("change_code");
+    live.remove_with_timeout(atom_term("s"), atom_term("debug_id"), timeout)
+        .expect("remove");
+}
+
+#[test]
+fn timeout_method_preserves_badrpc_error() {
+    let mut live = build_live(vec![Term::Tuple(vec![
+        atom_term("badrpc"),
+        atom_term("timeout"),
+    ])]);
+    assert!(matches!(
+        live.get_status_with_timeout(atom_term("s"), SysTimeout::Millis(0)),
+        Err(SysClientError::BadRpc { .. })
+    ));
+}
+
 /// `statistics` with `Get` and `no_statistics` returns `NoStatistics`.
 #[test]
 fn statistics_no_statistics_variant() {

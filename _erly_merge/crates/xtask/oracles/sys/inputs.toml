@@ -71,6 +71,12 @@ setup_ops   = "suspend"
 bif         = "get_status"
 call_args   = "-"
 
+[[input]]
+description = "get_status explicit finite timeout"
+setup_ops   = ""
+bif         = "get_status_timeout"
+call_args   = "5000"
+
 # ---------------------------------------------------------------------------
 # get_state scenario
 # ---------------------------------------------------------------------------
@@ -86,6 +92,12 @@ description = "get_state preserves badrpc-shaped callback state"
 setup_ops   = "state_badrpc"
 bif         = "get_state"
 call_args   = "-"
+
+[[input]]
+description = "get_state explicit infinite timeout"
+setup_ops   = ""
+bif         = "get_state_timeout"
+call_args   = "infinity"
 
 # ---------------------------------------------------------------------------
 # suspend / resume scenarios (the suspend setup_op drives sys:suspend
@@ -134,3 +146,9 @@ description = "change_code on suspended gen_server returns ok"
 setup_ops   = "suspend"
 bif         = "change_code"
 call_args   = "oracle_sys_cb|undefined|extra"
+
+[[input]]
+description = "change_code explicit finite timeout returns ok"
+setup_ops   = "suspend"
+bif         = "change_code_timeout"
+call_args   = "oracle_sys_cb|undefined|extra|5000"

@@ -57,6 +57,15 @@ pub fn encode_get_status_call(name: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode `sys:get_status(Name, Timeout)`.
+pub fn encode_get_status_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope {
+    rpc_call(
+        "get_status",
+        list2(name, timeout_term(timeout)),
+        "sys:get_status",
+    )
+}
+
 /// Encode a `sys:get_state(Name)` envelope.
 ///
 /// Returns the callback module's state opaque `term()`. `sys:get_state/1`
@@ -73,6 +82,15 @@ pub fn encode_get_state_call(name: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode `sys:get_state(Name, Timeout)`.
+pub fn encode_get_state_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope {
+    rpc_call(
+        "get_state",
+        list2(name, timeout_term(timeout)),
+        "sys:get_state",
+    )
+}
+
 /// Encode a `sys:log(Name, Flag)` envelope.
 ///
 /// Returns `ok` for the `On`, `OnLast`, `Off`, and `Print` flags; returns
@@ -86,6 +104,15 @@ pub fn encode_log_call(name: Term, flag: LogFlag) -> RpcEnvelope {
         args: list2(name, log_flag_term(flag)),
         label: "sys:log",
     }
+}
+
+/// Encode `sys:log(Name, Flag, Timeout)`.
+pub fn encode_log_with_timeout_call(name: Term, flag: LogFlag, timeout: SysTimeout) -> RpcEnvelope {
+    rpc_call(
+        "log",
+        list3(name, log_flag_term(flag), timeout_term(timeout)),
+        "sys:log",
+    )
 }
 
 /// Encode `sys:trace(Name, Flag)`.
@@ -145,6 +172,19 @@ pub fn encode_statistics_call(name: Term, flag: StatisticsFlag) -> RpcEnvelope {
     }
 }
 
+/// Encode `sys:statistics(Name, Flag, Timeout)`.
+pub fn encode_statistics_with_timeout_call(
+    name: Term,
+    flag: StatisticsFlag,
+    timeout: SysTimeout,
+) -> RpcEnvelope {
+    rpc_call(
+        "statistics",
+        list3(name, statistics_flag_term(flag), timeout_term(timeout)),
+        "sys:statistics",
+    )
+}
+
 /// Encode a `sys:suspend(Name)` envelope.
 ///
 /// **Destructive.** Suspends the target sys-behaviour process; while
@@ -161,6 +201,11 @@ pub fn encode_suspend_call(name: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode `sys:suspend(Name, Timeout)`.
+pub fn encode_suspend_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope {
+    rpc_call("suspend", list2(name, timeout_term(timeout)), "sys:suspend")
+}
+
 /// Encode a `sys:resume(Name)` envelope.
 ///
 /// **Destructive.** Resumes a previously-suspended sys-behaviour process.
@@ -174,6 +219,11 @@ pub fn encode_resume_call(name: Term) -> RpcEnvelope {
         args: list1(name),
         label: "sys:resume",
     }
+}
+
+/// Encode `sys:resume(Name, Timeout)`.
+pub fn encode_resume_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope {
+    rpc_call("resume", list2(name, timeout_term(timeout)), "sys:resume")
 }
 
 /// Encode a `sys:terminate(Name, Reason)` envelope.
@@ -198,6 +248,19 @@ pub fn encode_terminate_call(name: Term, reason: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode `sys:terminate(Name, Reason, Timeout)`.
+pub fn encode_terminate_with_timeout_call(
+    name: Term,
+    reason: Term,
+    timeout: SysTimeout,
+) -> RpcEnvelope {
+    rpc_call(
+        "terminate",
+        list3(name, reason, timeout_term(timeout)),
+        "sys:terminate",
+    )
+}
+
 /// Encode a `sys:no_debug(Name)` envelope.
 ///
 /// **Destructive.** Cancels all debugging for the target process: any debug
@@ -212,6 +275,15 @@ pub fn encode_no_debug_call(name: Term) -> RpcEnvelope {
         args: list1(name),
         label: "sys:no_debug",
     }
+}
+
+/// Encode `sys:no_debug(Name, Timeout)`.
+pub fn encode_no_debug_with_timeout_call(name: Term, timeout: SysTimeout) -> RpcEnvelope {
+    rpc_call(
+        "no_debug",
+        list2(name, timeout_term(timeout)),
+        "sys:no_debug",
+    )
 }
 
 /// Encode a `sys:change_code(Name, Module, OldVsn, Extra)` envelope.
@@ -240,6 +312,27 @@ pub fn encode_change_code_call(
     }
 }
 
+/// Encode `sys:change_code(Name, Module, OldVsn, Extra, Timeout)`.
+pub fn encode_change_code_with_timeout_call(
+    name: Term,
+    module: Atom,
+    old_vsn: Term,
+    extra: Term,
+    timeout: SysTimeout,
+) -> RpcEnvelope {
+    rpc_call(
+        "change_code",
+        list5(
+            name,
+            Term::Atom(module),
+            old_vsn,
+            extra,
+            timeout_term(timeout),
+        ),
+        "sys:change_code",
+    )
+}
+
 /// Encode a `sys:remove(Name, FuncOrFuncId)` envelope.
 ///
 /// **Destructive.** Removes a previously-installed debug function from the
@@ -262,6 +355,19 @@ pub fn encode_remove_call(name: Term, func_or_func_id: Term) -> RpcEnvelope {
         args: list2(name, func_or_func_id),
         label: "sys:remove",
     }
+}
+
+/// Encode `sys:remove(Name, FuncOrFuncId, Timeout)`.
+pub fn encode_remove_with_timeout_call(
+    name: Term,
+    func_or_func_id: Term,
+    timeout: SysTimeout,
+) -> RpcEnvelope {
+    rpc_call(
+        "remove",
+        list3(name, func_or_func_id, timeout_term(timeout)),
+        "sys:remove",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +496,23 @@ fn list4(a: Term, b: Term, c: Term, d: Term) -> Term {
     Term::List {
         elements: vec![a, b, c, d],
         tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a five-element proper list.
+fn list5(a: Term, b: Term, c: Term, d: Term, e: Term) -> Term {
+    Term::List {
+        elements: vec![a, b, c, d, e],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn rpc_call(function: &'static str, args: Term, label: &'static str) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("sys"),
+        function: Atom::known(function),
+        args,
+        label,
     }
 }
 

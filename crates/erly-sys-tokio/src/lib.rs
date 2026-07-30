@@ -95,13 +95,17 @@ pub use error::SysTokioClientError;
 pub use erly_sys::{
     LogFlag, LogReply, RpcEnvelope, Statistics, StatisticsFlag, StatisticsReply, SysError,
     SysState, SysStatus, SysTimeout, TermDescription, TraceFlag, encode_change_code_call,
-    encode_get_log_call, encode_get_state_call, encode_get_status_call, encode_log_call,
-    encode_no_debug_call, encode_remove_call, encode_resume_call, encode_statistics_call,
-    encode_suspend_call, encode_terminate_call, encode_trace_call, encode_trace_with_timeout_call,
-    name_local, name_pid, parse_change_code_reply, parse_get_log_reply, parse_get_state_reply,
-    parse_get_status_reply, parse_log_reply, parse_no_debug_reply, parse_remove_reply,
-    parse_resume_reply, parse_statistics_reply, parse_suspend_reply, parse_terminate_reply,
-    parse_trace_reply,
+    encode_change_code_with_timeout_call, encode_get_log_call, encode_get_state_call,
+    encode_get_state_with_timeout_call, encode_get_status_call,
+    encode_get_status_with_timeout_call, encode_log_call, encode_log_with_timeout_call,
+    encode_no_debug_call, encode_no_debug_with_timeout_call, encode_remove_call,
+    encode_remove_with_timeout_call, encode_resume_call, encode_resume_with_timeout_call,
+    encode_statistics_call, encode_statistics_with_timeout_call, encode_suspend_call,
+    encode_suspend_with_timeout_call, encode_terminate_call, encode_terminate_with_timeout_call,
+    encode_trace_call, encode_trace_with_timeout_call, name_local, name_pid,
+    parse_change_code_reply, parse_get_log_reply, parse_get_state_reply, parse_get_status_reply,
+    parse_log_reply, parse_no_debug_reply, parse_remove_reply, parse_resume_reply,
+    parse_statistics_reply, parse_suspend_reply, parse_terminate_reply, parse_trace_reply,
 };
 
 // Re-export upstream dist / connection types callers compose with.

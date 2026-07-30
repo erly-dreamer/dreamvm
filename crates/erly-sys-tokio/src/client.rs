@@ -121,6 +121,19 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
         parse_get_status_reply(reply, "sys:get_status").map_err(Into::into)
     }
 
+    /// Query `sys:get_status(Name, Timeout)`.
+    pub async fn get_status_with_timeout(
+        &self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<erly_sys::SysStatus, SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_get_status_with_timeout_call(name, timeout))
+            .await?;
+        parse_get_status_reply(reply, "sys:get_status").map_err(Into::into)
+    }
+
     /// Sequentially dispatches `get_status` against each name; per-entry
     /// errors are isolated in the returned `Vec` rather than aborting the
     /// batch.
@@ -163,6 +176,19 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
         parse_get_state_reply(reply, "sys:get_state").map_err(Into::into)
     }
 
+    /// Query `sys:get_state(Name, Timeout)`.
+    pub async fn get_state_with_timeout(
+        &self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<Term, SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_get_state_with_timeout_call(name, timeout))
+            .await?;
+        parse_get_state_reply(reply, "sys:get_state").map_err(Into::into)
+    }
+
     // ----- log -----
 
     /// Query `sys:log(Name, Flag)`.
@@ -181,6 +207,20 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
         flag: LogFlag,
     ) -> Result<erly_sys::LogReply, SysTokioClientError> {
         let reply = self.0.run_rpc(encode_log_call(name, flag)).await?;
+        parse_log_reply(reply, "sys:log").map_err(Into::into)
+    }
+
+    /// Query `sys:log(Name, Flag, Timeout)`.
+    pub async fn log_with_timeout(
+        &self,
+        name: Term,
+        flag: LogFlag,
+        timeout: SysTimeout,
+    ) -> Result<erly_sys::LogReply, SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_log_with_timeout_call(name, flag, timeout))
+            .await?;
         parse_log_reply(reply, "sys:log").map_err(Into::into)
     }
 
@@ -241,6 +281,22 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
         parse_statistics_reply(reply, "sys:statistics").map_err(Into::into)
     }
 
+    /// Query `sys:statistics(Name, Flag, Timeout)`.
+    pub async fn statistics_with_timeout(
+        &self,
+        name: Term,
+        flag: StatisticsFlag,
+        timeout: SysTimeout,
+    ) -> Result<erly_sys::StatisticsReply, SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_statistics_with_timeout_call(
+                name, flag, timeout,
+            ))
+            .await?;
+        parse_statistics_reply(reply, "sys:statistics").map_err(Into::into)
+    }
+
     // ----- suspend -----
 
     /// **DESTRUCTIVE.** `sys:suspend(Name)`.
@@ -260,6 +316,19 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
         parse_suspend_reply(reply, "sys:suspend").map_err(Into::into)
     }
 
+    /// Suspend with an explicit peer-side timeout.
+    pub async fn suspend_with_timeout(
+        &self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_suspend_with_timeout_call(name, timeout))
+            .await?;
+        parse_suspend_reply(reply, "sys:suspend").map_err(Into::into)
+    }
+
     // ----- resume -----
 
     /// **DESTRUCTIVE.** `sys:resume(Name)`.
@@ -270,6 +339,19 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     /// level (the BIF returns `ok` either way).
     pub async fn resume(&self, name: Term) -> Result<(), SysTokioClientError> {
         let reply = self.0.run_rpc(encode_resume_call(name)).await?;
+        parse_resume_reply(reply, "sys:resume").map_err(Into::into)
+    }
+
+    /// Resume with an explicit peer-side timeout.
+    pub async fn resume_with_timeout(
+        &self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_resume_with_timeout_call(name, timeout))
+            .await?;
         parse_resume_reply(reply, "sys:resume").map_err(Into::into)
     }
 
@@ -292,6 +374,22 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
         parse_terminate_reply(reply, "sys:terminate").map_err(Into::into)
     }
 
+    /// Terminate with an explicit peer-side timeout.
+    pub async fn terminate_with_timeout(
+        &self,
+        name: Term,
+        reason: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_terminate_with_timeout_call(
+                name, reason, timeout,
+            ))
+            .await?;
+        parse_terminate_reply(reply, "sys:terminate").map_err(Into::into)
+    }
+
     // ----- no_debug -----
 
     /// **DESTRUCTIVE.** `sys:no_debug(Name)`.
@@ -304,6 +402,19 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     /// Reference: `lib/stdlib/src/sys.erl::no_debug/1`, lines 673-676.
     pub async fn no_debug(&self, name: Term) -> Result<(), SysTokioClientError> {
         let reply = self.0.run_rpc(encode_no_debug_call(name)).await?;
+        parse_no_debug_reply(reply, "sys:no_debug").map_err(Into::into)
+    }
+
+    /// Cancel debugging with an explicit peer-side timeout.
+    pub async fn no_debug_with_timeout(
+        &self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_no_debug_with_timeout_call(name, timeout))
+            .await?;
         parse_no_debug_reply(reply, "sys:no_debug").map_err(Into::into)
     }
 
@@ -336,6 +447,24 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
         parse_change_code_reply(reply, "sys:change_code").map_err(Into::into)
     }
 
+    /// Change code with an explicit peer-side timeout.
+    pub async fn change_code_with_timeout(
+        &self,
+        name: Term,
+        module: Atom,
+        old_vsn: Term,
+        extra: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_change_code_with_timeout_call(
+                name, module, old_vsn, extra, timeout,
+            ))
+            .await?;
+        parse_change_code_reply(reply, "sys:change_code").map_err(Into::into)
+    }
+
     // ----- remove -----
 
     /// **DESTRUCTIVE.** `sys:remove(Name, FuncOrFuncId)`.
@@ -359,6 +488,24 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
         let reply = self
             .0
             .run_rpc(encode_remove_call(name, func_or_func_id))
+            .await?;
+        parse_remove_reply(reply, "sys:remove").map_err(Into::into)
+    }
+
+    /// Remove a debug function with an explicit peer-side timeout.
+    pub async fn remove_with_timeout(
+        &self,
+        name: Term,
+        func_or_func_id: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_remove_with_timeout_call(
+                name,
+                func_or_func_id,
+                timeout,
+            ))
             .await?;
         parse_remove_reply(reply, "sys:remove").map_err(Into::into)
     }

@@ -241,6 +241,60 @@ fn trace_timeout_covers_zero_and_large_milliseconds() {
 }
 
 #[test]
+fn timeout_variants_encode_every_supported_sys_operation() {
+    let name = atom_term("server");
+    let calls = vec![
+        erly_sys::encode_get_status_with_timeout_call(name.clone(), SysTimeout::Infinity),
+        erly_sys::encode_get_state_with_timeout_call(name.clone(), SysTimeout::Infinity),
+        erly_sys::encode_log_with_timeout_call(name.clone(), LogFlag::Off, SysTimeout::Infinity),
+        erly_sys::encode_statistics_with_timeout_call(
+            name.clone(),
+            StatisticsFlag::Off,
+            SysTimeout::Infinity,
+        ),
+        erly_sys::encode_suspend_with_timeout_call(name.clone(), SysTimeout::Infinity),
+        erly_sys::encode_resume_with_timeout_call(name.clone(), SysTimeout::Infinity),
+        erly_sys::encode_terminate_with_timeout_call(
+            name.clone(),
+            atom_term("shutdown"),
+            SysTimeout::Infinity,
+        ),
+        erly_sys::encode_no_debug_with_timeout_call(name.clone(), SysTimeout::Infinity),
+        erly_sys::encode_change_code_with_timeout_call(
+            name.clone(),
+            Atom::known("callback"),
+            atom_term("old"),
+            atom_term("extra"),
+            SysTimeout::Infinity,
+        ),
+        erly_sys::encode_remove_with_timeout_call(
+            name,
+            atom_term("debug_id"),
+            SysTimeout::Infinity,
+        ),
+    ];
+    let expected = [
+        ("get_status", 2),
+        ("get_state", 2),
+        ("log", 3),
+        ("statistics", 3),
+        ("suspend", 2),
+        ("resume", 2),
+        ("terminate", 3),
+        ("no_debug", 2),
+        ("change_code", 5),
+        ("remove", 3),
+    ];
+    for (call, (function, arity)) in calls.iter().zip(expected) {
+        assert_eq!(call.module.as_str(), "sys");
+        assert_eq!(call.function.as_str(), function);
+        let args = extract_list_elements(&call.args);
+        assert_eq!(args.len(), arity);
+        assert_eq!(args.last(), Some(&atom_term("infinity")));
+    }
+}
+
+#[test]
 fn get_log_passes_debug_structure_as_sole_argument() {
     let debug = proper_list(vec![Term::Tuple(vec![
         atom_term("log"),

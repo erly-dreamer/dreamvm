@@ -107,6 +107,18 @@ impl<A: Adapter> SysClient<A> {
         parse_get_status_reply(reply, "sys:get_status").map_err(Into::into)
     }
 
+    /// Query `sys:get_status(Name, Timeout)`.
+    pub fn get_status_with_timeout(
+        &mut self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<erly_sys::SysStatus, SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_get_status_with_timeout_call(name, timeout))?;
+        parse_get_status_reply(reply, "sys:get_status").map_err(Into::into)
+    }
+
     /// Sequentially dispatches `get_status` against each name; per-entry
     /// errors are isolated in the returned `Vec` rather than aborting the
     /// batch.
@@ -148,6 +160,18 @@ impl<A: Adapter> SysClient<A> {
         parse_get_state_reply(reply, "sys:get_state").map_err(Into::into)
     }
 
+    /// Query `sys:get_state(Name, Timeout)`.
+    pub fn get_state_with_timeout(
+        &mut self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<Term, SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_get_state_with_timeout_call(name, timeout))?;
+        parse_get_state_reply(reply, "sys:get_state").map_err(Into::into)
+    }
+
     // ----- log -----
 
     /// Query `sys:log(Name, Flag)`.
@@ -162,6 +186,19 @@ impl<A: Adapter> SysClient<A> {
     /// [`LogReply::Events`]: erly_sys::LogReply::Events
     pub fn log(&mut self, name: Term, flag: LogFlag) -> Result<erly_sys::LogReply, SysClientError> {
         let reply = self.0.run_rpc(encode_log_call(name, flag))?;
+        parse_log_reply(reply, "sys:log").map_err(Into::into)
+    }
+
+    /// Query `sys:log(Name, Flag, Timeout)`.
+    pub fn log_with_timeout(
+        &mut self,
+        name: Term,
+        flag: LogFlag,
+        timeout: SysTimeout,
+    ) -> Result<erly_sys::LogReply, SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_log_with_timeout_call(name, flag, timeout))?;
         parse_log_reply(reply, "sys:log").map_err(Into::into)
     }
 
@@ -221,6 +258,21 @@ impl<A: Adapter> SysClient<A> {
         parse_statistics_reply(reply, "sys:statistics").map_err(Into::into)
     }
 
+    /// Query `sys:statistics(Name, Flag, Timeout)`.
+    pub fn statistics_with_timeout(
+        &mut self,
+        name: Term,
+        flag: StatisticsFlag,
+        timeout: SysTimeout,
+    ) -> Result<erly_sys::StatisticsReply, SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_statistics_with_timeout_call(
+                name, flag, timeout,
+            ))?;
+        parse_statistics_reply(reply, "sys:statistics").map_err(Into::into)
+    }
+
     // ----- suspend -----
 
     /// **DESTRUCTIVE.** `sys:suspend(Name)`.
@@ -240,6 +292,18 @@ impl<A: Adapter> SysClient<A> {
         parse_suspend_reply(reply, "sys:suspend").map_err(Into::into)
     }
 
+    /// Suspend with an explicit peer-side timeout.
+    pub fn suspend_with_timeout(
+        &mut self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_suspend_with_timeout_call(name, timeout))?;
+        parse_suspend_reply(reply, "sys:suspend").map_err(Into::into)
+    }
+
     // ----- resume -----
 
     /// **DESTRUCTIVE.** `sys:resume(Name)`.
@@ -250,6 +314,18 @@ impl<A: Adapter> SysClient<A> {
     /// level (the BIF returns `ok` either way).
     pub fn resume(&mut self, name: Term) -> Result<(), SysClientError> {
         let reply = self.0.run_rpc(encode_resume_call(name))?;
+        parse_resume_reply(reply, "sys:resume").map_err(Into::into)
+    }
+
+    /// Resume with an explicit peer-side timeout.
+    pub fn resume_with_timeout(
+        &mut self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_resume_with_timeout_call(name, timeout))?;
         parse_resume_reply(reply, "sys:resume").map_err(Into::into)
     }
 
@@ -272,6 +348,21 @@ impl<A: Adapter> SysClient<A> {
         parse_terminate_reply(reply, "sys:terminate").map_err(Into::into)
     }
 
+    /// Terminate with an explicit peer-side timeout.
+    pub fn terminate_with_timeout(
+        &mut self,
+        name: Term,
+        reason: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_terminate_with_timeout_call(
+                name, reason, timeout,
+            ))?;
+        parse_terminate_reply(reply, "sys:terminate").map_err(Into::into)
+    }
+
     // ----- no_debug -----
 
     /// **DESTRUCTIVE.** `sys:no_debug(Name)`.
@@ -284,6 +375,18 @@ impl<A: Adapter> SysClient<A> {
     /// Reference: `lib/stdlib/src/sys.erl::no_debug/1`, lines 673-676.
     pub fn no_debug(&mut self, name: Term) -> Result<(), SysClientError> {
         let reply = self.0.run_rpc(encode_no_debug_call(name))?;
+        parse_no_debug_reply(reply, "sys:no_debug").map_err(Into::into)
+    }
+
+    /// Cancel debugging with an explicit peer-side timeout.
+    pub fn no_debug_with_timeout(
+        &mut self,
+        name: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_no_debug_with_timeout_call(name, timeout))?;
         parse_no_debug_reply(reply, "sys:no_debug").map_err(Into::into)
     }
 
@@ -315,6 +418,23 @@ impl<A: Adapter> SysClient<A> {
         parse_change_code_reply(reply, "sys:change_code").map_err(Into::into)
     }
 
+    /// Change code with an explicit peer-side timeout.
+    pub fn change_code_with_timeout(
+        &mut self,
+        name: Term,
+        module: Atom,
+        old_vsn: Term,
+        extra: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(erly_sys::encode_change_code_with_timeout_call(
+                name, module, old_vsn, extra, timeout,
+            ))?;
+        parse_change_code_reply(reply, "sys:change_code").map_err(Into::into)
+    }
+
     // ----- remove -----
 
     /// **DESTRUCTIVE.** `sys:remove(Name, FuncOrFuncId)`.
@@ -332,6 +452,21 @@ impl<A: Adapter> SysClient<A> {
     /// Reference: `lib/stdlib/src/sys.erl::remove/2`, lines 724-730.
     pub fn remove(&mut self, name: Term, func_or_func_id: Term) -> Result<(), SysClientError> {
         let reply = self.0.run_rpc(encode_remove_call(name, func_or_func_id))?;
+        parse_remove_reply(reply, "sys:remove").map_err(Into::into)
+    }
+
+    /// Remove a debug function with an explicit peer-side timeout.
+    pub fn remove_with_timeout(
+        &mut self,
+        name: Term,
+        func_or_func_id: Term,
+        timeout: SysTimeout,
+    ) -> Result<(), SysClientError> {
+        let reply = self.0.run_rpc(erly_sys::encode_remove_with_timeout_call(
+            name,
+            func_or_func_id,
+            timeout,
+        ))?;
         parse_remove_reply(reply, "sys:remove").map_err(Into::into)
     }
 }

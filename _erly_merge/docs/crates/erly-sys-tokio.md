@@ -34,6 +34,10 @@ Introspection queries:
 - `get_log(debug)`: extract events from `SysStatus::debug`.
 - `statistics(name, flag)`: debug-statistics control and retrieval.
 
+Each process operation also has a `_with_timeout` companion. The
+`SysTimeout` argument is OTP's peer-side system-message deadline;
+`set_rpc_timeout` controls the separate async distribution round trip.
+
 Destructive verbs:
 - `suspend(name)` / `resume(name)`: process suspension and resumption.
 - `terminate(name, reason)`: order the target process to exit.
