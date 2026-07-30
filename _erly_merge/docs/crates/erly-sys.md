@@ -636,6 +636,7 @@ adversarial-input expectations.
   process with a large `Misc` payload returns a deeper term;
   decoding cost stays linear in the wire size and we do not
   walk the opaque sub-trees.
+  `log(get)` likewise moves opaque events from the owned event list.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is
   a workload that issues hundreds of `get_status` calls per

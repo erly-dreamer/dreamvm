@@ -413,6 +413,28 @@ fn log_get_with_multiple_events_returns_vec() {
 }
 
 #[test]
+fn log_get_moves_event_storage_from_owned_reply() {
+    let payload = vec![1, 2, 3];
+    let payload_ptr = payload.as_ptr();
+    let events = proper_list(vec![Term::Tuple(vec![
+        atom_term("in"),
+        Term::Binary(payload),
+    ])]);
+    let reply = Term::Tuple(vec![atom_term("ok"), events]);
+
+    let LogReply::Events(events) = parse_log_reply(reply, LOG).expect("log") else {
+        panic!("expected Events");
+    };
+    let Term::Tuple(event) = &events[0] else {
+        panic!("expected tuple event");
+    };
+    let Term::Binary(payload) = &event[1] else {
+        panic!("expected binary event payload");
+    };
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
+#[test]
 fn log_get_with_non_list_payload_is_unexpected_reply() {
     // {ok, not_a_list} is malformed.
     let reply = Term::Tuple(vec![atom_term("ok"), atom_term("not_a_list")]);

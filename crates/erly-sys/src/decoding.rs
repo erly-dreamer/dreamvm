@@ -338,20 +338,20 @@ pub fn parse_change_code_reply(term: Term, call: &'static str) -> Result<(), Sys
 /// Reference: `lib/stdlib/src/sys.erl::debug_cmd({log, ...}, ...)` clauses
 /// (lines 1029-1046); the load-bearing `{log, get}` clause returning
 /// `{ok, [system_event()]}` is at line 1040.
-pub fn parse_log_reply(term: Term, call: &'static str) -> Result<LogReply, SysError> {
+pub fn parse_log_reply(mut term: Term, call: &'static str) -> Result<LogReply, SysError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(SysError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
-    match &term {
+    match &mut term {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(LogReply::Ok),
         Term::Tuple(fields) if fields.len() == 2 => {
             if let Term::Atom(tag) = &fields[0]
                 && tag.as_str() == "ok"
+                && let Some(events) = take_event_list(&mut fields[1])
             {
-                let events = decode_event_list(&fields[1], call)?;
                 return Ok(LogReply::Events(events));
             }
         }
@@ -363,20 +363,19 @@ pub fn parse_log_reply(term: Term, call: &'static str) -> Result<LogReply, SysEr
     })
 }
 
-/// Decode the event list from `{ok, [system_event()]}`.
+/// Move the event list from `{ok, [system_event()]}`.
 ///
 /// Rejects improper lists (non-Nil tail) rather than silently truncating
 /// the tail: OTP returns the event log as a proper list of `system_event()`
 /// terms, so an improper tail signals corruption or a peer whose reply
 /// does not match the OTP wire shape.
-fn decode_event_list(term: &Term, call: &'static str) -> Result<Vec<Term>, SysError> {
+fn take_event_list(term: &mut Term) -> Option<Vec<Term>> {
     match term {
-        Term::Nil => Ok(vec![]),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => Ok(elements.clone()),
-        _ => Err(SysError::UnexpectedReply {
-            call,
-            term: Box::new(term.clone()),
-        }),
+        Term::Nil => Some(vec![]),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            Some(std::mem::take(elements))
+        }
+        _ => None,
     }
 }
 
