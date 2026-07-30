@@ -113,7 +113,9 @@ product-decision gate is complete.
 > arithmetic guard miss, then preserves the pinned `error:badarith` class and
 > reason through typed replay. A generated release rejects a fun-building entry
 > from retention and preserves pinned fun badarity handling through typed
-> bytecode. Broader semantic modes remain open.
+> bytecode. A mixed retained and rejected generated module also preserves the
+> pinned immediate receive-timeout result through typed bytecode. Broader
+> semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -207,7 +209,11 @@ product-decision gate is complete.
   generated release records the exact `fun_call_test:apply_badarity/0` entry as
   rejected, observes no retained execution, and preserves the pinned
   `badarity_caught` result while typed bytecode constructs and applies the fun.
-  Broader semantic-mode coverage remains open.
+  A generated release retains native arithmetic in `trace_events` while
+  recording the exact `recv_one/0` entry as rejected, observes no retained
+  execution for that entry, and preserves the pinned `no_message` immediate
+  receive-timeout result through typed bytecode. Broader semantic-mode coverage
+  remains open.
 
 ### A4 — certification and product decision
 
@@ -257,6 +263,9 @@ arithmetic guard miss, and preserves the pinned C BEAM exception class and
 reason through bytecode. A generated release keeps the rejected
 `fun_call_test:apply_badarity/0` entry entirely on typed bytecode and preserves
 the pinned fun construction, application, and badarity handling result.
+The mixed `trace_events` generated module retains supported arithmetic while
+keeping `recv_one/0` on typed bytecode and preserving the pinned immediate
+receive-timeout result.
 Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
 fallback, with a real local-call artifact certifying the latter policy.
 
@@ -348,6 +357,9 @@ Focused and generated-release old-generation coverage rejects retained text
 before exact bytecode execution. Generated-release fun coverage records the
 exact `apply_badarity/0` entry as rejected, observes no native execution, and
 preserves pinned fun construction and badarity handling through typed bytecode.
+Generated-release receive coverage keeps the exact `recv_one/0` entry rejected
+beside retained native arithmetic and preserves the pinned immediate timeout
+result through typed bytecode.
 Broader runtime-semantic certification remains open.
 
 If object emission later widens to material-bearing plans, the
