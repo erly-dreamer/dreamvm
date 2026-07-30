@@ -129,6 +129,8 @@ path mutation is exposed as `add_paths`, `add_pathsa`, `add_pathsz`, and
 Every bulk operation returns `Result<(), CodeClientError>` because OTP
 reports `ok` after processing the list rather than returning per-path
 outcomes. `clear_cache` has the same typed `()` success.
+`ensure_modules_loaded` consumes `impl IntoIterator<Item = Atom>` so bulk
+module names move directly into the request envelope.
 
 `clash()` writes through the remote RPC worker's group leader. A standalone
 Mode-A client has no live local process serving distributed I/O requests, so

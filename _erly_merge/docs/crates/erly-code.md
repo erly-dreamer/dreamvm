@@ -112,9 +112,10 @@ round trip through an `Adapter`, and feeds replies to these decoders.
 - `encode_module_status_call(module: &Atom) -> RpcEnvelope` -- the
   single-atom `code:module_status(Module)` form.
   Reference: `lib/kernel/src/code.erl:2083-2089`.
-- `encode_module_status_list_call(modules: &[Atom]) -> RpcEnvelope` -- the
-  list `code:module_status(Modules)` form. Encodes the slice as a proper
-  Erlang list passed as the single argument; OTP returns
+- `encode_module_status_list_call(modules: impl IntoIterator<Item = Atom>)
+  -> RpcEnvelope` -- the list `code:module_status(Modules)` form. Consumes
+  owned module atoms into a proper Erlang list passed as the single
+  argument; OTP returns
   `[{module(), module_status()}]` in input order.
   Reference: `lib/kernel/src/code.erl:2085-2087`.
 - `encode_module_status_all_call() -> RpcEnvelope` -- the no-arg
@@ -174,8 +175,8 @@ round trip through an `Adapter`, and feeds replies to these decoders.
   encoded as `Term::Binary`.
 - `encode_ensure_loaded_call(module: &Atom) -> RpcEnvelope` -- the
   `code:ensure_loaded(Module)` form.
-- `encode_ensure_modules_loaded_call(modules: &[Atom]) -> RpcEnvelope` --
-  the `code:ensure_modules_loaded(Modules)` form.
+- `encode_ensure_modules_loaded_call(modules: impl IntoIterator<Item = Atom>)
+  -> RpcEnvelope` -- the `code:ensure_modules_loaded(Modules)` form.
 - `encode_delete_call(module: &Atom) -> RpcEnvelope` -- the
   `code:delete(Module)` form.
 - `encode_clear_cache_call() -> RpcEnvelope` -- the

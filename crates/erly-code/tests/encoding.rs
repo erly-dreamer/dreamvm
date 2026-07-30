@@ -191,7 +191,7 @@ fn soft_purge_label() {
 #[test]
 fn module_status_list_module_and_function() {
     let modules = [make_atom("kernel"), make_atom("stdlib"), make_atom("myapp")];
-    let env = encode_module_status_list_call(&modules);
+    let env = encode_module_status_list_call(modules);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "module_status");
 }
@@ -199,7 +199,7 @@ fn module_status_list_module_and_function() {
 #[test]
 fn module_status_list_args_wraps_module_list() {
     let modules = [make_atom("kernel"), make_atom("stdlib"), make_atom("myapp")];
-    let env = encode_module_status_list_call(&modules);
+    let env = encode_module_status_list_call(modules);
     // args is [Modules] -- the outer list contains the single argument (the module list).
     let outer = extract_list_elements(&env.args);
     assert_eq!(
@@ -230,13 +230,13 @@ fn module_status_list_args_wraps_module_list() {
 #[test]
 fn module_status_list_label() {
     let modules = [make_atom("kernel")];
-    let env = encode_module_status_list_call(&modules);
+    let env = encode_module_status_list_call(modules);
     assert_eq!(env.label, "code:module_status/1[list]");
 }
 
 #[test]
-fn module_status_list_empty_slice_encodes_nil_inner_list() {
-    let env = encode_module_status_list_call(&[]);
+fn module_status_list_empty_iterator_encodes_nil_inner_list() {
+    let env = encode_module_status_list_call(std::iter::empty());
     // args = [[]] = [Nil]; the outer arg-list has one element which is Nil.
     let outer = extract_list_elements(&env.args);
     assert_eq!(outer.len(), 1);
@@ -588,7 +588,7 @@ fn ensure_loaded_module_function_and_args() {
 #[test]
 fn ensure_modules_loaded_module_function_and_args() {
     let mods = [make_atom("lists"), make_atom("kernel")];
-    let env = encode_ensure_modules_loaded_call(&mods);
+    let env = encode_ensure_modules_loaded_call(mods);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "ensure_modules_loaded");
     let elems = extract_list_elements(&env.args);
@@ -599,8 +599,8 @@ fn ensure_modules_loaded_module_function_and_args() {
 }
 
 #[test]
-fn ensure_modules_loaded_empty_slice_encodes_nil_inner_list() {
-    let env = encode_ensure_modules_loaded_call(&[]);
+fn ensure_modules_loaded_empty_iterator_encodes_nil_inner_list() {
+    let env = encode_ensure_modules_loaded_call(std::iter::empty());
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems[0], Term::Nil);
 }

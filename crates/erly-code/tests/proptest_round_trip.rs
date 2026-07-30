@@ -199,7 +199,7 @@ proptest! {
     fn structural_module_status_list(
         modules in prop::collection::vec(arb_module_atom(), 0..=6)
     ) {
-        let env = encode_module_status_list_call(&modules);
+        let env = encode_module_status_list_call(modules.clone());
         assert_mf(&env, "code", "module_status");
         // args is a single-element list whose element is the module list.
         let module_list_term = match &env.args {

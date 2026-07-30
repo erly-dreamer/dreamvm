@@ -622,13 +622,17 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     ///
     /// **Destructive (conditionally).** Loads any module in `modules` not
     /// already loaded, even on a peer in `embedded` mode. Collects
-    /// per-module failures rather than stopping at the first.
+    /// per-module failures rather than stopping at the first. The iterator
+    /// yields owned atoms so requests do not clone every module name.
     ///
     /// Reference: `lib/kernel/src/code.erl:1319`.
-    pub async fn ensure_modules_loaded(
+    pub async fn ensure_modules_loaded<I>(
         &self,
-        modules: &[Atom],
-    ) -> Result<EnsureModulesLoadedOutcome, CodeTokioClientError> {
+        modules: I,
+    ) -> Result<EnsureModulesLoadedOutcome, CodeTokioClientError>
+    where
+        I: IntoIterator<Item = Atom>,
+    {
         let reply = self
             .0
             .run_rpc(encode_ensure_modules_loaded_call(modules))

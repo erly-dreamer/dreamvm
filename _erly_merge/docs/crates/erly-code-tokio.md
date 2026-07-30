@@ -135,7 +135,9 @@ exactly:
 - `load_abs2(&self, file: &str, module: &Atom) -> Result<LoadOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
 - `load_binary(&self, module: &Atom, filename: &str, binary: &[u8]) -> Result<LoadOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
 - `ensure_loaded(&self, module: &Atom) -> Result<LoadOutcome, CodeTokioClientError>` -- **DESTRUCTIVE (conditionally)**
-- `ensure_modules_loaded(&self, modules: &[Atom]) -> Result<EnsureModulesLoadedOutcome, CodeTokioClientError>` -- **DESTRUCTIVE (conditionally)**
+- `ensure_modules_loaded(&self, modules: impl IntoIterator<Item = Atom>) ->
+  Result<EnsureModulesLoadedOutcome, CodeTokioClientError>` --
+  **DESTRUCTIVE (conditionally)**
 - `delete(&self, module: &Atom) -> Result<DeleteResult, CodeTokioClientError>` -- **DESTRUCTIVE**
 
 `soft_purge` returns `Ok(SoftPurgeResult::BlockedByProcess)` for a `false`

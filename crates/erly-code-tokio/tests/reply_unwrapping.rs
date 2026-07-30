@@ -315,7 +315,7 @@ async fn ensure_modules_loaded_ok_returns_all_loaded() {
     use erly_code_tokio::EnsureModulesLoadedOutcome;
     let live = build_live(vec![atom_term("ok")]);
     let result = live
-        .ensure_modules_loaded(&[Atom::known("lists"), Atom::known("kernel")])
+        .ensure_modules_loaded([Atom::known("lists"), Atom::known("kernel")])
         .await
         .expect("ensure_modules_loaded");
     assert_eq!(result, EnsureModulesLoadedOutcome::AllLoaded);

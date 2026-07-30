@@ -576,13 +576,17 @@ impl<A: Adapter> CodeClient<A> {
     ///
     /// **Destructive (conditionally).** Loads any module in `modules` not
     /// already loaded, even on a peer in `embedded` mode. Collects
-    /// per-module failures rather than stopping at the first.
+    /// per-module failures rather than stopping at the first. The iterator
+    /// yields owned atoms so requests do not clone every module name.
     ///
     /// Reference: `lib/kernel/src/code.erl:1319`.
-    pub fn ensure_modules_loaded(
+    pub fn ensure_modules_loaded<I>(
         &mut self,
-        modules: &[Atom],
-    ) -> Result<EnsureModulesLoadedOutcome, CodeClientError> {
+        modules: I,
+    ) -> Result<EnsureModulesLoadedOutcome, CodeClientError>
+    where
+        I: IntoIterator<Item = Atom>,
+    {
         let reply = self.0.run_rpc(encode_ensure_modules_loaded_call(modules))?;
         parse_ensure_modules_loaded_reply(reply).map_err(Into::into)
     }

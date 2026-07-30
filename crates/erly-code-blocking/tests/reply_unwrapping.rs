@@ -546,7 +546,7 @@ fn ensure_loaded_module_reply_returns_loaded() {
 fn ensure_modules_loaded_ok_reply_returns_all_loaded() {
     let mut live = build_live(vec![atom_term("ok")]);
     let result = live
-        .ensure_modules_loaded(&[atom("lists"), atom("kernel")])
+        .ensure_modules_loaded([atom("lists"), atom("kernel")])
         .expect("ensure_modules_loaded");
     assert_eq!(result, EnsureModulesLoadedOutcome::AllLoaded);
 }
@@ -562,7 +562,7 @@ fn ensure_modules_loaded_error_reply_decodes_failures() {
     let reply = Term::Tuple(vec![atom_term("error"), failures]);
     let mut live = build_live(vec![reply]);
     let result = live
-        .ensure_modules_loaded(&[atom("modx")])
+        .ensure_modules_loaded(std::iter::once(atom("modx")))
         .expect("ensure_modules_loaded");
     assert_eq!(
         result,

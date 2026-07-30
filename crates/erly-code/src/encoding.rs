@@ -127,20 +127,15 @@ pub fn encode_module_status_call(module: &Atom) -> RpcEnvelope {
 /// by guard: `is_list(Modules)` vs `is_atom(Module)`. Both are arity-1 on
 /// the wire; use [`encode_module_status_call`] for the single-atom form.
 ///
+/// The iterator yields owned atoms so they can move into the ETF list without
+/// incrementing atom reference counts.
+///
 /// Reference: `lib/kernel/src/code.erl:2085-2087`.
-pub fn encode_module_status_list_call(modules: &[Atom]) -> RpcEnvelope {
-    let module_list = if modules.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: modules.iter().map(|m| Term::Atom(m.clone())).collect(),
-            tail: Box::new(Term::Nil),
-        }
-    };
+pub fn encode_module_status_list_call(modules: impl IntoIterator<Item = Atom>) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("module_status"),
-        args: list1(module_list),
+        args: list1(atom_list(modules)),
         label: "code:module_status/1[list]",
     }
 }
@@ -638,20 +633,15 @@ pub fn encode_ensure_loaded_call(module: &Atom) -> RpcEnvelope {
 /// even in `embedded` mode (unlike `ensure_loaded/1`). Collects per-module
 /// failures rather than stopping at the first.
 ///
+/// The iterator yields owned atoms so they can move into the ETF list without
+/// incrementing atom reference counts.
+///
 /// Reference: `lib/kernel/src/code.erl:1319` (`ensure_modules_loaded/1`).
-pub fn encode_ensure_modules_loaded_call(modules: &[Atom]) -> RpcEnvelope {
-    let module_list = if modules.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: modules.iter().map(|m| Term::Atom(m.clone())).collect(),
-            tail: Box::new(Term::Nil),
-        }
-    };
+pub fn encode_ensure_modules_loaded_call(modules: impl IntoIterator<Item = Atom>) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("ensure_modules_loaded"),
-        args: list1(module_list),
+        args: list1(atom_list(modules)),
         label: "code:ensure_modules_loaded",
     }
 }
@@ -865,6 +855,10 @@ fn proper_list(elements: Vec<Term>) -> Term {
             tail: Box::new(Term::Nil),
         }
     }
+}
+
+fn atom_list(atoms: impl IntoIterator<Item = Atom>) -> Term {
+    proper_list(atoms.into_iter().map(Term::Atom).collect())
 }
 
 fn string_list(items: &[String]) -> Term {
