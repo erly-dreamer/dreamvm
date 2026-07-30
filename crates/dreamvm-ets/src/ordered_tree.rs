@@ -13,7 +13,7 @@
 
 use std::cmp::Ordering;
 use std::ops::Bound;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 
 use dreamvm_term::Term;
 
@@ -246,18 +246,26 @@ impl OrderedTree {
         key: &Term,
         after_selection: impl FnOnce(),
     ) -> Option<(&OrderedKey, &Vec<Stored>)> {
-        let mut traversal = self
-            .traversal
-            .lock()
-            .expect("ordered-tree traversal cursor poisoned");
-        let located = match self.reusable_cursor_index(key, &traversal) {
-            Some(index) => self
-                .nth_entry_with_value(index + 1)
-                .map(|(key, value)| (key, value, index + 1)),
-            None => self.search_next_entry(key),
-        };
-        after_selection();
-        self.finish_entry_traversal(&mut traversal, located)
+        match self.traversal.try_lock() {
+            Ok(mut traversal) => {
+                let located = match self.reusable_cursor_index(key, &traversal) {
+                    Some(index) => self
+                        .nth_entry_with_value(index + 1)
+                        .map(|(key, value)| (key, value, index + 1)),
+                    None => self.search_next_entry(key),
+                };
+                after_selection();
+                self.finish_entry_traversal(&mut traversal, located)
+            }
+            Err(TryLockError::WouldBlock) => {
+                let located = self.search_next_entry(key);
+                after_selection();
+                located.map(|(key, value, _)| (key, value))
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                panic!("ordered-tree traversal cursor poisoned")
+            }
+        }
     }
 
     /// Find the physical predecessor reached by OTP's current-comparator search.
@@ -283,19 +291,27 @@ impl OrderedTree {
         key: &Term,
         after_selection: impl FnOnce(),
     ) -> Option<(&OrderedKey, &Vec<Stored>)> {
-        let mut traversal = self
-            .traversal
-            .lock()
-            .expect("ordered-tree traversal cursor poisoned");
-        let located = match self.reusable_cursor_index(key, &traversal) {
-            Some(index) => index.checked_sub(1).and_then(|index| {
-                self.nth_entry_with_value(index)
-                    .map(|(key, value)| (key, value, index))
-            }),
-            None => self.search_prev_entry(key),
-        };
-        after_selection();
-        self.finish_entry_traversal(&mut traversal, located)
+        match self.traversal.try_lock() {
+            Ok(mut traversal) => {
+                let located = match self.reusable_cursor_index(key, &traversal) {
+                    Some(index) => index.checked_sub(1).and_then(|index| {
+                        self.nth_entry_with_value(index)
+                            .map(|(key, value)| (key, value, index))
+                    }),
+                    None => self.search_prev_entry(key),
+                };
+                after_selection();
+                self.finish_entry_traversal(&mut traversal, located)
+            }
+            Err(TryLockError::WouldBlock) => {
+                let located = self.search_prev_entry(key);
+                after_selection();
+                located.map(|(key, value, _)| (key, value))
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                panic!("ordered-tree traversal cursor poisoned")
+            }
+        }
     }
 
     /// Borrow every entry in the retained physical in-order traversal.
@@ -362,14 +378,19 @@ impl OrderedTree {
     }
 
     fn seed_traversal(&self, key: &OrderedKey, physical_index: usize) {
-        *self
-            .traversal
-            .lock()
-            .expect("ordered-tree traversal cursor poisoned") = Some(TraversalCursor {
-            key: key.clone(),
-            physical_index,
-            mutation_epoch: self.mutation_epoch,
-        });
+        match self.traversal.try_lock() {
+            Ok(mut traversal) => {
+                *traversal = Some(TraversalCursor {
+                    key: key.clone(),
+                    physical_index,
+                    mutation_epoch: self.mutation_epoch,
+                });
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(_)) => {
+                panic!("ordered-tree traversal cursor poisoned")
+            }
+        }
     }
 
     fn reusable_cursor_index(
@@ -718,8 +739,6 @@ mod tests {
 
     #[test]
     fn successor_and_predecessor_hold_the_cursor_lock_through_publication() {
-        use std::sync::TryLockError;
-
         let mut tree = OrderedTree::new();
         for value in 0..3 {
             tree.insert(key(value), stored(value));
@@ -742,6 +761,41 @@ mod tests {
             ));
         });
         assert_eq!(previous.map(int_key), Some(1));
+    }
+
+    #[test]
+    fn busy_static_cursor_uses_uncached_traversal_without_waiting() {
+        let mut tree = OrderedTree::new();
+        for value in 0..3 {
+            tree.insert(key(value), stored(value));
+        }
+
+        assert_eq!(tree.first_key().map(int_key), Some(0));
+        let first_cursor = tree
+            .traversal
+            .lock()
+            .expect("ordered-tree traversal cursor");
+        assert_eq!(tree.last_key().map(int_key), Some(2));
+        assert_eq!(tree.next_key(&Term::int(0)).map(int_key), Some(1));
+        assert_eq!(
+            first_cursor.as_ref().map(|cursor| cursor.physical_index),
+            Some(0),
+            "a dynamic traversal must not replace the occupied static cursor"
+        );
+        drop(first_cursor);
+
+        assert_eq!(tree.last_key().map(int_key), Some(2));
+        let last_cursor = tree
+            .traversal
+            .lock()
+            .expect("ordered-tree traversal cursor");
+        assert_eq!(tree.first_key().map(int_key), Some(0));
+        assert_eq!(tree.prev_key(&Term::int(2)).map(int_key), Some(1));
+        assert_eq!(
+            last_cursor.as_ref().map(|cursor| cursor.physical_index),
+            Some(2),
+            "a dynamic traversal must leave the reusable cursor unchanged"
+        );
     }
 
     #[test]

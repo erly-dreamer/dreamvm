@@ -147,6 +147,13 @@ by DREAM's immediate or boxed integer representation. Equal integer and float
 keys therefore share a shard at the tagged-integer and signed-64-bit boundaries
 as well as for ordinary small values.
 
+Ordered traversal mirrors `erl_db_tree.c`'s static-stack acquisition. The first
+reader to acquire a tree's reusable cursor can advance and republish it.
+Concurrent `first`, `last`, `next`, and `prev` readers never wait for that
+cursor: they search with an uncached traversal and leave the occupied cursor
+unchanged. This preserves OTP's lifecycle-sensitive retained-tree behavior
+without serializing read-concurrent traversal on a cursor mutex.
+
 `write_concurrency` and `decentralized_counters` are parsed, retained, restored
 from snapshots, and reported by `ets:info`, but they do not currently select a
 different storage or counter implementation. The durable backlog records the
