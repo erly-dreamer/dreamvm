@@ -198,18 +198,8 @@ arm (not `#[from]`) per the family convention.
 - **Differential oracle against OTP.** ADR 0016 carve-out: `erly-sys-tokio`
   is an adapter crate that threads `AsyncClient` RPC over the `erly-sys`
   codec without reinterpreting the wire format. Wire-format correctness is
-  pinned by `erly-sys`'s decoders (integration-tested via
-  `erly-sys-blocking::tests/realotp.rs`). No committed oracle file is needed
-  at this tier; the `realotp` coverage lives in the blocking sibling.
-- **`tests/realotp.rs`.** Same engineering reason as the oracle entry above:
-  this crate is an ADR-0016 adapter over the `erly-sys` codec, so a parallel
-  async harness test would exercise identical wire shapes to the blocking
-  sibling's `tests/realotp.rs` without surfacing different-runtime failure
-  modes. The async-specific failure paths (`NodeDown` on adapter send error,
-  `DriverGone` on driver exit) are covered by `tests/reply_unwrapping.rs`
-  against `MockAsyncAdapter`. Lands when the async drive loop grows behaviour
-  (timer cancellation, multi-call interleaving) that the mock cannot exercise
-  faithfully.
+  pinned by `erly-sys`'s committed oracle. No duplicate oracle file is
+  needed at this adapter tier.
 - **Node-bound construction.** Per ADR 0025, the entry point lives on
   `erly-node-tokio::Node`. Deferred until `erly-node-tokio` reaches the same
   readiness level as `erly-node-blocking`; sequenced per ADR 0028.
@@ -226,8 +216,8 @@ arm (not `#[from]`) per the family convention.
 ## Definition of done for v0.1
 
 - [x] `SysTokioClient::connect`, `with_adapter` present; `connect` performs
-  dist handshake + local-caller synthesis via `erly-erldist-tokio` per
-  ADR 0022.
+  local-caller validation before network I/O, then the dist handshake via
+  `erly-erldist-tokio` per ADR 0022.
 - [x] All eleven async BIF methods implemented: `get_status`,
   `get_status_many`, `get_state`, `log`, `statistics`, `suspend`, `resume`,
   `terminate`, `no_debug`, `change_code`, `remove`.
@@ -241,6 +231,12 @@ arm (not `#[from]`) per the family convention.
   `StatisticsReply` variants), malformed reply paths, destructive-verb
   happy/error paths, `BadRpc` detection, adapter send error (`NodeDown`),
   `RpcTimeout`, and `get_status_many` per-entry error isolation.
+- [x] `tests/lifecycle.rs` -- sequential ordering, decode-error recovery,
+  and graceful driver shutdown without an RPC.
+- [x] `tests/zero_creation.rs` -- invalid local identity fails before
+  network I/O.
+- [x] `tests/realotp.rs` -- async `get_status`, `get_state`, `log`, and
+  `statistics` round trips against pinned OTP.
 - [x] `src/error.rs` inline tests (12): `From` impl round-trips, display
   assertions, and timeout / node-down / adapter / connect variant checks.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
@@ -299,14 +295,21 @@ round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
 NodeDown`), display assertions, `From<SysError>` flattening of every codec
 variant, and `Connect` error propagation.
 
-**Oracle posture.** ADR 0016 carve-out: this crate is an adapter over the
-`erly-sys` codec's encode/decode surface. The codec's deferred oracle
-(integration-tested via `erly-sys-blocking::tests/realotp.rs`) covers the
-wire-format boundary. No committed oracle file needed at this tier.
+**`tests/lifecycle.rs`.** Verifies that sequential calls share one driver
+and preserve request order, a decode failure does not poison the next
+request, and graceful close sends no RPC.
 
-**Test gap: real-BEAM async integration.** The blocking sibling's
-`tests/realotp.rs` covers the six original BIFs against a real BEAM. Adding
-a parallel async integration test is deferred (see *Deferred* above).
+**`tests/zero_creation.rs`.** Verifies that an invalid local identity
+returns `ZeroCreation` before EPMD lookup or dist connection.
+
+**`tests/realotp.rs`.** Drives `get_status`, lossless badrpc-shaped
+`get_state`, `log`, and `statistics` through the Tokio dist adapter against
+the mise-pinned OTP, then verifies graceful shutdown.
+
+**Oracle posture.** ADR 0016 carve-out: this crate is an adapter over the
+`erly-sys` codec's encode/decode surface. The codec's committed oracle
+covers the wire-format boundary. No duplicate oracle file is needed at
+this tier.
 
 ## Runtime stance
 

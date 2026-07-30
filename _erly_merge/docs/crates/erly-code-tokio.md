@@ -189,20 +189,8 @@ exposes.
 - **Differential oracle against OTP.** ADR 0016 carve-out: `erly-code-tokio`
   is an adapter crate that threads `AsyncClient` RPC over the `erly-code`
   codec without reinterpreting the wire format. Wire-format correctness is
-  pinned by `erly-code`'s own deferred oracle (integration-tested via
-  `erly-code-blocking`'s `tests/realotp.rs`). No committed oracle file is
-  needed at this tier; the `realotp` coverage lives in the blocking sibling.
-- **`tests/realotp.rs`.** Same engineering reason as the oracle
-  entry above: this crate is an ADR-0016 adapter over the
-  `erly-code` codec, so a parallel async harness test would
-  exercise identical wire shapes to the blocking sibling's
-  `tests/realotp.rs` without surfacing different-runtime
-  failure modes. The async-specific failure paths
-  (`NodeDown` on adapter send error, `DriverGone` on driver
-  exit) are covered by `tests/reply_unwrapping.rs` against
-  `MockAsyncAdapter`. Lands when the async drive loop grows
-  behaviour (timer cancellation, multi-call interleaving) that
-  the mock cannot exercise faithfully.
+  pinned by `erly-code`'s committed oracle. No duplicate oracle file is
+  needed at this adapter tier.
 - **Node-bound construction.** Deferred per ADR 0025; lands when
   `erly-node-tokio` reaches the same readiness level as `erly-node-blocking`
   and a Node-hosted tokio caller materialises.
@@ -210,8 +198,8 @@ exposes.
 ## Definition of done for v0.1
 
 - [x] `CodeTokioClient::connect`, `with_adapter` present; `connect`
-  performs dist handshake + local-caller synthesis via `erly-erldist-tokio`
-  per ADR 0022.
+  validates the local caller before network I/O, then performs the dist
+  handshake via `erly-erldist-tokio` per ADR 0022.
 - [x] `all_loaded`, `which`, `module_status`, `module_status_all`,
   `get_path`, `get_mode`, `where_is_file`, `is_loaded`, `purge`,
   `soft_purge`, `clear_cache` methods implemented and tested.
@@ -235,6 +223,12 @@ exposes.
 - [x] `tests/reply_unwrapping.rs` -- happy-path drive-loop tests for every
   method family plus options, malformed replies, adapter-send-error
   (`NodeDown`), and `BadRpc` detection.
+- [x] `tests/lifecycle.rs` -- sequential ordering, decode-error recovery,
+  and graceful driver shutdown without an RPC.
+- [x] `tests/zero_creation.rs` -- invalid local identity fails before
+  network I/O.
+- [x] `tests/realotp.rs` -- async transport and representative query,
+  path-mutation, cache, and shutdown paths against pinned OTP.
 - [x] `src/error.rs` inline tests (8) -- `From` impl round-trips, display
   assertions, and timeout / node-down mapping.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
@@ -264,7 +258,7 @@ ADR 0015.
 
 ## Test strategy
 
-**`tests/reply_unwrapping.rs` (25 tests)** (`MockAsyncAdapter`). Happy-path
+**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`). Happy-path
 drive-loop sanity tests for every BIF method via `MockAsyncAdapter`,
 including the explicit-cache arities (`add_path_cache`, `set_path_cache`).
 Mirrors the blocking sibling's `tests/reply_unwrapping.rs` with async
@@ -278,17 +272,21 @@ round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
 NodeDown`, `CodeError::BadRpc -> BadRpc`, non-BadRpc `CodeError -> Codec`),
 display assertions, and `Connect` error propagation.
 
-**Oracle posture.** ADR 0016 carve-out: this crate is an adapter over the
-`erly-code` codec's encode/decode surface. The codec's own deferred oracle
-(pinned by `erly-code-blocking`'s `tests/realotp.rs`) covers the
-wire-format boundary. No committed oracle file is needed at this tier.
+**`tests/lifecycle.rs`.** Verifies that sequential calls share one driver
+and preserve request order, a decode failure does not poison the next
+request, and graceful close sends no RPC.
 
-**Test gap: real-BEAM async integration.** The blocking sibling's
-`tests/realotp.rs` covers all read verbs plus purge/soft_purge round trips
-against a real BEAM. Adding a parallel `erly-code-tokio` async integration
-test would add coverage depth but is not required for the tool-builder test
-at v0.1. When `erly-otp-harness` gains stable async integration fixtures,
-closing the gap is straightforward.
+**`tests/zero_creation.rs`.** Verifies that an invalid local identity
+returns `ZeroCreation` before EPMD lookup or dist connection.
+
+**`tests/realotp.rs`.** Drives the Tokio dist adapter against the
+mise-pinned OTP. It covers loaded-module and code-path queries, bulk path
+and cache mutations, and graceful driver shutdown.
+
+**Oracle posture.** ADR 0016 carve-out: this crate is an adapter over the
+`erly-code` codec's encode/decode surface. The codec's committed oracle
+covers the wire-format boundary. No duplicate oracle file is needed at
+this tier.
 
 ## Runtime stance
 
