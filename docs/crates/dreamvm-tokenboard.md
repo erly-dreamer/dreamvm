@@ -4,7 +4,7 @@
 application. It gives the whole-system tests a realistic native component to
 assemble with Phoenix and exercise through public DREAM interfaces.
 
-Layer: node and application composition
+Layer: 10, modelled as an external application beside `dreamvm-native`
 
 ## Scope
 
@@ -22,13 +22,14 @@ These implementations should cross the same public SDK, OTP, and assembly
 boundaries available to an application. Test-only shortcuts into runtime
 internals would weaken the acceptance evidence.
 
-The pool manager and document watcher expose incarnation counters so the
-acceptance UI can prove that supervision started a fresh Rust service. Those
-counters are stored in the owning VM's persistent-term table: they survive a
-child or application restart, but independent `Vm` instances do not share a
-sequence. A second Tokenboard application instance inside one VM is not a
-supported ownership unit because both services intentionally use fixed
-registered names.
+The pool manager and document watcher register through the public
+`dreamvm-native` child macros. The acceptance UI proves supervision by
+observing replacement pids and fresh service state rather than keeping
+VM-persistent application counters. The document watcher also uses the public
+fiber call API for its typed request to the ordinary Elixir config server.
+
+A second Tokenboard application instance inside one VM is not a supported
+ownership unit because both services intentionally use fixed registered names.
 
 ## Boundaries
 

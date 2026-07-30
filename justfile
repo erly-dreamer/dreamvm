@@ -292,7 +292,7 @@ _acceptance-suite:
     # release suite uses only the Phoenix application embedded in the binary.
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams -- --show-output --test-threads=1
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server -- --show-output --test-threads=1
-    # In-scheduler native call and timeout behavior.
+    # Scheduler-owned fiber call and timeout behavior.
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_call -- --show-output --test-threads=1
     # Typed inline import and suspend rejection.
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_imports -- --show-output --test-threads=1

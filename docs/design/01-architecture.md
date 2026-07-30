@@ -24,8 +24,8 @@ layers above them rather than redefining the lower tiers.
 | 6 | Processes, IR, GC, persistent terms, and most BIF implementations | `dreamvm-process`, `dreamvm-ir`, `dreamvm-gc`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
 | 7 | Bytecode execution and VM subsystems | `dreamvm-interp`, `dreamvm-sched`, `dreamvm`, `dreamvm-code-server`, `dreamvm-boot-image`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
 | 8 | Host and protocol adapters, plus BEAM build support | `dreamvm-host-runtime`, `dreamvm-distribution`, `dreamvm-jit-cranelift`, `dreamvm-bif-pg`, `dreamvm-build` |
-| 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster`, `dreamvm-tokenboard` |
-| 10 | External Rust SDK facade | `dreamvm-native` |
+| 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
+| 10 | External Rust SDK facade and application crates | `dreamvm-native`, `dreamvm-tokenboard`, `dreamvm-liveview`, `dreamvm-tokenboard-liveview` |
 
 Build-time macros, test support, and acceptance crates are outside the runtime
 layer graph. They are checked through their own dependency and consumer tests.

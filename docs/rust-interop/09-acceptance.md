@@ -102,7 +102,7 @@ Useful Tokenboard test binaries are:
 | --- | --- |
 | `tokenboard_seams` | NIF-shaped Elixir wrapper dispatching to linked Rust, dirty CPU work, and cooperative cancellation |
 | `tokenboard_native_gen_server` | Elixir supervision and ordinary `GenServer.call/2` against a Rust gen server, including restart |
-| `tokenboard_native_gen_call` | A scheduler-bound native call waiting for an Elixir gen-server reply or deadline |
+| `tokenboard_native_gen_call` | A scheduler-owned Rust fiber using public `Fiber::call` to await an Elixir gen-server reply or deadline |
 | `tokenboard_imports` | A typed inline call from Rust into live Elixir policy and the error for a suspending inline callee |
 | `tokenboard_timers` | A timer armed from Rust and an OTP gen-server receive timeout using the VM timer path |
 | `tokenboard_observability` | Native process, resource, blocking-pool, code-loading, and assembly information rendered by LiveView |

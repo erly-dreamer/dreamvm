@@ -29,18 +29,14 @@
 //! sweep count returned by [`WatchReply::Stats`]. The dashboard can use that
 //! count to show that the scheduler continues to resume the fiber over time.
 //!
-//! The incarnation reported with those stats belongs to the VM. It advances
-//! when this supervised body restarts, but a separate `Vm` in the same host
-//! starts its own sequence at one.
-
-use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_host_runtime::{ExitReason, Fiber, NativeFiber, Node};
-use dreamvm_messaging::{Delivery, Request};
-use dreamvm_nif::{Decode, Encode};
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
-use erly_etf::Term as EtfTerm;
+use dreamvm_native::codec::{Bytes, Decode, Encode, OwnedTerm};
+use dreamvm_native::messaging::{Delivery, Request};
+use dreamvm_native::process::raw::{EtfTerm, NativeFiber, register_native_fiber};
+use dreamvm_native::process::{ExitReason, Fiber, FiberCallError, FiberTimeout, Node, atom};
+
+use crate::{ConfigCall, ConfigDeadline};
 
 /// How long the body blocks on its mailbox before waking to sweep. Short enough
 /// that a dashboard render a few seconds after boot always sees a non-zero sweep
@@ -58,6 +54,8 @@ pub enum WatchCall {
     Note(i64),
     /// Read the counters.
     Stats,
+    /// Fetch one value from the ordinary Elixir config server.
+    ConfigFetch(Bytes, ConfigDeadline),
 }
 
 /// The reply protocol.
@@ -65,11 +63,17 @@ pub enum WatchCall {
 pub enum WatchReply {
     /// `{:noted, docs_seen}`: the document was recorded.
     Noted(i64),
-    /// `{:stats, docs_seen, bytes_seen, sweeps, incarnation}`.
+    /// `{:stats, docs_seen, bytes_seen, sweeps}`.
     ///
     /// `sweeps` increases as the scheduler resumes the coroutine after receive
     /// timeouts.
-    Stats(i64, i64, i64, i64),
+    Stats(i64, i64, i64),
+    /// `{:config_ok, value}`.
+    ConfigOk(i64),
+    /// `:config_timeout`.
+    ConfigTimeout,
+    /// `{:config_error, reason}`.
+    ConfigError(OwnedTerm),
 }
 
 /// The fiber. Its state is three locals on the coroutine stack; there is
@@ -78,10 +82,7 @@ pub enum WatchReply {
 pub struct DocWatcher;
 
 impl NativeFiber for DocWatcher {
-    fn run(fib: &mut Fiber<'_>, _node: Node, init_args: EtfTerm) -> Result<(), ExitReason> {
-        let (_application_args, incarnation) = decode_registered_init(init_args)
-            .expect("doc_watcher is started only by its private VM-aware factory");
-
+    fn run(fib: &mut Fiber<'_>, _node: Node, _init_args: EtfTerm) -> Result<(), ExitReason> {
         // On a gen_server these three values would be fields threaded through
         // every callback.
         let mut docs_seen: i64 = 0;
@@ -105,9 +106,8 @@ impl NativeFiber for DocWatcher {
                             bytes_seen += bytes.max(0);
                             WatchReply::Noted(docs_seen)
                         }
-                        WatchCall::Stats => {
-                            WatchReply::Stats(docs_seen, bytes_seen, sweeps, incarnation)
-                        }
+                        WatchCall::Stats => WatchReply::Stats(docs_seen, bytes_seen, sweeps),
+                        WatchCall::ConfigFetch(key, deadline) => fetch_config(fib, key, deadline),
                     };
                     let _ = fib.reply(from, &reply);
                 }
@@ -125,83 +125,31 @@ impl NativeFiber for DocWatcher {
     }
 }
 
-const REGISTERED_INIT_TAG: &str = "$dreamvm_tokenboard_doc_watcher_init";
-
-fn registered_init(application_args: OffHeapTerm, incarnation: i64) -> OffHeapTerm {
-    OffHeapTerm::detach(&DreamTerm::tuple(vec![
-        DreamTerm::atom(erly_symbols::Atom::known(REGISTERED_INIT_TAG)),
-        application_args.into_term(),
-        DreamTerm::binary(incarnation.to_be_bytes().to_vec()),
-    ]))
-}
-
-fn decode_registered_init(mut init: EtfTerm) -> Option<(EtfTerm, i64)> {
-    let mut fields = match &mut init {
-        EtfTerm::Tuple(fields) => std::mem::take(fields),
-        _ => return None,
+fn fetch_config(fib: &mut Fiber<'_>, key: Bytes, deadline: ConfigDeadline) -> WatchReply {
+    let result = match deadline {
+        ConfigDeadline::Finite(milliseconds) => fib.call(
+            atom("config_server"),
+            ConfigCall::Get(key),
+            Duration::from_millis(milliseconds),
+        ),
+        ConfigDeadline::Infinity => fib.call(
+            atom("config_server"),
+            ConfigCall::Get(key),
+            FiberTimeout::infinity(),
+        ),
     };
-    if fields.len() != 3
-        || !matches!(&fields[0], EtfTerm::Atom(tag) if tag.as_str() == REGISTERED_INIT_TAG)
-    {
-        return None;
-    }
-    let mut incarnation = fields.pop()?;
-    let bytes = match &mut incarnation {
-        EtfTerm::Binary(bytes) => std::mem::take(bytes),
-        _ => return None,
-    };
-    let bytes: [u8; 8] = bytes.try_into().ok()?;
-    let application_args = fields.pop()?;
-    Some((application_args, i64::from_be_bytes(bytes)))
-}
 
-// Reserve from the VM-owned sequence immediately before the named fiber spawn.
-// A failed registration restores the reservation; a successful body receives
-// the value through a private init envelope and keeps the ordinary public
-// `dreamvm:spawn_native` child-spec protocol unchanged.
-inventory::submit! {
-    dreamvm_host_runtime::NativeChildType {
-        name: "doc_watcher",
-        factory: |sched, name, init_args, runtime| {
-            let table = Arc::clone(&sched.arc_environment().persistent_term_table);
-            let incarnation =
-                crate::incarnation::next(&table, crate::incarnation::Service::DocWatcher);
-            let result = dreamvm_host_runtime::spawn_native_fiber::<DocWatcher>(
-                sched,
-                name,
-                registered_init(init_args, incarnation),
-                runtime,
-            );
-            if result.is_err() {
-                crate::incarnation::rollback(
-                    &table,
-                    crate::incarnation::Service::DocWatcher,
-                    incarnation,
-                );
-            }
-            result
-        },
+    match result {
+        Ok(value) => WatchReply::ConfigOk(value),
+        Err(FiberCallError::Timeout) => WatchReply::ConfigTimeout,
+        Err(FiberCallError::ServerDown(reason)) => WatchReply::ConfigError(reason),
+        Err(FiberCallError::Unroutable(_)) => {
+            WatchReply::ConfigError(OwnedTerm::encode(&atom("noproc")))
+        }
+        Err(FiberCallError::Decode(_) | FiberCallError::InvalidReply) => {
+            WatchReply::ConfigError(OwnedTerm::encode(&atom("bad_reply")))
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registered_init_preserves_application_args_and_incarnation() {
-        let init = registered_init(OffHeapTerm::detach(&DreamTerm::nil()), 42);
-        let dreamvm_term::ReprView::Tuple(fields) = init.as_term().view() else {
-            panic!("registered init must be a tuple")
-        };
-        assert_eq!(fields[1], DreamTerm::nil());
-        assert_eq!(fields[2].as_binary(), Some(42_i64.to_be_bytes().as_slice()));
-
-        let raw = EtfTerm::Tuple(vec![
-            EtfTerm::Atom(erly_symbols::Atom::known(REGISTERED_INIT_TAG)),
-            EtfTerm::Nil,
-            EtfTerm::Binary(42_i64.to_be_bytes().to_vec()),
-        ]);
-        assert_eq!(decode_registered_init(raw), Some((EtfTerm::Nil, 42)));
-    }
-}
+register_native_fiber!(doc_watcher, DocWatcher);

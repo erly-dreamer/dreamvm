@@ -88,21 +88,40 @@ defmodule ExTokenize do
   def arm_reap(_dest, _delay_ms), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  Fetch a config value from `:config_server`, synchronously, from inside the
-  native call itself.
+  Fetch a config value from `:config_server` through the supervised Rust fiber.
 
-  A NIF that makes a `gen_server` call and WAITS for the answer. On DREAM the
-  native body sends OTP's local-infinity `$gen_call` envelope and then parks the
-  calling process on its mailbox watching the correlation reference, with a
-  deadline -- the VM's native-await seam. No scheduler thread is blocked, and no
-  other message in the mailbox is disturbed.
+  The Elixir caller sends a typed request to `:doc_watcher`. Its Rust body uses
+  `Fiber::call` to send an ordinary monitored `gen_server` call and parks its
+  VM-owned coroutine until the reply or deadline arrives. No scheduler thread
+  is blocked.
 
   Returns `{:ok, value}` on a reply, `{:error, reason}` if the monitored server
-  exits, or `:timeout` when `timeout_ms` elapses first. `timeout_ms` may also be
-  `:infinity`. DREAM resumes a short Rust continuation to decode the reply and
-  release the call monitor before this function returns.
+  exits, or `:timeout` when `timeout_ms` elapses first. `timeout_ms` may be a
+  non-negative integer or `:infinity`.
   """
-  def config_fetch(_key, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
+  def config_fetch(key, timeout_ms) when is_binary(key) do
+    deadline =
+      case timeout_ms do
+        milliseconds when is_integer(milliseconds) and milliseconds >= 0 ->
+          {:finite, milliseconds}
+
+        :infinity ->
+          :infinity
+
+        _ ->
+          raise ArgumentError, "timeout must be a non-negative integer or :infinity"
+      end
+
+    case GenServer.call(:doc_watcher, {:config_fetch, key, deadline}, :infinity) do
+      {:config_ok, value} -> {:ok, value}
+      :config_timeout -> :timeout
+      {:config_error, reason} -> {:error, reason}
+    end
+  end
+
+  def config_fetch(_key, _timeout_ms) do
+    raise ArgumentError, "config key must be a binary"
+  end
 
   @doc """
   Score a document: tokenize it, then sum its tokens' weights under the LIVE

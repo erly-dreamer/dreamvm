@@ -3053,18 +3053,6 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // dreamvm-node's gossip transport + nodedown signal. No same-layer edge
         // to dreamvm-node today.
         ("dreamvm-code-server-cluster", 9),
-        // Layer 9: the Tokenboard acceptance demo's native crate (v0.8 E5). It
-        // is modelled on a THIRD-PARTY native crate, and that is what fixes its
-        // layer: a native crate carrying services (not just `#[bif]` bodies)
-        // depends on dreamvm-host-runtime (8) for `TypedGenServer` + the
-        // child-type registration macro, so it cannot sit below it. It is linked
-        // by dreamvm-cli (9, same-layer DAG -- cli is the binary and nothing in
-        // tokenboard names cli), which is precisely where `dreamvm build` links a
-        // third-party native crate: the generated bin depends on dreamvm-cli plus
-        // the native crates and does nothing else. Consequently `dreamvm` (7),
-        // the VM library, no longer names the demo crate at all -- an improvement
-        // the layer rule forced and the assembly story wanted anyway.
-        ("dreamvm-tokenboard", 9),
         // Layer 10: the SDK assembly crate (v0.8 C3b). A new TOP assembly layer.
         // dreamvm-native is PURE re-export: it depends UP-the-stack on
         // dreamvm-host-runtime (8) + dreamvm-sched (7) plus the L5 author
@@ -3073,6 +3061,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // runtime crate so the one-dependency author surface can name any of
         // them without a same-layer cycle; nothing sits above it.
         ("dreamvm-native", 10),
+        // The Tokenboard service crate is modelled as an external application.
+        // Its lifecycle and fiber calls use dreamvm-native, giving the acyclic
+        // same-layer edge tokenboard -> native. Remaining direct runtime
+        // dependencies are extraction debt rather than a lower-layer contract.
+        ("dreamvm-tokenboard", 10),
         // Rust LiveView surface (v0.8). Modelled on a third-party library
         // crate: it consumes ONLY the dreamvm-native facade (plus its own
         // proc-macro crate, layer-exempt), exactly like an out-of-tree
@@ -3083,8 +3076,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // The Tokenboard demo's Rust LiveView (the counter view). Modelled on
         // a third-party view crate exactly like dreamvm-liveview itself: it
         // consumes only dreamvm-liveview + dreamvm-native. It CANNOT live in
-        // dreamvm-tokenboard (9): tokenboard -> liveview (10) would be an
-        // upward edge. Nothing in-workspace depends on it; the acceptance
+        // dreamvm-tokenboard: keeping the view separate preserves an acyclic
+        // application graph. Nothing in-workspace depends on it; the acceptance
         // build manifests (`acceptance/*.dream.build.toml`) link it into the
         // generated Tokenboard executable, which sits outside the layer
         // graph. Same-layer edges are acyclic:

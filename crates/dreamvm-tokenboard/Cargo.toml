@@ -12,6 +12,7 @@ description = "Rust services and NIF interception used by the Tokenboard accepta
 rule-v1-3 = []
 
 [dependencies]
+dreamvm-native = { path = "../dreamvm-native" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
@@ -21,15 +22,12 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
-dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-sched = { path = "../dreamvm-sched" }
 stats_alloc = "0.1"
 
 [lints]

@@ -1,21 +1,17 @@
-//! Exercises a scheduler-bound native call that waits for an ordinary Elixir
-//! gen-server reply.
+//! Exercises a scheduler-owned Rust fiber calling an ordinary Elixir gen
+//! server through the public native facade.
 //!
-//! `ExTokenize.config_fetch/2` (`dreamvm-tokenboard::config_cache`) is a
-//! `#[bif(wants_env = true)]` body running on the scheduler thread:
+//! `ExTokenize.config_fetch/2` sends a typed request to the supervised
+//! `:doc_watcher` fiber:
 //!
-//! 1. It resolves `:config_server` through the `Env` and calls
-//!    `dreamvm_messaging::gen_call_send`, which monitors the server and emits
-//!    OTP's local-infinity plain-ref envelope
-//!    `{'$gen_call', {self(), Mref}, {:get, Key}}`.
-//! 2. It returns `NativeOutcome::AwaitMailbox`, parking the calling process
-//!    (the LiveView) `TrapWaiting` on a ref-match with a deadline.
+//! 1. The fiber calls `Fiber::call` with `ConfigCall::Get`, which monitors
+//!    `:config_server` and emits an ordinary `$gen_call` envelope.
+//! 2. The scheduler parks the VM-owned coroutine until the reply or deadline.
 //! 3. `DreamAcceptance.ConfigServer` -- a plain Elixir `GenServer` with no idea
 //!    its caller is Rust -- replies `{:reply, 8_388_608, state}`. OTP's `gen`
-//!    sends `{Mref, 8388608}`.
-//! 4. The slot-entry scan matches the ref. A single-use Rust continuation
-//!    decodes the reply, removes the monitor, and resumes the process with
-//!    `{ok, 8388608}`.
+//!    sends the ordinary tagged reply.
+//! 4. `Fiber::call` decodes the integer and the fiber replies to the Elixir
+//!    caller with `{:config_ok, 8_388_608}`.
 //!
 //! The expected value exists only in the Elixir config server's map. Reading it
 //! back checks the request envelope, reply routing, and mailbox reference match.
@@ -129,7 +125,7 @@ fn scrape_bool(reply: &str, key: &str) -> bool {
 }
 
 #[test]
-fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answers_it() {
+fn a_native_fiber_calls_an_elixir_gen_server_and_observes_its_deadline() {
     let Some(single) = start_tokenboard_daemon() else {
         return;
     };
@@ -189,9 +185,8 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
         );
 
         // ==================================================================
-        // A native BIF sends `$gen_call` and parks on the
-        // A5 await; an ordinary Elixir GenServer answers; the parked process
-        // resumes with the reply.
+        // The Rust fiber sends `$gen_call` through `Fiber::call`; an ordinary
+        // Elixir GenServer answers; the parked coroutine resumes with the reply.
         // ==================================================================
         let fetched = click_with(
             &mut ws,
@@ -206,7 +201,7 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
 
         assert!(
             scrape_bool(&fetched, "awaited"),
-            "gen_call: the native continuation must decode the reply before the \
+            "gen_call: the native fiber must decode the reply before the \
              caller resumes. got: {fetched}"
         );
         assert_eq!(
@@ -214,7 +209,7 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
             8_388_608,
             "gen_call: the value must be the one that exists ONLY in the Elixir config \
              server's map. The `$gen_call` envelope reached OTP's gen_server, the \
-             ref-match scan resumed Rust, and Rust decoded the reply before returning. \
+             scheduler resumed the fiber, and Rust decoded the reply before returning. \
              got: {fetched}"
         );
 
@@ -275,7 +270,7 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
 /// otherwise the next wake resumes the offset against `proc_lib` and executes
 /// unrelated bytecode.
 #[test]
-fn a_timed_out_await_inside_a_gen_server_process_must_resolve_timeout_not_badarg() {
+fn a_liveview_call_into_the_native_fiber_resolves_timeout_not_badarg() {
     let Some(single) = start_tokenboard_daemon() else {
         return;
     };
@@ -326,8 +321,8 @@ fn a_timed_out_await_inside_a_gen_server_process_must_resolve_timeout_not_badarg
         })
         .await;
 
-        // `config_fetch` runs the await in the LiveView's own proc_lib
-        // gen_server process, not in a helper process.
+        // `config_fetch` enters the same supervised fiber from a LiveView
+        // proc_lib gen_server process.
         let timed_out = click_with(
             &mut ws,
             join_ref,

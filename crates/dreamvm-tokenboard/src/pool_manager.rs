@@ -20,11 +20,9 @@
 //! the manager answers [`PoolReply::AtCapacity`] once `capacity` slots are
 //! taken. The capacity arrives as the init argument from the Elixir child spec.
 //!
-//! A VM-owned incarnation counter is bumped during initialization. Every start
-//! of the service, whether the first one or a supervisor restart, increments
-//! it, and [`PoolReply::Stats`] reports the value. This lets callers distinguish
-//! a fresh service from simple name re-registration. A second `Vm` in the same
-//! host gets its own sequence.
+//! A supervisor restart constructs fresh Rust state from the same child-spec
+//! argument. The acceptance test observes both the replacement pid and reset
+//! admission counters.
 //!
 //! ## Message types
 //!
@@ -33,14 +31,14 @@
 //! the ones a hand-written Erlang clause would read: a unit variant is a bare
 //! atom (`:stats`), a tuple variant is a tagged tuple (`{:reserve, Bytes}`).
 
-use dreamvm_host_runtime::ServiceContext as SvcCtx;
-
-use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_host_runtime::{HandleCall, TypedAction, TypedCallReply, TypedGenServer};
-use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, OwnedTerm, TermRef};
+use dreamvm_native::codec::{Decode, Encode, OwnedTerm, TermRef};
+use dreamvm_native::messaging::Request;
+use dreamvm_native::process::{
+    HandleCall, ServiceContext as SvcCtx, TypedAction, TypedCallReply, TypedGenServer,
+    register_native_typed_gen_server,
+};
 use dreamvm_term::Term as DreamTerm;
 use erly_symbols::Atom;
 
@@ -83,8 +81,8 @@ pub enum PoolReply {
     AtCapacity,
     /// `{:released, slots_in_use}`: the slot is back.
     Released(i64),
-    /// `{:stats, in_use, capacity, jobs_admitted, incarnation}`.
-    Stats(i64, i64, i64, i64),
+    /// `{:stats, in_use, capacity, jobs_admitted}`.
+    Stats(i64, i64, i64),
     /// `{:timers, reaped, idle_timeouts}`: `reaped` counts slots reclaimed by a
     /// `send_after` armed from Rust (`ExTokenize.arm_reap/2`), and
     /// `idle_timeouts` counts receive timeouts. Both counters move when the
@@ -123,10 +121,8 @@ pub struct PoolManager {
     capacity: i64,
     /// Slots currently taken.
     in_use: i64,
-    /// Documents admitted since this incarnation started.
+    /// Documents admitted since this service started.
     jobs_admitted: i64,
-    /// Which start of the service this is within the owning VM.
-    incarnation: i64,
     /// Slots reclaimed by a Rust-armed reap timer.
     reaped: i64,
     /// Receive timeouts fired after the service returns
@@ -138,14 +134,13 @@ impl PoolManager {
     /// `args` is whatever the Elixir child spec passed as `spawn_native`'s init
     /// argument. An integer names the capacity; anything else takes the default
     /// so an omitted option keeps the example's default behavior.
-    fn from_beam_args(args: OwnedTerm, incarnation: i64) -> Result<Self, String> {
+    fn from_beam_args(args: OwnedTerm) -> Result<Self, String> {
         let capacity = args.decode::<i64>().unwrap_or(DEFAULT_CAPACITY);
 
         Ok(Self {
             capacity: capacity.max(1),
             in_use: 0,
             jobs_admitted: 0,
-            incarnation,
             reaped: 0,
             idle_timeouts: 0,
         })
@@ -189,7 +184,6 @@ impl PoolManager {
                 self.in_use,
                 self.capacity,
                 self.jobs_admitted,
-                self.incarnation,
             )),
             PoolCall::Timers => {
                 TypedCallReply::Reply(PoolReply::Timers(self.reaped, self.idle_timeouts))
@@ -236,36 +230,14 @@ impl HandleCall<PoolCall> for PoolManager {
     }
 }
 
-// Register a VM-aware constructor instead of a process-global one. The
-// persistent-term table belongs to the scheduler's Environment and therefore
-// survives this child while remaining independent across Vm instances.
-inventory::submit! {
-    dreamvm_host_runtime::NativeChildType {
-        name: "pool_manager",
-        factory: |sched, name, init_args, runtime| {
-            let table = Arc::clone(&sched.arc_environment().persistent_term_table);
-            dreamvm_host_runtime::spawn_registered_typed_gen_server::<PoolManager, _, _, _>(
-                sched,
-                name,
-                init_args,
-                runtime,
-                move |args| {
-                    let incarnation =
-                        crate::incarnation::next(&table, crate::incarnation::Service::PoolManager);
-                    PoolManager::from_beam_args(args, incarnation)
-                },
-            )
-            .map(dreamvm_host_runtime::NativeChildStart::ready)
-        },
-    }
-}
+register_native_typed_gen_server!(pool_manager, PoolManager, PoolManager::from_beam_args);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn manager(args: impl Encode) -> PoolManager {
-        PoolManager::from_beam_args(OwnedTerm::encode(&args), 1).expect("init")
+        PoolManager::from_beam_args(OwnedTerm::encode(&args)).expect("init")
     }
 
     #[test]
@@ -323,12 +295,9 @@ mod tests {
     }
 
     #[test]
-    fn init_reports_the_vm_owned_incarnation() {
+    fn an_empty_child_argument_uses_the_default_capacity() {
         let first =
-            PoolManager::from_beam_args(OwnedTerm::encode(&Vec::<i64>::new()), 1).expect("init");
-        let second =
-            PoolManager::from_beam_args(OwnedTerm::encode(&Vec::<i64>::new()), 2).expect("init");
-        assert_eq!((first.incarnation, second.incarnation), (1, 2));
+            PoolManager::from_beam_args(OwnedTerm::encode(&Vec::<i64>::new())).expect("init");
         assert_eq!(
             first.capacity, DEFAULT_CAPACITY,
             "a child spec with no capacity argument takes the default"

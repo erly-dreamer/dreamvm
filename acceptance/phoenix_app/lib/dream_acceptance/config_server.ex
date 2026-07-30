@@ -9,18 +9,11 @@ defmodule DreamAcceptance.ConfigServer do
   made under both physics, and BOTH of them arrive here as an ordinary
   `handle_call/3`:
 
-    * **4(b), the in-scheduler specialist.** `ExTokenize.config_fetch/2` is a
-      native BIF that runs ON the scheduler thread. It sends OTP's
-      local-infinity `{:"$gen_call", {self(), Mref}, {:get, key}}` envelope and
-      then PARKS ON ITS MAILBOX watching `Mref` (DREAM's A5 native-await seam).
-      This module replies with a plain `{:reply, value, state}`; OTP's `gen`
-      sends `{Mref, value}`; the parked native continuation decodes the value
-      and removes its monitor before bytecode resumes.
-
-    * **4(a), the off-VM channel-alias wait.** The Rust pool manager's callback
-      calls this server through the `Node` handle, whose reply routes back over
-      a channel alias rather than a mailbox -- a different physics, the same
-      `handle_call/3` clause.
+    * **The scheduler-owned fiber caller.** `ExTokenize.config_fetch/2` routes
+      through the supervised Rust `:doc_watcher`. Its `Fiber::call` sends the
+      ordinary monitored `{:"$gen_call", From, {:get, key}}` envelope, then
+      parks the VM-owned coroutine. This module replies with a plain
+      `{:reply, value, state}` and the fiber decodes that reply.
 
   A DREAM-aware branch in this file would mean the element proved nothing.
 
@@ -28,11 +21,10 @@ defmodule DreamAcceptance.ConfigServer do
 
   `"black_hole"` is answered with `{:noreply, state}` -- a legal OTP deferred
   reply that is simply never completed. It exists so the acceptance test can
-  drive the DEADLINE arm of the native-await seam: a native parked on a ref that
+  drive the deadline arm of `Fiber::call`: a coroutine parked for a reply that
   will never arrive must resolve as `timeout` when its deadline elapses, not
-  wait forever. Testing a timeout by killing the server would prove something
-  else entirely (the monitor's DOWN), which is why the server stays alive and
-  merely says nothing.
+  wait forever. Testing a timeout by killing the server would prove the monitor
+  path instead, so the server stays alive and merely says nothing.
   """
 
   use GenServer

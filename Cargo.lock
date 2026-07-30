@@ -2536,17 +2536,15 @@ dependencies = [
 name = "dreamvm-tokenboard"
 version = "0.8.0-dev"
 dependencies = [
- "dreamvm-bif-erlang",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-host-runtime",
  "dreamvm-messaging",
+ "dreamvm-native",
  "dreamvm-nif",
- "dreamvm-persistent-term",
  "dreamvm-resources",
- "dreamvm-sched",
  "dreamvm-term",
  "erly-etf",
  "erly-symbols",

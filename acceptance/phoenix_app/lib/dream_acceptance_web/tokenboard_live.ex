@@ -38,11 +38,10 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     # `GET /tokenboard` that returns 200 has ALREADY round-tripped through the
     # native service under the Elixir supervisor. If the child spec had not
     # started it, this is where the page would die.
-    {:stats, in_use, capacity, _admitted, incarnation} = GenServer.call(:pool_manager, :stats)
+    {:stats, in_use, capacity, _admitted} = GenServer.call(:pool_manager, :stats)
 
     # The fiber supports the same call shape as the native gen server above.
-    {:stats, docs_seen, bytes_seen, sweeps, watch_incarnation} =
-      GenServer.call(:doc_watcher, :stats)
+    {:stats, docs_seen, bytes_seen, sweeps} = GenServer.call(:doc_watcher, :stats)
 
     {:ok,
      socket
@@ -51,7 +50,6 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
        watch_docs: docs_seen,
        watch_bytes: bytes_seen,
        watch_sweeps: sweeps,
-       watch_incarnation: watch_incarnation,
        tokens: [],
        in_flight: 0,
        job_state: "idle",
@@ -59,7 +57,6 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
        last_result: "none",
        pool_in_use: in_use,
        pool_capacity: capacity,
-       pool_incarnation: incarnation,
        # Populate the panel during the disconnected render as well as LiveView
        # updates, so a plain GET exposes the same runtime information.
        panel: native_panel()
@@ -145,20 +142,17 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   # Read the manager's counters. The tuple match is itself an assertion: a Rust
   # service replying with any other shape would raise MatchError right here.
   #
-  # `incarnation` is bumped inside the Rust `init`, so it is the witness that a
-  # restart really re-ran `init` rather than the name simply resolving again.
   @impl true
   def handle_event("pool_stats", _params, socket) do
-    {:stats, in_use, capacity, admitted, incarnation} = GenServer.call(:pool_manager, :stats)
+    {:stats, in_use, capacity, admitted} = GenServer.call(:pool_manager, :stats)
 
     {:reply,
      %{
        "in_use" => in_use,
        "capacity" => capacity,
        "admitted" => admitted,
-       "incarnation" => incarnation,
        "pid" => pool_pid()
-     }, assign(socket, pool_capacity: capacity, pool_incarnation: incarnation)}
+     }, assign(socket, pool_capacity: capacity)}
   end
 
   # The native fiber.
@@ -175,21 +169,19 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
       {:noted, _seen} = GenServer.call(:doc_watcher, {:note, String.to_integer(bytes)})
     end
 
-    {:stats, docs, bytes_seen, sweeps, incarnation} = GenServer.call(:doc_watcher, :stats)
+    {:stats, docs, bytes_seen, sweeps} = GenServer.call(:doc_watcher, :stats)
 
     {:reply,
      %{
        "docs" => docs,
        "bytes" => bytes_seen,
        "sweeps" => sweeps,
-       "incarnation" => incarnation,
        "pid" => watcher_pid()
      },
      assign(socket,
        watch_docs: docs,
        watch_bytes: bytes_seen,
-       watch_sweeps: sweeps,
-       watch_incarnation: incarnation
+       watch_sweeps: sweeps
      )}
   end
 
@@ -256,15 +248,11 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     end
   end
 
-  # A scheduler-bound native gen-server call using mailbox await.
+  # A scheduler-owned fiber call into an Elixir gen server.
 
-  # `ExTokenize.config_fetch/2` is a native BIF that runs on the scheduler
-  # thread. It sends OTP's local-infinity `$gen_call` envelope to
-  # `:config_server`, an ordinary Elixir GenServer, and then parks this process
-  # on its mailbox watching the correlation ref, with a deadline. A single-use
-  # Rust continuation decodes the matched reply and removes its monitor before
-  # the VM resumes us with `{:ok, value}`, `{:error, reason}`, `:timeout`, or
-  # `:interrupted`.
+  # `ExTokenize.config_fetch/2` calls the supervised `:doc_watcher`. The Rust
+  # fiber sends an ordinary monitored `$gen_call` to `:config_server` through
+  # `Fiber::call`, then parks its coroutine until the reply or deadline.
   #
   # `"black_hole"` is a key the config server accepts and never answers, so the
   # deadline is exercised by a request that never receives a reply rather than
@@ -275,8 +263,8 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   end
 
   # Make the same call from a job process. Keeping both events exercises the
-  # await from two ordinary caller shapes: a long-lived gen_server and a
-  # short-lived worker.
+  # Elixir-to-fiber boundary from a long-lived gen_server and a short-lived
+  # worker.
   @impl true
   def handle_event("config_fetch_job", %{"key" => key, "ms" => ms}, socket) do
     parent = self()
@@ -294,8 +282,8 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     {:reply, reply, socket}
   end
 
-  # The native continuation returns a decoded value rather than exposing the
-  # `$gen_call` wire tuple to this caller.
+  # The fiber returns a decoded value rather than exposing the `$gen_call` wire
+  # tuple to this caller.
   defp await_config(key, delay_ms) do
     case ExTokenize.config_fetch(key, delay_ms) do
       {:ok, value} ->
@@ -306,9 +294,6 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
 
       {:error, reason} ->
         %{"failed" => inspect(reason)}
-
-      :interrupted ->
-        %{"interrupted" => true}
     end
   end
 
@@ -414,13 +399,11 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     <div id="tb-distinct">{@distinct}</div>
 
     <div id="tb-pool-capacity">{@pool_capacity}</div>
-    <div id="tb-pool-incarnation">{@pool_incarnation}</div>
 
     <h2>native fiber (experimental)</h2>
     <div id="tb-watch-docs">{@watch_docs}</div>
     <div id="tb-watch-bytes">{@watch_bytes}</div>
     <div id="tb-watch-sweeps">{@watch_sweeps}</div>
-    <div id="tb-watch-incarnation">{@watch_incarnation}</div>
 
     <h2>native tier</h2>
     <div id="tb-native-count">{length(@panel["natives"])}</div>

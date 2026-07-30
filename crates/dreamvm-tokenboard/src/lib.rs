@@ -65,9 +65,7 @@
 //! calling process frees its pool thread.
 //!
 //! Both supervised Rust services use fixed registered names, so a second
-//! Tokenboard application instance inside one `Vm` is not supported. Incarnation
-//! counters survive a child restart but are scoped to the owning `Vm`;
-//! independent `Vm` instances do not share a sequence.
+//! Tokenboard application instance inside one `Vm` is not supported.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -87,7 +85,6 @@ dreamvm_code_server::register_nif_interception! {
         timers::ARM_REAP_BIF,
         rules::SCORE_BIF,
         rules::SCORE_SUSPENDING_BIF,
-        config_cache::CONFIG_FETCH_BIF,
     ],
     load: already_loaded,
     verified: {
@@ -97,16 +94,15 @@ dreamvm_code_server::register_nif_interception! {
     },
 }
 
-pub mod config_cache;
+pub mod config;
 pub mod dispatch;
 pub mod doc_watcher;
-mod incarnation;
 pub mod pool_manager;
 pub mod rules;
 pub mod timers;
 mod tokenizer;
 
-pub use config_cache::ConfigCall;
+pub use config::{ConfigCall, ConfigDeadline};
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use doc_watcher::{DocWatcher, WatchCall, WatchReply};
 pub use pool_manager::{IDLE_TIMEOUT, PoolCall, PoolManager, PoolReply};
