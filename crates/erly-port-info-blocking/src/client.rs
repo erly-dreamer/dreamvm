@@ -124,7 +124,7 @@ impl<A: Adapter> PortInfoClient<A> {
         port: Port,
         item: Item,
     ) -> Result<Option<PortInfoItem>, PortInfoClientError> {
-        let reply = self.0.run_rpc(encode_port_info_call_item(&port, &item))?;
+        let reply = self.0.run_rpc(encode_port_info_call_item(port, &item))?;
         parse_port_info_item_reply(reply, &item, "erlang:port_info/2").map_err(Into::into)
     }
 }

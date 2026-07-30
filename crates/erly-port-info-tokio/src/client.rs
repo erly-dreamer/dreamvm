@@ -98,7 +98,7 @@ impl<A: AsyncAdapter + Send + 'static> PortInfoTokioClient<A> {
     ) -> Result<Option<PortInfoItem>, PortInfoTokioClientError> {
         let reply = self
             .0
-            .run_rpc(encode_port_info_call_item(&port, &item))
+            .run_rpc(encode_port_info_call_item(port, &item))
             .await?;
         parse_port_info_item_reply(reply, &item, "erlang:port_info/2").map_err(Into::into)
     }

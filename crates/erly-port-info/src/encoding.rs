@@ -57,12 +57,15 @@ pub fn encode_port_info_call_all(port: &Port) -> RpcEnvelope {
 /// (rather than `{registered_name, ...}`) when the port has no name -- see
 /// `parse_port_info_item_reply` for the decoder's handling.
 ///
+/// Consumes `port` because the identity is transferred directly into the
+/// request envelope. Clone it before calling when it must be reused.
+///
 /// Reference: `erts/preloaded/src/erlang.erl:12269-12322`.
-pub fn encode_port_info_call_item(port: &Port, item: &Item) -> RpcEnvelope {
+pub fn encode_port_info_call_item(port: Port, item: &Item) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("erlang"),
         function: Atom::known("port_info"),
-        args: list2(Term::Port(port.clone()), item.to_term()),
+        args: list2(Term::Port(port), item.to_term()),
         label: "erlang:port_info/2",
     }
 }

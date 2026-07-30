@@ -53,7 +53,7 @@ through their runtime's adapter, and feed replies to these decoders.
   Args is `Nil` (no arguments).
 - `encode_port_info_call_all(port: &Port) -> RpcEnvelope` -- the
   `erlang:port_info(Port)` form; returns a proplist.
-- `encode_port_info_call_item(port: &Port, item: &Item) -> RpcEnvelope`
+- `encode_port_info_call_item(port: Port, item: &Item) -> RpcEnvelope`
   -- the `erlang:port_info(Port, Item)` form; returns `{Item, Value}`
   or `undefined`.
 
@@ -235,7 +235,10 @@ allocation-proportional to the proplist length and the charlist string
 for `name`. Proplist keys are borrowed without temporary `String`
 allocations, and known-length lists use `Vec::with_capacity`. Extracting
 a `Port` or `Pid` retains one shared-backing clone because `Term`'s
-stack-safe `Drop` prevents moving variant fields in safe Rust.
+stack-safe `Drop` prevents moving variant fields in safe Rust. The
+single-item encoder consumes its `Port` and moves it into the request.
+The all-items encoder borrows because clients retain that identity for a
+possible `PortDead` error.
 
 **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a second
 caller whose performance profile makes the codec a bottleneck.

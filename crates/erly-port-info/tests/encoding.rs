@@ -81,7 +81,7 @@ fn port_info_all_label() {
 #[test]
 fn port_info_item_module_and_function() {
     let port = make_port();
-    let env = encode_port_info_call_item(&port, &Item::Id);
+    let env = encode_port_info_call_item(port, &Item::Id);
     assert_eq!(env.module.as_str(), "erlang");
     assert_eq!(env.function.as_str(), "port_info");
 }
@@ -89,7 +89,7 @@ fn port_info_item_module_and_function() {
 #[test]
 fn port_info_item_args_contains_port_and_item() {
     let port = make_port();
-    let env = encode_port_info_call_item(&port, &Item::Id);
+    let env = encode_port_info_call_item(port.clone(), &Item::Id);
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 2, "port_info/2 takes 2 args");
     assert_eq!(elems[0], Term::Port(port));
@@ -103,7 +103,7 @@ fn port_info_item_args_contains_port_and_item() {
 #[test]
 fn port_info_item_label() {
     let port = make_port();
-    let env = encode_port_info_call_item(&port, &Item::Connected);
+    let env = encode_port_info_call_item(port, &Item::Connected);
     assert_eq!(env.label, "erlang:port_info/2");
 }
 
@@ -128,7 +128,7 @@ fn item_wire_atoms() {
     ];
     let port = make_port();
     for (item, expected_atom) in expected {
-        let env = encode_port_info_call_item(&port, item);
+        let env = encode_port_info_call_item(port.clone(), item);
         let elems = extract_list_elements(&env.args);
         assert!(
             matches!(&elems[1], Term::Atom(a) if a.as_str() == *expected_atom),
@@ -144,7 +144,7 @@ fn item_wire_atoms() {
 fn all_and_item_same_module_and_function() {
     let port = make_port();
     let all = encode_port_info_call_all(&port);
-    let item_call = encode_port_info_call_item(&port, &Item::Id);
+    let item_call = encode_port_info_call_item(port, &Item::Id);
     assert_eq!(all.module.as_str(), item_call.module.as_str());
     assert_eq!(all.function.as_str(), item_call.function.as_str());
     assert_ne!(all.label, item_call.label, "labels must differ");
