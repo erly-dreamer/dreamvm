@@ -653,6 +653,11 @@ impl StaticBoundEntry {
     pub(crate) fn target(&self) -> Arc<PublishedNativeTarget> {
         Arc::clone(&self.target)
     }
+
+    #[cfg(test)]
+    pub(crate) fn local_contexts_for_test(&self) -> &[usize] {
+        self.target.local_contexts_for_test()
+    }
 }
 
 #[cfg(feature = "unsafe-jit")]

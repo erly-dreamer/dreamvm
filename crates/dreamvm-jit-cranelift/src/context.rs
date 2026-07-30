@@ -333,6 +333,11 @@ impl PublishedNativeTarget {
             _binding: binding,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn local_contexts_for_test(&self) -> &[usize] {
+        self._binding.local_contexts_for_test()
+    }
 }
 
 impl CodeBinding {

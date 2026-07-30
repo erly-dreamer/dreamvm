@@ -22131,6 +22131,162 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    fn assert_concurrent_retained_recursive_publication(
+        function_name: &str,
+        arity: u32,
+        args: fn() -> Vec<Term>,
+    ) {
+        const BUDGET: i32 = 100_000_000;
+        const SCHEDULERS: usize = 4;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_recursive_accounting_fixture(&bif_table, function_name, arity);
+        assert_eq!(fixture.role, NativeFunctionRole::FusedEntry);
+        let expected_group_len = fixture.entries.len();
+        let module = Arc::clone(&fixture.module);
+        let registration = fixture.registration;
+        let function = fixture.function.clone();
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let phases = Arc::new(std::sync::Barrier::new(SCHEDULERS));
+
+        let observations = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(SCHEDULERS);
+            for _ in 0..SCHEDULERS {
+                let bif_table = Arc::clone(&bif_table);
+                let module = Arc::clone(&module);
+                let epoch = Arc::clone(&epoch);
+                let phases = Arc::clone(&phases);
+                let function = function.clone();
+                handles.push(scope.spawn(move || {
+                    let args = args();
+                    let (expected_result, _) = retained_bytecode_execution(
+                        module.as_ref(),
+                        &function,
+                        arity,
+                        &args,
+                        &bif_table,
+                        BUDGET,
+                    );
+                    let hook = retained_test_hook(&bif_table, registration);
+                    hook.sync_epoch(&epoch);
+
+                    phases.wait();
+                    assert_eq!(
+                        hook.install_static_entry(
+                            module.as_ref(),
+                            Some(module.as_ref()),
+                            &function,
+                            arity,
+                            &bif_table,
+                            &epoch,
+                        ),
+                        StaticEntryInstall::Installed,
+                    );
+                    let (contexts, local_contexts, targets) = {
+                        let entries = hook.static_entries.borrow();
+                        assert_eq!(
+                            entries.len(),
+                            expected_group_len,
+                            "every scheduler publishes the complete {function_name}/{arity} group"
+                        );
+                        assert!(entries.values().all(|entry| {
+                            entry.recursive() && entry.scc_group().len() == expected_group_len
+                        }));
+                        let contexts = entries
+                            .values()
+                            .map(|entry| entry.code_ctx() as usize)
+                            .collect::<HashSet<_>>();
+                        let local_contexts = entries
+                            .values()
+                            .flat_map(StaticBoundEntry::local_contexts_for_test)
+                            .copied()
+                            .collect::<HashSet<_>>();
+                        let targets = entries
+                            .values()
+                            .map(|entry| Arc::as_ptr(&entry.target()) as usize)
+                            .collect::<HashSet<_>>();
+                        assert_eq!(contexts.len(), expected_group_len);
+                        assert_eq!(targets.len(), expected_group_len);
+                        assert!(
+                            !local_contexts.is_empty(),
+                            "the retained recursive graph includes its fused local body"
+                        );
+                        (contexts, local_contexts, targets)
+                    };
+
+                    phases.wait();
+                    let mut x_regs = args;
+                    let mut fcalls = BUDGET;
+                    match dreamvm_interp::LeafJitHook::try_call(
+                        &hook,
+                        module.as_ref(),
+                        &function,
+                        arity,
+                        &mut x_regs,
+                        &bif_table,
+                        &mut fcalls,
+                        false,
+                        Some(&module),
+                        &epoch,
+                        None,
+                    ) {
+                        LeafJitOutcome::Ran(Ok(result)) => {
+                            assert_eq!(result, expected_result);
+                        }
+                        _ => panic!("retained {function_name}/{arity} must execute"),
+                    }
+                    assert!(fcalls < BUDGET);
+
+                    phases.wait();
+                    (contexts, local_contexts, targets)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("scheduler publication succeeds"))
+                .collect::<Vec<_>>()
+        });
+
+        let graph_width = observations[0].0.len() + observations[0].1.len();
+        assert!(
+            observations
+                .iter()
+                .all(|(contexts, locals, _)| contexts.len() + locals.len() == graph_width)
+        );
+        let all_contexts = observations
+            .iter()
+            .flat_map(|(contexts, locals, _)| contexts.iter().chain(locals))
+            .copied()
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            all_contexts.len(),
+            graph_width * SCHEDULERS,
+            "each scheduler owns a disjoint complete recursive context graph"
+        );
+        let all_targets = observations
+            .iter()
+            .flat_map(|(_, _, targets)| targets)
+            .copied()
+            .collect::<HashSet<_>>();
+        assert_eq!(all_targets.len(), expected_group_len * SCHEDULERS);
+        assert_eq!(
+            Arc::strong_count(&epoch),
+            1,
+            "dropping every scheduler hook releases each recursive graph owner"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn concurrent_retained_recursive_publication_owns_complete_local_graphs() {
+        assert_concurrent_retained_recursive_publication("ta", 1, || vec![Term::int(24)]);
+        assert_concurrent_retained_recursive_publication("hev", 2, || {
+            let held = Term::tuple(vec![Term::int(11), Term::int(31)]);
+            vec![Term::int(9), held]
+        });
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_deopt_retirement(function_name: &str, arity: u32) {
         let bif_table = Arc::new(BifTable::new());
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
