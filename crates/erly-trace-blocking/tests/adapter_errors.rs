@@ -7,7 +7,8 @@
 use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
 use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use erly_trace_blocking::{
-    Limits, ProcessFlags, ProcessSelector, Recipe, TraceClient, TraceClientError,
+    Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
+    TraceClient, TraceClientError,
 };
 
 fn build_failing_live() -> TraceClient<MockAdapter> {
@@ -79,6 +80,33 @@ fn trace_rejects_empty_pid_selector_before_sending() {
     assert!(matches!(
         error,
         TraceClientError::InvalidRecipe("ProcessSelector::Pids must not be empty")
+    ));
+    assert!(sent.lock().expect("sent lock").is_empty());
+}
+
+#[test]
+fn trace_rejects_invalid_mfa_arity_before_sending() {
+    let (adapter, sent) = MockAdapter::new(Vec::new());
+    let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: erly_symbols::Atom::known("lists"),
+            function: erly_symbols::Atom::known("seq"),
+            arity: 256,
+            action: PatternAction::Default,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits::default(),
+    };
+
+    let error = live.trace(&recipe).err().expect("expected error");
+    assert!(matches!(
+        error,
+        TraceClientError::InvalidRecipe(
+            "Pattern::Mfa arity must be 0..=255 (OTP function arity cap)"
+        )
     ));
     assert!(sent.lock().expect("sent lock").is_empty());
 }

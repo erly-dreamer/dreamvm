@@ -17,7 +17,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 use erly_trace_tokio::{
-    Limits, ProcessFlags, ProcessSelector, Recipe, TraceTokioClient, TraceTokioClientError,
+    Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
+    TraceTokioClient, TraceTokioClientError,
 };
 
 fn atom_term(s: &str) -> Term {
@@ -208,6 +209,33 @@ async fn trace_rejects_empty_pid_selector_before_sending() {
     assert!(matches!(
         error,
         TraceTokioClientError::InvalidRecipe("ProcessSelector::Pids must not be empty")
+    ));
+    assert!(sent.lock().expect("sent lock").is_empty());
+}
+
+#[tokio::test]
+async fn trace_rejects_invalid_mfa_arity_before_sending() {
+    let (adapter, sent) = MockAsyncAdapter::new(Vec::new());
+    let mut live = TraceTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: Atom::known("lists"),
+            function: Atom::known("seq"),
+            arity: 256,
+            action: PatternAction::Default,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits::default(),
+    };
+
+    let error = trace_err(&mut live, &recipe).await;
+    assert!(matches!(
+        error,
+        TraceTokioClientError::InvalidRecipe(
+            "Pattern::Mfa arity must be 0..=255 (OTP function arity cap)"
+        )
     ));
     assert!(sent.lock().expect("sent lock").is_empty());
 }

@@ -276,7 +276,8 @@ pub enum Pattern {
     Mfa {
         module: Atom,
         function: Atom,
-        /// OTP caps arity at 255; enforced at encode time.
+        /// OTP caps arity at 255; `Recipe::validate` rejects larger values
+        /// before trace setup starts.
         arity: u32,
         action: PatternAction,
         scope: PatternScope,
@@ -761,9 +762,10 @@ them with a concrete engineering blocker.
   - `Drop` path issues the cleanup RPC: assertion via a
     fake control-plane `Adapter` (the `erly-cluster`
     pattern -- mock adapter that records sent envelopes).
-  - Recipe validation: invalid `Pattern::Raw(Term)` values and an
-    empty `ProcessSelector::Pids` return `InvalidRecipe` before any
-    remote setup RPC.
+  - Recipe validation: out-of-range MFA arities, invalid
+    `Pattern::Raw(Term)` values, and an empty
+    `ProcessSelector::Pids` return `InvalidRecipe` before any remote
+    setup RPC.
 - Integration test against the mise-pinned OTP toolchain:
   spawn an Erlang escript that boots a small
   named node, run a recipe (`{lists, seq, 2}` with

@@ -437,11 +437,12 @@ fn rejects_mfa_arity_above_otp_limit() {
                 read_timeout: None,
             },
         };
-        let err = encode_recipe_envelopes(&recipe).unwrap_err();
+        let err = recipe.validate().unwrap_err();
         assert!(
             matches!(err, erly_trace_blocking::TraceClientError::InvalidRecipe(_)),
             "expected InvalidRecipe for arity {invalid_arity}, got {err:?}"
         );
+        assert!(encode_recipe_envelopes(&recipe).is_err());
     }
 }
 

@@ -42,10 +42,14 @@ pub struct Recipe {
 impl Recipe {
     /// Validate invariants that must hold before trace setup starts.
     ///
-    /// This rejects an empty [`ProcessSelector::Pids`] selection because it
-    /// would emit no `dbg:p/2` calls and silently trace no processes.
+    /// This rejects invalid pattern arities and raw actions, plus an empty
+    /// [`ProcessSelector::Pids`] selection that would emit no `dbg:p/2`
+    /// calls. Clients call this before sending any setup RPC.
     pub fn validate(&self) -> Result<(), TraceClientError> {
         self.limits.validate()?;
+        for pattern in &self.patterns {
+            validate_pattern(pattern)?;
+        }
         if matches!(&self.processes, ProcessSelector::Pids(pids) if pids.is_empty()) {
             return Err(TraceClientError::InvalidRecipe(
                 "ProcessSelector::Pids must not be empty",
@@ -512,6 +516,34 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientEr
     })
 }
 
+fn validate_pattern(pattern: &Pattern) -> Result<(), TraceClientError> {
+    let action = match pattern {
+        Pattern::Mfa { arity, action, .. } => {
+            if u8::try_from(*arity).is_err() {
+                return Err(TraceClientError::InvalidRecipe(
+                    "Pattern::Mfa arity must be 0..=255 (OTP function arity cap)",
+                ));
+            }
+            action
+        }
+        Pattern::ModuleWildcard { action, .. } | Pattern::FunctionWildcard { action, .. } => action,
+    };
+    validate_action(action)
+}
+
+fn validate_action(action: &PatternAction) -> Result<(), TraceClientError> {
+    if let PatternAction::Raw(term) = action
+        && !is_valid_match_spec_arg(term)
+    {
+        return Err(TraceClientError::InvalidRecipe(
+            "Pattern::Raw must be a non-empty proper list of match-spec tuples \
+             or a dbg built-in alias (c, x, cx, caller_trace, exception_trace, \
+             caller_exception_trace); empty list [] matches nothing",
+        ));
+    }
+    Ok(())
+}
+
 fn p_envelope(dbg: Atom, selector: Term, flags: &Term) -> RpcEnvelope {
     RpcEnvelope {
         module: dbg,
@@ -536,6 +568,7 @@ fn p_envelope(dbg: Atom, selector: Term, flags: &Term) -> RpcEnvelope {
 /// metadata," which is what callers expect from `Default`.
 /// Encoding the literal match spec removes the ambiguity.
 fn encode_action(action: &PatternAction) -> Result<Term, TraceClientError> {
+    validate_action(action)?;
     match action {
         PatternAction::Default => Ok(match_spec_with_body(Vec::new())),
         PatternAction::ReturnTrace => Ok(match_spec_with_body(vec![Term::Tuple(vec![atom_term(
@@ -546,16 +579,7 @@ fn encode_action(action: &PatternAction) -> Result<Term, TraceClientError> {
                 "exception_trace",
             )])]))
         }
-        PatternAction::Raw(term) => {
-            if !is_valid_match_spec_arg(term) {
-                return Err(TraceClientError::InvalidRecipe(
-                    "Pattern::Raw must be a non-empty proper list of match-spec tuples \
-                     or a dbg built-in alias (c, x, cx, caller_trace, exception_trace, \
-                     caller_exception_trace); empty list [] matches nothing",
-                ));
-            }
-            Ok(term.clone())
-        }
+        PatternAction::Raw(term) => Ok(term.clone()),
     }
 }
 
