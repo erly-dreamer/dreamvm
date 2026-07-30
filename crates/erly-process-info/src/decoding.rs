@@ -285,11 +285,11 @@ pub(crate) fn apply_proplist_entry(
             // `undefined` maps to `None`. `erlang.erl:8395-8396`:
             // `{current_function, {Module, Function, Arity} | undefined}`.
             if !matches!(&value, Term::Atom(a) if a.as_str() == "undefined") {
-                info.current_function = Some(decode_mfa(&value, Item::CurrentFunction, call)?);
+                info.current_function = Some(decode_mfa(&value, &Item::CurrentFunction, call)?);
             }
         }
         "initial_call" => {
-            info.initial_call = Some(decode_mfa(&value, Item::InitialCall, call)?);
+            info.initial_call = Some(decode_mfa(&value, &Item::InitialCall, call)?);
         }
         "status" => {
             info.status = Some(decode_status(&value, call)?);
@@ -394,7 +394,7 @@ pub(crate) fn apply_proplist_entry(
             if !matches!(&value, Term::Atom(a) if a.as_str() == "undefined") {
                 info.current_location = Some(decode_mfa_with_location(
                     &value,
-                    Item::CurrentLocation,
+                    &Item::CurrentLocation,
                     call,
                 )?);
             }
@@ -460,6 +460,55 @@ pub(crate) fn apply_dictionary_key_entry(info: &mut ProcessInfo, key: Term, valu
 // Per-item decoders
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct BorrowedItemContext<'a> {
+    item: &'a Item,
+    call: &'static str,
+}
+
+impl<'a> BorrowedItemContext<'a> {
+    fn new(item: &'a Item, call: &'static str) -> Self {
+        Self { item, call }
+    }
+
+    fn atom(self, term: &Term) -> Result<Atom, ProcessInfoError> {
+        etf_expect_atom(term).map_err(|got| self.error(got))
+    }
+
+    fn list(self, term: &Term) -> Result<&[Term], ProcessInfoError> {
+        etf_expect_list_ref(term).map_err(|got| self.error(got))
+    }
+
+    fn tuple(self, term: &Term, arity: usize) -> Result<&[Term], ProcessInfoError> {
+        etf_expect_tuple_ref(term, arity).map_err(|got| self.error(got))
+    }
+
+    fn string(self, term: &Term) -> Result<String, ProcessInfoError> {
+        etf_decode_string(term).map_err(|got| self.error(got))
+    }
+
+    fn nonneg_integer(self, term: &Term) -> Result<u64, ProcessInfoError> {
+        etf_expect_nonneg_integer(term).map_err(|got| self.error(got))
+    }
+
+    fn nonneg_u32(self, term: &Term) -> Result<u32, ProcessInfoError> {
+        let value = self.nonneg_integer(term)?;
+        u32::try_from(value).map_err(|_| self.actual(term))
+    }
+
+    fn actual(self, term: &Term) -> ProcessInfoError {
+        self.error(describe_term(term))
+    }
+
+    fn error(self, got: erly_etf::TermDescription) -> ProcessInfoError {
+        ProcessInfoError::DecodeItem {
+            call: self.call,
+            item: self.item.clone(),
+            got,
+        }
+    }
+}
+
 /// `registered_name`: atom or `[]` (unregistered).
 ///
 /// The list-form reply wraps the value in `{registered_name, Value}`, so
@@ -480,11 +529,12 @@ fn decode_registered_name(t: &Term, call: &'static str) -> Result<Option<Atom>, 
 /// range decode without loss. An out-of-range value (> 255) would
 /// indicate a non-OTP peer or corrupt data; it is accepted here (`Mfa`
 /// does not truncate) and noted in the arity field as-is.
-fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessInfoError> {
-    let elems = expect_tuple(t, 3, item.clone(), call)?;
-    let module = expect_atom(&elems[0], item.clone(), call)?;
-    let function = expect_atom(&elems[1], item.clone(), call)?;
-    let arity = expect_nonneg_u32(&elems[2], item, call)?;
+fn decode_mfa(t: &Term, item: &Item, call: &'static str) -> Result<Mfa, ProcessInfoError> {
+    let context = BorrowedItemContext::new(item, call);
+    let elems = context.tuple(t, 3)?;
+    let module = context.atom(&elems[0])?;
+    let function = context.atom(&elems[1])?;
+    let arity = context.nonneg_u32(&elems[2])?;
     Ok(Mfa {
         module,
         function,
@@ -501,10 +551,11 @@ fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessIn
 /// `try ... catch`). Both variants surface through [`StackFrameArity`].
 fn decode_stack_frame(t: &Term, call: &'static str) -> Result<StackFrame, ProcessInfoError> {
     let item = Item::CurrentStacktrace;
+    let context = BorrowedItemContext::new(&item, call);
     match t {
         Term::Tuple(elems) if elems.len() == 3 => {
-            let module = expect_atom(&elems[0], item.clone(), call)?;
-            let function = expect_atom(&elems[1], item.clone(), call)?;
+            let module = context.atom(&elems[0])?;
+            let function = context.atom(&elems[1])?;
             let arity = decode_stack_frame_arity(&elems[2], call)?;
             Ok(StackFrame {
                 module,
@@ -515,10 +566,10 @@ fn decode_stack_frame(t: &Term, call: &'static str) -> Result<StackFrame, Proces
             })
         }
         Term::Tuple(elems) if elems.len() == 4 => {
-            let module = expect_atom(&elems[0], item.clone(), call)?;
-            let function = expect_atom(&elems[1], item.clone(), call)?;
+            let module = context.atom(&elems[0])?;
+            let function = context.atom(&elems[1])?;
             let arity = decode_stack_frame_arity(&elems[2], call)?;
-            let (file, line) = decode_location_info(&elems[3], item, call)?;
+            let (file, line) = decode_location_info(&elems[3], &item, call)?;
             Ok(StackFrame {
                 module,
                 function,
@@ -527,7 +578,7 @@ fn decode_stack_frame(t: &Term, call: &'static str) -> Result<StackFrame, Proces
                 line,
             })
         }
-        other => Err(decode_error(item, other, call)),
+        other => Err(context.actual(other)),
     }
 }
 
@@ -548,9 +599,10 @@ fn decode_stack_frame_arity(
 /// `{M, F, A}` or `{M, F, A, [{file, F}, {line, L}]}` location variant.
 fn decode_mfa_with_location(
     t: &Term,
-    item: Item,
+    item: &Item,
     call: &'static str,
 ) -> Result<MfaLocation, ProcessInfoError> {
+    let context = BorrowedItemContext::new(item, call);
     match t {
         Term::Tuple(elems) if elems.len() == 3 => {
             let mfa = decode_mfa(t, item, call)?;
@@ -561,9 +613,9 @@ fn decode_mfa_with_location(
             })
         }
         Term::Tuple(elems) if elems.len() == 4 => {
-            let module = expect_atom(&elems[0], item.clone(), call)?;
-            let function = expect_atom(&elems[1], item.clone(), call)?;
-            let arity = expect_nonneg_u32(&elems[2], item.clone(), call)?;
+            let module = context.atom(&elems[0])?;
+            let function = context.atom(&elems[1])?;
+            let arity = context.nonneg_u32(&elems[2])?;
             let (file, line) = decode_location_info(&elems[3], item, call)?;
             Ok(MfaLocation {
                 mfa: Mfa {
@@ -575,28 +627,29 @@ fn decode_mfa_with_location(
                 line,
             })
         }
-        other => Err(decode_error(item, other, call)),
+        other => Err(context.actual(other)),
     }
 }
 
 /// `[{file, F}, {line, L}]` or `[]` location info.
 fn decode_location_info(
     t: &Term,
-    item: Item,
+    item: &Item,
     call: &'static str,
 ) -> Result<(Option<String>, Option<u64>), ProcessInfoError> {
-    let items = expect_list(t, item.clone(), call)?;
+    let context = BorrowedItemContext::new(item, call);
+    let items = context.list(t)?;
     let mut file = None;
     let mut line = None;
     for loc_item in items {
-        let tup = expect_tuple(loc_item, 2, item.clone(), call)?;
-        let key = expect_atom(&tup[0], item.clone(), call)?;
+        let tup = context.tuple(loc_item, 2)?;
+        let key = context.atom(&tup[0])?;
         match key.as_str() {
             "file" => {
-                file = Some(decode_string(&tup[1], item.clone(), call)?);
+                file = Some(context.string(&tup[1])?);
             }
             "line" => {
-                line = Some(expect_nonneg_integer(&tup[1], item.clone(), call)?);
+                line = Some(context.nonneg_integer(&tup[1])?);
             }
             _ => {} // Unknown location fields: ignored.
         }
@@ -799,7 +852,7 @@ fn decode_last_calls(t: &Term, call: &'static str) -> Result<LastCalls, ProcessI
                     Term::Atom(a) if a.as_str() == "send" => LastCall::Send,
                     Term::Atom(a) if a.as_str() == "receive" => LastCall::Receive,
                     Term::Atom(a) if a.as_str() == "timeout" => LastCall::Timeout,
-                    _ => LastCall::Mfa(decode_mfa(f, Item::LastCalls, call)?),
+                    _ => LastCall::Mfa(decode_mfa(f, &Item::LastCalls, call)?),
                 };
                 v.push(entry);
             }
@@ -891,14 +944,6 @@ fn decode_optional_pid(
         Term::Pid(p) => Ok(Some(p.clone())),
         other => Err(decode_error(item, other, call)),
     }
-}
-
-/// Decode a string from a binary, charlist, or Nil term.
-///
-/// Delegates to `erly_etf::decode_string`. Strict: invalid codepoints
-/// and improper charlists surface as errors.
-fn decode_string(t: &Term, item: Item, call: &'static str) -> Result<String, ProcessInfoError> {
-    etf_decode_string(t).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
 }
 
 // ---------------------------------------------------------------------------

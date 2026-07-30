@@ -1373,6 +1373,33 @@ fn current_location_bad_shape() {
 }
 
 #[test]
+fn current_location_bad_nested_line_reports_current_location() {
+    let location = proper_list(vec![Term::Tuple(vec![
+        atom_term("line"),
+        atom_term("not_a_line"),
+    ])]);
+    let mfa = Term::Tuple(vec![
+        atom_term("module"),
+        atom_term("function"),
+        Term::SmallInteger(1),
+        location,
+    ]);
+    let err = query_one(
+        Item::CurrentLocation,
+        proplist_reply("current_location", mfa),
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::CurrentLocation,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn current_location_undefined_decodes_as_none() {
     // Same code path as `current_function`: `erl_bif_info.c:2348-2383` emits
     // `undefined` when `rp->current == NULL`; `ERTS_PI_IX_CURRENT_LOCATION`
@@ -1450,6 +1477,28 @@ fn current_stacktrace_with_arglist_frame() {
         }
         other => panic!("expected Args, got {other:?}"),
     }
+}
+
+#[test]
+fn current_stacktrace_bad_function_reports_current_stacktrace() {
+    let frame = Term::Tuple(vec![
+        atom_term("module"),
+        Term::SmallInteger(7),
+        Term::SmallInteger(1),
+    ]);
+    let err = query_one(
+        Item::CurrentStacktrace,
+        proplist_reply("current_stacktrace", proper_list(vec![frame])),
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::CurrentStacktrace,
+            ..
+        }
+    ));
 }
 
 // ---------------------------------------------------------------------------

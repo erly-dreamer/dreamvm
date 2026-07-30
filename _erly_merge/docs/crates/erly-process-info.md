@@ -385,7 +385,8 @@ hardening.
   retain one shared-backing clone because `Term`'s stack-safe `Drop`
   prevents moving variant fields in safe Rust. Request encoders take
   owned target pids so process sweeps do not clone caller-held
-  identities.
+  identities. MFA and stack-location decoders borrow item context and
+  clone it only when constructing a typed error.
 - **Budget.** "Don't be embarrassing." Per-item dispatch is a
   linear walk over the proplist.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger:
