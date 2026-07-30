@@ -66,10 +66,11 @@ fn parse_trace(mut term: Term, has_ts: bool) -> Result<TraceEvent, TraceError> {
         _ => return Err(TraceError::UnknownTraceShape { term }),
     };
 
-    // Minimum: {trace[_ts], Tracee, Tag, ...payload...} = 4 elements;
-    // trace_ts adds one more for the timestamp so the minimum remains 4
-    // (tag + tracee + tag-atom + at least 0 payload, plus timestamp last).
-    if tuple.len() < 4 {
+    // Every supported OTP trace tag carries at least one payload element.
+    // `trace_ts` adds a trailing timestamp, so its minimum tuple arity is 5
+    // while an untimestamped `trace` tuple has a minimum arity of 4.
+    let minimum_arity = if has_ts { 5 } else { 4 };
+    if tuple.len() < minimum_arity {
         return Err(TraceError::InvalidTagPayload {
             tag: if has_ts { "trace_ts" } else { "trace" },
             detail: "tuple too short",

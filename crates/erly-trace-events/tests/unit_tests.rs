@@ -198,6 +198,23 @@ fn unknown_trace_tag_in_trace_tuple() {
     );
 }
 
+#[test]
+fn trace_ts_without_payload_and_timestamp_reports_short_tuple() {
+    for final_term in [atom("normal"), Term::SmallInteger(7)] {
+        let t = tuple(vec![atom("trace_ts"), pid_term(), atom("exit"), final_term]);
+
+        let error = parse_event(t).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TraceError::InvalidTagPayload {
+                tag: "trace_ts",
+                detail: "tuple too short",
+            }
+        ));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // InvalidTagPayload: call with malformed MFA
 // ---------------------------------------------------------------------------

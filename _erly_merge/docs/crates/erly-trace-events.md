@@ -639,7 +639,8 @@ pub enum TraceError {
     /// The decoded term matched a known tag at the outer
     /// shape, but a per-tag inner field had the wrong shape
     /// (e.g. a `gc_minor_start` payload that was not a
-    /// property list, a `call` MFA tuple that was not 3-arity).
+    /// property list, a `call` MFA tuple that was not 3-arity,
+    /// or a `trace_ts` tuple missing its payload or timestamp).
     InvalidTagPayload { tag: &'static str, detail: &'static str },
 
     /// A `{trace, ...}` or `{trace_ts, ...}` tuple carried a
