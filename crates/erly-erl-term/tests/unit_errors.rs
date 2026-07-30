@@ -300,7 +300,14 @@ fn parse_terms_two_terms() {
 }
 
 #[test]
-fn excessive_term_nesting_returns_typed_error() {
+fn term_nesting_at_limit_is_accepted() {
+    let depth = 128;
+    let source = format!("{}ok{}.", "{".repeat(depth), "}".repeat(depth));
+    parse_term(source.as_bytes()).expect("nesting at the cap is accepted");
+}
+
+#[test]
+fn term_nesting_beyond_limit_returns_typed_error() {
     let depth = 129;
     let source = format!("{}ok{}.", "{".repeat(depth), "}".repeat(depth));
     let error = parse_term(source.as_bytes()).expect_err("nesting beyond the cap is rejected");

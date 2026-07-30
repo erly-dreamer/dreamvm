@@ -159,7 +159,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_term_expr(&mut self) -> Result<Term, ParseError> {
-        if self.depth == MAX_NESTING_DEPTH {
+        let enters_compound = matches!(
+            self.peek().map(|token| &token.kind),
+            Some(TokenKind::LBrace | TokenKind::LBracket | TokenKind::LtLt | TokenKind::Hash)
+        );
+        if enters_compound && self.depth >= MAX_NESTING_DEPTH {
             let (line, col) = self
                 .peek()
                 .map(|token| (token.line, token.col))
@@ -172,9 +176,13 @@ impl<'a> Parser<'a> {
                 },
             });
         }
-        self.depth += 1;
+        if enters_compound {
+            self.depth += 1;
+        }
         let result = self.parse_term_expr_inner();
-        self.depth -= 1;
+        if enters_compound {
+            self.depth -= 1;
+        }
         result
     }
 
