@@ -67,11 +67,8 @@ pub fn maps_get_3(key: Term, map: Term, default: Term) -> Result<Term, Exception
 pub fn maps_find(key: Term, map: Term) -> Result<Term, Exception> {
     let repr = map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
     match map_repr_get(&repr, &key) {
-        Some(v) => {
-            let ok_atom = atom_term("ok");
-            Ok(Term::tuple(vec![ok_atom, v.clone()]))
-        }
-        None => Ok(atom_term("error")),
+        Some(v) => Ok(Term::tuple(vec![Term::cached_ok(), v.clone()])),
+        None => Ok(Term::cached_error()),
     }
 }
 
@@ -156,7 +153,7 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
                 let new_map = crate::helpers::make_map_preserved(new_pairs);
                 Ok(Term::tuple(vec![value, new_map]))
             } else {
-                Ok(atom_term("error"))
+                Ok(Term::cached_error())
             }
         }
         ReprView::HamtMap(hamt) => {
@@ -166,7 +163,7 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
                 let new_map = map.hamt_map_without(&key).expect("matched HAMT map");
                 Ok(Term::tuple(vec![value, new_map]))
             } else {
-                Ok(atom_term("error"))
+                Ok(Term::cached_error())
             }
         }
         _ => Err(badmap(map)),
@@ -241,27 +238,6 @@ pub fn maps_with(keys_list: Term, map: Term) -> Result<Term, Exception> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Construct an atom Term from a static ASCII name using a OnceLock cache.
-pub(crate) fn atom_term(name: &'static str) -> Term {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::OnceLock;
-    // Use a global map of static-str -> cached atom rather than per-site
-    // OnceLock, since the number of atom names is small and fixed.
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, erly_symbols::Atom>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let atom = {
-        let mut guard = cache.lock().expect("atom cache lock");
-        guard
-            .entry(name)
-            .or_insert_with(|| {
-                erly_symbols::Atom::from_utf8(name.as_bytes()).expect("ASCII atom is valid")
-            })
-            .clone()
-    };
-    Term::atom(atom)
-}
-
 // ---------------------------------------------------------------------------
 // Tests -- HamtMap path for single-key BIFs (F1 regression)
 // ---------------------------------------------------------------------------
@@ -269,6 +245,11 @@ pub(crate) fn atom_term(name: &'static str) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_symbols::Atom;
+
+    fn atom_term(name: &str) -> Term {
+        Term::atom(Atom::from_utf8(name.as_bytes()).expect("test atom"))
+    }
 
     /// Build a 50-entry map that is guaranteed to be a HamtMap (>32 entries).
     /// Entries: `(i, i*10)` for `i` in `0..50`.

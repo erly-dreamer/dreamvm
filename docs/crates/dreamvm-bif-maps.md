@@ -142,6 +142,10 @@ collapsing a HAMT into sorted pairs turns repeated updates into quadratic work.
 Ordered enumeration may sort a HAMT because key order is part of the requested
 result.
 
+`find/2` and `take/2` return the process-wide immediate cached `ok` and `error`
+atoms. Their point-lookup paths perform no atom-registry lookup and acquire no
+shared atom-cache mutex.
+
 `keys/1`, `values/1`, and iterator construction build cons chains directly
 from sorted pairs without an intermediate key/value vector. Iterator protocol
 tuples use the fixed-arity term constructors. Trapping OTP operations charge
