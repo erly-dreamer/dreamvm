@@ -17,6 +17,14 @@ workspace. They cannot accidentally use DREAM's own direct dependencies.
 - `embedded-child-tools` proves a custom Rust embedder can expose its bundled
   language tools to Mix tasks and other VM-spawned child programs without host
   tool installations.
+- `test-facade-consumer` proves test helpers expose their public return types
+  through the `dreamvm-test` facade alone.
+- `rustler-feature-default` proves the Rustler shim's default feature chain
+  resolves for an external consumer.
+- `rustler-feature-requester` proves the supported explicit Rustler features
+  and their public module paths resolve together.
+- `rustler-allocator-declined` is excluded from the workspace because the
+  check proves Cargo rejects Rustler's unsupported `allocator` feature.
 
 Run the same check used by CI:
 
