@@ -708,6 +708,21 @@ impl SupervisorHost {
         if self.core.strategy() == RestartStrategy::SimpleOneForOne {
             return;
         }
+        // `start_child` registers a child in core and stashes its starter in
+        // the same operation, so `starters` covers every live child id and is
+        // never smaller than core's child set. The assertion pins that: a
+        // future path that registers a child without a starter would trip it
+        // in tests rather than silently defeat the guard below.
+        debug_assert!(
+            self.starters.len() >= self.core.child_count(),
+            "starters must cover every live child id"
+        );
+        // Equal counts therefore mean no stale (removed-child) entry exists,
+        // so the common per-event path skips the HashSet allocation and the
+        // per-child atom clones entirely.
+        if self.starters.len() == self.core.child_count() {
+            return;
+        }
         let live_ids: std::collections::HashSet<Atom> = (0..self.core.child_count())
             .map(|i| self.core.spec_at(i).id.clone())
             .collect();
