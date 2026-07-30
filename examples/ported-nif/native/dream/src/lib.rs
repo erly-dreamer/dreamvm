@@ -126,8 +126,8 @@ register_nif_interception! {
 
 // `bif_module!` names the BEAM module once (statement form), `name` and `arity`
 // derive from the fn ident and signature, and `cost` defaults where it is not
-// size-proportional -- so each function is a flat, top-level bare `#[bif]` with
-// an identical body to its Rustler `#[nif]` counterpart in
+// size-proportional. Each function is a flat, top-level bare `#[bif]` with an
+// identical body to its Rustler `#[nif]` counterpart in
 // `../rustler/src/lib.rs`. This DREAM-native module reads character-for-
 // character like its Rustler twin: one module line, then the functions.
 bif_module!("Elixir.PortedNif.Native");

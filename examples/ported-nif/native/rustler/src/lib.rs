@@ -653,7 +653,7 @@ fn echo_atom(a: Atom) -> Atom {
 }
 
 // Fallible: `Ok` returns the doubled value; `Err(Error::Atom(_))` returns the
-// bare atom (Rustler's return semantics -- NOT `{:error, atom}`).
+// bare atom, which is Rustler's return semantics rather than `{:error, atom}`.
 #[rustler::nif]
 fn classify(n: i64) -> rustler::NifResult<i64> {
     if n < 0 {
