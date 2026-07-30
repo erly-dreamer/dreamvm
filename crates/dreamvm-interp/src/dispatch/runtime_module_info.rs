@@ -48,36 +48,33 @@ pub(crate) fn module_info_answer(
 ) -> Result<Term, Exception> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
-    // Build the {Name, Arity}-pair list from an iterator of (Term, Arity).
-    // Iterates in reverse so the cons-built list ends in source order.
-    let pair_list = |pairs: Vec<(Term, u32)>| -> Term {
-        let mut acc = Term::nil();
-        for (name, arity) in pairs.into_iter().rev() {
-            let pair = Term::tuple(vec![name, Term::from(i64::from(arity))]);
-            acc = Term::cons(pair, acc);
-        }
-        acc
-    };
-
     let exports_list = || -> Term {
-        pair_list(
-            module
-                .metadata
-                .exports
-                .iter()
-                .map(|(name, arity)| (Term::atom(name.atom().clone()), *arity))
-                .collect(),
-        )
+        module
+            .metadata
+            .exports
+            .iter()
+            .rev()
+            .fold(Term::nil(), |list, (name, arity)| {
+                let pair = Term::tuple(vec![
+                    Term::atom(name.atom().clone()),
+                    Term::from(i64::from(*arity)),
+                ]);
+                Term::cons(pair, list)
+            })
     };
 
     let functions_list = || -> Term {
-        pair_list(
-            module
-                .functions
-                .iter()
-                .map(|f| (Term::atom(f.name.atom().clone()), f.arity))
-                .collect(),
-        )
+        module
+            .functions
+            .iter()
+            .rev()
+            .fold(Term::nil(), |list, function| {
+                let pair = Term::tuple(vec![
+                    Term::atom(function.name.atom().clone()),
+                    Term::from(i64::from(function.arity)),
+                ]);
+                Term::cons(pair, list)
+            })
     };
 
     let answer_for = |key: &str| -> Option<Term> {
@@ -113,7 +110,7 @@ pub(crate) fn module_info_answer(
     if arity == 1 {
         // /1 returns the canonical proplist in OTP's order:
         // module, exports, attributes, compile, native, md5.
-        let pairs: Vec<(&str, Term)> = vec![
+        let pairs = [
             ("module", answer_for("module").unwrap()),
             ("exports", answer_for("exports").unwrap()),
             ("attributes", answer_for("attributes").unwrap()),

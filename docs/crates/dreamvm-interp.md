@@ -140,6 +140,10 @@ state transitions. Source is grouped by behavior:
   context, such as code loading, module metadata, statistics, and native
   introspection.
 
+Module metadata answers construct export, function, and full-property lists
+directly from reverse iterators. They do not collect temporary pair vectors
+before building the BEAM lists.
+
 Call, receive, exception, tracing, debugger, and scheduler-handoff paths remain
 close to `ProcessImpl` because they coordinate several pieces of live execution
 state. Split them only when there is a clearer ownership boundary, not merely to
