@@ -17,8 +17,9 @@ pub fn parse_proc_stacks(
     source: &[u8],
     local_node: &Atom,
 ) -> Vec<ProcessStack> {
-    let mut result = Vec::new();
-    for section in sections.iter().filter(|s| s.tag == "proc_stack") {
+    let mut result = Vec::with_capacity(sections.len());
+    for section in sections {
+        debug_assert_eq!(section.tag, "proc_stack");
         let Some(pid_str) = section.id else {
             continue;
         };

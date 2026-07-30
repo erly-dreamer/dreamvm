@@ -11,8 +11,9 @@ use crate::types::AllocatorInfo;
 
 /// Parse all `=allocator:Name` sections in source order.
 pub fn parse_allocators(sections: &[SectionRef<'_>], source: &[u8]) -> Vec<AllocatorInfo> {
-    let mut result = Vec::new();
-    for section in sections.iter().filter(|s| s.tag == "allocator") {
+    let mut result = Vec::with_capacity(sections.len());
+    for section in sections {
+        debug_assert_eq!(section.tag, "allocator");
         let Some(name) = section.id else {
             continue;
         };

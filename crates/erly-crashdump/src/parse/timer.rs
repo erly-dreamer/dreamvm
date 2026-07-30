@@ -20,8 +20,9 @@ pub fn parse_timers(
     local_node: &Atom,
     warnings: &mut Vec<ParseWarning>,
 ) -> Vec<TimerEntry> {
-    let mut result = Vec::new();
-    for section in sections.iter().filter(|s| s.tag == "timer") {
+    let mut result = Vec::with_capacity(sections.len());
+    for section in sections {
+        debug_assert_eq!(section.tag, "timer");
         let Some(pid_str) = section.id else {
             continue;
         };

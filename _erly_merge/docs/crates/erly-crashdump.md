@@ -828,6 +828,8 @@ via `is_truncated()`.
   Process and port link-list entries stream from source slices
   without a temporary split vector. Verbatim ETS table identities
   and write-concurrency settings also borrow from their sections.
+  Port, ETS, process-stack, allocator, and timer projections
+  reserve their result vectors from their tag-bucket lengths.
 - Budget: linear in file size, under 2 seconds per GB on a
   modern machine for the typed-projection pipeline. The
   section-index build is the hot path; per-line parsing of

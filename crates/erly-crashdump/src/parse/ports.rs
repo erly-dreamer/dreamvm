@@ -18,9 +18,10 @@ pub fn parse_ports<'a>(
     local_node: &Atom,
     warnings: &mut Vec<ParseWarning>,
 ) -> PortSummary<'a> {
-    let mut ports: Vec<PortEntry<'a>> = Vec::new();
+    let mut ports: Vec<PortEntry<'a>> = Vec::with_capacity(sections.len());
 
-    for section in sections.iter().filter(|s| s.tag == "port") {
+    for section in sections {
+        debug_assert_eq!(section.tag, "port");
         let Some(port_str) = section.id else {
             continue;
         };
