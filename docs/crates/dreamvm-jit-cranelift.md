@@ -533,6 +533,16 @@ standard instruction cost on the executed control-flow path:
 - a self-tail backedge tests the already-decremented budget and yields with the
   loop's live state when it is exhausted.
 
+This follows the pinned OTP scheduler boundary:
+`erts/emulator/beam/erl_vm.h` fixes the ordinary turn at `CONTEXT_REDS`, while
+`erts/emulator/beam/jit/x86/process_main.cpp` snapshots `FCALLS` on entry and
+subtracts the live counter at schedule-out. Focused retained-runtime coverage
+publishes the real compiled `trace_events:add/2` body for its exact raw-BEAM
+artifact and compares its budget delta with the same raw-BEAM generation
+represented by a BIF-incompatible artifact and executed through typed bytecode
+fallback. Admission rejection itself leaves the budget untouched, so fallback
+does not double-charge.
+
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
 estimate. That path is preemptible and fair, but its accounting is not yet as
 exact as the acyclic and self-tail paths. Do not claim instruction-exact

@@ -20306,6 +20306,208 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    fn retained_bytecode_execution(
+        module: &DreamModule,
+        function: &AtomIndex,
+        arity: u32,
+        args: &[Term],
+        bif_table: &BifTable,
+        budget: i32,
+    ) -> (Term, i32) {
+        let node = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("node atom");
+        let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
+        let mut process = dreamvm_interp::Process::new(pid);
+        process.set_args(args);
+        process.ip = module
+            .resolve_function(function, arity)
+            .expect("fixture entry resolves");
+        process.fcalls = budget;
+        let result = dreamvm_interp::Dispatcher::new(&mut process, module, bif_table, None)
+            .with_preemptible(true)
+            .run()
+            .expect("fixture bytecode completes in one slot");
+        (result, budget - process.fcalls)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[allow(unsafe_code)]
+    #[test]
+    fn retained_execution_and_typed_fallback_charge_equivalent_reductions() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+            .expect("dense test BIF table");
+        let atoms = AtomTable::default();
+        let source_module = lower(
+            &parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
+                .expect("trace_events fixture parses"),
+            &TableLowerer(&atoms),
+            bif_table.as_ref(),
+        )
+        .expect("trace_events fixture lowers");
+        let source_function = source_module
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "add" && function.arity == 2)
+            .expect("trace_events contains add/2");
+        let mut native_compiler =
+            JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler");
+        let compiled = native_compiler
+            .compile_function(
+                &source_module,
+                source_function.name.clone(),
+                source_function.arity,
+            )
+            .expect("trace_events:add/2 compiles");
+        // SAFETY: `compiled.code_ptr` is a finalized `main_sig` function with
+        // exactly the persistent `NativeEntry` ABI, as enforced by
+        // `JitCompiler::compile_function`.
+        let retained_entry: NativeEntry = unsafe { std::mem::transmute(compiled.code_ptr) };
+
+        let (module, registration, function, arity) =
+            crate::static_catalog::tests::fixture_artifact_with_entry(
+                bif_abi,
+                "trace_events",
+                "add",
+                2,
+                retained_entry,
+            );
+        assert_eq!(
+            module.metadata.source_identity, source_module.metadata.source_identity,
+            "retained text and bytecode must name the same complete raw BEAM"
+        );
+        let module = Arc::new(module);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let retained_hook = retained_test_hook(&bif_table, registration);
+        retained_hook.sync_epoch(&epoch);
+        assert_eq!(
+            retained_hook.install_static_entry(
+                module.as_ref(),
+                Some(module.as_ref()),
+                &function,
+                arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+        let retained_key = cache_key(module.as_ref(), &function, arity);
+        let retained_context = retained_hook
+            .static_entries
+            .borrow()
+            .get(&retained_key)
+            .expect("retained add/2 is published")
+            .code_ctx();
+        assert_ne!(
+            retained_context,
+            compiled.entry_handle().code_ctx,
+            "retained execution must use the catalog-rebuilt code context"
+        );
+
+        let args = [Term::int(17), Term::int(25)];
+        let mut retained_regs = args.to_vec();
+        let mut retained_fcalls = BUDGET;
+        let retained_result = match dreamvm_interp::LeafJitHook::try_call(
+            &retained_hook,
+            module.as_ref(),
+            &function,
+            arity,
+            &mut retained_regs,
+            &bif_table,
+            &mut retained_fcalls,
+            false,
+            Some(&module),
+            &epoch,
+            None,
+        ) {
+            LeafJitOutcome::Ran(Ok(result)) => result,
+            _ => panic!("retained add/2 must complete natively"),
+        };
+        let retained_reductions = BUDGET - retained_fcalls;
+        assert!(
+            retained_reductions > 0,
+            "retained execution must consume scheduler reductions"
+        );
+
+        let stale_bif_abi = Fingerprint::new([0xa5; 32]);
+        assert_ne!(stale_bif_abi, bif_abi);
+        let (fallback_module, fallback_registration, fallback_function, fallback_arity) =
+            crate::static_catalog::tests::fixture_artifact_with_entry(
+                stale_bif_abi,
+                "trace_events",
+                "add",
+                2,
+                retained_entry,
+            );
+        assert_eq!(
+            fallback_module.metadata.source_identity, module.metadata.source_identity,
+            "typed rejection must preserve the exact raw-BEAM generation"
+        );
+        let fallback_hook = retained_test_hook(&bif_table, fallback_registration);
+        fallback_hook.sync_epoch(&epoch);
+        let fallback = match fallback_hook.install_static_entry(
+            &fallback_module,
+            Some(&fallback_module),
+            &fallback_function,
+            fallback_arity,
+            &bif_table,
+            &epoch,
+        ) {
+            StaticEntryInstall::NonNative(reason @ StaticEntryFallback::BifInventory { .. }) => {
+                reason
+            }
+            _ => panic!("BIF-incompatible retained artifact must be typed fallback"),
+        };
+        fallback_hook.record_static_fallback(
+            &fallback_module,
+            &fallback_function,
+            fallback_arity,
+            fallback,
+        );
+        let mut fallback_regs = args.to_vec();
+        let mut fallback_fcalls = BUDGET;
+        assert!(matches!(
+            dreamvm_interp::LeafJitHook::try_call(
+                &fallback_hook,
+                &fallback_module,
+                &fallback_function,
+                fallback_arity,
+                &mut fallback_regs,
+                &bif_table,
+                &mut fallback_fcalls,
+                false,
+                None,
+                &epoch,
+                None,
+            ),
+            LeafJitOutcome::InterpreterOnly
+        ));
+        assert_eq!(
+            fallback_fcalls, BUDGET,
+            "typed admission rejection must leave bytecode's budget untouched"
+        );
+
+        let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
+            &fallback_module,
+            &fallback_function,
+            fallback_arity,
+            &args,
+            &bif_table,
+            BUDGET,
+        );
+        assert_eq!(retained_result, Term::int(42));
+        assert_eq!(retained_result, bytecode_result);
+        assert_eq!(
+            retained_reductions, bytecode_reductions,
+            "retained native completion and typed bytecode fallback must charge \
+             the same executed path"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_publication_lifecycle(function_name: &str, arity: u32) {
         let bif_table = Arc::new(BifTable::new());
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
