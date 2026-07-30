@@ -514,14 +514,12 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
 /// The OTP side starts a trap-exit helper that waits for `{link_pid, Pid}`,
 /// calls `erlang:link(Pid)`, and then waits for `{'EXIT', Pid, _}` (5-second
 /// OTP-side timeout -> `exit(exit_timeout)`). After `terminate_local` fires,
-/// `propagate_links_on_death` sends `DistMessage::Exit` to the peer; the helper
-/// records `received_exit` and exits normally. We verify via `is_process_alive`
-/// polling, then assert the `persistent_term` outcome.
-///
-/// Note: plain `DistMessage::Exit` (op 3) is used rather than `PayloadExit`
-/// (op 24) regardless of the peer's `DFlag::ExitPayload` negotiation. This is
-/// a known open item shared with `erly-node-blocking`; both nodes will be
-/// updated to the dflag-aware variant together.
+/// `propagate_links_on_death` -> `send_remote_link_exit` sends
+/// `DistMessage::PayloadExit` (op 24) or `DistMessage::Exit` (op 3) to the
+/// peer, honouring the negotiated `DFlag::ExitPayload` flag (set by default on
+/// OTP 26+, so a default-configured peer receives the payload variant); the
+/// helper records `received_exit` and exits normally. We verify via
+/// `is_process_alive` polling, then assert the `persistent_term` outcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn link_remote_receives_exit_on_local_death_tokio() {
     if !epmd_available() || !erl_available() {
