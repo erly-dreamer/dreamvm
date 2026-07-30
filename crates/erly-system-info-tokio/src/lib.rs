@@ -96,9 +96,9 @@ pub use error::SystemInfoTokioClientError;
 pub use erly_system_info::{
     BuildKind, EmuFlavor, ErrorKey, MemorySnapshot, MemoryType, MicrostateAccountingAction,
     MultiSchedulingBlockState, MultiSchedulingState, NodeFilter, NodeInfo, NodeTypeInfo,
-    NodesInfoOptions, RpcEnvelope, SchedulerWallTime, StatisticsKey, StatisticsValue, SystemFlag,
-    SystemFlagPrevious, SystemInfo, SystemInfoError, SystemInfoKey, SystemInfoValue,
-    TermDescription, TimeOffset, TimeWarpMode,
+    NodesInfoOptions, RpcEnvelope, SchedulerWallTime, SequentialTracer, Snif, StatisticsKey,
+    StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoError, SystemInfoKey,
+    SystemInfoValue, TermDescription, TimeOffset, TimeWarpMode,
 };
 
 // Re-export upstream dist / connection types callers compose with.

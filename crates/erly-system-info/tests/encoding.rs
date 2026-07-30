@@ -206,6 +206,22 @@ fn system_info_key_ets_limit() {
 }
 
 #[test]
+fn system_info_key_ets_realloc_moves() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::EtsReallocMoves),
+        atom_term("ets_realloc_moves")
+    );
+}
+
+#[test]
+fn system_info_key_ets_always_compress() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::EtsAlwaysCompress),
+        atom_term("ets_always_compress")
+    );
+}
+
+#[test]
 fn system_info_key_schedulers() {
     assert_eq!(
         system_info_wire(SystemInfoKey::Schedulers),
@@ -656,6 +672,19 @@ fn system_info_key_scheduler_id() {
         system_info_wire(SystemInfoKey::SchedulerId),
         atom_term("scheduler_id")
     );
+}
+
+#[test]
+fn system_info_key_sequential_tracer() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SequentialTracer),
+        atom_term("sequential_tracer")
+    );
+}
+
+#[test]
+fn system_info_key_snifs() {
+    assert_eq!(system_info_wire(SystemInfoKey::Snifs), atom_term("snifs"));
 }
 
 #[test]

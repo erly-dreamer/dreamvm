@@ -93,6 +93,10 @@ pub enum SystemInfoKey {
     EtsCount,
     /// `ets_limit` -- `pos_integer()`.
     EtsLimit,
+    /// `ets_realloc_moves` -- `boolean()`.
+    EtsReallocMoves,
+    /// `ets_always_compress` -- `boolean()`.
+    EtsAlwaysCompress,
 
     // ----- Schedulers -----
     /// `schedulers` -- `pos_integer()`.
@@ -246,6 +250,10 @@ pub enum SystemInfoKey {
     SchedulerBindings,
     /// `scheduler_id` -- `pos_integer()` (the calling scheduler's ID).
     SchedulerId,
+    /// `sequential_tracer` -- `{sequential_tracer, false | pid() | port()}`.
+    SequentialTracer,
+    /// `snifs` -- `[{module(), atom(), arity()}]`.
+    Snifs,
     /// `system_logger` -- `logger | undefined | pid()`.
     SystemLogger,
     /// `threads` -- `boolean()`.
@@ -282,6 +290,8 @@ impl SystemInfoKey {
         Self::AtomLimit,
         Self::EtsCount,
         Self::EtsLimit,
+        Self::EtsReallocMoves,
+        Self::EtsAlwaysCompress,
         Self::Schedulers,
         Self::SchedulersOnline,
         Self::LogicalProcessors,
@@ -340,6 +350,8 @@ impl SystemInfoKey {
         Self::SchedulerBindType,
         Self::SchedulerBindings,
         Self::SchedulerId,
+        Self::SequentialTracer,
+        Self::Snifs,
         Self::SystemLogger,
         Self::Threads,
         Self::TolerantTimeofday,
@@ -373,6 +385,8 @@ impl SystemInfoKey {
             Self::AtomLimit => "atom_limit",
             Self::EtsCount => "ets_count",
             Self::EtsLimit => "ets_limit",
+            Self::EtsReallocMoves => "ets_realloc_moves",
+            Self::EtsAlwaysCompress => "ets_always_compress",
             Self::Schedulers => "schedulers",
             Self::SchedulersOnline => "schedulers_online",
             Self::LogicalProcessors => "logical_processors",
@@ -439,6 +453,8 @@ impl SystemInfoKey {
             Self::SchedulerBindType => "scheduler_bind_type",
             Self::SchedulerBindings => "scheduler_bindings",
             Self::SchedulerId => "scheduler_id",
+            Self::SequentialTracer => "sequential_tracer",
+            Self::Snifs => "snifs",
             Self::SystemLogger => "system_logger",
             Self::Threads => "threads",
             Self::TolerantTimeofday => "tolerant_timeofday",

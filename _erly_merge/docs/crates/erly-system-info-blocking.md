@@ -160,12 +160,14 @@ trigger per ADR 0015.
 - **Mock-adapter tests** (`tests/lifecycle.rs`,
   `tests/reply_unwrapping.rs`): drive each blocking method through
   `erly_otp_harness::mock::MockAdapter`; assert lifecycle
-  invariants and reply-shape envelopes. Pure decoder edge-cases
+  invariants and reply-shape envelopes, including aggregation of
+  ETS settings, SNIF entries, and the sequential tracer. Pure decoder edge-cases
   live next to the codec in
   `erly-system-info::tests::decoding` (re-homed post-ADR-0017).
 - **Real-OTP integration** (`tests/realotp.rs`):
   end-to-end against an ephemeral `erl` node from
-  `erly-otp-harness::OtpFixture`. Per ADR 0016 (adapter-crate
+  `erly-otp-harness::OtpFixture`, including all four extended
+  runtime keys. Per ADR 0016 (adapter-crate
   oracle carve-out), no codec oracle; the wire-format oracle
   lives in `erly-system-info` and `erly-etf`.
 

@@ -13,7 +13,7 @@ decoder's `is_badrpc` check surfaces it as `BadRpc`)
 The sans-io codec for the VM-wide introspection BIFs:
 
 - `erlang:system_info/1` -- closed `SystemInfoKey` enum
-  covering the OTP 28 key set.
+  covering the pinned OTP 29.0.1 key set.
 - `erlang:system_flag/2` -- mutating flag-set with typed
   `SystemFlag` request and `SystemFlagPrevious` response.
 - `erlang:statistics/1` -- closed `StatisticsKey` enum;
@@ -51,6 +51,9 @@ References:
   - `statistics/1` spec lines 9372-9432
   - `memory/0,1` spec lines 13018-13099
   - `nodes/0,1,2` spec lines 11530-11639
+- `~/github/erlang/otp/erts/emulator/beam/erl_bif_info.c`:
+  - `ets_realloc_moves`, `ets_always_compress`, `snifs`, and
+    `sequential_tracer` dispatch lines 2886-2904
 
 ## Scope
 
@@ -99,7 +102,7 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
 
 ### Typed keys + values
 
-- `SystemInfoKey` -- closed variants covering OTP 28's
+- `SystemInfoKey` -- closed variants covering the pinned OTP's
   `system_info(Key)` surface. Includes integer counts,
   strings, atom enumerations, `logical_processors`'
   `integer | unknown` shape, and the tuple-form parameterized
@@ -139,6 +142,10 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   `TimeWarpMode`, `HeapSizes`, `OpaqueTerm` (for keys whose
   reply shape is complex and deferred to caller-side
   decoding), plus the following variant payload types:
+  - `Snif` -- one `{Module, Function, Arity}` entry from
+    `system_info(snifs)`.
+  - `SequentialTracer` -- `Disabled`, `Pid(Pid)`, or `Port(Port)`
+    from `{sequential_tracer, Tracer}`.
   - `DynamicTrace` -- payload of `SystemInfoValue::DynamicTrace`;
     decoded from `system_info(dynamic_trace)`. Variants:
     `None`, `Dtrace`, `Systemtap`.
@@ -154,7 +161,8 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   full `memory()` proplist.
 - `SystemInfo` -- assembled struct keyed by `SystemInfoKey`
   for multi-call accumulation (`apply_system_info_value`
-  applies one decoded value to one field).
+  applies one decoded value to one field), including typed ETS
+  settings, SNIF entries, and the sequential tracer.
 
 ### Error type
 
@@ -257,11 +265,12 @@ direct `erly-etf` dependency.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`.
 - Differential oracle (ADR 0008 + ADR 0017): committed under
   `crates/erly-system-info/tests/fixtures/system_info_oracle.toml`
-  (21 scenarios; regenerate with `cargo xtask gen-system-info-oracle`).
+  (regenerate with `cargo xtask gen-system-info-oracle`).
   Covers all distinct decoder branches: String, UnsignedInteger,
   Integer, Boolean, EmuFlavor, BuildKind, LogicalProcessors,
   TimeOffset, TimeWarpMode, HeapSizes, OpaqueTerm, MultiScheduling,
-  DynamicTrace (system_info/1); Integer, Pair, GarbageCollection,
+  DynamicTrace, Snifs, SequentialTracer (system_info/1); Integer,
+  Pair, GarbageCollection,
   Io, IntegerList (statistics/1); MemorySnapshot (memory/0);
   single u64 (memory/1); and list shape (nodes/0).
 - All five workspace gates green.
@@ -279,17 +288,17 @@ bytes of a real OTP reply.
 
 ## Test strategy
 
-- **`tests/encoding.rs`** (152 tests): verify each encoder's
+- **`tests/encoding.rs`**: verify each encoder's
   wire shape.
-- **`tests/decoding.rs`** (123 tests): construct reply `Term`
+- **`tests/decoding.rs`**: construct reply `Term`
   values directly and call `parse_*_reply` functions; assert
   typed results and per-error-variant shape. Sans-io; no
   `Adapter`, no `SystemInfoClient`.
-- **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle).
-  Loads `tests/fixtures/system_info_oracle.toml` (21 scenarios
-  covering all distinct decoder branches); regenerate with
+- **`tests/oracle.rs`** (ADR 0008 differential oracle).
+  Loads `tests/fixtures/system_info_oracle.toml`, covering all
+  distinct decoder branches; regenerate with
   `cargo xtask gen-system-info-oracle`.
-- **`tests/proptest_round_trip.rs`** (7 tests): generative
+- **`tests/proptest_round_trip.rs`**: generative
   structural assertions over the encoder input space. Covers
   `encode_system_info_call` (10 atom-key variants),
   `encode_statistics_call` (9 StatisticsKey variants),
@@ -299,11 +308,13 @@ bytes of a real OTP reply.
   combinations), and `encode_system_flag_call`
   BacktraceDepth/FullsweepAfter (full u32 range, exercising
   both Integer and BigInt encoding paths).
-- **`src/error.rs` inline tests** (4 tests): per-`SystemInfoError`
+- **`src/error.rs` inline tests**: per-`SystemInfoError`
   variant `Display` and `From` coverage.
 - **Lifecycle / reply-unwrapping invariants** live in
   `erly-system-info-blocking::tests`.
 - **Real-OTP integration** lives in the blocking crate.
+  It queries both ETS settings, the SNIF list, and the sequential
+  tracer through `system_info_many`.
   The `-blocking` crate inherits oracle discipline from this
   crate per ADR 0016 (adapter-crate carve-out).
 

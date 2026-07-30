@@ -111,6 +111,6 @@ pub use keys::{
 };
 pub use types::{
     BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,
-    NodeTypeInfo, SchedulerWallTime, StatisticsValue, SystemInfo, SystemInfoValue, SystemLogger,
-    TimeOffset, TimeWarpMode,
+    NodeTypeInfo, SchedulerWallTime, SequentialTracer, Snif, StatisticsValue, SystemInfo,
+    SystemInfoValue, SystemLogger, TimeOffset, TimeWarpMode,
 };

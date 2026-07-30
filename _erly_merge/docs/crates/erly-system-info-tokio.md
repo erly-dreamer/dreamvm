@@ -118,7 +118,8 @@ flattens the five codec-side error variants
 Re-exports from `erly-system-info`: all typed shapes and codec-public types
 (`SystemInfoKey`, `SystemInfoValue`, `SystemInfo`, `StatisticsKey`,
 `StatisticsValue`, `MemoryType`, `MemorySnapshot`, `NodeFilter`, `NodeInfo`,
-`NodesInfoOptions`, `SystemFlag`, `SystemFlagPrevious`, `SystemInfoError`,
+`NodesInfoOptions`, `SequentialTracer`, `Snif`, `SystemFlag`,
+`SystemFlagPrevious`, `SystemInfoError`,
 `ErrorKey`, `TermDescription`, and the remaining value and option types).
 Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
 `HandshakeRole`, `PeerInfo`; `ConnectOptions` from `erly-erldist-tokio`;
@@ -181,7 +182,8 @@ Benchmarks deferred per ADR 0015.
   decode for each BIF; `NodeDown` (adapter send error surfaces via
   waker drain), `BadRpc`, `UnexpectedReply` via `From<SystemInfoError>`;
   `schedulers_online` convenience wrapper; `system_info_many` empty-keys
-  path; `nodes` non-list atom decode.
+  path and aggregation of ETS settings, SNIF entries, and the sequential
+  tracer; `nodes` non-list atom decode.
 - **Inline error unit tests** (`src/error.rs`): display contract for all
   error variants; `From<DriveError>` and `From<SystemInfoError>` impls.
   Per-decoder edge cases live in `erly-system-info`'s `tests/decoding.rs`.

@@ -31,9 +31,10 @@
 
 use erly_etf::{Term, decode_with_prefix};
 use erly_system_info::{
-    BuildKind, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus, StatisticsKey,
-    SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode, parse_memory_one_reply,
-    parse_memory_reply, parse_nodes_reply, parse_statistics_reply, parse_system_info_reply,
+    BuildKind, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus, SequentialTracer,
+    StatisticsKey, SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode,
+    parse_memory_one_reply, parse_memory_reply, parse_nodes_reply, parse_statistics_reply,
+    parse_system_info_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/system_info_oracle.toml");
@@ -87,6 +88,10 @@ fn key_from_str(s: &str) -> SystemInfoKey {
         "schedulers" => SystemInfoKey::Schedulers,
         "creation" => SystemInfoKey::Creation,
         "smp_support" => SystemInfoKey::SmpSupport,
+        "ets_realloc_moves" => SystemInfoKey::EtsReallocMoves,
+        "ets_always_compress" => SystemInfoKey::EtsAlwaysCompress,
+        "snifs" => SystemInfoKey::Snifs,
+        "sequential_tracer" => SystemInfoKey::SequentialTracer,
         "emu_flavor" => SystemInfoKey::EmuFlavor,
         "build_type" => SystemInfoKey::BuildType,
         "logical_processors" => SystemInfoKey::LogicalProcessors,
@@ -196,10 +201,41 @@ fn assert_system_info(entry: &Entry, reply: Term) {
         },
 
         // Boolean branch: smp_support is true on modern BEAM builds.
-        SystemInfoKey::SmpSupport => {
+        SystemInfoKey::SmpSupport
+        | SystemInfoKey::EtsReallocMoves
+        | SystemInfoKey::EtsAlwaysCompress => {
             assert!(
                 matches!(val, SystemInfoValue::Boolean(_)),
-                "{}: expected SystemInfoValue::Boolean for smp_support, got {val:?}",
+                "{}: expected SystemInfoValue::Boolean, got {val:?}",
+                entry.description
+            );
+        }
+
+        SystemInfoKey::Snifs => match val {
+            SystemInfoValue::Snifs(snifs) => {
+                assert!(
+                    !snifs.is_empty(),
+                    "{}: pinned OTP should report at least one SNIF",
+                    entry.description
+                );
+            }
+            other => panic!(
+                "{}: expected SystemInfoValue::Snifs, got {other:?}",
+                entry.description
+            ),
+        },
+
+        SystemInfoKey::SequentialTracer => {
+            assert!(
+                matches!(
+                    val,
+                    SystemInfoValue::SequentialTracer(
+                        SequentialTracer::Disabled
+                            | SequentialTracer::Pid(_)
+                            | SequentialTracer::Port(_)
+                    )
+                ),
+                "{}: unexpected sequential tracer: {val:?}",
                 entry.description
             );
         }

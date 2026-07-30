@@ -166,7 +166,14 @@ fn system_info_many_returns_each_requested_key() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    let keys = &[SystemInfoKey::SchedulersOnline, SystemInfoKey::ProcessCount];
+    let keys = &[
+        SystemInfoKey::SchedulersOnline,
+        SystemInfoKey::ProcessCount,
+        SystemInfoKey::EtsReallocMoves,
+        SystemInfoKey::EtsAlwaysCompress,
+        SystemInfoKey::Snifs,
+        SystemInfoKey::SequentialTracer,
+    ];
     let info = live.system_info_many(keys).expect("system_info_many");
 
     assert!(
@@ -176,6 +183,19 @@ fn system_info_many_returns_each_requested_key() {
     assert!(
         info.process_count.is_some(),
         "ProcessCount should be populated"
+    );
+    assert!(
+        info.ets_realloc_moves.is_some(),
+        "EtsReallocMoves should be populated"
+    );
+    assert!(
+        info.ets_always_compress.is_some(),
+        "EtsAlwaysCompress should be populated"
+    );
+    assert!(info.snifs.is_some(), "Snifs should be populated");
+    assert!(
+        info.sequential_tracer.is_some(),
+        "SequentialTracer should be populated"
     );
 
     live.close();

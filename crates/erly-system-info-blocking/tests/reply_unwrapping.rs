@@ -15,7 +15,7 @@
 //!   the `UnexpectedReply` arm end-to-end through the drive loop.
 
 use erly_etf::{BigInt, Sign, Term};
-use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_system_info_blocking::{SystemInfoClient, SystemInfoClientError, SystemInfoKey};
 
 fn build_live(replies: Vec<Term>) -> SystemInfoClient<MockAdapter> {
@@ -109,6 +109,31 @@ fn schedulers_online_returns_u32() {
     let mut live = build_live(vec![uint(8)]);
     let n = live.schedulers_online().unwrap();
     assert_eq!(n, 8u32);
+}
+
+/// `system_info_many` retains the ETS settings, SNIF list, and sequential
+/// tracer in the aggregate result.
+#[test]
+fn system_info_many_retains_extended_runtime_keys() {
+    let snifs = proper_list(vec![Term::Tuple(vec![
+        atom_term("erlang"),
+        atom_term("length"),
+        uint(1),
+    ])]);
+    let tracer = Term::Tuple(vec![atom_term("sequential_tracer"), atom_term("false")]);
+    let mut live = build_live(vec![atom_term("true"), atom_term("false"), snifs, tracer]);
+    let info = live
+        .system_info_many(&[
+            SystemInfoKey::EtsReallocMoves,
+            SystemInfoKey::EtsAlwaysCompress,
+            SystemInfoKey::Snifs,
+            SystemInfoKey::SequentialTracer,
+        ])
+        .expect("system_info_many");
+    assert_eq!(info.ets_realloc_moves, Some(true));
+    assert_eq!(info.ets_always_compress, Some(false));
+    assert_eq!(info.snifs.expect("snifs").len(), 1);
+    assert!(info.sequential_tracer.is_some());
 }
 
 /// `schedulers_online()` rejects a reply that is a valid `u64` but exceeds

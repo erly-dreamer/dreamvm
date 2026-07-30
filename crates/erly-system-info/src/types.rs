@@ -4,7 +4,7 @@
 //! incrementally also derive `Default`.
 
 use erly_etf::Term;
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName, Pid, Port};
 
 // ---------------------------------------------------------------------------
 // EmuFlavor / BuildKind / TimeOffset / TimeWarpMode
@@ -95,6 +95,10 @@ pub enum SystemInfoValue {
     TimeWarpMode(TimeWarpMode),
     /// A list of heap sizes (`heap_sizes`).
     HeapSizes(Vec<u64>),
+    /// Statically linked NIF functions (`snifs`).
+    Snifs(Vec<Snif>),
+    /// The current system sequential tracer (`sequential_tracer`).
+    SequentialTracer(SequentialTracer),
     /// `cpu_quota` -- `pos_integer() | unknown`. `None` when the BIF returns `unknown`.
     CpuQuota(Option<u32>),
     /// `delayed_node_table_gc` -- `infinity | non_neg_integer()`. `None` when `infinity`.
@@ -118,6 +122,28 @@ pub enum SystemInfoValue {
     /// The raw term is passed through untyped; callers decode the
     /// sub-shape themselves with their preferred ETF walker.
     OpaqueTerm(Term),
+}
+
+/// A statically linked NIF reported by `erlang:system_info(snifs)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snif {
+    /// Module containing the NIF.
+    pub module: Atom,
+    /// Function name.
+    pub function: Atom,
+    /// Function arity.
+    pub arity: u32,
+}
+
+/// The tracer reported by `erlang:system_info(sequential_tracer)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SequentialTracer {
+    /// Sequential tracing is disabled (`false`).
+    Disabled,
+    /// A process receives sequential trace messages.
+    Pid(Pid),
+    /// A port receives sequential trace messages.
+    Port(Port),
 }
 
 /// The dynamic-tracing backend (`dynamic_trace` key).
@@ -211,6 +237,10 @@ pub struct SystemInfo {
     pub ets_count: Option<u64>,
     /// `ets_limit`.
     pub ets_limit: Option<u64>,
+    /// `ets_realloc_moves`.
+    pub ets_realloc_moves: Option<bool>,
+    /// `ets_always_compress`.
+    pub ets_always_compress: Option<bool>,
 
     /// `schedulers`.
     pub schedulers: Option<u64>,
@@ -279,6 +309,10 @@ pub struct SystemInfo {
     pub port_parallelism: Option<bool>,
     /// `scheduler_id` (current scheduler; value is per-call).
     pub scheduler_id: Option<u64>,
+    /// `sequential_tracer`.
+    pub sequential_tracer: Option<SequentialTracer>,
+    /// `snifs`.
+    pub snifs: Option<Vec<Snif>>,
     /// `system_logger`.
     pub system_logger: Option<SystemLogger>,
     /// `threads`.

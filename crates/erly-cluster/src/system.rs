@@ -301,7 +301,12 @@ fn describe_system_info_value(value: &SystemInfoValue) -> TermDescription {
         SystemInfoValue::HeapSizes(values) => TermDescription::List {
             length: values.len(),
         },
-        SystemInfoValue::SystemLogger(_) | SystemInfoValue::OpaqueTerm(_) => TermDescription::Other,
+        SystemInfoValue::Snifs(values) => TermDescription::List {
+            length: values.len(),
+        },
+        SystemInfoValue::SequentialTracer(_)
+        | SystemInfoValue::SystemLogger(_)
+        | SystemInfoValue::OpaqueTerm(_) => TermDescription::Other,
     }
 }
 

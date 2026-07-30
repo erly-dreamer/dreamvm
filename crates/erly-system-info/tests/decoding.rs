@@ -9,14 +9,16 @@
 //! integration tests live in `erly-system-info-blocking`.
 
 use erly_etf::Term;
-use erly_otp_harness::mock::atom_term;
+use erly_otp_harness::mock::{atom, atom_term, proper_list};
+use erly_symbols::{Pid, Port};
 
 use erly_system_info::{
     BuildKind, CpuTopologyVariant, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus,
-    NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfo, SystemInfoError,
-    SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode, apply_system_info_value,
-    parse_memory_one_reply, parse_memory_reply, parse_nodes_reply, parse_nodes_with_info_reply,
-    parse_statistics_reply, parse_system_flag_reply, parse_system_info_reply,
+    NodeFilter, NodesInfoOptions, SequentialTracer, Snif, StatisticsKey, SystemFlag, SystemInfo,
+    SystemInfoError, SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode,
+    apply_system_info_value, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,
+    parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
+    parse_system_info_reply,
 };
 
 const SYSTEM_INFO: &str = "erlang:system_info";
@@ -28,6 +30,185 @@ const SYSTEM_FLAG: &str = "erlang:system_flag";
 fn uint(n: u64) -> Term {
     // Test values are always small enough to fit in i32.
     Term::Integer(n as i32)
+}
+
+// ---------------------------------------------------------------------------
+// system_info: ETS settings, SNIFs, and sequential tracer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ets_realloc_moves_decodes_boolean() {
+    let value = parse_system_info_reply(
+        atom_term("true"),
+        SystemInfoKey::EtsReallocMoves,
+        SYSTEM_INFO,
+    )
+    .expect("ets_realloc_moves");
+    assert_eq!(value, SystemInfoValue::Boolean(true));
+}
+
+#[test]
+fn ets_always_compress_decodes_boolean() {
+    let value = parse_system_info_reply(
+        atom_term("false"),
+        SystemInfoKey::EtsAlwaysCompress,
+        SYSTEM_INFO,
+    )
+    .expect("ets_always_compress");
+    assert_eq!(value, SystemInfoValue::Boolean(false));
+}
+
+#[test]
+fn ets_setting_rejects_non_boolean() {
+    let err =
+        parse_system_info_reply(uint(1), SystemInfoKey::EtsReallocMoves, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(
+        err,
+        SystemInfoError::DecodeKey {
+            key: erly_system_info::ErrorKey::SystemInfo(SystemInfoKey::EtsReallocMoves),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn snifs_decodes_mfa_list() {
+    let reply = proper_list(vec![
+        Term::Tuple(vec![atom_term("erlang"), atom_term("length"), uint(1)]),
+        Term::Tuple(vec![atom_term("lists"), atom_term("reverse"), uint(2)]),
+    ]);
+    let value = parse_system_info_reply(reply, SystemInfoKey::Snifs, SYSTEM_INFO).expect("snifs");
+    assert_eq!(
+        value,
+        SystemInfoValue::Snifs(vec![
+            Snif {
+                module: atom("erlang"),
+                function: atom("length"),
+                arity: 1,
+            },
+            Snif {
+                module: atom("lists"),
+                function: atom("reverse"),
+                arity: 2,
+            },
+        ])
+    );
+}
+
+#[test]
+fn snifs_decodes_empty_list() {
+    let value =
+        parse_system_info_reply(Term::Nil, SystemInfoKey::Snifs, SYSTEM_INFO).expect("snifs");
+    assert_eq!(value, SystemInfoValue::Snifs(vec![]));
+}
+
+#[test]
+fn snifs_rejects_bad_tuple_shape() {
+    let reply = proper_list(vec![Term::Tuple(vec![
+        atom_term("erlang"),
+        atom_term("length"),
+    ])]);
+    let err = parse_system_info_reply(reply, SystemInfoKey::Snifs, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn snifs_rejects_non_atom_module() {
+    let reply = proper_list(vec![Term::Tuple(vec![
+        uint(1),
+        atom_term("length"),
+        uint(1),
+    ])]);
+    let err = parse_system_info_reply(reply, SystemInfoKey::Snifs, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn sequential_tracer_decodes_disabled() {
+    let reply = Term::Tuple(vec![atom_term("sequential_tracer"), atom_term("false")]);
+    let value = parse_system_info_reply(reply, SystemInfoKey::SequentialTracer, SYSTEM_INFO)
+        .expect("sequential_tracer");
+    assert_eq!(
+        value,
+        SystemInfoValue::SequentialTracer(SequentialTracer::Disabled)
+    );
+}
+
+#[test]
+fn sequential_tracer_decodes_pid() {
+    let pid = Pid::new(atom("peer@127.0.0.1"), 1, 2, 3);
+    let reply = Term::Tuple(vec![atom_term("sequential_tracer"), Term::Pid(pid.clone())]);
+    let value = parse_system_info_reply(reply, SystemInfoKey::SequentialTracer, SYSTEM_INFO)
+        .expect("sequential_tracer");
+    assert_eq!(
+        value,
+        SystemInfoValue::SequentialTracer(SequentialTracer::Pid(pid))
+    );
+}
+
+#[test]
+fn sequential_tracer_decodes_port() {
+    let port = Port::new(atom("peer@127.0.0.1"), 1, 2);
+    let reply = Term::Tuple(vec![
+        atom_term("sequential_tracer"),
+        Term::Port(port.clone()),
+    ]);
+    let value = parse_system_info_reply(reply, SystemInfoKey::SequentialTracer, SYSTEM_INFO)
+        .expect("sequential_tracer");
+    assert_eq!(
+        value,
+        SystemInfoValue::SequentialTracer(SequentialTracer::Port(port))
+    );
+}
+
+#[test]
+fn sequential_tracer_rejects_wrong_tuple_tag() {
+    let reply = Term::Tuple(vec![atom_term("tracer"), atom_term("false")]);
+    let err =
+        parse_system_info_reply(reply, SystemInfoKey::SequentialTracer, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn sequential_tracer_rejects_invalid_target() {
+    let reply = Term::Tuple(vec![atom_term("sequential_tracer"), atom_term("undefined")]);
+    let err =
+        parse_system_info_reply(reply, SystemInfoKey::SequentialTracer, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn apply_system_info_value_stores_new_keys() {
+    let snifs = vec![Snif {
+        module: atom("erlang"),
+        function: atom("length"),
+        arity: 1,
+    }];
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::EtsReallocMoves,
+        SystemInfoValue::Boolean(true),
+    );
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::EtsAlwaysCompress,
+        SystemInfoValue::Boolean(false),
+    );
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::Snifs,
+        SystemInfoValue::Snifs(snifs.clone()),
+    );
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::SequentialTracer,
+        SystemInfoValue::SequentialTracer(SequentialTracer::Disabled),
+    );
+    assert_eq!(info.ets_realloc_moves, Some(true));
+    assert_eq!(info.ets_always_compress, Some(false));
+    assert_eq!(info.snifs, Some(snifs));
+    assert_eq!(info.sequential_tracer, Some(SequentialTracer::Disabled));
 }
 
 // ---------------------------------------------------------------------------

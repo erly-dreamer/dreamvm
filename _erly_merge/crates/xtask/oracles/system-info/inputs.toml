@@ -11,6 +11,8 @@
 #   system_info -> UnsignedInteger (schedulers)
 #   system_info -> Integer/signed  (creation)
 #   system_info -> Boolean         (smp_support)
+#   system_info -> Snifs           (snifs)
+#   system_info -> SequentialTracer (sequential_tracer)
 #   system_info -> EmuFlavor       (emu_flavor)
 #   system_info -> BuildKind       (build_type)
 #   system_info -> LogicalProcessors (logical_processors, integer path)
@@ -57,6 +59,26 @@ call_arg    = "creation"
 description = "system_info boolean: smp_support"
 bif         = "system_info"
 call_arg    = "smp_support"
+
+[[input]]
+description = "system_info boolean: ets_realloc_moves"
+bif         = "system_info"
+call_arg    = "ets_realloc_moves"
+
+[[input]]
+description = "system_info boolean: ets_always_compress"
+bif         = "system_info"
+call_arg    = "ets_always_compress"
+
+[[input]]
+description = "system_info snifs"
+bif         = "system_info"
+call_arg    = "snifs"
+
+[[input]]
+description = "system_info sequential_tracer"
+bif         = "system_info"
+call_arg    = "sequential_tracer"
 
 [[input]]
 description = "system_info emu_flavor"

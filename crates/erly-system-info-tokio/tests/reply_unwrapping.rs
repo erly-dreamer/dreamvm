@@ -205,6 +205,32 @@ async fn system_info_many_empty_keys_returns_default() {
     assert!(result.otp_release.is_none());
 }
 
+/// `system_info_many` retains the ETS settings, SNIF list, and sequential
+/// tracer in the aggregate result.
+#[tokio::test]
+async fn system_info_many_retains_extended_runtime_keys() {
+    let snifs = proper_list(vec![Term::Tuple(vec![
+        atom_term("erlang"),
+        atom_term("length"),
+        Term::Integer(1),
+    ])]);
+    let tracer = Term::Tuple(vec![atom_term("sequential_tracer"), atom_term("false")]);
+    let live = build_live(vec![atom_term("true"), atom_term("false"), snifs, tracer]);
+    let info = live
+        .system_info_many(&[
+            SystemInfoKey::EtsReallocMoves,
+            SystemInfoKey::EtsAlwaysCompress,
+            SystemInfoKey::Snifs,
+            SystemInfoKey::SequentialTracer,
+        ])
+        .await
+        .expect("system_info_many");
+    assert_eq!(info.ets_realloc_moves, Some(true));
+    assert_eq!(info.ets_always_compress, Some(false));
+    assert_eq!(info.snifs.expect("snifs").len(), 1);
+    assert!(info.sequential_tracer.is_some());
+}
+
 /// A `{badrpc, nodedown}` reply to `nodes()` in the async tier
 /// surfaces as `BadRpc` (not UnexpectedReply).
 #[tokio::test]

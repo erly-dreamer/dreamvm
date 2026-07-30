@@ -24,8 +24,8 @@ use crate::keys::{
 use crate::keys::{MultiSchedulingState, SystemFlagPrevious};
 use crate::types::{
     BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,
-    NodeTypeInfo, SchedulerWallTime, StatisticsValue, SystemInfo, SystemInfoValue, SystemLogger,
-    TimeOffset, TimeWarpMode,
+    NodeTypeInfo, SchedulerWallTime, SequentialTracer, Snif, StatisticsValue, SystemInfo,
+    SystemInfoValue, SystemLogger, TimeOffset, TimeWarpMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -95,7 +95,9 @@ pub fn parse_system_info_reply(
         | SystemInfoKey::TimeCorrection
         | SystemInfoKey::AsyncDist
         | SystemInfoKey::KernelPoll
-        | SystemInfoKey::DebugCompiled => {
+        | SystemInfoKey::DebugCompiled
+        | SystemInfoKey::EtsReallocMoves
+        | SystemInfoKey::EtsAlwaysCompress => {
             let b = expect_bool(&term, ErrorKey::SystemInfo(key), call)?;
             Ok(SystemInfoValue::Boolean(b))
         }
@@ -292,6 +294,78 @@ pub fn parse_system_info_reply(
         | SystemInfoKey::Threads => {
             let b = expect_bool(&term, ErrorKey::SystemInfo(key), call)?;
             Ok(SystemInfoValue::Boolean(b))
+        }
+
+        // snifs: [{Module, Function, Arity}]
+        SystemInfoKey::Snifs => {
+            let elements = expect_list_ref(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let mut snifs = Vec::with_capacity(elements.len());
+            for element in elements {
+                let fields =
+                    expect_tuple_ref(element, 3, ErrorKey::SystemInfo(key.clone()), call)?;
+                let module = match &fields[0] {
+                    Term::Atom(atom) => atom.clone(),
+                    other => {
+                        return Err(SystemInfoError::DecodeKey {
+                            call,
+                            key: ErrorKey::SystemInfo(key),
+                            got: describe_term(other),
+                        });
+                    }
+                };
+                let function = match &fields[1] {
+                    Term::Atom(atom) => atom.clone(),
+                    other => {
+                        return Err(SystemInfoError::DecodeKey {
+                            call,
+                            key: ErrorKey::SystemInfo(key),
+                            got: describe_term(other),
+                        });
+                    }
+                };
+                let arity = expect_nonneg_integer(
+                    &fields[2],
+                    ErrorKey::SystemInfo(key.clone()),
+                    call,
+                )?;
+                let arity = u32::try_from(arity).map_err(|_| SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemInfo(key.clone()),
+                    got: describe_term(&fields[2]),
+                })?;
+                snifs.push(Snif {
+                    module,
+                    function,
+                    arity,
+                });
+            }
+            Ok(SystemInfoValue::Snifs(snifs))
+        }
+
+        // sequential_tracer: {sequential_tracer, false | pid() | port()}
+        SystemInfoKey::SequentialTracer => {
+            let fields = expect_tuple_ref(&term, 2, ErrorKey::SystemInfo(key.clone()), call)?;
+            let label = expect_atom_str(&fields[0], ErrorKey::SystemInfo(key.clone()), call)?;
+            if label != "sequential_tracer" {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemInfo(key),
+                    got: describe_term(&fields[0]),
+                });
+            }
+            let tracer = match &fields[1] {
+                Term::Atom(atom) if atom.as_str() == "false" => SequentialTracer::Disabled,
+                Term::Pid(pid) => SequentialTracer::Pid(pid.clone()),
+                Term::Port(port) => SequentialTracer::Port(port.clone()),
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: describe_term(other),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::SequentialTracer(tracer))
         }
 
         // halt_flush_timeout: non_neg_integer() | infinity
@@ -499,6 +573,16 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
                 info.ets_limit = Some(n);
             }
         }
+        SystemInfoKey::EtsReallocMoves => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.ets_realloc_moves = Some(b);
+            }
+        }
+        SystemInfoKey::EtsAlwaysCompress => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.ets_always_compress = Some(b);
+            }
+        }
         SystemInfoKey::Schedulers => {
             if let SystemInfoValue::UnsignedInteger(n) = val {
                 info.schedulers = Some(n);
@@ -659,6 +743,16 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
         SystemInfoKey::SchedulerId => {
             if let SystemInfoValue::UnsignedInteger(n) = val {
                 info.scheduler_id = Some(n);
+            }
+        }
+        SystemInfoKey::SequentialTracer => {
+            if let SystemInfoValue::SequentialTracer(tracer) = val {
+                info.sequential_tracer = Some(tracer);
+            }
+        }
+        SystemInfoKey::Snifs => {
+            if let SystemInfoValue::Snifs(snifs) = val {
+                info.snifs = Some(snifs);
             }
         }
         SystemInfoKey::SystemLogger => {
