@@ -55,6 +55,8 @@ pub fn parse_ports_reply(mut term: Term, call: &'static str) -> Result<Vec<Port>
     };
     let mut ports = Vec::with_capacity(elements.len());
     for elem in elements {
+        // Term's custom Drop makes deeply nested ETF destruction stack-safe,
+        // so Rust does not permit moving a variant field out of it.
         match &elem {
             Term::Port(p) => ports.push(p.clone()),
             other => {
@@ -123,7 +125,7 @@ pub fn parse_port_info_reply(
         match element {
             Term::Tuple(elems) if elems.len() == 2 => {
                 let key = match &elems[0] {
-                    Term::Atom(a) => a.as_str().to_owned(),
+                    Term::Atom(a) => a.as_str(),
                     other => {
                         return Err(PortInfoError::MalformedPropertyList {
                             call,
@@ -131,7 +133,7 @@ pub fn parse_port_info_reply(
                         });
                     }
                 };
-                apply_port_info_entry(&mut info, &key, &elems[1], call)?;
+                apply_port_info_entry(&mut info, key, &elems[1], call)?;
             }
             other => {
                 return Err(PortInfoError::MalformedPropertyList {

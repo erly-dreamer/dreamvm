@@ -64,11 +64,11 @@ fn ports_reply_nil_returns_empty() {
 
 #[test]
 fn ports_reply_list_of_ports_returns_ports() {
-    let port = make_port();
-    let reply = proper_list(vec![Term::Port(port.clone())]);
+    let first = make_port();
+    let second = Port::new(atom("peer@example"), 42, 3);
+    let reply = proper_list(vec![Term::Port(first.clone()), Term::Port(second.clone())]);
     let ports = parse_ports_reply(reply, "erlang:ports").unwrap();
-    assert_eq!(ports.len(), 1);
-    assert_eq!(ports[0], port);
+    assert_eq!(ports, vec![first, second]);
 }
 
 #[test]
