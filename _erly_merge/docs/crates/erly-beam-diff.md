@@ -393,7 +393,9 @@ user diffing their own modules.
   compile-info grouping borrows decoded terms, cloning only
   values that appear in the owned diff result. Absform records,
   callbacks, and functions are projected in one traversal per
-  module before comparison.
+  module before comparison. Duplicate compile-info string keys
+  remain fully validated, but only the retained first value
+  allocates a decoded `String`.
 - Benchmarks: not earned at v0.1. The crate is downstream of
   expensive decode work; callers measure end-to-end (decode
   + diff) and the diff layer is rarely the bottleneck. Adding

@@ -146,16 +146,39 @@ fn extract_compile_info_string(
         if k.as_str() != key {
             continue;
         }
-        let decoded =
-            decode_charlist(v).ok_or_else(|| BeamDiffError::MalformedCompileInfoString {
-                key,
-                got: describe_term(v),
-            })?;
+        let malformed = || BeamDiffError::MalformedCompileInfoString {
+            key,
+            got: describe_term(v),
+        };
         if first.is_none() {
-            first = Some(decoded);
+            first = Some(decode_charlist(v).ok_or_else(malformed)?);
+        } else if !is_charlist(v) {
+            return Err(malformed());
         }
     }
     Ok(first)
+}
+
+fn charlist_elements(term: &Term) -> Option<&[Term]> {
+    match term {
+        Term::Nil => Some(&[]),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => Some(elements),
+        _ => None,
+    }
+}
+
+fn charlist_char(term: &Term) -> Option<char> {
+    let codepoint = match term {
+        Term::SmallInteger(n) => u32::from(*n),
+        Term::Integer(n) if *n >= 0 => *n as u32,
+        _ => return None,
+    };
+    char::from_u32(codepoint)
+}
+
+fn is_charlist(term: &Term) -> bool {
+    charlist_elements(term)
+        .is_some_and(|elements| elements.iter().all(|term| charlist_char(term).is_some()))
 }
 
 /// Decode an Erlang charlist `Term` into a `String`, or `None` when the
@@ -166,20 +189,11 @@ fn extract_compile_info_string(
 /// as charlists; binary-form strings (`<<"OTP-28">>`) are not the
 /// canonical shape and would, if they ever appear, warrant a typed
 /// difference rather than a silent fallback.
-fn decode_charlist(t: &Term) -> Option<String> {
-    let elements = match t {
-        Term::Nil => return Some(String::new()),
-        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
-        _ => return None,
-    };
+fn decode_charlist(term: &Term) -> Option<String> {
+    let elements = charlist_elements(term)?;
     let mut out = String::with_capacity(elements.len());
-    for elem in elements {
-        let codepoint: u32 = match elem {
-            Term::SmallInteger(n) => u32::from(*n),
-            Term::Integer(n) if *n >= 0 => *n as u32,
-            _ => return None,
-        };
-        out.push(char::from_u32(codepoint)?);
+    for element in elements {
+        out.push(charlist_char(element)?);
     }
     Some(out)
 }
