@@ -2116,6 +2116,27 @@ fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
+fn binary_reason() -> (Term, *const u8) {
+    let bytes = vec![1, 2, 3, 4];
+    let allocation = bytes.as_ptr();
+    (Term::Binary(bytes), allocation)
+}
+
+fn assert_binary_reason_moved(error: ProcessInfoError, call: &'static str, allocation: *const u8) {
+    let ProcessInfoError::BadRpc {
+        call: got_call,
+        reason,
+    } = error
+    else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(got_call, call);
+    let Term::Binary(bytes) = reason.as_ref() else {
+        panic!("expected binary reason");
+    };
+    assert_eq!(bytes.as_ptr(), allocation);
+}
+
 #[test]
 fn process_info_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
@@ -2131,6 +2152,19 @@ fn process_info_badrpc_nodedown_surfaces_bad_rpc() {
         ),
         "expected BadRpc, got {err:?}"
     );
+}
+
+#[test]
+fn process_info_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_process_info_reply(
+        badrpc(reason),
+        "erlang:process_info",
+        QueryForm::Default,
+        &[],
+    )
+    .unwrap_err();
+    assert_binary_reason_moved(error, "erlang:process_info", allocation);
 }
 
 #[test]
@@ -2166,6 +2200,13 @@ fn processes_badrpc_nodedown_surfaces_bad_rpc() {
 }
 
 #[test]
+fn processes_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_processes_reply(badrpc(reason), "erlang:processes").unwrap_err();
+    assert_binary_reason_moved(error, "erlang:processes", allocation);
+}
+
+#[test]
 fn processes_badrpc_exit_preserves_reason() {
     let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
     let err = parse_processes_reply(badrpc(reason.clone()), "erlang:processes").unwrap_err();
@@ -2173,4 +2214,11 @@ fn processes_badrpc_exit_preserves_reason() {
         panic!("expected BadRpc");
     };
     assert_eq!(*got, reason);
+}
+
+#[test]
+fn process_flag_save_calls_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_process_flag_save_calls_reply(badrpc(reason), PROCESS_FLAG).unwrap_err();
+    assert_binary_reason_moved(error, PROCESS_FLAG, allocation);
 }

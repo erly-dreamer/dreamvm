@@ -8,7 +8,7 @@ default; items `parent` (OTP 25+), `async_dist` (OTP 25.3+),
 `DictionaryKey` (OTP 26.2+), `label` (OTP 27.2+), and
 `priority_messages` (OTP 28+) raise `badarg` on older peers
 and surface as `BadRpc { call, reason }` via the codec's
-`is_badrpc` short-circuit)
+owned reason extraction)
 
 ## What this crate is
 
@@ -240,6 +240,9 @@ pub enum ProcessInfoError {
 pub use erly_etf::TermDescription;
 ```
 
+`BadRpc` moves the peer's reason term into the error verbatim, preserving
+its nested storage.
+
 The blocking wrapping (`erly-process-info-blocking::
 ProcessInfoClientError`) re-surfaces these three variants and
 adds four blocking-only variants (`Connect`, `Adapter`,
@@ -449,9 +452,9 @@ process_info codec.
    querying either against an older peer raises `badarg`
    server-side and OTP's `rpc:call/4` wraps that into
    `{badrpc, {'EXIT', {badarg, _}}}`. The codec catches the
-   envelope via `erly_rpc::is_badrpc` in
+   envelope via `erly_rpc::take_badrpc_reason` in
    `crates/erly-process-info/src/decoding.rs` (called from
-   `parse_process_info_reply` and `parse_processes_reply`) and
+   the process-info, processes, and process-flag decoders) and
    surfaces it as `ProcessInfoError::BadRpc { call, reason }`.
    The reason-payload shape itself is not pinned by a test
    against a 26.x or 27.0/27.1 peer. When multi-OTP fixture

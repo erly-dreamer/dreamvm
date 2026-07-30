@@ -25,7 +25,7 @@ use erly_etf::{
     expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
     expect_tuple_ref as etf_expect_tuple_ref,
 };
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 use erly_symbols::{Atom, Pid};
 
 use crate::types::{
@@ -66,10 +66,10 @@ pub fn parse_process_info_reply(
     form: crate::QueryForm,
     requested_items: &[crate::Item],
 ) -> Result<Option<ProcessInfo>, ProcessInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(ProcessInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -181,10 +181,10 @@ pub fn parse_processes_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Vec<Pid>, ProcessInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(ProcessInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -243,13 +243,13 @@ pub fn parse_processes_reply(
 /// Reference: `erts/preloaded/src/erlang.erl::process_flag/3` spec,
 /// lines 5517-5521.
 pub fn parse_process_flag_save_calls_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<u16, ProcessInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(ProcessInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let value = etf_expect_nonneg_integer(&term)

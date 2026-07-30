@@ -83,7 +83,9 @@
 //! **Errors**: [`ProcessInfoError`] carries typed failures
 //! including `BadRpc` (the peer's RPC layer returned an error),
 //! `UnexpectedReply` (the reply did not match the expected shape),
-//! and `DecodeItem` (a specific item's value was malformed).
+//! and `DecodeItem` (a specific item's value was malformed). `BadRpc`
+//! retains the peer's reason term verbatim without rebuilding its
+//! nested storage.
 //!
 //! ## Related crates
 //!
