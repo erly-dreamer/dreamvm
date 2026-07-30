@@ -1007,6 +1007,48 @@ pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;
 /// scheduler policy's multiplier.
 pub type BifCostFn = fn(args: &[dreamvm_term::Term]) -> u32;
 
+/// Maximum list cells a dynamic BIF cost callback examines synchronously.
+///
+/// The largest list divisor in the production cost descriptors is 40 cells
+/// per reduction. Scanning one ordinary 4,000-reduction slot therefore
+/// preserves enough information to exhaust the caller's current slot without
+/// allowing cost evaluation itself to become an unbounded scheduler task.
+#[doc(hidden)]
+pub const BIF_COST_LIST_CELL_LIMIT: u32 = 160_000;
+
+/// Return the bounded structural length used by dynamic BIF cost callbacks.
+///
+/// Binary, tuple, and map lengths are stored by their representations and
+/// remain exact. Lists have no cached length, so their cons spine is examined
+/// only up to [`BIF_COST_LIST_CELL_LIMIT`]. Other term shapes retain the
+/// dynamic cost DSL's non-zero fallback.
+#[doc(hidden)]
+pub fn bif_cost_term_len(term: &dreamvm_term::Term) -> u32 {
+    use dreamvm_term::ReprView;
+
+    match term.view() {
+        ReprView::Binary(bytes) => bytes.len().min(u32::MAX as usize) as u32,
+        ReprView::Tuple(elements) => elements.len().min(u32::MAX as usize) as u32,
+        ReprView::Map(map) => map.len().min(u32::MAX as usize) as u32,
+        ReprView::HamtMap(map) => map.len().min(u32::MAX as usize) as u32,
+        ReprView::Cons(_, _) => bounded_list_cell_count(term, BIF_COST_LIST_CELL_LIMIT),
+        _ => 1,
+    }
+}
+
+fn bounded_list_cell_count(term: &dreamvm_term::Term, limit: u32) -> u32 {
+    let mut count = 0;
+    let mut current = term;
+    while count < limit {
+        let dreamvm_term::ReprView::Cons(_, tail) = current.view() else {
+            break;
+        };
+        count += 1;
+        current = tail;
+    }
+    count
+}
+
 /// Executable reduction-cost model attached to a BIF registration.
 ///
 /// These are the two cost shapes DREAM executes today. A constant covers
@@ -1063,6 +1105,41 @@ impl std::fmt::Debug for BifCostModel {
                 .field("expression", expression)
                 .finish_non_exhaustive(),
         }
+    }
+}
+
+#[cfg(test)]
+mod bif_cost_term_len_tests {
+    use super::{bif_cost_term_len, bounded_list_cell_count};
+    use dreamvm_term::Term;
+
+    fn list_with_improper_tail(cells: usize, tail: Term) -> Term {
+        (0..cells).rev().fold(tail, |tail, value| {
+            Term::cons(Term::from(value as u32), tail)
+        })
+    }
+
+    #[test]
+    fn list_cost_length_counts_proper_and_improper_cons_cells() {
+        let proper = list_with_improper_tail(3, Term::nil());
+        let improper = list_with_improper_tail(3, Term::from(99));
+
+        assert_eq!(bif_cost_term_len(&proper), 3);
+        assert_eq!(bif_cost_term_len(&improper), 3);
+    }
+
+    #[test]
+    fn list_cost_length_stops_at_the_scan_limit() {
+        let list = list_with_improper_tail(4, Term::nil());
+
+        assert_eq!(bounded_list_cell_count(&list, 2), 2);
+    }
+
+    #[test]
+    fn cost_length_keeps_constant_time_shapes_exact() {
+        assert_eq!(bif_cost_term_len(&Term::binary(vec![0; 7])), 7);
+        assert_eq!(bif_cost_term_len(&Term::tuple(vec![Term::nil(); 5])), 5);
+        assert_eq!(bif_cost_term_len(&Term::from(42)), 1);
     }
 }
 

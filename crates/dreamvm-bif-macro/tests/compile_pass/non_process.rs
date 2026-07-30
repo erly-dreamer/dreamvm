@@ -9,9 +9,8 @@
 //!   1. It emits `::inventory::submit! { ::dreamvm_error::BifRegistration }`
 //!      (suppressed for `wants_process = true`), so a consumer must depend
 //!      directly on `inventory`.
-//!   2. The `cost = "len(argN)"` DSL lowers to a list/binary length walk over
-//!      the live `Term` representation -- a path no shipping BIF currently
-//!      uses, so it is only ever compiled here.
+//!   2. The `cost = "len(argN)"` DSL lowers to the bounded structural-length
+//!      helper over the live `Term` representation.
 //!
 //! The shims are invoked in `main` to confirm the generated signature compiles
 //! end to end.
@@ -30,7 +29,7 @@ fn bif_echo(val: Term) -> Result<Term, Exception> {
     Ok(val)
 }
 
-/// `len(argN)` cost DSL: lowers to a list/binary length walk over `Term`.
+/// `len(argN)` cost DSL: lowers to a bounded structural length over `Term`.
 /// This is the path that exercises the cost-DSL lowering end-to-end.
 #[bif(module = "lists", name = "reverse", arity = 1, cost = "len(arg1)")]
 fn bif_reverse(list: Term) -> Result<Term, Exception> {

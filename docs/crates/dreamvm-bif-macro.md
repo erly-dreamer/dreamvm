@@ -260,10 +260,11 @@ direct off-slot dirty call invokes the body synchronously like an ordinary Rust
 call.
 
 The cost expression language accepts `len(argN)`, `+`, `-`, `*`, `/`, and
-parentheses. Arguments are one-indexed. `len` counts list cells, binary bytes,
-tuple elements, or map entries and returns one for other terms. Addition,
-subtraction, multiplication, and lengths saturate at `u32::MAX`; division by
-zero returns zero.
+parentheses. Arguments are one-indexed. `len` counts binary bytes, tuple
+elements, or map entries exactly. It counts at most 160,000 list cells so cost
+evaluation cannot become an unbounded scheduler task, and returns one for other
+terms. Addition, subtraction, and multiplication saturate at `u32::MAX`;
+division by zero returns zero.
 
 Every registration form carries a generated callback for dynamic costs. The
 process-context dispatch path evaluates environment and process BIF costs from

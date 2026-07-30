@@ -146,44 +146,12 @@ impl CostExpr {
                 let prefixed = format_ident!("_{}", params[*idx - 1]);
                 Ok(quote! {
                     {
-                        // len(argN): length of a list or binary term, walked
-                        // over the live `Term` representation. The cost
-                        // function borrows its args (`&Term`), so this matches
-                        // on `&term.0` (the public `Repr`) rather than
-                        // consuming the term. A proper or improper list counts
-                        // its cons cells; a binary counts its bytes; a tuple
-                        // counts its arity; a map (either the small sorted-Vec
-                        // or the large HAMT shape) counts its key-value pairs,
-                        // so `maps:keys/values` over a map argument size
-                        // proportionally; any other term falls back to 1 (a
-                        // non-zero base cost, so a BIF declared with
-                        // `len(argN)` never charges zero).
-                        match #prefixed.view() {
-                            ::dreamvm_term::ReprView::Binary(__b) => {
-                                ::core::cmp::min(__b.len(), u32::MAX as usize) as u32
-                            }
-                            ::dreamvm_term::ReprView::Tuple(__elems) => {
-                                ::core::cmp::min(__elems.len(), u32::MAX as usize) as u32
-                            }
-                            ::dreamvm_term::ReprView::Map(__m) => {
-                                ::core::cmp::min(__m.len(), u32::MAX as usize) as u32
-                            }
-                            ::dreamvm_term::ReprView::HamtMap(__m) => {
-                                ::core::cmp::min(__m.len(), u32::MAX as usize) as u32
-                            }
-                            ::dreamvm_term::ReprView::Cons(_, _) => {
-                                let mut __n: u32 = 0;
-                                let mut __cur: &::dreamvm_term::Term = #prefixed;
-                                while let ::dreamvm_term::ReprView::Cons(_, __cell_t) =
-                                    __cur.view()
-                                {
-                                    __n = __n.saturating_add(1);
-                                    __cur = __cell_t;
-                                }
-                                __n
-                            }
-                            _ => 1u32,
-                        }
+                        // List terms have no cached length, so the shared
+                        // helper bounds their synchronous scheduler-thread
+                        // scan. Constant-time binary, tuple, and map lengths
+                        // remain exact; other terms retain the non-zero
+                        // fallback.
+                        ::dreamvm_error::bif_cost_term_len(#prefixed)
                     }
                 })
             }

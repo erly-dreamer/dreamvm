@@ -71,7 +71,7 @@ switch.
 `#[bif]` supports a fixed `cost = N` and a small dynamic expression language.
 `len(argN)` observes the live argument and counts:
 
-- list cons cells;
+- list cons cells, capped at 160,000 cells per callback;
 - binary bytes;
 - tuple elements; or
 - map entries.

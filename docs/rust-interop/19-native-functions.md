@@ -1088,14 +1088,15 @@ calling process for a BIF so other runnable processes get opportunities to run.
 The charge is accounting, not preemption: reaching the budget does not stop a
 Rust function in the middle of its body.
 
-Current `#[bif]` cost behavior is exact:
+Current `#[bif]` cost behavior is deterministic:
 
 - Omitting `cost` charges `1`.
 - `cost = 5` or `cost = SOME_U32_CONST` declares a constant cost.
 - A string expression such as `cost = "len(arg1) / 16 + 1"` declares a dynamic
-  cost. `len(argN)` observes the live term: list cells, binary bytes, tuple
-  arity, or map entries. Other term shapes contribute `1`. The DSL supports
-  non-negative integers, `+`, `-`, `*`, `/`, parentheses, and `len(argN)`.
+  cost. `len(argN)` observes the live term: up to 160,000 list cells, binary
+  bytes, tuple arity, or map entries. Other term shapes contribute `1`. The DSL
+  supports non-negative integers, `+`, `-`, `*`, `/`, parentheses, and
+  `len(argN)`.
 - An explicit constant or dynamic expression is authoritative. Base it on the
   operation's source-defined accounting or its algorithmic work rather than a
   guess.
