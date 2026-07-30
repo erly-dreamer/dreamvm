@@ -141,22 +141,28 @@ mode. The filename-policy tests compare these cases with the pinned OTP.
 
 ## Scheduler behavior
 
-Selected frequent raw-handle operations and whole-file calls run
-synchronously. This includes bounded handle reads, seeks, and truncation. They
-never call `Handle::block_on` from a scheduler thread.
+Selected frequent raw-handle operations run synchronously. This includes
+bounded handle reads, seeks, and truncation. They never call
+`Handle::block_on` from a scheduler thread.
 
 Operations that may hold a thread for a long time use DREAM's dirty-I/O trap
-path. `open`, handle `write`, path metadata, mutation, directory, and link
-calls, cwd operations, file-info writes, `read_line`, `pread`, `pwrite`,
-`sync`, `datasync`, `advise`, `allocate`, `copy`, and `sendfile` move their
-blocking work off the scheduler and park the BEAM process until the result is
-ready. Path operations decode filenames and options before parking. File-info
-writes additionally validate and convert the complete record before worker
-admission. Workers return typed metadata, raw paths, or POSIX results, and the
-process-owned reply term is built at resume. Open validates the filename and
-modes before parking, then performs the host open and post-open type check on
-the worker. Handle write validates and flattens iodata before parking, then
-checks cancellation between partial host writes.
+path. Whole-file reads and writes, `open`, handle `write`, path metadata,
+mutation, directory, and link calls, cwd operations, file-info writes,
+`read_line`, `pread`, `pwrite`, `sync`, `datasync`, `advise`, `allocate`,
+`copy`, and `sendfile` move their blocking work off the scheduler and park the
+BEAM process until the result is ready. Path operations decode filenames and
+options before parking. File-info writes additionally validate and convert the
+complete record before worker admission. Workers return typed metadata, raw
+paths, bytes, or POSIX results, and the process-owned reply term is built at
+resume. Open validates the filename and modes before parking, then performs
+the host open and post-open type check on the worker. Handle and whole-file
+writes check cancellation between partial host writes. Public
+`file:write_file/{2,3}` validates iodata before worker admission.
+`prim_file:write_file/{2,3}` retains OTP's observable open-before-iodata-error
+ordering by carrying the validated byte result to the worker and opening the
+path before choosing between the write and `badarg` result. Directory workers
+return raw names; `list_dir/1` converts them and stages any `+fnuw` logger send
+when the original process resumes.
 `prim_file:read_line/1` keeps scanning until newline or EOF with no fixed
 line-size cap, so the complete scan runs on the worker and checks cancellation
 between reads. For `file:copy/2,3`, the interpreter performs only the pure

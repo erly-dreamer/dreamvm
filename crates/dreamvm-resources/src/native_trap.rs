@@ -28,6 +28,7 @@
 //! adapters. It is public only because those adapters live in sibling crates;
 //! it is not part of the supported Rust SDK.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -39,6 +40,68 @@ use dreamvm_term::Term;
 use crate::async_bif;
 use crate::cancel::{CancelOnDrop, CancelToken};
 use crate::socket_delivery::{self, SocketDeliveryWaker};
+
+/// A process-attributed send staged while a trap builds its completion.
+///
+/// The scheduler drains these sends immediately after polling the trap, while
+/// it owns the process table. This keeps resume-only effects such as
+/// `prim_file:list_dir/1` filename warnings out of blocking workers without
+/// widening a trap future's public result protocol.
+#[doc(hidden)]
+pub struct TrapResumeSend {
+    /// Original process which owns the trapped call.
+    pub from: dreamvm_term::Pid,
+    /// Ordinary BEAM send destination.
+    pub to: Term,
+    /// Message built in the resuming process's arena.
+    pub message: Term,
+}
+
+thread_local! {
+    static TRAP_RESUME_SENDS: RefCell<Option<Vec<TrapResumeSend>>> =
+        const { RefCell::new(None) };
+}
+
+/// Poll one trap while collecting process effects staged by its completion
+/// builder.
+///
+/// The scheduler is the sole production caller. Keeping collection scoped to
+/// the poll means a worker cannot acquire process-table authority, and a
+/// pending trap cannot leak effects into a later process's resume.
+#[doc(hidden)]
+pub fn collect_resume_sends<R>(poll: impl FnOnce() -> R) -> (R, Vec<TrapResumeSend>) {
+    TRAP_RESUME_SENDS.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "trap resume send collector installed recursively"
+        );
+        *slot.borrow_mut() = Some(Vec::new());
+    });
+    let result = poll();
+    let sends = TRAP_RESUME_SENDS.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .expect("trap resume send collector disappeared")
+    });
+    (result, sends)
+}
+
+/// Stage an ordinary process send from a trap completion builder.
+///
+/// Returns `false` outside a scheduler-owned trap poll. Direct off-slot BIF
+/// adapters can then perform their effect synchronously through their existing
+/// process environment.
+#[doc(hidden)]
+pub fn stage_resume_send(from: dreamvm_term::Pid, to: Term, message: Term) -> bool {
+    TRAP_RESUME_SENDS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(sends) = slot.as_mut() else {
+            return false;
+        };
+        sends.push(TrapResumeSend { from, to, message });
+        true
+    })
+}
 
 /// Result produced when a parked native operation resumes.
 #[doc(hidden)]

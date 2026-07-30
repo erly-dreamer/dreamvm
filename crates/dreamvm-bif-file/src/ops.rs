@@ -33,13 +33,14 @@
 //! - `prim_file:write_file_info/{2,3}`: `ok | {error, Posix | badarg}`.
 
 use std::env;
-use std::io::Write as _;
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::TimeZone as _;
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::{ReprView, Term};
 use erly_file::{FileTimeFormat, PosixError};
 use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
@@ -52,6 +53,10 @@ use crate::reply::{
     list_dir_invalid_name, ok_atom, ok_binary, ok_charlist, ok_dir_names,
     ok_dir_names_with_warning, ok_file_info, ok_virtual_file_info,
 };
+
+fn atom_term(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static atom"))
+}
 
 // Reduction costs are inlined into the #[bif(..., cost = N)] attributes and
 // into the BIF_REGISTRY entries in dispatch.rs. No separate constants needed.
@@ -91,14 +96,18 @@ pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
 
 /// `prim_file:read_file(Filename) -> {ok, Binary} | {error, Posix}`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file", arity = 1, cost = 10)]
-pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_read_file_1(filename: Term) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(&filename) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::read_file(&path) {
-        Ok(bytes) => Ok(ok_binary(bytes)),
-        Err(p) => Ok(error_posix(p)),
-    }
+    crate::trap::trap_io_cancellable_build(
+        move |token| blocking_read_file(&path, &token),
+        |result| match result {
+            BlockingIo::Ok(bytes) => ok_binary(bytes),
+            BlockingIo::Posix(posix) => error_posix(posix),
+            BlockingIo::Closed => error_named_reason("closed"),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -322,8 +331,43 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
     cost = 5,
     wants_env = true
 )]
-pub fn bif_prim_file_list_dir_1(env: &mut dyn EnvOps, dirname: Term) -> Result<Term, Exception> {
-    list_dir_with_warning(dirname, |raw_name| send_filename_warning(env, raw_name))
+pub fn bif_prim_file_list_dir_1(
+    env: &mut dyn EnvOps,
+    dirname: Term,
+) -> Result<NativeOutcome, Exception> {
+    let Ok(path) = extract_path(&dirname) else {
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
+    };
+
+    let caller = env.self_pid();
+    let group_leader = env.group_leader();
+    if dreamvm_resources::async_bif::owning_pid_attribution().is_none() {
+        return Ok(NativeOutcome::Return(match fs_ops::list_dir(&path) {
+            Ok(names) => ok_dir_names_with_warning(names, list_dir_invalid_name(), |raw_name| {
+                send_filename_warning(env, raw_name)
+            }),
+            Err(posix) => error_posix(posix),
+        }));
+    }
+
+    crate::trap::trap_io_cancellable_build(
+        move |token| blocking_list_dir(&path, &token),
+        move |result| match result {
+            BlockingIo::Ok(names) => {
+                ok_dir_names_with_warning(names, list_dir_invalid_name(), |raw_name| {
+                    let event = filename_warning_event(&caller, &group_leader, raw_name);
+                    let logger = atom_term("logger");
+                    let _ = dreamvm_resources::native_trap::stage_resume_send(
+                        caller.clone(),
+                        logger,
+                        event,
+                    );
+                })
+            }
+            BlockingIo::Posix(posix) => error_posix(posix),
+            BlockingIo::Closed => error_named_reason("closed"),
+        },
+    )
 }
 
 fn list_dir_with_warning(dirname: Term, mut warn: impl FnMut(&[u8])) -> Result<Term, Exception> {
@@ -352,9 +396,15 @@ pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
 /// an undecodable name under `+fnuw`. The send is deliberately best-effort:
 /// OTP wraps it in `catch` because `logger` may not exist during early boot.
 fn send_filename_warning(env: &mut dyn EnvOps, raw_name: &[u8]) {
-    let atom = |name: &str| {
-        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static atom"))
-    };
+    let event = filename_warning_event(&env.self_pid(), &env.group_leader(), raw_name);
+    let _ = env.send(&atom_term("logger"), event);
+}
+
+fn filename_warning_event(
+    caller: &dreamvm_term::Pid,
+    group_leader: &dreamvm_term::Pid,
+    raw_name: &[u8],
+) -> Term {
     let charlist = |text: &str| {
         text.chars().rev().fold(Term::nil(), |tail, ch| {
             Term::cons(Term::int(ch as i64), tail)
@@ -364,22 +414,21 @@ fn send_filename_warning(env: &mut dyn EnvOps, raw_name: &[u8]) {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_micros().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
-    let error_logger = Term::map_from_pairs(vec![(atom("tag"), atom("warning_msg"))]);
+    let error_logger = Term::map_from_pairs(vec![(atom_term("tag"), atom_term("warning_msg"))]);
     let metadata = Term::map_from_pairs(vec![
-        (atom("pid"), Term::from(env.self_pid())),
-        (atom("gl"), Term::from(env.group_leader())),
-        (atom("time"), Term::int(time_us)),
-        (atom("error_logger"), error_logger),
+        (atom_term("pid"), Term::from(caller.clone())),
+        (atom_term("gl"), Term::from(group_leader.clone())),
+        (atom_term("time"), Term::int(time_us)),
+        (atom_term("error_logger"), error_logger),
     ]);
     let raw_names = Term::cons(Term::binary(raw_name.to_vec()), Term::nil());
-    let event = Term::tuple(vec![
-        atom("log"),
-        atom("warning"),
+    Term::tuple(vec![
+        atom_term("log"),
+        atom_term("warning"),
         charlist("Non-unicode filename ~p ignored\n"),
         raw_names,
         metadata,
-    ]);
-    let _ = env.send(&atom("logger"), event);
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -400,14 +449,18 @@ fn send_filename_warning(env: &mut dyn EnvOps, raw_name: &[u8]) {
 /// on the UTF-8 common case, differing only on the rare undecodable name (raw
 /// binary here, dropped there).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir_all", arity = 1, cost = 5)]
-pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(&dirname) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::list_dir(&path) {
-        Ok(names) => Ok(ok_dir_names(names, InvalidName::KeepAsBinary)),
-        Err(p) => Ok(error_posix(p)),
-    }
+    crate::trap::trap_io_cancellable_build(
+        move |token| blocking_list_dir(&path, &token),
+        |result| match result {
+            BlockingIo::Ok(names) => ok_dir_names(names, InvalidName::KeepAsBinary),
+            BlockingIo::Posix(posix) => error_posix(posix),
+            BlockingIo::Closed => error_named_reason("closed"),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -461,14 +514,17 @@ pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<NativeOutcome, Exception
 /// (`erl_prim_loader.erl:470-471`) then collapses. Probed on OTP 29.0.1:
 /// `erl_prim_loader:read_file([a,b])` -> `error`.
 #[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "read_file", arity = 1, cost = 10)]
-pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception> {
+pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(&filename) else {
-        return Ok(error_atom());
+        return Ok(NativeOutcome::Return(error_atom()));
     };
-    match fs_ops::read_file(&path) {
-        Ok(bytes) => Ok(ok_binary(bytes)),
-        Err(_) => Ok(error_atom()),
-    }
+    crate::trap::trap_io_cancellable_build(
+        move |token| blocking_read_file(&path, &token),
+        |result| match result {
+            BlockingIo::Ok(bytes) => ok_binary(bytes),
+            BlockingIo::Posix(_) | BlockingIo::Closed => error_atom(),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -481,18 +537,14 @@ pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception
 /// opening. Keeping that work in this registered BIF makes validation,
 /// allocation, and the write one accounted dispatch operation.
 #[dreamvm_bif_macro::bif(module = "file", name = "write_file", arity = 2, cost = 10)]
-pub fn bif_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
+pub fn bif_file_write_file_2(filename: Term, bytes: Term) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(&filename) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
     let Some(data) = flatten_iolist(&bytes) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    let file = match handles::open_whole_file_for_write(&path, false, false) {
-        Ok(file) => file,
-        Err(error) => return Ok(error_posix(error)),
-    };
-    write_opened_file(file, &data)
+    trap_whole_file_write(path, Some(data), false, false)
 }
 
 /// `file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix | badarg}`.
@@ -501,22 +553,22 @@ pub fn bif_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, Except
 /// `Bytes`. For a proper list it validates and materializes the iodata before
 /// path conversion, mode parsing, or opening the target.
 #[dreamvm_bif_macro::bif(module = "file", name = "write_file", arity = 3, cost = 10)]
-pub fn bif_file_write_file_3(filename: Term, bytes: Term, modes: Term) -> Result<Term, Exception> {
+pub fn bif_file_write_file_3(
+    filename: Term,
+    bytes: Term,
+    modes: Term,
+) -> Result<NativeOutcome, Exception> {
     if !is_proper_list(&modes) {
         return Err(Exception::function_clause_no_interner());
     }
     let Some(data) = flatten_iolist(&bytes) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
     let Ok(path) = extract_path(&filename) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
     let (append, exclusive) = parse_write_modes(&modes)?;
-    let file = match handles::open_whole_file_for_write(&path, append, exclusive) {
-        Ok(file) => file,
-        Err(error) => return Ok(error_posix(error)),
-    };
-    write_opened_file(file, &data)
+    trap_whole_file_write(path, Some(data), append, exclusive)
 }
 
 /// `prim_file:write_file(Filename, Bytes) -> ok | {error, Posix | badarg}`.
@@ -531,22 +583,16 @@ pub fn bif_file_write_file_3(filename: Term, bytes: Term, modes: Term) -> Result
 ///
 /// OTP reference: `prim_file:write_file/2` (open + write + close).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file", arity = 2, cost = 10)]
-pub fn bif_prim_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_write_file_2(filename: Term, bytes: Term) -> Result<NativeOutcome, Exception> {
     prim_write_file_2(filename, bytes)
 }
 
-fn prim_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
+fn prim_write_file_2(filename: Term, bytes: Term) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(&filename) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    let file = match handles::open_whole_file_for_write(&path, false, false) {
-        Ok(file) => file,
-        Err(error) => return Ok(error_posix(error)),
-    };
-    let Some(data) = flatten_iolist(&bytes) else {
-        return Ok(error_named_reason("badarg"));
-    };
-    write_opened_file(file, &data)
+    let data = flatten_iolist(&bytes);
+    trap_whole_file_write(path, data, false, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -570,35 +616,143 @@ pub fn bif_prim_file_write_file_3(
     filename: Term,
     bytes: Term,
     modes: Term,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     prim_write_file_3(filename, bytes, modes)
 }
 
-fn prim_write_file_3(filename: Term, bytes: Term, modes: Term) -> Result<Term, Exception> {
+fn prim_write_file_3(filename: Term, bytes: Term, modes: Term) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(&filename) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
 
     // Inspect mode list for `append` or `exclusive`. All other atoms are
     // inert (consistent with `build_fd_data`'s `_Ignored` arm in OTP).
     let (append_mode, exclusive_mode) = parse_write_modes(&modes)?;
-
-    let file = match handles::open_whole_file_for_write(&path, append_mode, exclusive_mode) {
-        Ok(file) => file,
-        Err(error) => return Ok(error_posix(error)),
-    };
-
-    let Some(data) = flatten_iolist(&bytes) else {
-        return Ok(error_named_reason("badarg"));
-    };
-    write_opened_file(file, &data)
+    let data = flatten_iolist(&bytes);
+    trap_whole_file_write(path, data, append_mode, exclusive_mode)
 }
 
-fn write_opened_file(mut file: std::fs::File, data: &[u8]) -> Result<Term, Exception> {
-    match file.write_all(data).map_err(|e| io_error_to_posix(&e)) {
-        Ok(()) => Ok(ok_atom()),
-        Err(p) => Ok(error_posix(p)),
+enum BlockingIo<T> {
+    Ok(T),
+    Posix(PosixError),
+    Closed,
+}
+
+enum WholeFileWrite {
+    Ok,
+    Posix(PosixError),
+    Badarg,
+    Closed,
+}
+
+fn blocking_read_file(path: &Path, token: &CancelToken) -> BlockingIo<Vec<u8>> {
+    if token.is_cancelled() {
+        return BlockingIo::Closed;
     }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return BlockingIo::Posix(io_error_to_posix(&error)),
+    };
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 64 * 1024];
+    loop {
+        if token.is_cancelled() {
+            return BlockingIo::Closed;
+        }
+        match file.read(&mut chunk) {
+            Ok(0) => return BlockingIo::Ok(bytes),
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return BlockingIo::Posix(io_error_to_posix(&error)),
+        }
+    }
+}
+
+fn blocking_list_dir(path: &Path, token: &CancelToken) -> BlockingIo<Vec<Vec<u8>>> {
+    if token.is_cancelled() {
+        return BlockingIo::Closed;
+    }
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) => return BlockingIo::Posix(io_error_to_posix(&error)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if token.is_cancelled() {
+            return BlockingIo::Closed;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return BlockingIo::Posix(io_error_to_posix(&error)),
+        };
+        names.push(os_name_bytes(&entry.file_name()));
+    }
+    BlockingIo::Ok(names)
+}
+
+#[cfg(unix)]
+fn os_name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    name.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    name.to_string_lossy().into_owned().into_bytes()
+}
+
+fn trap_whole_file_write(
+    path: std::path::PathBuf,
+    data: Option<Vec<u8>>,
+    append: bool,
+    exclusive: bool,
+) -> Result<NativeOutcome, Exception> {
+    crate::trap::trap_io_cancellable_build(
+        move |token| blocking_whole_file_write(&path, data, append, exclusive, &token),
+        |result| match result {
+            WholeFileWrite::Ok => ok_atom(),
+            WholeFileWrite::Posix(posix) => error_posix(posix),
+            WholeFileWrite::Badarg => error_named_reason("badarg"),
+            WholeFileWrite::Closed => error_named_reason("closed"),
+        },
+    )
+}
+
+fn blocking_whole_file_write(
+    path: &Path,
+    data: Option<Vec<u8>>,
+    append: bool,
+    exclusive: bool,
+    token: &CancelToken,
+) -> WholeFileWrite {
+    if token.is_cancelled() {
+        return WholeFileWrite::Closed;
+    }
+    let mut file = match handles::open_whole_file_for_write(path, append, exclusive) {
+        Ok(file) => file,
+        Err(posix) => return WholeFileWrite::Posix(posix),
+    };
+    if token.is_cancelled() {
+        return WholeFileWrite::Closed;
+    }
+    let Some(mut remaining) = data.as_deref() else {
+        return WholeFileWrite::Badarg;
+    };
+    while !remaining.is_empty() {
+        if token.is_cancelled() {
+            return WholeFileWrite::Closed;
+        }
+        match file.write(remaining) {
+            Ok(0) => {
+                let error = std::io::Error::from(ErrorKind::WriteZero);
+                return WholeFileWrite::Posix(io_error_to_posix(&error));
+            }
+            Ok(written) => remaining = &remaining[written..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return WholeFileWrite::Posix(io_error_to_posix(&error)),
+        }
+    }
+    WholeFileWrite::Ok
 }
 
 fn is_proper_list(term: &Term) -> bool {

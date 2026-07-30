@@ -59,8 +59,8 @@
 //! ## Runtime stance
 //!
 //! Selected frequent raw-handle operations (`read`, `position`, and
-//! `truncate`) and whole-file calls run synchronously. Operations that may
-//! hold a thread for a long time (`open`, handle `write`, path metadata,
+//! `truncate`) run synchronously. Operations that may hold a thread for a long
+//! time (whole-file reads and writes, `open`, handle `write`, path metadata,
 //! mutation, directory, and link calls, cwd operations, file-info writes,
 //! `read_line`, `pread`, `pwrite`, `sync`, `datasync`, `advise`, `allocate`,
 //! filename and open-handle `copy`, and `sendfile`) trap to DREAM's dirty-I/O

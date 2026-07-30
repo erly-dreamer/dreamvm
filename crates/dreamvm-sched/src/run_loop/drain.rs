@@ -6414,9 +6414,20 @@ impl Scheduler {
             };
             // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
             // `Pin<&mut dyn Future>`, which implements `Future::poll`.
-            let poll_result = fut.as_mut().poll(&mut noop_cx);
+            let (poll_result, resume_sends) =
+                dreamvm_resources::native_trap::collect_resume_sends(|| {
+                    fut.as_mut().poll(&mut noop_cx)
+                });
             #[cfg(feature = "unsafe-arena")]
             drop(arena_guard);
+            for send in resume_sends {
+                let _ = self.kernel.table.deliver_send(
+                    &send.from,
+                    &send.to,
+                    &send.message,
+                    true,
+                );
+            }
             match poll_result {
                 std::task::Poll::Pending => {
                     self.kernel.table.publish_pending_trap(&pid);
@@ -7881,16 +7892,26 @@ impl Scheduler {
         // SAFETY: the parked process remains exclusively table-owned through
         // this poll; the guard drops before lifecycle changes.
         let arena_guard = unsafe { proc.heap.install_arena() };
-        let poll_result = if let Some(fut) = proc.pending_trap.as_mut() {
-            fut.as_mut().poll(&mut noop_cx)
-        } else {
-            // No trap installed (a `TrapWaiting` park owned by the apply_fun
-            // seam): nothing to poll; take the abandon arm below, which
-            // resumes the process through the normal abandon path.
-            std::task::Poll::Pending
-        };
+        let (poll_result, resume_sends) =
+            dreamvm_resources::native_trap::collect_resume_sends(|| {
+                if let Some(fut) = proc.pending_trap.as_mut() {
+                    fut.as_mut().poll(&mut noop_cx)
+                } else {
+                    // No trap installed (a `TrapWaiting` park owned by the
+                    // apply_fun seam): nothing to poll; take the abandon arm
+                    // below, which resumes the process through the normal
+                    // abandon path.
+                    std::task::Poll::Pending
+                }
+            });
         #[cfg(feature = "unsafe-arena")]
         drop(arena_guard);
+        for send in resume_sends {
+            let _ =
+                self.kernel
+                    .table
+                    .deliver_send(&send.from, &send.to, &send.message, true);
+        }
 
         if let std::task::Poll::Ready(outcome) = poll_result {
             tracing::trace!(

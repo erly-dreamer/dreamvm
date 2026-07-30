@@ -4563,6 +4563,49 @@ fn collapse_prim_loader_file_outcome(outcome: NativeOutcome) -> NativeOutcome {
     }
 }
 
+fn shape_prim_loader_get_file_outcome(outcome: NativeOutcome, full_name: String) -> NativeOutcome {
+    fn shape(term: Term, full_name: &str) -> Term {
+        match term.view() {
+            ReprView::Tuple(fields)
+                if fields.len() == 2
+                    && matches!(
+                        fields[0].view(),
+                        ReprView::Atom(atom) if atom.atom().as_str() == "ok"
+                    ) =>
+            {
+                Term::tuple(vec![
+                    fields[0].clone(),
+                    fields[1].clone(),
+                    charlist_from_str(full_name),
+                ])
+            }
+            _ => Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
+        }
+    }
+
+    match outcome {
+        NativeOutcome::Return(term) => NativeOutcome::Return(shape(term, &full_name)),
+        NativeOutcome::Trap(future) => NativeOutcome::Trap(Box::pin(async move {
+            Ok(match future.await {
+                Ok(term) => shape(term, &full_name),
+                Err(_) => Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
+            })
+        })),
+        NativeOutcome::Except(_) => NativeOutcome::Return(Term::atom(
+            erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
+        )),
+        NativeOutcome::Yielding(_) => {
+            unreachable!("prim_file:read_file/1 does not yield CPU continuations")
+        }
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("prim_file:read_file/1 does not await a mailbox")
+        }
+        NativeOutcome::ApplyFunCall { .. } => {
+            unreachable!("prim_file:read_file/1 is not higher-order")
+        }
+    }
+}
+
 fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
@@ -4608,35 +4651,6 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
             NativeOutcome::Except(_) => Some(Term::atom(
                 erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
             )),
-        }
-    }
-
-    fn delegate_to_process_prim_file<P: SchedulingPolicy>(
-        ctx: &mut ProcessBifCtx<'_>,
-        process: &mut ProcessImpl<P>,
-        fn_name: &str,
-        args: &[Term],
-    ) -> Option<Term> {
-        let idx = ctx
-            .process_bif_table
-            .lookup("prim_file", fn_name, args.len() as u32)?;
-        match dispatch_process_bif_with_args(idx, process, ctx, args) {
-            NativeOutcome::Return(term) => Some(collapse_prim_loader_file_result(term)),
-            NativeOutcome::Yielding(_) => {
-                unreachable!("prim_file process BIFs do not yield CPU continuations")
-            }
-            NativeOutcome::Except(_) => Some(Term::atom(
-                erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
-            )),
-            NativeOutcome::Trap(_) => {
-                unreachable!("prim_file process BIFs do not trap")
-            }
-            NativeOutcome::AwaitMailbox(_) => {
-                unreachable!("prim_file process BIFs do not await")
-            }
-            NativeOutcome::ApplyFunCall { .. } => {
-                unreachable!("prim_file process BIFs are not higher-order")
-            }
         }
     }
 
@@ -4725,10 +4739,11 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
                     }
                     Some(Term::tuple(vec![atom("ok"), list]))
                 }
-                None => {
-                    drop(cp_guard);
-                    delegate_to_process_prim_file(ctx, process, "list_dir", &[args[0].clone()])
-                }
+                // Ordinary host paths are intercepted before this archive
+                // helper so their dirty-I/O trap can flow through the opcode.
+                // Reaching this arm means the archive owns the path but has no
+                // directory entry.
+                None => Some(atom("error")),
             }
         }
 
@@ -18140,7 +18155,94 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map(|i| self.process.x_regs[i].clone())
             .collect();
 
+        if func_name == "list_dir" && arity == 1 {
+            let is_embedded = term_to_path_string(&args[0]).is_some_and(|path| {
+                self.proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.code_path.as_deref())
+                    .is_some_and(|code_path| {
+                        code_path
+                            .read()
+                            .unwrap()
+                            .embedded_owns(std::path::Path::new(&path))
+                    })
+            });
+            if !is_embedded {
+                let outcome = {
+                    let ctx = self.proc_ctx.as_mut()?;
+                    let idx = ctx.process_bif_table.lookup("prim_file", "list_dir", 1)?;
+                    collapse_prim_loader_file_outcome(dispatch_process_bif_with_args(
+                        idx,
+                        self.process,
+                        ctx,
+                        &args,
+                    ))
+                };
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                return Some(match outcome {
+                    NativeOutcome::Return(value) => self.finish_intercept_value(value, is_tail),
+                    NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+                    NativeOutcome::Except(error) => Err(InterpError::Exception(error)),
+                    NativeOutcome::Yielding(_) => {
+                        unreachable!("prim_file:list_dir/1 does not yield CPU continuations")
+                    }
+                    NativeOutcome::AwaitMailbox(_) => {
+                        unreachable!("prim_file:list_dir/1 does not await a mailbox")
+                    }
+                    NativeOutcome::ApplyFunCall { .. } => {
+                        unreachable!("prim_file:list_dir/1 is not higher-order")
+                    }
+                });
+            }
+        }
+
+        let host_loader_path = |arg: &Term| {
+            term_to_path_string(arg).filter(|path| {
+                !self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.code_path.as_deref())
+                    .is_some_and(|code_path| {
+                        let code_path = code_path.read().unwrap();
+                        let path = std::path::Path::new(path);
+                        code_path.embedded_owns(path)
+                            || code_path
+                                .primary_archive_path()
+                                .is_some_and(|archive| path != archive && path.starts_with(archive))
+                    })
+            })
+        };
+
+        if func_name == "get_file"
+            && arity == 1
+            && let Some(path) = host_loader_path(&args[0])
+        {
+            let bif_ref = self.bif_table.lookup("prim_file", "read_file", 1)?;
+            let outcome = shape_prim_loader_get_file_outcome(
+                self.process.dispatch_bif(self.bif_table, bif_ref, &args),
+                path,
+            );
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(match outcome {
+                NativeOutcome::Return(value) => self.finish_intercept_value(value, is_tail),
+                NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+                NativeOutcome::Except(error) => Err(InterpError::Exception(error)),
+                NativeOutcome::Yielding(_) => {
+                    unreachable!("prim_file:read_file/1 does not yield CPU continuations")
+                }
+                NativeOutcome::AwaitMailbox(_) => {
+                    unreachable!("prim_file:read_file/1 does not await a mailbox")
+                }
+                NativeOutcome::ApplyFunCall { .. } => {
+                    unreachable!("prim_file:read_file/1 is not higher-order")
+                }
+            });
+        }
+
         let host_file_bif = match (func_name, arity) {
+            ("read_file", 1) if host_loader_path(&args[0]).is_some() => {
+                self.bif_table.lookup("erl_prim_loader", "read_file", 1)
+            }
             ("read_file_info", 1) => {
                 let is_embedded = term_to_path_string(&args[0]).is_some_and(|path| {
                     self.proc_ctx
@@ -18558,9 +18660,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     unreachable!("prim_file:list_dir/1 does not yield CPU continuations")
                 }
                 NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
-                NativeOutcome::Trap(_) => {
-                    unreachable!("prim_file:list_dir/1 does not trap")
-                }
+                NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
                 NativeOutcome::AwaitMailbox(_) => {
                     unreachable!("prim_file:list_dir/1 does not await")
                 }
@@ -36069,6 +36169,8 @@ mod tests {
     fn prim_file_list_dir_warning_reaches_logger_with_caller_metadata() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         use std::sync::Arc;
+        use std::task::{Context, Poll};
+        use std::time::{Duration, Instant};
 
         use dreamvm_process::{ProcessTable, SpawnOpts};
         use dreamvm_resources::cacerts_cache::CaCertsCache;
@@ -36107,6 +36209,8 @@ mod tests {
             Arc::new(IoAccounting::new()),
         );
         let _clear_current_vm = ClearCurrentVm;
+        let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
+        let _entered = runtime.enter();
 
         let dir = tempfile::TempDir::new().expect("temporary directory");
         let raw_name = b"bad_\xff_name".to_vec();
@@ -36142,15 +36246,35 @@ mod tests {
             .lookup("prim_file", "list_dir", 1)
             .expect("prim_file:list_dir/1 Env registration");
         assert_eq!(process_bif_table.kind(idx), Some(ProcessBifKind::Env));
-        let mut process = Process::new(caller_pid);
+        let mut process = Process::new(caller_pid.clone());
         let path = Term::binary(dir.path().as_os_str().as_bytes().to_vec());
+        dreamvm_resources::async_bif::set_current_pid(caller_pid);
         let outcome = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             dispatch_process_bif_with_args(idx, &mut process, &mut ctx, &[path])
         };
-        let NativeOutcome::Return(reply) = outcome else {
-            panic!("list_dir must return normally, got {outcome:?}");
+        dreamvm_resources::async_bif::clear_current_pid();
+        let NativeOutcome::Trap(mut trap) = outcome else {
+            panic!("scheduled list_dir must park on dirty I/O, got {outcome:?}");
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reply = loop {
+            let (poll, sends) = dreamvm_resources::native_trap::collect_resume_sends(|| {
+                trap.as_mut().poll(&mut context)
+            });
+            for send in sends {
+                assert_eq!(send.from, caller, "warning send retains the trapped caller");
+                let _ = process_table.deliver_send(&send.from, &send.to, &send.message, true);
+            }
+            match poll {
+                Poll::Ready(result) => break result.expect("list_dir trap completes"),
+                Poll::Pending if Instant::now() < deadline => std::thread::yield_now(),
+                Poll::Pending => panic!("list_dir trap did not complete"),
+            }
         };
         assert!(
             matches!(reply.view(), ReprView::Tuple(fields)
