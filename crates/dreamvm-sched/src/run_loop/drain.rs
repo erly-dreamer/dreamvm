@@ -7215,9 +7215,8 @@ impl Scheduler {
                 );
             }
             FiberCallTarget::Pid(server_pid) => {
-                self.kernel
-                    .table
-                    .monitor(&caller_pid, server_pid, mref_term.clone())?;
+                self.apply_process_monitor(caller, server_pid, mref_term.clone())
+                    .ok()?;
             }
             FiberCallTarget::RemoteName { name, node } => {
                 dreamvm_bif_erlang::process::setup_remote_name_monitor(
@@ -7244,7 +7243,11 @@ impl Scheduler {
                     .deliver_send(caller, &target, &envelope, true);
             }
             FiberCallTarget::Pid(server_pid) => {
-                self.kernel.table.send(server_pid, envelope);
+                let target = Term::pid(server_pid.clone());
+                self.kernel
+                    .table
+                    .deliver_send(caller, &target, &envelope, true)
+                    .ok()?;
             }
             FiberCallTarget::RemoteName { name, node } => {
                 let target = Term::tuple2(
@@ -7273,6 +7276,13 @@ impl Scheduler {
         notify_remote: bool,
     ) {
         let remote = !self.kernel.table.is_local_node(&server.node());
+        if !remote {
+            let _ = self.apply_process_demonitor(caller, mref.clone());
+            if flush {
+                self.kernel.table.flush_down(caller, &mref);
+            }
+            return;
+        }
         let cancelled_before_flush = remote
             && self
                 .kernel

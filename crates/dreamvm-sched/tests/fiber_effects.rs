@@ -4,8 +4,9 @@
 //! monitor cleanup, scatter/gather, and pg subscriptions. A CPU-bound sibling
 //! keeps the scheduler active while the coroutine parks and resumes.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -19,7 +20,7 @@ use dreamvm_messaging::{Delivery, KernelMask, ProcessEffectError, Request, Sig, 
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{DistMonitorTarget, DistSendTarget, ExitReason, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber as spawn_dream_fiber;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::Mfa;
 
@@ -391,6 +392,132 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     assert!(
         sched.process_table().get(&server).is_some(),
         "the server outlives the call"
+    );
+}
+
+#[test]
+fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
+    const CALLER_SCHED: usize = 0;
+    const SERVER_SCHED: usize = 1;
+    type LocalPidKey = (u32, u32);
+
+    let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let resolver_placement = Arc::clone(&placement);
+    let (primary, _sibling_mod) = build_fiber_sched();
+    let domain = primary.vm_identity_domain().clone();
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        Arc::new(move |pid: &DreamPid| {
+            let key = pid
+                .local_parts(&domain)
+                .expect("the test only places local pids");
+            *resolver_placement
+                .lock()
+                .expect("placement poisoned")
+                .get(&key)
+                .unwrap_or(&CALLER_SCHED)
+        }),
+    );
+    let mut scheds = set.into_schedulers();
+
+    let server = scheds[SERVER_SCHED]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    placement.lock().expect("placement poisoned").insert(
+        server
+            .local_parts(scheds[SERVER_SCHED].vm_identity_domain())
+            .expect("server pid is local"),
+        SERVER_SCHED,
+    );
+    let server_name = erly_symbols::Atom::known("fiber_call_server");
+    let server_name_index = scheds[SERVER_SCHED]
+        .atom_table()
+        .intern(server_name.as_str())
+        .expect("intern server name");
+    scheds[SERVER_SCHED]
+        .process_table_mut()
+        .register_name(server_name_index, server.clone())
+        .expect("register sibling-owned server");
+
+    let call_completed = Arc::new(AtomicBool::new(false));
+    let completed_from_body = Arc::clone(&call_completed);
+    let fiber = spawn_fiber(
+        &mut scheds[CALLER_SCHED],
+        FiberFuture::from_body(build("cross-scheduler-caller"), move |fib| {
+            let pong = fib
+                .call(server_name, Ping { seq: 11 }, Duration::from_secs(5))
+                .expect("registered sibling call succeeds");
+            assert_eq!(pong, Pong { seq: 11 });
+            completed_from_body.store(true, Ordering::Release);
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+    placement.lock().expect("placement poisoned").insert(
+        fiber
+            .local_parts(scheds[CALLER_SCHED].vm_identity_domain())
+            .expect("fiber pid is local"),
+        CALLER_SCHED,
+    );
+
+    let envelope = (0..20_000)
+        .find_map(|_| {
+            let _ = scheds[CALLER_SCHED].run_one();
+            let _ = scheds[SERVER_SCHED].run_one();
+            scheds[SERVER_SCHED]
+                .process_table()
+                .get(&server)
+                .and_then(|process| process.inbox.peek_all().first().cloned())
+        })
+        .expect("the fiber's call reaches the sibling server");
+
+    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
+        Delivery::Call { msg, from } => {
+            assert_eq!(msg, Ping { seq: 11 });
+            from
+        }
+        _ => panic!("the sibling server receives a $gen_call"),
+    };
+    let (target, reply) = from
+        .into_unscoped_reply_message(&Pong { seq: 11 })
+        .expect("the server can encode the reply");
+    assert_eq!(
+        target.as_pid().map(DreamPid::to_erly),
+        Some(fiber.to_erly())
+    );
+    assert!(
+        scheds[SERVER_SCHED]
+            .process_table_mut()
+            .deliver_routed(&fiber, reply),
+        "the sibling server routes its reply to the calling fiber"
+    );
+
+    for _ in 0..20_000 {
+        let _ = scheds[CALLER_SCHED].run_one();
+        let _ = scheds[SERVER_SCHED].run_one();
+        if call_completed.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    assert!(
+        call_completed.load(Ordering::Acquire),
+        "the fiber resumes with the typed sibling reply"
+    );
+
+    for _ in 0..16 {
+        let _ = scheds[CALLER_SCHED].run_one();
+        let _ = scheds[SERVER_SCHED].run_one();
+    }
+    let server_process = scheds[SERVER_SCHED]
+        .process_table()
+        .get(&server)
+        .expect("server remains alive");
+    assert!(
+        server_process
+            .rare_opt()
+            .is_none_or(|rare| rare.monitors_in.is_empty()),
+        "the completed call leaves no monitor on the sibling server"
     );
 }
 
