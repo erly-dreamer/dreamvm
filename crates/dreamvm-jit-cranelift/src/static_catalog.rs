@@ -387,6 +387,21 @@ impl StaticArtifactCatalog {
             };
             scc_group.push((function.name.clone(), function.arity));
         }
+        let native_recursion_sites = (definition.identity().role()
+            == NativeFunctionRole::FusedEntry)
+            .then(|| {
+                let retained_entries: Vec<_> = published
+                    .iter()
+                    .map(|identity| identity.entry_label())
+                    .collect();
+                crate::compiler::static_fused_native_resume_sites(
+                    module,
+                    definition.identity().entry_label(),
+                    &retained_entries,
+                    bif_table,
+                )
+            })
+            .flatten();
 
         let mut entries = Vec::with_capacity(published.len());
         for (identity, (function, arity)) in published.into_iter().zip(scc_group.iter()) {
@@ -429,6 +444,7 @@ impl StaticArtifactCatalog {
                 } else {
                     Vec::new()
                 },
+                native_recursion_sites: native_recursion_sites.clone(),
                 ext_callable: !recursive
                     && crate::compiler::static_entry_ext_callable(module, function_ir),
             });
@@ -617,6 +633,7 @@ pub(crate) struct StaticBoundEntry {
     target: Arc<PublishedNativeTarget>,
     recursive: bool,
     scc_group: Vec<(AtomIndex, u32)>,
+    native_recursion_sites: Option<Arc<[dreamvm_interp::NativeRecursionSite]>>,
     ext_callable: bool,
 }
 
@@ -648,6 +665,16 @@ impl StaticBoundEntry {
 
     pub(crate) fn scc_group(&self) -> &[(AtomIndex, u32)] {
         &self.scc_group
+    }
+
+    pub(crate) fn native_recursion_sites(
+        &self,
+    ) -> Option<Arc<[dreamvm_interp::NativeRecursionSite]>> {
+        self.native_recursion_sites.clone()
+    }
+
+    pub(crate) fn has_native_resume(&self) -> bool {
+        self.native_recursion_sites.is_some()
     }
 
     pub(crate) fn target(&self) -> Arc<PublishedNativeTarget> {
@@ -1045,6 +1072,10 @@ pub(crate) mod tests {
         assert!(
             entries.iter().all(StaticBoundEntry::recursive),
             "every published member must use recursion execution"
+        );
+        assert!(
+            entries.iter().all(|entry| !entry.has_native_resume()),
+            "a fused SCC outside typed-hot admission must not publish native resume"
         );
         let names: BTreeSet<_> = entries
             .iter()

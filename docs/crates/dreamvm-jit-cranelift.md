@@ -484,8 +484,14 @@ ordinary entries install through the existing per-MFA dispatch slot. Epoch
 reset retires complete ordinary, recursive, and fused publications on reload,
 delete, and purge. Admission that observes an epoch transition while binding a
 graph discards it and retries under the new epoch before retained text can be
-selected. A BIF mismatch, rejected entry, unsupported role, staged candidate,
-old generation, or absent artifact does not run retained text. Exact-artifact
+selected. Typed-hot fused binding also recomputes the exact native continuation
+sites from that raw module and the live BIF inventory through canonical SCC and
+typed-hot admission. Each retained wrapper remains the public entry and resume
+handle: it writes its fixed initial member only when the frame has no preseeded
+entry label, then calls the private fused body through its bound local context.
+Groups outside typed-hot admission receive no resume publication. A BIF
+mismatch, rejected entry, unsupported role, staged candidate, old generation,
+or absent artifact does not run retained text. Exact-artifact
 incompatibilities are typed bytecode fallback; an absent artifact leaves the
 ordinary JIT policy unchanged. Separate generated release probes execute the
 committed `trace_events` ordinary entry and `rec_mutual` fused entry and compare
@@ -594,10 +600,20 @@ reductions as the complete all-bytecode path. The equivalent retained `rev/2`
 path preserves that exact accounting while also reproducing the complete
 bytecode `badarith` exception and stack data.
 
+Typed-hot retained fused recursion has a stronger scheduler-scale contract.
+Focused `rec_mutual:mf/1` and sibling `mg/1` executions park process-owned
+native continuation state, re-enter through the retained wrapper over multiple
+4,000-reduction slots, and match complete typed-bytecode results and reduction
+totals. Re-parking moves the state without cloning its continuation-site
+metadata; the static catalog is consulted through a non-cloning predicate on
+each resume, while only the initial yield attaches one shared site table.
+Epoch reset rejects a stale parked state before native entry or charging.
+
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
 estimate. The bounded `mf/1` and `ta/1` completion paths above are exact. Deeper
 burst and yield paths are preemptible and fair, but their accounting is not yet
-as exact as the acyclic and self-tail paths. Do not claim general
+as exact as the acyclic and self-tail paths outside the typed-hot retained
+resume shape. Do not claim general
 instruction-exact recursion accounting until the implementation and
 differential tests provide it.
 
@@ -617,10 +633,10 @@ The crate exposes three groups of maintainer-facing API:
 The exported activation counters and external-target views exist to prove that
 tests reached the intended native lowering. They are diagnostics, not an
 application telemetry contract. The doc-hidden
-`static_entry_native_attempts` and `static_entry_native_completions` counters
-distinguish retained-pointer invocation from completion without native deopt,
-so generated-executable tests cannot mistake successful bytecode replay for
-static execution.
+`static_entry_native_attempts`, `static_entry_native_completions`, and
+`static_entry_native_resumes` counters distinguish retained-pointer invocation,
+completion without native deopt, and continuation re-entry, so generated and
+focused tests cannot mistake successful bytecode replay for static execution.
 
 ## Current boundaries
 
@@ -633,7 +649,8 @@ Fallback is expected rather than exceptional. Important limits include:
 - no default native support for timed receive;
 - opportunistic cross-module native calls, with no nested external lowering
   inside an inlined local callee;
-- approximate reduction charging for recursive SCC bursts;
+- approximate reduction charging for recursive SCC bursts outside the
+  typed-hot retained resume shape;
 - per-thread warmup and caches, so one scheduler cannot reuse another
   scheduler's generated code;
 - machine-code lifetime tied to the hook and its Cranelift module rather than

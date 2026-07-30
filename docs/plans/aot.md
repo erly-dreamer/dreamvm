@@ -33,17 +33,22 @@ descent. The retained recursive and fused deopt backstop retires complete
 publication groups until epoch reset. The remaining runtime-semantic
 certification is still open. A generated release now proves a retained
 self-tail loop crosses a scheduler slot with the same exact reduction charge as
-typed bytecode fallback. It also decodes a retained literal ETF, a retained
-bit-syntax command material, and a retained select-case vector, plus a retained
-operand vector with dense literal references, then executes the matching
-ordinary entries natively against pinned C BEAM. A retained map-association
-entry also accepts and returns heap-owned maps across the native boundary while
-preserving pinned C BEAM behavior. Dynamic float-register entries remain
-rejected from static retention, with a generated release preserving their typed
-bytecode behavior against pinned C BEAM. A generated release also keeps an
-unsupported exception and stacktrace module out of the static catalog while
-typed bytecode preserves its verbatim re-raise behavior. AOT remains
-unavailable to users until the product-decision gate is complete.
+typed bytecode fallback. Typed-hot retained fused recursion now parks its
+native continuation and resumes through the exact retained wrapper instead of
+reconstructing interpreter frames at every scheduler slot. Focused `mf/1` and
+`mg/1` coverage proves exact results and reductions across multiple slots,
+native re-entry, and stale-epoch rejection. A generated release also decodes a
+retained literal ETF, a retained bit-syntax command material, and a retained
+select-case vector, plus a retained operand vector with dense literal
+references, then executes the matching ordinary entries natively against
+pinned C BEAM. A retained map-association entry also accepts and returns
+heap-owned maps across the native boundary while preserving pinned C BEAM
+behavior. Dynamic float-register entries remain rejected from static
+retention, with a generated release preserving their typed bytecode behavior
+against pinned C BEAM. A generated release also keeps an unsupported exception
+and stacktrace module out of the static catalog while typed bytecode preserves
+its verbatim re-raise behavior. AOT remains unavailable to users until the
+product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -145,6 +150,12 @@ unavailable to users until the product-decision gate is complete.
 > The retained `callext_bif_loop:run/2` self-tail loop also crosses a scheduler
 > slot in the generated release, preserves the pinned result, and charges the
 > exact same reductions as typed bytecode for a raw-source-mismatched generation.
+> Typed-hot retained `rec_mutual:mf/1` and `mg/1` fused entries preserve their
+> exact continuation member across scheduler slots, re-enter the retained
+> wrapper natively, and match typed bytecode results and reductions. Static
+> binding derives continuation sites from the exact raw module and live BIF
+> inventory through the same canonical admission used for dynamic compilation;
+> fused groups outside that admission publish no native resume.
 > A generated release records `float_arith:fadd_args/2` as rejected, observes
 > no retained execution, and preserves real `fconv` plus `fadd` behavior
 > through typed bytecode against pinned C BEAM.
@@ -236,6 +247,12 @@ unavailable to users until the product-decision gate is complete.
   field, inserts the requested field, and returns the heap-owned map to bytecode
   with the pinned C BEAM result. A real `trace_events:call_add/2` artifact
   certifies nonrecursive multi-definition roots remain typed fallback.
+  Typed-hot retained fused entries use their linked wrapper and context as the
+  resume handle. Binding recomputes the exact continuation-site table from the
+  current raw module and BIF inventory, and publishes it only when canonical
+  fused and typed-hot admission both agree. Focused `mf/1` and `mg/1` runs cross
+  multiple scheduler slots with exact typed-bytecode results and reductions,
+  while a non-typed-hot fused group publishes no resume metadata.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
   recursive, and fused retained entries. Focused runtime coverage proves
@@ -297,7 +314,13 @@ unavailable to users until the product-decision gate is complete.
   artifact identity, and named collision rejection.
 - [ ] Measure build time, object and executable size, boot-to-ready, faults,
   RSS, instruction counts, and representative workloads before widening
-  targets or combining AOT with BootImage/application packaging.
+  targets or combining AOT with BootImage/application packaging. The focused
+  generated `rec_mutual:mf/1 40` comparison exposed retained full-unwind work:
+  `39,243,881,539` boot-subtracted instructions versus `15,716,764,204` for the
+  matched fallback control (`2.496944x`). After retained typed resume, the same
+  seven-run boundary records `14,690,486,963` versus `15,726,835,230`
+  (`0.934103x`), with workload relative standard deviations of `0.00%` and
+  `0.08%`. This closes that symptom but not the broader measurement gate.
 - [ ] Decide whether the evidence justifies a supported public AOT workflow;
   until then keep all user-facing capability claims absent.
 
@@ -319,7 +342,12 @@ entry with decoded materials through the existing dispatch ownership.
 Recursive SCC and fused-wrapper entries now bind the complete local-context
 closure in one generation-owned group before publication. A generated release
 executes a retained fused wrapper and body with exact linked material identity
-and the pinned C BEAM result. Process call tracing keeps otherwise retained
+and the pinned C BEAM result. Typed-hot fused groups additionally derive their
+exact continuation sites while binding that graph. Their entry wrappers keep a
+preseeded resume member instead of replacing it with the wrapper's fixed
+initial member, so parked retained recursion resumes in native code without
+widening the static descriptor ABI or exporting the private fused body.
+Process call tracing keeps otherwise retained
 ordinary and recursive entries on typed bytecode fallback in generated
 releases. Generated releases prove specialization-miss replay for an ordinary
 retained entry and for a recursive group after native mutual-call descent.

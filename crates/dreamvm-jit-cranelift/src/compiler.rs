@@ -594,6 +594,13 @@ pub fn static_bif_callext_lowerings() -> u64 {
 static STATIC_ENTRY_NATIVE_COMPLETIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Count of retained static recursion continuations re-entered natively.
+///
+/// A nonzero delta proves a parked retained SCC resumed through its linked
+/// wrapper instead of materializing its continuation into interpreter frames.
+static STATIC_ENTRY_NATIVE_RESUMES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Return how many retained static entries have been invoked in this process.
 #[doc(hidden)]
 pub fn static_entry_native_attempts() -> u64 {
@@ -604,6 +611,12 @@ pub fn static_entry_native_attempts() -> u64 {
 #[doc(hidden)]
 pub fn static_entry_native_completions() -> u64 {
     STATIC_ENTRY_NATIVE_COMPLETIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Return how many retained static recursion continuations resumed natively.
+#[doc(hidden)]
+pub fn static_entry_native_resumes() -> u64 {
+    STATIC_ENTRY_NATIVE_RESUMES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static STATIC_ENTRY_NATIVE_ATTEMPTS: std::sync::atomic::AtomicU64 =
@@ -5822,6 +5835,18 @@ fn lower_entry_label_wrapper(
 
     let frame_ptr = builder.block_params(entry_block)[0];
     let ctx_ptr = builder.block_params(entry_block)[1];
+    let select_entry = builder.create_block();
+    let call_body = builder.create_block();
+    let current = builder
+        .ins()
+        .load(I64, MemFlagsData::trusted(), frame_ptr, ENTRY_LABEL_OFFSET);
+    let initial_entry = builder.ins().icmp_imm(IntCC::Equal, current, 0);
+    builder
+        .ins()
+        .brif(initial_entry, select_entry, &[], call_body, &[]);
+
+    builder.switch_to_block(select_entry);
+    builder.seal_block(select_entry);
     let selected = builder.ins().iconst(I64, i64::from(entry_label));
     builder.ins().store(
         MemFlagsData::trusted(),
@@ -5829,6 +5854,10 @@ fn lower_entry_label_wrapper(
         frame_ptr,
         ENTRY_LABEL_OFFSET,
     );
+    builder.ins().jump(call_body, &[]);
+
+    builder.switch_to_block(call_body);
+    builder.seal_block(call_body);
     let body_ctx = load_local_context(&mut builder, ctx_ptr, 0);
     let fref = jit_module.declare_func_in_func(body_id, builder.func);
     let call = builder.ins().call(fref, &[frame_ptr, body_ctx]);
@@ -7289,6 +7318,69 @@ fn fused_non_tail_shared_body_inputs(
     }
 
     (instrs, source_ips, y_depth)
+}
+
+#[cfg(feature = "unsafe-jit")]
+pub(crate) fn static_fused_native_resume_sites(
+    module: &DreamModule,
+    root_entry: u32,
+    retained_entries: &[u32],
+    bif_table: &BifTable,
+) -> Option<Arc<[NativeRecursionSite]>> {
+    let root = module
+        .functions
+        .iter()
+        .find(|function| function.entry.0 == root_entry)?;
+    let mut members = recursion_scc(module, root, bif_table)?;
+    members.sort_by_key(|member| member.func_ir.entry.0);
+
+    let mut expected = retained_entries.to_vec();
+    expected.sort_unstable();
+    expected.dedup();
+    let actual: Vec<_> = members
+        .iter()
+        .map(|member| member.func_ir.entry.0)
+        .collect();
+    if members.len() <= 1
+        || actual != expected
+        || !fused_non_tail_scc_admitted(module, &members)
+        || !fused_non_tail_typed_hot_admitted(module, &members, bif_table)
+    {
+        return None;
+    }
+
+    let member_labels: HashSet<_> = actual.into_iter().collect();
+    let (instructions, source_ips, y_depth) = fused_non_tail_shared_body_inputs(module, &members);
+    let sites = instructions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, instruction)| {
+            let Instruction::Call { label, .. } = instruction else {
+                return None;
+            };
+            member_labels.contains(&label.0).then(|| {
+                let resume_ip = source_ips
+                    .get(index + 1)
+                    .copied()
+                    .unwrap_or_else(|| source_ips[index] + 1);
+                let y_len = y_depth
+                    .get(index + 1)
+                    .copied()
+                    .unwrap_or_else(|| y_depth.get(index).copied().unwrap_or(0));
+                NativeRecursionSite {
+                    id: 0,
+                    resume_ip,
+                    y_len,
+                }
+            })
+        })
+        .enumerate()
+        .map(|(index, mut site)| {
+            site.id = index + 1;
+            site
+        })
+        .collect::<Vec<_>>();
+    (!sites.is_empty()).then(|| Arc::from(sites))
 }
 
 fn compile_fused_tail_scc(
@@ -16022,13 +16114,18 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             }
         }
         let static_code = self.static_entries.borrow().get(&key).map(|entry| {
+            let code = NativeCodeHandle {
+                code_ptr: entry.code_ptr(),
+                code_ctx: entry.code_ctx(),
+            };
             (
-                NativeCodeHandle {
-                    code_ptr: entry.code_ptr(),
-                    code_ctx: entry.code_ctx(),
-                },
+                code,
                 entry.recursive(),
                 entry.scc_group().to_vec(),
+                allow_native_yield
+                    .then(|| entry.native_recursion_sites())
+                    .flatten()
+                    .map(|sites| (code, sites)),
             )
         });
         let runs_static_code = static_code.is_some();
@@ -16039,8 +16136,16 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             has_ext_calls,
             native_resume_code,
             mut native_recursion_sites,
-        ) = if let Some((code, recursive, scc_group)) = static_code {
-            (code, recursive, scc_group, false, None, None)
+        ) = if let Some((code, recursive, scc_group, native_resume)) = static_code {
+            let (native_resume_code, native_recursion_sites) = native_resume.unzip();
+            (
+                code,
+                recursive,
+                scc_group,
+                false,
+                native_resume_code,
+                native_recursion_sites,
+            )
         } else {
             let mut cache = self.cache.borrow_mut();
             match cache.lookup(&key) {
@@ -16598,7 +16703,21 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
     ) -> LeafJitOutcome {
         self.sync_epoch(code_load_epoch);
         let key = cache_key(module, &state.function, state.arity);
-        let (code, scc_group) = {
+        let static_code = self.static_entries.borrow().get(&key).and_then(|entry| {
+            entry.has_native_resume().then(|| {
+                (
+                    NativeCodeHandle {
+                        code_ptr: entry.code_ptr(),
+                        code_ctx: entry.code_ctx(),
+                    },
+                    entry.scc_group().to_vec(),
+                )
+            })
+        });
+        let runs_static_code = static_code.is_some();
+        let (code, scc_group) = if let Some(static_code) = static_code {
+            static_code
+        } else {
             let cache = self.cache.borrow();
             let JitCacheLookup::Compiled(c) = cache.lookup(&key) else {
                 return LeafJitOutcome::NotCompiled;
@@ -16640,6 +16759,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 jit_recursion_burst()
             };
             let mut burst_fcalls = burst.saturating_sub(1);
+            if runs_static_code {
+                STATIC_ENTRY_NATIVE_RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let outcome = execute_jit_in_epoch(
                 code,
                 resume_ref.function.clone(),
@@ -16663,14 +16785,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             total_consumed = total_consumed.saturating_add(consumed);
 
             if LAST_RUN_BAILED.with(|b| b.get()) {
-                let mut cache = self.cache.borrow_mut();
-                demote_recursion_set(
-                    &mut cache,
-                    module,
-                    &resume_ref.function,
-                    resume_ref.arity,
-                    &scc_group,
-                );
+                self.demote_entry_set(module, &resume_ref.function, resume_ref.arity, &scc_group);
                 *fcalls = initial_fcalls.saturating_sub(total_consumed);
                 return LeafJitOutcome::NotCompiled;
             }
@@ -16687,9 +16802,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     *c >= JIT_DEOPT_DEMOTE_THRESHOLD
                 };
                 if demote {
-                    let mut cache = self.cache.borrow_mut();
-                    demote_recursion_set(
-                        &mut cache,
+                    self.demote_entry_set(
                         module,
                         &resume_ref.function,
                         resume_ref.arity,
@@ -16728,6 +16841,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 
             // Non-yield outcome (OK, DEOPT, UNWOUND, etc.): report consumption.
             *fcalls = initial_fcalls.saturating_sub(total_consumed);
+            if runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
+                STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return outcome;
         }
     }
@@ -21675,8 +21791,8 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
-    fn assert_retained_recursive_budget_unwind(function_name: &str, args: &[Term]) {
-        const SLOT_BUDGET: i32 = 7;
+    fn assert_retained_recursive_native_resume(function_name: &str, args: &[Term]) {
+        const SLOT_BUDGET: i32 = 4_000;
 
         let bif_table = Arc::new(BifTable::new());
         let arity = args.len() as u32;
@@ -21701,6 +21817,15 @@ mod tests {
             "{function_name}/{arity} must publish its complete retained SCC"
         );
         assert!(hook.cache.borrow().compiled.is_empty());
+        let key = cache_key(fixture.module.as_ref(), &fixture.function, fixture.arity);
+        assert!(
+            hook.static_entries
+                .borrow()
+                .get(&key)
+                .and_then(StaticBoundEntry::native_recursion_sites)
+                .is_some_and(|sites| !sites.is_empty()),
+            "{function_name}/{arity} must derive its exact retained continuation sites"
+        );
 
         let node = "nonode@nohost"
             .parse::<erly_symbols::Atom>()
@@ -21709,7 +21834,10 @@ mod tests {
         let mut retained_process = dreamvm_interp::Process::new(pid.clone());
         retained_process.set_args(args);
         retained_process.fcalls = SLOT_BUDGET;
-        let outcome = dreamvm_interp::LeafJitHook::try_call(
+        let resumes_before = static_entry_native_resumes();
+        let completions_before = static_entry_native_completions();
+        let before = retained_process.fcalls;
+        let initial = dreamvm_interp::LeafJitHook::try_call(
             &hook,
             fixture.module.as_ref(),
             &fixture.function,
@@ -21722,35 +21850,49 @@ mod tests {
             &epoch,
             None,
         );
-        let LeafJitOutcome::Unwound { frames } = outcome else {
+        let mut retained_reductions = before - retained_process.fcalls;
+        let LeafJitOutcome::NativeRecursionYield {
+            state: mut retained_state,
+            sites: Some(retained_sites),
+        } = initial
+        else {
             panic!(
-                "retained {function_name}/{arity} must preserve bytecode \
-                 continuations at its scheduler budget"
+                "retained {function_name}/{arity} must park typed native state \
+                 at its scheduler budget"
             );
         };
-        assert!(
-            !frames.is_empty(),
-            "the retained budget unwind must preserve live recursive activations"
-        );
-        let retained_prefix_reductions = SLOT_BUDGET - retained_process.fcalls;
-        assert!(
-            retained_prefix_reductions >= SLOT_BUDGET,
-            "the retained prefix must exhaust the scheduler budget"
-        );
-        reconstruct_retained_unwind(&mut retained_process, frames);
-        let mut retained_boundary_yields = 0;
-        if retained_process.fcalls <= 0 {
-            retained_boundary_yields = 1;
+        assert!(!retained_sites.is_empty());
+        let stale_state = retained_state.clone();
+        let stale_regs = retained_process.x_regs.clone();
+        let mut retained_yields = 1_usize;
+        let retained_result = loop {
             retained_process.fcalls = SLOT_BUDGET;
-        }
-        let (retained_outcome, retained_reductions, retained_resumed_yields) = run_bytecode_slots(
-            &mut retained_process,
-            fixture.module.as_ref(),
-            &bif_table,
-            SLOT_BUDGET,
-            retained_prefix_reductions,
-        );
-        let retained_yields = retained_boundary_yields + retained_resumed_yields;
+            let before = retained_process.fcalls;
+            let outcome = dreamvm_interp::LeafJitHook::resume_native_recursion(
+                &hook,
+                fixture.module.as_ref(),
+                &retained_state,
+                &mut retained_process.x_regs,
+                &bif_table,
+                &mut retained_process.fcalls,
+                true,
+                &epoch,
+                None,
+            );
+            retained_reductions += before - retained_process.fcalls;
+            match outcome {
+                LeafJitOutcome::NativeRecursionYield { state, sites: None } => {
+                    retained_state = state;
+                    retained_yields += 1;
+                }
+                LeafJitOutcome::Ran(Ok(result)) => break result,
+                _ => panic!("retained {function_name}/{arity} native resume failed"),
+            }
+            assert!(
+                retained_yields < 100_000,
+                "retained native recursion did not converge"
+            );
+        };
 
         let mut bytecode_process = dreamvm_interp::Process::new(pid);
         bytecode_process.set_args(args);
@@ -21767,37 +21909,72 @@ mod tests {
             0,
         );
 
-        assert_retained_outcome_matches(
-            retained_outcome,
-            &bytecode_outcome,
-            &format!(
-                "retained {function_name}/{arity} budget unwind must preserve \
-                 the typed bytecode result"
+        assert_eq!(
+            retained_result,
+            bytecode_outcome.expect("typed bytecode recursion completes"),
+            "retained {function_name}/{arity} native resume result"
+        );
+        assert_eq!(
+            retained_reductions, bytecode_reductions,
+            "retained {function_name}/{arity} native resumes must preserve exact reductions: \
+             retained_yields={retained_yields}, bytecode_yields={bytecode_yields}"
+        );
+        assert!(
+            retained_yields > 2 && bytecode_yields > 2,
+            "both executions must cross multiple scheduler slots: \
+             retained={retained_yields}, bytecode={bytecode_yields}"
+        );
+        assert!(
+            static_entry_native_resumes() >= resumes_before + retained_yields as u64,
+            "every retained continuation slot must re-enter native code"
+        );
+        assert!(
+            static_entry_native_completions() > completions_before,
+            "the final retained resume must complete natively"
+        );
+        assert!(
+            hook.cache.borrow().compiled.is_empty(),
+            "static resume must not populate the dynamic JIT cache"
+        );
+
+        epoch.bump();
+        let mut stale_regs = stale_regs;
+        let mut stale_fcalls = SLOT_BUDGET;
+        let stale_resumes_before = static_entry_native_resumes();
+        assert!(matches!(
+            dreamvm_interp::LeafJitHook::resume_native_recursion(
+                &hook,
+                fixture.module.as_ref(),
+                &stale_state,
+                &mut stale_regs,
+                &bif_table,
+                &mut stale_fcalls,
+                true,
+                &epoch,
+                None,
             ),
+            LeafJitOutcome::NotCompiled
+        ));
+        assert_eq!(
+            stale_fcalls, SLOT_BUDGET,
+            "an epoch transition must reject stale native state before charging it"
+        );
+        assert_eq!(
+            static_entry_native_resumes(),
+            stale_resumes_before,
+            "an epoch transition must not enter stale retained text"
         );
         assert!(
-            retained_reductions.abs_diff(bytecode_reductions) <= 1,
-            "retained {function_name}/{arity} must stay within the documented \
-             fused-unwind boundary approximation: retained={retained_reductions}, \
-             bytecode={bytecode_reductions}"
-        );
-        assert!(
-            retained_yields.abs_diff(bytecode_yields) <= 1,
-            "retained {function_name}/{arity} must stay within one scheduler \
-             boundary: retained={retained_yields}, bytecode={bytecode_yields}"
-        );
-        assert!(
-            retained_yields > 0 && bytecode_yields > 0,
-            "both executions must cross at least one scheduler slot"
+            hook.static_entries.borrow().is_empty(),
+            "an epoch transition retires the retained resume publication"
         );
     }
 
     #[cfg(feature = "unsafe-jit")]
     #[test]
-    fn retained_recursive_budget_unwind_preserves_scheduler_contract() {
-        assert_retained_recursive_budget_unwind("ta", &[Term::int(24)]);
-        let held = Term::tuple(vec![Term::int(11), Term::int(31)]);
-        assert_retained_recursive_budget_unwind("hev", &[Term::int(24), held]);
+    fn retained_self_and_mutual_recursion_resume_natively_across_slots() {
+        assert_retained_recursive_native_resume("mf", &[Term::int(18)]);
+        assert_retained_recursive_native_resume("mg", &[Term::int(18)]);
     }
 
     #[cfg(feature = "unsafe-jit")]
