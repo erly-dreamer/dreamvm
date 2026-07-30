@@ -1,6 +1,6 @@
 //! Unit tests for tuples, lists (proper/improper/nested), and maps.
 
-use erly_erl_term::{ParseErrorKind, Term, parse_term};
+use erly_erl_term::{ParseErrorKind, Term, parse_term, print_term};
 use erly_symbols::Atom;
 
 fn atom(s: &str) -> Term {
@@ -246,5 +246,74 @@ fn list_of_tuples() {
             ],
             tail: Box::new(Term::Nil),
         })
+    );
+}
+
+#[test]
+fn deeply_nested_compounds_print_on_a_small_stack() {
+    fn nested_tuple(mut term: Term, depth: usize) -> Term {
+        for _ in 0..depth {
+            term = Term::Tuple(vec![term]);
+        }
+        term
+    }
+
+    fn nested_list(mut term: Term, depth: usize) -> Term {
+        for _ in 0..depth {
+            term = Term::List {
+                elements: vec![term],
+                tail: Box::new(Term::Nil),
+            };
+        }
+        term
+    }
+
+    fn nested_map(mut term: Term, depth: usize) -> Term {
+        for _ in 0..depth {
+            term = Term::Map(vec![(atom("key"), term)]);
+        }
+        term
+    }
+
+    let tuple = nested_tuple(atom("ok"), 20_000);
+    let list = nested_list(atom("ok"), 10_000);
+    let map = nested_map(atom("ok"), 5_000);
+
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            assert_eq!(
+                print_term(&tuple),
+                format!("{}ok{}", "{".repeat(20_000), "}".repeat(20_000))
+            );
+            assert_eq!(
+                print_term(&list),
+                format!("{}ok{}", "[".repeat(10_000), "]".repeat(10_000))
+            );
+            assert_eq!(
+                print_term(&map),
+                format!("{}ok{}", "#{key=>".repeat(5_000), "}".repeat(5_000))
+            );
+        })
+        .expect("spawn small-stack source printer")
+        .join()
+        .expect("small-stack source printer completes");
+}
+
+#[test]
+fn native_record_fields_keep_their_source_shape() {
+    let record = Term::native_record(erly_etf::NativeRecord {
+        module: "m".parse().unwrap(),
+        name: "r".parse().unwrap(),
+        is_exported: false,
+        fields: vec![
+            ("x".parse().unwrap(), int(1)),
+            ("y".parse().unwrap(), Term::Tuple(vec![atom("ok")])),
+        ],
+    });
+
+    assert_eq!(
+        print_term(&record),
+        "records:create(m, r, [{x, 1}, {y, {ok}}], #{is_exported => false})"
     );
 }

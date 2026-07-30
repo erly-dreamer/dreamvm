@@ -426,7 +426,8 @@ boundary.
   number, and binary-segment conversion; adjacent strings allocate
   a merge buffer only when concatenation is required. Numeric
   printing writes directly into the result buffer without per-value
-  temporary strings.
+  temporary strings. Compound printing uses an explicit heap worklist,
+  so native stack use does not grow with term depth.
 - Benchmarks: deferred at v0.1. The crate is not in any
   hot loop; callers parse one source file per artefact per
   analysis pass. If a future incremental analyzer or LSP-

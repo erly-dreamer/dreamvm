@@ -43,62 +43,109 @@ pub fn print_terms(terms: &[Term]) -> String {
 // Internal writer
 // ---------------------------------------------------------------------------
 
-fn write_term(term: &Term, out: &mut String) {
-    match term {
-        Term::Atom(a) => write_atom(a.as_str(), out),
-        Term::SmallInteger(v) => {
-            let _ = write!(out, "{v}");
-        }
-        Term::Integer(v) => {
-            let _ = write!(out, "{v}");
-        }
-        Term::BigInt(b) => write_bigint(b, out),
-        Term::Float(f) => write_float(f.value(), out),
-        Term::Nil => out.push_str("[]"),
-        Term::List { elements, tail } => write_list(elements, tail.as_ref(), out),
-        Term::Tuple(elems) => write_tuple(elems, out),
-        Term::Binary(bytes) => write_binary(bytes, out),
-        Term::BitBinary(bb) => write_bitbinary(bb, out),
-        Term::Map(pairs) => write_map(pairs, out),
-        Term::NativeRecord(record) => write_native_record(record, out),
-        // Runtime-only variants should not be produced by this crate's parser,
-        // but the pretty-printer is also used for round-trip property tests
-        // which may construct terms with these variants. Use a placeholder.
-        Term::Export(e) => {
-            out.push_str("fun ");
-            write_atom(e.module.as_str(), out);
-            out.push(':');
-            write_atom(e.function.as_str(), out);
-            out.push('/');
-            let _ = write!(out, "{}", e.arity);
-        }
-        // The following variants are not produced by the parser; emit a
-        // best-effort representation so the printer doesn't panic.
-        Term::Pid(_) | Term::Port(_) | Term::Reference(_) | Term::NewFun(_) => {
-            out.push_str("'<unsupported>'");
-        }
-    }
+enum PrintFrame<'a> {
+    Term(&'a Term),
+    Atom(&'a str),
+    Text(&'static str),
 }
 
-fn write_native_record(record: &erly_etf::NativeRecord, out: &mut String) {
-    out.push_str("records:create(");
-    write_atom(record.module.as_str(), out);
-    out.push_str(", ");
-    write_atom(record.name.as_str(), out);
-    out.push_str(", [");
-    for (i, (field_name, value)) in record.fields.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
+fn write_term(term: &Term, out: &mut String) {
+    let mut frames = vec![PrintFrame::Term(term)];
+    while let Some(frame) = frames.pop() {
+        match frame {
+            PrintFrame::Atom(name) => write_atom(name, out),
+            PrintFrame::Text(text) => out.push_str(text),
+            PrintFrame::Term(Term::Atom(atom)) => write_atom(atom.as_str(), out),
+            PrintFrame::Term(Term::SmallInteger(value)) => {
+                let _ = write!(out, "{value}");
+            }
+            PrintFrame::Term(Term::Integer(value)) => {
+                let _ = write!(out, "{value}");
+            }
+            PrintFrame::Term(Term::BigInt(bigint)) => write_bigint(bigint, out),
+            PrintFrame::Term(Term::Float(float)) => write_float(float.value(), out),
+            PrintFrame::Term(Term::Nil) => out.push_str("[]"),
+            PrintFrame::Term(Term::List { elements, tail }) => {
+                if write_printable_charlist(elements, tail, out) {
+                    continue;
+                }
+                out.push('[');
+                frames.push(PrintFrame::Text("]"));
+                if !matches!(tail.as_ref(), Term::Nil) {
+                    frames.push(PrintFrame::Term(tail));
+                    frames.push(PrintFrame::Text("|"));
+                }
+                for (index, element) in elements.iter().enumerate().rev() {
+                    frames.push(PrintFrame::Term(element));
+                    if index > 0 {
+                        frames.push(PrintFrame::Text(","));
+                    }
+                }
+            }
+            PrintFrame::Term(Term::Tuple(elements)) => {
+                out.push('{');
+                frames.push(PrintFrame::Text("}"));
+                for (index, element) in elements.iter().enumerate().rev() {
+                    frames.push(PrintFrame::Term(element));
+                    if index > 0 {
+                        frames.push(PrintFrame::Text(","));
+                    }
+                }
+            }
+            PrintFrame::Term(Term::Binary(bytes)) => write_binary(bytes, out),
+            PrintFrame::Term(Term::BitBinary(bitbinary)) => {
+                write_bitbinary(bitbinary, out);
+            }
+            PrintFrame::Term(Term::Map(pairs)) => {
+                out.push_str("#{");
+                frames.push(PrintFrame::Text("}"));
+                for (index, (key, value)) in pairs.iter().enumerate().rev() {
+                    frames.push(PrintFrame::Term(value));
+                    frames.push(PrintFrame::Text("=>"));
+                    frames.push(PrintFrame::Term(key));
+                    if index > 0 {
+                        frames.push(PrintFrame::Text(","));
+                    }
+                }
+            }
+            PrintFrame::Term(Term::NativeRecord(record)) => {
+                out.push_str("records:create(");
+                write_atom(record.module.as_str(), out);
+                out.push_str(", ");
+                write_atom(record.name.as_str(), out);
+                out.push_str(", [");
+                frames.push(PrintFrame::Text(if record.is_exported {
+                    "], #{is_exported => true})"
+                } else {
+                    "], #{is_exported => false})"
+                }));
+                for (index, (name, value)) in record.fields.iter().enumerate().rev() {
+                    frames.push(PrintFrame::Text("}"));
+                    frames.push(PrintFrame::Term(value));
+                    frames.push(PrintFrame::Text(", "));
+                    frames.push(PrintFrame::Atom(name.as_str()));
+                    frames.push(PrintFrame::Text("{"));
+                    if index > 0 {
+                        frames.push(PrintFrame::Text(", "));
+                    }
+                }
+            }
+            // Runtime-only variants should not be produced by this parser.
+            PrintFrame::Term(Term::Export(export)) => {
+                out.push_str("fun ");
+                write_atom(export.module.as_str(), out);
+                out.push(':');
+                write_atom(export.function.as_str(), out);
+                out.push('/');
+                let _ = write!(out, "{}", export.arity);
+            }
+            PrintFrame::Term(
+                Term::Pid(_) | Term::Port(_) | Term::Reference(_) | Term::NewFun(_),
+            ) => {
+                out.push_str("'<unsupported>'");
+            }
         }
-        out.push('{');
-        write_atom(field_name.as_str(), out);
-        out.push_str(", ");
-        write_term(value, out);
-        out.push('}');
     }
-    out.push_str("], #{is_exported => ");
-    out.push_str(if record.is_exported { "true" } else { "false" });
-    out.push_str("})");
 }
 
 /// Append an atom name to `out` in source-level Erlang form.
@@ -165,7 +212,7 @@ fn write_float(f: f64, out: &mut String) {
     let _ = write!(out, "{f:.17e}");
 }
 
-fn write_list(elements: &[Term], tail: &Term, out: &mut String) {
+fn write_printable_charlist(elements: &[Term], tail: &Term, out: &mut String) -> bool {
     // Charlist heuristic: proper list where every element is a SmallInteger
     // in the printable ASCII range (32..=126, plus \t and \n, excluding " and \)
     // -> emit as a double-quoted string for readability and round-trip.
@@ -194,33 +241,10 @@ fn write_list(elements: &[Term], tail: &Term, out: &mut String) {
                 }
             }
             out.push('"');
-            return;
+            return true;
         }
     }
-
-    out.push('[');
-    for (i, e) in elements.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_term(e, out);
-    }
-    if !matches!(tail, Term::Nil) {
-        out.push('|');
-        write_term(tail, out);
-    }
-    out.push(']');
-}
-
-fn write_tuple(elems: &[Term], out: &mut String) {
-    out.push('{');
-    for (i, e) in elems.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_term(e, out);
-    }
-    out.push('}');
+    false
 }
 
 fn write_binary(bytes: &[u8], out: &mut String) {
@@ -259,17 +283,4 @@ fn write_bitbinary(bb: &erly_etf::BitBinary, out: &mut String) {
         }
     }
     out.push_str(">>");
-}
-
-fn write_map(pairs: &[(Term, Term)], out: &mut String) {
-    out.push_str("#{");
-    for (i, (k, v)) in pairs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_term(k, out);
-        out.push_str("=>");
-        write_term(v, out);
-    }
-    out.push('}');
 }
