@@ -4,12 +4,14 @@
 //! name -> record, plus the creation-counter state OTP keeps so that a
 //! re-registered name gets a fresh `creation` value. OTP keeps an
 //! `unreg` FIFO of recently-departed nodes purely so it can find the old
-//! `cr_counter` and bump it on re-registration; we keep the same
-//! information as a `last_creation: name -> u32` map, which is the
-//! observable part of that machinery (`bump_creation` /
-//! `node_reg2`'s unreg-list scan, `epmd_srv.c:733-746`, `:1416-1477`).
+//! `cr_counter` and bump it on re-registration, bounded at
+//! `MAX_UNREG_COUNT` (epmd_int.h:255); we keep the same information as a
+//! `last_creation: name -> u32` map plus a `departed` FIFO that caps it
+//! at [`MAX_DEPARTED_NAMES`] (`bump_creation` / `node_reg2`'s unreg-list
+//! scan and steal-oldest, `epmd_srv.c:733-746`, `:1416-1477`,
+//! `:1454-1465`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use erly_epmd::{NodeType, Protocol};
 
@@ -90,8 +92,33 @@ pub struct Registry<C: CreationClock> {
     /// of a departed name bumps from where it left off
     /// (`bump_creation` on the reused slot, `epmd_srv.c:1447`).
     last_creation: HashMap<String, u32>,
+    /// Departure order for the `last_creation` eviction policy: when a name
+    /// departs it is enqueued here, and once the FIFO exceeds
+    /// [`MAX_DEPARTED_NAMES`] the oldest departed name's creation history is
+    /// discarded. Mirrors OTP's bounded `unreg` list (`MAX_UNREG_COUNT`,
+    /// `epmd_srv.c:1454-1465`) so a long-lived daemon with high node-name
+    /// churn does not retain a counter for every name it has ever seen.
+    departed: VecDeque<String>,
     clock: C,
 }
+
+/// Cap on retained creation-counter history for departed node names.
+///
+/// Mirrors OTP's `MAX_UNREG_COUNT` (`epmd_int.h:255`, also 1000): once this
+/// many departed names are remembered, the oldest is reclaimed to make room
+/// for a fresh one. A re-registration of a name still in the FIFO bumps from
+/// its last counter; a name evicted from the FIFO re-seeds from the clock.
+///
+/// The bound and the oldest-first eviction order match OTP; what the evicted
+/// slot's counter becomes does not. OTP recycles the stolen `Node` struct
+/// verbatim, so a brand-new name inherits the evicted node's `cr_counter`
+/// without a `bump_creation` (`epmd_srv.c:1458-1466`, contrast the `malloc`
+/// arm at `:1469-1476` which seeds from `current_time`). Both give the new
+/// registration a counter unrelated to any live node, which is all the
+/// creation value has to be; seeding from the clock is the same choice OTP
+/// makes for every other new name, so it is the one taken here rather than
+/// modelling the recycled-allocation detail.
+const MAX_DEPARTED_NAMES: usize = 1000;
 
 impl<C: CreationClock> Registry<C> {
     /// Create an empty registry driven by the given creation clock.
@@ -99,6 +126,7 @@ impl<C: CreationClock> Registry<C> {
         Self {
             nodes: HashMap::new(),
             last_creation: HashMap::new(),
+            departed: VecDeque::new(),
             clock,
         }
     }
@@ -150,12 +178,22 @@ impl<C: CreationClock> Registry<C> {
             return RegisterOutcome::NameInUse;
         }
 
-        // Resolve the raw counter: reuse the departed name's last counter
-        // if present (the OTP "reuse slot" path), else seed from the clock
-        // (the OTP "new node" path). Both then bump_creation.
-        let mut counter = match self.last_creation.get(name) {
-            Some(&prev) => prev,
-            None => self.clock.seed(),
+        // Resolve the raw counter. A name last seen departed reuses its
+        // counter (the OTP "reuse slot" path) and leaves the departed FIFO,
+        // since it is becoming live again. A name never seen before seeds
+        // from the clock; if the departed history is at capacity, the oldest
+        // departed entry is discarded first (the OTP "steal oldest" path,
+        // epmd_srv.c:1454-1465). Both then bump_creation.
+        let mut counter = if let Some(&prev) = self.last_creation.get(name) {
+            self.departed.retain(|n| n != name);
+            prev
+        } else {
+            while self.departed.len() >= MAX_DEPARTED_NAMES
+                && let Some(old) = self.departed.pop_front()
+            {
+                self.last_creation.remove(&old);
+            }
+            self.clock.seed()
         };
         bump_creation(&mut counter);
 
@@ -185,7 +223,11 @@ impl<C: CreationClock> Registry<C> {
     ///
     /// Returns `None` if no node by that name is registered.
     pub fn unregister_by_name(&mut self, name: &str) -> Option<ConnId> {
-        self.nodes.remove(name).map(|rec| rec.conn)
+        let conn = self.nodes.remove(name).map(|rec| rec.conn)?;
+        // Keep the creation history so a re-registration bumps from here, and
+        // record the departure so the bounded FIFO can evict it in order.
+        self.departed.push_back(name.to_owned());
+        Some(conn)
     }
 
     /// Drop every registration bound to `conn`: the connection-liveness
@@ -195,10 +237,15 @@ impl<C: CreationClock> Registry<C> {
     /// Returns the names that were dropped (typically zero or one; a
     /// well-behaved node registers a single name per connection).
     pub fn drop_connection(&mut self, conn: ConnId) -> Vec<String> {
-        self.nodes
+        let dropped: Vec<String> = self
+            .nodes
             .extract_if(|_, rec| rec.conn == conn)
             .map(|(name, _)| name)
-            .collect()
+            .collect();
+        // Keep the creation history for each just-departed name so a
+        // re-registration bumps from where it left off, within the bounded FIFO.
+        self.departed.extend(dropped.iter().cloned());
+        dropped
     }
 }
 

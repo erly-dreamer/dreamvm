@@ -114,8 +114,11 @@ raw `cr_counter` (4..2^32-1); an older node's is `cr_counter % 3 + 1`
 name seeds `cr_counter` from `current_time(g)` (`:1475`); a re-registered
 name resumes from its last counter and bumps (`:1447`). This crate keeps a
 `name -> last_creation` map -- the observable part of OTP's `unreg` FIFO,
-which exists purely so a re-registration finds the old counter -- and takes
-the new-name seed from the injected `CreationClock`.
+which exists purely so a re-registration finds the old counter -- backed
+by a departed-name FIFO capped at OTP's `MAX_UNREG_COUNT`
+(`epmd_int.h:255`, `:1454-1465`) so a long-lived daemon with high node-name
+churn does not retain a counter for every name it has ever seen. The
+new-name seed comes from the injected `CreationClock`.
 
 ## Test strategy
 

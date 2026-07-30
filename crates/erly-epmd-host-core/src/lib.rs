@@ -446,6 +446,110 @@ mod tests {
         assert!(registry.drop_connection(ConnId(99)).is_empty());
     }
 
+    /// Creation clock that advances on every seed, so distinct fresh names get
+    /// distinct counters (unlike `FixedClock`, which always returns the same).
+    struct AdvancingClock(u32);
+    impl CreationClock for AdvancingClock {
+        fn seed(&mut self) -> u32 {
+            let v = self.0;
+            self.0 = v.wrapping_add(1);
+            v
+        }
+    }
+
+    #[test]
+    fn creation_history_is_bounded_and_evicts_oldest_departed() {
+        // Mirrors OTP's MAX_UNREG_COUNT (epmd_srv.c:1454-1465): a re-
+        // registration of a name still in the departed FIFO bumps from its
+        // last counter, but once the FIFO is full the oldest departed name's
+        // history is discarded and it re-seeds from the clock.
+        let mut registry = Registry::new(AdvancingClock(1000));
+
+        // Fill the departed FIFO to capacity: each name registers fresh
+        // (distinct advancing seeds -> distinct counters), then departs.
+        for i in 0..1000 {
+            let name = format!("n{i}");
+            let RegisterOutcome::Accepted { creation } = registry.register(
+                &name,
+                1,
+                NodeType::Normal,
+                Protocol::TcpIpv4,
+                6,
+                6,
+                Vec::new(),
+                ConnId(i as u64),
+            ) else {
+                panic!("register {name} should be accepted");
+            };
+            assert_eq!(
+                creation,
+                1001 + i as u32,
+                "fresh seed {i} bumps to a distinct counter"
+            );
+            registry.unregister_by_name(&name);
+        }
+
+        // A fresh name evicts the oldest departed entry (n0) to make room.
+        assert!(matches!(
+            registry.register(
+                "newborn",
+                1,
+                NodeType::Normal,
+                Protocol::TcpIpv4,
+                6,
+                6,
+                Vec::new(),
+                ConnId(1000),
+            ),
+            RegisterOutcome::Accepted { .. }
+        ));
+
+        // n0 was evicted: re-registration re-seeds (the next advancing seed is
+        // 2001, so the bumped counter is 2002) rather than bumping from its old
+        // counter (1001 -> 1002).
+        let RegisterOutcome::Accepted {
+            creation: n0_creation,
+        } = registry.register(
+            "n0",
+            1,
+            NodeType::Normal,
+            Protocol::TcpIpv4,
+            6,
+            6,
+            Vec::new(),
+            ConnId(1001),
+        )
+        else {
+            panic!("n0 re-register should be accepted");
+        };
+        assert_eq!(
+            n0_creation, 2002,
+            "evicted n0 re-seeds instead of bumping from 1001"
+        );
+
+        // n999 is still in the FIFO: re-registration bumps from its last
+        // counter (seed 1999 -> 2000 -> bump 2001).
+        let RegisterOutcome::Accepted {
+            creation: n999_creation,
+        } = registry.register(
+            "n999",
+            1,
+            NodeType::Normal,
+            Protocol::TcpIpv4,
+            6,
+            6,
+            Vec::new(),
+            ConnId(1002),
+        )
+        else {
+            panic!("n999 re-register should be accepted");
+        };
+        assert_eq!(
+            n999_creation, 2001,
+            "retained n999 bumps from its last counter 2000"
+        );
+    }
+
     #[test]
     fn unknown_tag_and_truncated_frames_are_typed_errors() {
         assert_eq!(decode_request(&[]).unwrap_err(), RequestError::Empty);
