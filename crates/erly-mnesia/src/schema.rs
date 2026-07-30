@@ -23,16 +23,16 @@ pub fn parse_schema(bytes: &[u8]) -> Result<Schema, MnesiaError> {
     let mut tables: Vec<Cstruct> = Vec::with_capacity(capacity);
     for obj in dets.objects() {
         let obj = obj.map_err(|source| MnesiaError::Schema { source })?;
-        let cstruct = decode_schema_row(&obj.object)?;
+        let cstruct = decode_schema_row(obj.object)?;
         tables.push(cstruct);
     }
     Ok(Schema { tables })
 }
 
-fn decode_schema_row(term: &Term) -> Result<Cstruct, MnesiaError> {
+fn decode_schema_row(mut term: Term) -> Result<Cstruct, MnesiaError> {
     // Each row is `{schema, TableName, CreateList}`.
-    let fields = match term {
-        Term::Tuple(fields) => fields,
+    let fields = match &mut term {
+        Term::Tuple(fields) => std::mem::take(fields),
         _ => {
             return Err(MnesiaError::SchemaRowShape {
                 detail: "row is not a tuple".to_owned(),
@@ -44,7 +44,8 @@ fn decode_schema_row(term: &Term) -> Result<Cstruct, MnesiaError> {
             detail: "row is not a 3-tuple".to_owned(),
         });
     }
-    match &fields[0] {
+    let [tag, name, proplist] = fields.try_into().expect("tuple length checked");
+    match &tag {
         Term::Atom(a) if a.as_str() == "schema" => {}
         _ => {
             return Err(MnesiaError::SchemaRowShape {
@@ -52,7 +53,7 @@ fn decode_schema_row(term: &Term) -> Result<Cstruct, MnesiaError> {
             });
         }
     }
-    let name = match &fields[1] {
+    let name = match &name {
         Term::Atom(a) => a.clone(),
         _ => {
             return Err(MnesiaError::SchemaRowShape {
@@ -60,12 +61,12 @@ fn decode_schema_row(term: &Term) -> Result<Cstruct, MnesiaError> {
             });
         }
     };
-    let proplist = decode_proplist(&fields[2])?;
-    cstruct_from_proplist(name, &proplist)
+    let proplist = decode_proplist(proplist)?;
+    cstruct_from_proplist(name, proplist)
 }
 
-fn decode_proplist(term: &Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
-    let elements = match term {
+fn decode_proplist(mut term: Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
+    let elements = match &mut term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
@@ -73,7 +74,7 @@ fn decode_proplist(term: &Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
                     detail: "create-list is an improper list".to_owned(),
                 });
             }
-            elements
+            std::mem::take(elements)
         }
         _ => {
             return Err(MnesiaError::SchemaRowShape {
@@ -82,25 +83,25 @@ fn decode_proplist(term: &Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
         }
     };
     let mut out = Vec::with_capacity(elements.len());
-    for el in elements {
-        match el {
-            Term::Tuple(fields) if fields.len() == 2 => {
-                let key = match &fields[0] {
-                    Term::Atom(a) => a.clone(),
-                    _ => {
-                        return Err(MnesiaError::SchemaRowShape {
-                            detail: "create-list key is not an atom".to_owned(),
-                        });
-                    }
-                };
-                out.push((key, fields[1].clone()));
-            }
+    for mut element in elements {
+        let fields = match &mut element {
+            Term::Tuple(fields) if fields.len() == 2 => std::mem::take(fields),
             _ => {
                 return Err(MnesiaError::SchemaRowShape {
                     detail: "create-list element is not a 2-tuple".to_owned(),
                 });
             }
-        }
+        };
+        let [key, value] = fields.try_into().expect("tuple length checked");
+        let key = match &key {
+            Term::Atom(atom) => atom.clone(),
+            _ => {
+                return Err(MnesiaError::SchemaRowShape {
+                    detail: "create-list key is not an atom".to_owned(),
+                });
+            }
+        };
+        out.push((key, value));
     }
     Ok(out)
 }

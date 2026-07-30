@@ -201,7 +201,7 @@ pub struct IndexSpec {
 /// row's second tuple slot.
 pub(crate) fn cstruct_from_proplist(
     name: Atom,
-    proplist: &[(Atom, Term)],
+    proplist: Vec<(Atom, Term)>,
 ) -> Result<Cstruct, MnesiaError> {
     let mut table_type: Option<TableType> = None;
     let mut ram_copies: Vec<Atom> = Vec::new();
@@ -242,65 +242,65 @@ pub(crate) fn cstruct_from_proplist(
     for (key, val) in proplist {
         match key.as_str() {
             "type" => {
-                table_type = Some(decode_table_type(val)?);
+                table_type = Some(decode_table_type(&val)?);
             }
             "ram_copies" => {
-                ram_copies = decode_atom_list(val, "ram_copies")?;
+                ram_copies = decode_atom_list(&val, "ram_copies")?;
             }
             "disc_copies" => {
-                disc_copies = decode_atom_list(val, "disc_copies")?;
+                disc_copies = decode_atom_list(&val, "disc_copies")?;
             }
             "disc_only_copies" => {
-                disc_only_copies = decode_atom_list(val, "disc_only_copies")?;
+                disc_only_copies = decode_atom_list(&val, "disc_only_copies")?;
             }
             "external_copies" => {
-                external_copies = decode_external_copies(val)?;
+                external_copies = decode_external_copies(&val)?;
             }
             "attributes" => {
-                attributes = decode_atom_list(val, "attributes")?;
+                attributes = decode_atom_list(&val, "attributes")?;
             }
             "record_name" => {
-                record_name = Some(decode_atom(val, "record_name")?);
+                record_name = Some(decode_atom(&val, "record_name")?);
             }
             "index" => {
-                index = decode_index_list(val)?;
+                index = decode_index_list(&val)?;
             }
             "load_order" => {
-                load_order = decode_integer(val, "load_order")?;
+                load_order = decode_integer(&val, "load_order")?;
             }
             "access_mode" => {
-                access_mode = decode_access_mode(val)?;
+                access_mode = decode_access_mode(&val)?;
             }
             "majority" => {
-                majority = decode_bool(val, "majority")?;
+                majority = decode_bool(&val, "majority")?;
             }
             "local_content" => {
-                local_content = decode_bool(val, "local_content")?;
+                local_content = decode_bool(&val, "local_content")?;
             }
             "snmp" => {
-                snmp = val.clone();
+                snmp = val;
             }
             "user_properties" => {
-                user_properties = val.clone();
+                user_properties = val;
             }
             "frag_properties" => {
-                frag_properties = val.clone();
+                frag_properties = val;
             }
             "storage_properties" => {
-                storage_properties = val.clone();
+                storage_properties = val;
             }
             "version" => {
-                version = val.clone();
+                version = val;
             }
             "cookie" => {
-                cookie = val.clone();
+                cookie = val;
             }
             "name" => {
                 // Mirror of the table-name; we already have it
                 // from the row's second slot. Skip.
             }
             _ => {
-                extras.push((key.clone(), val.clone()));
+                extras.push((key, val));
             }
         }
     }
@@ -954,7 +954,7 @@ mod tests {
     // {{2,0},[]} when the key is absent from the proplist.
     #[test]
     fn cstruct_absent_version_defaults_to_otp_version_tuple() {
-        let cs = cstruct_from_proplist(Atom::known("t"), &minimal_proplist())
+        let cs = cstruct_from_proplist(Atom::known("t"), minimal_proplist())
             .expect("minimal proplist is valid");
         let expected = Term::Tuple(vec![
             Term::Tuple(vec![Term::SmallInteger(2), Term::SmallInteger(0)]),
@@ -970,7 +970,7 @@ mod tests {
     // [key, val] when the key is absent from the proplist.
     #[test]
     fn cstruct_absent_attributes_defaults_to_key_val() {
-        let cs = cstruct_from_proplist(Atom::known("t"), &minimal_proplist())
+        let cs = cstruct_from_proplist(Atom::known("t"), minimal_proplist())
             .expect("minimal proplist is valid");
         assert_eq!(
             cs.attributes,
@@ -1027,7 +1027,7 @@ mod tests {
         props.push((Atom::known("frag_properties"), frag.clone()));
         props.push((Atom::known("storage_properties"), storage.clone()));
 
-        let cs = cstruct_from_proplist(Atom::known("t"), &props).expect("valid proplist");
+        let cs = cstruct_from_proplist(Atom::known("t"), props).expect("valid proplist");
 
         assert_eq!(cs.load_order, 7);
         assert_eq!(cs.access_mode, AccessMode::ReadOnly);
@@ -1062,7 +1062,7 @@ mod tests {
     // majority=false, local_content=false, snmp/user/frag/storage=[].
     #[test]
     fn cstruct_well_known_fields_default_when_absent() {
-        let cs = cstruct_from_proplist(Atom::known("t"), &minimal_proplist()).expect("valid");
+        let cs = cstruct_from_proplist(Atom::known("t"), minimal_proplist()).expect("valid");
         assert_eq!(cs.load_order, 0);
         assert_eq!(cs.access_mode, AccessMode::ReadWrite);
         assert!(!cs.majority);
@@ -1082,7 +1082,7 @@ mod tests {
             Atom::known("access_mode"),
             Term::Atom(Atom::known("sideways")),
         ));
-        let err = cstruct_from_proplist(Atom::known("t"), &props).expect_err("must fail");
+        let err = cstruct_from_proplist(Atom::known("t"), props).expect_err("must fail");
         assert!(
             matches!(
                 err,
@@ -1100,7 +1100,7 @@ mod tests {
     fn cstruct_rejects_non_boolean_majority() {
         let mut props = minimal_proplist();
         props.push((Atom::known("majority"), Term::SmallInteger(1)));
-        let err = cstruct_from_proplist(Atom::known("t"), &props).expect_err("must fail");
+        let err = cstruct_from_proplist(Atom::known("t"), props).expect_err("must fail");
         assert!(
             matches!(
                 err,
@@ -1118,7 +1118,7 @@ mod tests {
     fn cstruct_rejects_non_integer_load_order() {
         let mut props = minimal_proplist();
         props.push((Atom::known("load_order"), Term::Atom(Atom::known("first"))));
-        let err = cstruct_from_proplist(Atom::known("t"), &props).expect_err("must fail");
+        let err = cstruct_from_proplist(Atom::known("t"), props).expect_err("must fail");
         assert!(
             matches!(
                 err,
@@ -1136,7 +1136,7 @@ mod tests {
     // absent in proplist." Pin it so future changes are deliberate.
     #[test]
     fn cstruct_absent_cookie_is_undefined_sentinel() {
-        let cs = cstruct_from_proplist(Atom::known("t"), &minimal_proplist())
+        let cs = cstruct_from_proplist(Atom::known("t"), minimal_proplist())
             .expect("minimal proplist is valid");
         assert_eq!(
             cs.cookie,

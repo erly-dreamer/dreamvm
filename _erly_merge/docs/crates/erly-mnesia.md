@@ -912,6 +912,8 @@ total over input shape, never panic.
     typed operation without cloning their term trees. Schema and
     disc-only readers reserve output storage from the DETS object
     count, capped by the input length for malformed headers.
+    Schema decoding also moves raw create-list property terms
+    into each `Cstruct` without intermediate deep clones.
   - `TableView::current_state` builds one key-to-live-slots index
     over the DCD snapshot and maintains it while replaying the DCL.
     Set / ordered-set writes and counter updates use a keyed
