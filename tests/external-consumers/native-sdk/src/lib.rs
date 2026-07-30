@@ -3,7 +3,7 @@ use sdk::process::ServiceContext as SvcCtx;
 use sdk::process::raw::Context as Ctx;
 
 use sdk::prelude::*;
-use sdk::bif::{CancelToken, Exception, Term, bif};
+use sdk::bif::{CancelToken, Exception, ReprView, Term, bif};
 use sdk::env::EnvOps;
 use sdk::codec::{
     BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermBuilder, TermRef,
@@ -275,8 +275,45 @@ fn current_process(env: &mut dyn EnvOps) -> Term {
     cost = "len(arg1)",
     wants_env = true
 )]
-fn list_size(_env: &mut dyn EnvOps, values: Vec<u64>) -> u64 {
-    values.len() as u64
+fn list_size(_env: &mut dyn EnvOps, values: U64ListLength<'_>) -> u64 {
+    values.len
+}
+
+struct U64ListLength<'term> {
+    len: u64,
+    _term: std::marker::PhantomData<&'term Term>,
+}
+
+impl<'term> DecodeRef<'term> for U64ListLength<'term> {
+    fn decode_ref(term: TermRef<'term>) -> Result<Self, ConvError> {
+        let head = term.raw();
+        let mut cursor = head;
+        let mut len = 0_usize;
+
+        loop {
+            match cursor.view() {
+                ReprView::Nil => {
+                    return Ok(Self {
+                        len: len as u64,
+                        _term: std::marker::PhantomData,
+                    });
+                }
+                ReprView::Cons(item, tail) => {
+                    u64::decode(TermRef::new(item))
+                        .map_err(|error| error.at_index(len))?;
+                    len += 1;
+                    cursor = tail;
+                }
+                _ => {
+                    return Err(if std::ptr::eq(cursor, head) {
+                        ConvError::wrong_type("list", term)
+                    } else {
+                        ConvError::improper_list(TermRef::new(cursor)).at_index(len)
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// `env` is the single facade home of the BIF call context; the fully
@@ -1672,6 +1709,26 @@ mod tests {
             lookup_byte_wrappers(&binaries, &byte_lists, &iodata, b"awake"),
             [None, None, None]
         );
+    }
+
+    #[test]
+    fn list_size_validates_without_materializing_the_typed_list() {
+        let values = Term::cons(
+            Term::int(1),
+            Term::cons(Term::int(2), Term::cons(Term::int(3), Term::nil())),
+        );
+        let size = super::U64ListLength::decode_ref(TermRef::new(&values))
+            .expect("typed list size");
+        assert_eq!(size.len, 3);
+
+        let invalid = Term::cons(
+            Term::int(1),
+            Term::cons(
+                Term::atom(Atom::from_utf8(b"nope").expect("nope atom")),
+                Term::nil(),
+            ),
+        );
+        assert!(super::U64ListLength::decode_ref(TermRef::new(&invalid)).is_err());
     }
 
     #[test]
