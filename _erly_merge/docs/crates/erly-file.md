@@ -387,7 +387,8 @@ query cycle.
 
 **Budget.** "Don't be embarrassing" for cold paths. The decoders are
 allocation-proportional to the content (binary bytes, charlist-to-string
-filename decoding, 14-field tuple). No unnecessary clones.
+filename decoding, 14-field tuple). Reply tuple tags decode to a private
+enum without allocating an intermediate string. No unnecessary clones.
 
 **Benchmarks.** Deferred per ADR 0015 (cold path; no caller has
 surfaced a workload where the codec is the bottleneck).

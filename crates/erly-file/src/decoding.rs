@@ -43,8 +43,8 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
         });
     }
     let (tag, mut payload) = split_ok_error_tuple(term, CALL)?;
-    match tag.as_str() {
-        "ok" => match &mut payload {
+    match tag {
+        ReplyTag::Ok => match &mut payload {
             Term::Binary(bytes) => {
                 if let Some(cap) = max_bytes
                     && bytes.len() > cap
@@ -62,8 +62,7 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
                 got: describe_term(other),
             }),
         },
-        "error" => Err(decode_error_reason(payload, CALL)),
-        _ => unreachable!("split_ok_error_tuple only returns ok or error"),
+        ReplyTag::Error => Err(decode_error_reason(payload, CALL)),
     }
 }
 
@@ -103,8 +102,8 @@ pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
         });
     }
     let (tag, mut payload) = split_ok_error_tuple(term, CALL)?;
-    match tag.as_str() {
-        "ok" => {
+    match tag {
+        ReplyTag::Ok => {
             let elements = match &mut payload {
                 Term::Nil => return Ok(vec![]),
                 Term::List { elements, .. } => std::mem::take(elements),
@@ -122,8 +121,7 @@ pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
             }
             Ok(names)
         }
-        "error" => Err(decode_error_reason(payload, CALL)),
-        _ => unreachable!("split_ok_error_tuple only returns ok or error"),
+        ReplyTag::Error => Err(decode_error_reason(payload, CALL)),
     }
 }
 
@@ -166,10 +164,9 @@ pub fn parse_file_info_reply(term: Term, call: &'static str) -> Result<FileInfo,
         });
     }
     let (tag, payload) = split_ok_error_tuple(term, call)?;
-    match tag.as_str() {
-        "ok" => decode_file_info_tuple(payload, call),
-        "error" => Err(decode_error_reason(payload, call)),
-        _ => unreachable!("split_ok_error_tuple only returns ok or error"),
+    match tag {
+        ReplyTag::Ok => decode_file_info_tuple(payload, call),
+        ReplyTag::Error => Err(decode_error_reason(payload, call)),
     }
 }
 
@@ -186,10 +183,9 @@ pub fn parse_read_link_reply(term: Term) -> Result<String, FileError> {
         });
     }
     let (tag, payload) = split_ok_error_tuple(term, CALL)?;
-    match tag.as_str() {
-        "ok" => decode_charlist_filename(payload, CALL),
-        "error" => Err(decode_error_reason(payload, CALL)),
-        _ => unreachable!("split_ok_error_tuple only returns ok or error"),
+    match tag {
+        ReplyTag::Ok => decode_charlist_filename(payload, CALL),
+        ReplyTag::Error => Err(decode_error_reason(payload, CALL)),
     }
 }
 
@@ -205,8 +201,8 @@ pub fn parse_mutation_reply(term: Term, call: &'static str) -> Result<(), FileEr
         return Ok(());
     }
     match split_ok_error_tuple(term, call) {
-        Ok((tag, reason)) if tag == "error" => Err(decode_error_reason(reason, call)),
-        Ok(_) => Err(FileError::UnexpectedReply {
+        Ok((ReplyTag::Error, reason)) => Err(decode_error_reason(reason, call)),
+        Ok((ReplyTag::Ok, _)) => Err(FileError::UnexpectedReply {
             call,
             got: erly_etf::TermDescription::Tuple(2),
         }),
@@ -218,22 +214,30 @@ pub fn parse_mutation_reply(term: Term, call: &'static str) -> Result<(), FileEr
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+enum ReplyTag {
+    Ok,
+    Error,
+}
+
 /// Split a `{ok, Payload} | {error, Payload}` tuple.
 ///
-/// Returns `(tag_atom, payload_term)` where `tag_atom` is the atom string.
-/// Errors for anything that isn't a 2-element tuple with an atom tag.
-fn split_ok_error_tuple(mut term: Term, call: &'static str) -> Result<(String, Term), FileError> {
+/// Errors for anything that isn't a 2-element tuple tagged `ok` or `error`.
+fn split_ok_error_tuple(mut term: Term, call: &'static str) -> Result<(ReplyTag, Term), FileError> {
     match &mut term {
         Term::Tuple(fields) if fields.len() == 2 => {
-            let payload = fields.remove(1);
-            let tag = fields.remove(0);
-            match &tag {
-                Term::Atom(a) => Ok((a.as_str().to_owned(), payload)),
-                other => Err(FileError::UnexpectedReply {
-                    call,
-                    got: describe_term(other),
-                }),
-            }
+            let payload = fields.pop().expect("two tuple fields");
+            let tag = fields.pop().expect("two tuple fields");
+            let reply_tag = match &tag {
+                Term::Atom(atom) if atom.as_str() == "ok" => ReplyTag::Ok,
+                Term::Atom(atom) if atom.as_str() == "error" => ReplyTag::Error,
+                _ => {
+                    return Err(FileError::UnexpectedReply {
+                        call,
+                        got: describe_term(&tag),
+                    });
+                }
+            };
+            Ok((reply_tag, payload))
         }
         _ => Err(FileError::UnexpectedReply {
             call,

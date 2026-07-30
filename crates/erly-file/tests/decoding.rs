@@ -21,6 +21,17 @@ fn error_reply(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("error"), reason])
 }
 
+fn unexpected_tag_reply() -> Term {
+    Term::Tuple(vec![atom_term("unexpected"), atom_term("payload")])
+}
+
+fn assert_unexpected<T>(result: Result<T, FileError>) {
+    assert!(
+        matches!(result, Err(FileError::UnexpectedReply { .. })),
+        "expected UnexpectedReply"
+    );
+}
+
 fn file_info_tuple(size: u64, file_type: &str, access: &str, year: u16) -> Term {
     // {file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
     //  MajorDevice, MinorDevice, Inode, Uid, Gid}
@@ -222,6 +233,22 @@ fn read_file_error_non_atom_reason_is_unexpected() {
         matches!(err, FileError::UnexpectedErrorReason { .. }),
         "expected UnexpectedErrorReason, got {err:?}"
     );
+}
+
+#[test]
+fn reply_decoders_reject_non_otp_tuple_tags_without_panicking() {
+    assert_unexpected(parse_read_file_reply(unexpected_tag_reply(), None));
+    assert_unexpected(parse_list_dir_reply(unexpected_tag_reply()));
+    assert_unexpected(parse_read_file_info_reply(unexpected_tag_reply()));
+    assert_unexpected(parse_file_info_reply(
+        unexpected_tag_reply(),
+        "file:read_link_info/2",
+    ));
+    assert_unexpected(parse_read_link_reply(unexpected_tag_reply()));
+    assert_unexpected(parse_mutation_reply(
+        unexpected_tag_reply(),
+        "file:rename/2",
+    ));
 }
 
 // ---------------------------------------------------------------------------
