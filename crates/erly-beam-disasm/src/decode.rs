@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use erly_beam_format::{BeamError, LineTable, ParsedBeam};
-use erly_etf::Term;
+use erly_etf::{Term, decode_string};
 use erly_symbols::Atom;
 
 use crate::error::DisasmError;
@@ -202,33 +202,11 @@ fn cinf_source(beam: &ParsedBeam) -> Option<String> {
     };
     elements.iter().find_map(|item| match item {
         Term::Tuple(kv) => match kv.as_slice() {
-            [Term::Atom(key), value] if key.as_str() == "source" => term_to_string(value),
+            [Term::Atom(key), value] if key.as_str() == "source" => decode_string(value).ok(),
             _ => None,
         },
         _ => None,
     })
-}
-
-/// Convert an Erlang string term (a proper list of character codes,
-/// or a binary) to a Rust `String`. `None` for any other shape.
-fn term_to_string(term: &Term) -> Option<String> {
-    match term {
-        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-            let mut bytes = Vec::with_capacity(elements.len());
-            for e in elements {
-                let b = match e {
-                    Term::SmallInteger(b) => *b,
-                    Term::Integer(i) if (0..=255).contains(i) => *i as u8,
-                    _ => return None,
-                };
-                bytes.push(b);
-            }
-            String::from_utf8(bytes).ok()
-        }
-        Term::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
-        Term::Nil => Some(String::new()),
-        _ => None,
-    }
 }
 
 fn be_u32(bytes: &[u8], offset: usize) -> u32 {

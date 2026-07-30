@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use erly_beam_format::{DebugInfo, ParsedBeam};
 use erly_erl_ast::{Anno, parse_forms};
-use erly_etf::{Term, describe_term};
+use erly_etf::{Term, decode_string, describe_term};
 use erly_symbols::{Atom, ModuleRef};
 
 use crate::error::BeamDiffError;
@@ -137,6 +137,12 @@ fn extract_behaviours(attributes: &[(Atom, Term)]) -> Result<BTreeSet<Atom>, Bea
 ///
 /// Duplicate entries under the same key are all validated; the first
 /// value's decoded form is returned.
+///
+/// The charlist walk itself is `erly_etf::decode_string`. That helper
+/// also accepts `Term::Binary`, which this function does not: OTP
+/// encodes these keys as `string()`, and silently equating `"1.2.3"`
+/// with `<<"1.2.3">>` would hide a real difference between two BEAMs.
+/// The binary shape is screened out before the helper runs.
 fn extract_compile_info_string(
     compile_info: &[(Atom, Term)],
     key: &'static str,
@@ -150,52 +156,15 @@ fn extract_compile_info_string(
             key,
             got: describe_term(v),
         };
-        if first.is_none() {
-            first = Some(decode_charlist(v).ok_or_else(malformed)?);
-        } else if !is_charlist(v) {
+        if matches!(v, Term::Binary(_)) {
             return Err(malformed());
+        }
+        let decoded = decode_string(v).map_err(|_| malformed())?;
+        if first.is_none() {
+            first = Some(decoded);
         }
     }
     Ok(first)
-}
-
-fn charlist_elements(term: &Term) -> Option<&[Term]> {
-    match term {
-        Term::Nil => Some(&[]),
-        Term::List { elements, tail } if matches!(**tail, Term::Nil) => Some(elements),
-        _ => None,
-    }
-}
-
-fn charlist_char(term: &Term) -> Option<char> {
-    let codepoint = match term {
-        Term::SmallInteger(n) => u32::from(*n),
-        Term::Integer(n) if *n >= 0 => *n as u32,
-        _ => return None,
-    };
-    char::from_u32(codepoint)
-}
-
-fn is_charlist(term: &Term) -> bool {
-    charlist_elements(term)
-        .is_some_and(|elements| elements.iter().all(|term| charlist_char(term).is_some()))
-}
-
-/// Decode an Erlang charlist `Term` into a `String`, or `None` when the
-/// term is not a charlist.
-///
-/// `None` here is a shape check, not a tolerated absence; callers turn
-/// it into a typed error. OTP encodes string-valued compile-info keys
-/// as charlists; binary-form strings (`<<"OTP-28">>`) are not the
-/// canonical shape and would, if they ever appear, warrant a typed
-/// difference rather than a silent fallback.
-fn decode_charlist(term: &Term) -> Option<String> {
-    let elements = charlist_elements(term)?;
-    let mut out = String::with_capacity(elements.len());
-    for element in elements {
-        out.push(charlist_char(element)?);
-    }
-    Some(out)
 }
 
 /// Decode an OTP proplist `Term` into `Vec<(Atom, Term)>`.
@@ -505,6 +474,42 @@ mod tests {
                 got: TermDescription::Integer(8),
             }
         ));
+    }
+
+    #[test]
+    fn extract_compile_info_string_rejects_binary_string() {
+        // `erly_etf::decode_string` accepts a UTF-8 binary as a string;
+        // this call site deliberately does not. OTP encodes `version` and
+        // `source` as `string()`, so accepting `<<"8.5">>` would make it
+        // compare equal to `"8.5"` and hide a real difference between two
+        // BEAMs.
+        let info = vec![(Atom::known("version"), Term::Binary(b"8.5".to_vec()))];
+        let err = extract_compile_info_string(&info, "version").unwrap_err();
+        assert!(matches!(
+            err,
+            BeamDiffError::MalformedCompileInfoString { key: "version", .. }
+        ));
+    }
+
+    #[test]
+    fn extract_compile_info_string_decodes_non_ascii_codepoints() {
+        // OTP stores `source` as a list of code points, not UTF-8 bytes:
+        // `/tmp/caf\u{e9}.erl` puts the single integer 233 in the
+        // charlist (verified with `beam_lib:chunks(File, [compile_info])`
+        // on OTP 29).
+        let path = "/tmp/caf\u{e9}.erl";
+        let info = vec![(
+            Atom::known("source"),
+            Term::List {
+                elements: path
+                    .chars()
+                    .map(|c| Term::Integer(u32::from(c) as i32))
+                    .collect(),
+                tail: Box::new(Term::Nil),
+            },
+        )];
+        let v = extract_compile_info_string(&info, "source").unwrap();
+        assert_eq!(v.as_deref(), Some(path));
     }
 
     #[test]

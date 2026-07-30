@@ -330,10 +330,14 @@ required at v0.1.
   `+/-2^64` argument -> `Operand::BigInteger`), and a module with
   a `Line` chunk. A decode-only oracle is correct here because
   there is no encode direction (see Out of domain).
-- **Smoke tests** (`tests/disasm_smoke.rs`, 4 tests): basic smoke
+- **Smoke tests** (`tests/disasm_smoke.rs`, 5 tests): basic smoke
   over committed fixtures -- module decoded, instruction count > 0,
   function defs listed. Repeated line locations additionally assert
-  exact filename text and `Arc` allocation identity.
+  exact filename text and `Arc` allocation identity. One test
+  patches `disasm_corpus_core.beam`'s `CInf` chunk with a `source`
+  path carrying a non-ASCII code point and asserts the resolved
+  `SourceLocation.file` survives it -- OTP stores that value as a
+  list of code points, not UTF-8 bytes.
 - **Criterion benchmark.** `benches/disassemble.rs` repeatedly
   disassembles the line-bearing `disasm_corpus_core.beam` fixture.
 - **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 20 tests):
