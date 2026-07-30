@@ -2086,6 +2086,7 @@ dependencies = [
 name = "dreamvm-logging"
 version = "0.8.0-dev"
 dependencies = [
+ "arc-swap",
  "ciborium",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",

@@ -5,22 +5,27 @@
 //! logger and its handlers remain responsible for BEAM-side filtering and
 //! dispatch before an event reaches this backend.
 
-use std::sync::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use arc_swap::ArcSwap;
 
 use crate::event::LogEvent;
 use crate::level::{Level, Threshold};
 use crate::ring::{DEFAULT_CAPACITY, RingBuffer};
 
+#[derive(Clone, Default)]
+struct FilterConfig {
+    primary: Threshold,
+    module_levels: HashMap<String, Threshold>,
+}
+
 /// Mutable logging state belonging to one VM.
 pub struct Backend {
-    /// The primary level threshold (the `allow/2` gate consults this when the
-    /// emitting module has no per-module override).
-    ///
-    /// `RwLock` because the gate reads it on every log call but writes only on
-    /// reconfiguration / `set_module_level`.
-    primary: RwLock<Threshold>,
-    /// Per-module level overrides (`logger:set_module_level/2`).
-    module_levels: RwLock<Vec<(String, Threshold)>>,
+    /// Atomically published primary and per-module filtering configuration.
+    filter: ArcSwap<FilterConfig>,
+    /// Serializes rare filter snapshot replacements.
+    filter_writer: Mutex<()>,
     /// Compatibility-only handler configuration used by VM isolation tests.
     /// OTP's real handler configuration lives in `logger.beam`.
     handler_configs: RwLock<Vec<(String, Threshold)>>,
@@ -35,8 +40,8 @@ impl Backend {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Backend {
-            primary: RwLock::new(Threshold::default()),
-            module_levels: RwLock::new(Vec::new()),
+            filter: ArcSwap::from_pointee(FilterConfig::default()),
+            filter_writer: Mutex::new(()),
             handler_configs: RwLock::new(Vec::new()),
             ring: Mutex::new(RingBuffer::with_capacity(capacity)),
             handlers: RwLock::new(Vec::new()),
@@ -45,7 +50,7 @@ impl Backend {
 
     /// Configure this backend's ring capacity and primary threshold.
     pub fn configure(&self, capacity: usize, primary: Threshold) {
-        *self.primary.write().expect("logger primary lock poisoned") = primary;
+        self.update_filter(|filter| filter.primary = primary);
         let mut ring = self.ring.lock().expect("logger ring lock poisoned");
         if ring.capacity() != capacity.max(1) {
             *ring = RingBuffer::with_capacity(capacity);
@@ -54,26 +59,20 @@ impl Backend {
 
     /// Set this VM's primary threshold.
     pub fn set_primary_level(&self, level: Threshold) {
-        *self.primary.write().expect("logger primary lock poisoned") = level;
+        self.update_filter(|filter| filter.primary = level);
     }
 
     /// Return this VM's primary threshold.
     #[must_use]
     pub fn primary_level(&self) -> Threshold {
-        *self.primary.read().expect("logger primary lock poisoned")
+        self.filter.load().primary
     }
 
     /// Set a per-module threshold override.
     pub fn set_module_level(&self, module: &str, level: Threshold) {
-        let mut mods = self
-            .module_levels
-            .write()
-            .expect("logger module-levels lock poisoned");
-        if let Some(entry) = mods.iter_mut().find(|(name, _)| name == module) {
-            entry.1 = level;
-        } else {
-            mods.push((module.to_string(), level));
-        }
+        self.update_filter(|filter| {
+            filter.module_levels.insert(module.to_string(), level);
+        });
     }
 
     /// Register or replace a BEAM handler configuration.
@@ -114,17 +113,21 @@ impl Backend {
     /// Return whether `level` passes this VM's effective threshold.
     #[must_use]
     pub fn allow(&self, level: Level, module: Option<&str>) -> bool {
+        let filter = self.filter.load();
         let threshold = module
-            .and_then(|module| {
-                self.module_levels
-                    .read()
-                    .expect("logger module-levels lock poisoned")
-                    .iter()
-                    .find(|(name, _)| name == module)
-                    .map(|(_, threshold)| *threshold)
-            })
-            .unwrap_or_else(|| self.primary_level());
+            .and_then(|module| filter.module_levels.get(module).copied())
+            .unwrap_or(filter.primary);
         threshold.allows(level)
+    }
+
+    fn update_filter(&self, update: impl FnOnce(&mut FilterConfig)) {
+        let _writer = self
+            .filter_writer
+            .lock()
+            .expect("logger filter writer lock poisoned");
+        let mut next = self.filter.load_full().as_ref().clone();
+        update(&mut next);
+        self.filter.store(Arc::new(next));
     }
 
     /// Register or replace an additional Rust-side handler.
@@ -408,6 +411,30 @@ mod tests {
         // so "chatty_mod" remains in the module_levels table with Level::Debug.
         // This is safe: the name is unique to this test and no other test calls
         // `allow(_, Some("chatty_mod"))`, so the residue is inert.
+    }
+
+    #[test]
+    fn concurrent_filter_updates_publish_one_complete_snapshot() {
+        const MODULES: usize = 32;
+
+        let backend = Arc::new(Backend::new(1));
+        backend.set_primary_level(Threshold::None);
+        let writers: Vec<_> = (0..MODULES)
+            .map(|index| {
+                let backend = Arc::clone(&backend);
+                std::thread::spawn(move || {
+                    backend.set_module_level(&format!("module_{index}"), Threshold::All);
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("filter writer");
+        }
+
+        assert!(!backend.allow(Level::Emergency, Some("missing")));
+        for index in 0..MODULES {
+            assert!(backend.allow(Level::Debug, Some(&format!("module_{index}"))));
+        }
     }
 
     #[test]

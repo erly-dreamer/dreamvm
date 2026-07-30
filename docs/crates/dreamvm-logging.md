@@ -56,6 +56,11 @@ The backend emits synchronously on the caller's thread. Handlers therefore
 need to be quick and non-blocking. Ring insertion is bounded and evicts the
 oldest event when full.
 
+Rust-side primary and per-module thresholds are published as one immutable
+snapshot. The `allow` hot gate takes no lock and performs one borrowed hash
+lookup; rare configuration writes clone and atomically replace the snapshot
+under a writer mutex.
+
 The Rust handler registry is a DREAM extension, not OTP's handler registry.
 Adding an extension with an existing id replaces it. BEAM applications use
 `logger:add_handler/3`, whose duplicate-id and configuration semantics remain
