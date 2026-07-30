@@ -90,7 +90,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
     pub fn peer(&self) -> &PeerInfo;
-    pub async fn close(self);
+    pub async fn close(self) -> ShutdownResult;
 
     // Connectivity probe: sends erlang:node/0. Takes &self (not &mut self)
     // because the async driver task owns the adapter.
@@ -143,6 +143,9 @@ re-exported from `erly-eprof-blocking`. `EprofAnalysis`, `EprofError`,
 `EprofTotalRow` are re-exported from `erly-eprof`. `DFlags`,
 `HandshakeIdentity`, `HandshakeRole`, and `PeerInfo` are re-exported from
 `erly-erldist`. `ConnectOptions` is re-exported from `erly-erldist-tokio`.
+`ClosedReason` and `ShutdownResult` are re-exported from `erly-rpc-tokio`
+so callers of `close()` and the `NodeDown { reason, .. }` variant can name
+the types without a direct `erly-rpc-tokio` dependency.
 
 Note: all BIF methods take `&self` (not `&mut self`) because the async
 driver task owns the adapter. This differs from the blocking sibling
@@ -170,14 +173,15 @@ pub enum EprofTokioClientError {
     InvalidWindow(&'static str),
     SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: ClosedReason },
     ZeroCreation(erly_rpc::ZeroCreation),
     DriverGone { call: &'static str },
 }
 ```
 
 `From<DriveError<E>>` implemented (maps Timeout -> RpcTimeout, NodeDown ->
-NodeDown, Adapter -> Adapter, DriverGone -> DriverGone).
+NodeDown, Adapter -> Adapter, DriverGone -> DriverGone, SpawnNotNegotiated
+-> DriverGone).
 
 `From<SpawnNotNegotiated>`, `From<FileError>`, and `From<EprofError>`
 implemented.
