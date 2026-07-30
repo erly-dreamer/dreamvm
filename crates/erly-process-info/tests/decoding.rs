@@ -305,28 +305,56 @@ fn links_empty() {
 fn links_with_pid() {
     let p = synthetic_pid();
     let link_list = Term::List {
-        elements: vec![Term::Pid(p)],
+        elements: vec![Term::Pid(p.clone())],
         tail: Box::new(Term::Nil),
     };
     let reply = proplist_reply("links", link_list);
     let info = query_one(Item::Links, reply).unwrap();
     let links = info.links.unwrap();
     assert_eq!(links.len(), 1);
-    assert!(matches!(links[0], erly_process_info::LinkTarget::Pid(_)));
+    assert!(matches!(
+        &links[0],
+        erly_process_info::LinkTarget::Pid(actual) if actual == &p
+    ));
 }
 
 #[test]
 fn links_with_port() {
     let port = synthetic_port();
     let link_list = Term::List {
-        elements: vec![Term::Port(port)],
+        elements: vec![Term::Port(port.clone())],
         tail: Box::new(Term::Nil),
     };
     let reply = proplist_reply("links", link_list);
     let info = query_one(Item::Links, reply).unwrap();
     let links = info.links.unwrap();
     assert_eq!(links.len(), 1);
-    assert!(matches!(links[0], erly_process_info::LinkTarget::Port(_)));
+    assert!(matches!(
+        &links[0],
+        erly_process_info::LinkTarget::Port(actual) if actual == &port
+    ));
+}
+
+#[test]
+fn links_preserve_identity_order() {
+    let first = Pid::new(atom("first@host"), 1, 2, 3);
+    let port = Port::new(atom("port@host"), 4, 5);
+    let second = Pid::new(atom("second@host"), 6, 7, 8);
+    let link_list = proper_list(vec![
+        Term::Pid(first.clone()),
+        Term::Port(port.clone()),
+        Term::Pid(second.clone()),
+    ]);
+    let info = query_one(Item::Links, proplist_reply("links", link_list)).unwrap();
+
+    assert_eq!(
+        info.links,
+        Some(vec![
+            erly_process_info::LinkTarget::Pid(first),
+            erly_process_info::LinkTarget::Port(port),
+            erly_process_info::LinkTarget::Pid(second),
+        ])
+    );
 }
 
 #[test]
@@ -361,7 +389,10 @@ fn monitors_empty() {
 fn monitors_process_by_pid() {
     let p = synthetic_pid();
     let mon = Term::List {
-        elements: vec![Term::Tuple(vec![atom_term("process"), Term::Pid(p)])],
+        elements: vec![Term::Tuple(vec![
+            atom_term("process"),
+            Term::Pid(p.clone()),
+        ])],
         tail: Box::new(Term::Nil),
     };
     let reply = proplist_reply("monitors", mon);
@@ -370,7 +401,7 @@ fn monitors_process_by_pid() {
     assert_eq!(monitors.len(), 1);
     assert!(matches!(
         &monitors[0],
-        erly_process_info::MonitorTarget::Process(_)
+        erly_process_info::MonitorTarget::Process(actual) if actual == &p
     ));
 }
 
@@ -575,28 +606,53 @@ fn monitored_by_empty() {
 fn monitored_by_pid() {
     let p = synthetic_pid();
     let list = Term::List {
-        elements: vec![Term::Pid(p)],
+        elements: vec![Term::Pid(p.clone())],
         tail: Box::new(Term::Nil),
     };
     let reply = proplist_reply("monitored_by", list);
     let info = query_one(Item::MonitoredBy, reply).unwrap();
     let mby = info.monitored_by.unwrap();
     assert_eq!(mby.len(), 1);
-    assert!(matches!(&mby[0], erly_process_info::MonitorBy::Pid(_)));
+    assert!(matches!(
+        &mby[0],
+        erly_process_info::MonitorBy::Pid(actual) if actual == &p
+    ));
+}
+
+#[test]
+fn monitored_by_preserves_identity_order() {
+    let pid = Pid::new(atom("process@host"), 1, 2, 3);
+    let port = Port::new(atom("port@host"), 4, 5);
+    let list = proper_list(vec![Term::Pid(pid.clone()), Term::Port(port.clone())]);
+    let info = query_one(Item::MonitoredBy, proplist_reply("monitored_by", list)).unwrap();
+
+    assert_eq!(
+        info.monitored_by,
+        Some(vec![
+            erly_process_info::MonitorBy::Pid(pid),
+            erly_process_info::MonitorBy::Port(port),
+        ])
+    );
 }
 
 #[test]
 fn monitored_by_other_shape() {
     // NIF resources and other unknown shapes land in MonitorBy::Other.
+    let bytes = vec![1, 2, 3, 4];
+    let original_allocation = bytes.as_ptr();
     let list = Term::List {
-        elements: vec![atom_term("resource_handle")],
+        elements: vec![Term::Binary(bytes)],
         tail: Box::new(Term::Nil),
     };
     let reply = proplist_reply("monitored_by", list);
     let info = query_one(Item::MonitoredBy, reply).unwrap();
     let mby = info.monitored_by.unwrap();
     assert_eq!(mby.len(), 1);
-    assert!(matches!(&mby[0], erly_process_info::MonitorBy::Other(_)));
+    assert!(matches!(
+        &mby[0],
+        erly_process_info::MonitorBy::Other(Term::Binary(actual))
+            if actual == &[1, 2, 3, 4] && actual.as_ptr() == original_allocation
+    ));
 }
 
 #[test]

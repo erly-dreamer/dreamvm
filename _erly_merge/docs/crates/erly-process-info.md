@@ -380,9 +380,10 @@ hardening.
   per session; per-call work scales with the requested item
   set. Owned mailbox messages, dictionary pairs, dictionary-key
   results, and raw term fields move from the reply into
-  `ProcessInfo` without cloning their term trees. Identity fields
-  retain one shared-backing clone because `Term`'s stack-safe
-  `Drop` prevents moving variant fields in safe Rust.
+  `ProcessInfo` without cloning their term trees, including opaque
+  `monitored_by` entries. `Pid`, `Port`, and `Atom` identity fields
+  retain one shared-backing clone because `Term`'s stack-safe `Drop`
+  prevents moving variant fields in safe Rust.
 - **Budget.** "Don't be embarrassing." Per-item dispatch is a
   linear walk over the proplist.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger:

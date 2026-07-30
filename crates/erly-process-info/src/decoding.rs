@@ -308,7 +308,7 @@ pub(crate) fn apply_proplist_entry(
             info.monitors = Some(decode_monitors(&value, call)?);
         }
         "monitored_by" => {
-            info.monitored_by = Some(decode_monitored_by(&value, call)?);
+            info.monitored_by = Some(decode_monitored_by(value, call)?);
         }
         "dictionary" => {
             let elems = take_list_elements(value, Item::Dictionary, call)?;
@@ -636,6 +636,8 @@ fn decode_links(t: &Term, call: &'static str) -> Result<Vec<LinkTarget>, Process
     let mut out = Vec::with_capacity(elems.len());
     for e in elems {
         match e {
+            // Term's custom Drop makes deeply nested ETF destruction
+            // stack-safe, so safe Rust cannot move identity fields out.
             Term::Pid(p) => out.push(LinkTarget::Pid(p.clone())),
             Term::Port(p) => out.push(LinkTarget::Port(p.clone())),
             other => return Err(decode_error(Item::Links, other, call)),
@@ -654,6 +656,8 @@ fn decode_monitors(t: &Term, call: &'static str) -> Result<Vec<MonitorTarget>, P
         match tag.as_str() {
             "process" => {
                 let target = match &tup[1] {
+                    // The enclosing Term's custom Drop requires cloning
+                    // identity fields.
                     Term::Pid(p) => MonitorTarget::Process(p.clone()),
                     Term::Tuple(t) if t.len() == 2 => {
                         let name = expect_atom(&t[0], Item::Monitors, call)?;
@@ -666,6 +670,8 @@ fn decode_monitors(t: &Term, call: &'static str) -> Result<Vec<MonitorTarget>, P
             }
             "port" => {
                 let target = match &tup[1] {
+                    // The enclosing Term's custom Drop requires cloning
+                    // identity fields.
                     Term::Port(p) => MonitorTarget::Port(p.clone()),
                     Term::Tuple(t) if t.len() == 2 => {
                         let name = expect_atom(&t[0], Item::Monitors, call)?;
@@ -701,14 +707,18 @@ fn decode_monitors(t: &Term, call: &'static str) -> Result<Vec<MonitorTarget>, P
 }
 
 /// `monitored_by`: `[Pid | Port | NifResource]`.
-fn decode_monitored_by(t: &Term, call: &'static str) -> Result<Vec<MonitorBy>, ProcessInfoError> {
-    let elems = expect_list(t, Item::MonitoredBy, call)?;
+fn decode_monitored_by(term: Term, call: &'static str) -> Result<Vec<MonitorBy>, ProcessInfoError> {
+    let elems = take_list_elements(term, Item::MonitoredBy, call)?;
     let mut out = Vec::with_capacity(elems.len());
-    for e in elems {
-        match e {
-            Term::Pid(p) => out.push(MonitorBy::Pid(p.clone())),
-            Term::Port(p) => out.push(MonitorBy::Port(p.clone())),
-            other => out.push(MonitorBy::Other(other.clone())),
+    for element in elems {
+        // Term's custom Drop prevents moving nested identity fields in safe
+        // Rust. Opaque terms can still move whole into the result.
+        if let Term::Pid(pid) = &element {
+            out.push(MonitorBy::Pid(pid.clone()));
+        } else if let Term::Port(port) = &element {
+            out.push(MonitorBy::Port(port.clone()));
+        } else {
+            out.push(MonitorBy::Other(element));
         }
     }
     Ok(out)
