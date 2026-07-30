@@ -4746,7 +4746,9 @@ mod tests {
         fixture: &'static str,
         retained_function: &'static str,
         run_function: &'static str,
-        args: [StaticExecutionArgument; 2],
+        args: &'static [StaticExecutionArgument],
+        expected_result: &'static str,
+        retained_entry: bool,
         entry_role: dreamvm_native_code::NativeFunctionRole,
         local_context_role: Option<dreamvm_native_code::NativeFunctionRole>,
         exact_source_fallback: bool,
@@ -4759,12 +4761,17 @@ mod tests {
         let erl = otp
             .executable("erl")
             .expect("the pinned OTP installation supplies erl");
+        let args = case
+            .args
+            .iter()
+            .copied()
+            .map(StaticExecutionArgument::otp_source)
+            .collect::<Vec<_>>()
+            .join(", ");
         let call = format!(
-            "{module}:{function}({arg0}, {arg1})",
+            "{module}:{function}({args})",
             module = case.fixture,
             function = case.run_function,
-            arg0 = case.args[0].otp_source(),
-            arg1 = case.args[1].otp_source(),
         );
         let eval = match case.execution {
             StaticExecutionExpectation::DeoptimizedException => format!(
@@ -4887,16 +4894,17 @@ mod tests {
         }
         let bif_table = crate::build_bif_table();
         let lowered = dreamvm_ir::lower(&repr, &crate::IrAtomLowerer(&atoms), &bif_table).unwrap();
+        let arity = u32::try_from(case.args.len()).expect("static execution case arity fits u32");
         let retained = lowered
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == case.retained_function && function.arity == 2
+                function.name.atom().as_str() == case.retained_function && function.arity == arity
             })
             .unwrap_or_else(|| {
                 panic!(
-                    "{} must contain retained {}/2",
-                    case.fixture, case.retained_function
+                    "{} must contain retained {}/{}",
+                    case.fixture, case.retained_function, arity
                 )
             });
         let artifact_root = generated.join(".dreamvm/aot");
@@ -4938,29 +4946,55 @@ mod tests {
             .iter()
             .filter(|definition| definition.identity().entry_label() == retained.entry.0)
             .collect();
-        assert_eq!(
-            bindable.len(),
-            1,
-            "{}:{}/2 must have one bindable retained entry; label={}, matching={matching_label:?}, rejected={:?}",
-            case.fixture,
-            case.retained_function,
-            retained.entry.0,
-            artifact_manifest.rejected_entries(),
-        );
-        if let Some(local_context_role) = case.local_context_role {
+        if case.retained_entry {
             assert_eq!(
-                bindable[0].local_contexts().len(),
+                bindable.len(),
                 1,
-                "the recursive wrapper must bind its shared body context"
+                "{}:{}/{} must have one bindable retained entry; label={}, matching={matching_label:?}, rejected={:?}",
+                case.fixture,
+                case.retained_function,
+                arity,
+                retained.entry.0,
+                artifact_manifest.rejected_entries(),
             );
-            let body_identity = bindable[0].local_contexts()[0];
-            assert_eq!(body_identity.role(), local_context_role);
+            assert!(
+                !artifact_manifest
+                    .rejected_entries()
+                    .contains(&retained.entry.0),
+                "bindable entry was also recorded as rejected"
+            );
+            if let Some(local_context_role) = case.local_context_role {
+                assert_eq!(
+                    bindable[0].local_contexts().len(),
+                    1,
+                    "the recursive wrapper must bind its shared body context"
+                );
+                let body_identity = bindable[0].local_contexts()[0];
+                assert_eq!(body_identity.role(), local_context_role);
+                assert!(
+                    artifact_manifest
+                        .definitions()
+                        .iter()
+                        .any(|definition| definition.identity() == body_identity),
+                    "the recursive wrapper's local body must be retained"
+                );
+            }
+        } else {
+            assert!(
+                matching_label.is_empty(),
+                "{}:{}/{} must not retain a rejected static definition: {matching_label:?}",
+                case.fixture,
+                case.retained_function,
+                arity,
+            );
             assert!(
                 artifact_manifest
-                    .definitions()
-                    .iter()
-                    .any(|definition| definition.identity() == body_identity),
-                "the recursive wrapper's local body must be retained"
+                    .rejected_entries()
+                    .contains(&retained.entry.0),
+                "{}:{}/{} must record its rejected entry label",
+                case.fixture,
+                case.retained_function,
+                arity,
             );
         }
         std::fs::write(
@@ -4991,6 +5025,13 @@ mod tests {
             ),
         )
         .unwrap();
+        let generated_args = case
+            .args
+            .iter()
+            .copied()
+            .map(|argument| format!("\x20           {},\n", argument.generated_source()))
+            .collect::<String>();
+        let expected_result = format!("{:?}", case.expected_result);
         let exact_source_fallback_source = if case.exact_source_fallback {
             "\x20   vm.load_bytes(include_bytes!(concat!(\n\
              \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
@@ -5002,11 +5043,10 @@ mod tests {
              \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
              \x20   let fallback = vm.run_scheduled(\n\
              \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
-             \x20           __ARG0__,\n\
-             \x20           __ARG1__,\n\
+             __ARGS__\
              \x20       ],\n\
              \x20   ).unwrap();\n\
-             \x20   assert_eq!(fallback.to_string(), \"42\");\n\
+             \x20   assert_eq!(fallback.to_string(), __EXPECTED_RESULT__);\n\
              \x20   assert_eq!(\n\
              \x20       dreamvm_jit_cranelift::static_entry_native_attempts(),\n\
              \x20       fallback_attempts_before,\n\
@@ -5036,9 +5076,9 @@ mod tests {
             StaticExecutionExpectation::DeoptimizedException => "",
             StaticExecutionExpectation::TypedFallback => {
                 "\x20   assert_eq!(attempts_after, attempts_before,\n\
-                 \x20       \"traced bytecode entered retained text\");\n\
+                 \x20       \"typed bytecode entered retained text\");\n\
                  \x20   assert_eq!(after, before,\n\
-                 \x20       \"traced bytecode completed retained text\");\n"
+                 \x20       \"typed bytecode completed retained text\");\n"
             }
         };
         let execution_source = match case.execution {
@@ -5048,8 +5088,7 @@ mod tests {
                  \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
                  \x20   let error = vm.run_scheduled(\n\
                  \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
-                 \x20           __ARG0__,\n\
-                 \x20           __ARG1__,\n\
+                 __ARGS__\
                  \x20       ],\n\
                  \x20   ).expect_err(\"guard replay must preserve the exception\");\n\
                  \x20   let attempts_after =\n\
@@ -5076,12 +5115,11 @@ mod tests {
                  \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
                  \x20   let current = vm.run_scheduled(\n\
                  \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
-                 \x20           __ARG0__,\n\
-                 \x20           __ARG1__,\n\
+                 __ARGS__\
                  \x20       ],\n\
                  \x20   ).unwrap();\n\
                  \x20   let rendered = current.to_string();\n\
-                 \x20   assert_eq!(rendered, \"42\");\n\
+                 \x20   assert_eq!(rendered, __EXPECTED_RESULT__);\n\
                  \x20   let attempts_after =\n\
                  \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
                  \x20   let after =\n\
@@ -5122,8 +5160,8 @@ mod tests {
             .replace("__CASE_EXECUTION__", &execution_source)
             .replace("__MODULE__", case.fixture)
             .replace("__FUNCTION__", case.run_function)
-            .replace("__ARG0__", &case.args[0].generated_source())
-            .replace("__ARG1__", &case.args[1].generated_source());
+            .replace("__ARGS__", &generated_args)
+            .replace("__EXPECTED_RESULT__", &expected_result);
         std::fs::write(generated.join("src/main.rs"), probe_source).unwrap();
         let lock = std::process::Command::new("cargo")
             .args(["generate-lockfile", "--offline"])
@@ -5211,10 +5249,12 @@ mod tests {
             fixture: "trace_events",
             retained_function: "add",
             run_function: "call_add",
-            args: [
+            args: &[
                 StaticExecutionArgument::Integer(20),
                 StaticExecutionArgument::Integer(2),
             ],
+            expected_result: "42",
+            retained_entry: true,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: true,
@@ -5228,10 +5268,12 @@ mod tests {
             fixture: "rec_mutual",
             retained_function: "hev",
             run_function: "hev",
-            args: [
+            args: &[
                 StaticExecutionArgument::Integer(12),
                 StaticExecutionArgument::Integer(42),
             ],
+            expected_result: "42",
+            retained_entry: true,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5461,10 +5503,12 @@ mod tests {
             fixture: "trace_events",
             retained_function: "add",
             run_function: "traced_call_add",
-            args: [
+            args: &[
                 StaticExecutionArgument::Integer(20),
                 StaticExecutionArgument::Integer(2),
             ],
+            expected_result: "42",
+            retained_entry: true,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5478,10 +5522,12 @@ mod tests {
             fixture: "trace_events",
             retained_function: "add",
             run_function: "deopt_call_add",
-            args: [
+            args: &[
                 StaticExecutionArgument::Integer(20),
                 StaticExecutionArgument::Integer(22),
             ],
+            expected_result: "42",
+            retained_entry: true,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5495,10 +5541,12 @@ mod tests {
             fixture: "rec_mutual",
             retained_function: "deopt_ev",
             run_function: "deopt_call_ev",
-            args: [
+            args: &[
                 StaticExecutionArgument::Integer(12),
                 StaticExecutionArgument::Integer(42),
             ],
+            expected_result: "42",
+            retained_entry: true,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5512,14 +5560,32 @@ mod tests {
             fixture: "rec_mutual",
             retained_function: "rev",
             run_function: "rev",
-            args: [
+            args: &[
                 StaticExecutionArgument::Integer(12),
                 StaticExecutionArgument::Atom("not_a_number"),
             ],
+            expected_result: "error|badarith",
+            retained_entry: true,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
             execution: StaticExecutionExpectation::DeoptimizedException,
+        });
+    }
+
+    #[test]
+    fn generated_static_catalog_replays_fun_badarity_through_typed_bytecode() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "fun_call_test",
+            retained_function: "apply_badarity",
+            run_function: "apply_badarity",
+            args: &[],
+            expected_result: "badarity_caught",
+            retained_entry: false,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallback,
         });
     }
 
@@ -5529,10 +5595,12 @@ mod tests {
             fixture: "rec_mutual",
             retained_function: "hev",
             run_function: "traced_hev",
-            args: [
+            args: &[
                 StaticExecutionArgument::Integer(20),
                 StaticExecutionArgument::Integer(42),
             ],
+            expected_result: "42",
+            retained_entry: true,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,

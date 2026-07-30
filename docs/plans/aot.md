@@ -111,7 +111,9 @@ product-decision gate is complete.
 > old-generation coverage rejects retained text and executes the exact bytecode.
 > A generated release also enters a recursive retained group before a deep
 > arithmetic guard miss, then preserves the pinned `error:badarith` class and
-> reason through typed replay. Broader semantic modes remain open.
+> reason through typed replay. A generated release rejects a fun-building entry
+> from retention and preserves pinned fun badarity handling through typed
+> bytecode. Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -201,8 +203,11 @@ product-decision gate is complete.
   A generated release enters the retained `rec_mutual:rev/2` fused group,
   descends through native mutual calls, and reaches a non-numeric arithmetic
   guard miss. It observes no native completion and preserves the pinned C BEAM
-  `error:badarith` class and reason through whole-group bytecode replay. Broader
-  semantic-mode coverage remains open.
+  `error:badarith` class and reason through whole-group bytecode replay. A
+  generated release records the exact `fun_call_test:apply_badarity/0` entry as
+  rejected, observes no retained execution, and preserves the pinned
+  `badarity_caught` result while typed bytecode constructs and applies the fun.
+  Broader semantic-mode coverage remains open.
 
 ### A4 — certification and product decision
 
@@ -249,7 +254,9 @@ publication group until epoch reset. Focused and generated-release
 old-generation coverage rejects retained text and runs through exact bytecode.
 Generated-release recursive error replay enters retained text, exits on a deep
 arithmetic guard miss, and preserves the pinned C BEAM exception class and
-reason through bytecode.
+reason through bytecode. A generated release keeps the rejected
+`fun_call_test:apply_badarity/0` entry entirely on typed bytecode and preserves
+the pinned fun construction, application, and badarity handling result.
 Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
 fallback, with a real local-call artifact certifying the latter policy.
 
@@ -338,8 +345,10 @@ certified typed fallback. Generated-release recursive error replay preserves
 `error:badarith` after a deep native guard miss. Focused deopt-backstop coverage
 retires complete recursive and fused publication groups until epoch reset.
 Focused and generated-release old-generation coverage rejects retained text
-before exact bytecode execution. Broader runtime-semantic certification remains
-open.
+before exact bytecode execution. Generated-release fun coverage records the
+exact `apply_badarity/0` entry as rejected, observes no native execution, and
+preserves pinned fun construction and badarity handling through typed bytecode.
+Broader runtime-semantic certification remains open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
