@@ -345,3 +345,91 @@ async fn delete_false_returns_deleted_false() {
         .expect("delete");
     assert_eq!(result, DeleteResult { deleted: false });
 }
+
+// ---------------------------------------------------------------------------
+// Filename, loaded-module, bulk path, and cache operations
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn filename_and_loaded_module_queries_flow_through_drive_loop() {
+    use erly_code_tokio::ModuleSource;
+
+    let replies = vec![
+        charlist("/otp/lib/kernel.app"),
+        atom_term("non_existing"),
+        Term::Tuple(vec![atom_term("file"), atom_term("preloaded")]),
+        atom_term("false"),
+    ];
+    let live = build_live(replies);
+    assert_eq!(
+        live.where_is_file("kernel.app").await.unwrap(),
+        Some("/otp/lib/kernel.app".to_owned())
+    );
+    assert_eq!(live.where_is_file("missing.file").await.unwrap(), None);
+    assert_eq!(
+        live.is_loaded(&Atom::known("erlang")).await.unwrap(),
+        Some(ModuleSource::Preloaded)
+    );
+    assert_eq!(
+        live.is_loaded(&Atom::known("missing_module"))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn bulk_path_and_cache_variants_accept_otp_ok_replies() {
+    use erly_code_tokio::{PathCache, PathNameOrDir};
+
+    let live = build_live(vec![atom_term("ok"); 8]);
+    let dirs = vec!["/first".to_owned(), "/second".to_owned()];
+    live.add_paths(&dirs).await.unwrap();
+    live.add_paths_cache(&dirs, PathCache::Cache).await.unwrap();
+    live.add_pathsa(&dirs).await.unwrap();
+    live.add_pathsa_cache(&dirs, PathCache::NoCache)
+        .await
+        .unwrap();
+    live.add_pathsz(&dirs).await.unwrap();
+    live.add_pathsz_cache(&dirs, PathCache::Cache)
+        .await
+        .unwrap();
+    live.del_paths(&[
+        PathNameOrDir::Name(Atom::known("kernel")),
+        PathNameOrDir::Dir("/tmp/custom".to_owned()),
+    ])
+    .await
+    .unwrap();
+    live.clear_cache().await.unwrap();
+}
+
+#[tokio::test]
+async fn new_async_methods_surface_codec_errors() {
+    let live = build_live(vec![atom_term("unexpected")]);
+    let err = live
+        .where_is_file("kernel.app")
+        .await
+        .expect_err("unknown atom is not a filename");
+    assert!(matches!(err, CodeTokioClientError::Codec(_)), "{err:?}");
+
+    let live = build_live(vec![atom_term("true")]);
+    let err = live
+        .add_paths(&[])
+        .await
+        .expect_err("bulk path mutation expects ok");
+    assert!(matches!(err, CodeTokioClientError::Codec(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn new_async_methods_lift_badrpc() {
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let live = build_live(vec![badrpc]);
+    let err = live
+        .clear_cache()
+        .await
+        .expect_err("badrpc must remain typed");
+    assert!(
+        matches!(err, CodeTokioClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+}

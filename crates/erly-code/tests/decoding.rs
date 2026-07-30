@@ -1,6 +1,6 @@
 //! Integration tests for the `code` BIF reply decoders.
 //!
-//! Happy paths and typed-error paths for all eight parse functions.
+//! Happy paths and typed-error paths for every public parse function.
 //! Per ADR 0017's test-allocation discipline these tests are pure-function
 //! sans-io; they build `Term` values by hand and assert the decoded output.
 //! The real-OTP round-trip lives in `erly-code-blocking/tests/realotp.rs`.
@@ -9,12 +9,13 @@ use erly_code::{
     AddPathOutcome, CodeError, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
     LoadErrorReason, LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult,
     ReplacePathOutcome, SetPathOutcome, SoftPurgeResult, parse_add_path_reply,
-    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_del_path_reply,
-    parse_delete_reply, parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply,
-    parse_get_mode_reply, parse_get_path_reply, parse_load_abs_reply, parse_load_abs2_reply,
-    parse_load_binary_reply, parse_load_file_reply, parse_module_status_all_reply,
-    parse_module_status_list_reply, parse_module_status_reply, parse_purge_reply,
-    parse_replace_path_reply, parse_set_path_reply, parse_soft_purge_reply, parse_which_reply,
+    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_bulk_path_reply,
+    parse_clear_cache_reply, parse_del_path_reply, parse_delete_reply, parse_ensure_loaded_reply,
+    parse_ensure_modules_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
+    parse_is_loaded_reply, parse_load_abs_reply, parse_load_abs2_reply, parse_load_binary_reply,
+    parse_load_file_reply, parse_module_status_all_reply, parse_module_status_list_reply,
+    parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
+    parse_soft_purge_reply, parse_where_is_file_reply, parse_which_reply,
 };
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -1133,4 +1134,133 @@ fn delete_unexpected_term_is_error() {
         matches!(result, Err(CodeError::UnexpectedReply { .. })),
         "{result:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// where_is_file, is_loaded, bulk path replies, and clear_cache
+// ---------------------------------------------------------------------------
+
+#[test]
+fn where_is_file_charlist_decodes_path() {
+    assert_eq!(
+        parse_where_is_file_reply(charlist("/otp/lib/kernel.app")).unwrap(),
+        Some("/otp/lib/kernel.app".to_owned())
+    );
+}
+
+#[test]
+fn where_is_file_non_existing_decodes_none() {
+    assert_eq!(
+        parse_where_is_file_reply(atom_term("non_existing")).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn where_is_file_rejects_unknown_atom_and_improper_charlist() {
+    assert!(matches!(
+        parse_where_is_file_reply(atom_term("preloaded")),
+        Err(CodeError::WrongValueType { .. })
+    ));
+    let improper = Term::List {
+        elements: vec![Term::SmallInteger(b'x')],
+        tail: Box::new(atom_term("tail")),
+    };
+    assert!(matches!(
+        parse_where_is_file_reply(improper),
+        Err(CodeError::WrongValueType { .. })
+    ));
+}
+
+#[test]
+fn where_is_file_badrpc_preserves_reason() {
+    let reply = tuple2(atom_term("badrpc"), atom_term("nodedown"));
+    assert!(matches!(
+        parse_where_is_file_reply(reply),
+        Err(CodeError::BadRpc {
+            call: "code:where_is_file/1",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn is_loaded_decodes_false_and_every_loaded_filename_shape() {
+    assert_eq!(parse_is_loaded_reply(atom_term("false")).unwrap(), None);
+    assert_eq!(
+        parse_is_loaded_reply(tuple2(atom_term("file"), charlist("/otp/kernel.beam"))).unwrap(),
+        Some(ModuleSource::File("/otp/kernel.beam".to_owned()))
+    );
+    assert_eq!(
+        parse_is_loaded_reply(tuple2(atom_term("file"), atom_term("preloaded"))).unwrap(),
+        Some(ModuleSource::Preloaded)
+    );
+    assert_eq!(
+        parse_is_loaded_reply(tuple2(atom_term("file"), atom_term("cover_compiled"))).unwrap(),
+        Some(ModuleSource::CoverCompiled)
+    );
+}
+
+#[test]
+fn is_loaded_rejects_wrong_tuple_tag_and_malformed_source() {
+    assert!(matches!(
+        parse_is_loaded_reply(tuple2(atom_term("module"), charlist("/otp/kernel.beam"))),
+        Err(CodeError::UnexpectedReply { .. })
+    ));
+    assert!(matches!(
+        parse_is_loaded_reply(tuple2(atom_term("file"), atom_term("unknown_source"))),
+        Err(CodeError::WrongValueType { .. })
+    ));
+}
+
+#[test]
+fn is_loaded_badrpc_preserves_reason() {
+    let reply = tuple2(atom_term("badrpc"), atom_term("nodedown"));
+    assert!(matches!(
+        parse_is_loaded_reply(reply),
+        Err(CodeError::BadRpc {
+            call: "code:is_loaded/1",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bulk_path_reply_accepts_only_ok_and_preserves_call_label() {
+    assert!(parse_bulk_path_reply(atom_term("ok"), "code:add_paths/2").is_ok());
+    assert!(matches!(
+        parse_bulk_path_reply(atom_term("true"), "code:add_pathsa/1"),
+        Err(CodeError::UnexpectedReply {
+            call: "code:add_pathsa/1",
+            ..
+        })
+    ));
+    let badrpc = tuple2(atom_term("badrpc"), atom_term("nodedown"));
+    assert!(matches!(
+        parse_bulk_path_reply(badrpc, "code:del_paths/1"),
+        Err(CodeError::BadRpc {
+            call: "code:del_paths/1",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn clear_cache_reply_accepts_ok_and_rejects_other_shapes() {
+    assert!(parse_clear_cache_reply(atom_term("ok")).is_ok());
+    assert!(matches!(
+        parse_clear_cache_reply(Term::Nil),
+        Err(CodeError::UnexpectedReply {
+            call: "code:clear_cache/0",
+            ..
+        })
+    ));
+    let badrpc = tuple2(atom_term("badrpc"), atom_term("nodedown"));
+    assert!(matches!(
+        parse_clear_cache_reply(badrpc),
+        Err(CodeError::BadRpc {
+            call: "code:clear_cache/0",
+            ..
+        })
+    ));
 }

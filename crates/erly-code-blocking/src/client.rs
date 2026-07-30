@@ -7,19 +7,23 @@ use erly_code::{
     LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PathCache, PathNameOrDir, PurgeResult,
     ReplacePathOutcome, SetPathOutcome, SoftPurgeResult, encode_add_path_cache_call,
     encode_add_path_call, encode_add_patha_cache_call, encode_add_patha_call,
+    encode_add_paths_cache_call, encode_add_paths_call, encode_add_pathsa_cache_call,
+    encode_add_pathsa_call, encode_add_pathsz_cache_call, encode_add_pathsz_call,
     encode_add_pathz_cache_call, encode_add_pathz_call, encode_all_loaded_call,
-    encode_del_path_call, encode_delete_call, encode_ensure_loaded_call,
-    encode_ensure_modules_loaded_call, encode_get_mode_call, encode_get_path_call,
-    encode_load_abs_call, encode_load_abs2_call, encode_load_binary_call, encode_load_file_call,
-    encode_module_status_all_call, encode_module_status_call, encode_purge_call,
-    encode_replace_path_cache_call, encode_replace_path_call, encode_set_path_cache_call,
-    encode_set_path_call, encode_soft_purge_call, encode_which_call, parse_add_path_reply,
-    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_del_path_reply,
-    parse_delete_reply, parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply,
-    parse_get_mode_reply, parse_get_path_reply, parse_load_abs_reply, parse_load_abs2_reply,
-    parse_load_binary_reply, parse_load_file_reply, parse_module_status_all_reply,
-    parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
-    parse_soft_purge_reply, parse_which_reply,
+    encode_clear_cache_call, encode_del_path_call, encode_del_paths_call, encode_delete_call,
+    encode_ensure_loaded_call, encode_ensure_modules_loaded_call, encode_get_mode_call,
+    encode_get_path_call, encode_is_loaded_call, encode_load_abs_call, encode_load_abs2_call,
+    encode_load_binary_call, encode_load_file_call, encode_module_status_all_call,
+    encode_module_status_call, encode_purge_call, encode_replace_path_cache_call,
+    encode_replace_path_call, encode_set_path_cache_call, encode_set_path_call,
+    encode_soft_purge_call, encode_where_is_file_call, encode_which_call, parse_add_path_reply,
+    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_bulk_path_reply,
+    parse_clear_cache_reply, parse_del_path_reply, parse_delete_reply, parse_ensure_loaded_reply,
+    parse_ensure_modules_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
+    parse_is_loaded_reply, parse_load_abs_reply, parse_load_abs2_reply, parse_load_binary_reply,
+    parse_load_file_reply, parse_module_status_all_reply, parse_module_status_reply,
+    parse_purge_reply, parse_replace_path_reply, parse_set_path_reply, parse_soft_purge_reply,
+    parse_where_is_file_reply, parse_which_reply,
 };
 use erly_erldist::{HandshakeIdentity, PeerInfo};
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
@@ -132,6 +136,37 @@ impl<A: Adapter> CodeClient<A> {
     pub fn which(&mut self, module: &Atom) -> Result<Option<ModuleSource>, CodeClientError> {
         let reply = self.0.run_rpc(encode_which_call(module))?;
         parse_which_reply(reply).map_err(Into::into)
+    }
+
+    /// Search the code path for an arbitrary filename.
+    ///
+    /// Returns an absolute path, or `None` when OTP returns
+    /// `non_existing`.
+    ///
+    /// Reference: `lib/kernel/src/code.erl` `where_is_file/1`.
+    pub fn where_is_file(&mut self, filename: &str) -> Result<Option<String>, CodeClientError> {
+        let reply = self.0.run_rpc(encode_where_is_file_call(filename))?;
+        parse_where_is_file_reply(reply).map_err(Into::into)
+    }
+
+    /// Return the source of a loaded module, or `None` when not loaded.
+    ///
+    /// This only checks the loaded-module table. Use [`which`](Self::which)
+    /// when the code path should also be searched.
+    ///
+    /// Reference: `lib/kernel/src/code.erl` `is_loaded/1`.
+    pub fn is_loaded(&mut self, module: &Atom) -> Result<Option<ModuleSource>, CodeClientError> {
+        let reply = self.0.run_rpc(encode_is_loaded_call(module))?;
+        parse_is_loaded_reply(reply).map_err(Into::into)
+    }
+
+    /// Clear every code-path directory cache.
+    ///
+    /// **Destructive.** Returns `Ok(())` only for OTP's literal `ok`
+    /// reply.
+    pub fn clear_cache(&mut self) -> Result<(), CodeClientError> {
+        let reply = self.0.run_rpc(encode_clear_cache_call())?;
+        parse_clear_cache_reply(reply).map_err(Into::into)
     }
 
     // ----- module_status -----
@@ -306,6 +341,69 @@ impl<A: Adapter> CodeClient<A> {
         parse_add_pathz_reply(reply).map_err(Into::into)
     }
 
+    /// Add directories to the end of the code path.
+    ///
+    /// **Destructive.** Uses OTP's default `nocache` policy. Invalid
+    /// individual directories are skipped and the bulk operation still
+    /// returns `Ok(())`.
+    pub fn add_paths(&mut self, dirs: &[String]) -> Result<(), CodeClientError> {
+        let reply = self.0.run_rpc(encode_add_paths_call(dirs))?;
+        parse_bulk_path_reply(reply, "code:add_paths/1").map_err(Into::into)
+    }
+
+    /// Add directories to the end with an explicit cache policy.
+    ///
+    /// **Destructive.** `PathCache::Cache` enables directory caching;
+    /// `PathCache::NoCache` disables it.
+    pub fn add_paths_cache(
+        &mut self,
+        dirs: &[String],
+        cache: PathCache,
+    ) -> Result<(), CodeClientError> {
+        let reply = self.0.run_rpc(encode_add_paths_cache_call(dirs, cache))?;
+        parse_bulk_path_reply(reply, "code:add_paths/2").map_err(Into::into)
+    }
+
+    /// Add directories to the beginning, reversing their input order.
+    ///
+    /// **Destructive.** Uses OTP's default cache policy.
+    pub fn add_pathsa(&mut self, dirs: &[String]) -> Result<(), CodeClientError> {
+        let reply = self.0.run_rpc(encode_add_pathsa_call(dirs))?;
+        parse_bulk_path_reply(reply, "code:add_pathsa/1").map_err(Into::into)
+    }
+
+    /// Add directories to the beginning with an explicit cache policy.
+    ///
+    /// **Destructive.** OTP inserts the input in reverse order.
+    pub fn add_pathsa_cache(
+        &mut self,
+        dirs: &[String],
+        cache: PathCache,
+    ) -> Result<(), CodeClientError> {
+        let reply = self.0.run_rpc(encode_add_pathsa_cache_call(dirs, cache))?;
+        parse_bulk_path_reply(reply, "code:add_pathsa/2").map_err(Into::into)
+    }
+
+    /// Add directories to the end of the code path.
+    ///
+    /// **Destructive.** Uses OTP's default cache policy.
+    pub fn add_pathsz(&mut self, dirs: &[String]) -> Result<(), CodeClientError> {
+        let reply = self.0.run_rpc(encode_add_pathsz_call(dirs))?;
+        parse_bulk_path_reply(reply, "code:add_pathsz/1").map_err(Into::into)
+    }
+
+    /// Add directories to the end with an explicit cache policy.
+    ///
+    /// **Destructive.**
+    pub fn add_pathsz_cache(
+        &mut self,
+        dirs: &[String],
+        cache: PathCache,
+    ) -> Result<(), CodeClientError> {
+        let reply = self.0.run_rpc(encode_add_pathsz_cache_call(dirs, cache))?;
+        parse_bulk_path_reply(reply, "code:add_pathsz/2").map_err(Into::into)
+    }
+
     // ----- del_path -----
 
     /// Call `code:del_path(NameOrDir)`.
@@ -320,6 +418,15 @@ impl<A: Adapter> CodeClient<A> {
     ) -> Result<DelPathOutcome, CodeClientError> {
         let reply = self.0.run_rpc(encode_del_path_call(name_or_dir))?;
         parse_del_path_reply(reply).map_err(Into::into)
+    }
+
+    /// Delete multiple application names or directories from the code path.
+    ///
+    /// **Destructive.** Missing or invalid entries are ignored and OTP
+    /// returns `ok`.
+    pub fn del_paths(&mut self, values: &[PathNameOrDir]) -> Result<(), CodeClientError> {
+        let reply = self.0.run_rpc(encode_del_paths_call(values))?;
+        parse_bulk_path_reply(reply, "code:del_paths/1").map_err(Into::into)
     }
 
     // ----- set_path -----

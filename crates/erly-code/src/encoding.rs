@@ -1,10 +1,13 @@
 //! ETF encoding for `code:all_loaded/0`, `code:which/1`,
 //! `code:module_status/0`, `code:module_status/1` (single and list forms),
-//! `code:get_path/0`, `code:get_mode/0`, `code:purge/1`,
-//! `code:soft_purge/1`, the code-path family (`add_path/1`, `add_patha/1`,
-//! `add_pathz/1`, `del_path/1`, `set_path/1`, `replace_path/2,3`), and the
-//! code-loading family (`load_file/1`, `load_abs/1,2`, `load_binary/3`,
-//! `ensure_loaded/1`, `ensure_modules_loaded/1`, `delete/1`) RPC envelopes.
+//! `code:get_path/0`, `code:get_mode/0`, `code:where_is_file/1`,
+//! `code:is_loaded/1`, `code:purge/1`, `code:soft_purge/1`, the code-path
+//! family (`add_path/1,2`, `add_patha/1,2`, `add_pathz/1,2`,
+//! `add_paths/1,2`, `add_pathsa/1,2`, `add_pathsz/1,2`, `del_path/1`,
+//! `del_paths/1`, `set_path/1,2`, `replace_path/2,3`, `clear_cache/0`),
+//! and the code-loading family (`load_file/1`, `load_abs/1,2`,
+//! `load_binary/3`, `ensure_loaded/1`, `ensure_modules_loaded/1`,
+//! `delete/1`) RPC envelopes.
 //!
 //! Read-only / status entry points:
 //! - [`encode_all_loaded_call`]: `code:all_loaded()` -- list all loaded
@@ -19,6 +22,10 @@
 //!   of every loaded module in one call.
 //! - [`encode_get_path_call`]: `code:get_path()` -- the current code path.
 //! - [`encode_get_mode_call`]: `code:get_mode()` -- interactive or embedded.
+//! - [`encode_where_is_file_call`]: `code:where_is_file(Filename)` -- find
+//!   an arbitrary file on the code path.
+//! - [`encode_is_loaded_call`]: `code:is_loaded(Module)` -- inspect only
+//!   the loaded-module table.
 //!
 //! Mutating entry points:
 //! - [`encode_purge_call`]: `code:purge(Module)` -- remove old code for
@@ -28,7 +35,11 @@
 //!   returns `BlockedByProcess` rather than killing processes.
 //! - [`encode_add_path_call`], [`encode_add_patha_call`],
 //!   [`encode_add_pathz_call`]: add a directory to the code path.
-//! - [`encode_del_path_call`]: remove a directory from the code path.
+//! - [`encode_add_paths_call`], [`encode_add_pathsa_call`],
+//!   [`encode_add_pathsz_call`]: add several directories. `add_pathsa`
+//!   reverses input order at the front; the other forms add at the end.
+//! - [`encode_del_path_call`], [`encode_del_paths_call`]: remove one or
+//!   several directories or application names from the code path.
 //! - [`encode_set_path_call`]: replace the whole code path.
 //! - [`encode_replace_path_call`], [`encode_replace_path_cache_call`]:
 //!   replace one code-path entry by application name.
@@ -40,6 +51,7 @@
 //! - [`encode_ensure_modules_loaded_call`]: load a list of modules,
 //!   collecting per-module failures rather than stopping at the first.
 //! - [`encode_delete_call`]: mark the current version of a module as old.
+//! - [`encode_clear_cache_call`]: clear every code-path directory cache.
 //!
 //! All entry points return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
 
@@ -177,6 +189,45 @@ pub fn encode_get_mode_call() -> RpcEnvelope {
         function: Atom::known("get_mode"),
         args: Term::Nil,
         label: "code:get_mode",
+    }
+}
+
+/// Encode `code:where_is_file(Filename)`.
+///
+/// `filename` is encoded as a charlist. OTP searches the code path and
+/// returns an absolute charlist or `non_existing`.
+pub fn encode_where_is_file_call(filename: &str) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("where_is_file"),
+        args: list1(str_to_charlist(filename)),
+        label: "code:where_is_file/1",
+    }
+}
+
+/// Encode `code:is_loaded(Module)`.
+///
+/// This only inspects the loaded-module table. It does not search the code
+/// path as `code:which/1` does.
+pub fn encode_is_loaded_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("is_loaded"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:is_loaded/1",
+    }
+}
+
+/// Encode `code:clear_cache()`.
+///
+/// **Destructive.** Clears every directory cache maintained by the code
+/// server.
+pub fn encode_clear_cache_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("clear_cache"),
+        args: Term::Nil,
+        label: "code:clear_cache/0",
     }
 }
 
@@ -330,6 +381,55 @@ pub fn encode_add_pathz_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
     }
 }
 
+/// Encode `code:add_paths(Dirs)`.
+///
+/// **Destructive.** Adds directories to the end with OTP's default
+/// `nocache` policy. Invalid individual directories are skipped; OTP still
+/// returns `ok`.
+pub fn encode_add_paths_call(dirs: &[String]) -> RpcEnvelope {
+    bulk_paths_call("add_paths", dirs, None)
+}
+
+/// Encode `code:add_paths(Dirs, Cache)`.
+///
+/// **Destructive.** Adds directories to the end with an explicit cache
+/// policy.
+pub fn encode_add_paths_cache_call(dirs: &[String], cache: PathCache) -> RpcEnvelope {
+    bulk_paths_call("add_paths", dirs, Some(cache))
+}
+
+/// Encode `code:add_pathsa(Dirs)`.
+///
+/// **Destructive.** Adds directories to the beginning in reverse input
+/// order with OTP's default cache policy.
+pub fn encode_add_pathsa_call(dirs: &[String]) -> RpcEnvelope {
+    bulk_paths_call("add_pathsa", dirs, None)
+}
+
+/// Encode `code:add_pathsa(Dirs, Cache)`.
+///
+/// **Destructive.** Adds directories to the beginning in reverse input
+/// order with an explicit cache policy.
+pub fn encode_add_pathsa_cache_call(dirs: &[String], cache: PathCache) -> RpcEnvelope {
+    bulk_paths_call("add_pathsa", dirs, Some(cache))
+}
+
+/// Encode `code:add_pathsz(Dirs)`.
+///
+/// **Destructive.** Adds directories to the end with OTP's default cache
+/// policy.
+pub fn encode_add_pathsz_call(dirs: &[String]) -> RpcEnvelope {
+    bulk_paths_call("add_pathsz", dirs, None)
+}
+
+/// Encode `code:add_pathsz(Dirs, Cache)`.
+///
+/// **Destructive.** Adds directories to the end with an explicit cache
+/// policy.
+pub fn encode_add_pathsz_cache_call(dirs: &[String], cache: PathCache) -> RpcEnvelope {
+    bulk_paths_call("add_pathsz", dirs, Some(cache))
+}
+
 /// Encode a `code:del_path(NameOrDir)` envelope.
 ///
 /// Deletes a directory from the code path, matched either by application
@@ -346,6 +446,20 @@ pub fn encode_del_path_call(name_or_dir: &PathNameOrDir) -> RpcEnvelope {
         function: Atom::known("del_path"),
         args: list1(arg),
         label: "code:del_path",
+    }
+}
+
+/// Encode `code:del_paths(NamesOrDirs)`.
+///
+/// **Destructive.** Removes each application name or directory. Missing or
+/// invalid entries are ignored and OTP returns `ok`.
+pub fn encode_del_paths_call(names_or_dirs: &[PathNameOrDir]) -> RpcEnvelope {
+    let items = names_or_dirs.iter().map(path_name_or_dir_term).collect();
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("del_paths"),
+        args: list1(proper_list(items)),
+        label: "code:del_paths/1",
     }
 }
 
@@ -574,6 +688,50 @@ fn cache_atom(cache: PathCache) -> Term {
     match cache {
         PathCache::Cache => Term::Atom(Atom::known("cache")),
         PathCache::NoCache => Term::Atom(Atom::known("nocache")),
+    }
+}
+
+fn bulk_paths_call(
+    function: &'static str,
+    dirs: &[String],
+    cache: Option<PathCache>,
+) -> RpcEnvelope {
+    let paths = string_list(dirs);
+    let args = match cache {
+        Some(cache) => proper_list(vec![paths, cache_atom(cache)]),
+        None => list1(paths),
+    };
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known(function),
+        args,
+        label: match (function, cache) {
+            ("add_paths", None) => "code:add_paths/1",
+            ("add_paths", Some(_)) => "code:add_paths/2",
+            ("add_pathsa", None) => "code:add_pathsa/1",
+            ("add_pathsa", Some(_)) => "code:add_pathsa/2",
+            ("add_pathsz", None) => "code:add_pathsz/1",
+            ("add_pathsz", Some(_)) => "code:add_pathsz/2",
+            _ => unreachable!("bulk_paths_call only accepts public bulk path functions"),
+        },
+    }
+}
+
+fn path_name_or_dir_term(value: &PathNameOrDir) -> Term {
+    match value {
+        PathNameOrDir::Name(name) => Term::Atom(name.clone()),
+        PathNameOrDir::Dir(dir) => str_to_charlist(dir),
+    }
+}
+
+fn proper_list(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
     }
 }
 

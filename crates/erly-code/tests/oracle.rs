@@ -16,6 +16,8 @@
 //!   which_present     -> Some(ModuleSource::File(...))
 //!   which_absent      -> None (non_existing)
 //!   which_preloaded   -> Some(ModuleSource::Preloaded)
+//!   where_is_file     -> Some(path) and None
+//!   is_loaded         -> File, Preloaded, and None
 //!   module_status_loaded     -> ModuleStatus::Loaded
 //!   module_status_not_loaded -> ModuleStatus::NotLoaded
 //!   get_path          -> Vec<String> non-empty
@@ -36,6 +38,9 @@
 //!   replace_path_added         -> ReplacePathOutcome::Replaced
 //!   replace_path_bad_directory -> ReplacePathOutcome::BadDirectory
 //!   set_path_set                -> SetPathOutcome::Set
+//!   add_paths/add_pathsa/add_pathsz -> () for default/cache forms
+//!   del_paths_mixed             -> ()
+//!   clear_cache                 -> ()
 //!
 //! Test runs by default -- committed bytes need no live OTP at test time.
 //!
@@ -45,11 +50,11 @@ use erly_code::{
     AddPathOutcome, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
     LoadErrorReason, LoadOutcome, ModuleSource, ModuleStatus, PurgeResult, ReplacePathOutcome,
     SetPathOutcome, SoftPurgeResult, parse_add_path_reply, parse_all_loaded_reply,
-    parse_del_path_reply, parse_delete_reply, parse_ensure_loaded_reply,
-    parse_ensure_modules_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
-    parse_load_abs_reply, parse_load_binary_reply, parse_load_file_reply,
-    parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
-    parse_soft_purge_reply, parse_which_reply,
+    parse_bulk_path_reply, parse_clear_cache_reply, parse_del_path_reply, parse_delete_reply,
+    parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply, parse_get_mode_reply,
+    parse_get_path_reply, parse_is_loaded_reply, parse_load_abs_reply, parse_load_binary_reply,
+    parse_load_file_reply, parse_module_status_reply, parse_purge_reply, parse_replace_path_reply,
+    parse_set_path_reply, parse_soft_purge_reply, parse_where_is_file_reply, parse_which_reply,
 };
 use erly_etf::{Term, decode_with_prefix};
 
@@ -114,10 +119,23 @@ fn code_decoders_match_otp() {
             "which_present" => assert_which_file(entry, reply),
             "which_absent" => assert_which_absent(entry, reply),
             "which_preloaded" => assert_which_preloaded(entry, reply),
+            "where_is_file_present" => assert_where_is_file_present(entry, reply),
+            "where_is_file_absent" => assert_where_is_file_absent(entry, reply),
+            "is_loaded_file" => assert_is_loaded_file(entry, reply),
+            "is_loaded_preloaded" => assert_is_loaded_preloaded(entry, reply),
+            "is_loaded_absent" => assert_is_loaded_absent(entry, reply),
             "module_status_loaded" => assert_module_status_loaded(entry, reply),
             "module_status_not_loaded" => assert_module_status_not_loaded(entry, reply),
             "get_path" => assert_get_path(entry, reply),
             "get_mode" => assert_get_mode(entry, reply),
+            "add_paths_default" => assert_bulk_path_ok(entry, reply, "code:add_paths/1"),
+            "add_paths_cache" => assert_bulk_path_ok(entry, reply, "code:add_paths/2"),
+            "add_pathsa_default" => assert_bulk_path_ok(entry, reply, "code:add_pathsa/1"),
+            "add_pathsa_nocache" => assert_bulk_path_ok(entry, reply, "code:add_pathsa/2"),
+            "add_pathsz_default" => assert_bulk_path_ok(entry, reply, "code:add_pathsz/1"),
+            "add_pathsz_cache" => assert_bulk_path_ok(entry, reply, "code:add_pathsz/2"),
+            "del_paths_mixed" => assert_bulk_path_ok(entry, reply, "code:del_paths/1"),
+            "clear_cache" => assert_clear_cache(entry, reply),
             "purge_no_kill" => assert_purge_no_kill(entry, reply),
             "soft_purge_purged" => assert_soft_purge_purged(entry, reply),
             "load_binary_loaded" => assert_load_binary_loaded(entry, reply),
@@ -242,6 +260,73 @@ fn assert_which_preloaded(entry: &Entry, reply: Term) {
         "{}: which for erlang must return Preloaded",
         entry.description
     );
+}
+
+fn assert_where_is_file_present(entry: &Entry, reply: Term) {
+    let path = parse_where_is_file_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_where_is_file_reply failed: {e:?}",
+            entry.description
+        )
+    });
+    let path = path.unwrap_or_else(|| {
+        panic!(
+            "{}: code.beam must be present on the code path",
+            entry.description
+        )
+    });
+    assert!(
+        path.ends_with("/code.beam"),
+        "{}: unexpected code.beam path: {path}",
+        entry.description
+    );
+}
+
+fn assert_where_is_file_absent(entry: &Entry, reply: Term) {
+    let result = parse_where_is_file_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_where_is_file_reply failed: {e:?}",
+            entry.description
+        )
+    });
+    assert!(result.is_none(), "{}: expected None", entry.description);
+}
+
+fn assert_is_loaded_file(entry: &Entry, reply: Term) {
+    let result = parse_is_loaded_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_is_loaded_reply failed: {e:?}", entry.description));
+    assert!(
+        matches!(result, Some(ModuleSource::File(ref path)) if path.ends_with("/kernel.beam")),
+        "{}: expected kernel file source, got {result:?}",
+        entry.description
+    );
+}
+
+fn assert_is_loaded_preloaded(entry: &Entry, reply: Term) {
+    let result = parse_is_loaded_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_is_loaded_reply failed: {e:?}", entry.description));
+    assert_eq!(
+        result,
+        Some(ModuleSource::Preloaded),
+        "{}: erlang must be preloaded",
+        entry.description
+    );
+}
+
+fn assert_is_loaded_absent(entry: &Entry, reply: Term) {
+    let result = parse_is_loaded_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_is_loaded_reply failed: {e:?}", entry.description));
+    assert!(result.is_none(), "{}: expected None", entry.description);
+}
+
+fn assert_bulk_path_ok(entry: &Entry, reply: Term, call: &'static str) {
+    parse_bulk_path_reply(reply, call)
+        .unwrap_or_else(|e| panic!("{}: bulk path reply failed: {e:?}", entry.description));
+}
+
+fn assert_clear_cache(entry: &Entry, reply: Term) {
+    parse_clear_cache_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: clear_cache reply failed: {e:?}", entry.description));
 }
 
 /// Verify a `module_status` reply for a loaded module: must return `Loaded`.

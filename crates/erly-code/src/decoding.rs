@@ -1,7 +1,8 @@
 //! Decoding of `code:all_loaded/0`, `code:which/1`, `code:module_status/1`
 //! (single and list forms), `code:module_status/0`, `code:get_path/0`,
-//! `code:get_mode/0`, `code:purge/1`, `code:soft_purge/1`, the code-path
-//! family, and the code-loading family RPC replies.
+//! `code:get_mode/0`, `code:where_is_file/1`, `code:is_loaded/1`,
+//! `code:purge/1`, `code:soft_purge/1`, the code-path family, and the
+//! code-loading family RPC replies.
 //!
 //! Read-only / status entry points:
 //! - [`parse_all_loaded_reply`]: decodes the `all_loaded/0` module list.
@@ -16,6 +17,10 @@
 //! - [`parse_get_path_reply`]: decodes the `get_path/0` path list.
 //! - [`parse_get_mode_reply`]: decodes the `get_mode/0` atom as a typed
 //!   `CodeMode`.
+//! - [`parse_where_is_file_reply`]: decodes a filename charlist or
+//!   `non_existing`.
+//! - [`parse_is_loaded_reply`]: decodes `false` or
+//!   `{file, loaded_filename()}`.
 //!
 //! Mutating entry points:
 //! - [`parse_purge_reply`]: decodes the `purge/1` boolean as a typed
@@ -27,6 +32,9 @@
 //!   [`parse_add_pathz_reply`]: decode the shared `true | {error,
 //!   bad_directory}` shape as `AddPathOutcome`.
 //! - [`parse_del_path_reply`]: decodes `del_path/1` as `DelPathOutcome`.
+//! - [`parse_bulk_path_reply`]: decodes the literal `ok` returned by
+//!   `add_paths/1,2`, `add_pathsa/1,2`, `add_pathsz/1,2`, and
+//!   `del_paths/1`.
 //! - [`parse_set_path_reply`]: decodes `set_path/1` as `SetPathOutcome`.
 //! - [`parse_replace_path_reply`]: decodes `replace_path/2,3` as
 //!   `ReplacePathOutcome`.
@@ -37,6 +45,7 @@
 //! - [`parse_ensure_modules_loaded_reply`]: decodes `ok | {error,
 //!   [{Module, What}]}` as `EnsureModulesLoadedOutcome`.
 //! - [`parse_delete_reply`]: decodes `delete/1` as `DeleteResult`.
+//! - [`parse_clear_cache_reply`]: decodes `clear_cache/0` as `()`.
 //!
 //! Any unexpected shape returns a typed error carrying a
 //! `TermDescription` of the bad term; no value is synthesised.
@@ -413,6 +422,74 @@ pub fn parse_get_mode_reply(term: Term) -> Result<CodeMode, CodeError> {
         other => Err(CodeError::UnexpectedReply {
             call,
             got: describe_term(other),
+        }),
+    }
+}
+
+/// Parse `code:where_is_file/1` as an optional absolute path.
+pub fn parse_where_is_file_reply(term: Term) -> Result<Option<String>, CodeError> {
+    let call = "code:where_is_file/1";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    if matches!(&term, Term::Atom(atom) if atom.as_str() == "non_existing") {
+        return Ok(None);
+    }
+    decode_charlist_path(term, call, "filename").map(Some)
+}
+
+/// Parse `code:is_loaded/1` as an optional loaded-module source.
+pub fn parse_is_loaded_reply(mut term: Term) -> Result<Option<ModuleSource>, CodeError> {
+    let call = "code:is_loaded/1";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    if matches!(&term, Term::Atom(atom) if atom.as_str() == "false") {
+        return Ok(None);
+    }
+    match &mut term {
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "file") =>
+        {
+            let loaded = fields.pop().expect("two-element tuple");
+            decode_loaded_filename(loaded, call).map(Some)
+        }
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+/// Parse the literal `ok` reply shared by bulk path mutations.
+pub fn parse_bulk_path_reply(term: Term, call: &'static str) -> Result<(), CodeError> {
+    parse_ok_reply(term, call)
+}
+
+/// Parse the literal `ok` reply from `code:clear_cache/0`.
+pub fn parse_clear_cache_reply(term: Term) -> Result<(), CodeError> {
+    parse_ok_reply(term, "code:clear_cache/0")
+}
+
+fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), CodeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref atom) if atom.as_str() == "ok" => Ok(()),
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
         }),
     }
 }

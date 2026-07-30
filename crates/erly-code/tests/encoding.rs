@@ -6,17 +6,20 @@
 
 use erly_code::{
     PathCache, PathNameOrDir, RpcEnvelope, encode_add_path_cache_call, encode_add_path_call,
-    encode_add_patha_cache_call, encode_add_patha_call, encode_add_pathz_cache_call,
-    encode_add_pathz_call, encode_all_loaded_call, encode_del_path_call, encode_delete_call,
-    encode_ensure_loaded_call, encode_ensure_modules_loaded_call, encode_get_mode_call,
-    encode_get_path_call, encode_load_abs_call, encode_load_abs2_call, encode_load_binary_call,
+    encode_add_patha_cache_call, encode_add_patha_call, encode_add_paths_cache_call,
+    encode_add_paths_call, encode_add_pathsa_cache_call, encode_add_pathsa_call,
+    encode_add_pathsz_cache_call, encode_add_pathsz_call, encode_add_pathz_cache_call,
+    encode_add_pathz_call, encode_all_loaded_call, encode_clear_cache_call, encode_del_path_call,
+    encode_del_paths_call, encode_delete_call, encode_ensure_loaded_call,
+    encode_ensure_modules_loaded_call, encode_get_mode_call, encode_get_path_call,
+    encode_is_loaded_call, encode_load_abs_call, encode_load_abs2_call, encode_load_binary_call,
     encode_load_file_call, encode_module_status_all_call, encode_module_status_call,
     encode_module_status_list_call, encode_purge_call, encode_replace_path_cache_call,
     encode_replace_path_call, encode_set_path_cache_call, encode_set_path_call,
-    encode_soft_purge_call, encode_which_call,
+    encode_soft_purge_call, encode_where_is_file_call, encode_which_call,
 };
 use erly_etf::Term;
-use erly_otp_harness::mock::atom;
+use erly_otp_harness::mock::{atom, charlist};
 
 fn make_atom(s: &str) -> erly_symbols::Atom {
     atom(s)
@@ -616,4 +619,124 @@ fn delete_module_function_and_args() {
     assert_eq!(elems.len(), 1);
     assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "oracle_lb"));
     assert_eq!(env.label, "code:delete");
+}
+
+// ---------------------------------------------------------------------------
+// code:where_is_file/1, code:is_loaded/1, code:clear_cache/0
+// ---------------------------------------------------------------------------
+
+#[test]
+fn where_is_file_encodes_filename_charlist() {
+    let env = encode_where_is_file_call("kernel.app");
+    assert_eq!(env.module.as_str(), "code");
+    assert_eq!(env.function.as_str(), "where_is_file");
+    assert_eq!(extract_list_elements(&env.args), &[charlist("kernel.app")]);
+    assert_eq!(env.label, "code:where_is_file/1");
+}
+
+#[test]
+fn is_loaded_encodes_module_atom() {
+    let env = encode_is_loaded_call(&make_atom("kernel"));
+    assert_eq!(env.function.as_str(), "is_loaded");
+    assert!(matches!(
+        extract_list_elements(&env.args),
+        [Term::Atom(module)] if module.as_str() == "kernel"
+    ));
+    assert_eq!(env.label, "code:is_loaded/1");
+}
+
+#[test]
+fn clear_cache_encodes_no_arguments() {
+    let env = encode_clear_cache_call();
+    assert_eq!(env.function.as_str(), "clear_cache");
+    assert_eq!(env.args, Term::Nil);
+    assert_eq!(env.label, "code:clear_cache/0");
+}
+
+// ---------------------------------------------------------------------------
+// Bulk code-path mutations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn add_paths_encodes_path_list_in_input_order() {
+    let dirs = vec!["/first".to_owned(), "/second".to_owned()];
+    let env = encode_add_paths_call(&dirs);
+    let args = extract_list_elements(&env.args);
+    assert_eq!(
+        extract_list_elements(&args[0]),
+        &[charlist("/first"), charlist("/second")]
+    );
+    assert_eq!(env.function.as_str(), "add_paths");
+    assert_eq!(env.label, "code:add_paths/1");
+}
+
+#[test]
+fn empty_bulk_path_list_encodes_nil() {
+    for env in [
+        encode_add_paths_call(&[]),
+        encode_add_pathsa_call(&[]),
+        encode_add_pathsz_call(&[]),
+    ] {
+        assert_eq!(extract_list_elements(&env.args), &[Term::Nil]);
+    }
+}
+
+#[test]
+fn bulk_path_cache_options_encode_exact_atoms_and_arities() {
+    let dirs = vec!["/tmp".to_owned()];
+    let cases = [
+        (
+            encode_add_paths_cache_call(&dirs, PathCache::Cache),
+            "add_paths",
+            "cache",
+            "code:add_paths/2",
+        ),
+        (
+            encode_add_pathsa_cache_call(&dirs, PathCache::NoCache),
+            "add_pathsa",
+            "nocache",
+            "code:add_pathsa/2",
+        ),
+        (
+            encode_add_pathsz_cache_call(&dirs, PathCache::Cache),
+            "add_pathsz",
+            "cache",
+            "code:add_pathsz/2",
+        ),
+    ];
+    for (env, function, cache, label) in cases {
+        let args = extract_list_elements(&env.args);
+        assert_eq!(args.len(), 2);
+        assert!(matches!(&args[1], Term::Atom(atom) if atom.as_str() == cache));
+        assert_eq!(env.function.as_str(), function);
+        assert_eq!(env.label, label);
+    }
+}
+
+#[test]
+fn bulk_path_variants_keep_distinct_function_names() {
+    let dirs = vec!["/tmp".to_owned()];
+    assert_eq!(
+        encode_add_pathsa_call(&dirs).function.as_str(),
+        "add_pathsa"
+    );
+    assert_eq!(
+        encode_add_pathsz_call(&dirs).function.as_str(),
+        "add_pathsz"
+    );
+}
+
+#[test]
+fn del_paths_encodes_mixed_names_and_directories() {
+    let values = vec![
+        PathNameOrDir::Name(make_atom("kernel")),
+        PathNameOrDir::Dir("/tmp/custom".to_owned()),
+    ];
+    let env = encode_del_paths_call(&values);
+    let args = extract_list_elements(&env.args);
+    let values = extract_list_elements(&args[0]);
+    assert!(matches!(&values[0], Term::Atom(name) if name.as_str() == "kernel"));
+    assert_eq!(values[1], charlist("/tmp/custom"));
+    assert_eq!(env.function.as_str(), "del_paths");
+    assert_eq!(env.label, "code:del_paths/1");
 }

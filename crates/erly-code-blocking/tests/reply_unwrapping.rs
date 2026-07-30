@@ -17,7 +17,7 @@ use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_
 use erly_code_blocking::{
     AddPathOutcome, CodeClient, CodeClientError, CodeMode, DelPathOutcome, DeleteResult,
     EnsureModulesLoadedOutcome, LoadErrorReason, LoadOutcome, ModuleSource, ModuleStatus,
-    PathNameOrDir, PurgeResult, ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
+    PathCache, PathNameOrDir, PurgeResult, ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
 };
 
 fn build_live(replies: Vec<Term>) -> CodeClient<MockAdapter> {
@@ -584,4 +584,73 @@ fn delete_false_reply_returns_deleted_false() {
     let mut live = build_live(vec![atom_term("false")]);
     let result = live.delete(&atom("busy_module")).expect("delete");
     assert_eq!(result, DeleteResult { deleted: false });
+}
+
+// ---------------------------------------------------------------------------
+// Filename, loaded-module, bulk path, and cache operations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filename_and_loaded_module_queries_flow_through_client() {
+    let replies = vec![
+        charlist("/otp/lib/kernel.app"),
+        atom_term("non_existing"),
+        Term::Tuple(vec![atom_term("file"), atom_term("preloaded")]),
+        atom_term("false"),
+    ];
+    let mut live = build_live(replies);
+    assert_eq!(
+        live.where_is_file("kernel.app").unwrap(),
+        Some("/otp/lib/kernel.app".to_owned())
+    );
+    assert_eq!(live.where_is_file("missing.file").unwrap(), None);
+    assert_eq!(
+        live.is_loaded(&atom("erlang")).unwrap(),
+        Some(ModuleSource::Preloaded)
+    );
+    assert_eq!(live.is_loaded(&atom("missing_module")).unwrap(), None);
+}
+
+#[test]
+fn bulk_path_and_cache_variants_accept_otp_ok_replies() {
+    let mut live = build_live(vec![atom_term("ok"); 8]);
+    let dirs = vec!["/first".to_owned(), "/second".to_owned()];
+    live.add_paths(&dirs).unwrap();
+    live.add_paths_cache(&dirs, PathCache::Cache).unwrap();
+    live.add_pathsa(&dirs).unwrap();
+    live.add_pathsa_cache(&dirs, PathCache::NoCache).unwrap();
+    live.add_pathsz(&dirs).unwrap();
+    live.add_pathsz_cache(&dirs, PathCache::Cache).unwrap();
+    live.del_paths(&[
+        PathNameOrDir::Name(atom("kernel")),
+        PathNameOrDir::Dir("/tmp/custom".to_owned()),
+    ])
+    .unwrap();
+    live.clear_cache().unwrap();
+}
+
+#[test]
+fn new_client_methods_surface_codec_errors() {
+    let mut live = build_live(vec![atom_term("unexpected")]);
+    let err = live
+        .where_is_file("kernel.app")
+        .expect_err("unknown atom is not a filename");
+    assert!(matches!(err, CodeClientError::Codec(_)), "{err:?}");
+
+    let mut live = build_live(vec![atom_term("true")]);
+    let err = live
+        .add_paths(&[])
+        .expect_err("bulk path mutation expects ok");
+    assert!(matches!(err, CodeClientError::Codec(_)), "{err:?}");
+}
+
+#[test]
+fn new_client_methods_lift_badrpc() {
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let mut live = build_live(vec![badrpc]);
+    let err = live.clear_cache().expect_err("badrpc must remain typed");
+    assert!(
+        matches!(err, CodeClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
 }

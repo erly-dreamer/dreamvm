@@ -3,11 +3,13 @@
 %% code_probe.erl -- Erlang side of the erly-code differential oracle.
 %%
 %% Pins the `code:all_loaded/0`, `code:which/1`, `code:module_status/1,0`,
-%% `code:get_path/0`, `code:get_mode/0`, `code:purge/1`, `code:soft_purge/1`,
-%% the code-path family (`add_path`, `add_patha`, `add_pathz`, `del_path`,
-%% `set_path`, `replace_path`), and the code-loading family (`load_file`,
-%% `load_abs`, `load_binary`, `ensure_loaded`, `ensure_modules_loaded`,
-%% `delete`) BIF decoders against the real OTP runtime.
+%% `code:get_path/0`, `code:get_mode/0`, `code:where_is_file/1`,
+%% `code:is_loaded/1`, `code:purge/1`, `code:soft_purge/1`, the code-path
+%% family (`add_path`, `add_patha`, `add_pathz`, `add_paths`, `add_pathsa`,
+%% `add_pathsz`, `del_path`, `del_paths`, `set_path`, `replace_path`,
+%% `clear_cache`), and the code-loading family (`load_file`, `load_abs`,
+%% `load_binary`, `ensure_loaded`, `ensure_modules_loaded`, `delete`) BIF
+%% decoders against the real OTP runtime.
 %%
 %% Architecture:
 %%   The probe starts one real OTP peer node via the `peer` module. The peer
@@ -145,6 +147,16 @@ invoke_bif(PeerNode, "which_absent", _) ->
     rpc:call(PeerNode, code, which, [oracle_absent_xyz]);
 invoke_bif(PeerNode, "which_preloaded", _) ->
     rpc:call(PeerNode, code, which, [erlang]);
+invoke_bif(PeerNode, "where_is_file_present", _) ->
+    rpc:call(PeerNode, code, where_is_file, ["code.beam"]);
+invoke_bif(PeerNode, "where_is_file_absent", _) ->
+    rpc:call(PeerNode, code, where_is_file, ["oracle_absent_xyz.beam"]);
+invoke_bif(PeerNode, "is_loaded_file", _) ->
+    rpc:call(PeerNode, code, is_loaded, [kernel]);
+invoke_bif(PeerNode, "is_loaded_preloaded", _) ->
+    rpc:call(PeerNode, code, is_loaded, [erlang]);
+invoke_bif(PeerNode, "is_loaded_absent", _) ->
+    rpc:call(PeerNode, code, is_loaded, [oracle_absent_xyz]);
 invoke_bif(PeerNode, "module_status_loaded", _) ->
     rpc:call(PeerNode, code, module_status, [kernel]);
 invoke_bif(PeerNode, "module_status_not_loaded", _) ->
@@ -153,6 +165,29 @@ invoke_bif(PeerNode, "get_path", _) ->
     rpc:call(PeerNode, code, get_path, []);
 invoke_bif(PeerNode, "get_mode", _) ->
     rpc:call(PeerNode, code, get_mode, []);
+invoke_bif(PeerNode, "add_paths_default", _) ->
+    rpc:call(PeerNode, code, add_paths,
+             [["/definitely/absent/bulk_paths_default"]]);
+invoke_bif(PeerNode, "add_paths_cache", _) ->
+    rpc:call(PeerNode, code, add_paths,
+             [["/definitely/absent/bulk_paths_cache"], cache]);
+invoke_bif(PeerNode, "add_pathsa_default", _) ->
+    rpc:call(PeerNode, code, add_pathsa,
+             [["/definitely/absent/bulk_pathsa_default"]]);
+invoke_bif(PeerNode, "add_pathsa_nocache", _) ->
+    rpc:call(PeerNode, code, add_pathsa,
+             [["/definitely/absent/bulk_pathsa_nocache"], nocache]);
+invoke_bif(PeerNode, "add_pathsz_default", _) ->
+    rpc:call(PeerNode, code, add_pathsz,
+             [["/definitely/absent/bulk_pathsz_default"]]);
+invoke_bif(PeerNode, "add_pathsz_cache", _) ->
+    rpc:call(PeerNode, code, add_pathsz,
+             [["/definitely/absent/bulk_pathsz_cache"], cache]);
+invoke_bif(PeerNode, "del_paths_mixed", _) ->
+    rpc:call(PeerNode, code, del_paths,
+             [[oracle_absent_xyz, "/definitely/absent/bulk_del_paths"]]);
+invoke_bif(PeerNode, "clear_cache", _) ->
+    rpc:call(PeerNode, code, clear_cache, []);
 invoke_bif(PeerNode, "purge_no_kill", _) ->
     %% oracle_eph was loaded once; no processes run it. purge returns false
     %% (no processes killed). The module has no old-code slot at this point

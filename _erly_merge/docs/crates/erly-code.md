@@ -68,11 +68,14 @@ Reference: `lib/kernel/src/code.erl` and
 
 ### Crate-wide shape
 
-Twenty-seven public encoders, twenty-two public decoders, one shared error
+Thirty-seven public encoders, twenty-six public decoders, one shared error
 type. All functions are pure: `Term` in, `Result<T, CodeError>` out. No
-I/O, no `Adapter`, no connection management. (Four encoders --
+I/O, no `Adapter`, no connection management. (Seven singular and bulk
+path encoders --
 `encode_add_path_cache_call`, `encode_add_patha_cache_call`,
-`encode_add_pathz_cache_call`, `encode_set_path_cache_call` -- are
+`encode_add_pathz_cache_call`, `encode_add_paths_cache_call`,
+`encode_add_pathsa_cache_call`, `encode_add_pathsz_cache_call`,
+`encode_set_path_cache_call` -- are
 explicit-`Cache`-argument siblings of an existing encoder and reuse that
 encoder's decoder; the reply shape does not depend on the `Cache` flag.)
 
@@ -85,6 +88,12 @@ round trip through an `Adapter`, and feeds replies to these decoders.
   call. Args is `Nil` (no arguments).
 - `encode_which_call(module: &Atom) -> RpcEnvelope` -- the
   `code:which(Module)` form.
+- `encode_where_is_file_call(filename: &str) -> RpcEnvelope` -- the
+  `code:where_is_file(Filename)` form. The filename is encoded as a
+  charlist.
+- `encode_is_loaded_call(module: &Atom) -> RpcEnvelope` -- the
+  `code:is_loaded(Module)` form. Unlike `which/1`, this only inspects the
+  loaded-module table.
 - `encode_module_status_call(module: &Atom) -> RpcEnvelope` -- the
   single-atom `code:module_status(Module)` form.
   Reference: `lib/kernel/src/code.erl:2083-2089`.
@@ -114,9 +123,21 @@ round trip through an `Adapter`, and feeds replies to these decoders.
   -- the explicit-`Cache` 2-arity siblings of the three encoders above.
   Reply shape is identical; decode with `parse_add_path_reply` /
   `parse_add_patha_reply` / `parse_add_pathz_reply`.
+- `encode_add_paths_call(dirs: &[String]) -> RpcEnvelope`,
+  `encode_add_pathsa_call(dirs: &[String]) -> RpcEnvelope`,
+  `encode_add_pathsz_call(dirs: &[String]) -> RpcEnvelope` -- bulk path
+  insertion. OTP adds `add_pathsa` inputs at the front in reverse input
+  order; `add_paths` and `add_pathsz` add at the end.
+- `encode_add_paths_cache_call`, `encode_add_pathsa_cache_call`,
+  `encode_add_pathsz_cache_call` -- explicit `PathCache` forms of the
+  bulk path insertions. The default `add_paths/1` operation uses
+  `nocache`.
 - `encode_del_path_call(name_or_dir: &PathNameOrDir) -> RpcEnvelope` --
   the `code:del_path(NameOrDir)` form. `PathNameOrDir::Name` encodes an
   atom; `PathNameOrDir::Dir` encodes a charlist.
+- `encode_del_paths_call(names_or_dirs: &[PathNameOrDir]) -> RpcEnvelope`
+  -- the `code:del_paths(NamesOrDirs)` form. Mixed atom names and charlist
+  directories are accepted.
 - `encode_set_path_call(paths: &[String]) -> RpcEnvelope` -- the
   `code:set_path(PathList)` form. Each path is a charlist.
 - `encode_set_path_cache_call(paths: &[String], cache: PathCache) -> RpcEnvelope`
@@ -142,12 +163,15 @@ round trip through an `Adapter`, and feeds replies to these decoders.
   the `code:ensure_modules_loaded(Modules)` form.
 - `encode_delete_call(module: &Atom) -> RpcEnvelope` -- the
   `code:delete(Module)` form.
+- `encode_clear_cache_call() -> RpcEnvelope` -- the
+  `code:clear_cache()` form.
 
 ### Destructive verbs
 
 `code:purge/1`, `code:soft_purge/1`, the code-path family (`add_path`,
-`add_patha`, `add_pathz`, `del_path`, `set_path`, `replace_path`), and the
-code-loading family (`load_file`, `load_abs`, `load_binary`,
+`add_patha`, `add_pathz`, `add_paths`, `add_pathsa`, `add_pathsz`,
+`del_path`, `del_paths`, `set_path`, `replace_path`, `clear_cache`), and
+the code-loading family (`load_file`, `load_abs`, `load_binary`,
 `ensure_loaded`, `ensure_modules_loaded`, `delete`) are included in this
 codec (not deferred to a separate control crate) per the
 BIF-codec-completeness discipline: mutating verbs belong in the codec
@@ -186,6 +210,16 @@ OTP type: `[{module(), loaded_filename()}]` where
 - `Some(ModuleSource::Preloaded)` for the atom `preloaded`.
 - `Some(ModuleSource::CoverCompiled)` for the atom `cover_compiled`.
 
+**`where_is_file`** -- `Option<String>`:
+- `None` when OTP returns `non_existing`.
+- `Some(path)` when OTP returns the absolute filename as a charlist.
+
+**`is_loaded`** -- `Option<ModuleSource>`:
+- `None` when OTP returns `false`.
+- `Some(source)` when OTP returns `{file, loaded_filename()}`.
+- It does not search the code path. Use `which/1` when that search is
+  required.
+
 **`module_status` (single-module form)** -- `ModuleStatus` enum:
 `NotLoaded`, `Loaded`, `Modified`, or `Removed`. Maps directly to the
 four OTP atoms. Reference: `lib/kernel/src/code.erl:2083-2089`.
@@ -222,10 +256,17 @@ the two OTP atoms `interactive` and `embedded`. Unknown atoms surface as
 - `Added` -- OTP returned `true`.
 - `BadDirectory` -- OTP returned `{error, bad_directory}`.
 
+**`add_paths` / `add_pathsa` / `add_pathsz`** -- `()`. OTP always
+returns `ok`; individual invalid directories are skipped. The explicit
+`cache | nocache` forms have the same reply.
+
 **`del_path`** -- `DelPathOutcome` enum:
 - `Deleted` -- OTP returned `true`.
 - `NotFound` -- OTP returned `false`.
 - `BadName` -- OTP returned `{error, bad_name}`.
+
+**`del_paths` / `clear_cache`** -- `()`. Both require the literal `ok`
+reply; malformed replies remain typed errors.
 
 **`set_path`** -- `SetPathOutcome` enum:
 - `Set` -- OTP returned `true`.
@@ -302,7 +343,8 @@ consolidation discipline.
   `del_path` / `set_path` / `replace_path` error atoms,
   `LoadErrorReason` atoms): an atom outside the known set surfaces
   `UnknownAtomValue`, never a default variant or a fabricated value.
-- Paths from `all_loaded` and `which` arrive as charlists over dist
+- Paths from `all_loaded`, `which`, `where_is_file`, and `is_loaded`
+  arrive as charlists over dist
   (OTP sends only charlists for `file:filename()` paths over the
   distribution protocol); the decoder handles charlists exclusively.
 
@@ -317,9 +359,6 @@ consolidation discipline.
   verbs. The code server is always running on a functioning
   node; these are not BIF-style encode-RPC-parse-reply calls a
   tool builder reaches for.
-- **`code:is_loaded/1`.** Superseded by `module_status/1` for
-  callers who need to distinguish loaded/not-loaded;
-  `is_loaded/1` provides less information.
 - **Async / tokio.** ADR 0002 deferral. Foundation crates are
   sans-io.
 - **Salsa.** ADR 0003.
@@ -335,8 +374,7 @@ codec shape that belonged in this codec per the BIF-codec-completeness
 discipline. All of them, plus `load_abs/2` and `replace_path/3` (not
 explicitly named in the original gap list but same shape), have since
 shipped: see *Encoders*, *Per-BIF reply shapes*, and the DoD checklist
-below. The differential oracle was extended in the same release pass
-(`tests/oracle.rs`, 24 scenarios).
+below. The differential oracle was extended in the same release pass.
 
 `code:add_path/2`, `code:add_patha/2`, `code:add_pathz/2`, and
 `code:set_path/2` (the explicit-`Cache`-argument arities) also shipped in
@@ -345,17 +383,29 @@ this pass: `encode_add_path_cache_call`, `encode_add_patha_cache_call`,
 its 1-arity sibling's decoder since the `Cache` flag does not change the
 reply shape.
 
+The bulk path operations (`add_paths/1,2`, `add_pathsa/1,2`,
+`add_pathsz/1,2`, `del_paths/1`), filename and loaded-module queries
+(`where_is_file/1`, `is_loaded/1`), and `clear_cache/0` are also
+implemented. Their `ok`, optional-path, and loaded-source wire shapes are
+pinned against OTP in the differential oracle.
+
 ## Definition of done for v0.1
 
 - [x] `encode_all_loaded_call`, `encode_which_call`,
+  `encode_where_is_file_call`, `encode_is_loaded_call`,
   `encode_module_status_call`, `encode_module_status_list_call`,
   `encode_module_status_all_call`, `encode_purge_call`,
-  `encode_soft_purge_call`, `encode_get_path_call`, `encode_get_mode_call`
+  `encode_soft_purge_call`, `encode_get_path_call`, `encode_get_mode_call`,
+  `encode_clear_cache_call`
   produce correct `RpcEnvelope` values (module, function, args, label).
 - [x] `parse_all_loaded_reply` decodes module/source lists and typed
   errors including the three `ModuleSource` variants.
 - [x] `parse_which_reply` decodes `non_existing` as `None`, file charlists
   as `File(path)`, and the two special atoms.
+- [x] `parse_where_is_file_reply` and `parse_is_loaded_reply` preserve
+  OTP's distinct optional filename and loaded-module shapes.
+- [x] Bulk path encoders cover all default and explicit-cache arities;
+  `parse_bulk_path_reply` and `parse_clear_cache_reply` require `ok`.
 - [x] `parse_module_status_reply` maps all four OTP atoms and surfaces
   unknown atoms as `UnknownAtomValue`.
 - [x] `parse_module_status_list_reply` decodes `[{module(), module_status()}]`
@@ -408,9 +458,10 @@ reply shape.
 - [x] No `erly-erldist-blocking` dep in `Cargo.toml`.
 - [x] `just gate` passes (fmt-check + check-layers).
 - [x] `cargo clippy -p erly-code --all-targets -- -D warnings` passes.
-- [x] ADR 0008 differential oracle committed (`tests/fixtures/code_oracle.toml`,
-  24 scenarios, generated by `cargo xtask gen-code-oracle`); oracle test
-  runs by default in `tests/oracle.rs`.
+- [x] ADR 0008 differential oracle committed
+  (`tests/fixtures/code_oracle.toml`, generated by
+  `cargo xtask gen-code-oracle`); oracle test runs by default in
+  `tests/oracle.rs`.
 - [x] This scope doc present, sections complete.
 
 ## Trust model
@@ -482,13 +533,16 @@ strings -> charlist term -> decoded strings; exercises the SmallInteger
 codepoint path).
 
 **Differential oracle in `tests/oracle.rs`.** ADR 0008 oracle against the
-mise-pinned OTP (generated by `cargo xtask gen-code-oracle`). 24 scenarios
-covering all distinct decoder branches:
+mise-pinned OTP (generated by `cargo xtask gen-code-oracle`). Scenarios
+cover all distinct decoder branches:
 
 - `all_loaded` -> `Vec<ModuleEntry>` non-empty (kernel and lists present)
 - `which` -> `Some(ModuleSource::File(...))` (kernel, file-loaded)
 - `which` -> `None` (non_existing sentinel for absent module)
 - `which` -> `Some(ModuleSource::Preloaded)` (erlang, preloaded)
+- `where_is_file` -> `Some(path)` for `code.beam` and `None` for an
+  absent filename
+- `is_loaded` -> file-loaded, preloaded, and absent-module branches
 - `module_status` -> `Loaded` (kernel)
 - `module_status` -> `NotLoaded` (absent module)
 - `get_path` -> `Vec<String>` non-empty
@@ -512,6 +566,10 @@ covering all distinct decoder branches:
   basename per `code_server.erl`'s `check_pars/2`) and
   `ReplacePathOutcome::BadDirectory`
 - `set_path` -> `SetPathOutcome::Set` (current path plus `/tmp`)
+- `add_paths`, `add_pathsa`, `add_pathsz` -> `()` for the default and
+  explicit cache-policy forms, including invalid-directory skipping
+- `del_paths` -> `()` for mixed atom-name and charlist-directory inputs
+- `clear_cache` -> `()`
 
 The five path-mutating scenarios (`add_pathz` x2, `del_path` x2,
 `replace_path` x2, `set_path`) run in a fixed dependency order against
@@ -520,7 +578,7 @@ note.
 
 Runs by default; committed bytes need no live OTP at test time.
 
-**Inline decoder and badrpc routing tests (`src/decoding.rs`, 59 tests).**
+**Inline decoder and badrpc routing tests (`src/decoding.rs`).**
 Per-function unit cases at a lower abstraction level, plus per-BIF `nodedown`
 and `exit`-preserving badrpc routing for the original nine BIFs (18 tests).
 These are the only systematic per-BIF badrpc coverage for `get_mode`,

@@ -72,7 +72,7 @@ test strategy).
 ### Crate-wide shape
 
 One struct (`CodeClient<A: Adapter>`), three entry-point constructors,
-twenty-six BIF-wrapper methods, one error type (`CodeClientError`), and
+thirty-six BIF-wrapper methods, one error type (`CodeClientError`), and
 re-exports of the codec's public surface.
 
 ### Entry points
@@ -114,6 +114,14 @@ type system enforces it. The same non-error-outcome discipline applies to
 `DeleteResult { deleted: false }` -- every one of these is a domain result
 carried in `Ok`, never coerced into `CodeClientError`.
 
+The query surface also includes `where_is_file` and `is_loaded`. Bulk
+path mutation is exposed as `add_paths`, `add_pathsa`, `add_pathsz`, and
+`del_paths`, with explicit-cache siblings for each bulk addition.
+`add_pathsa` follows OTP by inserting at the front in reverse input order.
+Every bulk operation returns `Result<(), CodeClientError>` because OTP
+reports `ok` after processing the list rather than returning per-path
+outcomes. `clear_cache` has the same typed `()` success.
+
 ### Error type
 
 `CodeClientError` wraps `CodeError` via an explicit `From<CodeError>` impl
@@ -151,13 +159,17 @@ This crate is blocking-only.
 - [x] `CodeClient::connect`, `with_adapter` present; `connect` uses
   fabricated `LocalCaller` per ADR 0022.
 - [x] `all_loaded`, `which`, `module_status`, `module_status_all`,
-  `get_path`, `get_mode`, `purge`, `soft_purge` methods implemented
-  and tested.
+  `get_path`, `get_mode`, `where_is_file`, `is_loaded`, `purge`,
+  `soft_purge`, `clear_cache` methods implemented and tested.
 - [x] `add_path`, `add_patha`, `add_pathz`, `add_path_cache`,
   `add_patha_cache`, `add_pathz_cache`, `del_path`, `set_path`,
   `set_path_cache`, `replace_path`, `replace_path_cache`, `load_file`,
   `load_abs`, `load_abs2`, `load_binary`, `ensure_loaded`,
   `ensure_modules_loaded`, `delete` methods implemented and tested.
+- [x] `add_paths`, `add_paths_cache`, `add_pathsa`,
+  `add_pathsa_cache`, `add_pathsz`, `add_pathsz_cache`, and `del_paths`
+  methods implemented and tested with both cache options and mixed
+  name/directory deletion inputs.
 - [x] `purge`, `soft_purge`, and the code-path / code-loading family
   methods have doc-comments marking them destructive.
 - [x] `soft_purge` returns `Ok(BlockedByProcess)` for a `false` wire
@@ -166,10 +178,11 @@ This crate is blocking-only.
   `BadRpc` top-level; adds `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`.
 - [x] `tests/lifecycle.rs` -- reentrant-in-sequence, drop, codec-error
   recovery, adapter-failure, peer accessor, NodeDown routing.
-- [x] `tests/reply_unwrapping.rs` -- happy-path drive-loop tests for all
-  five BIFs, including `soft_purge false -> BlockedByProcess` (not error).
-- [x] `tests/realotp.rs` -- self-skipping; covers all three read verbs and
-  the purge / soft_purge compile-and-load round trips.
+- [x] `tests/reply_unwrapping.rs` -- happy-path drive-loop tests for every
+  method family, including `soft_purge false -> BlockedByProcess` (not
+  error), options, malformed replies, and `BadRpc`.
+- [x] `tests/realotp.rs` -- self-skipping; covers reads, bulk path and
+  cache mutations, and purge / soft-purge compile-and-load round trips.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
 - [x] `cargo clippy -p erly-code-blocking --all-targets -- -D warnings`

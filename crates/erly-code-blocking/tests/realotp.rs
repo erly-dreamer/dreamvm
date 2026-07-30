@@ -32,7 +32,8 @@
 use std::time::Duration;
 
 use erly_code_blocking::{
-    CodeClient, CodeClientError, CodeMode, ModuleStatus, PurgeResult, SoftPurgeResult,
+    CodeClient, CodeClientError, CodeMode, ModuleSource, ModuleStatus, PathCache, PathNameOrDir,
+    PurgeResult, SoftPurgeResult,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use erly_symbols::Atom;
@@ -152,6 +153,62 @@ fn code_live_state_inspection_verbs_against_real_otp() {
         CodeMode::Interactive,
         "harness fixture should boot in interactive mode"
     );
+
+    let code_beam = live
+        .where_is_file("code.beam")
+        .expect("where_is_file code.beam");
+    assert!(
+        matches!(&code_beam, Some(path) if path.ends_with("/code.beam")),
+        "code.beam should be present on the code path: {code_beam:?}"
+    );
+    assert_eq!(
+        live.where_is_file("erly_code_absent_xyz.beam")
+            .expect("where_is_file absent"),
+        None
+    );
+    assert!(
+        matches!(
+            live.is_loaded(&Atom::known("kernel"))
+                .expect("is_loaded kernel"),
+            Some(ModuleSource::File(path)) if path.ends_with("/kernel.beam")
+        ),
+        "kernel should be loaded from a BEAM file"
+    );
+    assert_eq!(
+        live.is_loaded(&Atom::known("erly_code_absent_xyz"))
+            .expect("is_loaded absent"),
+        None
+    );
+
+    live.close();
+}
+
+/// Bulk code-path and cache operations against OTP.
+#[test]
+fn code_live_bulk_path_and_cache_verbs_against_real_otp() {
+    let spec = OtpNodeSpec::new("codebulkpathtest");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+    let dirs = vec!["/definitely/absent/erly_code_bulk_path".to_owned()];
+    live.add_paths(&dirs).expect("add_paths");
+    live.add_paths_cache(&dirs, PathCache::Cache)
+        .expect("add_paths cache");
+    live.add_pathsa(&dirs).expect("add_pathsa");
+    live.add_pathsa_cache(&dirs, PathCache::NoCache)
+        .expect("add_pathsa nocache");
+    live.add_pathsz(&dirs).expect("add_pathsz");
+    live.add_pathsz_cache(&dirs, PathCache::Cache)
+        .expect("add_pathsz cache");
+    live.del_paths(&[
+        PathNameOrDir::Name(Atom::known("erly_code_absent_xyz")),
+        PathNameOrDir::Dir("/definitely/absent/erly_code_bulk_path".to_owned()),
+    ])
+    .expect("del_paths");
+    live.clear_cache().expect("clear_cache");
 
     live.close();
 }

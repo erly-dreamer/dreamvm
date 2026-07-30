@@ -72,7 +72,7 @@ test strategy).
 ### Crate-wide shape
 
 One struct (`CodeTokioClient<A: AsyncAdapter + Send + 'static>`), two
-entry-point constructors, twenty-six async BIF-wrapper methods, two timeout
+entry-point constructors, thirty-six async BIF-wrapper methods, two timeout
 accessors, one peer accessor, one graceful shutdown method, one error type
 (`CodeTokioClientError`), and re-exports of the codec's public surface.
 
@@ -107,11 +107,17 @@ exactly:
 - `module_status_all(&self) -> Result<Vec<(Atom, ModuleStatus)>, CodeTokioClientError>`
 - `get_path(&self) -> Result<Vec<String>, CodeTokioClientError>`
 - `get_mode(&self) -> Result<CodeMode, CodeTokioClientError>`
+- `where_is_file(&self, filename: &str) -> Result<Option<String>, CodeTokioClientError>`
+- `is_loaded(&self, module: &Atom) -> Result<Option<ModuleSource>, CodeTokioClientError>`
+- `clear_cache(&self) -> Result<(), CodeTokioClientError>` -- **DESTRUCTIVE**
 - `purge(&self, module: &Atom) -> Result<PurgeResult, CodeTokioClientError>` -- **DESTRUCTIVE**
 - `soft_purge(&self, module: &Atom) -> Result<SoftPurgeResult, CodeTokioClientError>` -- **DESTRUCTIVE, safe**
 - `add_path` / `add_patha` / `add_pathz(&self, dir: &str) -> Result<AddPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
 - `add_path_cache` / `add_patha_cache` / `add_pathz_cache(&self, dir: &str, cache: PathCache) -> Result<AddPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `add_paths` / `add_pathsa` / `add_pathsz(&self, dirs: &[String]) -> Result<(), CodeTokioClientError>` -- **DESTRUCTIVE**
+- `add_paths_cache` / `add_pathsa_cache` / `add_pathsz_cache(&self, dirs: &[String], cache: PathCache) -> Result<(), CodeTokioClientError>` -- **DESTRUCTIVE**
 - `del_path(&self, name_or_dir: &PathNameOrDir) -> Result<DelPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `del_paths(&self, names_or_dirs: &[PathNameOrDir]) -> Result<(), CodeTokioClientError>` -- **DESTRUCTIVE**
 - `set_path(&self, paths: &[String]) -> Result<SetPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
 - `set_path_cache(&self, paths: &[String], cache: PathCache) -> Result<SetPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
 - `replace_path(&self, name: &Atom, dir: &str) -> Result<ReplacePathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
@@ -207,13 +213,17 @@ exposes.
   performs dist handshake + local-caller synthesis via `erly-erldist-tokio`
   per ADR 0022.
 - [x] `all_loaded`, `which`, `module_status`, `module_status_all`,
-  `get_path`, `get_mode`, `purge`, `soft_purge` methods implemented
-  and tested.
+  `get_path`, `get_mode`, `where_is_file`, `is_loaded`, `purge`,
+  `soft_purge`, `clear_cache` methods implemented and tested.
 - [x] `add_path`, `add_patha`, `add_pathz`, `add_path_cache`,
   `add_patha_cache`, `add_pathz_cache`, `del_path`, `set_path`,
   `set_path_cache`, `replace_path`, `replace_path_cache`, `load_file`,
   `load_abs`, `load_abs2`, `load_binary`, `ensure_loaded`,
   `ensure_modules_loaded`, `delete` methods implemented and tested.
+- [x] `add_paths`, `add_paths_cache`, `add_pathsa`,
+  `add_pathsa_cache`, `add_pathsz`, `add_pathsz_cache`, and `del_paths`
+  methods implemented and tested with both cache options and mixed
+  name/directory deletion inputs.
 - [x] `purge`, `soft_purge`, and the code-path / code-loading family
   methods have doc-comments marking them destructive.
 - [x] `soft_purge` returns `Ok(SoftPurgeResult::BlockedByProcess)` for a
@@ -222,9 +232,9 @@ exposes.
 - [x] `CodeTokioClientError` implements `From<DriveError<A::Error>>` and
   `From<CodeError>`; lifts `BadRpc` top-level; adds `Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `DriverGone`.
-- [x] `tests/reply_unwrapping.rs` -- 25 async tests: happy-path drive-loop
-  sanity tests for every BIF method plus adapter-send-error (`NodeDown`)
-  and `BadRpc` detection.
+- [x] `tests/reply_unwrapping.rs` -- happy-path drive-loop tests for every
+  method family plus options, malformed replies, adapter-send-error
+  (`NodeDown`), and `BadRpc` detection.
 - [x] `src/error.rs` inline tests (8) -- `From` impl round-trips, display
   assertions, and timeout / node-down mapping.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.

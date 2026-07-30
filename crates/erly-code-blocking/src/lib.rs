@@ -57,14 +57,16 @@
 //!   [`CodeClient::connect`] (standalone) or
 //!   [`CodeClient::with_adapter`] (pre-existing transport).
 //! - **Query methods**: `all_loaded`, `which`, `module_status`,
-//!   `module_status_all`, `get_path`, `get_mode`.
+//!   `module_status_all`, `get_path`, `get_mode`, `where_is_file`,
+//!   `is_loaded`.
 //! - **Mutation methods**: `purge` (kills processes still running old
 //!   code), `soft_purge` (refuses to purge when a process is still on
 //!   the old version; returns `SoftPurgeResult::BlockedByProcess`),
-//!   `add_path` / `add_patha` / `add_pathz`, `del_path`, `set_path`,
-//!   `replace_path` / `replace_path_cache`, `load_file`, `load_abs` /
-//!   `load_abs2`, `load_binary`, `ensure_loaded`, `ensure_modules_loaded`,
-//!   `delete`.
+//!   `add_path` / `add_patha` / `add_pathz`, bulk `add_paths` /
+//!   `add_pathsa` / `add_pathsz`, `del_path` / `del_paths`, `set_path`,
+//!   `replace_path` / `replace_path_cache`, `clear_cache`, `load_file`,
+//!   `load_abs` / `load_abs2`, `load_binary`, `ensure_loaded`,
+//!   `ensure_modules_loaded`, `delete`.
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
@@ -104,19 +106,23 @@ pub use erly_code::{
     LoadErrorReason, LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PathCache,
     PathNameOrDir, PurgeResult, ReplacePathOutcome, RpcEnvelope, SetPathOutcome, SoftPurgeResult,
     TermDescription, encode_add_path_cache_call, encode_add_path_call, encode_add_patha_cache_call,
-    encode_add_patha_call, encode_add_pathz_cache_call, encode_add_pathz_call,
-    encode_all_loaded_call, encode_del_path_call, encode_delete_call, encode_ensure_loaded_call,
-    encode_ensure_modules_loaded_call, encode_get_mode_call, encode_get_path_call,
-    encode_load_abs_call, encode_load_abs2_call, encode_load_binary_call, encode_load_file_call,
+    encode_add_patha_call, encode_add_paths_cache_call, encode_add_paths_call,
+    encode_add_pathsa_cache_call, encode_add_pathsa_call, encode_add_pathsz_cache_call,
+    encode_add_pathsz_call, encode_add_pathz_cache_call, encode_add_pathz_call,
+    encode_all_loaded_call, encode_clear_cache_call, encode_del_path_call, encode_del_paths_call,
+    encode_delete_call, encode_ensure_loaded_call, encode_ensure_modules_loaded_call,
+    encode_get_mode_call, encode_get_path_call, encode_is_loaded_call, encode_load_abs_call,
+    encode_load_abs2_call, encode_load_binary_call, encode_load_file_call,
     encode_module_status_all_call, encode_module_status_call, encode_purge_call,
     encode_replace_path_cache_call, encode_replace_path_call, encode_set_path_cache_call,
-    encode_set_path_call, encode_soft_purge_call, encode_which_call, parse_add_path_reply,
-    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_del_path_reply,
-    parse_delete_reply, parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply,
-    parse_get_mode_reply, parse_get_path_reply, parse_load_abs_reply, parse_load_abs2_reply,
+    encode_set_path_call, encode_soft_purge_call, encode_where_is_file_call, encode_which_call,
+    parse_add_path_reply, parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply,
+    parse_bulk_path_reply, parse_clear_cache_reply, parse_del_path_reply, parse_delete_reply,
+    parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply, parse_get_mode_reply,
+    parse_get_path_reply, parse_is_loaded_reply, parse_load_abs_reply, parse_load_abs2_reply,
     parse_load_binary_reply, parse_load_file_reply, parse_module_status_all_reply,
     parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
-    parse_soft_purge_reply, parse_which_reply,
+    parse_soft_purge_reply, parse_where_is_file_reply, parse_which_reply,
 };
 
 // Re-export upstream dist / connection types callers compose with.

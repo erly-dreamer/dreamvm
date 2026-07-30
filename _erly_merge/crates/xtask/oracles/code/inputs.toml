@@ -71,6 +71,35 @@ bif         = "which_preloaded"
 call_arg    = "-"
 
 # ---------------------------------------------------------------------------
+# where_is_file and is_loaded
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "where_is_file code.beam returns an absolute filename"
+bif         = "where_is_file_present"
+call_arg    = "-"
+
+[[input]]
+description = "where_is_file absent filename returns non_existing"
+bif         = "where_is_file_absent"
+call_arg    = "-"
+
+[[input]]
+description = "is_loaded kernel returns a file source"
+bif         = "is_loaded_file"
+call_arg    = "-"
+
+[[input]]
+description = "is_loaded erlang returns preloaded"
+bif         = "is_loaded_preloaded"
+call_arg    = "-"
+
+[[input]]
+description = "is_loaded absent module returns false"
+bif         = "is_loaded_absent"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
 # module_status -- two distinct status atoms
 # ---------------------------------------------------------------------------
 
@@ -100,6 +129,50 @@ call_arg    = "-"
 [[input]]
 description = "get_mode returns interactive (default peer code-server mode)"
 bif         = "get_mode"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# Bulk paths and clear_cache -- literal ok replies
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "add_paths/1 skips an absent directory and returns ok"
+bif         = "add_paths_default"
+call_arg    = "-"
+
+[[input]]
+description = "add_paths/2 accepts cache and returns ok"
+bif         = "add_paths_cache"
+call_arg    = "-"
+
+[[input]]
+description = "add_pathsa/1 skips an absent directory and returns ok"
+bif         = "add_pathsa_default"
+call_arg    = "-"
+
+[[input]]
+description = "add_pathsa/2 accepts nocache and returns ok"
+bif         = "add_pathsa_nocache"
+call_arg    = "-"
+
+[[input]]
+description = "add_pathsz/1 skips an absent directory and returns ok"
+bif         = "add_pathsz_default"
+call_arg    = "-"
+
+[[input]]
+description = "add_pathsz/2 accepts cache and returns ok"
+bif         = "add_pathsz_cache"
+call_arg    = "-"
+
+[[input]]
+description = "del_paths/1 accepts mixed absent names and directories"
+bif         = "del_paths_mixed"
+call_arg    = "-"
+
+[[input]]
+description = "clear_cache/0 returns ok"
+bif         = "clear_cache"
 call_arg    = "-"
 
 # ---------------------------------------------------------------------------
