@@ -2540,10 +2540,12 @@ mod tests {
     fn safe_export_walk_is_stack_safe_across_all_recursive_carriers() {
         use dreamvm_term::{AtomIndex, FunClosure, NativeRecord};
 
+        let table = proc_table_with_lists_exports();
+        let lookup = Arc::clone(table.export_lookup().expect("test export lookup"));
         std::thread::Builder::new()
             .name("deep-safe-export-walk".into())
             .stack_size(64 * 1024)
-            .spawn(|| {
+            .spawn(move || {
                 let index =
                     |name: &str| AtomIndex::pack(Atom::from_utf8(name.as_bytes()).unwrap(), 0, 0);
                 let mut term = dreamvm_etf::binary_to_term(EXPORT_EXT_LISTS_MODULE_INFO_3).unwrap();
@@ -2572,11 +2574,7 @@ mod tests {
                         }),
                     };
                 }
-                let table = proc_table_with_lists_exports();
-                assert!(!all_external_mfas_active(
-                    &term,
-                    table.export_lookup().map(|lookup| lookup.as_ref()),
-                ));
+                assert!(!all_external_mfas_active(&term, Some(lookup.as_ref())));
 
                 let inactive = dreamvm_etf::binary_to_term(EXPORT_EXT_LISTS_MODULE_INFO_3).unwrap();
                 let hamt = Term::map_from_pairs(
@@ -2592,10 +2590,7 @@ mod tests {
                         .collect(),
                 );
                 assert!(matches!(hamt.view(), ReprView::HamtMap(_)));
-                assert!(!all_external_mfas_active(
-                    &hamt,
-                    table.export_lookup().map(|lookup| lookup.as_ref()),
-                ));
+                assert!(!all_external_mfas_active(&hamt, Some(lookup.as_ref())));
             })
             .unwrap()
             .join()
