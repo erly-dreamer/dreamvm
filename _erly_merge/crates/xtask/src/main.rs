@@ -183,6 +183,9 @@
 //!                              Writes `code_oracle.toml` under
 //!                              `crates/erly-code/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd`.
+//!   gen-file-oracle            Regenerate the erly-file reply oracle by driving
+//!                              whole-file, directory, metadata, mutation, and link
+//!                              scenarios against the mise-pinned OTP.
 //!   gen-companion-beams        Compile `erly_companion.erl` against every OTP major
 //!                              in the supported matrix and write the resulting .beam
 //!                              blobs to `crates/erly-companion-beams/beams/`.
@@ -728,6 +731,7 @@ fn main() {
         Some("gen-beam-disasm-oracle") => exit_on_err(oracle::gen_beam_disasm_oracle()),
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
         Some("gen-code-oracle") => exit_on_err(oracle::gen_code_oracle()),
+        Some("gen-file-oracle") => exit_on_err(oracle::gen_file_oracle()),
         Some("gen-companion-beams") => exit_on_err(oracle::gen_companion_beams()),
         Some("check-companion-beams") => exit_on_err(oracle::check_companion_beams()),
         Some("test-companion-beams") => exit_on_err(oracle::test_companion_beams()),
@@ -829,7 +833,7 @@ fn usage() {
          gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-etf-term-order-oracle, gen-beam-format-oracle, \
          gen-beam-disasm-oracle, gen-cookie-oracle, \
-         gen-code-oracle, \
+         gen-code-oracle, gen-file-oracle, \
          gen-companion-beams, \
          check-companion-beams, test-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \

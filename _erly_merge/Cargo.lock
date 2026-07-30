@@ -1520,7 +1520,9 @@ dependencies = [
  "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]

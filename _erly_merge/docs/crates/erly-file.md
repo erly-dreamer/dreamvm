@@ -320,18 +320,6 @@ when they asked for epoch seconds.
   portable whole-file and path surface.
 - **Salsa.** ADR 0003.
 
-### Deferred (with engineering reason)
-
-- **Differential oracle against OTP.** ADR 0008 mandates differential
-  testing for format / protocol crates. `erly-file` is a BIF wrapper:
-  the reply shapes are documented in the OTP source, tests drive
-  hand-built `Term` values that match the spec, and the `realotp`
-  integration test in `erly-file-blocking` verifies the round trip against
-  a real BEAM. A committed oracle file would add confidence at the ETF
-  decode boundary. *Engineering reason:* the xtask oracle generator has
-  not been extended to cover this BIF family; the integration test
-  covers the gap in the interim.
-
 ### Known gaps
 
 - **`file:list_dir_all/1`.** In-domain (same `file` module, same
@@ -357,6 +345,9 @@ when they asked for epoch seconds.
   (module, function, args charlist-encoded, label).
 - [x] `parse_read_file_reply` decodes `{ok, Binary}`, enforces
   `max_bytes` cap, and decodes `{error, atom}` to typed `PosixError`.
+- [x] `tests/oracle.rs` and `tests/fixtures/file_oracle.toml` pin read,
+  directory, metadata-option, mutation, and link replies to OTP 29.0.1;
+  regenerate with `cargo xtask gen-file-oracle`.
 - [x] `parse_list_dir_reply` decodes charlist filenames to `Vec<String>`
   and typed posix errors.
 - [x] `parse_read_file_info_reply` decodes the `{file_info, ...}` 14-

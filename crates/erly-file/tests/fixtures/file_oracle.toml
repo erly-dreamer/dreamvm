@@ -1,0 +1,135 @@
+# file_oracle.toml - committed differential oracle for erly-file
+# reply decoders.
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-file-oracle
+#
+# OTP (mise-pinned canonical): 29.0.1
+# Probe:   crates/xtask/oracles/file/probe.erl
+# Inputs:  crates/xtask/oracles/file/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description - scenario label
+#   scenario    - probe scenario type
+#   reply_hex   - term_to_binary hex of the canonical OTP reply
+
+[[entry]]
+description = "read_file returns exact binary bytes"
+scenario = "read_file_present"
+reply_hex = "83680277026f6b6d0000000c6f7261636c65206279746573"
+
+[[entry]]
+description = "read_file absent path returns enoent"
+scenario = "read_file_absent"
+reply_hex = "83680277056572726f727706656e6f656e74"
+
+[[entry]]
+description = "list_dir returns filename charlists"
+scenario = "list_dir_present"
+reply_hex = "83680277026f6b6c000000026b001172656e616d652d736f757263652e62696e6b000a736f757263652e62696e6a"
+
+[[entry]]
+description = "list_dir absent path returns enoent"
+scenario = "list_dir_absent"
+reply_hex = "83680277056572726f727706656e6f656e74"
+
+[[entry]]
+description = "read_file_info default returns calendar times"
+scenario = "file_info_local"
+reply_hex = "83680277026f6b680e770966696c655f696e666f610c7707726567756c6172770a726561645f77726974656802680362000007e46101610268036103610461056802680362000007e46101610268036103610461056802680362000007e461016102680361036104610562000081a4610161016102610361046105"
+
+[[entry]]
+description = "read_file_info time posix returns integer times"
+scenario = "file_info_posix"
+reply_hex = "83680277026f6b680e770966696c655f696e666f610c7707726567756c6172770a726561645f7772697465625e0d5da5625e0d5da5625e0d5da562000081a4610161016102610361046105"
+
+[[entry]]
+description = "read_file_info raw option preserves file-info shape"
+scenario = "file_info_raw"
+reply_hex = "83680277026f6b680e770966696c655f696e666f610c7707726567756c6172770a726561645f7772697465625e0d5da5625e0d5da5625e0d5da562000081a4610161016102610361046105"
+
+[[entry]]
+description = "read_file_info absent path returns enoent"
+scenario = "file_info_absent"
+reply_hex = "83680277056572726f727706656e6f656e74"
+
+[[entry]]
+description = "write_file creates a file and returns ok"
+scenario = "write_file_ok"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "write_file append option returns ok"
+scenario = "write_file_append"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "write_file exclusive option returns eexist"
+scenario = "write_file_exclusive"
+reply_hex = "83680277056572726f727706656578697374"
+
+[[entry]]
+description = "make_dir creates a directory and returns ok"
+scenario = "make_dir_ok"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "make_dir existing path returns eexist"
+scenario = "make_dir_exists"
+reply_hex = "83680277056572726f727706656578697374"
+
+[[entry]]
+description = "rename moves a path and returns ok"
+scenario = "rename_ok"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "make_link creates a hard link and returns ok"
+scenario = "make_link_ok"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "make_symlink creates a symbolic link and returns ok"
+scenario = "make_symlink_ok"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "read_link returns the relative target charlist"
+scenario = "read_link_ok"
+reply_hex = "83680277026f6b6b000a736f757263652e62696e"
+
+[[entry]]
+description = "read_link on a regular file returns einval"
+scenario = "read_link_not_link"
+reply_hex = "83680277056572726f72770665696e76616c"
+
+[[entry]]
+description = "read_link_info reports symlink with posix times"
+scenario = "read_link_info"
+reply_hex = "83680277026f6b680e770966696c655f696e666f610a770773796d6c696e6b770a726561645f7772697465625e0d5da5625e0d5da5625e0d5da5620000a1ff610161016102610361046105"
+
+[[entry]]
+description = "change_mode updates metadata and returns ok"
+scenario = "change_mode_ok"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "change_time updates metadata and returns ok"
+scenario = "change_time_ok"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "delete removes a hard link and returns ok"
+scenario = "delete_ok"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "delete absent path returns enoent"
+scenario = "delete_absent"
+reply_hex = "83680277056572726f727706656e6f656e74"
+
+[[entry]]
+description = "del_dir on nonempty directory returns eexist"
+scenario = "del_dir_nonempty"
+reply_hex = "83680277056572726f727706656578697374"
