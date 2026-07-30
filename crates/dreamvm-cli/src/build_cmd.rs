@@ -4718,6 +4718,13 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
+    enum StaticArtifactExpectation {
+        RetainedEntry,
+        RejectedEntry,
+        NoArtifact,
+    }
+
+    #[derive(Clone, Copy)]
     enum StaticExecutionArgument {
         Integer(i64),
         Atom(&'static str),
@@ -4748,7 +4755,7 @@ mod tests {
         run_function: &'static str,
         args: &'static [StaticExecutionArgument],
         expected_result: &'static str,
-        retained_entry: bool,
+        artifact: StaticArtifactExpectation,
         entry_role: dreamvm_native_code::NativeFunctionRole,
         local_context_role: Option<dreamvm_native_code::NativeFunctionRole>,
         exact_source_fallback: bool,
@@ -4908,93 +4915,134 @@ mod tests {
                 )
             });
         let artifact_root = generated.join(".dreamvm/aot");
-        let manifest_path = std::fs::read_dir(artifact_root.join("manifests"))
+        let manifest_directory = artifact_root.join("manifests");
+        let manifest_paths = if manifest_directory.is_dir() {
+            std::fs::read_dir(&manifest_directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let object_directory = artifact_root.join("objects");
+        let object_count = if object_directory.is_dir() {
+            std::fs::read_dir(&object_directory).unwrap().count()
+        } else {
+            0
+        };
+        let expected_artifact_count = usize::from(!matches!(
+            case.artifact,
+            StaticArtifactExpectation::NoArtifact
+        ));
+        assert_eq!(
+            manifest_paths.len(),
+            expected_artifact_count,
+            "{} must produce the expected static manifest count",
+            case.fixture,
+        );
+        assert_eq!(
+            object_count, expected_artifact_count,
+            "{} must produce the expected static object count",
+            case.fixture,
+        );
+        let artifact_manifest = manifest_paths.first().map(|manifest_path| {
+            dreamvm_native_code::ArtifactManifest::decode(
+                &std::fs::read(manifest_path).unwrap(),
+                dreamvm_native_code::ArtifactManifestDecodeLimits::default(),
+            )
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let artifact_manifest = dreamvm_native_code::ArtifactManifest::decode(
-            &std::fs::read(&manifest_path).unwrap(),
-            dreamvm_native_code::ArtifactManifestDecodeLimits::default(),
-        )
-        .unwrap();
+        });
         let catalog = std::fs::read_to_string(artifact_root.join("catalog.rs")).unwrap();
         assert_eq!(
             catalog.contains("use dreamvm_native_code::ArtifactMaterialOrdinal;"),
-            artifact_manifest
-                .definitions()
-                .iter()
-                .any(|definition| !definition.materials().is_empty()),
+            artifact_manifest.as_ref().is_some_and(|manifest| {
+                manifest
+                    .definitions()
+                    .iter()
+                    .any(|definition| !definition.materials().is_empty())
+            }),
             "catalog material-ordinal import must follow manifest material use"
         );
-        let bindable: Vec<_> = artifact_manifest
-            .definitions()
-            .iter()
-            .filter(|definition| {
-                definition.identity().entry_label() == retained.entry.0
-                    && definition.entry_ordinal().is_some()
-                    && definition.identity().role() == case.entry_role
-                    && match case.local_context_role {
-                        None => definition.local_contexts().is_empty(),
-                        Some(_) => !definition.local_contexts().is_empty(),
+        if let Some(artifact_manifest) = &artifact_manifest {
+            let bindable: Vec<_> = artifact_manifest
+                .definitions()
+                .iter()
+                .filter(|definition| {
+                    definition.identity().entry_label() == retained.entry.0
+                        && definition.entry_ordinal().is_some()
+                        && definition.identity().role() == case.entry_role
+                        && match case.local_context_role {
+                            None => definition.local_contexts().is_empty(),
+                            Some(_) => !definition.local_contexts().is_empty(),
+                        }
+                })
+                .collect();
+            let matching_label: Vec<_> = artifact_manifest
+                .definitions()
+                .iter()
+                .filter(|definition| definition.identity().entry_label() == retained.entry.0)
+                .collect();
+            match case.artifact {
+                StaticArtifactExpectation::RetainedEntry => {
+                    assert_eq!(
+                        bindable.len(),
+                        1,
+                        "{}:{}/{} must have one bindable retained entry; label={}, matching={matching_label:?}, rejected={:?}",
+                        case.fixture,
+                        case.retained_function,
+                        arity,
+                        retained.entry.0,
+                        artifact_manifest.rejected_entries(),
+                    );
+                    assert!(
+                        !artifact_manifest
+                            .rejected_entries()
+                            .contains(&retained.entry.0),
+                        "bindable entry was also recorded as rejected"
+                    );
+                    if let Some(local_context_role) = case.local_context_role {
+                        assert_eq!(
+                            bindable[0].local_contexts().len(),
+                            1,
+                            "the recursive wrapper must bind its shared body context"
+                        );
+                        let body_identity = bindable[0].local_contexts()[0];
+                        assert_eq!(body_identity.role(), local_context_role);
+                        assert!(
+                            artifact_manifest
+                                .definitions()
+                                .iter()
+                                .any(|definition| definition.identity() == body_identity),
+                            "the recursive wrapper's local body must be retained"
+                        );
                     }
-            })
-            .collect();
-        let matching_label: Vec<_> = artifact_manifest
-            .definitions()
-            .iter()
-            .filter(|definition| definition.identity().entry_label() == retained.entry.0)
-            .collect();
-        if case.retained_entry {
-            assert_eq!(
-                bindable.len(),
-                1,
-                "{}:{}/{} must have one bindable retained entry; label={}, matching={matching_label:?}, rejected={:?}",
-                case.fixture,
-                case.retained_function,
-                arity,
-                retained.entry.0,
-                artifact_manifest.rejected_entries(),
-            );
-            assert!(
-                !artifact_manifest
-                    .rejected_entries()
-                    .contains(&retained.entry.0),
-                "bindable entry was also recorded as rejected"
-            );
-            if let Some(local_context_role) = case.local_context_role {
-                assert_eq!(
-                    bindable[0].local_contexts().len(),
-                    1,
-                    "the recursive wrapper must bind its shared body context"
-                );
-                let body_identity = bindable[0].local_contexts()[0];
-                assert_eq!(body_identity.role(), local_context_role);
-                assert!(
-                    artifact_manifest
-                        .definitions()
-                        .iter()
-                        .any(|definition| definition.identity() == body_identity),
-                    "the recursive wrapper's local body must be retained"
-                );
+                }
+                StaticArtifactExpectation::RejectedEntry => {
+                    assert!(
+                        matching_label.is_empty(),
+                        "{}:{}/{} must not retain a rejected static definition: {matching_label:?}",
+                        case.fixture,
+                        case.retained_function,
+                        arity,
+                    );
+                    assert!(
+                        artifact_manifest
+                            .rejected_entries()
+                            .contains(&retained.entry.0),
+                        "{}:{}/{} must record its rejected entry label",
+                        case.fixture,
+                        case.retained_function,
+                        arity,
+                    );
+                }
+                StaticArtifactExpectation::NoArtifact => {
+                    panic!("no-artifact case emitted a static manifest")
+                }
             }
         } else {
             assert!(
-                matching_label.is_empty(),
-                "{}:{}/{} must not retain a rejected static definition: {matching_label:?}",
-                case.fixture,
-                case.retained_function,
-                arity,
-            );
-            assert!(
-                artifact_manifest
-                    .rejected_entries()
-                    .contains(&retained.entry.0),
-                "{}:{}/{} must record its rejected entry label",
-                case.fixture,
-                case.retained_function,
-                arity,
+                matches!(case.artifact, StaticArtifactExpectation::NoArtifact),
+                "retained or rejected entries require an emitted static artifact"
             );
         }
         std::fs::write(
@@ -5131,6 +5179,19 @@ mod tests {
                 .replace("__EXECUTION_ASSERTIONS__", execution_assertions)
                 .replace("__EXACT_SOURCE_FALLBACK__", exact_source_fallback_source),
         };
+        let artifact_validation_source =
+            if matches!(case.artifact, StaticArtifactExpectation::NoArtifact) {
+                "\x20   assert!(aot::linked_artifacts().is_empty(),\n\
+             \x20       \"unsupported module fabricated a static artifact\");\n"
+            } else {
+                "\x20   assert_eq!(aot::linked_artifacts().len(), 1);\n\
+             \x20   let manifest = aot::linked_artifacts()[0].validate().unwrap();\n\
+             \x20   let expected_bif = manifest.manifest().key().dimensions().runtime.bif_abi;\n\
+             \x20   let live_bif = dreamvm_jit_cranelift::static_bif_abi_fingerprint(\n\
+             \x20       &dreamvm_cli::build_bif_table(),\n\
+             \x20   ).unwrap();\n\
+             \x20   assert_eq!(expected_bif, live_bif, \"artifact BIF inventory mismatch\");\n"
+            };
         let probe_source = "mod aot {\n\
              \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
              }\n\
@@ -5138,12 +5199,7 @@ mod tests {
              \x20   for artifact in aot::linked_artifacts() {\n\
              \x20       artifact.validate().unwrap();\n\
              \x20   }\n\
-             \x20   let manifest = aot::linked_artifacts()[0].validate().unwrap();\n\
-             \x20   let expected_bif = manifest.manifest().key().dimensions().runtime.bif_abi;\n\
-             \x20   let live_bif = dreamvm_jit_cranelift::static_bif_abi_fingerprint(\n\
-             \x20       &dreamvm_cli::build_bif_table(),\n\
-             \x20   ).unwrap();\n\
-             \x20   assert_eq!(expected_bif, live_bif, \"artifact BIF inventory mismatch\");\n\
+             __ARTIFACT_VALIDATION__\
              \x20   dreamvm_cli::register_static_artifacts(\n\
              \x20       aot::linked_artifacts(),\n\
              \x20   ).unwrap();\n\
@@ -5157,6 +5213,7 @@ mod tests {
              \x20   ))).unwrap();\n\
              __CASE_EXECUTION__\
              }\n"
+            .replace("__ARTIFACT_VALIDATION__", artifact_validation_source)
             .replace("__CASE_EXECUTION__", &execution_source)
             .replace("__MODULE__", case.fixture)
             .replace("__FUNCTION__", case.run_function)
@@ -5183,42 +5240,45 @@ mod tests {
             .filter_map(|symbol| symbol.name().ok().map(str::to_owned))
             .collect();
 
-        let registration =
-            dreamvm_native_code::StaticArtifactRegistrationPlan::from_manifest(&artifact_manifest);
-        assert!(defined_symbols.contains(&registration.catalog_linker_name()));
-        for entry in registration.entries() {
+        if let Some(artifact_manifest) = &artifact_manifest {
+            let registration = dreamvm_native_code::StaticArtifactRegistrationPlan::from_manifest(
+                artifact_manifest,
+            );
+            assert!(defined_symbols.contains(&registration.catalog_linker_name()));
+            for entry in registration.entries() {
+                assert!(
+                    defined_symbols.contains(&entry.symbol().linker_name()),
+                    "{} was stripped from {}",
+                    entry.symbol().linker_name(),
+                    executable.display()
+                );
+            }
+            let manifest_bytes = artifact_manifest.canonical_bytes();
             assert!(
-                defined_symbols.contains(&entry.symbol().linker_name()),
-                "{} was stripped from {}",
-                entry.symbol().linker_name(),
+                executable_bytes
+                    .windows(manifest_bytes.len())
+                    .any(|window| window == manifest_bytes),
+                "canonical manifest bytes are not embedded in {}",
                 executable.display()
             );
-        }
-        let manifest_bytes = artifact_manifest.canonical_bytes();
-        assert!(
-            executable_bytes
-                .windows(manifest_bytes.len())
-                .any(|window| window == manifest_bytes),
-            "canonical manifest bytes are not embedded in {}",
-            executable.display()
-        );
-        for material in registration.materials() {
-            let name = material.linker_name(registration.artifact());
-            let symbol = executable_object
-                .symbol_by_name(&name)
-                .unwrap_or_else(|| panic!("{name} was stripped from {}", executable.display()));
-            assert!(symbol.is_definition());
-            let section = executable_object
-                .section_by_index(symbol.section_index().expect("material section"))
-                .expect("material section exists");
-            let offset =
-                usize::try_from(symbol.address() - section.address()).expect("material offset");
-            let size = usize::try_from(symbol.size()).expect("material size");
-            let bytes = &section.data().expect("material section bytes")[offset..offset + size];
-            material
-                .identity()
-                .validate_bytes(bytes)
-                .expect("linked material retains exact manifest identity");
+            for material in registration.materials() {
+                let name = material.linker_name(registration.artifact());
+                let symbol = executable_object
+                    .symbol_by_name(&name)
+                    .unwrap_or_else(|| panic!("{name} was stripped from {}", executable.display()));
+                assert!(symbol.is_definition());
+                let section = executable_object
+                    .section_by_index(symbol.section_index().expect("material section"))
+                    .expect("material section exists");
+                let offset =
+                    usize::try_from(symbol.address() - section.address()).expect("material offset");
+                let size = usize::try_from(symbol.size()).expect("material size");
+                let bytes = &section.data().expect("material section bytes")[offset..offset + size];
+                material
+                    .identity()
+                    .validate_bytes(bytes)
+                    .expect("linked material retains exact manifest identity");
+            }
         }
         let provenance = std::fs::read(artifact_root.join("provenance.bin")).unwrap();
         assert!(
@@ -5254,7 +5314,7 @@ mod tests {
                 StaticExecutionArgument::Integer(2),
             ],
             expected_result: "42",
-            retained_entry: true,
+            artifact: StaticArtifactExpectation::RetainedEntry,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: true,
@@ -5273,7 +5333,7 @@ mod tests {
                 StaticExecutionArgument::Integer(42),
             ],
             expected_result: "42",
-            retained_entry: true,
+            artifact: StaticArtifactExpectation::RetainedEntry,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5508,7 +5568,7 @@ mod tests {
                 StaticExecutionArgument::Integer(2),
             ],
             expected_result: "42",
-            retained_entry: true,
+            artifact: StaticArtifactExpectation::RetainedEntry,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5527,7 +5587,7 @@ mod tests {
                 StaticExecutionArgument::Integer(22),
             ],
             expected_result: "42",
-            retained_entry: true,
+            artifact: StaticArtifactExpectation::RetainedEntry,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5546,7 +5606,7 @@ mod tests {
                 StaticExecutionArgument::Integer(42),
             ],
             expected_result: "42",
-            retained_entry: true,
+            artifact: StaticArtifactExpectation::RetainedEntry,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5565,7 +5625,7 @@ mod tests {
                 StaticExecutionArgument::Atom("not_a_number"),
             ],
             expected_result: "error|badarith",
-            retained_entry: true,
+            artifact: StaticArtifactExpectation::RetainedEntry,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5581,7 +5641,7 @@ mod tests {
             run_function: "apply_badarity",
             args: &[],
             expected_result: "badarity_caught",
-            retained_entry: false,
+            artifact: StaticArtifactExpectation::RejectedEntry,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5597,7 +5657,23 @@ mod tests {
             run_function: "recv_one",
             args: &[],
             expected_result: "no_message",
-            retained_entry: false,
+            artifact: StaticArtifactExpectation::RejectedEntry,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallback,
+        });
+    }
+
+    #[test]
+    fn generated_empty_static_catalog_runs_matched_receive_through_typed_bytecode() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "recv_marker_test",
+            retained_function: "recv_and_match",
+            run_function: "recv_and_match",
+            args: &[StaticExecutionArgument::Atom("matched")],
+            expected_result: "matched",
+            artifact: StaticArtifactExpectation::NoArtifact,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5616,7 +5692,7 @@ mod tests {
                 StaticExecutionArgument::Integer(42),
             ],
             expected_result: "42",
-            retained_entry: true,
+            artifact: StaticArtifactExpectation::RetainedEntry,
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,

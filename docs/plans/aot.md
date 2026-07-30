@@ -114,8 +114,11 @@ product-decision gate is complete.
 > reason through typed replay. A generated release rejects a fun-building entry
 > from retention and preserves pinned fun badarity handling through typed
 > bytecode. A mixed retained and rejected generated module also preserves the
-> pinned immediate receive-timeout result through typed bytecode. Broader
-> semantic modes remain open.
+> pinned immediate receive-timeout result through typed bytecode.
+> A module with no admitted definitions emits no artifact, and its empty-catalog
+> generated release preserves pinned reference-tagged self-send and matched
+> selective-receive behavior through typed bytecode. Broader semantic modes
+> remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -212,8 +215,12 @@ product-decision gate is complete.
   A generated release retains native arithmetic in `trace_events` while
   recording the exact `recv_one/0` entry as rejected, observes no retained
   execution for that entry, and preserves the pinned `no_message` immediate
-  receive-timeout result through typed bytecode. Broader semantic-mode coverage
-  remains open.
+  receive-timeout result through typed bytecode.
+  A generated release for `recv_marker_test`, whose definitions are all
+  unsupported by static AOT, proves assembly emits no object or manifest,
+  exposes an empty linked catalog, observes no retained execution, and
+  preserves the pinned reference-tagged self-send and matched selective-receive
+  result through typed bytecode. Broader semantic-mode coverage remains open.
 
 ### A4 — certification and product decision
 
@@ -266,6 +273,9 @@ the pinned fun construction, application, and badarity handling result.
 The mixed `trace_events` generated module retains supported arithmetic while
 keeping `recv_one/0` on typed bytecode and preserving the pinned immediate
 receive-timeout result.
+The unsupported `recv_marker_test` module produces an empty generated catalog
+and preserves pinned reference-tagged self-send and matched selective receive
+through typed bytecode.
 Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
 fallback, with a real local-call artifact certifying the latter policy.
 
@@ -360,6 +370,10 @@ preserves pinned fun construction and badarity handling through typed bytecode.
 Generated-release receive coverage keeps the exact `recv_one/0` entry rejected
 beside retained native arithmetic and preserves the pinned immediate timeout
 result through typed bytecode.
+Generated-release selective-receive coverage proves an unsupported module emits
+no object or manifest, exposes an empty linked catalog, performs no retained
+execution, and preserves pinned reference-tagged self-send and message matching
+through typed bytecode.
 Broader runtime-semantic certification remains open.
 
 If object emission later widens to material-bearing plans, the
