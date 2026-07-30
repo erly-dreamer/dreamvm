@@ -49,6 +49,11 @@ fixture = "bin_match"
 module = "bin_match"
 
 [[fixtures.exports]]
+name = "call_sum_words"
+arity = 1
+entry = 13
+
+[[fixtures.exports]]
 name = "fixed_prefix"
 arity = 1
 entry = 5
@@ -56,17 +61,17 @@ entry = 5
 [[fixtures.exports]]
 name = "little_word"
 arity = 1
-entry = 16
+entry = 18
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 0
-entry = 25
+entry = 27
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 1
-entry = 27
+entry = 29
 
 [[fixtures.exports]]
 name = "parse_header"
@@ -76,12 +81,12 @@ entry = 2
 [[fixtures.exports]]
 name = "signed_byte"
 arity = 1
-entry = 13
+entry = 15
 
 [[fixtures.exports]]
 name = "skip_first"
 arity = 1
-entry = 22
+entry = 24
 
 [[fixtures.exports]]
 name = "sum_words"
@@ -91,7 +96,7 @@ entry = 10
 [[fixtures.exports]]
 name = "ws_header"
 arity = 1
-entry = 19
+entry = 21
 
 [[fixtures.functions]]
 name = "parse_header"
@@ -112,39 +117,45 @@ entry = 10
 instruction_count = 12
 
 [[fixtures.functions]]
-name = "signed_byte"
+name = "call_sum_words"
 arity = 1
 entry = 13
+instruction_count = 5
+
+[[fixtures.functions]]
+name = "signed_byte"
+arity = 1
+entry = 15
 instruction_count = 11
 
 [[fixtures.functions]]
 name = "little_word"
 arity = 1
-entry = 16
+entry = 18
 instruction_count = 11
 
 [[fixtures.functions]]
 name = "ws_header"
 arity = 1
-entry = 19
+entry = 21
 instruction_count = 12
 
 [[fixtures.functions]]
 name = "skip_first"
 arity = 1
-entry = 22
+entry = 24
 instruction_count = 10
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 0
-entry = 25
+entry = 27
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 1
-entry = 27
+entry = 29
 instruction_count = 7
 
 # Exception paths and imported error BIF calls.

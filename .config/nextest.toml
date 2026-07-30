@@ -34,6 +34,13 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 [test-groups.cli-subprocesses]
 max-threads = 8
 
+# Generated static-catalog tests each compile and link a standalone Cargo
+# workspace. Parallel instances contend on Cargo's package cache and saturate
+# the host long enough to trip unrelated test timeouts. Give these nested
+# builds one owner while leaving ordinary CLI subprocess tests concurrent.
+[test-groups.generated-cargo-builds]
+max-threads = 1
+
 # trybuild uses one target/tests/trybuild tree per Cargo target. Independent
 # test binaries pointed at that tree can otherwise race their cargo clean/check
 # phases: one suite may observe another suite's artifacts, or spend most of its
@@ -41,6 +48,10 @@ max-threads = 8
 # giving compile-contract suites one owner at a time.
 [test-groups.trybuild]
 max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(dreamvm-cli) & (test(/generated_.*static_catalog/) | test(copied_away_generated_project_checks_with_bundled_sources))'
+test-group = 'generated-cargo-builds'
 
 [[profile.default.overrides]]
 filter = 'package(dreamvm-cli)'
