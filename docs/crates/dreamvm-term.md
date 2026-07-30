@@ -85,6 +85,12 @@ Atoms carry an index into the process-wide immutable atom registry; their
 canonical names are recovered when a projection needs an `AtomIndex`.
 Cons cells and the remaining values use tagged pointers.
 
+Small maps use `SortedMap`, a flat vector in strict BEAM key order.
+`SortedMap::new` stable-sorts unsorted pairs and deduplicates them in place,
+retaining the input vector's backing allocation. A later duplicate value wins,
+matching `maps:from_list/1`, while the first equal key occupies the retained
+slot. Maps above the 32-entry flat-map limit use the HAMT representation.
+
 The private tagged kernel is the crate's canonical representation. Its pointer
 tagging, provenance recovery, allocation, cloning, and destruction operations
 are the narrowly audited `unsafe` boundary approved by ADR 0013. Safe

@@ -377,21 +377,26 @@ pub struct SortedMap(Vec<(Term, Term)>);
 impl SortedMap {
     /// Build a `SortedMap` from unsorted, potentially-duplicate pairs.
     ///
-    /// Sorts the input in ascending BEAM term order by key, then de-duplicates
-    /// by key keeping the last value (matching `maps:from_list/1` semantics).
+    /// Stable-sorts the input in ascending BEAM term order by key, then
+    /// de-duplicates in place, keeping the last value (matching
+    /// `maps:from_list/1` semantics). The returned map retains the input
+    /// vector's backing allocation.
     ///
     /// OTP source: `maps:from_list/1`, later value for a duplicate key wins;
     /// `cmp_term` is the sort predicate.
     pub fn new(mut pairs: Vec<(Term, Term)>) -> Self {
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut deduped: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            match deduped.last_mut() {
-                Some(last) if last.0 == k => last.1 = v,
-                _ => deduped.push((k, v)),
+        pairs.dedup_by(|later, earlier| {
+            if later.0 == earlier.0 {
+                // `dedup_by` removes `later`; move its winning value into the
+                // retained first key slot before it does.
+                std::mem::swap(&mut later.1, &mut earlier.1);
+                true
+            } else {
+                false
             }
-        }
-        SortedMap(deduped)
+        });
+        SortedMap(pairs)
     }
 
     /// Build a `SortedMap` from pairs that the caller guarantees are already

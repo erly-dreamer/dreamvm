@@ -1,4 +1,4 @@
-//! C.6 -- Repr::Map sort-invariant proptest.
+//! C.6 - Repr::Map sort-invariant proptest.
 //!
 //! Asserts that any `Repr::Map` built via DREAM's available public
 //! constructor has its key-value pairs in strictly ascending BEAM term order
@@ -6,22 +6,9 @@
 //!
 //! ## Scope note
 //!
-//! `dreamvm-term` exposes `Repr::Map(Vec<(Term, Term)>)` as a public
-//! constructor but does NOT expose insert / remove / merge mutations (those
-//! live in `dreamvm-bif-maps` and the interpreter). We therefore test only
-//! the static invariant: given a `Repr::Map` built with pairs in
-//! arbitrary order, asserting the invariant after sorting tells us what
-//! the canonical shape must be, and comparing that against the raw vec
-//! tells us whether the constructor enforces the invariant.
-//!
-//! Note: the v0.1 `Repr::Map` placeholder stores pairs in the order they
-//! are inserted; it does NOT self-sort on construction. The map Display
-//! impl sorts pairs at display time (defensive). The invariant this test
-//! is exercising is the CANONICAL SHAPE that opcode-driven construction
-//! and the BIF layer must produce; this test records the current state and
-//! will start exercising the invariant properly once
-//! `dreamvm-bif-maps` / the interpreter enforce sorted order on all
-//! map-building paths.
+//! `SortedMap::new` owns the canonical unsorted-pair construction path. These
+//! tests exercise its strict key ordering, exact last-value-wins duplicate
+//! semantics, and reuse of the caller's vector allocation.
 //!
 //! Opcode-driven mutation tests (insert/remove/merge with invariant
 //! re-assertion) must live in `dreamvm-bif-maps` or `dreamvm-interp`
@@ -34,10 +21,12 @@
 //!    key-value pairs are already in ascending BEAM term order with no
 //!    duplicate keys.
 //! 2. The helper `is_map_sorted` predicate itself is correct.
-//! 3. Proptest: for randomly generated key sets, a map built in sorted
-//!    order satisfies the invariant.
+//! 3. Proptest: `SortedMap::new` matches an ordered last-write-wins model.
+//! 4. The safe constructor retains its input vector allocation.
 
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use std::collections::BTreeMap;
+
+use dreamvm_term::{AtomIndex, ReprView, SortedMap, Term};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -108,6 +97,26 @@ fn build_sorted_map(pairs: Vec<(Term, Term)>) -> Term {
 // ---------------------------------------------------------------------------
 
 proptest! {
+    /// `SortedMap::new` is equivalent to ordered insertion into a map: keys
+    /// sort strictly and each later duplicate replaces the earlier value.
+    #[test]
+    fn sorted_map_new_matches_last_value_wins_model(
+        pairs in proptest::collection::vec((any::<i16>(), any::<i64>()), 0..=64)
+    ) {
+        let terms: Vec<_> = pairs
+            .iter()
+            .map(|(key, value)| (Term::from(*key as i64), Term::from(*value)))
+            .collect();
+        let expected: Vec<_> = pairs
+            .into_iter()
+            .map(|(key, value)| (Term::from(key as i64), Term::from(value)))
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect();
+
+        prop_assert_eq!(SortedMap::new(terms).into_vec(), expected);
+    }
+
     /// For a randomly generated set of key-value pairs, building a map in
     /// sorted-key order produces a `Repr::Map` that satisfies the sort
     /// invariant (strictly ascending keys, no duplicates).
@@ -269,6 +278,27 @@ fn map_from_pairs_deduplicates_last_value_wins() {
         );
     } else {
         panic!("not a map");
+    }
+}
+
+/// Deduplication must retain the caller's backing allocation rather than
+/// replacing it with a second vector sized to the input length.
+#[test]
+fn sorted_map_new_reuses_input_vector_allocation() {
+    let mut pairs = Vec::with_capacity(64);
+    for value in 0..32 {
+        pairs.push((Term::from(value % 8), Term::from(value)));
+    }
+    let input_address = pairs.as_ptr() as usize;
+    let input_capacity = pairs.capacity();
+
+    let pairs = SortedMap::new(pairs).into_vec();
+
+    assert_eq!(pairs.as_ptr() as usize, input_address);
+    assert_eq!(pairs.capacity(), input_capacity);
+    assert_eq!(pairs.len(), 8);
+    for (key, value) in pairs {
+        assert_eq!(value, Term::from(24 + key.as_int().expect("integer key")));
     }
 }
 
