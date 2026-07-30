@@ -138,7 +138,9 @@ Two OTP linked-in drivers have native DREAM implementations:
 - `trace_ip_drv` backs `dbg:trace_port(ip, ...)`. It accepts a trace client over
   TCP and writes OTP's five-byte IP-tracer frames. Its bounded queue coalesces
   drops, survives partial nonblocking writes, and does not stall the scheduler
-  when a client is slow.
+  when a client is slow. Each binary queue record owns one framed buffer: the
+  driver prepends the header in place to the ETF encoder's owned output rather
+  than retaining separate payload and wire copies.
 
 Both drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.

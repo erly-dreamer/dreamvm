@@ -125,9 +125,8 @@ pub fn frame_drop(count: u32) -> [u8; 5] {
 /// trailing drop count in place, mirroring OTP's `enque_message`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QueuedFrame {
-    /// A trace term, already `term_to_binary`-serialized (with the `0x83`
-    /// version byte).
-    Binary(Vec<u8>),
+    /// A trace term held in the message's framed wire buffer.
+    Binary,
     /// A dropped-message indicator carrying the consecutive dropped count.
     Drop(u32),
 }
@@ -144,14 +143,25 @@ struct TraceIpMessage {
 }
 
 impl TraceIpMessage {
-    fn new(frame: QueuedFrame) -> Self {
-        let wire = match &frame {
-            QueuedFrame::Binary(payload) => frame_binary(payload),
-            QueuedFrame::Drop(count) => frame_drop(*count).to_vec(),
-        };
+    fn binary(mut payload: Vec<u8>) -> Self {
+        let payload_len = payload.len();
+        payload.reserve(5);
+        payload.resize(payload_len + 5, 0);
+        payload.copy_within(..payload_len, 5);
+        payload[0] = OP_BINARY;
+        payload[1..5].copy_from_slice(&put_be32(payload_len as u32));
+
         Self {
-            frame,
-            wire,
+            frame: QueuedFrame::Binary,
+            wire: payload,
+            written: 0,
+        }
+    }
+
+    fn drop(count: u32) -> Self {
+        Self {
+            frame: QueuedFrame::Drop(count),
+            wire: frame_drop(count).to_vec(),
             written: 0,
         }
     }
@@ -376,8 +386,7 @@ impl IpTracerPort {
         }
         match dreamvm_etf::term_to_binary(term) {
             Ok(payload) => {
-                self.queue
-                    .push_back(TraceIpMessage::new(QueuedFrame::Binary(payload)));
+                self.queue.push_back(TraceIpMessage::binary(payload));
                 true
             }
             Err(_) => {
@@ -405,8 +414,7 @@ impl IpTracerPort {
         {
             return;
         }
-        self.queue
-            .push_back(TraceIpMessage::new(QueuedFrame::Drop(1)));
+        self.queue.push_back(TraceIpMessage::drop(1));
     }
 
     /// Accept a pending `dbg:trace_client` connection when no client is attached.
@@ -546,6 +554,20 @@ mod tests {
         assert_eq!(framed.len(), 5 + payload.len());
     }
 
+    #[test]
+    fn queued_binary_reuses_the_owned_payload_allocation() {
+        let payload_bytes = [0x83, 0x61, 0x07];
+        let mut payload = Vec::with_capacity(payload_bytes.len() + 5);
+        payload.extend_from_slice(&payload_bytes);
+        let allocation = payload.as_ptr();
+
+        let message = TraceIpMessage::binary(payload);
+
+        assert_eq!(message.wire.as_ptr(), allocation);
+        assert_eq!(message.frame, QueuedFrame::Binary);
+        assert_eq!(message.wire, frame_binary(&payload_bytes));
+    }
+
     /// `frame_drop` is a 5-byte header [OP_DROP, BE32 count] with no payload.
     #[test]
     fn frame_drop_is_op_one_plus_be32_count_no_payload() {
@@ -566,7 +588,7 @@ mod tests {
     fn short_write_then_would_block_resumes_without_replaying_the_prefix() {
         let payload = vec![0x83, 0x61, 0x07, 0x83, 0x61, 0x08];
         let expected = frame_binary(&payload);
-        let mut queue = VecDeque::from([TraceIpMessage::new(QueuedFrame::Binary(payload))]);
+        let mut queue = VecDeque::from([TraceIpMessage::binary(payload)]);
         let mut writer = ScriptedWriter::new([WriteStep::Bytes(4), WriteStep::WouldBlock]);
 
         assert_eq!(flush_queue(&mut queue, &mut writer).unwrap(), 0);
@@ -593,8 +615,7 @@ mod tests {
         let expected = frame_binary(&payload);
         let (socket, _peer) = loopback_pair();
         let mut port = IpTracerPort::new(socket, 8).expect("construct test port");
-        port.queue
-            .push_back(TraceIpMessage::new(QueuedFrame::Binary(payload)));
+        port.queue.push_back(TraceIpMessage::binary(payload));
         let mut first_client = ScriptedWriter::new([WriteStep::Bytes(3), WriteStep::WouldBlock]);
 
         assert_eq!(flush_queue(&mut port.queue, &mut first_client).unwrap(), 0);
@@ -613,8 +634,7 @@ mod tests {
     fn a_partly_written_drop_header_is_not_mutated_by_later_drops() {
         let (socket, _peer) = loopback_pair();
         let mut port = IpTracerPort::new(socket, 1).expect("construct test port");
-        port.queue
-            .push_back(TraceIpMessage::new(QueuedFrame::Drop(1)));
+        port.queue.push_back(TraceIpMessage::drop(1));
         let mut writer = ScriptedWriter::new([WriteStep::Bytes(2), WriteStep::WouldBlock]);
         assert_eq!(flush_queue(&mut port.queue, &mut writer).unwrap(), 0);
 
