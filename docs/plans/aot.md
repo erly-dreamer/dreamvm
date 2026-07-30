@@ -85,8 +85,12 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
 > rather than pointers. Every current bit-syntax command variant has an
 > exhaustive stable tagged encoding. Strict decoding reconstructs every
 > current material family after verifying its manifest identity and canonical
-> envelope. Object-section discovery, runtime materialization, registration,
-> and execution remain separate later slices.
+> envelope. Generated executables now submit the retained catalog to
+> scheduler-local Cranelift hooks. The first binding slice reconciles the exact
+> BIF ABI and can materialize, bind, publish, and run ordinary independent
+> entries only for the exact committed current raw-BEAM generation. Recursive,
+> fused, and multi-definition context graphs remain explicit bytecode fallback
+> and are the next publication boundary.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -132,14 +136,21 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
   length. Executable startup validates the artifact digest, exact catalog
   entry inventory and order, dense entry ordinals, and every material identity.
   A release-link test inspects the final ELF after section garbage collection
-  and proves manifest and material bytes survive. Linked-executable
-  BIF-inventory reconciliation stays with runtime registration because no
-  descriptor is published or bound in this slice.
+  and proves manifest and material bytes survive.
 - [ ] Register the retained catalog without publishing stale artifacts and bind
   only the exact committed current module generation through existing dispatch
-  slots.
+  slots. Generated startup now discovers the descriptor slice, and each
+  scheduler-local hook reconciles its dense BIF fingerprint before admission.
+  Exact raw-BEAM identity must also match the module table's current generation;
+  staged `on_load` candidates and old generations cannot enter this path. The
+  initial ordinary independent entry subset owns decoded materials and a
+  generation-specific context, and ext-call-safe entries publish through the
+  existing epoch-reset MFA slot. Completing recursive, fused, and
+  multi-definition local-context binding remains open.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
-  typed non-native fallback.
+  typed non-native fallback. Epoch reset coverage and typed fallback are in
+  place for the initial ordinary subset; complete retained-entry coverage and
+  certification remain open.
 
 ### A4 — paused certification and product decision
 
@@ -166,9 +177,12 @@ select-case, operand, and bit-syntax vectors. JIT finalization and
 executable-memory ownership remain in the JIT adapter. Canonical static
 material decoding, generated static linking, descriptor retention, and
 executable-side provenance are complete. Generated descriptors also retain and
-validate embedded canonical manifests and exact material slices. Runtime
-publication, generation-owned materialization and binding, and execution
-remain absent.
+validate embedded canonical manifests and exact material slices. Generated
+startup submits those descriptors to scheduler-local hooks. The exact
+committed current raw-BEAM generation can bind and run an ordinary independent
+entry with decoded materials through the existing dispatch ownership. Broader
+generation-owned binding and execution remain absent for recursive, fused, and
+multi-definition context graphs.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the
@@ -187,9 +201,12 @@ catalog and entry symbols under section garbage collection. Generated Rust
 constructs inert `StaticArtifactRegistration` values, embeds the canonical
 manifest and provenance records, and references every exact linked material
 slice. Startup validation rejects malformed manifests, stale or reordered
-catalog entries, and material identity mismatches before any future
-publication boundary. It does not publish a catalog or construct a
-generation-specific `CodeCtx`.
+catalog entries, and material identity mismatches before installing the
+immutable descriptor inventory. Scheduler-local reconciliation rejects a
+changed BIF inventory as typed bytecode fallback. Binding constructs a
+generation-specific `CodeCtx` only for an ordinary independent entry whose raw
+BEAM digest is the committed current module-table generation; the existing
+dispatch epoch retires that publication on reload.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -239,7 +256,8 @@ material decoding are complete. Generated Rust directly references retained
 material symbols and embeds the matching canonical manifest, so runtime needs
 no filesystem sidecar to validate them. Runtime publication, construction of a
 generation-owned material store and `CodeCtx`, dispatch binding, and execution
-remain open.
+are complete only for the ordinary independent entry subset. Recursive, fused,
+and multi-definition binding remain open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

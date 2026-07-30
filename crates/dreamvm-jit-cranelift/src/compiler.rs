@@ -117,6 +117,11 @@ use crate::dispatch::{
     DISPATCH_SLOT_TARGET_OFFSET, DispatchSlot, DispatchTable, NATIVE_TARGET_CODE_CTX_OFFSET,
     NATIVE_TARGET_ENTRY_OFFSET,
 };
+#[cfg(feature = "unsafe-jit")]
+use crate::static_catalog::{
+    StaticArtifactCatalog, StaticBoundEntry, StaticEntryAdmission, StaticEntryFallback,
+    linked_static_artifacts,
+};
 
 use crate::frame::{
     JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_NATIVE_RECURSION_YIELD, JITFRAME_OK, JITFRAME_UNWIND,
@@ -484,9 +489,26 @@ fn module_is_current(
     let Some(module_table) = ctx.and_then(|ctx| ctx.module_table.as_ref()) else {
         return !live_process;
     };
-    module_table.get(&module.name).is_some_and(|current| {
+    static_module_matches_current(module, module_table.get(&module.name).map(Arc::as_ref))
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn static_module_matches_current(module: &DreamModule, current: Option<&DreamModule>) -> bool {
+    current.is_some_and(|current| {
         RuntimeModuleIdentity::of(current) == RuntimeModuleIdentity::of(module)
     })
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn static_module_is_current(
+    module: &DreamModule,
+    ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
+) -> bool {
+    let current = ctx
+        .and_then(|ctx| ctx.module_table.as_ref())
+        .and_then(|module_table| module_table.get(&module.name))
+        .map(Arc::as_ref);
+    static_module_matches_current(module, current)
 }
 
 #[derive(Clone, Copy)]
@@ -6357,6 +6379,11 @@ fn has_self_tail_backedge(module: &DreamModule, func_ir: &FunctionIr) -> bool {
                 if label.0 == func_ir.entry.0 && *arity == func_ir.arity
         )
     })
+}
+
+#[cfg(feature = "unsafe-jit")]
+pub(super) fn static_entry_ext_callable(module: &DreamModule, func_ir: &FunctionIr) -> bool {
+    !has_self_tail_backedge(module, func_ir) && region_module_agnostic(module, func_ir)
 }
 
 /// Compile ONE non-recursion function (a leaf, or an S3a-inline / S3d-native
@@ -15302,6 +15329,9 @@ pub fn run_or_interpret(
 pub struct CraneliftLeafJit {
     cache: std::cell::RefCell<JitCache>,
     compiler: std::cell::RefCell<JitCompiler>,
+    static_catalog: StaticArtifactCatalog,
+    static_entries: std::cell::RefCell<HashMap<CacheKey, StaticBoundEntry>>,
+    static_fallbacks: std::cell::RefCell<HashMap<CacheKey, StaticEntryFallback>>,
     /// Per-generation call counter feeding the hotness gate: a leaf is compiled only
     /// once it has been called [`JIT_HOTNESS_THRESHOLD`] times, so a one-shot /
     /// cold leaf runs in the interpreter and never pays Cranelift compile time.
@@ -15604,10 +15634,16 @@ thread_local! {
 impl CraneliftLeafJit {
     /// Build this thread's hook. `None` if Cranelift cannot initialise.
     fn new() -> Option<Self> {
-        let compiler = JitCompiler::new(Arc::new(BifTable::new())).ok()?;
+        let bif_table = Arc::new(BifTable::new());
+        let static_catalog =
+            StaticArtifactCatalog::reconcile(linked_static_artifacts(), bif_table.as_ref()).ok()?;
+        let compiler = JitCompiler::new(bif_table).ok()?;
         Some(Self {
             cache: std::cell::RefCell::new(JitCache::new()),
             compiler: std::cell::RefCell::new(compiler),
+            static_catalog,
+            static_entries: std::cell::RefCell::new(HashMap::new()),
+            static_fallbacks: std::cell::RefCell::new(HashMap::new()),
             call_counts: std::cell::RefCell::new(HashMap::new()),
             deopt_counts: std::cell::RefCell::new(HashMap::new()),
             epoch: std::cell::RefCell::new(None),
@@ -15646,6 +15682,8 @@ impl CraneliftLeafJit {
             // generation; `clear` already returned them to the trampoline.
             cache.dispatch.reset_all(current);
             drop(cache);
+            self.static_entries.borrow_mut().clear();
+            self.static_fallbacks.borrow_mut().clear();
             self.call_counts.borrow_mut().clear();
             self.deopt_counts.borrow_mut().clear();
             *self.epoch.borrow_mut() = Some((Arc::clone(epoch), current));
@@ -15726,6 +15764,45 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // borrows are released before `execute_jit` so a deopt's re-entrant
         // `call_function` cannot double-borrow.
         let key = cache_key(module, func, arity);
+        if !self.static_entries.borrow().contains_key(&key)
+            && !self.static_fallbacks.borrow().contains_key(&key)
+            && static_module_is_current(module, fast_resume_ctx)
+        {
+            match self
+                .static_catalog
+                .bind_entry(module, func, arity, Arc::clone(code_load_epoch))
+            {
+                StaticEntryAdmission::Absent => {}
+                StaticEntryAdmission::NonNative(reason) => {
+                    self.static_fallbacks
+                        .borrow_mut()
+                        .insert(key.clone(), reason);
+                    self.cache
+                        .borrow_mut()
+                        .mark_interpreter_only(module, func, arity);
+                    return LeafJitOutcome::InterpreterOnly;
+                }
+                StaticEntryAdmission::Bound(entry) => {
+                    let generation = code_load_epoch.load();
+                    if entry.ext_callable() {
+                        self.cache.borrow_mut().dispatch.install_target(
+                            &key.mfa(),
+                            entry.target(),
+                            generation,
+                        );
+                    }
+                    self.static_entries.borrow_mut().insert(key.clone(), entry);
+                }
+            }
+        }
+        let static_code = self
+            .static_entries
+            .borrow()
+            .get(&key)
+            .map(|entry| NativeCodeHandle {
+                code_ptr: entry.code_ptr(),
+                code_ctx: entry.code_ctx(),
+            });
         let (
             code,
             recursive,
@@ -15733,7 +15810,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             has_ext_calls,
             native_resume_code,
             mut native_recursion_sites,
-        ) = {
+        ) = if let Some(code) = static_code {
+            (code, false, Vec::new(), false, None, None)
+        } else {
             let mut cache = self.cache.borrow_mut();
             match cache.lookup(&key) {
                 JitCacheLookup::Compiled(c) => {
@@ -19736,6 +19815,39 @@ mod tests {
             cache_key(&first, &version, 0),
             cache_key(&changed, &version, 0),
             "different complete raw BEAM inputs must not share native code",
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn static_publication_accepts_only_the_exact_current_raw_generation() {
+        let atoms = AtomTable::default();
+        let bif = BifTable::new();
+        let lower_fixture = |name| {
+            let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+                .unwrap_or_else(|error| panic!("parse {name}: {error}"));
+            lower(&repr, &TableLowerer(&atoms), &bif)
+                .unwrap_or_else(|error| panic!("lower {name}: {error}"))
+        };
+        let retained = lower_fixture("delete_reload_target");
+        let same_generation = lower_fixture("delete_reload_target");
+        let replacement = lower_fixture("delete_reload_target_v2");
+
+        assert!(
+            static_module_matches_current(&retained, Some(&same_generation)),
+            "independent lowering of the exact committed bytes remains admissible"
+        );
+        assert!(
+            !static_module_matches_current(&retained, Some(&replacement)),
+            "an old artifact must not publish after a replacement commits"
+        );
+        assert!(
+            !static_module_matches_current(&retained, None),
+            "a staged first-load candidate has no committed current generation"
+        );
+        assert!(
+            !static_module_is_current(&retained, None),
+            "standalone calls cannot substitute for code-server commitment"
         );
     }
 

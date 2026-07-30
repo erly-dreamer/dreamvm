@@ -75,10 +75,11 @@ material blobs. It does not compile, publish, or execute code.
   current 1.2 ABI is a size-negotiated extension: an older prefix requirement
   accepts a larger compatible context, while new code rejects an older or
   truncated context.
-- Runtime catalog submission waits for generation-specific materialization and
-  BIF-inventory reconciliation. Generated builds now construct and retain this
-  crate's inert descriptors under dead stripping and validate them at
-  executable startup, but do not publish them.
+- Generated builds construct and retain this crate's inert descriptors under
+  dead stripping and validate them at executable startup. The Cranelift
+  adapter now reconciles their BIF inventory and binds the ordinary
+  independent subset only for an exact committed current generation. This
+  crate still owns no registry, publisher, or execution path.
 - Targets beyond baseline x86_64 Linux ELF wait for the corresponding
   Cranelift architecture feature plus link, relocation, and execution coverage.
 - Material serialization bytes remain producer-owned. The manifest records

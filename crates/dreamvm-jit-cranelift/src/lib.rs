@@ -87,6 +87,7 @@ mod context;
 mod dispatch;
 mod frame;
 mod shims;
+mod static_catalog;
 
 pub use artifact_material::{
     DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
@@ -101,3 +102,7 @@ pub use compiler::{
 #[cfg(feature = "unsafe-jit")]
 pub use compiler::{CraneliftLeafJit, execute_jit, leaf_jit_factory};
 pub use dispatch::{DispatchSlot, DispatchTable, dispatch_trampoline_hits};
+pub use static_catalog::{
+    StaticBifInventoryError, StaticCatalogInstallError, StaticEntryFallback,
+    StaticMaterialFallback, install_linked_static_artifacts, static_bif_abi_fingerprint,
+};

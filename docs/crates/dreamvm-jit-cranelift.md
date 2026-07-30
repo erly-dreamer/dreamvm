@@ -307,9 +307,10 @@ verifies the manifest identity before parsing, rejects noncanonical envelopes
 and typed payloads, and reconstructs every current material family without
 preallocating from an untrusted record count. Generated baseline-target
 projects consume the emission product and materialize exact digest-named
-objects and canonical manifests. This remains an internal AOT product because
-no static-link consumer, object-section discoverer, runtime materializer, or
-runtime binding path consumes it.
+objects and canonical manifests. Generated executables submit references to
+their retained descriptors before runtime startup. Each scheduler-local hook
+validates the descriptor inventory, reconciles the exact dense BIF ABI, and
+indexes candidates by raw BEAM digest.
 
 The shared lowering is not yet relocatable across processes. Runtime, code, and
 frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
@@ -474,9 +475,17 @@ object and manifest identities through the production assembly seam. A
 generated-project fixture proves transactional exact object/manifest
 materialization and fail-closed preservation of the last complete set. The CLI
 consumer now proves direct static linking and descriptor retention in a final
-release ELF. Object-section discovery, runtime materialization, registration,
-and execution remain open. Strict decoding of the canonical typed material
-blobs is complete.
+release ELF. The first runtime binding slice admits only an ordinary catalog
+entry with no local-context graph, reconstructs its typed materials, owns an
+immutable `CodeCtx`, and retains its target in the existing scheduler-local JIT
+cache. Admission additionally requires the exact raw BEAM identity to be the
+module table's committed current generation. An ext-call-safe entry installs
+through the existing per-MFA dispatch slot, whose epoch reset retires it on
+reload. A BIF mismatch, rejected entry, unsupported role, local-context graph,
+staged candidate, old generation, or absent artifact does not run retained
+text. Exact-artifact incompatibilities are typed bytecode fallback; an absent
+artifact leaves the ordinary JIT policy unchanged. Recursive and fused
+binding, complete local-context graphs, and certification remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

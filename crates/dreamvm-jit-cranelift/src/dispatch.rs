@@ -277,6 +277,17 @@ impl DispatchTable {
         self.slot(key, generation).install(code_ptr, generation);
     }
 
+    #[cfg(feature = "unsafe-jit")]
+    pub(crate) fn install_target(
+        &mut self,
+        key: &(AtomIndex, AtomIndex, u32),
+        target: Arc<PublishedNativeTarget>,
+        generation: u64,
+    ) {
+        self.slot(key, generation)
+            .install_target(target, generation);
+    }
+
     /// The slot for `key`, if any caller or install has created it.
     pub fn get(&self, key: &(AtomIndex, AtomIndex, u32)) -> Option<&Arc<DispatchSlot>> {
         self.slots.get(key)

@@ -545,9 +545,15 @@ manifest, and references every linked material symbol as an exact byte slice
 with its definition identity and dense ordinal. Executable startup decodes
 each embedded manifest and validates artifact identity, exact catalog entry
 count and order, dense entry ordinals, and every linked material length and
-digest. These are internal build products only; validation does not publish a
-catalog, construct a generation-owned code context, bind dispatch, or execute
-AOT code. No public AOT capability is implemented or advertised.
+digest before submitting the immutable descriptor slice to the Cranelift
+adapter. Scheduler-local hooks reconcile the exact linked BIF inventory and
+admit a descriptor only when its raw BEAM digest is the module table's
+committed current generation. The bounded first binding path materializes and
+runs ordinary independent entries through the existing generation-reset
+dispatch table. BIF mismatches, staged or old generations, rejected entries,
+and recursive, fused, or multi-definition context graphs remain typed
+bytecode fallback. These are internal build products; no public AOT capability
+is implemented or advertised.
 
 Non-ejected builds use a self-cleaning workspace under
 `$XDG_CACHE_HOME/dreamvm/build` or `$HOME/.cache/dreamvm/build`; they never

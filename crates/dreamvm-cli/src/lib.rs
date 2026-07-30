@@ -1665,6 +1665,17 @@ fn initialize_runtime_support() {
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
 }
 
+/// Install the retained AOT descriptors linked by a generated executable.
+///
+/// Structural validation runs before the immutable inventory becomes visible
+/// to scheduler-local native hooks. Runtime admission still reconciles the
+/// exact BIF inventory and committed module generation before publication.
+pub fn register_static_artifacts(
+    registrations: &'static [&'static dreamvm_native_code::StaticArtifactRegistration],
+) -> Result<(), dreamvm_jit_cranelift::StaticCatalogInstallError> {
+    dreamvm_jit_cranelift::install_linked_static_artifacts(registrations)
+}
+
 /// Run the command-line application with an immutable runtime payload.
 ///
 /// Generated `dreamvm build` executables pass their bundle here by value. The
