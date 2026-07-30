@@ -220,6 +220,51 @@ fn yielding_binary_to_list_preserves_tail_return_and_upfront_badarg() {
     }
 }
 
+/// OTP's common-prefix loop spends ten bit-work units per reduction and traps
+/// when a scheduler slice is exhausted. This real-bytecode probe verifies
+/// installed continuation resumption for both comparison directions.
+#[test]
+fn yielding_longest_common_binary_interleaves_and_preserves_direction() {
+    let vm = build_vm();
+    let common = vec![b'x'; 5_001];
+    let prefix_bins = dreamvm_term::Term::cons(
+        dreamvm_term::Term::binary(common.clone()),
+        dreamvm_term::Term::cons(
+            dreamvm_term::Term::binary(common.clone()),
+            dreamvm_term::Term::nil(),
+        ),
+    );
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "common_prefix_interleave",
+            &[prefix_bins],
+        )
+        .expect("multi-slice common prefix completes");
+    let values = tuple(&result);
+    assert_eq!(int(&values[0]), 5_001);
+    assert!(
+        int(&values[1]) > 0,
+        "the installed common-prefix continuation must permit sibling progress"
+    );
+
+    let mut first = vec![b'a'];
+    first.extend_from_slice(&common);
+    let mut second = vec![b'b'];
+    second.extend_from_slice(&common);
+    let suffix_bins = dreamvm_term::Term::cons(
+        dreamvm_term::Term::binary(first),
+        dreamvm_term::Term::cons(
+            dreamvm_term::Term::binary(second),
+            dreamvm_term::Term::nil(),
+        ),
+    );
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "common_suffix_tail", &[suffix_bins])
+        .expect("multi-slice common suffix completes through tail position");
+    assert_eq!(int(&result), 5_001);
+}
+
 /// OTP processes at most 40,000 CRC32 bytes per scheduler turn. This fixture
 /// proves DREAM resumes the checksum through the ordinary call-form
 /// continuation and lets a continuously runnable sibling make progress.

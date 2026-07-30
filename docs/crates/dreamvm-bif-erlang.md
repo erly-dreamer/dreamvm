@@ -194,6 +194,18 @@ partial value reports its complete-byte count (floor), while a large value
 reports the retained allocation. Other `binary` module operations remain
 whole-byte-only.
 
+### Longest common binaries
+
+`binary:longest_common_prefix/1` and
+`binary:longest_common_suffix/1` validate a proper non-empty list and retain
+the binary terms themselves. They compare borrowed bytes without copying each
+payload into a temporary vector. The process-owned continuation exposes every
+retained binary as a GC root and follows OTP 29.0.1
+`COMMON_LOOP_FACTOR`: comparisons use 64-byte cache-line strides, charge ten
+matched bit-work units per reduction, and trap after a stride crosses the
+40,000-unit scheduler budget. Resumption retains the exact binary index,
+position, and direction.
+
 ## VM-scoped state
 
 `VmRegistries` owns mutable state shared by scheduler threads in one VM. It

@@ -47,6 +47,7 @@
          member_interleave/1, member_tail/2, member_catch/2,
          binary_to_list_interleave/1, binary_to_list_tail/1,
          binary_to_list_catch/1,
+         common_prefix_interleave/1, common_suffix_tail/1,
          crc32_interleave/1, crc32_tail/1, crc32_catch/1, crc32_oracle/0,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
          jiffy_encode_catch/1, jiffy_encode_spawn_catch/1,
@@ -178,6 +179,22 @@ binary_to_list_catch(Arg) ->
     catch
         error:badarg -> caught
     end.
+
+%% OTP compares common binary prefixes and suffixes through a trapping loop
+%% budgeted in bit-work units. These probes cross that boundary through real
+%% bytecode, prove sibling progress, and retain the direction-specific result.
+common_prefix_interleave(Binaries) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = binary:longest_common_prefix(Binaries),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {Result, drain_markers(0)}.
+
+common_suffix_tail(Binaries) ->
+    binary:longest_common_suffix(Binaries).
 
 %% CRC32 follows OTP's 10-bytes-per-reduction, 40,000-byte scheduler slice.
 %% These probes prove the checksum continuation resumes through ordinary call
