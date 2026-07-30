@@ -505,7 +505,10 @@ prevent the same artifact's retained `add/2` sibling from publishing and
 executing natively. Rejected fun construction has the same focused runtime
 boundary: retained `fun_call_test:apply_badarity/0` remains `NoCatalogEntry`,
 publishes no retained text, preserves the pre-replay budget, and returns
-`badarity_caught` through exact bytecode. Generated-release
+`badarity_caught` through exact bytecode. Opt-in process-op local calls preserve
+the same AOT-first ordering: retained `add/2` runs without populating the dynamic
+process cache, while rejected `apply_badarity/0` remains typed fallback instead
+of compiling replacement text. Generated-release
 coverage separately certifies ordinary and recursive process call tracing keeps
 retained text inactive, and that an ordinary specialization miss replays through
 typed bytecode. Focused retained-runtime tests use the real `rec_mutual`

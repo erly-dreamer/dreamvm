@@ -15863,6 +15863,65 @@ impl CraneliftLeafJit {
             .borrow_mut()
             .mark_interpreter_only(module, func, arity);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_retained_process_call(
+        &self,
+        module: &DreamModule,
+        current: Option<&DreamModule>,
+        func: &AtomIndex,
+        arity: u32,
+        x_regs: &mut Vec<Term>,
+        bif_table: &Arc<BifTable>,
+        fcalls: &mut i32,
+        allow_native_yield: bool,
+        owned_module: Option<&Arc<DreamModule>>,
+        code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
+        fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
+    ) -> Option<LeafJitOutcome> {
+        let key = cache_key(module, func, arity);
+        if !self.static_entries.borrow().contains_key(&key)
+            && !self.static_fallbacks.borrow().contains_key(&key)
+        {
+            match self.install_static_entry(
+                module,
+                current,
+                func,
+                arity,
+                bif_table,
+                code_load_epoch,
+            ) {
+                StaticEntryInstall::Absent => return None,
+                StaticEntryInstall::NonNative(reason) => {
+                    self.record_static_fallback(module, func, arity, reason);
+                    return Some(LeafJitOutcome::InterpreterOnly);
+                }
+                StaticEntryInstall::Installed => {}
+                StaticEntryInstall::EpochChanged => {
+                    return Some(LeafJitOutcome::NotCompiled);
+                }
+            }
+        }
+        if self.static_fallbacks.borrow().contains_key(&key) {
+            return Some(LeafJitOutcome::InterpreterOnly);
+        }
+        if !self.static_entries.borrow().contains_key(&key) {
+            return None;
+        }
+        Some(dreamvm_interp::LeafJitHook::try_call(
+            self,
+            module,
+            func,
+            arity,
+            x_regs,
+            bif_table,
+            fcalls,
+            allow_native_yield,
+            owned_module,
+            code_load_epoch,
+            fast_resume_ctx,
+        ))
+    }
 }
 
 /// Demote a recursion unit to `interpreter_only`. For a MUTUAL-recursion member
@@ -16395,6 +16454,27 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 
         if !dreamvm_interp::process_jit_context_admitted(proc_ctx) {
             return LeafJitOutcome::NotCompiled;
+        }
+
+        let current = proc_ctx
+            .module_table
+            .as_ref()
+            .and_then(|module_table| module_table.get(&module.name))
+            .map(Arc::as_ref);
+        if let Some(outcome) = self.try_retained_process_call(
+            module,
+            current,
+            func,
+            arity,
+            x_regs,
+            bif_table,
+            fcalls,
+            allow_native_yield,
+            owned_module,
+            &code_load_epoch,
+            Some(&*proc_ctx),
+        ) {
+            return outcome;
         }
 
         enum ProcessCallPlan {
@@ -20928,6 +21008,76 @@ mod tests {
             retained_bytecode_execution(module.as_ref(), &function, arity, &[], &bif_table, BUDGET);
         assert_eq!(result, Term::atom("badarity_caught".parse().expect("atom")));
         assert!(reductions > 0);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_process_calls_precede_dynamic_process_compilation() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let retained = retained_accounting_fixture(&bif_table);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let retained_hook = retained_test_hook(&bif_table, retained.registration);
+        retained_hook.sync_epoch(&epoch);
+        let mut retained_regs = vec![Term::int(19), Term::int(23)];
+        let mut retained_fcalls = BUDGET;
+        match retained_hook.try_retained_process_call(
+            retained.module.as_ref(),
+            Some(retained.module.as_ref()),
+            &retained.function,
+            retained.arity,
+            &mut retained_regs,
+            &bif_table,
+            &mut retained_fcalls,
+            false,
+            Some(&retained.module),
+            &epoch,
+            None,
+        ) {
+            Some(LeafJitOutcome::Ran(Ok(result))) => assert_eq!(result, Term::int(42)),
+            _ => panic!("the process seam must select retained add/2"),
+        }
+        assert!(
+            retained_hook.cache.borrow().compiled.is_empty(),
+            "retained process execution must not compile dynamic code"
+        );
+
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+            .expect("dense test BIF table");
+        let (fallback_module, fallback_registration) =
+            crate::static_catalog::tests::fixture_artifact_registration(bif_abi, "fun_call_test");
+        let fallback_module = Arc::new(fallback_module);
+        let fallback_function = fallback_module
+            .functions
+            .iter()
+            .find(|function| {
+                function.name.atom().as_str() == "apply_badarity" && function.arity == 0
+            })
+            .expect("fun_call_test contains apply_badarity/0");
+        let fallback_hook = retained_test_hook(&bif_table, fallback_registration);
+        fallback_hook.sync_epoch(&epoch);
+        let mut fallback_regs = Vec::new();
+        let mut fallback_fcalls = BUDGET;
+        assert!(matches!(
+            fallback_hook.try_retained_process_call(
+                fallback_module.as_ref(),
+                Some(fallback_module.as_ref()),
+                &fallback_function.name,
+                fallback_function.arity,
+                &mut fallback_regs,
+                &bif_table,
+                &mut fallback_fcalls,
+                false,
+                Some(&fallback_module),
+                &epoch,
+                None,
+            ),
+            Some(LeafJitOutcome::InterpreterOnly)
+        ));
+        assert_eq!(fallback_fcalls, BUDGET);
+        assert!(fallback_hook.static_entries.borrow().is_empty());
+        assert!(fallback_hook.cache.borrow().compiled.is_empty());
     }
 
     #[cfg(feature = "unsafe-jit")]
