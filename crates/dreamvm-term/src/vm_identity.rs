@@ -27,7 +27,7 @@ impl VmWireIdentity {
     #[doc(hidden)]
     #[must_use]
     pub fn new(node: NodeName, creation: u32) -> Self {
-        let atom = Atom::known(node.as_str());
+        let atom = node.as_atom().clone();
         Self {
             node,
             atom,
@@ -276,11 +276,11 @@ impl NodeIdentityReservation {
     #[must_use]
     pub fn select(node: NodeName, requested_creation: u32) -> Self {
         let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
+        let node_atom = node.as_atom().clone();
         let mut creation = requested_creation.max(4);
         loop {
-            let wire = VmWireIdentity::new(node.clone(), creation);
             let key = NodeIdentityKey {
-                node: wire.atom().clone(),
+                node: node_atom.clone(),
                 creation,
             };
             if !registry.pair_is_live(&key) {
@@ -288,6 +288,11 @@ impl NodeIdentityReservation {
                 registry
                     .entries
                     .insert(key.clone(), LiveNodeIdentityEntry::Reserved(generation));
+                let wire = VmWireIdentity {
+                    node,
+                    atom: node_atom,
+                    creation,
+                };
                 return Self {
                     key,
                     wire,
@@ -1842,7 +1847,12 @@ mod tests {
         let _five = ExternalNodeLease::acquire(node.clone(), 5);
 
         let selected = NodeIdentityReservation::select(node.clone(), 1);
-        assert_eq!(selected.wire_identity(), VmWireIdentity::new(node, 6));
+        let wire = selected.wire_identity();
+        assert_eq!(wire, VmWireIdentity::new(node.clone(), 6));
+        assert!(
+            std::ptr::eq(wire.atom().as_str().as_ptr(), node.as_str().as_ptr()),
+            "creation probing must retain the input node atom backing"
+        );
     }
 
     #[test]

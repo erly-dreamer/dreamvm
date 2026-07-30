@@ -179,6 +179,9 @@ reserves that exact pair or rejects the handshake. An uncommitted reservation
 rolls back on drop. An active domain retains the committed pair, and a
 distributed Terminal domain keeps it retained while any domain handle can
 still project that final identity.
+Creation probing reuses the canonical node atom across every occupied pair and
+the selected wire snapshot; it does not allocate node-name storage while
+holding the process-wide registry lock.
 
 Schedulers jointly retain a small runtime-owner token.
 All acquisitions for one domain join the same runtime-owner group, so an
