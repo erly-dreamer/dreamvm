@@ -158,9 +158,9 @@ pub(crate) fn dispatch_memory_1(args: &[Term], ctx: &mut ProcessBifCtx<'_>) -> M
         ReprView::Atom(a) => {
             // OTP gathers allocator data before validating the category atom.
             let snapshot = MemorySnapshot::capture(ctx);
-            let cat = a.atom().as_str().to_string();
-            let result = if MEMORY_CATEGORIES.contains(&cat.as_str()) {
-                Ok(Term::from(snapshot.bytes(&cat) as i64))
+            let cat = a.atom().as_str();
+            let result = if MEMORY_CATEGORIES.contains(&cat) {
+                Ok(Term::from(snapshot.bytes(cat) as i64))
             } else {
                 Err(Exception::badarg_no_interner())
             };
@@ -181,18 +181,17 @@ pub(crate) fn dispatch_memory_1(args: &[Term], ctx: &mut ProcessBifCtx<'_>) -> M
                     ReprOwned::Nil => break Ok(()),
                     ReprOwned::Cons(cell_h, cell_t) => {
                         let (head, tail) = (cell_h, cell_t);
-                        let cat = match head.view() {
-                            ReprView::Atom(a) => a.atom().as_str().to_string(),
+                        let category = match head.view() {
+                            ReprView::Atom(a) => a,
                             _ => break Err(Exception::badarg_no_interner()),
                         };
-                        if !MEMORY_CATEGORIES.contains(&cat.as_str()) {
+                        let cat = category.atom().as_str();
+                        if !MEMORY_CATEGORIES.contains(&cat) {
                             break Err(Exception::badarg_no_interner());
                         }
-                        let bytes = snapshot.bytes(&cat);
+                        let bytes = snapshot.bytes(cat);
                         pairs.push(Term::tuple(vec![
-                            Term::atom(
-                                erly_symbols::Atom::from_utf8(cat.as_bytes()).expect("atom"),
-                            ),
+                            Term::atom(category.atom().clone()),
                             Term::from(bytes as i64),
                         ]));
                         cur = tail;
