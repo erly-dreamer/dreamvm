@@ -270,8 +270,11 @@ so the encode path cannot fail.
   Out of domain for this codec; would belong in a dedicated
   subscription-monitor crate if built.
 - **`which_local_groups/0,1`.** Marked `-doc false` /
-  `@private` in `pg.erl` (lines 416-426). OTP treats this as
-  an internal API; out of domain for a toolbox crate.
+  `@private` in `pg.erl` (lines 416-426). The functions appear
+  in the module export table, but export makes an Erlang function
+  callable rather than declaring it supported public API. OTP's
+  explicit documentation markers define the boundary, so this
+  internal helper is out of domain for a toolbox crate.
 - **`data_publisher` callbacks.** `version/0`,
   `init_global_view/2`, `update_local_data/2`, etc. (lines
   151-164) are internal `data_publisher` machinery, not part

@@ -49,6 +49,12 @@
 //! running the `pg` scope** (OTP's `ensure_local`); over RPC that means
 //! the pids must live on the peer node. See [`encode_join_call`].
 //!
+//! OTP also exports `which_local_groups/0,1` for internal use, but marks
+//! both forms `@private` and `-doc false` in `pg.erl`. Exported Erlang
+//! functions are callable; they are not necessarily supported public API.
+//! This crate follows OTP's documentation boundary and intentionally does
+//! not wrap that private helper.
+//!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever
 //! transport you use, and pass the reply term to `parse_*` for a typed
