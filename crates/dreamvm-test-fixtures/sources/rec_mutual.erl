@@ -24,7 +24,7 @@
 %%                      stacktrace must interleave rev/rod exactly as the
 %%                      interpreter produces.
 -module(rec_mutual).
--export([ev/1, od/1, ta/1, mf/1, hev/2, rev/2]).
+-export([ev/1, od/1, ta/1, mf/1, hev/2, traced_hev/2, rev/2]).
 
 %% --- 2-function pure-cross SCC. ev(N) = od(N) = N (each step adds 1). ---
 ev(0) -> 0;
@@ -68,6 +68,10 @@ hod(0, T) -> T;
 hod(N, T) when is_integer(N), N > 0 ->
     _ = hev(N - 1, T),
     T.
+
+traced_hev(N, T) ->
+    1 = erlang:trace(self(), true, [call]),
+    hev(N, T).
 
 %% --- Deep mutual RAISE. Descends N non-tail cross-calls holding Bad in Y; at
 %% the base `Bad + 1` raises badarith (Bad is not a number). The JIT must unwind

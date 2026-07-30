@@ -5119,6 +5119,20 @@ mod tests {
     }
 
     #[test]
+    fn generated_traced_recursive_static_catalog_uses_typed_bytecode_fallback() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "rec_mutual",
+            retained_function: "hev",
+            run_function: "traced_hev",
+            args: [20, 42],
+            entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
+            local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallback,
+        });
+    }
+
+    #[test]
     fn generated_static_catalog_survives_release_dead_stripping() {
         use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
