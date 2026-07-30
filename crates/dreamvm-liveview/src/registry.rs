@@ -2,10 +2,10 @@
 //! term-in/term-out vtable, collected through `inventory` exactly like
 //! DREAM's native child types.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use dreamvm_native::bif::Term;
+use dreamvm_native::bif::{ReprView, Term};
 use dreamvm_native::codec::{OwnedTerm, TermRef};
 use dreamvm_native::env::EnvOps;
 use dreamvm_native::prelude::Decode;
@@ -167,33 +167,53 @@ fn decode_assigns<A: Decode>(assigns: &Term) -> Result<A, ViewError> {
 ///
 /// `__changed__: nil` (and an absent key) mean "always render", matching
 /// `Phoenix.LiveView.Utils.changed?/1`'s treatment of a nil changed map.
-fn decode_changed(assigns: &Term) -> Result<Changed, ViewError> {
-    use dreamvm_native::prelude::Atom;
-
-    #[derive(Decode)]
-    struct ChangedProbe {
-        // The raw term: `__changed__` can be a map OR the literal atom
-        // `nil` (a present nil is not an absent key, so `Option<map>` does
-        // not fit).
-        #[term(rename = "__changed__")]
-        changed: Option<OwnedTerm>,
-    }
-
-    let probe: ChangedProbe = TermRef::new(assigns).decode().map_err(ViewError::Decode)?;
-    let Some(changed) = probe.changed else {
+fn decode_changed(assigns: &Term) -> Result<Changed<'_>, ViewError> {
+    let Some(changed) = map_value_by_atom_name(assigns, "__changed__")? else {
         return Ok(Changed::AllChanged);
     };
-    if let Ok(map) = changed.decode::<HashMap<Atom, OwnedTerm>>() {
-        return Ok(Changed::Keys(
-            map.keys().map(|atom| atom.as_str().to_owned()).collect(),
-        ));
+    if changed
+        .as_atom()
+        .is_some_and(|atom| atom.atom().as_str() == "nil")
+    {
+        return Ok(Changed::AllChanged);
     }
-    match changed.decode::<Option<Atom>>() {
-        // `__changed__: nil` -- change tracking off, render everything
-        // (`Phoenix.LiveView.Utils.changed?/1` treats nil as always-changed).
-        Ok(None) => Ok(Changed::AllChanged),
-        _ => Err(ViewError::custom(
-            "__changed__ is neither a map nor nil".to_owned(),
-        )),
+
+    let keys = match changed.view() {
+        ReprView::Map(map) => changed_atom_names(map.iter().map(|(key, _)| key))?,
+        ReprView::HamtMap(map) => changed_atom_names(map.iter().map(|(key, _)| key))?,
+        _ => {
+            return Err(ViewError::custom(
+                "__changed__ is neither a map nor nil".to_owned(),
+            ));
+        }
+    };
+    Ok(Changed::Keys(keys))
+}
+
+fn map_value_by_atom_name<'a>(map: &'a Term, name: &str) -> Result<Option<&'a Term>, ViewError> {
+    let find = |key: &'a Term, value: &'a Term| {
+        key.as_atom()
+            .is_some_and(|atom| atom.atom().as_str() == name)
+            .then_some(value)
+    };
+    match map.view() {
+        ReprView::Map(map) => Ok(map.iter().find_map(|(key, value)| find(key, value))),
+        ReprView::HamtMap(map) => Ok(map.iter().find_map(|(key, value)| find(key, value))),
+        _ => Err(ViewError::custom("assigns is not a map".to_owned())),
     }
+}
+
+fn changed_atom_names<'a>(
+    mut keys: impl Iterator<Item = &'a Term>,
+) -> Result<HashSet<&'a str>, ViewError> {
+    let mut names = HashSet::with_capacity(keys.size_hint().0);
+    keys.try_for_each(|key| {
+        let name = key
+            .as_atom()
+            .map(|atom| atom.atom().as_str())
+            .ok_or_else(|| ViewError::custom("__changed__ contains a non-atom key".to_owned()))?;
+        names.insert(name);
+        Ok::<_, ViewError>(())
+    })?;
+    Ok(names)
 }

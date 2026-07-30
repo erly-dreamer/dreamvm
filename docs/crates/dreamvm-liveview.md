@@ -63,5 +63,8 @@ the Tokenboard-style acceptance tier once the demo example lands.
 `tests/html_allocations.rs` holds plain and escape-heavy text slots to one
 allocation with no reallocations, and verifies that byte-scanned escaping
 preserves UTF-8 runs exactly.
+`tests/change_tracking_allocations.rs` verifies that extracting changed atom
+names borrows from flat and HAMT-sized maps without adding per-key
+allocations.
 `tests/view_ctx_message_allocations.rs` checks that server-push messages
 encode directly into a process term without an intermediate detached owner.

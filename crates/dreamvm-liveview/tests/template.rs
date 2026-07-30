@@ -127,11 +127,11 @@ fn untracked_render_fills_every_slot() {
 #[test]
 fn tracked_render_nils_unchanged_slots() {
     let template = Counter::template();
-    let changed = Changed::Keys(vec!["count".to_owned()]);
+    let changed = Changed::Keys(["count"].into_iter().collect());
     let dynamics = template.render_dynamics(&assigns(2, "C"), &changed, true);
     assert_eq!(dynamics, vec![None, Some("2".to_owned())]);
 
-    let nothing = Changed::Keys(Vec::new());
+    let nothing = Changed::Keys(Default::default());
     let dynamics = template.render_dynamics(&assigns(2, "C"), &nothing, true);
     assert_eq!(dynamics, vec![None, None]);
 }

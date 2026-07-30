@@ -6,6 +6,8 @@
 //! `dynamic.(track_changes?)`, and `None` (BEAM `nil`) marks an unchanged
 //! slot that is only valid when tracking is on.
 
+use std::collections::HashSet;
+
 /// The dynamics list one render produces — `Rendered.dynamic.(track?)`'s
 /// return value. `None` encodes as BEAM `nil` (unchanged slot).
 pub type Dynamics = Vec<Option<String>>;
@@ -37,21 +39,21 @@ pub struct Template<A: 'static> {
 /// The `__changed__` view of one render: which assign names changed since
 /// the last render. `AllChanged` mirrors `__changed__: nil` ("always
 /// render") and the fingerprint-mismatch full render.
-pub enum Changed {
+pub enum Changed<'a> {
     /// Render every slot: first render, fingerprint mismatch, or a `nil`
     /// changed map.
     AllChanged,
     /// Render only slots that read one of these assign names.
-    Keys(Vec<String>),
+    Keys(HashSet<&'a str>),
 }
 
-impl Changed {
+impl Changed<'_> {
     /// Whether `key` is among the changed names (always `true` for
     /// [`AllChanged`](Self::AllChanged)).
     pub fn contains(&self, key: &str) -> bool {
         match self {
             Changed::AllChanged => true,
-            Changed::Keys(keys) => keys.iter().any(|k| k == key),
+            Changed::Keys(keys) => keys.contains(key),
         }
     }
 }
@@ -63,7 +65,12 @@ impl<A> Template<A> {
     /// slot renders. With it on, a slot whose dependency set has no member
     /// in `changed` yields `None`, exactly as an Elixir HEEx template's
     /// compiled dynamic returns `nil` for untouched assigns.
-    pub fn render_dynamics(&self, assigns: &A, changed: &Changed, track_changes: bool) -> Dynamics {
+    pub fn render_dynamics(
+        &self,
+        assigns: &A,
+        changed: &Changed<'_>,
+        track_changes: bool,
+    ) -> Dynamics {
         self.slots
             .iter()
             .map(|slot| {
