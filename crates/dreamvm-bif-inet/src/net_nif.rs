@@ -74,7 +74,13 @@ fn err_atom(reason: &str) -> Term {
 /// Build an ASCII string as an Erlang char list (`string()`), the shape
 /// `prim_net` returns for hostnames / interface names / service names.
 fn charlist(s: &str) -> Term {
-    s.bytes()
+    charlist_bytes(s.as_bytes())
+}
+
+fn charlist_bytes(bytes: &[u8]) -> Term {
+    bytes
+        .iter()
+        .copied()
         .rev()
         .fold(Term::nil(), |tail, b| Term::cons(int(b as i64), tail))
 }
@@ -145,7 +151,7 @@ fn charlist_cstring(t: &Term) -> Option<CString> {
 /// (`gethostname(2)`).
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "gethostname", arity = 0, cost = 5)]
 pub fn bif_pn_gethostname_0() -> Result<Term, Exception> {
-    let mut buf = vec![0u8; 256];
+    let mut buf = [0u8; 256];
     // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf` and
     // NUL-terminates when there is room. The buffer outlives the call.
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
@@ -154,8 +160,7 @@ pub fn bif_pn_gethostname_0() -> Result<Term, Exception> {
         return Ok(errno_atom(unsafe { *libc::__errno_location() }));
     }
     let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..nul]).into_owned();
-    Ok(ok_tuple(charlist(&name)))
+    Ok(ok_tuple(charlist_bytes(&buf[..nul])))
 }
 
 // ---------------------------------------------------------------------------
@@ -579,7 +584,7 @@ pub fn bif_pn_if_index2name_1(index: Term) -> Result<Term, Exception> {
         ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
         _ => return Ok(err_atom("einval")),
     };
-    let mut buf = vec![0u8; libc::IF_NAMESIZE + 1];
+    let mut buf = [0u8; libc::IF_NAMESIZE + 1];
     // SAFETY: `if_indextoname` writes at most IF_NAMESIZE bytes plus a NUL into
     // `buf`, returning `buf.as_mut_ptr()` on success or NULL on failure.
     let ret = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr() as *mut libc::c_char) };
@@ -587,8 +592,7 @@ pub fn bif_pn_if_index2name_1(index: Term) -> Result<Term, Exception> {
         return Ok(err_atom("enxio"));
     }
     let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..nul]).into_owned();
-    Ok(ok_tuple(charlist(&name)))
+    Ok(ok_tuple(charlist_bytes(&buf[..nul])))
 }
 
 /// `prim_net:if_names() -> {ok, [{Index, Name}]} | {error, Reason}`

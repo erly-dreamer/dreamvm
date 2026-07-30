@@ -192,6 +192,8 @@ The crate implements the `inet` address parsers and formatter, forward lookup,
 common reverse lookup, hostname lookup, service lookup, and host-interface
 enumeration. `prim_net` supplies the corresponding modern `net` operations,
 including `getaddrinfo`, interface name/index conversion, and service lookup.
+Fixed-size hostname and interface-name syscall buffers stay on the stack, and
+their returned bytes are encoded directly as Erlang charlists.
 Classic reverse lookup rereads `/etc/hosts` for every call so host-file edits
 remain visible without a stale cache. That read and the loopback hostname
 fallback run off the scheduler; the resumed process constructs the `hostent`
