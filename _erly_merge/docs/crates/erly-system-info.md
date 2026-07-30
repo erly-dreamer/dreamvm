@@ -316,8 +316,9 @@ bytes of a real OTP reply.
 - **Workload.** Encoder + decoder calls are microseconds.
 - **Budget.** "Don't be embarrassing." Decoders construct owned key context
   only for errors. List decoders allocate only their typed result and do not
-  clone key context per element. Batch accumulation borrows each key instead
-  of cloning it again after reply decoding.
+  clone key context per element. Memory snapshots match borrowed atom names
+  without allocating strings. Batch accumulation borrows each key instead of
+  cloning it again after reply decoding.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
 
 ## Test strategy

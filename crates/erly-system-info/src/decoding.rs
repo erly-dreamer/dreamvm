@@ -1067,7 +1067,7 @@ pub fn parse_memory_reply(
                 }
             })?;
         let key_atom = match &tup[0] {
-            Term::Atom(a) => a.as_str().to_owned(),
+            Term::Atom(a) => a.as_str(),
             _ => {
                 return Err(SystemInfoError::UnexpectedReply {
                     call,
@@ -1076,7 +1076,7 @@ pub fn parse_memory_reply(
             }
         };
         let val = expect_nonneg_integer(&tup[1], ErrorKey::Memory(MemoryType::Total), call)?;
-        match key_atom.as_str() {
+        match key_atom {
             "total" => snap.total = Some(val),
             "processes" => snap.processes = Some(val),
             "processes_used" => snap.processes_used = Some(val),
