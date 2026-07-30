@@ -2,13 +2,12 @@
 //!
 //! Two shapes, chosen by op cost:
 //!
-//! - **Long-blocking ops** (`sync`, `datasync`, `advise`, `allocate`,
-//!   `read_line`, and `pread`/`pwrite`) offload to a worker and park the process
-//!   on a trap ([`trap_io_cancellable`]); freeing the scheduler thread pays for
-//!   the park. Tokio supplies its blocking pool when present; a no-runtime
-//!   scheduler drive uses the VM's bounded standard-worker fallback.
-//!   `sync_datasync`, `advise_allocate`, `read_line`, and `pread_pwrite` share
-//!   this cancellable helper.
+//! - **Long-blocking ops** (`open`, handle `write`, path metadata and link
+//!   reads, `get_cwd`, `sync`, `datasync`, `advise`, `allocate`, `read_line`,
+//!   and `pread`/`pwrite`) offload to a worker and park the process on a trap
+//!   ([`trap_io_cancellable`]); freeing the scheduler thread pays for the park.
+//!   Tokio supplies its blocking pool when present; a no-runtime scheduler
+//!   drive uses the VM's bounded standard-worker fallback.
 //! - **Cheap, high-frequency ops** (`read_pos`'s `seek`/`truncate`) run inline
 //!   and do not park ([`run_io_inline`]). Parking these calls regressed DETS:
 //!   thousands of small seeks paid the trap handoff cost and yielded in the
@@ -47,8 +46,8 @@ use dreamvm_term::{OffHeapTerm, Term};
 /// Offload a blocking prim_file op to a worker behind a cancellable trap.
 ///
 /// `op` is the synchronous blocking work; it receives a [`CancelToken`] it may
-/// poll at checkpoints to bail early on cancellation. prim_file's closures are
-/// single syscalls and ignore it.
+/// poll at checkpoints to bail early on cancellation. Most prim_file closures
+/// are single syscalls and ignore it.
 ///
 /// - **Under a scheduler slot**: the process parks on
 ///   [`NativeOutcome::Trap`]. Tokio-backed drives use `spawn_blocking` for both

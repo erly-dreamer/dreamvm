@@ -110,7 +110,7 @@ pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
 /// OTP defaults to `{time, local}`; the three time fields come back as
 /// `{{Y,M,D},{H,M,S}}` in the system's local timezone.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 1, cost = 5)]
-pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<NativeOutcome, Exception> {
     read_file_info_with_time_opt(&filename, TimeOpt::Known(FileTimeFormat::Local))
 }
 
@@ -127,7 +127,10 @@ pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception>
 /// `from_posix_seconds/2` raising `function_clause` for an unknown `TimeType`
 /// inside `read_info_1`'s `catch error:_ -> {error, badarg}` handler).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 2, cost = 5)]
-pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_read_file_info_2(
+    filename: Term,
+    opts: Term,
+) -> Result<NativeOutcome, Exception> {
     read_file_info_with_time_opt(&filename, time_opt_from_opts(&opts)?)
 }
 
@@ -147,32 +150,34 @@ pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term
 /// post-stat. This matches erly's `localtime_r`-backed local-time rendering
 /// (chrono's `Local` may fall back to UTC on a missing `TZ`, diverging from
 /// OTP; erly's implementation uses `localtime_r` directly as C BEAM does).
-fn read_file_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Term, Exception> {
+fn read_file_info_with_time_opt(
+    filename: &Term,
+    time_opt: TimeOpt,
+) -> Result<NativeOutcome, Exception> {
     // OTP source: `prim_file_nif.c::read_info_nif` returns `{error, badarg}`
     // for a non-path argument; callers that only pattern-match on `{error, _}`
     // (e.g. `filelib:do_is_file`) must not see a raised exception here.
     let Ok(path) = extract_path(filename) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
 
     // Stat first.  If the path does not exist, return `{error, enoent}` (or
     // the appropriate posix code) regardless of `time_opt`.
-    let fmt = match time_opt {
-        TimeOpt::Known(f) => f,
+    let (fmt, badarg_on_success) = match time_opt {
+        TimeOpt::Known(f) => (f, false),
         // Badarg: stat first, fail with badarg only if stat succeeds.
         // Pass `FileTimeFormat::Posix` to minimise work when we'll discard the result.
-        TimeOpt::Badarg => {
-            return match fs_ops::read_file_info(&path, FileTimeFormat::Posix) {
-                Ok(_info) => Ok(error_named_reason("badarg")),
-                Err(p) => Ok(error_posix(p)),
-            };
-        }
+        TimeOpt::Badarg => (FileTimeFormat::Posix, true),
     };
 
-    match fs_ops::read_file_info(&path, fmt) {
-        Ok(info) => Ok(ok_file_info(info)),
-        Err(p) => Ok(error_posix(p)),
-    }
+    crate::trap::trap_io_cancellable_build(
+        move |_token| fs_ops::read_file_info(&path, fmt),
+        move |result| match result {
+            Ok(_) if badarg_on_success => error_named_reason("badarg"),
+            Ok(info) => ok_file_info(info),
+            Err(posix) => error_posix(posix),
+        },
+    )
 }
 
 /// Render metadata for a path owned by an immutable virtual archive.
@@ -415,11 +420,14 @@ pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<Term, Exception> {
 /// escape hatch for callers without a configured `FileRoot`. Identical
 /// behaviour to the OTP NIF, which calls `getcwd(3)` directly.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "get_cwd", arity = 0, cost = 1)]
-pub fn bif_prim_file_get_cwd_0() -> Result<Term, Exception> {
-    match fs_ops::cwd_raw() {
-        Ok(p) => Ok(ok_charlist(p.as_os_str().as_encoded_bytes())),
-        Err(e) => Ok(error_posix(io_error_to_posix(&e))),
-    }
+pub fn bif_prim_file_get_cwd_0() -> Result<NativeOutcome, Exception> {
+    crate::trap::trap_io_cancellable_build(
+        move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
+        |result| match result {
+            Ok(path) => ok_charlist(path.as_os_str().as_encoded_bytes()),
+            Err(posix) => error_posix(posix),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,14 +1036,11 @@ pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<Term, E
 ///
 /// OTP reference: `prim_file:read_link/1` (`read_link_1(Name, false)`).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link", arity = 1, cost = 5)]
-pub fn bif_prim_file_read_link_1(path: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_read_link_1(path: Term) -> Result<NativeOutcome, Exception> {
     let Ok(p) = extract_path(&path) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::read_link(&p) {
-        Ok(bytes) => Ok(ok_charlist(&bytes)),
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    read_link_trapped(p, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,24 +1053,34 @@ pub fn bif_prim_file_read_link_1(path: Term) -> Result<Term, Exception> {
 /// `{error, einval}`. OTP reference: `prim_file:read_link_all/1`
 /// (`read_link_1(Name, true)`).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_all", arity = 1, cost = 5)]
-pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<NativeOutcome, Exception> {
     let Ok(p) = extract_path(&path) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::read_link(&p) {
-        Ok(bytes) => {
-            // AcceptRawNames=true: if bytes are valid UTF-8 return charlist,
-            // otherwise return the raw bytes as a binary (OTP: `{ok, RawName}`
-            // where RawName is a binary for non-decodable paths).
-            let term = if std::str::from_utf8(&bytes).is_ok() {
-                ok_charlist(&bytes)
-            } else {
-                ok_binary(bytes)
-            };
-            Ok(term)
-        }
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    read_link_trapped(p, true)
+}
+
+fn read_link_trapped(
+    path: std::path::PathBuf,
+    accept_raw_names: bool,
+) -> Result<NativeOutcome, Exception> {
+    crate::trap::trap_io_cancellable_build(
+        move |_token| fs_ops::read_link(&path),
+        move |result| match result {
+            Ok(bytes) if accept_raw_names => {
+                // AcceptRawNames=true: if bytes are valid UTF-8 return charlist,
+                // otherwise return the raw bytes as a binary (OTP: `{ok, RawName}`
+                // where RawName is a binary for non-decodable paths).
+                if std::str::from_utf8(&bytes).is_ok() {
+                    ok_charlist(&bytes)
+                } else {
+                    ok_binary(bytes)
+                }
+            }
+            Ok(bytes) => ok_charlist(&bytes),
+            Err(posix) => error_posix(posix),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,7 +1092,7 @@ pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<Term, Exception> {
 /// lstat: does not follow symlinks. OTP reference: `prim_file:read_link_info/1`
 /// (`read_info_nif(Path, 0)`, 0 = lstat, 1 = stat).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 1, cost = 5)]
-pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<NativeOutcome, Exception> {
     read_link_info_with_time_opt(&filename, TimeOpt::Known(FileTimeFormat::Local))
 }
 
@@ -1089,7 +1104,10 @@ pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<Term, Exception>
 ///
 /// lstat with optional `{time, posix | local | universal}`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 2, cost = 5)]
-pub fn bif_prim_file_read_link_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_read_link_info_2(
+    filename: Term,
+    opts: Term,
+) -> Result<NativeOutcome, Exception> {
     read_link_info_with_time_opt(&filename, time_opt_from_opts(&opts)?)
 }
 
@@ -1099,25 +1117,27 @@ pub fn bif_prim_file_read_link_info_2(filename: Term, opts: Term) -> Result<Term
 /// Same stat-first + badarg ordering as `read_file_info_with_time_opt`.
 /// OTP reference: `prim_file:read_link_info/1,2`
 /// (`read_info_1(Name, 0, ...)`, 0 = lstat, 1 = stat).
-fn read_link_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Term, Exception> {
+fn read_link_info_with_time_opt(
+    filename: &Term,
+    time_opt: TimeOpt,
+) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(filename) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
 
-    let fmt = match time_opt {
-        TimeOpt::Known(f) => f,
-        TimeOpt::Badarg => {
-            return match fs_ops::read_link_info(&path, FileTimeFormat::Posix) {
-                Ok(_info) => Ok(error_named_reason("badarg")),
-                Err(p) => Ok(error_posix(p)),
-            };
-        }
+    let (fmt, badarg_on_success) = match time_opt {
+        TimeOpt::Known(f) => (f, false),
+        TimeOpt::Badarg => (FileTimeFormat::Posix, true),
     };
 
-    match fs_ops::read_link_info(&path, fmt) {
-        Ok(info) => Ok(ok_file_info(info)),
-        Err(p) => Ok(error_posix(p)),
-    }
+    crate::trap::trap_io_cancellable_build(
+        move |_token| fs_ops::read_link_info(&path, fmt),
+        move |result| match result {
+            Ok(_) if badarg_on_success => error_named_reason("badarg"),
+            Ok(info) => ok_file_info(info),
+            Err(posix) => error_posix(posix),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------

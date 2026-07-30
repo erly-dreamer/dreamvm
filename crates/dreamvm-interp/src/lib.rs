@@ -4522,6 +4522,47 @@ fn with_caught_dispatch<R>(f: impl FnOnce() -> R) -> R {
 ///   loadable.  OTP: `erl_prim_loader.erl::prim_set_primary_archive/5`.
 ///
 /// Future additions land here as the empirical loop surfaces them.
+fn collapse_prim_loader_file_result(term: Term) -> Term {
+    let ok = matches!(
+        term.view(),
+        ReprView::Tuple(fields)
+            if matches!(
+                fields.first().map(Term::view),
+                Some(ReprView::Atom(value)) if value.atom().as_str() == "ok"
+            )
+    );
+    if ok {
+        term
+    } else {
+        Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"))
+    }
+}
+
+fn collapse_prim_loader_file_outcome(outcome: NativeOutcome) -> NativeOutcome {
+    let error_atom = || Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"));
+    match outcome {
+        NativeOutcome::Return(term) => {
+            NativeOutcome::Return(collapse_prim_loader_file_result(term))
+        }
+        NativeOutcome::Trap(future) => NativeOutcome::Trap(Box::pin(async move {
+            Ok(match future.await {
+                Ok(term) => collapse_prim_loader_file_result(term),
+                Err(_) => error_atom(),
+            })
+        })),
+        NativeOutcome::Except(_) => NativeOutcome::Return(error_atom()),
+        NativeOutcome::Yielding(_) => {
+            unreachable!("prim_file metadata BIFs do not yield CPU continuations")
+        }
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("prim_file metadata BIFs do not await a mailbox")
+        }
+        NativeOutcome::ApplyFunCall { .. } => {
+            unreachable!("prim_file metadata BIFs are not higher-order")
+        }
+    }
+}
+
 fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
@@ -4539,24 +4580,6 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
         acc
     };
 
-    // Invoke a prim_file BIF, then collapse {error, _} -> atom error. OTP's
-    // erl_prim_loader contract differs from prim_file's on the error shape.
-    fn collapse_file_result(term: Term) -> Term {
-        let ok = matches!(
-            term.view(),
-            ReprView::Tuple(fields)
-                if matches!(
-                    fields.first().map(Term::view),
-                    Some(ReprView::Atom(value)) if value.atom().as_str() == "ok"
-                )
-        );
-        if ok {
-            term
-        } else {
-            Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"))
-        }
-    }
-
     fn delegate_to_prim_file<P: SchedulingPolicy>(
         bif_table: &dreamvm_bif_erlang::BifTable,
         process: &mut ProcessImpl<P>,
@@ -4565,7 +4588,7 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
     ) -> Option<Term> {
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
         match process.dispatch_bif(bif_table, bif_ref, args) {
-            NativeOutcome::Return(term) => Some(collapse_file_result(term)),
+            NativeOutcome::Return(term) => Some(collapse_prim_loader_file_result(term)),
             NativeOutcome::Yielding(_) => {
                 unreachable!("prim_file BIF returned Yielding -- prim_file BIFs are synchronous")
             }
@@ -4598,7 +4621,7 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
             .process_bif_table
             .lookup("prim_file", fn_name, args.len() as u32)?;
         match dispatch_process_bif_with_args(idx, process, ctx, args) {
-            NativeOutcome::Return(term) => Some(collapse_file_result(term)),
+            NativeOutcome::Return(term) => Some(collapse_prim_loader_file_result(term)),
             NativeOutcome::Yielding(_) => {
                 unreachable!("prim_file process BIFs do not yield CPU continuations")
             }
@@ -4660,7 +4683,7 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
                     .and_then(|cp| cp.embedded_metadata(virtual_path))
                     .map(embedded_virtual_file_info);
                 return Some(match dreamvm_bif_file::virtual_read_file_info(info, None) {
-                    Ok(value) => collapse_file_result(value),
+                    Ok(value) => collapse_prim_loader_file_result(value),
                     _ => atom("error"),
                 });
             }
@@ -4874,9 +4897,9 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
 /// are intercepted -- they delegate directly to `prim_file:*` BIFs, which is
 /// safe regardless of `file_server_2` state.
 ///
-/// Returns `Some(Ok(term))` for handled MFAs; `Some(Err(exc))` for BIF errors;
-/// `None` to fall through to the module table (autoloads `file.beam`, which
-/// routes through `file_server_2`; loud `noproc` if not registered).
+/// Returns the delegated [`NativeOutcome`] for handled MFAs. `None` falls
+/// through to the module table, which autoloads `file.beam` and routes through
+/// `file_server_2` (with a loud `noproc` if it is not registered).
 ///
 /// Reference: `lib/kernel/src/file.erl` + `lib/kernel/src/file_server.erl`.
 fn dispatch_file_bif_impl<D>(
@@ -4885,42 +4908,23 @@ fn dispatch_file_bif_impl<D>(
     func_name: &str,
     arity: u32,
     dispatch: &mut D,
-) -> Option<Result<Term, Exception>>
+) -> Option<NativeOutcome>
 where
     D: FnMut(BifRef, &[Term]) -> NativeOutcome,
 {
-    /// Invoke a `module:fn_name/len(args)` BIF and return its `Ok(Term)`.
-    /// Returns `Some(Err(exc))` if the BIF raises; `None` if unregistered.
-    ///
-    /// File BIFs do not trap (synchronous-only); any `Trap` or
-    /// `ApplyFunCall` return is an invariant violation.
+    /// Invoke a `module:fn_name/len(args)` BIF and preserve its outcome.
     fn delegate_module<D>(
         bif_table: &dreamvm_bif_erlang::BifTable,
         module: &str,
         fn_name: &str,
         args: &[Term],
         dispatch: &mut D,
-    ) -> Option<Result<Term, Exception>>
+    ) -> Option<NativeOutcome>
     where
         D: FnMut(BifRef, &[Term]) -> NativeOutcome,
     {
         let bif_ref = bif_table.lookup(module, fn_name, args.len() as u32)?;
-        Some(match dispatch(bif_ref, args) {
-            NativeOutcome::Return(t) => Ok(t),
-            NativeOutcome::Yielding(_) => {
-                unreachable!("file BIF returned a CPU continuation")
-            }
-            NativeOutcome::Trap(_) => {
-                unreachable!("file BIF returned Trap -- file BIFs are synchronous-only")
-            }
-            NativeOutcome::AwaitMailbox(_) => {
-                unreachable!("file BIF returned AwaitMailbox -- file BIFs do not await")
-            }
-            NativeOutcome::ApplyFunCall { .. } => {
-                unreachable!("file BIF returned ApplyFunCall -- file BIFs are not HO BIFs")
-            }
-            NativeOutcome::Except(e) => Err(e),
-        })
+        Some(dispatch(bif_ref, args))
     }
 
     fn delegate<D>(
@@ -4928,7 +4932,7 @@ where
         fn_name: &str,
         args: &[Term],
         dispatch: &mut D,
-    ) -> Option<Result<Term, Exception>>
+    ) -> Option<NativeOutcome>
     where
         D: FnMut(BifRef, &[Term]) -> NativeOutcome,
     {
@@ -5013,7 +5017,7 @@ fn dispatch_file_bif_accounted<P: SchedulingPolicy>(
     func_name: &str,
     arity: u32,
     process: &mut ProcessImpl<P>,
-) -> Option<Result<Term, Exception>> {
+) -> Option<NativeOutcome> {
     dispatch_file_bif_impl(args, bif_table, func_name, arity, &mut |bif, args| {
         process.dispatch_bif(bif_table, bif, args)
     })
@@ -5061,6 +5065,22 @@ fn dispatch_file_bif(
     }
     dispatch_file_bif_impl(args, bif_table, func_name, arity, &mut |bif, args| {
         bif_table.dispatch(bif, args)
+    })
+    .map(|outcome| match outcome {
+        NativeOutcome::Return(value) => Ok(value),
+        NativeOutcome::Except(error) => Err(error),
+        NativeOutcome::Trap(_) => {
+            unreachable!("off-slot file dispatch tests return synchronously")
+        }
+        NativeOutcome::Yielding(_) => {
+            unreachable!("file BIFs do not yield CPU continuations")
+        }
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("file BIFs do not await a mailbox")
+        }
+        NativeOutcome::ApplyFunCall { .. } => {
+            unreachable!("file BIFs are not higher-order")
+        }
     })
 }
 
@@ -10074,14 +10094,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     NativeOutcome::Except(exc) => Err(exc),
                 };
             }
-            if let Some(file_result) = dispatch_file_bif_accounted(
+            if let Some(file_outcome) = dispatch_file_bif_accounted(
                 args,
                 bif_table.as_ref(),
                 &fun_name,
                 closure.arity,
                 self,
             ) {
-                return file_result;
+                return match file_outcome {
+                    NativeOutcome::Return(value) => Ok(value),
+                    NativeOutcome::Except(error) => Err(error),
+                    NativeOutcome::Trap(_) => {
+                        unreachable!("file BIF returned Trap inside synchronous apply_fun_inner")
+                    }
+                    NativeOutcome::Yielding(_) => {
+                        unreachable!("file BIFs do not yield CPU continuations")
+                    }
+                    NativeOutcome::AwaitMailbox(_) => {
+                        unreachable!("file BIFs do not await a mailbox")
+                    }
+                    NativeOutcome::ApplyFunCall { .. } => {
+                        unreachable!("file BIFs are not higher-order")
+                    }
+                };
             }
             //    * `code:*` (`dispatch_code_bif`) -- the synchronous code
             //      intercepts (`which`, `ensure_loaded`, `is_loaded`, ...).
@@ -18104,6 +18139,50 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
+
+        let host_file_bif = match (func_name, arity) {
+            ("read_file_info", 1) => {
+                let is_embedded = term_to_path_string(&args[0]).is_some_and(|path| {
+                    self.proc_ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.code_path.as_deref())
+                        .is_some_and(|code_path| {
+                            code_path
+                                .read()
+                                .unwrap()
+                                .embedded_owns(std::path::Path::new(&path))
+                        })
+                });
+                (!is_embedded)
+                    .then(|| self.bif_table.lookup("prim_file", "read_file_info", 1))
+                    .flatten()
+            }
+            ("get_cwd", 0) => self.bif_table.lookup("prim_file", "get_cwd", 0),
+            _ => None,
+        };
+        if let Some(bif_ref) = host_file_bif {
+            let outcome = collapse_prim_loader_file_outcome(self.process.dispatch_bif(
+                self.bif_table,
+                bif_ref,
+                &args,
+            ));
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(match outcome {
+                NativeOutcome::Return(value) => self.finish_intercept_value(value, is_tail),
+                NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+                NativeOutcome::Except(error) => Err(InterpError::Exception(error)),
+                NativeOutcome::Yielding(_) => {
+                    unreachable!("prim_file metadata BIFs do not yield CPU continuations")
+                }
+                NativeOutcome::AwaitMailbox(_) => {
+                    unreachable!("prim_file metadata BIFs do not await a mailbox")
+                }
+                NativeOutcome::ApplyFunCall { .. } => {
+                    unreachable!("prim_file metadata BIFs are not higher-order")
+                }
+            });
+        }
+
         let epl_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, arity, self.process)
         })?;
@@ -18491,12 +18570,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
 
-        let file_result =
+        let file_outcome =
             dispatch_file_bif_accounted(&args, bif_table, func_name, arity, self.process)?;
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-        Some(match file_result {
-            Ok(v) => self.finish_intercept_value(v, is_tail),
-            Err(exc) => Err(InterpError::Exception(exc)),
+        Some(match file_outcome {
+            NativeOutcome::Return(value) => self.finish_intercept_value(value, is_tail),
+            NativeOutcome::Yielding(continuation) => self.bif_yielding_step(continuation, is_tail),
+            NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("file BIFs do not await a mailbox")
+            }
+            NativeOutcome::ApplyFunCall { .. } => {
+                unreachable!("file BIFs are not higher-order")
+            }
+            NativeOutcome::Except(error) => Err(InterpError::Exception(error)),
         })
     }
 
@@ -50425,7 +50512,7 @@ mod tests {
         let before = process.fcalls;
         let result = dispatch_file_bif_accounted(&args, &bif_table, "write_file", 2, &mut process);
 
-        let Some(Ok(reply)) = result else {
+        let Some(NativeOutcome::Return(reply)) = result else {
             panic!("public write must return {{error,badarg}}, got {result:?}");
         };
         assert!(matches!(

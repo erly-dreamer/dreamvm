@@ -185,6 +185,12 @@ decoding and one dirty-I/O trap covering open, transfer, and close. Handle and
 `{Filename, Modes}` forms continue through OTP's `file.beam`. No filesystem
 operation runs in the dispatcher.
 
+The stateless `file:*` compatibility intercept preserves the delegated
+`NativeOutcome` rather than collapsing it to a synchronous term. Host-backed
+metadata, link reads, and cwd lookup can therefore park through the ordinary
+BIF trap handoff. The `erl_prim_loader` bridge does the same for host metadata
+and cwd requests while archive-backed metadata remains an in-memory result.
+
 The unnamed CLI distribution path uses that rule for `net_kernel:start/1,2`
 and `net_kernel:stop/0`. Start and stop park the caller on VM-owned request
 queues while the CLI owner acquires or tears down transport resources. Stop is
