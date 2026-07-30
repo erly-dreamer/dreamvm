@@ -38,8 +38,11 @@ executes the matching ordinary entries natively against pinned C BEAM. A
 retained map-association entry also accepts and returns heap-owned maps across
 the native boundary while preserving pinned C BEAM behavior. Dynamic
 float-register entries remain rejected from static retention, with a generated
-release preserving their typed bytecode behavior against pinned C BEAM. AOT
-remains unavailable to users until the product-decision gate is complete.
+release preserving their typed bytecode behavior against pinned C BEAM. A
+generated release also keeps an unsupported exception and stacktrace module
+out of the static catalog while typed bytecode preserves its verbatim re-raise
+behavior. AOT remains unavailable to users until the product-decision gate is
+complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -141,6 +144,9 @@ remains unavailable to users until the product-decision gate is complete.
 > A generated release records `float_arith:fadd_args/2` as rejected, observes
 > no retained execution, and preserves real `fconv` plus `fadd` behavior
 > through typed bytecode against pinned C BEAM.
+> A generated release emits no artifact for `raise_reraise_test`, observes no
+> retained execution, and preserves the exact captured stacktrace across
+> `erlang:raise/3` and typed bytecode against pinned C BEAM.
 > Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
@@ -264,7 +270,12 @@ remains unavailable to users until the product-decision gate is complete.
   result through typed bytecode. A generated release records the exact
   `float_arith:fadd_args/2` float-register entry as rejected, observes no
   retained execution, and preserves its pinned `fconv` plus `fadd` result
-  through typed bytecode. Broader semantic-mode coverage remains open.
+  through typed bytecode. A generated release for `raise_reraise_test`, whose
+  exception and stacktrace definitions are all unsupported by static AOT,
+  proves assembly emits no object or manifest, exposes an empty linked catalog,
+  observes no retained execution, and preserves its captured stack verbatim
+  across `erlang:raise/3` through typed bytecode against pinned C BEAM. Broader
+  semantic-mode coverage remains open.
 
 ### A4 — certification and product decision
 
@@ -455,6 +466,10 @@ returns the complete update to bytecode with the pinned C BEAM field values.
 Generated-release float coverage proves the exact dynamic float-register entry
 remains rejected from static retention, performs no retained execution, and
 preserves its pinned C BEAM `fconv` plus `fadd` result through typed bytecode.
+Generated-release stacktrace coverage proves an unsupported exception module
+emits no static artifact, exposes an empty linked catalog, performs no retained
+execution, and preserves a captured stack verbatim across `erlang:raise/3`
+through typed bytecode against pinned C BEAM.
 Broader runtime-semantic certification remains open.
 
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
