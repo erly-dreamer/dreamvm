@@ -45,17 +45,18 @@
 //! ## Thread safety
 //!
 //! `PrimFileHandle` is `Send + Sync` (required by `ErasedResource`). The
-//! inner `File` is accessed only from the BIF body, which runs single-threaded
-//! per process. The `Mutex` guard is coarse-grained (whole file) and is held
-//! only for the duration of a BIF call, never across a yield/trap.
+//! inner `File` is accessed only by one operation at a time. The `Mutex` guard
+//! is coarse-grained (whole file). A trapped write holds it on the dirty-I/O
+//! worker while the calling process is parked, never on the scheduler thread.
 
 use std::any::Any;
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
-use std::path::Path;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 use erly_file::PosixError;
 use erly_file_host_core::posix::io_error_to_posix;
@@ -130,6 +131,20 @@ impl ErasedResource for PrimFileHandle {
 ///
 /// OTP reference: `prim_file:open/2` -> `open_nif/2`.
 pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
+    let modes = parse_modes(modes)?;
+    Ok(blocking_open(path, modes, None))
+}
+
+/// Open a file on the dirty-I/O pool when called from a scheduler slot.
+///
+/// Filename and mode decoding complete before the process parks. The worker
+/// owns only the host `open` and post-open metadata calls.
+pub(crate) fn open_trapped(path: PathBuf, modes: &Term) -> Result<NativeOutcome, Exception> {
+    let modes = parse_modes(modes)?;
+    crate::trap::trap_io_cancellable(move |token| blocking_open(&path, modes, Some(&token)))
+}
+
+fn blocking_open(path: &Path, modes: Modes, cancel: Option<&CancelToken>) -> Term {
     let Modes {
         mut write,
         append,
@@ -138,7 +153,7 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
         sync,
         skip_type_check,
         directory,
-    } = parse_modes(modes)?;
+    } = modes;
 
     // OTP prim_file_nif.c:528-531: 'append' and 'exclusive' are documented as
     // "open for writing", so either one implies write intent.
@@ -174,10 +189,16 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
         opts.custom_flags(extra_flags.bits() as i32);
     }
 
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return error_closed_term();
+    }
     let file_result = opts.open(path);
 
     match file_result {
         Ok(file) => {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return error_closed_term();
+            }
             // OTP rejects opening a directory without write intent: on Linux
             // `open(dir, O_RDONLY)` succeeds and returns a dirfd, but
             // subsequent `read` calls return EISDIR.  Erlang's `file:open`
@@ -198,13 +219,13 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
                 && !append
                 && file.metadata().is_ok_and(|m| m.is_dir())
             {
-                return Ok(error_posix_term(PosixError::Eisdir));
+                return error_posix_term(PosixError::Eisdir);
             }
             let handle = PrimFileHandle::new(file);
             let resource = Term::resource(handle.into_resource_ref());
-            Ok(ok_file_descriptor(resource))
+            ok_file_descriptor(resource)
         }
-        Err(e) => Ok(error_posix_term(io_error_to_posix(&e))),
+        Err(e) => error_posix_term(io_error_to_posix(&e)),
     }
 }
 
@@ -258,7 +279,26 @@ pub(crate) fn write(fd_term: &Term, data: &Term) -> Result<Term, Exception> {
     let Some(bytes) = flatten_iolist(data) else {
         return Ok(error_badarg_term());
     };
+    Ok(blocking_write(handle, &bytes, None))
+}
 
+/// Write an open handle on the dirty-I/O pool when called from a scheduler
+/// slot.
+///
+/// Descriptor and iodata validation complete before the process parks. The
+/// owned resource keeps the handle alive until the worker finishes or observes
+/// cancellation between writes.
+pub(crate) fn write_trapped(fd_term: &Term, data: &Term) -> Result<NativeOutcome, Exception> {
+    let handle = extract_handle_owned(fd_term)?;
+    let Some(bytes) = flatten_iolist(data) else {
+        return Ok(NativeOutcome::Return(error_badarg_term()));
+    };
+    crate::trap::trap_io_cancellable(move |token| {
+        blocking_write(handle.as_ref(), &bytes, Some(&token))
+    })
+}
+
+fn blocking_write(handle: &PrimFileHandle, bytes: &[u8], cancel: Option<&CancelToken>) -> Term {
     let mut guard = handle
         .file
         .lock()
@@ -271,12 +311,27 @@ pub(crate) fn write(fd_term: &Term, data: &Term) -> Result<Term, Exception> {
         // Reference: `erts/emulator/nifs/common/prim_file_nif.c:339-354`,
         // wrapper passes the tuple through unchanged for `write/2`
         // (`erts/preloaded/src/prim_file.erl:247-262`).
-        None => Ok(error_posix_term(PosixError::Einval)),
-        Some(file) => match file.write_all(&bytes) {
-            Ok(()) => Ok(atom_ok()),
-            Err(e) => Ok(error_posix_term(io_error_to_posix(&e))),
-        },
+        None => error_posix_term(PosixError::Einval),
+        Some(file) => write_all_cancellable(file, bytes, cancel),
     }
+}
+
+fn write_all_cancellable(file: &mut File, mut bytes: &[u8], cancel: Option<&CancelToken>) -> Term {
+    while !bytes.is_empty() {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return error_closed_term();
+        }
+        match file.write(bytes) {
+            Ok(0) => {
+                let error = std::io::Error::from(ErrorKind::WriteZero);
+                return error_posix_term(io_error_to_posix(&error));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return error_posix_term(io_error_to_posix(&error)),
+        }
+    }
+    atom_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +361,18 @@ pub(crate) fn close(fd_term: &Term) -> Result<Term, Exception> {
 ///
 /// Returns `Err(badarg)` for any other shape.
 pub(crate) fn extract_handle(term: &Term) -> Result<&PrimFileHandle, Exception> {
+    extract_handle_resource(term)?
+        .as_erased_any()
+        .downcast_ref::<PrimFileHandle>()
+        .ok_or_else(Exception::badarg_no_interner)
+}
+
+fn extract_handle_owned(term: &Term) -> Result<Arc<PrimFileHandle>, Exception> {
+    Arc::downcast::<PrimFileHandle>(extract_handle_resource(term)?.clone_any_arc())
+        .map_err(|_| Exception::badarg_no_interner())
+}
+
+fn extract_handle_resource(term: &Term) -> Result<&ResourceRef, Exception> {
     let ReprView::Tuple(elems) = term.view() else {
         return Err(Exception::badarg_no_interner());
     };
@@ -331,13 +398,11 @@ pub(crate) fn extract_handle(term: &Term) -> Result<&PrimFileHandle, Exception> 
     if res_ref.type_name() != std::any::type_name::<PrimFileHandle>() {
         return Err(Exception::badarg_no_interner());
     }
-    res_ref
-        .as_erased_any()
-        .downcast_ref::<PrimFileHandle>()
-        .ok_or_else(Exception::badarg_no_interner)
+    Ok(res_ref)
 }
 
 /// The open-mode flags DREAM derives from a `prim_file:open/2` mode list.
+#[derive(Clone, Copy)]
 struct Modes {
     write: bool,
     append: bool,
@@ -463,5 +528,12 @@ fn error_badarg_term() -> Term {
     Term::tuple(vec![
         atom_error(),
         Term::atom(Atom::from_utf8(b"badarg").expect("static atom")),
+    ])
+}
+
+fn error_closed_term() -> Term {
+    Term::tuple(vec![
+        atom_error(),
+        Term::atom(Atom::from_utf8(b"closed").expect("static atom")),
     ])
 }

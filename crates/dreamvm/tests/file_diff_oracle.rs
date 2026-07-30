@@ -64,7 +64,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_process::ExitReason;
+use dreamvm_process::{ExitReason, ProcessStatus};
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
@@ -222,7 +222,10 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits, returning its exit value (or the
 /// failure description). Mirrors `file_io_server_probe`'s drive loop.
 fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
-    let mut consecutive_drains = 0;
+    const TRAP_PARK_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let mut consecutive_idle_drains = 0;
+    let mut trap_park_started = None;
     for _ in 0..500_000 {
         match sched.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => return Ok(value),
@@ -233,12 +236,34 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
-                consecutive_drains += 1;
-                if consecutive_drains > 10 {
-                    return Err("scheduler drained continuously: deadlock".into());
+                sched.park_for_io_public(10);
+                let has_trap_waiting = sched.process_table().iter_pids().any(|pid| {
+                    sched
+                        .process_table()
+                        .get(&pid)
+                        .is_some_and(|process| process.status == ProcessStatus::TrapWaiting)
+                });
+                if has_trap_waiting {
+                    let started = trap_park_started.get_or_insert_with(std::time::Instant::now);
+                    if started.elapsed() > TRAP_PARK_BUDGET {
+                        return Err(
+                            "file operation stayed parked in TrapWaiting for five seconds".into(),
+                        );
+                    }
+                    std::thread::yield_now();
+                    consecutive_idle_drains = 0;
+                } else {
+                    trap_park_started = None;
+                    consecutive_idle_drains += 1;
+                    if consecutive_idle_drains > 500 {
+                        return Err("scheduler drained with no pending file trap: deadlock".into());
+                    }
                 }
             }
-            _ => consecutive_drains = 0,
+            _ => {
+                consecutive_idle_drains = 0;
+                trap_park_started = None;
+            }
         }
     }
     Err("entry did not complete within 500_000 slots".into())

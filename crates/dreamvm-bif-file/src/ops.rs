@@ -1133,11 +1133,11 @@ fn read_link_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Te
 ///
 /// OTP reference: `prim_file:open/2` (`open_nif/2` + `make_fd/2`).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "open", arity = 2, cost = 10)]
-pub fn bif_prim_file_open_2(name: Term, modes: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_open_2(name: Term, modes: Term) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(&name) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    handles::open(&path, &modes)
+    handles::open_trapped(path, &modes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,8 +1151,8 @@ pub fn bif_prim_file_open_2(name: Term, modes: Term) -> Result<Term, Exception> 
 ///
 /// OTP reference: `prim_file:write/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write", arity = 2, cost = 10)]
-pub fn bif_prim_file_write_2(fd: Term, data: Term) -> Result<Term, Exception> {
-    handles::write(&fd, &data)
+pub fn bif_prim_file_write_2(fd: Term, data: Term) -> Result<NativeOutcome, Exception> {
+    handles::write_trapped(&fd, &data)
 }
 
 // ---------------------------------------------------------------------------

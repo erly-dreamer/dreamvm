@@ -33,7 +33,7 @@ fn expect_term(br: NativeOutcome) -> Term {
         NativeOutcome::Return(t) => t,
         NativeOutcome::Except(exc) => panic!("unexpected NativeOutcome::Except: {exc:?}"),
         NativeOutcome::Trap(_) => {
-            panic!("unexpected NativeOutcome::Trap -- prim_file BIFs do not trap")
+            panic!("unexpected trap from a direct off-slot prim_file call")
         }
         NativeOutcome::Yielding(_) => {
             panic!("unexpected NativeOutcome::Yielding -- prim_file BIFs do not yield")
