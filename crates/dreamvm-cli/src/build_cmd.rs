@@ -4756,6 +4756,35 @@ mod tests {
         output.stdout
     }
 
+    fn otp_old_current_fixture_output(old: &Path, current: &Path) -> Vec<u8> {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("discover the repository's pinned OTP installation");
+        let erl = otp
+            .executable("erl")
+            .expect("the pinned OTP installation supplies erl");
+        let eval = "{ok, OldBytes} = file:read_file(os:getenv(\"DREAM_AOT_OLD\")), \
+             {module, delete_reload_target} = \
+                 code:load_binary(delete_reload_target, \"old\", OldBytes), \
+             Old = delete_reload_target:version(), \
+             {ok, CurrentBytes} = file:read_file(os:getenv(\"DREAM_AOT_CURRENT\")), \
+             {module, delete_reload_target} = \
+                 code:load_binary(delete_reload_target, \"current\", CurrentBytes), \
+             Current = delete_reload_target:version(), \
+             io:format(\"~p~n~p~n\", [Old, Current]), halt().";
+        let output = std::process::Command::new(erl)
+            .args(["-noshell", "-eval", eval])
+            .env("DREAM_AOT_OLD", old)
+            .env("DREAM_AOT_CURRENT", current)
+            .output()
+            .expect("run pinned C BEAM old-code oracle");
+        assert!(
+            output.status.success(),
+            "C BEAM old-code oracle failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
     fn generated_static_catalog_executes_case(case: StaticExecutionCase) {
         use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
@@ -5131,6 +5160,222 @@ mod tests {
             exact_source_fallback: false,
             execution: StaticExecutionExpectation::Native,
         });
+    }
+
+    #[test]
+    fn generated_static_catalog_executes_old_generation_through_bytecode() {
+        let dir = tempfile::tempdir().unwrap();
+        let application_root = dir.path().join("probe");
+        let generated = dir.path().join("generated");
+        let old_bytes = dreamvm_test_fixtures::fixture_bytes("delete_reload_target");
+        let current_bytes = dreamvm_test_fixtures::fixture_bytes("delete_reload_target_v2");
+        let manifest = static_artifact_test_manifest(&application_root, old_bytes);
+        let bundle = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+        materialize_static_application_artifacts(
+            &generated,
+            &bundle.applications,
+            ManifestRuntimeProfile::Minimal,
+            &MaterializedRuntimeArchives::default(),
+            STATIC_ARTIFACT_TARGET,
+        )
+        .unwrap();
+
+        let old_repr = dreamvm_loader::parse_beam(old_bytes).unwrap();
+        let current_repr = dreamvm_loader::parse_beam(current_bytes).unwrap();
+        assert_eq!(old_repr.name, current_repr.name);
+        assert_ne!(
+            old_repr.source_identity, current_repr.source_identity,
+            "committed generations must carry distinct exact source identities"
+        );
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        for atom in &old_repr.atoms {
+            atoms.intern(atom.as_str()).unwrap();
+        }
+        let lowered = dreamvm_ir::lower(
+            &old_repr,
+            &crate::IrAtomLowerer(&atoms),
+            &crate::build_bif_table(),
+        )
+        .unwrap();
+        let retained = lowered
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "version" && function.arity == 0)
+            .expect("old fixture contains version/0");
+        let artifact_root = generated.join(".dreamvm/aot");
+        let manifest_path = std::fs::read_dir(artifact_root.join("manifests"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let artifact_manifest = dreamvm_native_code::ArtifactManifest::decode(
+            &std::fs::read(manifest_path).unwrap(),
+            dreamvm_native_code::ArtifactManifestDecodeLimits::default(),
+        )
+        .unwrap();
+        let bindable: Vec<_> = artifact_manifest
+            .definitions()
+            .iter()
+            .filter(|definition| {
+                definition.identity().entry_label() == retained.entry.0
+                    && definition.entry_ordinal().is_some()
+                    && definition.identity().role()
+                        == dreamvm_native_code::NativeFunctionRole::Entry
+                    && definition.local_contexts().is_empty()
+            })
+            .collect();
+        assert_eq!(
+            bindable.len(),
+            1,
+            "delete_reload_target:version/0 must have one retained entry; \
+             label={}, rejected={:?}",
+            retained.entry.0,
+            artifact_manifest.rejected_entries(),
+        );
+
+        std::fs::create_dir_all(generated.join("src")).unwrap();
+        std::fs::write(generated.join("build.rs"), generate_static_build_rs()).unwrap();
+        let fixture_dir = generated.join(".dreamvm/aot-test");
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+        let old_fixture = dreamvm_test_fixtures::fixture_path("delete_reload_target");
+        let current_fixture = dreamvm_test_fixtures::fixture_path("delete_reload_target_v2");
+        std::fs::copy(&old_fixture, fixture_dir.join("old.beam")).unwrap();
+        std::fs::copy(&current_fixture, fixture_dir.join("current.beam")).unwrap();
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        std::fs::write(
+            generated.join("Cargo.toml"),
+            format!(
+                "[workspace]\n\n\
+                 [package]\n\
+                 name = \"aot-old-code-probe\"\n\
+                 version = \"0.0.0\"\n\
+                 edition = \"2024\"\n\
+                 build = \"build.rs\"\n\n\
+                 [[bin]]\n\
+                 name = \"dreamvm\"\n\
+                 path = \"src/main.rs\"\n\n\
+                 [dependencies]\n\
+                 dreamvm = {{ path = {} }}\n\
+                 dreamvm-cli = {{ path = {}, default-features = false, features = [\"unsafe-arena\", \"unsafe-jit\"] }}\n\
+                 dreamvm-interp = {{ path = {}, features = [\"unsafe-jit\"] }}\n\
+                 dreamvm-jit-cranelift = {{ path = {}, features = [\"unsafe-jit\"] }}\n\
+                 dreamvm-native-code = {{ path = {} }}\n\
+                 dreamvm-sched = {{ path = {}, features = [\"unsafe-jit\"] }}\n\n\
+                 [profile.release]\n\
+                 panic = \"unwind\"\n",
+                toml_string(workspace_root.join("crates/dreamvm").to_str().unwrap()),
+                toml_string(
+                    workspace_root
+                        .join("crates/dreamvm-cli")
+                        .to_str()
+                        .unwrap()
+                ),
+                toml_string(
+                    workspace_root
+                        .join("crates/dreamvm-interp")
+                        .to_str()
+                        .unwrap()
+                ),
+                toml_string(
+                    workspace_root
+                        .join("crates/dreamvm-jit-cranelift")
+                        .to_str()
+                        .unwrap()
+                ),
+                toml_string(
+                    workspace_root
+                        .join("crates/dreamvm-native-code")
+                        .to_str()
+                        .unwrap()
+                ),
+                toml_string(workspace_root.join("crates/dreamvm-sched").to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            generated.join("src/main.rs"),
+            "mod aot {\n\
+             \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
+             }\n\
+             fn main() {\n\
+             \x20   dreamvm_cli::register_static_artifacts(aot::linked_artifacts()).unwrap();\n\
+             \x20   dreamvm_interp::register_leaf_jit_factory(\n\
+             \x20       dreamvm_jit_cranelift::leaf_jit_factory,\n\
+             \x20   );\n\
+             \x20   let mut vm = dreamvm::Vm::new();\n\
+             \x20   vm.load_bytes(include_bytes!(concat!(\n\
+             \x20       env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot-test/old.beam\",\n\
+             \x20   ))).unwrap();\n\
+             \x20   let mut scheduler = vm.build_persistent_scheduler();\n\
+             \x20   let module = scheduler.atom_table().intern(\"delete_reload_target\").unwrap();\n\
+             \x20   let version = scheduler.atom_table().intern(\"version\").unwrap();\n\
+             \x20   let old = scheduler.module_table().get(&module).unwrap().as_ref().clone();\n\
+             \x20   let old_identity = old.metadata.source_identity;\n\
+             \x20   let old_pid = scheduler.spawn(\n\
+             \x20       old,\n\
+             \x20       dreamvm_sched::EntryPoint { function: version.clone(), args: vec![] },\n\
+             \x20       dreamvm_sched::SpawnOpts::default(),\n\
+             \x20   );\n\
+             \x20   vm.load_bytes(include_bytes!(concat!(\n\
+             \x20       env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot-test/current.beam\",\n\
+             \x20   ))).unwrap();\n\
+             \x20   let current_scheduler = vm.build_persistent_scheduler();\n\
+             \x20   let current = current_scheduler\n\
+             \x20       .module_table().get(&module).unwrap().as_ref().clone();\n\
+             \x20   assert_ne!(old_identity, current.metadata.source_identity);\n\
+             \x20   scheduler.register_module(std::sync::Arc::new(current.clone()));\n\
+             \x20   let attempts_before =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+             \x20   let completions_before =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+             \x20   let old_result = scheduler.run_entry(&old_pid).unwrap();\n\
+             \x20   assert_eq!(old_result.to_string(), \"1\");\n\
+             \x20   assert_eq!(dreamvm_jit_cranelift::static_entry_native_attempts(), attempts_before,\n\
+             \x20       \"old generation entered retained text\");\n\
+             \x20   assert_eq!(dreamvm_jit_cranelift::static_entry_native_completions(), completions_before,\n\
+             \x20       \"old generation completed retained text\");\n\
+             \x20   let current_pid = scheduler.spawn(\n\
+             \x20       current,\n\
+             \x20       dreamvm_sched::EntryPoint { function: version, args: vec![] },\n\
+             \x20       dreamvm_sched::SpawnOpts::default(),\n\
+             \x20   );\n\
+             \x20   let current_result = scheduler.run_entry(&current_pid).unwrap();\n\
+             \x20   assert_eq!(current_result.to_string(), \"2\");\n\
+             \x20   println!(\"{old_result}\\n{current_result}\");\n\
+             }\n",
+        )
+        .unwrap();
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&generated)
+            .output()
+            .expect("old-code probe lockfile generation starts");
+        assert!(
+            lock.status.success(),
+            "old-code probe lockfile generation failed:\n{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        let executable = run_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
+            .expect("old-code probe links");
+        let output = std::process::Command::new(executable)
+            .output()
+            .expect("run generated old-code probe");
+        assert!(
+            output.status.success(),
+            "generated old-code probe failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.stdout,
+            otp_old_current_fixture_output(&old_fixture, &current_fixture),
+            "generated old-code result diverged from C BEAM"
+        );
     }
 
     #[test]

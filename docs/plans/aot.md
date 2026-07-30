@@ -107,9 +107,9 @@ product-decision gate is complete.
 > bytecode fallback. Generated releases prove specialization-miss replay for
 > both an ordinary retained entry and a recursive group after native mutual-call
 > descent. Persistent recursive or fused deoptimization retires the complete
-> retained publication group until epoch reset. Focused old-generation coverage
-> rejects retained text and executes the exact bytecode. Generated-release old
-> code and broader semantic modes are the next runtime boundaries.
+> retained publication group until epoch reset. Focused and generated-release
+> old-generation coverage rejects retained text and executes the exact bytecode.
+> Broader semantic modes are the next runtime boundaries.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -192,8 +192,11 @@ product-decision gate is complete.
   coverage proves the deopt backstop retires complete recursive and fused
   publication groups, records typed bytecode fallback for every member, and
   permits fresh binding only after epoch reset. Focused old-generation coverage
-  rejects retained text and executes the exact old bytecode. Generated-release
-  old-code and broader semantic-mode coverage remain open.
+  rejects retained text and executes the exact old bytecode. A generated release
+  links the committed first `delete_reload_target` generation, replaces it with
+  the committed second generation after spawning an old process, observes no
+  retained-text attempt or completion, and preserves both pinned C BEAM results.
+  Broader semantic-mode coverage remains open.
 
 ### A4 — certification and product decision
 
@@ -236,10 +239,10 @@ ordinary and recursive entries on typed bytecode fallback in generated
 releases. Generated releases prove specialization-miss replay for an ordinary
 retained entry and for a recursive group after native mutual-call descent.
 Persistent recursive or fused deoptimization retires the complete retained
-publication group until epoch reset. Focused old-generation coverage rejects
-retained text and runs through exact bytecode. Unsupported roles and
-nonrecursive multi-definition roots stay on typed bytecode fallback, with a
-real local-call artifact certifying the latter policy.
+publication group until epoch reset. Focused and generated-release
+old-generation coverage rejects retained text and runs through exact bytecode.
+Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
+fallback, with a real local-call artifact certifying the latter policy.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the
@@ -323,10 +326,9 @@ and traced ordinary and recursive bytecode fallback. Ordinary and recursive
 specialization-miss replay are also certified, with the recursive case
 descending through native mutual calls. Nonrecursive multi-definition roots are
 certified typed fallback. Focused deopt-backstop coverage retires complete
-recursive and fused publication groups until epoch reset, and focused
-old-generation coverage rejects retained text before exact bytecode execution.
-Generated-release old-code and broader runtime-semantic certification remain
-open.
+recursive and fused publication groups until epoch reset. Focused and
+generated-release old-generation coverage rejects retained text before exact
+bytecode execution. Broader runtime-semantic certification remains open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
