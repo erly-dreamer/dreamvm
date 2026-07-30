@@ -375,7 +375,9 @@ the functional surface is complete without them.
     millisecond.
   - Per-chunk structural decoders (`ExpT`, `ImpT`, `LocT`,
     `Line`): bounded linear in entry count. Hundreds of
-    nanoseconds per entry.
+    nanoseconds per entry. Index-table entries decode directly
+    from validated chunk bytes into the typed result vector,
+    without an intermediate triple allocation.
   - Module MD5 streams `FunT` identifying fields and zeroed
     `OldUniq` words into the digest without allocating a
     normalized chunk copy.

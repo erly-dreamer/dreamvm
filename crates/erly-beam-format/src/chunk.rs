@@ -233,31 +233,28 @@ pub(crate) fn decode_loct(data: &[u8], atoms: &[Atom]) -> Result<Vec<Local>, Bea
 
 /// Parse the common `<<Count:32, [<<I1:32, I2:32, I3:32>>...]>>` layout.
 ///
-/// Returns `(count, vec_of_triples)`. Uses a pre-allocation cap so a
-/// hostile count word cannot force a huge allocation before we detect
-/// truncation in the per-entry loop. A missing count word or an entry
+/// Returns the count and a zero-allocation iterator over validated
+/// entry bytes. A missing count word, arithmetic overflow, or an entry
 /// count that runs past the payload surfaces as `IndexTableMalformed`.
-#[allow(clippy::type_complexity)]
-fn read_index_table(data: &[u8]) -> Result<(usize, Vec<(u32, u32, u32)>), BeamError> {
+fn read_index_table(
+    data: &[u8],
+) -> Result<(usize, impl Iterator<Item = (u32, u32, u32)> + use<'_>), BeamError> {
     if data.len() < 4 {
         return Err(BeamError::IndexTableMalformed);
     }
     let count = be_u32(data, 0) as usize;
-    // Each entry is 12 bytes; cap pre-alloc defensively.
-    let cap = count.min(data.len() / 12);
-    let mut entries = Vec::with_capacity(cap);
-    for i in 0..count {
-        let base = 4 + i * 12;
-        // Each entry is 3 × u32 = 12 bytes.
-        let end = base.checked_add(12).ok_or(BeamError::IndexTableMalformed)?;
-        if end > data.len() {
-            return Err(BeamError::IndexTableMalformed);
-        }
-        let i1 = be_u32(data, base);
-        let i2 = be_u32(data, base + 4);
-        let i3 = be_u32(data, base + 8);
-        entries.push((i1, i2, i3));
+    let entries_len = count
+        .checked_mul(12)
+        .ok_or(BeamError::IndexTableMalformed)?;
+    let end = 4usize
+        .checked_add(entries_len)
+        .ok_or(BeamError::IndexTableMalformed)?;
+    if end > data.len() {
+        return Err(BeamError::IndexTableMalformed);
     }
+    let entries = data[4..end]
+        .chunks_exact(12)
+        .map(|entry| (be_u32(entry, 0), be_u32(entry, 4), be_u32(entry, 8)));
     Ok((count, entries))
 }
 
