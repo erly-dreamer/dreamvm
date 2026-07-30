@@ -294,14 +294,12 @@ after shutdown begins.
 
 #### Deferred test coverage
 
-- **Sibling-equivalence test (subset)** vs `erly-dist-pool-blocking`.
-  Selected `OtpFixture` scenarios run against both pools and produce
-  the same lifecycle-event sequence. The ADR-0030 blocking-pool
-  re-architecture has landed; both pools now share the same
-  lifecycle model. The parity assertion is deferred as project-
-  internal quality work: shared types in `erly-dist-pool-types`
-  enforce structural parity by construction; behavioural parity
-  testing is verification, not a gap in the public surface.
+- **Exact sibling event-sequence comparison** vs
+  `erly-dist-pool-blocking`. Both pools run live `OtpFixture`
+  scenarios for connection, fan-out, peer loss, and reconnect.
+  Comparing complete event sequences remains project-internal
+  quality work; shared types in `erly-dist-pool-types` enforce
+  structural parity by construction.
 - **Idle-CPU benchmark** (parked-task draw on Pi-class hardware
   with 100 peers, target: indistinguishable from baseline process
   overhead). Per ADR 0015; benchmarks verify the declared budget
@@ -419,9 +417,11 @@ above are conservative, declared, and named.
 - **Reconnect lifecycle test** for the connect-time failure
   path (`ReconnectFailed` / `ReconnectGaveUp` event sequence).
 - **OtpFixture integration tests** (via `erly-erldist-tokio`)
-  -- deferred; MockAsyncAdapter covers the lifecycle surface
-  and OtpFixture tests for the underlying adapter live in
-  `erly-erldist-tokio`.
+  run the `TaskPerPeer` and `Multiplexed` layouts against two
+  pinned C BEAM nodes. Each layout verifies connection events,
+  fan-out over live distribution sockets, peer-loss detection,
+  reconnect scheduling, and continued service from the
+  surviving peer.
 - **Sibling-equivalence tests** vs `erly-dist-pool-blocking`
   for shared semantics -- deferred; both pools now share the
   same lifecycle model (ADR 0030 landed). Shared types in
