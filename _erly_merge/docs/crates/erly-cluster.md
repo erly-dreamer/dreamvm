@@ -527,7 +527,13 @@ impl<'a, A: Adapter> Session<'a, A> {
     pub fn new(rpc: &'a mut Rpc, adapter: &'a mut A) -> Self;
 
     pub fn process_list(&mut self, timeout: Duration) -> Result<Vec<Pid>, SessionError<A::Error>>;
-    pub fn process_info(&mut self, pid: Pid, keys: ProcessInfoKeys, timeout: Duration) -> Result<ProcessInfo, SessionError<A::Error>>;
+    /// Returns `None` when OTP reports `undefined` for an exited process.
+    pub fn process_info(
+        &mut self,
+        pid: Pid,
+        keys: ProcessInfoKeys,
+        timeout: Duration,
+    ) -> Result<Option<ProcessInfo>, SessionError<A::Error>>;
     // ... one method per submodule entry point ...
 
     // Zero-side-effect readiness probe.
