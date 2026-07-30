@@ -172,7 +172,10 @@ pub struct SupervisorHost<M> {
     /// DOWN, an `Exit`, a stray message), replayed once the sequence completes.
     /// Deferring keeps `children` indices stable across the in-progress
     /// group-restart loop while preserving OTP's selective-receive ordering.
-    pending_redispatch: Vec<SubstrateEvent>,
+    /// A deque rather than a vector so draining via
+    /// [`next_buffered`](Self::next_buffered) is FIFO without quadratic
+    /// left-shifts.
+    pending_redispatch: VecDeque<SubstrateEvent>,
     /// The in-flight termination sequence, if any.
     pending_termination: Option<PendingTermination>,
     /// The automatic-shutdown policy (OTP 24+'s `auto_shutdown` flag). Defaults
@@ -214,7 +217,7 @@ impl<M> SupervisorHost<M> {
             intensity: IntensityTracker::new(max_restarts, max_seconds),
             children: Vec::new(),
             monitor_map: HashMap::new(),
-            pending_redispatch: Vec::new(),
+            pending_redispatch: VecDeque::new(),
             pending_termination: None,
             auto_shutdown: AutoShutdown::Never,
             events: Vec::new(),
@@ -258,7 +261,7 @@ impl<M> SupervisorHost<M> {
             intensity: IntensityTracker::new(max_restarts, max_seconds),
             children: Vec::new(),
             monitor_map: HashMap::new(),
-            pending_redispatch: Vec::new(),
+            pending_redispatch: VecDeque::new(),
             pending_termination: None,
             auto_shutdown: AutoShutdown::Never,
             events: Vec::new(),
@@ -855,7 +858,7 @@ impl<M> SupervisorHost<M> {
                 let reason = reason.clone();
                 return self.advance_termination(substrate, reason);
             }
-            self.pending_redispatch.push(event);
+            self.pending_redispatch.push_back(event);
             return Ok(());
         }
         self.dispatch_idle(substrate, event)
@@ -867,11 +870,7 @@ impl<M> SupervisorHost<M> {
     /// them via this method and feeds them back through
     /// [`handle_event`](Self::handle_event).
     pub fn next_buffered(&mut self) -> Option<SubstrateEvent> {
-        if self.pending_redispatch.is_empty() {
-            None
-        } else {
-            Some(self.pending_redispatch.remove(0))
-        }
+        self.pending_redispatch.pop_front()
     }
 
     /// Escalate the in-flight child's shutdown to an untrappable `kill`.
@@ -1159,8 +1158,8 @@ impl<M> SupervisorHost<M> {
             |e| matches!(e, SubstrateEvent::MonitorDown { ref_, .. } if ref_ == mon_ref),
         )?;
         match self.pending_redispatch.remove(pos) {
-            SubstrateEvent::MonitorDown { reason, .. } => Some(reason),
-            _ => unreachable!("position matched a MonitorDown"),
+            Some(SubstrateEvent::MonitorDown { reason, .. }) => Some(reason),
+            _ => unreachable!("position matched a buffered MonitorDown"),
         }
     }
 
