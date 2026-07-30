@@ -343,7 +343,7 @@ where
             Ok(evs) => evs,
             Err(e) => {
                 let msg = e.to_string();
-                let reason = classify_adapter_error(e);
+                let reason = map_adapter_error(e);
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::PeerDown {
@@ -373,7 +373,7 @@ where
         while let Some(out) = rpc.take_outbound() {
             if let Err(e) = adapter.send(out) {
                 let msg = e.to_string();
-                let reason = classify_adapter_error(e);
+                let reason = map_adapter_error(e);
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
                 let _ = event_tx.send(WorkerEvent::PeerDown {
@@ -1344,16 +1344,9 @@ fn nodedown_detail(reason: &NodeDownReason) -> &'static str {
     }
 }
 
-fn classify_adapter_error<E: std::error::Error + Send + Sync + 'static>(e: E) -> PeerDownReason {
-    let msg = e.to_string().to_lowercase();
-    if msg.contains("peer not responding") || msg.contains("peernotresponding") {
-        PeerDownReason::PeerNotResponding
-    } else if msg.contains("peer closed") || msg.contains("connection is already closed") {
-        PeerDownReason::Closed
-    } else {
-        PeerDownReason::AdapterError {
-            source: Arc::new(e),
-        }
+fn map_adapter_error<E: std::error::Error + Send + Sync + 'static>(error: E) -> PeerDownReason {
+    PeerDownReason::AdapterError {
+        source: Arc::new(error),
     }
 }
 
@@ -1407,27 +1400,21 @@ mod tests {
     }
 
     #[test]
-    fn adapter_error_closed_word_does_not_overclassify() {
-        assert!(matches!(
-            classify_adapter_error(TestError("failed to close temp file")),
-            PeerDownReason::AdapterError { .. }
-        ));
-        assert!(matches!(
-            classify_adapter_error(TestError("closed_range validation failed")),
-            PeerDownReason::AdapterError { .. }
-        ));
-    }
-
-    #[test]
-    fn adapter_error_known_closed_messages_map_to_closed() {
-        assert!(matches!(
-            classify_adapter_error(TestError("peer closed")),
-            PeerDownReason::Closed
-        ));
-        assert!(matches!(
-            classify_adapter_error(TestError("connection is already closed")),
-            PeerDownReason::Closed
-        ));
+    fn adapter_error_messages_do_not_override_typed_classification() {
+        for message in [
+            "peer not responding",
+            "PeerNotResponding",
+            "peer closed",
+            "connection is already closed",
+            "failed to close temp file",
+        ] {
+            let reason = map_adapter_error(TestError(message));
+            let PeerDownReason::AdapterError { source } = reason else {
+                panic!("generic adapter error was classified from its message: {message}");
+            };
+            assert_eq!(source.to_string(), message);
+            assert!(source.downcast_ref::<TestError>().is_some());
+        }
     }
 
     #[test]

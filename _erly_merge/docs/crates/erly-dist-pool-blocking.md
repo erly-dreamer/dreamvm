@@ -229,6 +229,11 @@ internally. Default `None` uses `rand::rng()`.
 - `ConnectionClosed`   -> `PeerDownReason::Closed`
 - `SendNetTickFailed`  -> `PeerDownReason::SendNetTickFailed`
 
+Only this typed `NodeDownReason` controls those classifications.
+Generic adapter poll or send errors surface as
+`PeerDownReason::AdapterError` with their typed source preserved;
+neither pool infers a reason from the error's display text.
+
 Plus pool-specific variants:
 - `AdapterError { source }` from any other adapter-side error.
 - `Disconnect` from `remove_peer` on an Up peer.
