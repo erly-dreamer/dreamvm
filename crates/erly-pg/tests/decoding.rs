@@ -115,10 +115,10 @@ fn get_members_single_pid() {
 #[test]
 fn get_members_multiple_pids() {
     let p1 = make_pid();
-    let p2 = make_pid();
+    let p2 = Pid::new(atom("peer@example"), 42, 7, 3);
     let reply = proper_list(vec![Term::Pid(p1.clone()), Term::Pid(p2.clone())]);
     let pids = parse_get_members_reply(reply, GET_MEMBERS).expect("get_members");
-    assert_eq!(pids.len(), 2);
+    assert_eq!(pids, vec![p1, p2]);
 }
 
 #[test]

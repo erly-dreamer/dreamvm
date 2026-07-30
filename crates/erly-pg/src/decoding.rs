@@ -110,8 +110,10 @@ pub fn parse_get_members_reply(mut term: Term, call: &'static str) -> Result<Vec
     };
     let mut pids = Vec::with_capacity(elements.len());
     for elem in elements {
+        // Term's custom Drop makes deeply nested ETF destruction stack-safe,
+        // so Rust does not permit moving a variant field out of it.
         match &elem {
-            Term::Pid(p) => pids.push(p.clone()),
+            Term::Pid(pid) => pids.push(pid.clone()),
             other => {
                 return Err(PgError::DecodeMember {
                     call,

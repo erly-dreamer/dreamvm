@@ -347,7 +347,10 @@ panics. No DoS hardening, no adversarial-input expectations.
   work each; live callers serialise many calls per session
   but the BIF round-trip dominates total cost. `get_members`
   on a process-heavy group still returns a few KB of pids per
-  KLOC; decoding cost stays linear in the wire size.
+  KLOC; decoding cost stays linear in the wire size. The decoder
+  retains one cheap `Pid` clone per member because `Term`'s custom
+  stack-safe `Drop` prevents moving fields out of its variants in
+  safe Rust.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger
   is a workload that issues thousands of `pg` queries per
