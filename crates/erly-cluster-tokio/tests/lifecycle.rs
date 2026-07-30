@@ -276,7 +276,10 @@ async fn drive_inner_badrpc_reply_surfaces_as_cluster_bad_rpc() {
     assert!(
         matches!(
             err,
-            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadRpc(_))
+            ClusterTokioClientError::Cluster {
+                call: "probe",
+                source: erly_cluster::SessionError::BadRpc(_)
+            }
         ),
         "expected Cluster(BadRpc(_)) from drive_inner is_badrpc check; got {err:?}"
     );
@@ -327,9 +330,9 @@ fn session_node_down_maps_to_node_down() {
     );
 }
 
-/// `map_session_error` maps `Cluster(_)` to `Cluster(Cluster(_))`.
+/// `map_session_error` retains the call for `Cluster(_)`.
 #[test]
-fn session_cluster_error_maps_to_cluster_cluster() {
+fn session_cluster_error_retains_call() {
     use erly_cluster::{ClusterError, SessionError};
     use erly_cluster_tokio::error::map_session_error;
     use erly_otp_harness::mock_async::MockAsyncError;
@@ -340,17 +343,48 @@ fn session_cluster_error_maps_to_cluster_cluster() {
     assert!(
         matches!(
             live_err,
-            ClusterTokioClientError::Cluster(SessionError::Cluster(
-                erly_cluster_tokio::ClusterError::InvalidArgument { .. }
-            ))
+            ClusterTokioClientError::Cluster {
+                call: "process_list",
+                source: SessionError::Cluster(
+                    erly_cluster_tokio::ClusterError::InvalidArgument { .. }
+                )
+            }
         ),
-        "expected Cluster(Cluster(InvalidArgument)), got {live_err:?}"
+        "expected contextual Cluster(InvalidArgument), got {live_err:?}"
     );
+    assert!(live_err.to_string().contains("during process_list"));
 }
 
-/// `map_session_error` maps `BadRpc(_)` to `Cluster(BadRpc(_))`.
+/// `map_session_error` retains the call for `BadReply`.
 #[test]
-fn session_bad_rpc_maps_to_cluster_bad_rpc() {
+fn session_bad_reply_retains_call() {
+    use erly_cluster::{ReplyParseError, SessionError, TermDescription};
+    use erly_cluster_tokio::error::map_session_error;
+    use erly_otp_harness::mock_async::MockAsyncError;
+
+    let inner: SessionError<MockAsyncError> = SessionError::BadReply {
+        reason: ReplyParseError::UnexpectedShape {
+            context: "test reply",
+            got: TermDescription::Atom("unexpected".into()),
+        },
+    };
+    let live_err = map_session_error(inner, "registered");
+    assert!(
+        matches!(
+            live_err,
+            ClusterTokioClientError::Cluster {
+                call: "registered",
+                source: SessionError::BadReply { .. }
+            }
+        ),
+        "expected contextual BadReply, got {live_err:?}"
+    );
+    assert!(live_err.to_string().contains("during registered"));
+}
+
+/// `map_session_error` retains the call for `BadRpc(_)`.
+#[test]
+fn session_bad_rpc_retains_call() {
     use erly_cluster::SessionError;
     use erly_cluster_tokio::error::map_session_error;
     use erly_otp_harness::mock_async::MockAsyncError;
@@ -360,10 +394,14 @@ fn session_bad_rpc_maps_to_cluster_bad_rpc() {
     assert!(
         matches!(
             live_err,
-            ClusterTokioClientError::Cluster(SessionError::BadRpc(_))
+            ClusterTokioClientError::Cluster {
+                call: "process_list",
+                source: SessionError::BadRpc(_)
+            }
         ),
-        "expected Cluster(BadRpc), got {live_err:?}"
+        "expected contextual BadRpc, got {live_err:?}"
     );
+    assert!(live_err.to_string().contains("during process_list"));
 }
 
 // ---------------------------------------------------------------------------
@@ -573,7 +611,8 @@ async fn net_kernel_state_happy_path_returns_dist_state() {
 ///
 /// The decoder expects a map (or the atom `ignored`).  An integer reply
 /// causes `parse_get_state_reply` to return `Err(NetKernelError::UnexpectedReply)`,
-/// which `drive_codec` maps to `ClusterTokioClientError::Cluster(BadReply { .. })`.
+/// which `drive_codec` maps to `ClusterTokioClientError::Cluster {
+/// source: BadReply { .. }, .. }`.
 #[tokio::test]
 async fn net_kernel_state_bad_reply_surfaces_as_cluster_bad_reply() {
     let bad_reply = Term::SmallInteger(42);
@@ -582,7 +621,10 @@ async fn net_kernel_state_bad_reply_surfaces_as_cluster_bad_reply() {
     assert!(
         matches!(
             err,
-            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadReply { .. })
+            ClusterTokioClientError::Cluster {
+                call: "net_kernel_state",
+                source: erly_cluster::SessionError::BadReply { .. }
+            }
         ),
         "expected Cluster(BadReply), got {err:?}"
     );
@@ -617,7 +659,10 @@ async fn net_ticktime_bad_reply_surfaces_as_cluster_bad_reply() {
     assert!(
         matches!(
             err,
-            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadReply { .. })
+            ClusterTokioClientError::Cluster {
+                call: "net_ticktime",
+                source: erly_cluster::SessionError::BadReply { .. }
+            }
         ),
         "expected Cluster(BadReply), got {err:?}"
     );
@@ -650,7 +695,10 @@ async fn peer_node_name_bad_reply_surfaces_as_cluster_bad_reply() {
     assert!(
         matches!(
             err,
-            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadReply { .. })
+            ClusterTokioClientError::Cluster {
+                call: "peer_node_name",
+                source: erly_cluster::SessionError::BadReply { .. }
+            }
         ),
         "expected Cluster(BadReply), got {err:?}"
     );
@@ -684,7 +732,10 @@ async fn globally_registered_names_bad_reply_surfaces_as_cluster_bad_reply() {
     assert!(
         matches!(
             err,
-            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadReply { .. })
+            ClusterTokioClientError::Cluster {
+                call: "globally_registered_names",
+                source: erly_cluster::SessionError::BadReply { .. }
+            }
         ),
         "expected Cluster(BadReply), got {err:?}"
     );
@@ -719,7 +770,10 @@ async fn whereis_globally_bad_reply_surfaces_as_cluster_bad_reply() {
     assert!(
         matches!(
             err,
-            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadReply { .. })
+            ClusterTokioClientError::Cluster {
+                call: "whereis_globally",
+                source: erly_cluster::SessionError::BadReply { .. }
+            }
         ),
         "expected Cluster(BadReply), got {err:?}"
     );
@@ -922,7 +976,10 @@ async fn drive_codec_badrpc_reply_surfaces_as_cluster_bad_rpc() {
     assert!(
         matches!(
             err,
-            ClusterTokioClientError::Cluster(erly_cluster::SessionError::BadRpc(_))
+            ClusterTokioClientError::Cluster {
+                call: "net_kernel_state",
+                source: erly_cluster::SessionError::BadRpc(_)
+            }
         ),
         "expected Cluster(BadRpc(_)) from drive_codec is_badrpc check; got {err:?}"
     );
@@ -1017,9 +1074,10 @@ async fn ets_first_keys_companion_absent_surfaces_companion_required() {
     assert!(
         matches!(
             err,
-            ClusterTokioClientError::Cluster(erly_cluster::SessionError::Cluster(
-                ClusterError::CompanionRequired { .. }
-            ))
+            ClusterTokioClientError::Cluster {
+                call: "ets_first_keys",
+                source: erly_cluster::SessionError::Cluster(ClusterError::CompanionRequired { .. })
+            }
         ),
         "expected Cluster(Cluster(CompanionRequired)), got {err:?}"
     );

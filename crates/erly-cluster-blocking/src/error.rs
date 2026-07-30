@@ -28,14 +28,19 @@ pub enum ClusterClientError {
     #[error("connect failed: {0}")]
     Connect(#[from] DistBlockingError),
 
-    /// A session-level error (encode, decode, or bad-rpc).
+    /// A session-level error (encode, decode, or bad-rpc) from `call`.
     ///
     /// Wraps the adapter-agnostic part of `SessionError`. The
     /// `SessionError::Adapter`, `SessionError::Timeout`, and
     /// `SessionError::NodeDown` variants are promoted to dedicated top-level
     /// variants before this arm is reached.
-    #[error("cluster session error: {0}")]
-    Cluster(SessionError<DistBlockingError>),
+    #[error("cluster session error during {call}: {source}")]
+    Cluster {
+        /// Name of the `ClusterClient` method that encountered the error.
+        call: &'static str,
+        /// Typed session error.
+        source: SessionError<DistBlockingError>,
+    },
 
     /// The transport adapter returned an error while executing `call`.
     ///
@@ -92,13 +97,13 @@ pub enum ClusterClientError {
 /// - `Timeout`        -> [`RpcTimeout`](ClusterClientError::RpcTimeout) `{ call }`
 /// - `NodeDown`       -> [`NodeDown`](ClusterClientError::NodeDown) `{ call, reason }`
 /// - `Adapter(e)`     -> [`Adapter`](ClusterClientError::Adapter) `{ call, source }`
-/// - `Cluster(e)`     -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::Cluster(e))`
-/// - `BadReply { r }` -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::BadReply { reason: r })`
-/// - `BadRpc(term)`   -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::BadRpc(term))`
+/// - `Cluster(e)`     -> [`Cluster`](ClusterClientError::Cluster) `{ call, source: SessionError::Cluster(e) }`
+/// - `BadReply { r }` -> [`Cluster`](ClusterClientError::Cluster) `{ call, source: SessionError::BadReply { reason: r } }`
+/// - `BadRpc(term)`   -> [`Cluster`](ClusterClientError::Cluster) `{ call, source: SessionError::BadRpc(term) }`
 ///
 /// The `Adapter` variant is type-erased so this function works over any
 /// `A: Adapter`. The remaining variants carry no adapter-typed data and fold
-/// into `Cluster(SessionError<DistBlockingError>)`.
+/// into `Cluster { call, source: SessionError<DistBlockingError> }`.
 pub fn map_session_error<E>(err: SessionError<E>, call: &'static str) -> ClusterClientError
 where
     E: std::error::Error + Send + Sync + 'static,
@@ -110,11 +115,18 @@ where
             call,
             source: Box::new(e),
         },
-        SessionError::Cluster(e) => ClusterClientError::Cluster(SessionError::Cluster(e)),
-        SessionError::BadReply { reason } => {
-            ClusterClientError::Cluster(SessionError::BadReply { reason })
-        }
-        SessionError::BadRpc(term) => ClusterClientError::Cluster(SessionError::BadRpc(term)),
+        SessionError::Cluster(e) => ClusterClientError::Cluster {
+            call,
+            source: SessionError::Cluster(e),
+        },
+        SessionError::BadReply { reason } => ClusterClientError::Cluster {
+            call,
+            source: SessionError::BadReply { reason },
+        },
+        SessionError::BadRpc(term) => ClusterClientError::Cluster {
+            call,
+            source: SessionError::BadRpc(term),
+        },
     }
 }
 

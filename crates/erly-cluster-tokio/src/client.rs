@@ -728,7 +728,8 @@ where
     ///
     /// Requires the `erly_companion` module to be loaded on the peer node
     /// (e.g. via `erly-anchor`). Probes with `code:which(erly_companion)`
-    /// first; surfaces `Cluster(SessionError::Cluster(CompanionRequired))`
+    /// first; surfaces `Cluster { source:
+    /// SessionError::Cluster(CompanionRequired), .. }`
     /// when the module is absent.
     ///
     /// The probe and the companion call share a single deadline so the total

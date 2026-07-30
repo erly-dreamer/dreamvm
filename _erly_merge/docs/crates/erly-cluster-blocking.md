@@ -169,7 +169,10 @@ cannot validate `peer_info` independently.
 ```text
 pub enum ClusterClientError {
     Connect(erly_erldist_blocking::DistBlockingError),
-    Cluster(SessionError<erly_erldist_blocking::DistBlockingError>),
+    Cluster {
+        call: &'static str,
+        source: SessionError<erly_erldist_blocking::DistBlockingError>,
+    },
     Adapter {
         call: &'static str,
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
@@ -180,8 +183,10 @@ pub enum ClusterClientError {
 }
 ```
 
-`Session::drive`'s `BadRpc(Term)` and `BadReply { reason }` flow
-through `Cluster(SessionError::BadRpc/BadReply)` unchanged. The
+`Session::drive`'s `BadRpc(Term)`, `BadReply { reason }`, and
+`Cluster` failures flow through `Cluster { call, source }`. The
+typed `SessionError` remains intact while `call` identifies the
+`ClusterClient` method that initiated the operation. The
 explicit `Adapter` arm exists for parity with other `-blocking` crates
 even though `Session` already wraps adapter errors via
 `SessionError::Adapter`; it retains both the originating method name and
@@ -239,7 +244,7 @@ observed in the same poll batch.
   delegates by constructing a local `Session` over `&mut self`'s
   adapter + rpc borrows.
 - `ClusterClientError` with `From<DistBlockingError>` (for `Connect`)
-  and `From<ZeroCreation>`, the `Cluster(SessionError<...>)` variant
+  and `From<ZeroCreation>`, the `Cluster { call, source }` variant
   populated via the public `map_session_error` helper (no blanket
   `From`, so `RpcTimeout` / `NodeDown` / `Adapter` can be lifted to
   top-level variants), and the blocking-only `RpcTimeout` / `NodeDown`

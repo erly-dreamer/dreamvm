@@ -23,14 +23,19 @@ pub enum ClusterTokioClientError {
     #[error("connect failed: {0}")]
     Connect(#[from] DistTokioError),
 
-    /// A session-level error (encode, decode, or bad-rpc).
+    /// A session-level error (encode, decode, or bad-rpc) from `call`.
     ///
     /// Wraps the adapter-agnostic part of `SessionError`. The
     /// `SessionError::Adapter`, `SessionError::Timeout`, and
     /// `SessionError::NodeDown` variants are promoted to dedicated top-level
     /// variants before this arm is reached.
-    #[error("cluster session error: {0}")]
-    Cluster(SessionError<DistTokioError>),
+    #[error("cluster session error during {call}: {source}")]
+    Cluster {
+        /// Name of the `ClusterTokioClient` method that encountered the error.
+        call: &'static str,
+        /// Typed session error.
+        source: SessionError<DistTokioError>,
+    },
 
     /// The transport adapter returned an error while executing `call`.
     ///
@@ -84,9 +89,9 @@ pub enum ClusterTokioClientError {
 /// - `Timeout`        -> `RpcTimeout { call }`
 /// - `NodeDown`       -> `NodeDown { call }`
 /// - `Adapter(e)`     -> `Adapter { call, source: Box::new(e) }`
-/// - `Cluster(e)`     -> `Cluster(SessionError::Cluster(e))`
-/// - `BadReply { r }` -> `Cluster(SessionError::BadReply { reason: r })`
-/// - `BadRpc(term)`   -> `Cluster(SessionError::BadRpc(term))`
+/// - `Cluster(e)`     -> `Cluster { call, source: SessionError::Cluster(e) }`
+/// - `BadReply { r }` -> `Cluster { call, source: SessionError::BadReply { reason: r } }`
+/// - `BadRpc(term)`   -> `Cluster { call, source: SessionError::BadRpc(term) }`
 pub fn map_session_error<E>(err: SessionError<E>, call: &'static str) -> ClusterTokioClientError
 where
     E: std::error::Error + Send + Sync + 'static,
@@ -98,11 +103,18 @@ where
             call,
             source: Box::new(e),
         },
-        SessionError::Cluster(e) => ClusterTokioClientError::Cluster(SessionError::Cluster(e)),
-        SessionError::BadReply { reason } => {
-            ClusterTokioClientError::Cluster(SessionError::BadReply { reason })
-        }
-        SessionError::BadRpc(term) => ClusterTokioClientError::Cluster(SessionError::BadRpc(term)),
+        SessionError::Cluster(e) => ClusterTokioClientError::Cluster {
+            call,
+            source: SessionError::Cluster(e),
+        },
+        SessionError::BadReply { reason } => ClusterTokioClientError::Cluster {
+            call,
+            source: SessionError::BadReply { reason },
+        },
+        SessionError::BadRpc(term) => ClusterTokioClientError::Cluster {
+            call,
+            source: SessionError::BadRpc(term),
+        },
     }
 }
 

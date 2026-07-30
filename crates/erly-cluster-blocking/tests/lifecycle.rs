@@ -333,9 +333,9 @@ fn session_node_down_maps_to_node_down() {
     );
 }
 
-/// `SessionError::Cluster(_)` maps to `ClusterClientError::Cluster(Cluster(_))`.
+/// `SessionError::Cluster(_)` retains the originating call.
 #[test]
-fn session_cluster_error_maps_to_cluster_cluster() {
+fn session_cluster_error_retains_call() {
     use erly_cluster::{ClusterError, SessionError};
     use erly_cluster_blocking::error::map_session_error;
 
@@ -345,17 +345,47 @@ fn session_cluster_error_maps_to_cluster_cluster() {
     assert!(
         matches!(
             live_err,
-            ClusterClientError::Cluster(SessionError::Cluster(
-                erly_cluster_blocking::ClusterError::InvalidArgument { .. }
-            ))
+            ClusterClientError::Cluster {
+                call: "process_list",
+                source: SessionError::Cluster(
+                    erly_cluster_blocking::ClusterError::InvalidArgument { .. }
+                )
+            }
         ),
-        "expected Cluster(Cluster(InvalidArgument)), got {live_err:?}"
+        "expected contextual Cluster(InvalidArgument), got {live_err:?}"
     );
+    assert!(live_err.to_string().contains("during process_list"));
 }
 
-/// `SessionError::BadRpc(_)` maps to `ClusterClientError::Cluster(BadRpc(_))`.
+/// `SessionError::BadReply` retains the originating call.
 #[test]
-fn session_bad_rpc_maps_to_cluster_bad_rpc() {
+fn session_bad_reply_retains_call() {
+    use erly_cluster::{ReplyParseError, SessionError, TermDescription};
+    use erly_cluster_blocking::error::map_session_error;
+
+    let inner: SessionError<erly_erldist_blocking::DistBlockingError> = SessionError::BadReply {
+        reason: ReplyParseError::UnexpectedShape {
+            context: "test reply",
+            got: TermDescription::Atom("unexpected".into()),
+        },
+    };
+    let live_err = map_session_error(inner, "registered");
+    assert!(
+        matches!(
+            live_err,
+            ClusterClientError::Cluster {
+                call: "registered",
+                source: SessionError::BadReply { .. }
+            }
+        ),
+        "expected contextual BadReply, got {live_err:?}"
+    );
+    assert!(live_err.to_string().contains("during registered"));
+}
+
+/// `SessionError::BadRpc(_)` retains the originating call.
+#[test]
+fn session_bad_rpc_retains_call() {
     use erly_cluster::SessionError;
     use erly_cluster_blocking::error::map_session_error;
 
@@ -365,8 +395,12 @@ fn session_bad_rpc_maps_to_cluster_bad_rpc() {
     assert!(
         matches!(
             live_err,
-            ClusterClientError::Cluster(SessionError::BadRpc(_))
+            ClusterClientError::Cluster {
+                call: "process_list",
+                source: SessionError::BadRpc(_)
+            }
         ),
-        "expected Cluster(BadRpc), got {live_err:?}"
+        "expected contextual BadRpc, got {live_err:?}"
     );
+    assert!(live_err.to_string().contains("during process_list"));
 }

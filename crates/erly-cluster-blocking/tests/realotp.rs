@@ -44,10 +44,10 @@ fn connect_to_fixture(fixture: &OtpFixture, local_short: &str) -> ClusterClient 
                 Ok(_) => SentinelStep::Ready,
                 Err(ClusterClientError::NodeDown { .. })
                 | Err(ClusterClientError::RpcTimeout { .. })
-                | Err(ClusterClientError::Cluster(SessionError::NodeDown { .. }))
-                | Err(ClusterClientError::Cluster(SessionError::Timeout)) => {
-                    SentinelStep::Transient
-                }
+                | Err(ClusterClientError::Cluster {
+                    source: SessionError::NodeDown { .. } | SessionError::Timeout,
+                    ..
+                }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
             },
         )
@@ -327,7 +327,8 @@ fn cluster_live_verbs_against_real_otp() {
 ///
 /// Without `erly_companion` on the peer, `Session::probe_companion` returns
 /// `Err(SessionError::Cluster(CompanionRequired { .. }))`, which maps to
-/// `ClusterClientError::Cluster(SessionError::Cluster(CompanionRequired { .. }))`.
+/// `ClusterClientError::Cluster { source: SessionError::Cluster(
+/// CompanionRequired { .. }), .. }`.
 ///
 /// The companion-loaded path (happy path) is covered by
 /// `erly-cluster::tests::realotp::ets_first_keys_against_real_otp_with_companion`,
@@ -349,9 +350,11 @@ fn ets_first_keys_returns_companion_required_without_anchor() {
     // Without `erly_companion` loaded, probe_companion returns
     // Err(SessionError::Cluster(CompanionRequired { .. })).
     match result {
-        Err(ClusterClientError::Cluster(SessionError::Cluster(
-            erly_cluster_blocking::ClusterError::CompanionRequired { .. },
-        ))) => {
+        Err(ClusterClientError::Cluster {
+            source:
+                SessionError::Cluster(erly_cluster_blocking::ClusterError::CompanionRequired { .. }),
+            ..
+        }) => {
             eprintln!("ets_first_keys correctly returned CompanionRequired without companion");
         }
         other => panic!("expected CompanionRequired error, got: {other:?}"),

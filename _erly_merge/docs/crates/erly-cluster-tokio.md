@@ -164,7 +164,10 @@ under the unqualified name `NodeName` (returned by `nodes` /
 ```text
 pub enum ClusterTokioClientError {
     Connect(DistTokioError),
-    Cluster(SessionError<DistTokioError>),
+    Cluster {
+        call: &'static str,
+        source: SessionError<DistTokioError>,
+    },
     Adapter {
         call: &'static str,
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
@@ -186,7 +189,8 @@ where E: std::error::Error + Send + Sync + 'static;
 `SessionError::Adapter(e)` -> `Adapter { call, source: Box::new(e) }`
 (type-erased so the generic `ClusterTokioClient<A>` works with
 non-`DistTokioError` adapters while retaining the originating verb);
-`Cluster / BadReply / BadRpc` -> `Cluster(SessionError::...)`.
+`Cluster / BadReply / BadRpc` ->
+`Cluster { call, source: SessionError::... }`.
 `NodeDown.reason` carries the OTP-`nodedown_reason`-faithful coarse cause
 from `DistEvent::Closed` per ADR 0026, or `None` if no `Closed` was observed
 in the same poll batch.
