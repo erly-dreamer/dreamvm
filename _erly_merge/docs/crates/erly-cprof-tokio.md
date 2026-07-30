@@ -140,7 +140,8 @@ pub enum CprofTokioClientError {
 ```
 
 `From<DriveError<E>>` implemented (maps Timeout -> RpcTimeout, NodeDown ->
-NodeDown, Adapter -> Adapter, DriverGone -> DriverGone).
+NodeDown, Adapter -> Adapter, DriverGone -> DriverGone, SpawnNotNegotiated
+-> SpawnNotNegotiated).
 
 Note: in the async tier, adapter send errors drain all pending wakers with
 `Status::Unknown` before the driver exits, so transport-level errors surface
