@@ -39,8 +39,6 @@ use dreamvm_native::process::{
     HandleCall, ServiceContext as SvcCtx, TypedAction, TypedCallReply, TypedGenServer,
     register_native_typed_gen_server,
 };
-use dreamvm_term::Term as DreamTerm;
-use erly_symbols::Atom;
 
 /// Concurrent tokenization jobs admitted when the child spec names no capacity.
 pub const DEFAULT_CAPACITY: i64 = 2;
@@ -88,6 +86,16 @@ pub enum PoolReply {
     /// `idle_timeouts` counts receive timeouts. Both counters move when the
     /// corresponding timer fires.
     Timers(i64, i64),
+}
+
+#[derive(Encode)]
+enum ForeignCallReason {
+    BadCall(OwnedTerm),
+}
+
+#[derive(Encode)]
+enum ForeignCallReply {
+    Error(ForeignCallReason),
 }
 
 /// Casts accepted by the pool manager.
@@ -215,12 +223,9 @@ impl TypedGenServer for PoolManager {
         request: TermRef<'_>,
         _: &mut SvcCtx<'_>,
     ) -> TypedCallReply<OwnedTerm> {
-        let reason = DreamTerm::tuple2(
-            DreamTerm::atom(Atom::known("bad_call")),
-            request.raw().clone(),
-        );
-        let reply = DreamTerm::tuple2(DreamTerm::atom(Atom::known("error")), reason);
-        TypedCallReply::Reply(OwnedTerm::from_raw(&reply))
+        TypedCallReply::Reply(OwnedTerm::encode(&ForeignCallReply::Error(
+            ForeignCallReason::BadCall(request.to_owned()),
+        )))
     }
 }
 

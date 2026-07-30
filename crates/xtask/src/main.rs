@@ -616,6 +616,9 @@ fn cmd_preflight() -> Result<(), String> {
                 "examples/native-extension/native/extension/src",
                 "examples/ported-nif/native/dream/src",
                 "examples/supervised-counter/native/counter/src",
+                "examples/tokenboard/native/liveview/src",
+                "examples/tokenboard/native/services/src",
+                "examples/tokenboard/native/services/tests",
                 "examples/tokio-host/src",
                 "tests/external-consumers/native-sdk/src",
             ],
@@ -1308,6 +1311,46 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         }
     }
 
+    let tokenboard_components = [
+        (
+            "Tokenboard services",
+            "examples/tokenboard/native/services/Cargo.toml",
+            "dreamvm-tokenboard",
+            HashSet::from([
+                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                ("stats_alloc".to_owned(), DependencyKind::Development),
+            ]),
+        ),
+        (
+            "Tokenboard LiveView",
+            "examples/tokenboard/native/liveview/Cargo.toml",
+            "dreamvm-tokenboard-liveview",
+            HashSet::from([
+                ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
+                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+            ]),
+        ),
+    ];
+    for (label, relative_manifest, package_name, expected_dependencies) in &tokenboard_components {
+        let manifest = root.workspace_root.join(relative_manifest);
+        let metadata = MetadataCommand::new()
+            .manifest_path(&manifest)
+            .no_deps()
+            .exec()
+            .map_err(|error| format!("could not read {label} metadata: {error}"))?;
+        let package = metadata
+            .packages
+            .iter()
+            .find(|package| package.name.as_str() == *package_name)
+            .ok_or_else(|| format!("{label} must include {package_name}"))?;
+        let found = dependencies(package);
+        if &found != expected_dependencies {
+            return Err(format!(
+                "{label} must consume only public SDK crates: found {found:?}, expected {expected_dependencies:?}"
+            ));
+        }
+    }
+
     // The workspace clippy pass exercises the default BEAM-enabled facade.
     // Check the native-only facade as a primary package too, so warnings in
     // feature-gated code fail the same gate instead of merely appearing while
@@ -1447,6 +1490,38 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             return Err(format!(
                 "{name} example failed (exit {})",
                 example_status.code().unwrap_or(-1)
+            ));
+        }
+    }
+
+    for (label, relative_manifest, _, _) in tokenboard_components {
+        let manifest = root.workspace_root.join(relative_manifest);
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(&root.workspace_root)
+            .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+            .args([
+                "test",
+                "--frozen",
+                "--manifest-path",
+                manifest.as_str(),
+                "--all-targets",
+                "--config",
+                "patch.crates-io.dreamvm-native.path=\"crates/dreamvm-native\"",
+            ]);
+        if label == "Tokenboard LiveView" {
+            command.args([
+                "--config",
+                "patch.crates-io.dreamvm-liveview.path=\"crates/dreamvm-liveview\"",
+            ]);
+        }
+        let status = command
+            .status()
+            .map_err(|error| format!("failed to run {label}: {error}"))?;
+        if !status.success() {
+            return Err(format!(
+                "{label} failed (exit {})",
+                status.code().unwrap_or(-1)
             ));
         }
     }
@@ -3061,11 +3136,6 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // runtime crate so the one-dependency author surface can name any of
         // them without a same-layer cycle; nothing sits above it.
         ("dreamvm-native", 10),
-        // The Tokenboard service crate is modelled as an external application.
-        // Its lifecycle and fiber calls use dreamvm-native, giving the acyclic
-        // same-layer edge tokenboard -> native. Remaining direct runtime
-        // dependencies are extraction debt rather than a lower-layer contract.
-        ("dreamvm-tokenboard", 10),
         // Rust LiveView surface (v0.8). Modelled on a third-party library
         // crate: it consumes ONLY the dreamvm-native facade (plus its own
         // proc-macro crate, layer-exempt), exactly like an out-of-tree
@@ -3073,21 +3143,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // layer as dreamvm-native with an acyclic same-layer edge
         // (liveview -> native; nothing depends back).
         ("dreamvm-liveview", 10),
-        // The Tokenboard demo's Rust LiveView (the counter view). Modelled on
-        // a third-party view crate exactly like dreamvm-liveview itself: it
-        // consumes only dreamvm-liveview + dreamvm-native. It CANNOT live in
-        // dreamvm-tokenboard: keeping the view separate preserves an acyclic
-        // application graph. Nothing in-workspace depends on it; the acceptance
-        // build manifests (`acceptance/*.dream.build.toml`) link it into the
-        // generated Tokenboard executable, which sits outside the layer
-        // graph. Same-layer edges are acyclic:
-        // tokenboard-liveview -> liveview -> native.
-        ("dreamvm-tokenboard-liveview", 10),
     ];
     entries.iter().copied().collect()
 }
 
-/// Crates exempt from layer enforcement (build-time / test-only / proc-macro).
+/// Crates exempt from layer enforcement (examples / build-time / test-only / proc-macro).
 ///
 /// `xtask` is the build-time runner; `dreamvm-test-harness`,
 /// `dreamvm-test-fixtures`, `dreamvm-test-toolchain`, `dreamvm-test-epmd`, and
@@ -3097,7 +3157,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
 /// `dreamvm-bif-macro` / `dreamvm-test-macro` are proc-macro crates
 /// (compile-time tooling); and
 /// `dreamvm-acceptance` drives the shipped `dreamvm-cli` binary as OS processes
-/// over real sockets. All sit outside the runtime layer graph per ADR 0001.
+/// over real sockets. Tokenboard's application packages are workspace members
+/// for test ownership but consume the public SDK as examples. All sit outside
+/// the runtime layer graph per ADR 0001.
 ///
 /// Single source of truth so `cmd_check_layers`, the same-layer-DAG check, and
 /// the coverage test agree on the exempt set.
@@ -3114,6 +3176,8 @@ fn layer_excluded_crates() -> HashSet<&'static str> {
         "dreamvm-nif-derive",
         "dreamvm-liveview-macro",
         "dreamvm-acceptance",
+        "dreamvm-tokenboard",
+        "dreamvm-tokenboard-liveview",
         // Rustler compatibility shim + its macro crate: compile-time compat
         // tooling that lowers to `#[bif]`, outside the runtime layer graph.
         // The facade's package name is `rustler` (required for the Cargo

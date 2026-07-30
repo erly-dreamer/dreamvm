@@ -23,15 +23,14 @@
 //! its receive timeout. `GenServer.call(:pool_manager, :timers)` reports how
 //! many of each timer have fired.
 
-use dreamvm_bif_macro::bif;
-use dreamvm_bif_traits::EnvOps;
-use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_native::bif::{Exception, ReprView, Term, bif};
+use dreamvm_native::env::EnvOps;
+use dreamvm_native::process::atom;
 
 /// The message an armed reap timer delivers: the bare atom `reap`, decoded by
 /// the pool manager as [`crate::pool_manager::PoolInfo::Reap`].
 fn reap_message() -> Term {
-    Term::atom(erly_symbols::Atom::known("reap"))
+    Term::atom(atom("reap"))
 }
 
 /// `ExTokenize.arm_reap/2`: arm a reap timer against `dest`, from Rust.

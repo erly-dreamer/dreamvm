@@ -1,7 +1,7 @@
 # THROWAWAY SPIKE CODE — see spikes/compiler-observatory/README.md.
 #
 # The Elixir twin of the Rust counter view
-# (crates/dreamvm-tokenboard-liveview): same assigns (count, label, ticks),
+# (examples/tokenboard/native/liveview): same assigns (count, label, ticks),
 # same events (inc, set with a value payload), same 200ms tick server push,
 # same template shape. This is the module the observatory compiles and
 # harvests.

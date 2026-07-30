@@ -5,7 +5,7 @@
 //!
 //! `ExTokenize.arm_reap/2` is a
 //! `#[bif(wants_env = true)]` body: it holds an `Env` and calls the VM's own
-//! `send_after` verb (`crates/dreamvm-tokenboard/src/timers.rs`). No Rust thread
+//! `send_after` verb (`examples/tokenboard/native/services/src/timers.rs`). No Rust thread
 //! sleeps; no `tokio::time` is involved; the message is a wheel entry like every
 //! `erlang:send_after/3`. When it fires, `:reap` lands in the (also Rust) pool
 //! manager's mailbox and the manager reclaims the admission slot the dashboard

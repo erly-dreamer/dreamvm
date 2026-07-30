@@ -27,12 +27,11 @@
 //! (`DreamAcceptance.Rules.suspending_weight/1` blocks in a `receive`), so the
 //! example exercises this error path.
 
-use dreamvm_bif_macro::bif;
-use dreamvm_bif_traits::EnvOps;
-use dreamvm_error::Exception;
-use dreamvm_messaging::EnvImportHost;
-use dreamvm_nif::{Bytes, ImportError, beam_module};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_native::bif::{Exception, ReprView, Term, bif};
+use dreamvm_native::codec::Bytes;
+use dreamvm_native::env::EnvOps;
+use dreamvm_native::imports::{EnvImportHost, ImportError, beam_module};
+use dreamvm_native::process::atom as fixed_atom;
 
 const MAX_INLINE_SCORE_BYTES: usize = 16 * 1024;
 const MAX_INLINE_SCORE_TOKENS: usize = 128;
@@ -48,11 +47,11 @@ const MAX_INLINE_SCORE_TOKENS: usize = 128;
 mod policy {
     /// Score one token through the live Elixir policy.
     #[import(inline)]
-    pub(super) fn weight(token: dreamvm_nif::Bytes) -> i64;
+    pub(super) fn weight(token: Bytes) -> i64;
 
     /// Exercise the inline-suspension error path.
     #[import(inline)]
-    pub(super) fn suspending_weight(token: dreamvm_nif::Bytes) -> i64;
+    pub(super) fn suspending_weight(token: Bytes) -> i64;
 }
 
 /// `ExTokenize.score/1`: score a document by summing its tokens' weights.
@@ -176,30 +175,21 @@ fn import_error_to_exception(e: &ImportError) -> Exception {
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::known(name))
+    let atom = match name {
+        "undef" => fixed_atom("undef"),
+        "inline_apply_suspended" => fixed_atom("inline_apply_suspended"),
+        "timeout" => fixed_atom("timeout"),
+        "import_failed" => fixed_atom("import_failed"),
+        "ok" => fixed_atom("ok"),
+        "error" => fixed_atom("error"),
+        _ => unreachable!("all Tokenboard atoms are fixed"),
+    };
+    Term::atom(atom)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{MAX_INLINE_SCORE_BYTES, MAX_INLINE_SCORE_TOKENS, bounded_score_tokens};
-    use dreamvm_nif::imports::registered_imports;
-
-    #[test]
-    fn the_scoring_imports_are_registered_as_inline() {
-        let ours: Vec<_> = registered_imports()
-            .filter(|r| r.module == "Elixir.DreamAcceptance.Rules")
-            .collect();
-        assert_eq!(ours.len(), 2, "both scoring imports must register");
-        assert!(
-            ours.iter().all(|r| r.inline),
-            "every scoring import must remain `#[import(inline)]`"
-        );
-        assert!(ours.iter().any(|r| r.function == "weight" && r.arity == 1));
-        assert!(
-            ours.iter()
-                .any(|r| r.function == "suspending_weight" && r.arity == 1)
-        );
-    }
 
     #[test]
     fn inline_scoring_accepts_exact_scheduler_resident_bounds() {

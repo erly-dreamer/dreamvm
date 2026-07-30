@@ -28,9 +28,9 @@ acceptance/
 ```
 
 The Rust harness is in
-[`crates/dreamvm-acceptance/`](../crates/dreamvm-acceptance/). The native
-Tokenboard implementation is in
-[`crates/dreamvm-tokenboard/`](../crates/dreamvm-tokenboard/).
+[`crates/dreamvm-acceptance/`](../crates/dreamvm-acceptance/). The
+native Tokenboard application components are in
+[`examples/tokenboard/`](../examples/tokenboard/).
 
 ## Prepare and run it
 

@@ -11,8 +11,8 @@ tool = "../scripts/acceptance-host-mix.sh"
 
 [native]
 crates = [
-  { name = "dreamvm-tokenboard", path = "../crates/dreamvm-tokenboard" },
+  { name = "dreamvm-tokenboard", path = "../examples/tokenboard/native/services" },
   # The Rust counter LiveView served at /counter through the DREAM-shipped
   # adapter (docs/design/rust-liveview.md).
-  { name = "dreamvm-tokenboard-liveview", path = "../crates/dreamvm-tokenboard-liveview" },
+  { name = "dreamvm-tokenboard-liveview", path = "../examples/tokenboard/native/liveview" },
 ]

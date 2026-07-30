@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use dreamvm_resources::cancel::CancelToken;
+use dreamvm_native::bif::CancelToken;
 
 /// Visit each token without materializing an owned token list.
 pub(crate) fn visit_tokens(

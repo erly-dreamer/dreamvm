@@ -306,8 +306,9 @@ impl CrateEntry {
                 // path dependencies. Besides breaking copied/ejected builds,
                 // that can make lockfile generation fail on duplicate package
                 // identities.
+                let relative_source = path.canonicalize().unwrap_or_else(|_| path.clone());
                 let path = bundled_dream_workspace_path(&path)
-                    .or_else(|| relative_path(generated_dir, &path))
+                    .or_else(|| relative_path(generated_dir, &relative_source))
                     .unwrap_or(path);
                 format!(
                     "{{ path = {}{default_features}{features} }}",
@@ -3926,12 +3927,15 @@ mod tests {
     }
 
     #[test]
-    fn workspace_native_crates_use_the_bundled_workspace_copy() {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fn example_native_crates_use_the_external_facade_patch() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"dreamvm-tokenboard\", path = \"../crates/dreamvm-tokenboard\" }]\n",
+            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"dreamvm-tokenboard\", path = \"../examples/tokenboard/native/services\" }]\n",
         )
-        .expect("workspace native manifest");
+        .expect("example native manifest");
 
         let toml = generate_cargo_toml(
             &manifest,
@@ -3939,26 +3943,28 @@ mod tests {
             &workspace.join("target/assembled"),
         );
 
+        assert!(
+            toml.contains(
+                "dreamvm-tokenboard = { path = \"../../examples/tokenboard/native/services\" }"
+            ),
+            "{toml}"
+        );
+        assert!(toml.contains("[patch.crates-io]"));
         assert!(toml.contains(
-            "dreamvm-tokenboard = { path = \".dreamvm/source/dreamvm/crates/dreamvm-tokenboard\" }"
+            "dreamvm-native = { version = \"=0.8.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }"
         ));
-        assert!(
-            !toml.contains("../../crates/dreamvm-tokenboard"),
-            "the assembled crate must not reach back into the generator checkout"
-        );
-        assert!(
-            !toml.contains("[patch.crates-io]"),
-            "an internal-only assembly does not need the external facade patch"
-        );
     }
 
     #[test]
-    fn workspace_liveview_native_does_not_add_an_external_patch() {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fn example_liveview_native_adds_facade_and_liveview_patches() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"dreamvm-tokenboard-liveview\", path = \"../crates/dreamvm-tokenboard-liveview\" }]\n",
+            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"dreamvm-tokenboard-liveview\", path = \"../examples/tokenboard/native/liveview\" }]\n",
         )
-        .expect("workspace native manifest");
+        .expect("example native manifest");
 
         let toml = generate_cargo_toml(
             &manifest,
@@ -3967,21 +3973,27 @@ mod tests {
         );
 
         assert!(toml.contains(
-            "dreamvm-tokenboard-liveview = { path = \".dreamvm/source/dreamvm/crates/dreamvm-tokenboard-liveview\" }"
+            "dreamvm-tokenboard-liveview = { path = \"../../examples/tokenboard/native/liveview\" }"
+        ), "{toml}");
+        assert!(toml.contains("[patch.crates-io]"));
+        assert!(toml.contains(
+            "dreamvm-native = { version = \"=0.8.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }"
         ));
-        assert!(
-            !toml.contains("[patch.crates-io]"),
-            "a bundled workspace crate resolves its own path dependencies"
-        );
+        assert!(toml.contains(
+            "dreamvm-liveview = { version = \"=0.8.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-liveview\" }"
+        ));
     }
 
     #[test]
     fn native_crate_features_are_written_to_the_generated_dependency() {
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"dreamvm-tokenboard\", path = \"../crates/dreamvm-tokenboard\", features = [\"rule-v1-3\"] }]\n",
+            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"dreamvm-tokenboard\", path = \"../examples/tokenboard/native/services\", features = [\"rule-v1-3\"] }]\n",
         )
         .expect("native feature manifest");
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
         let toml = generate_cargo_toml(
             &manifest,
             &workspace.join("acceptance"),
@@ -3989,7 +4001,7 @@ mod tests {
         );
 
         assert!(toml.contains(
-            "dreamvm-tokenboard = { path = \".dreamvm/source/dreamvm/crates/dreamvm-tokenboard\", features = [\"rule-v1-3\"] }"
+            "dreamvm-tokenboard = { path = \"../../examples/tokenboard/native/services\", features = [\"rule-v1-3\"] }"
         ));
     }
 

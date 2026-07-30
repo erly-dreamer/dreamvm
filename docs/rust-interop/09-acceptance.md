@@ -10,7 +10,7 @@ The application source lives in [`acceptance/phoenix_app/`](../../acceptance/pho
 whose [README](../../acceptance/phoenix_app/README.md) is the flagship reference
 for running a clustered Phoenix LiveView app on DREAM.
 Its Rust services live in
-[`dreamvm-tokenboard`](../../crates/dreamvm-tokenboard/), and the executable is
+[`examples/tokenboard`](../../examples/tokenboard/), and the executable is
 described by
 [`acceptance/tokenboard.dream.build.toml`](../../acceptance/tokenboard.dream.build.toml).
 
@@ -174,7 +174,7 @@ Start with these files when adapting the example:
   places Rust services in a normal Elixir supervision tree.
 - [`TokenboardLive`](../../acceptance/phoenix_app/lib/dream_acceptance_web/tokenboard_live.ex)
   calls those services and renders their results.
-- [`dreamvm-tokenboard`](../../crates/dreamvm-tokenboard/src/lib.rs) contains the
+- [`dreamvm-tokenboard`](../../examples/tokenboard/native/services/src/lib.rs) contains the
   native functions and service implementations.
 
 The [acceptance README](../../acceptance/README.md) describes the rest of the

@@ -1482,10 +1482,6 @@ dependencies = [
 name = "dreamvm-config"
 version = "0.8.0-dev"
 dependencies = [
- "dreamvm-atom-table",
- "dreamvm-etf",
- "dreamvm-ets",
- "dreamvm-term",
  "erly-app-resource",
  "erly-config",
  "erly-erl-term",
@@ -2034,27 +2030,14 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-tokenboard"
-version = "0.8.0-dev"
+version = "0.1.0"
 dependencies = [
- "dreamvm-bif-macro",
- "dreamvm-bif-traits",
- "dreamvm-code-server",
- "dreamvm-error",
- "dreamvm-host-runtime",
- "dreamvm-messaging",
  "dreamvm-native",
- "dreamvm-nif",
- "dreamvm-resources",
- "dreamvm-term",
- "erly-etf",
- "erly-symbols",
- "inventory",
- "tokio",
 ]
 
 [[package]]
 name = "dreamvm-tokenboard-liveview"
-version = "0.8.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-liveview",
  "dreamvm-native",

@@ -108,7 +108,7 @@ dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 # and install the same native-spawn seam the daemon installs. Dev-only: in
 # production this crate is linked by `dreamvm-cli`, the assembly layer, and
 # `dreamvm` does not name it (it cannot -- see `dreamvm_cli::build_bif_table`).
-dreamvm-tokenboard = { path = "../dreamvm-tokenboard" }
+dreamvm-tokenboard = { path = "../../examples/tokenboard/native/services" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 erly-file-host-core = { workspace = true }
 

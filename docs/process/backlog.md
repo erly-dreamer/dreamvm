@@ -98,22 +98,6 @@ ADR 0029 owns the architecture. Task guides live in
   to a Rust implementation — the inverse of typed imports. Scope the v0.8
   slice to a demo-grade vertical: mount, render+diff, handle_event, server
   push; components/uploads/live-navigation follow the demo's evidence.
-- **Tokenboard placement and the facade seam.** `dreamvm-tokenboard` and
-  `dreamvm-tokenboard-liveview` are the Rust half of the Tokenboard
-  reference/acceptance application, not reusable primitives, yet they live in
-  `crates/` as workspace members. `crates/dreamvm` links the service crate only
-  as a dev dependency for in-process Phoenix tests; the production VM library
-  does not link it. NIF interception is already public through
-  `dreamvm-native`. The intended shape is a standalone application under
-  `acceptance/` beside `phoenix_app`, assembled by the build manifests.
-  Extraction proceeds by removing VM-persistent incarnation counters and using
-  the public native-child registration macros, moving the scheduler-bound
-  config call onto the public fiber call API, replacing the remaining direct
-  runtime dependencies with `dreamvm-native`, and then relocating the crates.
-  `dreamvm-liveview` remains a public companion dependency for the Rust view;
-  assembly resolves it from the CLI source bundle without exposing other
-  internal crates. See
-  [`docs/rust-interop/09-acceptance.md`](../rust-interop/09-acceptance.md).
 - **Application-scale compilation.** Keep `Node::compile_and_load` small and
   ergonomic for generated Erlang modules. A real application compiler should
   consume bundle or development-overlay files, preserve source identity,

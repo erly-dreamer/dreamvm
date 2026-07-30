@@ -6,24 +6,25 @@ for the behavior it teaches. They are indexed in the project
 
 ## Flagship reference: a clustered Phoenix app
 
-The most complete reference is **not** under `examples/`. It is the acceptance
-fixture at [`acceptance/phoenix_app/`](../acceptance/phoenix_app/): a real
+The most complete reference spans
+[`tokenboard/`](tokenboard/) and the acceptance fixture at
+[`acceptance/phoenix_app/`](../acceptance/phoenix_app/): a real
 clustered Phoenix 1.7 LiveView application (LiveView, Channels, PubSub,
 Presence, JSON endpoints, TLS, LiveDashboard/os_mon) backed by supervised Rust
 services, assembled into a dreamvm executable, and differentially verified
 against OTP 29.0.1.
 
-That application is the reference for running a production-shaped BEAM web app
-on dreamvm. It stays in place under `acceptance/` because the acceptance tests
-and the `tokenboard*.dream.build.toml` manifests reference its path directly;
-read its README there rather than expecting a copy here.
+The Phoenix source stays under `acceptance/`; the application-specific Rust
+components live here as external-style packages.
 
 - [Clustered Phoenix LiveView on DREAM (reference example)](../acceptance/phoenix_app/)
+- [Tokenboard Rust application components](tokenboard/)
 
 ## In-tree examples
 
 | Directory | What it shows |
 | --- | --- |
+| [tokenboard](tokenboard/) | Public-SDK Rust components for the clustered Phoenix reference application. |
 | [native-counter](native-counter/) | Start dreamvm inside a Rust app and call a typed gen server over the public SDK. |
 | [calling-beam](calling-beam/) | Call Erlang and Elixir functions from Rust: typed imports, dynamic eval, every process home, and the failure contract. |
 | [native-supervision](native-supervision/) | Restart policy for a failed async worker behind the same registered name. |

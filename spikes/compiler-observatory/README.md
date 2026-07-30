@@ -9,7 +9,7 @@ capture code and is not wired into the workspace build.
 Contents:
 
 - `sample/counter_live.ex` — an Elixir LiveView mirroring the Rust
-  `Counter` view (`crates/dreamvm-tokenboard-liveview`): same assigns
+  `Counter` view (`examples/tokenboard/native/liveview`): same assigns
   (`count`, `label`, `ticks`), same events (`inc`, `set`), same tick push.
 - `observe.exs` — the observatory driver. Runs under the DREAM-hosted
   Elixir (`dreamvm elixir observe.exs`), installs a compilation tracer,

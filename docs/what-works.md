@@ -26,7 +26,7 @@ through `mise.toml`.
   evidence. The runnable reference is the clustered Phoenix application at
   [`acceptance/phoenix_app/`](../acceptance/phoenix_app/); see its
   [README](../acceptance/phoenix_app/README.md). That reference is backed by
-  native Rust services in [`dreamvm-tokenboard`](../crates/dreamvm-tokenboard/)
+  native Rust services in [`examples/tokenboard`](../examples/tokenboard/)
   and includes [`dreamvm-liveview`](../crates/dreamvm-liveview/), the Rust
   LiveView capability: a Phoenix LiveView view whose application code is 100%
   Rust (mount, render+diff, `handle_event`, and server push), proven by

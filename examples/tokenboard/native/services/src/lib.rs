@@ -44,7 +44,6 @@
 //! - [`PoolCall`] and [`PoolReply`]: the typed request and reply protocol for
 //!   the pool manager.
 //! - [`WatchCall`] and [`WatchReply`]: the protocol for the document watcher.
-//! - [`BifEntry`] and [`BIF_REGISTRY`]: the manifest of `Elixir.ExTokenize` BIFs.
 //! - [`VERSION`] and [`CANCEL_CHECK_BYTES`]: the build's tokenizer rule and the
 //!   cancellation check cadence.
 //!
@@ -67,13 +66,11 @@
 //! Both supervised Rust services use fixed registered names, so a second
 //! Tokenboard application instance inside one `Vm` is not supported.
 
-use dreamvm_bif_macro::bif;
-use dreamvm_error::Exception;
-use dreamvm_nif::Bytes;
-use dreamvm_resources::cancel::CancelToken;
-use dreamvm_term::Term;
+use dreamvm_native::bif::{CancelToken, Exception, Term, bif, register_nif_interception};
+use dreamvm_native::codec::Bytes;
+use dreamvm_native::process::atom;
 
-dreamvm_code_server::register_nif_interception! {
+register_nif_interception! {
     package: "ex_tokenize",
     modules: ["Elixir.ExTokenize"],
     library: "ex_tokenize",
@@ -95,7 +92,6 @@ dreamvm_code_server::register_nif_interception! {
 }
 
 pub mod config;
-pub mod dispatch;
 pub mod doc_watcher;
 pub mod pool_manager;
 pub mod rules;
@@ -103,7 +99,6 @@ pub mod timers;
 mod tokenizer;
 
 pub use config::{ConfigCall, ConfigDeadline};
-pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use doc_watcher::{DocWatcher, WatchCall, WatchReply};
 pub use pool_manager::{IDLE_TIMEOUT, PoolCall, PoolManager, PoolReply};
 
@@ -236,46 +231,12 @@ fn cancelled_jobs() -> Term {
 /// process resumes with `{error, closed}` from the interrupt instead. The body
 /// still has to hand back a term, so it returns `cancelled`.
 fn cancelled() -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(b"cancelled").expect("static atom"))
+    Term::atom(atom("cancelled"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn linking_tokenboard_adds_only_its_declared_native_surface() {
-        let mut child_types: Vec<_> = inventory::iter::<dreamvm_host_runtime::NativeChildType>()
-            .map(|registration| registration.name)
-            .collect();
-        child_types.sort_unstable();
-        assert_eq!(
-            child_types,
-            [
-                "doc_watcher",
-                "dreamvm_os_mon_cpu_sup",
-                "dreamvm_os_mon_disksup",
-                "dreamvm_os_mon_memsup",
-                "pool_manager",
-            ],
-            "Tokenboard may add its declared child types to DREAM's platform services"
-        );
-
-        let mut bifs: Vec<_> = inventory::iter::<dreamvm_error::BifRegistration>()
-            .filter(|registration| registration.module == "Elixir.ExTokenize")
-            .map(|registration| (registration.function, registration.arity))
-            .collect();
-        bifs.sort_unstable();
-        assert_eq!(
-            bifs,
-            [
-                ("cancelled_jobs", 0),
-                ("term_frequency", 1),
-                ("tokenize", 1),
-                ("version", 0),
-            ]
-        );
-    }
 
     #[test]
     #[cfg(not(feature = "rule-v1-3"))]
@@ -335,33 +296,6 @@ mod tests {
         assert!(
             tokens.iter().all(|word| word.capacity() == word.len()),
             "token buffers must not retain geometric growth capacity"
-        );
-    }
-
-    #[test]
-    fn an_already_cancelled_token_bails_at_the_first_chunk_boundary() {
-        let token = CancelToken::new();
-        let guard = dreamvm_resources::cancel::CancelOnDrop::new(token.clone());
-        drop(guard); // the only way to arm cancellation: drop the guard
-        assert!(token.is_cancelled());
-
-        let doc = vec![b'a'; CANCEL_CHECK_BYTES * 2];
-        assert!(
-            split_tokens(&doc, &token).is_none(),
-            "a cancelled token must abandon the split at the first chunk boundary"
-        );
-    }
-
-    #[test]
-    fn a_sub_chunk_document_completes_even_when_cancelled() {
-        let token = CancelToken::new();
-        let guard = dreamvm_resources::cancel::CancelOnDrop::new(token.clone());
-        drop(guard);
-        assert!(token.is_cancelled());
-
-        assert_eq!(
-            split_tokens(b"small", &token).expect("no chunk boundary to bail at"),
-            vec![b"small".to_vec()],
         );
     }
 

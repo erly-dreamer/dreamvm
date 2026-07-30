@@ -10,7 +10,7 @@ feasibility", verdict section). The throwaway capture code lives in
 Hosted the Elixir 1.20.0-rc.6 compiler as bytecode on DREAM (`dreamvm
 elixir`), installed a compilation tracer, compiled an Elixir twin of the
 Rust counter view (`Spike.CounterLive`, `use Phoenix.LiveView` + `~H`,
-same assigns/events/tick as `crates/dreamvm-tokenboard-liveview`) with
+same assigns/events/tick as `examples/tokenboard/native/liveview`) with
 the acceptance app's pinned phoenix_live_view 1.1.30 on the code path,
 and harvested four sources in one pass:
 
@@ -103,7 +103,7 @@ compiler-hosting seam is missing.
 Hand-written targets: `LiveView` trait
 (`crates/dreamvm-liveview/src/view.rs`) and
 `CounterAssigns`/`CounterEvent`/`CounterInfo`
-(`crates/dreamvm-tokenboard-liveview/src/lib.rs`).
+(`examples/tokenboard/native/liveview/src/lib.rs`).
 
 ### Counter data shapes
 
