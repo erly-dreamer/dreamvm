@@ -1,11 +1,51 @@
-//! Tests for connect_timeout and read_timeout on `TracerClientBuilder`.
+//! Tests for connect and read timeouts on `TracerClientBuilder`.
 
-use std::io::ErrorKind;
-use std::net::TcpListener;
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use erly_tracer_client::{TracerClient, TracerError};
+
+struct ResolvedAddrs(Vec<SocketAddr>);
+
+impl ToSocketAddrs for ResolvedAddrs {
+    type Iter = std::vec::IntoIter<SocketAddr>;
+
+    fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
+        Ok(self.0.clone().into_iter())
+    }
+}
+
+#[test]
+fn connect_timeout_tries_every_resolved_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind failed");
+    let reachable = listener.local_addr().expect("local_addr failed");
+    let unreachable = SocketAddr::from(([127, 0, 0, 1], 0));
+
+    let client = TracerClient::builder()
+        .connect_timeout(Duration::from_millis(100))
+        .connect(ResolvedAddrs(vec![unreachable, reachable]))
+        .expect("second resolved address should be attempted");
+
+    drop(client);
+}
+
+#[test]
+fn connect_timeout_rejects_an_empty_address_list() {
+    let result = TracerClient::builder()
+        .connect_timeout(Duration::from_millis(100))
+        .connect(ResolvedAddrs(Vec::new()));
+
+    match result {
+        Err(TracerError::Io(error)) => {
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "no addresses to connect");
+        }
+        Ok(_) => panic!("expected connect to reject an empty address list"),
+        Err(error) => panic!("unexpected error variant: {error:?}"),
+    }
+}
 
 /// Connect timeout fires against an unroutable address (RFC 5737
 /// documentation/test network 192.0.2.0/24).  The configured timeout is

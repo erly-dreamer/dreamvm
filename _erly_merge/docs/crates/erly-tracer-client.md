@@ -271,8 +271,9 @@ request gigabytes. Above the cap returns
 - **`tests/tcp.rs`** (1 test). In-process `TcpListener` integration
   test: spawns a thread on `127.0.0.1:0`, writes fixture bytes, and
   asserts the event stream matches.
-- **`tests/timeouts.rs`** (2 tests). `TracerClientBuilder`
-  `connect_timeout` and `read_timeout` behavioural assertions.
+- **`tests/timeouts.rs`**. `TracerClientBuilder` connect timeout,
+  multi-address fallback, empty resolution, and read timeout
+  behavioural assertions.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out):
   the wire-format oracle is owned by `erly-trace-events`; this crate's
   value-add is buffered framing from a Read source,

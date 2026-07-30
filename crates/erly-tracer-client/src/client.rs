@@ -192,10 +192,10 @@ impl TracerClientBuilder {
 
     /// Set the TCP connect timeout.
     ///
-    /// When `Some(dur)`, [`TcpStream::connect_timeout`] is used; the
-    /// connection attempt fails with [`TracerError::Io`] if it does not
-    /// complete within `dur`.  `None` (the default) falls back to
-    /// [`TcpStream::connect`] and the OS-level timeout.
+    /// When `Some(dur)`, each address returned by [`ToSocketAddrs`] is tried
+    /// in order with [`TcpStream::connect_timeout`]. The connection attempt
+    /// fails with [`TracerError::Io`] after every address fails. `None` (the
+    /// default) falls back to [`TcpStream::connect`] and the OS-level timeout.
     pub fn connect_timeout(mut self, dur: Duration) -> Self {
         self.connect_timeout = Some(dur);
         self
@@ -221,28 +221,34 @@ impl TracerClientBuilder {
     /// timeouts applied.
     ///
     /// Fails with [`TracerError::Io`] if the connection cannot be established
-    /// (including when `connect_timeout` is set and the deadline is exceeded).
+    /// after trying every resolved address. When `connect_timeout` is set, its
+    /// duration applies separately to each address.
     pub fn connect<A: ToSocketAddrs>(
         self,
         addr: A,
     ) -> Result<TracerClient<TcpStream>, TracerError> {
         let stream = match self.connect_timeout {
             None => TcpStream::connect(addr)?,
-            Some(dur) => {
-                // `TcpStream::connect_timeout` requires a `SocketAddr`, not a
-                // `ToSocketAddrs` generic.  Resolve to the first address.
-                let addr = addr
-                    .to_socket_addrs()?
-                    .next()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no addresses"))?;
-                TcpStream::connect_timeout(&addr, dur)?
-            }
+            Some(dur) => connect_with_timeout(addr, dur)?,
         };
         if let Some(dur) = self.read_timeout {
             stream.set_read_timeout(Some(dur))?;
         }
         Ok(TracerClient::new(stream))
     }
+}
+
+fn connect_with_timeout<A: ToSocketAddrs>(addr: A, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last_error = None;
+    for addr in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no addresses to connect")))
 }
 
 impl TracerClient<TcpStream> {
