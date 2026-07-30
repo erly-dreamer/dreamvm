@@ -264,11 +264,17 @@ so the encode path cannot fail.
 - **Subscriptions (`monitor_scope`, `monitor`, `demonitor`).**
   These return a `reference()` and start sending
   `{Ref, join|leave, Group, Pids}` messages to the calling
-  process. The wire shape is point-query plus an asynchronous
-  message stream; supporting it requires a different I/O model
-  than the BIF-call envelopes the rest of live-node follows.
-  Out of domain for this codec; would belong in a dedicated
-  subscription-monitor crate if built.
+  process. `data_publisher:handle_call/3` stores and monitors that
+  pid, removing the subscription on its `DOWN` message. A remote
+  `rpc:call` runs the function in a short-lived rex worker; once
+  the initial snapshot reply is sent, the worker exits and
+  `data_publisher` removes its subscription. A later `demonitor`
+  RPC runs in another worker and cannot flush the original
+  mailbox. Adding ordinary encoders would expose a reference that
+  never delivers events, which violates OTP semantics. Remote
+  support requires a dedicated subscription crate with a
+  long-lived peer process, event forwarding, stream ownership, and
+  cleanup.
 - **`which_local_groups/0,1`.** Marked `-doc false` /
   `@private` in `pg.erl` (lines 416-426). The functions appear
   in the module export table, but export makes an Erlang function

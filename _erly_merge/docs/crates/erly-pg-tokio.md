@@ -138,10 +138,12 @@ codec's five.
 - **Sans-io codec.** Wire encoders, decoders, and typed reply shapes live
   in `erly-pg`. ADR 0017 split that surface out so the sans-io property
   is preserved by construction.
-- **Subscriptions.** `monitor_scope`, `monitor`, `demonitor` require a
-  different I/O model (asynchronous message stream alongside the
-  point-query reply). Out of domain here; would belong in a dedicated
-  subscription-monitor crate if built.
+- **Subscriptions.** `monitor_scope`, `monitor`, and `demonitor` bind
+  the subscription to the calling BEAM process and its mailbox. The
+  short-lived remote worker used by `rpc:call` exits after the initial
+  snapshot, causing OTP to remove the subscription. Supporting this
+  surface requires a dedicated long-lived peer bridge and event
+  stream, not async wrappers around this point-query client.
 - **Node-bound construction.** Per ADR 0025, the Node-bound entry point
   lives on `erly-node-tokio` (layer 7), not on this layer-5 client. The
   layer rule enforces the separation: this crate cannot depend on

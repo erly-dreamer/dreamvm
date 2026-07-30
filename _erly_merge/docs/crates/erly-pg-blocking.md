@@ -134,6 +134,12 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 - **Sans-io codec.** Encoders, decoders, typed shapes, and the
   codec error type all live in `erly-pg`. Adding any of those
   here would re-introduce the conflation ADR 0017 split apart.
+- **Subscriptions.** `monitor_scope`, `monitor`, and `demonitor` bind
+  the subscription to the calling BEAM process and its mailbox. The
+  short-lived remote worker used by `rpc:call` exits after the initial
+  snapshot, causing OTP to remove the subscription. Supporting this
+  surface requires a dedicated long-lived peer bridge and event
+  stream, not blocking wrappers around this point-query client.
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
   Adversarial-input handling is not a goal.

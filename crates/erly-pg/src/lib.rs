@@ -55,6 +55,23 @@
 //! This crate follows OTP's documentation boundary and intentionally does
 //! not wrap that private helper.
 //!
+//! ## Subscription boundary
+//!
+//! OTP's public `monitor_scope`, `monitor`, and `demonitor` functions are
+//! process-bound subscriptions rather than request/reply calls.
+//! `data_publisher` records and monitors the calling pid, sends future
+//! updates to that pid's mailbox, and removes the subscription when the
+//! caller exits. A remote `rpc:call` executes in a short-lived peer worker,
+//! so wrapping these functions in an [`RpcEnvelope`] would return the
+//! initial snapshot and then immediately lose the subscription.
+//! `demonitor` must also run in the subscribing process to flush that
+//! process's mailbox.
+//!
+//! Remote subscriptions therefore require a long-lived peer-side bridge
+//! that forwards updates to an erly mailbox and owns cleanup. They do not
+//! belong in this point-query codec or its standard blocking and Tokio
+//! clients.
+//!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever
 //! transport you use, and pass the reply term to `parse_*` for a typed
