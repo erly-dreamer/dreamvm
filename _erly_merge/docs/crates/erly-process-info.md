@@ -85,8 +85,8 @@ References:
 
 ```text
 // Encoders.
-pub fn encode_process_info_call(pid: &Pid) -> RpcEnvelope;
-pub fn encode_process_info_items_call(pid: &Pid, items: &[Item]) -> RpcEnvelope;
+pub fn encode_process_info_call(pid: Pid) -> RpcEnvelope;
+pub fn encode_process_info_items_call(pid: Pid, items: &[Item]) -> RpcEnvelope;
 pub fn encode_processes_call() -> RpcEnvelope;
 pub fn encode_process_flag_save_calls_call(pid: &Pid, n: u16) -> RpcEnvelope;
 
@@ -383,7 +383,9 @@ hardening.
   `ProcessInfo` without cloning their term trees, including opaque
   `monitored_by` entries. `Pid`, `Port`, and `Atom` identity fields
   retain one shared-backing clone because `Term`'s stack-safe `Drop`
-  prevents moving variant fields in safe Rust.
+  prevents moving variant fields in safe Rust. Request encoders take
+  owned target pids so process sweeps do not clone caller-held
+  identities.
 - **Budget.** "Don't be embarrassing." Per-item dispatch is a
   linear walk over the proplist.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger:

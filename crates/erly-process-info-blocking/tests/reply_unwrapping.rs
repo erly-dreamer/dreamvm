@@ -36,7 +36,7 @@ fn synthetic_pid() -> Pid {
 fn undefined_reply_returns_ok_none() {
     let mut live = build_live(vec![Term::Atom(atom("undefined"))]);
     let pid = synthetic_pid();
-    let result = live.info(&pid);
+    let result = live.info(pid);
     assert!(
         matches!(result, Ok(None)),
         "undefined BIF reply should produce Ok(None), got {result:?}"
@@ -52,7 +52,7 @@ fn undefined_reply_returns_ok_none() {
 fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let pid = synthetic_pid();
-    let err = live.info(&pid).unwrap_err();
+    let err = live.info(pid).unwrap_err();
     assert!(
         matches!(err, ProcessInfoClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
@@ -67,7 +67,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     let mut live = build_live(vec![]); // No replies queued; poll always returns empty.
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let pid = synthetic_pid();
-    let err = live.info(&pid).unwrap_err();
+    let err = live.info(pid).unwrap_err();
     assert!(
         matches!(err, ProcessInfoClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"

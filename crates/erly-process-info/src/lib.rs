@@ -17,7 +17,7 @@
 //!
 //! let pid = Pid::new(Atom::known("nonode@nohost"), 42, 0, 1);
 //! let items = vec![Item::Memory, Item::Status];
-//! let call = encode_process_info_items_call(&pid, &items);
+//! let call = encode_process_info_items_call(pid, &items);
 //!
 //! // `call` is an `RpcEnvelope` with module=erlang, function=process_info.
 //! // Hand it to your RPC driver; feed the reply back through

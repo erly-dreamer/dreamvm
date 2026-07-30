@@ -29,11 +29,14 @@ pub use erly_rpc::RpcEnvelope;
 /// The BIF returns its default proplist. The decoder reads the
 /// atom keys from each `{Key, Value}` entry and dispatches to per-item
 /// decoders; no client-side knowledge of the default-item set is required.
-pub fn encode_process_info_call(pid: &Pid) -> RpcEnvelope {
+///
+/// The encoder takes ownership so callers sweeping a pid list can move each
+/// identity directly into its request envelope without cloning.
+pub fn encode_process_info_call(pid: Pid) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("erlang"),
         function: Atom::known("process_info"),
-        args: list(vec![Term::Pid(pid.clone())]),
+        args: list(vec![Term::Pid(pid)]),
         label: "erlang:process_info",
     }
 }
@@ -45,13 +48,16 @@ pub fn encode_process_info_call(pid: &Pid) -> RpcEnvelope {
 /// even when it has a single element. This avoids the single-item
 /// `registered_name` quirk where the BIF returns a bare atom or `[]`
 /// instead of `{registered_name, Value}`.
-pub fn encode_process_info_items_call(pid: &Pid, items: &[Item]) -> RpcEnvelope {
+///
+/// The encoder takes ownership so callers sweeping a pid list can move each
+/// identity directly into its request envelope without cloning.
+pub fn encode_process_info_items_call(pid: Pid, items: &[Item]) -> RpcEnvelope {
     let item_terms: Vec<Term> = items.iter().map(Item::to_term).collect();
     let item_list = list(item_terms);
     RpcEnvelope {
         module: Atom::known("erlang"),
         function: Atom::known("process_info"),
-        args: list(vec![Term::Pid(pid.clone()), item_list]),
+        args: list(vec![Term::Pid(pid), item_list]),
         label: "erlang:process_info",
     }
 }

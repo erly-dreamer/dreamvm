@@ -2202,7 +2202,7 @@ fn start_process_info_blocking_queries_real_otp() {
                 .start_process_info_blocking(&fixture_peer)
                 .map_err(|e| format!("start_process_info_blocking: {e}"))?;
             let info = pi
-                .info(&init_pid)
+                .info(init_pid)
                 .map_err(|e| format!("process_info(init): {e:?}"))?;
             match info {
                 Some(_) => Ok(()),

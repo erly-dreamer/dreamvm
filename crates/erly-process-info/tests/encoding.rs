@@ -43,7 +43,7 @@ fn items_arg(env: &RpcEnvelope) -> &Vec<Term> {
 
 fn single_item_term(item: Item) -> Term {
     let pid = synthetic_pid();
-    let env = encode_process_info_items_call(&pid, &[item]);
+    let env = encode_process_info_items_call(pid, &[item]);
     let args = items_arg(&env);
     assert_eq!(args.len(), 1, "expected one item in list");
     args[0].clone()
@@ -56,13 +56,14 @@ fn single_item_term(item: Item) -> Term {
 #[test]
 fn encode_process_info_no_items_has_single_pid_arg() {
     let pid = synthetic_pid();
-    let env = encode_process_info_call(&pid);
+    let expected = pid.clone();
+    let env = encode_process_info_call(pid);
     assert_eq!(env.module.as_str(), "erlang");
     assert_eq!(env.function.as_str(), "process_info");
     assert_eq!(env.label, "erlang:process_info");
     let elems = list_elements(&env);
     assert_eq!(elems.len(), 1, "process_info/1 takes one arg (the pid)");
-    assert!(matches!(&elems[0], Term::Pid(_)));
+    assert!(matches!(&elems[0], Term::Pid(actual) if actual == &expected));
 }
 
 // ---------------------------------------------------------------------------
@@ -367,7 +368,7 @@ fn multiple_dictionary_keys_produce_distinct_tuples() {
     let k1 = atom_term("key_one");
     let k2 = atom_term("key_two");
     let env = encode_process_info_items_call(
-        &pid,
+        pid,
         &[
             Item::DictionaryKey(k1.clone()),
             Item::DictionaryKey(k2.clone()),
@@ -387,7 +388,7 @@ fn multiple_dictionary_keys_produce_distinct_tuples() {
 fn multi_item_call_preserves_order() {
     let pid = synthetic_pid();
     let items = &[Item::Status, Item::Memory, Item::Reductions];
-    let env = encode_process_info_items_call(&pid, items);
+    let env = encode_process_info_items_call(pid, items);
     let args = items_arg(&env);
     assert_eq!(args.len(), 3);
     assert_eq!(args[0], atom_term("status"));
@@ -398,7 +399,7 @@ fn multi_item_call_preserves_order() {
 #[test]
 fn empty_item_list_produces_nil_items_list() {
     let pid = synthetic_pid();
-    let env = encode_process_info_items_call(&pid, &[]);
+    let env = encode_process_info_items_call(pid, &[]);
     let elems = list_elements(&env);
     assert_eq!(elems.len(), 2);
     assert_eq!(elems[1], Term::Nil, "empty items -> Term::Nil");

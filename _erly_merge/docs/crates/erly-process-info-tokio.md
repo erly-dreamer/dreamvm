@@ -31,7 +31,9 @@ wrapper:
 - Four typed async methods (`info`, `info_items`, `list_processes`,
   `process_flag_save_calls`) each encoding via the sans-io sibling's
   encoder, driving the RPC round trip via `AsyncClient::run_rpc`, and
-  decoding via the sibling's decoder.
+  decoding via the sibling's decoder. `info` and `info_items` take an
+  owned target pid so `list_processes().into_iter()` can feed a sweep
+  without cloning each identity.
 - `ProcessInfoTokioClientError` -- the async error type, mirroring the
   blocking sibling's variants with `DistTokioError` in place of
   `DistBlockingError` and `DriverGone` added for async driver-task

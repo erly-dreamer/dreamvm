@@ -56,7 +56,7 @@ fn build_failing_live() -> ProcessInfoTokioClient<MockAsyncAdapter> {
 async fn info_undefined_returns_none() {
     let live = build_live(vec![atom_term("undefined")]);
     let pid = make_pid();
-    let result = live.info(&pid).await.expect("info");
+    let result = live.info(pid).await.expect("info");
     assert!(result.is_none());
 }
 
@@ -95,7 +95,7 @@ async fn info_items_decodes_requested_subset() {
     let pid = make_pid();
 
     let info = live
-        .info_items(&pid, &[Item::Status])
+        .info_items(pid, &[Item::Status])
         .await
         .expect("info_items")
         .expect("process still alive");
@@ -110,7 +110,7 @@ async fn info_items_undefined_returns_none() {
     let live = build_live(vec![atom_term("undefined")]);
     let pid = make_pid();
     let result = live
-        .info_items(&pid, &[Item::Status])
+        .info_items(pid, &[Item::Status])
         .await
         .expect("info_items");
     assert!(result.is_none());
@@ -132,7 +132,7 @@ async fn info_items_undefined_returns_none() {
 async fn adapter_send_error_surfaces_as_node_down() {
     let live = build_failing_live();
     let pid = make_pid();
-    let err = live.info(&pid).await.unwrap_err();
+    let err = live.info(pid).await.unwrap_err();
     assert!(
         matches!(err, ProcessInfoTokioClientError::NodeDown { .. }),
         "expected NodeDown (async: adapter send error drains wakers), got {err:?}"

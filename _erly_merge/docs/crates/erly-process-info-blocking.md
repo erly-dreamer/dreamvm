@@ -41,7 +41,9 @@ owns the connection-driving wrapper:
 - Four typed methods (`info`, `info_items`, `list_processes`,
   `process_flag_save_calls`) each calling the sans-io sibling's
   encoder, driving the RPC round trip, and decoding via the
-  sibling's decoder.
+  sibling's decoder. `info` and `info_items` take an owned target
+  pid so `list_processes().into_iter()` can feed a sweep without
+  cloning each identity.
 - `ProcessInfoClientError` -- the blocking error type, with eight
   variants covering both codec-side failures (re-surfaced via
   `From<ProcessInfoError>`) and blocking-only failures

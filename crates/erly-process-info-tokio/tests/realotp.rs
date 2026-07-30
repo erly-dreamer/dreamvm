@@ -62,14 +62,14 @@ async fn process_info_tokio_methods_round_trip_against_real_otp() {
     assert!(!pids.is_empty());
 
     let mut code_server = None;
-    for pid in &pids {
-        if let Some(info) = client.info(pid).await.expect("info")
+    for pid in pids {
+        if let Some(info) = client.info(pid.clone()).await.expect("info")
             && info
                 .registered_name
                 .as_ref()
                 .is_some_and(|name| name.as_str() == "code_server")
         {
-            code_server = Some(pid.clone());
+            code_server = Some(pid);
             break;
         }
     }
@@ -77,7 +77,7 @@ async fn process_info_tokio_methods_round_trip_against_real_otp() {
 
     let selected = client
         .info_items(
-            &code_server,
+            code_server.clone(),
             &[Item::RegisteredName, Item::Status, Item::MessageQueueLen],
         )
         .await

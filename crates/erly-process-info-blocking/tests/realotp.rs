@@ -87,9 +87,9 @@ fn process_info_live_against_real_otp() {
     eprintln!("list_processes: {} pids", pids.len());
 
     // -- info (default 17-item set) --
-    let pid = &pids[0];
+    let pid = pids[0].clone();
     let info = live
-        .info(pid)
+        .info(pid.clone())
         .expect("info call")
         .expect("process should be alive");
 
@@ -170,7 +170,7 @@ fn process_info_live_against_real_otp() {
     let node_atom = Atom::from_utf8(fixture.node_name().as_bytes()).expect("valid atom");
     let dead_pid = Pid::new(node_atom, 999_999, 0, 1);
     let dead_result = live
-        .info(&dead_pid)
+        .info(dead_pid)
         .expect("info on dead pid should not error");
     assert!(
         dead_result.is_none(),
@@ -219,7 +219,7 @@ fn dictionary_key_query_against_real_otp() {
     let holder_pid = pids
         .iter()
         .find(|pid| {
-            if let Ok(Some(info)) = live.info(pid) {
+            if let Ok(Some(info)) = live.info((*pid).clone()) {
                 info.registered_name
                     .as_ref()
                     .is_some_and(|a| a.as_str() == "erly_dictkey_holder")
@@ -232,7 +232,7 @@ fn dictionary_key_query_against_real_otp() {
 
     let key = Term::Atom(Atom::from_utf8(b"dict_k").expect("valid atom"));
     let result = live
-        .info_items(&holder_pid, &[Item::DictionaryKey(key.clone())])
+        .info_items(holder_pid, &[Item::DictionaryKey(key.clone())])
         .expect("info_items call")
         .expect("process should be alive");
 
@@ -289,7 +289,7 @@ fn time_offset_monitor_against_real_otp() {
     let holder_pid = pids
         .iter()
         .find(|pid| {
-            if let Ok(Some(info)) = live.info(pid) {
+            if let Ok(Some(info)) = live.info((*pid).clone()) {
                 info.registered_name
                     .as_ref()
                     .is_some_and(|a| a.as_str() == "erly_timeoffset_holder")
@@ -301,7 +301,7 @@ fn time_offset_monitor_against_real_otp() {
         .expect("erly_timeoffset_holder process not found");
 
     let result = live
-        .info_items(&holder_pid, &[Item::Monitors])
+        .info_items(holder_pid, &[Item::Monitors])
         .expect("info_items call")
         .expect("process should be alive");
 
@@ -340,7 +340,7 @@ fn process_flag_save_calls_live_against_real_otp() {
         .iter()
         .find(|pid| {
             matches!(
-                live.info(pid),
+                live.info((*pid).clone()),
                 Ok(Some(ref info))
                     if info
                         .registered_name

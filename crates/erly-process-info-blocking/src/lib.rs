@@ -28,12 +28,12 @@
 //! ).unwrap();
 //!
 //! let pids = client.list_processes().unwrap();
-//! for pid in pids.iter().take(10) {
+//! for pid in pids.into_iter().take(10) {
 //!     let items = vec![Item::Status, Item::Memory, Item::MessageQueueLen];
 //!     if let Some(info) = client.info_items(pid, &items).unwrap() {
 //!         eprintln!(
-//!             "pid {:?}: status={:?} memory={:?}b",
-//!             pid, info.status, info.memory,
+//!             "status={:?} memory={:?}b",
+//!             info.status, info.memory,
 //!         );
 //!     }
 //! }

@@ -87,8 +87,8 @@ fn sequential_calls_send_three_envelopes_in_order() {
     let pid = synthetic_pid();
 
     live.list_processes().expect("list_processes");
-    live.info(&pid).expect("info");
-    live.info_items(&pid, &[Item::Status]).expect("info_items");
+    live.info(pid.clone()).expect("info");
+    live.info_items(pid, &[Item::Status]).expect("info_items");
 
     let messages = sent.lock().unwrap();
     assert_eq!(
@@ -139,13 +139,13 @@ fn decode_error_connection_remains_usable() {
     let (mut live, sent) = build_live_with_replies(vec![bad, good]);
     let pid = synthetic_pid();
 
-    let first = live.info_items(&pid, &[Item::Status]);
+    let first = live.info_items(pid.clone(), &[Item::Status]);
     assert!(
         matches!(first, Err(ProcessInfoClientError::DecodeItem { .. })),
         "first call should fail with DecodeItem, got {first:?}"
     );
 
-    let second = live.info(&pid);
+    let second = live.info(pid);
     assert!(
         matches!(second, Ok(None)),
         "second call should return Ok(None); got {second:?}"
@@ -213,7 +213,7 @@ fn multi_dictionary_key_items_accumulate_all_entries() {
 
     let info = live
         .info_items(
-            &pid,
+            pid,
             &[
                 Item::DictionaryKey(key_a.clone()),
                 Item::DictionaryKey(key_b.clone()),

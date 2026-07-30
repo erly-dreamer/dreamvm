@@ -69,7 +69,7 @@ async fn sequential_calls_share_one_driver_and_preserve_order() {
         vec![target.clone()]
     );
     let info = live
-        .info_items(&target, &[Item::Status])
+        .info_items(target.clone(), &[Item::Status])
         .await
         .expect("info_items")
         .expect("live process");
@@ -102,12 +102,12 @@ async fn decode_error_leaves_connection_usable() {
     let (live, sent) = build_live(vec![bad, atom_term("undefined")]);
     let target = pid();
 
-    let first = live.info_items(&target, &[Item::Status]).await;
+    let first = live.info_items(target.clone(), &[Item::Status]).await;
     assert!(matches!(
         first,
         Err(ProcessInfoTokioClientError::DecodeItem { .. })
     ));
-    assert!(live.info(&target).await.expect("second call").is_none());
+    assert!(live.info(target).await.expect("second call").is_none());
     assert_eq!(sent.lock().unwrap().len(), 2);
 }
 

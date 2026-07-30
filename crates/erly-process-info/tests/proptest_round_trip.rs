@@ -99,7 +99,8 @@ proptest! {
     /// confirm the encoder faithfully preserves all Pid fields.
     #[test]
     fn structural_process_info_no_items(pid in arb_pid()) {
-        let env = encode_process_info_call(&pid);
+        let expected_pid = pid.clone();
+        let env = encode_process_info_call(pid);
         assert_mf(&env, "erlang", "process_info");
         // args must be a single-element list containing the Pid term.
         match &env.args {
@@ -107,7 +108,7 @@ proptest! {
                 assert!(matches!(tail.as_ref(), Term::Nil), "args tail not Nil");
                 assert_eq!(
                     elements[0],
-                    Term::Pid(pid.clone()),
+                    Term::Pid(expected_pid),
                     "pid mismatch in args"
                 );
             }
@@ -126,7 +127,8 @@ proptest! {
         pid in arb_pid(),
         items in prop::collection::vec(arb_unit_item(), 1..=6)
     ) {
-        let env = encode_process_info_items_call(&pid, &items);
+        let expected_pid = pid.clone();
+        let env = encode_process_info_items_call(pid, &items);
         assert_mf(&env, "erlang", "process_info");
         let elements = match &env.args {
             Term::List { elements, tail } if elements.len() == 2 => {
@@ -136,7 +138,7 @@ proptest! {
             other => panic!("expected two-element args list, got {other:?}"),
         };
         // First arg: Pid
-        assert_eq!(elements[0], Term::Pid(pid.clone()), "pid mismatch");
+        assert_eq!(elements[0], Term::Pid(expected_pid), "pid mismatch");
         // Second arg: list of item atoms
         let item_terms = match &elements[1] {
             Term::List { elements: items_elems, tail } => {
@@ -161,7 +163,8 @@ proptest! {
         keys in prop::collection::vec(arb_leaf_term(), 1..=4)
     ) {
         let items: Vec<Item> = keys.iter().cloned().map(Item::DictionaryKey).collect();
-        let env = encode_process_info_items_call(&pid, &items);
+        let expected_pid = pid.clone();
+        let env = encode_process_info_items_call(pid, &items);
         assert_mf(&env, "erlang", "process_info");
         let elements = match &env.args {
             Term::List { elements, tail } if elements.len() == 2 => {
@@ -170,7 +173,7 @@ proptest! {
             }
             other => panic!("expected two-element args, got {other:?}"),
         };
-        assert_eq!(elements[0], Term::Pid(pid.clone()), "pid mismatch");
+        assert_eq!(elements[0], Term::Pid(expected_pid), "pid mismatch");
         let item_terms = match &elements[1] {
             Term::List { elements: ie, tail } => {
                 assert!(matches!(tail.as_ref(), Term::Nil));
@@ -193,7 +196,8 @@ proptest! {
     /// args=[Pid, Nil] (the empty list). Exercises the empty-list edge.
     #[test]
     fn structural_process_info_empty_items(pid in arb_pid()) {
-        let env = encode_process_info_items_call(&pid, &[]);
+        let expected_pid = pid.clone();
+        let env = encode_process_info_items_call(pid, &[]);
         assert_mf(&env, "erlang", "process_info");
         let elements = match &env.args {
             Term::List { elements, tail } if elements.len() == 2 => {
@@ -202,7 +206,7 @@ proptest! {
             }
             other => panic!("expected two-element args, got {other:?}"),
         };
-        assert_eq!(elements[0], Term::Pid(pid.clone()));
+        assert_eq!(elements[0], Term::Pid(expected_pid));
         // Empty item list encodes as Nil.
         assert_eq!(elements[1], Term::Nil, "empty items should encode as Nil");
     }

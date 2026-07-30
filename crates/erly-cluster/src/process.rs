@@ -219,7 +219,7 @@ pub fn info(
     pid: Pid,
     keys: ProcessInfoKeys,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Option<ProcessInfo>>), ClusterError> {
-    let env = encode_process_info_items_call(&pid, &keys.0);
+    let env = encode_process_info_items_call(pid, &keys.0);
     let label = env.label;
     let requested = keys.0.clone();
     let (id, msg) = rpc.call(env.module, env.function, env.args);

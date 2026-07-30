@@ -105,10 +105,13 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     /// The reply proplist is decoded by reading atom keys from each entry;
     /// the 17 default items are whatever the BIF chooses, not a client-side
     /// constant.
-    pub async fn info(
-        &self,
-        pid: &Pid,
-    ) -> Result<Option<ProcessInfo>, ProcessInfoTokioClientError> {
+    ///
+    /// Takes ownership of `pid` so values returned by [`list_processes`] can
+    /// move directly into a process sweep. Clone the pid explicitly when it
+    /// must be queried again.
+    ///
+    /// [`list_processes`]: Self::list_processes
+    pub async fn info(&self, pid: Pid) -> Result<Option<ProcessInfo>, ProcessInfoTokioClientError> {
         let reply = self.0.run_rpc(encode_process_info_call(pid)).await?;
         parse_process_info_reply(reply, "erlang:process_info", QueryForm::Default, &[])
             .map_err(Into::into)
@@ -120,10 +123,14 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     /// Returns `Ok(None)` if the process has exited. The reply proplist
     /// is decoded by atom-key dispatch (same as [`info`]).
     ///
+    /// Takes ownership of `pid` so values returned by [`list_processes`]
+    /// move directly into request envelopes during a process sweep.
+    ///
     /// [`info`]: ProcessInfoTokioClient::info
+    /// [`list_processes`]: Self::list_processes
     pub async fn info_items(
         &self,
-        pid: &Pid,
+        pid: Pid,
         items: &[Item],
     ) -> Result<Option<ProcessInfo>, ProcessInfoTokioClientError> {
         let reply = self
