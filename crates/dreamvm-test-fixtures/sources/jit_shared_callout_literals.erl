@@ -21,9 +21,14 @@
 %% the dropped copy's freed storage. check/2 then scans every produced element:
 %% before the fix at least one wrap tuple carries a corrupted (freed) literal.
 -module(jit_shared_callout_literals).
--export([check/2, warm/1, wrap/1, list_a/1, list_b/1]).
+-export([check/2, warm/1, wrap/1, call_wrap/1, list_a/1, list_b/1]).
 
 wrap(A) when is_atom(A) -> {tag, marker, A, done}.
+
+%% Bytecode wrapper for generated-release AOT certification. The wrapper stays
+%% interpreted and reaches the retained wrap/1 entry through a local call.
+call_wrap(A) ->
+    wrap(A).
 
 list_a([]) -> [];
 list_a([A | T]) -> [wrap(A) | list_a(T)].

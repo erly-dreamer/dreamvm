@@ -5432,6 +5432,25 @@ mod tests {
     }
 
     #[test]
+    fn generated_static_catalog_executes_linked_operand_material() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "jit_shared_callout_literals",
+            retained_function: "wrap",
+            run_function: "call_wrap",
+            args: &[StaticExecutionArgument::Atom("leaf")],
+            expected_result: "{tag,marker,leaf,done}",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: Some(
+                dreamvm_native_code::ArtifactMaterialKind::OperandEncoding,
+            ),
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::Native,
+        });
+    }
+
+    #[test]
     fn generated_recursive_static_catalog_executes_exact_fixture() {
         generated_static_catalog_executes_case(StaticExecutionCase {
             fixture: "rec_mutual",

@@ -33,9 +33,9 @@ descent. The retained recursive and fused deopt backstop retires complete
 publication groups until epoch reset. The remaining runtime-semantic
 certification is still open. A generated release now also decodes a retained
 literal ETF, a retained bit-syntax command material, and a retained select-case
-vector, then executes the matching ordinary entries natively against pinned C
-BEAM. AOT remains unavailable to users until the product-decision gate is
-complete.
+vector, plus a retained operand vector with dense literal references, then
+executes the matching ordinary entries natively against pinned C BEAM. AOT
+remains unavailable to users until the product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -128,7 +128,10 @@ complete.
 > and preserves the pinned C BEAM result. The retained
 > `bignum_literal:pair/0` entry likewise decodes its linked literal ETF into a
 > generation-owned term, completes natively, and preserves the pinned compound
-> bignum result. Broader semantic modes remain open.
+> bignum result. The retained `jit_shared_callout_literals:wrap/1` entry resolves
+> its linked operand vector to three generation-owned atom literals and the live
+> argument register, completes natively, and preserves the pinned tuple result.
+> Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -200,8 +203,11 @@ complete.
   the pinned C BEAM result. The retained `bignum_literal:pair/0` definition
   carries its exact linked literal ETF, decodes the bytes into a
   generation-owned term, completes natively, and returns the pinned compound
-  bignum result. A real `trace_events:call_add/2` artifact certifies
-  nonrecursive multi-definition roots remain typed fallback.
+  bignum result. The retained `jit_shared_callout_literals:wrap/1` definition
+  carries its exact linked operand vector, resolves dense literal ordinals and
+  the live argument register, completes natively, and returns the pinned tuple
+  result. A real `trace_events:call_add/2` artifact certifies nonrecursive
+  multi-definition roots remain typed fallback.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
   recursive, and fused retained entries. Focused runtime coverage proves
@@ -304,6 +310,9 @@ atom result through native execution.
 The retained `bignum_literal:pair/0` entry consumes its linked literal ETF,
 returns the decoded generation-owned tuple, and preserves both pinned C BEAM
 bignums through native execution.
+The retained `jit_shared_callout_literals:wrap/1` entry consumes its linked
+operand vector, resolves its literal and register elements, and preserves the
+pinned C BEAM tuple through native execution.
 Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
 fallback, with a real local-call artifact certifying the latter policy.
 
@@ -414,6 +423,10 @@ Generated-release literal coverage proves the retained manifest names the exact
 ETF material, executable startup decodes its linked bytes into a
 generation-owned term, and the ordinary entry returns the compound bignum tuple
 natively with the pinned C BEAM result.
+Generated-release operand coverage proves the retained manifest names the exact
+operand vector, executable startup resolves its dense literal references into
+generation-owned terms, and the ordinary entry combines them with a live
+register operand natively with the pinned C BEAM result.
 Broader runtime-semantic certification remains open.
 
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
