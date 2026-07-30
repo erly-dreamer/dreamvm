@@ -184,7 +184,8 @@ set is not expected to grow.
 
 `FileError` covers the codec-side failure modes:
 - `BadRpc { call, reason }` -- `{badrpc, Reason}` remote-crash envelope
-  from `rpc:call/4`; preserves the full reason term.
+  from `rpc:call/4`; moves the full reason term into the error verbatim,
+  preserving its nested storage.
 - `BadArg { call }` -- OTP returned `{error, badarg}` (API misuse on
   the remote side). Distinct from the posix set per `file.erl:1073`.
 - `Terminated { call }` -- OTP returned `{error, terminated}` (the file

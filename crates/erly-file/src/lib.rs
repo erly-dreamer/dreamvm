@@ -65,7 +65,8 @@
 //! **Errors**: [`FileError`] carries typed failures including `BadRpc`
 //! (the peer's RPC layer returned an error), `Posix` (a typed POSIX
 //! atom from the `file` module), and `UnexpectedReply` (the reply did
-//! not match the expected shape).
+//! not match the expected shape). `BadRpc` retains the peer's reason
+//! term verbatim without rebuilding its nested storage.
 //!
 //! ## Related crates
 //!

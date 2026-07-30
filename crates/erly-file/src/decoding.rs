@@ -1,10 +1,11 @@
-//! Decoding of `file:read_file/1`, `file:list_dir/1`, and
-//! `file:read_file_info/1` RPC replies.
+//! Decoding of file query, link, and mutation RPC replies.
 //!
-//! Three public entry points:
+//! Public entry points:
 //! - [`parse_read_file_reply`]: decodes `{ok, Binary} | {error, Reason}`.
 //! - [`parse_list_dir_reply`]: decodes `{ok, [Filename]} | {error, Reason}`.
 //! - [`parse_read_file_info_reply`]: decodes `{ok, #file_info{}} | {error, Reason}`.
+//! - [`parse_read_link_reply`]: decodes `{ok, Filename} | {error, Reason}`.
+//! - [`parse_mutation_reply`]: decodes `ok | {error, Reason}`.
 //!
 //! Any unexpected shape returns a typed error carrying a
 //! `TermDescription` of the offending term. Unknown file-type atoms
@@ -12,7 +13,7 @@
 //! posix atoms surface as `PosixError::Other(atom)`.
 
 use erly_etf::{Term, term_to_i64, term_to_u64};
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 
 use crate::error::{FileError, PosixError, describe_term};
 use crate::types::{Access, FileInfo, FileTime, FileType};
@@ -34,12 +35,15 @@ use crate::types::{Access, FileInfo, FileTime, FileType};
 /// - `Err(...)` on any other shape mismatch.
 ///
 /// Reference: `kernel/src/file.erl:1075-1076`.
-pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec<u8>, FileError> {
+pub fn parse_read_file_reply(
+    mut term: Term,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, FileError> {
     const CALL: &str = "file:read_file/1";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(FileError::BadRpc {
             call: CALL,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let (tag, mut payload) = split_ok_error_tuple(term, CALL)?;
@@ -93,12 +97,12 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
 /// BIF not covered by this crate.
 ///
 /// Reference: `kernel/src/file.erl:1044-1045`.
-pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
+pub fn parse_list_dir_reply(mut term: Term) -> Result<Vec<String>, FileError> {
     const CALL: &str = "file:list_dir/1";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(FileError::BadRpc {
             call: CALL,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let (tag, mut payload) = split_ok_error_tuple(term, CALL)?;
@@ -156,11 +160,11 @@ pub fn parse_read_file_info_reply(term: Term) -> Result<FileInfo, FileError> {
 ///
 /// The caller supplies the exact RPC label so typed errors identify the
 /// arity that produced the reply.
-pub fn parse_file_info_reply(term: Term, call: &'static str) -> Result<FileInfo, FileError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_file_info_reply(mut term: Term, call: &'static str) -> Result<FileInfo, FileError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(FileError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let (tag, payload) = split_ok_error_tuple(term, call)?;
@@ -174,12 +178,12 @@ pub fn parse_file_info_reply(term: Term, call: &'static str) -> Result<FileInfo,
 ///
 /// OTP's non-`_all` form returns a charlist and reports `einval` when the
 /// target cannot be translated under the peer's filename encoding.
-pub fn parse_read_link_reply(term: Term) -> Result<String, FileError> {
+pub fn parse_read_link_reply(mut term: Term) -> Result<String, FileError> {
     const CALL: &str = "file:read_link/1";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(FileError::BadRpc {
             call: CALL,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let (tag, payload) = split_ok_error_tuple(term, CALL)?;
@@ -190,11 +194,11 @@ pub fn parse_read_link_reply(term: Term) -> Result<String, FileError> {
 }
 
 /// Parse the bare `ok | {error, Reason}` reply shared by file mutations.
-pub fn parse_mutation_reply(term: Term, call: &'static str) -> Result<(), FileError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_mutation_reply(mut term: Term, call: &'static str) -> Result<(), FileError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(FileError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "ok") {

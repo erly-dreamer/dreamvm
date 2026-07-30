@@ -957,6 +957,27 @@ fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
+fn binary_reason() -> (Term, *const u8) {
+    let bytes = vec![1, 2, 3, 4];
+    let allocation = bytes.as_ptr();
+    (Term::Binary(bytes), allocation)
+}
+
+fn assert_binary_reason_moved(error: FileError, call: &'static str, allocation: *const u8) {
+    let FileError::BadRpc {
+        call: got_call,
+        reason,
+    } = error
+    else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(got_call, call);
+    let Term::Binary(bytes) = reason.as_ref() else {
+        panic!("expected binary reason");
+    };
+    assert_eq!(bytes.as_ptr(), allocation);
+}
+
 #[test]
 fn read_file_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
@@ -971,6 +992,13 @@ fn read_file_badrpc_nodedown_surfaces_bad_rpc() {
         ),
         "expected BadRpc, got {err:?}"
     );
+}
+
+#[test]
+fn read_file_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_read_file_reply(badrpc(reason), None).unwrap_err();
+    assert_binary_reason_moved(error, "file:read_file/1", allocation);
 }
 
 #[test]
@@ -1000,6 +1028,13 @@ fn list_dir_badrpc_nodedown_surfaces_bad_rpc() {
 }
 
 #[test]
+fn list_dir_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_list_dir_reply(badrpc(reason)).unwrap_err();
+    assert_binary_reason_moved(error, "file:list_dir/1", allocation);
+}
+
+#[test]
 fn list_dir_badrpc_exit_preserves_reason() {
     let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
     let err = parse_list_dir_reply(badrpc(reason.clone())).unwrap_err();
@@ -1023,6 +1058,13 @@ fn read_file_info_badrpc_nodedown_surfaces_bad_rpc() {
         ),
         "expected BadRpc, got {err:?}"
     );
+}
+
+#[test]
+fn read_file_info_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_read_file_info_reply(badrpc(reason)).unwrap_err();
+    assert_binary_reason_moved(error, "file:read_file_info/1", allocation);
 }
 
 #[test]
@@ -1109,6 +1151,13 @@ fn mutation_reply_detects_badrpc_before_shape_decoding() {
 }
 
 #[test]
+fn mutation_reply_moves_badrpc_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_mutation_reply(badrpc(reason), "file:rename/2").unwrap_err();
+    assert_binary_reason_moved(error, "file:rename/2", allocation);
+}
+
+#[test]
 fn read_link_decodes_unicode_and_empty_targets() {
     assert_eq!(
         parse_read_link_reply(ok_reply(charlist("../caf\u{e9}"))).unwrap(),
@@ -1142,6 +1191,13 @@ fn read_link_routes_errors_and_rejects_non_charlists() {
 fn read_link_detects_badrpc() {
     let error = parse_read_link_reply(badrpc(atom_term("nodedown"))).unwrap_err();
     assert!(matches!(error, FileError::BadRpc { .. }));
+}
+
+#[test]
+fn read_link_moves_badrpc_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let error = parse_read_link_reply(badrpc(reason)).unwrap_err();
+    assert_binary_reason_moved(error, "file:read_link/1", allocation);
 }
 
 #[test]
