@@ -108,6 +108,11 @@ impl<A: Adapter> TraceClient<A> {
     /// Also the entry point tests use with `MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
+    /// Per-control-plane-RPC deadline. Defaults to the standard
+    /// `erly_rpc_blocking::DEFAULT_RPC_TIMEOUT`.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
     // Node-bound construction lives on the host crate per ADR 0025:
     // see `Node::start_trace_blocking` in `erly-node-blocking`. It borrows a
     // real local pid from the Node's ProcessRegistry, wires this
@@ -724,7 +729,8 @@ them with a concrete engineering blocker.
 ## Definition of done for v0.1
 
 - `TraceClient::connect`, `TraceClient::trace`, `TraceClient::peer`,
-  `TraceClient::close` implemented as documented.
+  `TraceClient::close`, `TraceClient::rpc_timeout`, and
+  `TraceClient::set_rpc_timeout` implemented as documented.
 - `TraceSession` with `next_event`, `stop`, `Iterator`, and
   `Drop` impls; `Drop` issues best-effort cleanup RPC.
 - `Recipe`, `Pattern`, `PatternAction`, `ProcessSelector`,
@@ -848,9 +854,10 @@ opportunity, but per the trust model that is out of scope.
 - **NodeDown routing** (`tests/nodedown_routing.rs`,
   1 test): dist channel close during a pending RPC surfaces
   as `TraceClientError::NodeDown`.
-- **Adapter errors** (`tests/adapter_errors.rs`, 2 tests):
-  `MockAdapter::failing()` surfaces
-  `TraceClientError::Adapter` on send failure.
+- **Adapter errors** (`tests/adapter_errors.rs`):
+  `MockAdapter::failing()` surfaces `TraceClientError::Adapter`
+  on send failure, invalid recipes send nothing, and a configured
+  control-plane timeout surfaces `TraceClientError::RpcTimeout`.
 - **Recv-flag match-spec** (`tests/recv_flag.rs`, 2 tests):
   setting the `recv` global flag installs a `receive`
   match-spec via `erlang:trace_pattern('receive', MatchSpec, [])`
@@ -946,18 +953,6 @@ not `Sync` (one caller per session, by design).
    future API: return `(TraceSummary, Result<(), _>)`, or split
    into `into_summary` + `cleanup`. Not earned at v0.1; revisit
    when a caller needs the partial summary on the error path.
-7. **`DEFAULT_RPC_TIMEOUT` test seam.** The 5-second per-RPC
-   timeout is the canonical `erly_rpc_blocking::DEFAULT_RPC_TIMEOUT`
-   re-imported in `session.rs`. The
-   `dropping_after_stop_does_not_resend` mock-adapter test
-   takes 5 seconds because `stop()` drives the cleanup RPC to
-   completion against a mock that never replies. A
-   `pub(crate) fn with_rpc_timeout(_)` test seam (or making
-   the timeout part of `ConnectOptions`) would let unit tests
-   run faster without exposing config to production callers.
-   Worth doing if the test-suite duration becomes painful or
-   if a deployment surfaces a need to tune the timeout.
-
 ## Notes on design choices
 
 - **Lifecycle ownership in Rust, not on the BEAM.** The

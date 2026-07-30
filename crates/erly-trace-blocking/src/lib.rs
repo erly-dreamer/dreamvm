@@ -80,6 +80,8 @@
 //! - [`TraceClient`] - the client handle. Construct via
 //!   [`TraceClient::connect`] (standalone TCP) or
 //!   [`TraceClient::with_adapter`] (pre-existing transport).
+//! - [`TraceClient::set_rpc_timeout`] / [`TraceClient::rpc_timeout`] -
+//!   configure the deadline for each control-plane RPC.
 //! - [`TraceClient::trace`] - installs the recipe on the remote node
 //!   and returns a live [`TraceSession`].
 //! - [`TraceSession::next_event`] - blocking pull of the next typed

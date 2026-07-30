@@ -5,6 +5,7 @@
 //! `MockAdapter::failing()` from `erly-otp-harness`.
 
 use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use erly_trace_blocking::{
     Limits, ProcessFlags, ProcessSelector, Recipe, TraceClient, TraceClientError,
 };
@@ -12,6 +13,25 @@ use erly_trace_blocking::{
 fn build_failing_live() -> TraceClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
     TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+#[test]
+fn probe_uses_configured_rpc_timeout() {
+    let (adapter, sent) = MockAdapter::new(Vec::new());
+    let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    assert_eq!(live.rpc_timeout(), DEFAULT_RPC_TIMEOUT);
+
+    live.set_rpc_timeout(std::time::Duration::ZERO);
+    assert_eq!(live.rpc_timeout(), std::time::Duration::ZERO);
+
+    let error = live.probe().unwrap_err();
+    assert!(matches!(
+        error,
+        TraceClientError::RpcTimeout {
+            call: "erlang:node"
+        }
+    ));
+    assert_eq!(sent.lock().expect("sent lock").len(), 1);
 }
 
 /// `probe` surfaces `TraceClientError::Adapter` when the adapter `send`

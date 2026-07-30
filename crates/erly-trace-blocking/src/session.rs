@@ -36,6 +36,7 @@ pub struct TraceClient<A: Adapter = DistConnection> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
+    rpc_timeout: Duration,
 }
 
 impl TraceClient<DistConnection> {
@@ -59,6 +60,7 @@ impl TraceClient<DistConnection> {
             adapter: conn,
             rpc,
             peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
         })
     }
 }
@@ -79,6 +81,7 @@ impl<A: Adapter> TraceClient<A> {
             adapter,
             rpc,
             peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
         }
     }
 
@@ -113,6 +116,18 @@ impl<A: Adapter> TraceClient<A> {
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
         &self.peer_info
+    }
+
+    /// The deadline applied to each control-plane RPC round trip.
+    ///
+    /// Defaults to [`DEFAULT_RPC_TIMEOUT`].
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
+    }
+
+    /// Set the deadline applied to every subsequent control-plane RPC.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.rpc_timeout = timeout;
     }
 
     /// Explicit close. Equivalent to letting `TraceClient` drop;
@@ -287,7 +302,13 @@ impl<A: Adapter> TraceClient<A> {
         } = env;
         let (pending_id, msg) = self.rpc.call(module, function, args);
         send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label)?;
+        drive_pending(
+            &mut self.adapter,
+            &mut self.rpc,
+            pending_id,
+            label,
+            self.rpc_timeout,
+        )?;
         Ok(())
     }
 
@@ -305,7 +326,13 @@ impl<A: Adapter> TraceClient<A> {
         } = env;
         let (pending_id, msg) = self.rpc.call(module, function, args);
         send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label)
+        drive_pending(
+            &mut self.adapter,
+            &mut self.rpc,
+            pending_id,
+            label,
+            self.rpc_timeout,
+        )
     }
 }
 
@@ -415,6 +442,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
             &mut self.parent.rpc,
             pending_id,
             label,
+            self.parent.rpc_timeout,
         )?;
         if let Some(reason) = is_badrpc(&reply) {
             return Err(TraceClientError::BadRpc {
@@ -535,8 +563,9 @@ fn drive_pending<A: Adapter>(
     rpc: &mut Rpc,
     pending_id: PendingId,
     label: &'static str,
+    timeout: Duration,
 ) -> Result<Term, TraceClientError> {
-    erly_rpc_blocking::drive(adapter, rpc, pending_id, DEFAULT_RPC_TIMEOUT).map_err(|e| match e {
+    erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
         erly_rpc_blocking::DriveError::Timeout => TraceClientError::RpcTimeout { call: label },
         erly_rpc_blocking::DriveError::NodeDown => TraceClientError::NodeDown { call: label },
         erly_rpc_blocking::DriveError::Adapter(e) => TraceClientError::Adapter(Box::new(e)),

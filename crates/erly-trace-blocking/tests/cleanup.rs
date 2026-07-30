@@ -94,6 +94,7 @@ fn dropping_after_stop_does_not_resend() {
     // `stop()` (which fails the round-trip due to no replies), and
     // observing exactly one envelope was sent (from `stop`, not Drop).
     let (mut trace_live, sent) = build_test_trace_live();
+    trace_live.set_rpc_timeout(Duration::ZERO);
     let session = trace_live._test_session(Limits {
         max_events: None,
         max_duration: Some(Duration::from_millis(10)),
