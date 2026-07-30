@@ -548,7 +548,10 @@ Focused recursive retained coverage maps the real finalized wrappers for
 `rec_mutual:mf/1` and `rec_mutual:ta/1` into their exact emitted catalog
 descriptors. Both rebuilt fused context graphs complete natively with the same
 result and reduction delta as typed bytecode fallback. BIF-incompatible
-admission leaves the recursive budget untouched before that fallback.
+admission leaves the recursive budget untouched before that fallback. A real
+`deopt_ev/2` retained group also descends through native mutual calls before an
+overflow miss. The charged native prefix plus reconstructed bytecode
+continuations consume the same reductions as the complete all-bytecode path.
 
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
 estimate. The bounded `mf/1` and `ta/1` completion paths above are exact. Deeper

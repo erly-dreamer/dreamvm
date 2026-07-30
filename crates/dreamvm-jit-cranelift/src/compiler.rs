@@ -4333,6 +4333,9 @@ struct PendingUnwindBlock {
     block: Block,
     resume_ip: i64,
     y_len: i64,
+    /// Cost charged before an instruction took this no-progress miss edge.
+    /// The interpreter resumes at that instruction and owns its charge.
+    replay_cost: i32,
     materialization: UnwindMaterialization,
 }
 
@@ -7755,6 +7758,7 @@ fn emit_instrs(
                     block: ub,
                     resume_ip,
                     y_len: len,
+                    replay_cost: StandardCost::cost(instr) as i32,
                     materialization: UnwindMaterialization::Boxed,
                 });
                 ub
@@ -7903,10 +7907,11 @@ fn emit_instrs(
         // control lands); every OTHER instruction charges here, into the current
         // block, before its code -- and before any branch it emits, because the
         // interpreter charges the instruction whether or not its guard/branch is
-        // taken (a deopt discards `frame.fcalls` entirely, so charging ahead of a
-        // deopt branch is sound). Skipped for dead code after a terminator
-        // (`block_terminated`) and when `charge` is off (S3b / recursion). The
-        // decrement is a no-op for a zero-cost guard/comparison op.
+        // taken. A whole-region deopt discards `frame.fcalls`; a recursion unwind
+        // that resumes at this instruction refunds its charge in the
+        // per-instruction unwind block. Skipped for dead code after a terminator
+        // (`block_terminated`) and when `charge` is off. The decrement is a no-op
+        // for a zero-cost guard/comparison op.
         if charge && !block_terminated && !matches!(instr, Instruction::Label { .. }) {
             let cost = StandardCost::cost(instr) as i32;
             if typed_hot_state {
@@ -10355,8 +10360,16 @@ fn emit_instrs(
                             FCALLS_OFFSET,
                         );
                         let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
+                        let spent_blk = builder.create_block();
+                        unwind_blocks.push(PendingUnwindBlock {
+                            block: spent_blk,
+                            resume_ip: rec_source_ip(rec, idx, source_ips) as i64,
+                            y_len: y_depth.get(idx).copied().unwrap_or(0) as i64,
+                            replay_cost: 0,
+                            materialization: UnwindMaterialization::Boxed,
+                        });
                         let do_call = builder.create_block();
-                        builder.ins().brif(spent, deopt_block, &[], do_call, &[]);
+                        builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
                         builder.seal_block(do_call);
                         builder.switch_to_block(do_call);
                         // Native call over the shared frame (args already in X).
@@ -10386,6 +10399,7 @@ fn emit_instrs(
                             block: prop_blk,
                             resume_ip: prop_ip,
                             y_len: prop_len,
+                            replay_cost: 0,
                             materialization: UnwindMaterialization::Boxed,
                         });
                         let is_unwind = builder.ins().icmp_imm(
@@ -10486,6 +10500,7 @@ fn emit_instrs(
                             block: spent_blk,
                             resume_ip: spent_ip,
                             y_len: spent_len,
+                            replay_cost: 0,
                             materialization: UnwindMaterialization::TypedCurrent,
                         });
                     } else {
@@ -10493,6 +10508,7 @@ fn emit_instrs(
                             block: spent_blk,
                             resume_ip: spent_ip,
                             y_len: spent_len,
+                            replay_cost: 0,
                             materialization: UnwindMaterialization::Boxed,
                         });
                     }
@@ -10598,6 +10614,7 @@ fn emit_instrs(
                         block: prop_blk,
                         resume_ip: prop_ip,
                         y_len: prop_len,
+                        replay_cost: 0,
                         materialization: UnwindMaterialization::Boxed,
                     });
                     let cont_block = builder.create_block();
@@ -10809,6 +10826,7 @@ fn emit_instrs(
                         block: spent_blk,
                         resume_ip: spent_ip,
                         y_len: 0,
+                        replay_cost: 0,
                         materialization: if fused_tail {
                             for _ in 0..member_arity {
                                 builder.append_block_param(spent_blk, I64);
@@ -11300,6 +11318,15 @@ fn emit_instrs(
 
     for pending in unwind_blocks {
         builder.switch_to_block(pending.block);
+        if pending.replay_cost != 0 {
+            let fcalls = builder
+                .ins()
+                .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET);
+            let fcalls = builder
+                .ins()
+                .iadd_imm(fcalls, i64::from(pending.replay_cost));
+            emit_store_fcalls(builder, frame_ptr, fcalls);
+        }
         match pending.materialization {
             UnwindMaterialization::Boxed => {}
             UnwindMaterialization::RawTailArgs {
@@ -20807,6 +20834,119 @@ mod tests {
             1,
             &[Term::int(24)],
             NativeFunctionRole::FusedEntry,
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_miss_preserves_exact_resumed_reductions() {
+        const BUDGET: i32 = 100_000_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_recursive_accounting_fixture(&bif_table, "deopt_ev", 2);
+        assert_eq!(fixture.role, NativeFunctionRole::FusedEntry);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, fixture.registration);
+        hook.sync_epoch(&epoch);
+        assert_eq!(
+            hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+        assert!(
+            hook.static_entries.borrow().len() > 1,
+            "deopt_ev/2 publishes its complete retained SCC"
+        );
+
+        let args = [Term::int(8), Term::int(1_i64 << 40)];
+        let node = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("node atom");
+        let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
+        let mut process = dreamvm_interp::Process::new(pid);
+        process.set_args(&args);
+        process.fcalls = BUDGET;
+        let outcome = dreamvm_interp::LeafJitHook::try_call(
+            &hook,
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &mut process.x_regs,
+            &bif_table,
+            &mut process.fcalls,
+            false,
+            Some(&fixture.module),
+            &epoch,
+            None,
+        );
+        let LeafJitOutcome::Unwound { frames } = outcome else {
+            panic!("recursive overflow must unwind into bytecode continuations");
+        };
+        assert!(
+            process.fcalls < BUDGET,
+            "the completed native prefix must charge scheduler reductions"
+        );
+        assert!(
+            !frames.is_empty(),
+            "recursive miss must preserve every live native activation"
+        );
+
+        let frame_count = frames.len();
+        for (index, activation) in frames.into_iter().rev().enumerate() {
+            let y_len = activation.y_frame.len();
+            let y_base = process.y_top;
+            let y_top = y_base + y_len;
+            if process.y_stack.len() < y_top {
+                process.y_stack.resize(y_top, Term::nil());
+            }
+            for (offset, value) in activation.y_frame.into_iter().enumerate() {
+                process.y_stack[y_base + offset] = value;
+            }
+            process.y_top = y_top;
+            process.stack_words = process.stack_words.saturating_add(y_len.saturating_add(1));
+
+            if index + 1 == frame_count {
+                process.ip = activation.resume_ip;
+            } else {
+                process.call_stack.push(dreamvm_interp::ReturnFrame {
+                    return_ip: activation.resume_ip,
+                    return_module: None,
+                    caller_y_top: process.y_top,
+                    caller_stack_words: process.stack_words,
+                    return_trace: None,
+                });
+            }
+        }
+        let resumed_result = dreamvm_interp::Dispatcher::new(
+            &mut process,
+            fixture.module.as_ref(),
+            &bif_table,
+            None,
+        )
+        .with_preemptible(true)
+        .run()
+        .expect("unwound bytecode continuation completes in one slot");
+        let resumed_reductions = BUDGET - process.fcalls;
+
+        let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &args,
+            &bif_table,
+            BUDGET,
+        );
+        assert_eq!(resumed_result, bytecode_result);
+        assert_eq!(
+            resumed_reductions, bytecode_reductions,
+            "retained native prefix and resumed bytecode must charge the exact \
+             all-bytecode path"
         );
     }
 
