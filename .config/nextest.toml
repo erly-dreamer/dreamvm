@@ -32,7 +32,7 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # passes in isolation. Keep ordinary unit tests fully parallel while bounding
 # this process-heavy lane.
 [test-groups.cli-subprocesses]
-max-threads = 8
+max-threads = 4
 
 # Generated static-catalog tests each compile and link a standalone Cargo
 # workspace. Parallel instances contend on Cargo's package cache and saturate
