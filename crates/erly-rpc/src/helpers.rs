@@ -78,6 +78,33 @@ pub fn is_badrpc(term: &Term) -> Option<&Term> {
     Some(&elems[1])
 }
 
+/// Move the reason out of an owned `{badrpc, Reason}` reply.
+///
+/// This is the consuming companion to [`is_badrpc`]. It returns `None`
+/// without modifying any term that is not the exact OTP envelope shape.
+/// Decoders that own their reply should prefer this helper when they retain
+/// the reason in an error, avoiding a deep [`Term`] clone.
+///
+/// ```
+/// use erly_etf::Term;
+/// use erly_rpc::take_badrpc_reason;
+/// use erly_symbols::Atom;
+///
+/// let mut reply = Term::Tuple(vec![
+///     Term::Atom(Atom::known("badrpc")),
+///     Term::Atom(Atom::known("nodedown")),
+/// ]);
+/// let reason = take_badrpc_reason(&mut reply);
+/// assert_eq!(reason, Some(Term::Atom(Atom::known("nodedown"))));
+/// ```
+pub fn take_badrpc_reason(term: &mut Term) -> Option<Term> {
+    is_badrpc(term)?;
+    let Term::Tuple(elements) = term else {
+        unreachable!("is_badrpc validated a tuple");
+    };
+    elements.pop()
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -135,5 +162,31 @@ mod tests {
         // {7, anything} -- non-atom first element
         let t = Term::Tuple(vec![Term::SmallInteger(7), atom_term("done")]);
         assert!(is_badrpc(&t).is_none());
+    }
+
+    #[test]
+    fn take_badrpc_reason_moves_nested_storage() {
+        let payload = vec![1, 2, 3, 4];
+        let payload_ptr = payload.as_ptr();
+        let reason = Term::Tuple(vec![atom_term("EXIT"), Term::Binary(payload)]);
+        let mut term = Term::Tuple(vec![atom_term("badrpc"), reason]);
+
+        let reason = take_badrpc_reason(&mut term).expect("badrpc reason");
+        let Term::Tuple(fields) = &reason else {
+            panic!("expected tuple reason");
+        };
+        let Term::Binary(payload) = &fields[1] else {
+            panic!("expected binary reason payload");
+        };
+        assert_eq!(payload.as_ptr(), payload_ptr);
+    }
+
+    #[test]
+    fn take_badrpc_reason_preserves_non_envelopes() {
+        let mut term = Term::Tuple(vec![atom_term("ok"), Term::Binary(vec![1, 2, 3])]);
+        let expected = term.clone();
+
+        assert_eq!(take_badrpc_reason(&mut term), None);
+        assert_eq!(term, expected);
     }
 }

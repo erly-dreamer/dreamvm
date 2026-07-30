@@ -27,7 +27,7 @@
 //! BIF-raises-badarg path instead of an explicit ok/error protocol.
 
 use erly_etf::{Sign, Term};
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 
 use crate::error::PersistentTermError;
 use crate::types::PersistentTermInfo;
@@ -53,10 +53,10 @@ pub fn parse_get_all_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Vec<(Term, Term)>, PersistentTermError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PersistentTermError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elements = match &mut term {
@@ -118,16 +118,16 @@ fn decode_kv_tuple(
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
 /// lines 192-196.
 pub fn parse_get_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Option<Term>, PersistentTermError> {
     if is_badarg_exit(&term) {
         return Ok(None);
     }
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PersistentTermError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     Ok(Some(term))
@@ -206,13 +206,13 @@ fn is_badarg_exit(term: &Term) -> bool {
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
 /// lines 211-216.
 pub fn parse_get_default_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Term, PersistentTermError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PersistentTermError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     Ok(term)
@@ -241,10 +241,10 @@ pub fn parse_info_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<PersistentTermInfo, PersistentTermError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PersistentTermError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let pairs = match &mut term {
@@ -316,11 +316,11 @@ pub fn parse_put_new_reply(term: Term, call: &'static str) -> Result<(), Persist
     parse_ok_reply(term, call)
 }
 
-fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), PersistentTermError> {
-    if let Some(reason) = is_badrpc(&term) {
+fn parse_ok_reply(mut term: Term, call: &'static str) -> Result<(), PersistentTermError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PersistentTermError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {
@@ -348,11 +348,11 @@ fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), PersistentTermEr
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::erase/1` spec,
 /// lines 160-164.
-pub fn parse_erase_reply(term: Term, call: &'static str) -> Result<bool, PersistentTermError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_erase_reply(mut term: Term, call: &'static str) -> Result<bool, PersistentTermError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(PersistentTermError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {

@@ -287,7 +287,8 @@ expectations.
 - **Workload.** Encoder + decoder calls are microseconds of work each;
   live callers serialise many calls per session but the BIF round-trip
   dominates total cost. `get/0` on a large persistent-term table returns a
-  list; decoding cost stays linear in the wire size.
+  list; decoding cost stays linear in the wire size. Decoders move
+  arbitrary `badrpc` reasons from owned envelopes into typed errors.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a workload
   that issues hundreds of `get/0` calls per second against a table with

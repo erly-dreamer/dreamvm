@@ -137,6 +137,10 @@ on which constructor was used.
   crate MUST call this before success-path pattern matching (per the
   `is_badrpc` pitfall in AGENTS.md). Lifted from `erly-cluster` so all
   live-node codecs share the same check rather than each duplicating it.
+- `pub fn take_badrpc_reason(term: &mut Term) -> Option<Term>`
+  -- the owned-reply companion. It moves `Reason` from an exact
+  `{badrpc, Reason}` envelope without cloning nested term storage and
+  leaves every non-envelope unchanged.
 
 ### Entry points
 

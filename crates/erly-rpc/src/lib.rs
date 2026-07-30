@@ -83,7 +83,8 @@
 //! - [`RpcEnvelope`] - shared envelope type returned by sibling BIF-codec
 //!   crates (`erly-supervisor`, `erly-net-kernel`, ...) for direct feed into
 //!   [`Rpc::call`].
-//! - [`is_badrpc`] - detect OTP's `{badrpc, Reason}` envelope in a reply.
+//! - [`is_badrpc`] - borrow OTP's `{badrpc, Reason}` envelope reason.
+//! - [`take_badrpc_reason`] - move the reason from an owned envelope.
 //!
 //! ## Related crates
 //!
@@ -128,6 +129,6 @@ mod state;
 
 pub use envelope::RpcEnvelope;
 pub use error::SpawnNotNegotiated;
-pub use helpers::is_badrpc;
+pub use helpers::{is_badrpc, take_badrpc_reason};
 pub use identity::{LocalCaller, ZeroCreation};
 pub use state::{ErpcOptions, ErpcReply, GenServerTarget, GleaderSlot, PendingId, Rpc, Status};
