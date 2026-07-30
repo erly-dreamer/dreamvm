@@ -7,18 +7,15 @@ use erly_symbols::{Atom, Pid, Ref};
 
 /// A decoded inbound `erpc:call` or `erpc:cast` request.
 ///
-/// Produced by the host from a `SpawnRequest` whose MFA is
-/// `erpc:execute_call/4` (a call) or `erpc:execute_cast/3` (a cast). The call
-/// argument list `[Ref, Module, Function, Args]` -- or the cast list
-/// `[Module, Function, Args]` -- is unpacked into typed fields; your handler
-/// receives the ready-made value and returns an
-/// [`ErpcOutcome`](crate::ErpcOutcome) (or a bare [`Term`], which is taken as a
-/// `return` value). For a call the outcome becomes the caller's `erpc:call`
-/// result; for a cast the outcome is discarded (fire-and-forget,
+/// Produced by [`crate::decode_erpc_request`] from a `SpawnRequest` whose
+/// MFA is `erpc:execute_call/4` (a call) or `erpc:execute_cast/3` (a cast).
+/// The call argument list `[Ref, Module, Function, Args]` -- or the cast
+/// list `[Module, Function, Args]` -- is unpacked into typed fields; your
+/// handler receives the ready-made value and returns an
+/// [`ErpcOutcome`](crate::ErpcOutcome) (or a bare [`Term`], which is taken
+/// as a `return` value). For a call the outcome becomes the caller's
+/// `erpc:call` result; for a cast the outcome is discarded (fire-and-forget,
 /// `erpc.erl::cast/4` lines 1243-1251).
-///
-/// This type is shared with `erly-erpc-host-blocking`; only the host machinery
-/// that produces and consumes it differs between runtimes.
 #[derive(Debug, Clone)]
 pub struct ErpcCall {
     /// The erpc correlation reference, echoed in the exit-reason tuple so the
@@ -35,8 +32,8 @@ pub struct ErpcCall {
     ///
     /// Use `args.as_ref()` to borrow the [`Term`]. Shared ownership lets the
     /// host retain the original arguments for an OTP-compatible error stack
-    /// while the async handler runs, without deep-cloning the term tree on
-    /// every successful call.
+    /// while the handler runs, without deep-cloning the term tree on every
+    /// successful call.
     pub args: Arc<Term>,
     /// The pid of the requesting (remote) process.
     pub from: Pid,
@@ -44,8 +41,6 @@ pub struct ErpcCall {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     #[test]

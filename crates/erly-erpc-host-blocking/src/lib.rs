@@ -93,12 +93,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod call;
 mod error;
 mod host;
-mod outcome;
 
-pub use call::ErpcCall;
+pub use erly_erpc_host_core::{ErpcCall, ErpcOutcome};
 pub use error::ErpcHostError;
 pub use host::{ErpcEvent, ErpcHost};
-pub use outcome::ErpcOutcome;

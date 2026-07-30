@@ -2822,6 +2822,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-pg-host-core", 8),
         ("erly-pg-host-blocking", 8),
         ("erly-pg-host-tokio", 8),
+        // erly-erpc-host: -core holds the substrate-generic decode and
+        // envelope-build logic (ADR 0031 -host-core). -core depends only on
+        // erly-node-substrate (6); the runtime bridges depend on -core
+        // (same-layer DAG, ADR 0009) + their node (7).
+        ("erly-erpc-host-core", 8),
         ("erly-erpc-host-blocking", 8),
         ("erly-erpc-host-tokio", 8),
         // erly-code-host: -core holds the substrate-generic host logic

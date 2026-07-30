@@ -10,6 +10,7 @@ description = "erpc spawn-request host for erly-node-tokio."
 # Layer 8: depends on erly-node-tokio (layer 7). See docs/crates/erly-erpc-host-tokio.md.
 
 [dependencies]
+erly-erpc-host-core = { path = "../erly-erpc-host-core", version = "0.1.0" }
 erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

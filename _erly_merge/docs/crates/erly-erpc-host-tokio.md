@@ -78,10 +78,14 @@ for the protocol contract.
   [{M, F, A, []}]}`. `ErpcError` is a protocol failure and makes the caller
   raise `error({erpc, r})` directly; `Error` is an application exception.
   Matches the blocking sibling's wire shape.
+`ErpcCall` and `ErpcOutcome` are defined in `erly-erpc-host-core` and
+re-exported here, so a handler written against either bridge names the
+same types.
+
 - `ErpcOutcome` (public enum): `Return(Term)` / `Throw(Term)` / `Exit(Term)`
   / `ErpcError(Term)` / `Error(Term)`, with `impl From<Term> for ErpcOutcome`
-  (a bare `Term` is a `Return`). Identical to the blocking sibling.
-- `ErpcCall` (public struct): the decoded erpc payload. Identical shape to the
+  (a bare `Term` is a `Return`). Shared with the blocking sibling.
+- `ErpcCall` (public struct): the decoded erpc payload, shared with the
   blocking sibling: `ref_: Option<Ref>` (`Some` for a call, `None` for a
   cast), `module`, `function`, immutable shared `args: Arc<Term>`, `from`.
   Borrow the opaque argument list with `call.args.as_ref()`.
@@ -307,22 +311,12 @@ tokio node and receiving the async handler result. The drive loop uses
 `NodeSubstrate`-generic path against live OTP. Self-skips without a BEAM
 toolchain (OtpFixture discipline, never `#[ignore]`).
 
-**Inline term-builder and decoder tests** (`src/host.rs`): cover
-`build_outcome_term` / `build_error_term` / `build_panic_term` (the
-exit-reason encoders) and `decode_erpc_request` (the `Call` / `Cast` /
-`Refuse` classifier) directly, distinct from the end-to-end coverage in
-`tests/dispatch.rs`:
-
-- Exit-shape encoding: `return_outcome_encodes_return_tuple`,
-  `throw_outcome_encodes_throw_tuple`, `exit_outcome_encodes_exit_tuple`,
-  `error_outcome_encodes_error_tuple_with_one_frame_stack`,
-  `build_error_term_frame_carries_args`, `panic_term_reason_is_erpc_panic` --
-  each pins the OTP-faithful tuple shape against `erpc.erl::execute_call/4`
-  lines 1260-1277.
-- Decode classification: `non_erpc_module_refuses_with_system_limit`,
-  `valid_call_request_decodes_to_call`, `valid_cast_request_decodes_to_cast`
-  (cast has `ref_ == None`), `cast_wrong_arity_refuses_with_system_limit`,
-  `cast_wrong_arg_length_refuses_with_argument_list_decode_failure`,
-  `call_wrong_arg_length_refuses_with_argument_list_decode_failure`,
-  `non_list_args_refuses_with_argument_list_decode_failure`,
-  `non_ref_first_element_refuses_with_argument_list_decode_failure`.
+**Decode and envelope unit tests** live in `erly-erpc-host-core`, next to
+the `decode_erpc_request` classifier and the `build_outcome_term` encoder
+this crate calls: the classification cases (`Call` / `Cast` / `Refuse`,
+wrong arity, wrong argument-list length, non-list args, non-`Ref`
+correlation element) and the exit-shape cases (return / throw / exit /
+error with the one-frame stack carrying the argument list / erpc-error /
+panic), each pinned against `erpc.erl::execute_call/4` lines 1260-1277.
+This crate's own suites cover the runtime-specific half: `tokio::spawn`
+dispatch, panic capture, and result drain.

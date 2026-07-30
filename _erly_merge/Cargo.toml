@@ -80,6 +80,7 @@ members = [
     "crates/erly-pg-host-core",
     "crates/erly-pg-host-blocking",
     "crates/erly-pg-host-tokio",
+    "crates/erly-erpc-host-core",
     "crates/erly-erpc-host-blocking",
     "crates/erly-erpc-host-tokio",
     "crates/erly-code-host-core",

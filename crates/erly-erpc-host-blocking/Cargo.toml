@@ -10,6 +10,7 @@ description = "erpc spawn-request host for erly-node-blocking."
 # Layer 8: depends on erly-node-blocking (layer 7). See docs/crates/erly-erpc-host-blocking.md.
 
 [dependencies]
+erly-erpc-host-core = { path = "../erly-erpc-host-core", version = "0.1.0" }
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
