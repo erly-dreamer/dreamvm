@@ -810,7 +810,7 @@ pub enum MailboxEvent {
 pub enum NodeEvent {
     PeerConnected { node: NodeName, direction: PeerDirection },
     PeerDisconnected { node: NodeName, reason: NodeDownCause },
-    InboundHandshakeFailed { peer: Option<NodeName>, error: String },
+    InboundHandshakeFailed { peer: Option<NodeName>, error: Arc<dyn std::error::Error + Send + Sync + 'static> },
     /// An inbound `SPAWN_REQUEST` arrived (e.g. an `erpc:call`).
     /// The node has already stashed a reply slot keyed by
     /// `request.ref_`; the caller MUST reply -- accept or refuse
@@ -1419,11 +1419,15 @@ single-commit buildout. The seven subsystems are:
    `dist_util.erl:202-241`) through `erly-erldist-blocking`'s
    acceptor flow, registers the resulting connection in the
    peer registry, and emits the matching `PeerConnected`
-   `NodeEvent`. Handshake failures (bad cookie, version mismatch,
-   missing mandatory flag) surface as
-   `InboundHandshakeFailed` with the typed error stringified
-   into the diagnostic; the inbound socket is closed without
-   adding to the registry.
+   `NodeEvent`. Handshake failures (bad cookie, version
+   mismatch, missing mandatory flag) surface as
+   `InboundHandshakeFailed` carrying the typed error as an
+   `Arc<dyn Error + Send + Sync>` -- it downcasts directly to
+   `DistBlockingError` on the plaintext listener and to
+   `TlsDistBlockingError` on the TLS one; the simultaneous-
+   connect tiebreak refusal, which has no transport error
+   behind it, carries a synthesised `io::Error`. The inbound
+   socket is closed without adding to the registry.
 
 ### Handler panic semantics
 

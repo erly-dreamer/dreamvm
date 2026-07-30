@@ -194,13 +194,20 @@ impl NodeListenerError {
             Self::Plain(DistBlockingError::TooManyPendingHandshakes { .. })
         )
     }
-}
 
-impl std::fmt::Display for NodeListenerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    /// Unwrap the transport-bridging enum back into the concrete typed error
+    /// for `NodeEvent::InboundHandshakeFailed`.
+    ///
+    /// The bridge exists only so `accept_pending` can pattern-match the
+    /// timeout / too-many-handshakes sentinels across transports; it is
+    /// private, so leaving it in the error chain would give a downcasting
+    /// consumer an opaque layer to step over. Handing back the public
+    /// `DistBlockingError` / `TlsDistBlockingError` makes
+    /// `downcast_ref` work on the event's error directly.
+    fn into_source(self) -> Arc<dyn std::error::Error + Send + Sync + 'static> {
         match self {
-            Self::Plain(e) => write!(f, "{e}"),
-            Self::Tls(e) => write!(f, "{e}"),
+            Self::Plain(e) => Arc::new(e),
+            Self::Tls(e) => Arc::new(e),
         }
     }
 }
@@ -1436,9 +1443,10 @@ impl NodeCore {
                             self.pending_events
                                 .push_back(NodeEvent::InboundHandshakeFailed {
                                     peer: Some(node_name.clone()),
-                                    error: "simultaneous-connect tiebreak: refused \
-                                            inbound (our name is greater)"
-                                        .to_string(),
+                                    error: Arc::new(std::io::Error::other(
+                                        "simultaneous-connect tiebreak: refused \
+                                         inbound (our name is greater)",
+                                    )),
                                 });
                             // Drop `conn` (the just-accepted TLS connection)
                             // without inserting it.
@@ -1485,7 +1493,7 @@ impl NodeCore {
                     self.pending_events
                         .push_back(NodeEvent::InboundHandshakeFailed {
                             peer: None,
-                            error: e.to_string(),
+                            error: e.into_source(),
                         });
                 }
             }

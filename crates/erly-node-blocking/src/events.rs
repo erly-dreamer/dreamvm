@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use erly_symbols::{NodeName, Pid};
 
 use crate::global::GlobalPhase;
@@ -73,8 +75,16 @@ pub enum NodeEvent {
     InboundHandshakeFailed {
         /// The peer's name, if it was known before the failure.
         peer: Option<NodeName>,
-        /// Description of the failure.
-        error: String,
+        /// The typed handshake failure, preserved as a source-chainable error
+        /// (mirrors the tokio sibling and `NodeDownCause::Error`; never a
+        /// stringified copy). Downcasts directly to the transport error that
+        /// failed the handshake -- `erly_erldist_blocking::DistBlockingError`
+        /// on the plaintext listener,
+        /// `erly_erldist_tls_blocking::TlsDistBlockingError` on the TLS one.
+        /// The one node-internal refusal, the simultaneous-connect tiebreak,
+        /// has no underlying transport error and carries a synthesised
+        /// `std::io::Error` instead.
+        error: Arc<dyn std::error::Error + Send + Sync + 'static>,
     },
     /// An inbound `SPAWN_REQUEST` arrived from a peer (e.g. an `erpc:call`).
     ///
