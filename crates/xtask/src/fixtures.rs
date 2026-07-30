@@ -298,25 +298,44 @@ fn gen_one_location(
         // identical and OTP is unchanged, skip compilation entirely, which
         // makes a no-op gen-fixtures run produce zero git diff. A single
         // source's failure does not stop the rest of the location from
-        // compiling -- it is recorded and the loop continues.
-        for source in &erl_sources {
-            let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+        // compiling. Ordinary sources share one erlc invocation; fixtures
+        // whose filename differs from their declared module retain the
+        // individual temporary-copy path.
+        let (batch_sources, individual_sources) = partition_erl_sources(&erl_sources)?;
+        if !batch_sources.is_empty() {
             eprintln!(
-                "gen-fixtures [{label}]: compiling {stem}.erl ...",
+                "gen-fixtures [{label}]: compiling {} ordinary source(s) in one batch ...",
+                batch_sources.len(),
                 label = loc.label
             );
-            match compile_erl_with_retry(source, &loc.sources_dir, &loc.fixtures_dir) {
-                Ok(()) => compiled += 1,
-                Err(e) => {
+            match compile_erl_batch_with_retry(&batch_sources, &loc.sources_dir, &loc.fixtures_dir)
+            {
+                Ok(()) => compiled += batch_sources.len(),
+                Err(batch_error) => {
                     eprintln!(
-                        "gen-fixtures [{label}]: {stem}.erl failed to compile; \
-                         its committed .beam is left untouched: {e}",
+                        "gen-fixtures [{label}]: batch compile failed; retrying each source \
+                         independently to preserve failure isolation: {batch_error}",
                         label = loc.label
                     );
-                    failed.push((stem.to_string(), e));
+                    compile_erl_individually(
+                        &batch_sources,
+                        &loc.sources_dir,
+                        &loc.fixtures_dir,
+                        loc.label,
+                        &mut compiled,
+                        &mut failed,
+                    );
                 }
             }
         }
+        compile_erl_individually(
+            &individual_sources,
+            &loc.sources_dir,
+            &loc.fixtures_dir,
+            loc.label,
+            &mut compiled,
+            &mut failed,
+        );
     } else {
         eprintln!(
             "gen-fixtures [{label}]: sources and OTP unchanged -- skipping recompilation",
@@ -618,6 +637,7 @@ pub fn cmd_verify_fixtures_deep(filters: &[String]) -> Result<(), String> {
         }
         sources.sort();
 
+        let mut selected_sources = Vec::new();
         for source in sources {
             let stem = source
                 .file_stem()
@@ -627,8 +647,22 @@ pub fn cmd_verify_fixtures_deep(filters: &[String]) -> Result<(), String> {
                 continue;
             }
             found.insert(stem.to_string());
+            selected_sources.push(source);
+        }
 
+        let (batch_sources, individual_sources) = partition_erl_sources(&selected_sources)?;
+        if !batch_sources.is_empty() {
+            compile_erl_batch(&batch_sources, &loc.sources_dir, generated.path())?;
+        }
+        for source in individual_sources {
             compile_erl(&source, &loc.sources_dir, generated.path())?;
+        }
+
+        for source in selected_sources {
+            let stem = source
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("selected source stems were validated");
             let generated_beam = generated.path().join(format!("{stem}.beam"));
             let committed_beam = loc.fixtures_dir.join(format!("{stem}.beam"));
             let generated_bytes = std::fs::read(&generated_beam)
@@ -912,7 +946,7 @@ fn parse_otp_module_locations(
 }
 
 /// The erlc options applied to EVERY fixture compilation, in order. Single
-/// source of truth: [`compile_erl`] (and the mismatched-module variant) pass
+/// source of truth: the batch, single-source, and mismatched-module paths pass
 /// these to erlc, and [`compile_pipeline_fingerprint`] hashes them into
 /// provenance. Add or remove a flag here and the fingerprint changes, so
 /// `check-fixture-provenance` fails until `gen-fixtures` regenerates the blobs
@@ -947,6 +981,29 @@ fn compile_pipeline_fingerprint() -> String {
     )
 }
 
+fn partition_erl_sources(sources: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let mut batch = Vec::new();
+    let mut individual = Vec::new();
+    for source in sources {
+        let stem = source
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("source has no UTF-8 stem: {}", source.display()))?;
+        let source_text = std::fs::read_to_string(source).map_err(|e| {
+            format!(
+                "reading {} for module-name extraction: {e}",
+                source.display()
+            )
+        })?;
+        if extract_module_name(&source_text).as_deref() == Some(stem) {
+            batch.push(source.clone());
+        } else {
+            individual.push(source.clone());
+        }
+    }
+    Ok((batch, individual))
+}
+
 /// Attempts a single fixture compile may make before giving up. Only a
 /// transient `mise exec -- erlc` spawn failure (the process could not even be
 /// launched -- observed under host load) is retried; a real compiler error is
@@ -960,6 +1017,27 @@ const MAX_COMPILE_ATTEMPTS: u32 = 3;
 /// and reporting a compile error.
 fn is_transient_spawn_failure(err: &str) -> bool {
     err.contains("spawning erlc")
+}
+
+fn compile_erl_batch_with_retry(
+    source_paths: &[PathBuf],
+    sources_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), String> {
+    for attempt in 1..=MAX_COMPILE_ATTEMPTS {
+        match compile_erl_batch(source_paths, sources_dir, out_dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < MAX_COMPILE_ATTEMPTS && is_transient_spawn_failure(&e) => {
+                eprintln!(
+                    "gen-fixtures: transient erlc batch spawn failure \
+                     (attempt {attempt}/{MAX_COMPILE_ATTEMPTS}), retrying: {e}"
+                );
+                std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the loop always returns on its final attempt")
 }
 
 /// [`compile_erl`], retrying a bounded number of times when the failure looks
@@ -985,6 +1063,89 @@ fn compile_erl_with_retry(
         }
     }
     unreachable!("the loop always returns on its final attempt")
+}
+
+fn compile_erl_individually(
+    source_paths: &[PathBuf],
+    sources_dir: &Path,
+    out_dir: &Path,
+    label: &str,
+    compiled: &mut usize,
+    failed: &mut Vec<(String, String)>,
+) {
+    for source in source_paths {
+        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+        eprintln!("gen-fixtures [{label}]: compiling {stem}.erl ...");
+        match compile_erl_with_retry(source, sources_dir, out_dir) {
+            Ok(()) => *compiled += 1,
+            Err(e) => {
+                eprintln!(
+                    "gen-fixtures [{label}]: {stem}.erl failed to compile; \
+                     its committed .beam is left untouched: {e}"
+                );
+                failed.push((stem.to_string(), e));
+            }
+        }
+    }
+}
+
+/// Compile ordinary fixtures through one `erlc` process and atomically place
+/// every resulting beam after the compiler succeeds.
+fn compile_erl_batch(
+    source_paths: &[PathBuf],
+    sources_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), String> {
+    if source_paths.is_empty() {
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir().map_err(|e| format!("creating tempdir for erlc batch: {e}"))?;
+    let mut file_names = Vec::with_capacity(source_paths.len());
+    let mut stems = Vec::with_capacity(source_paths.len());
+    for source in source_paths {
+        file_names.push(
+            source
+                .file_name()
+                .ok_or_else(|| format!("source has no filename: {}", source.display()))?,
+        );
+        stems.push(
+            source
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .ok_or_else(|| format!("source has no UTF-8 stem: {}", source.display()))?,
+        );
+    }
+
+    let mut cmd = Command::new("mise");
+    cmd.arg("exec")
+        .arg("--")
+        .arg("erlc")
+        .args(ERLC_FIXTURE_OPTS)
+        .arg("-o")
+        .arg(tmp.path())
+        .args(file_names)
+        .current_dir(sources_dir);
+    for var in ERLC_SCRUBBED_ENV {
+        cmd.env_remove(var);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawning erlc batch: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "erlc batch failed for {} source(s):\n{}",
+            source_paths.len(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    for stem in stems {
+        let tmp_beam = tmp.path().join(format!("{stem}.beam"));
+        let dest_beam = out_dir.join(format!("{stem}.beam"));
+        atomic_place_beam(&tmp_beam, &dest_beam)?;
+    }
+    Ok(())
 }
 
 /// Move `src` (freshly compiled, e.g. into a scratch tempdir) to `dest` via a
@@ -2669,6 +2830,21 @@ arith     = \"cafebabe\"\n\
 
         assert!(is_transient_spawn_failure(spawn_err));
         assert!(!is_transient_spawn_failure(compile_err));
+    }
+
+    #[test]
+    fn partition_erl_sources_keeps_module_mismatches_individual() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ordinary = dir.path().join("ordinary.erl");
+        let versioned = dir.path().join("versioned_v2.erl");
+        std::fs::write(&ordinary, "-module(ordinary).\n").expect("write ordinary");
+        std::fs::write(&versioned, "-module(versioned).\n").expect("write versioned");
+
+        let (batch, individual) =
+            partition_erl_sources(&[ordinary.clone(), versioned.clone()]).unwrap();
+
+        assert_eq!(batch, vec![ordinary]);
+        assert_eq!(individual, vec![versioned]);
     }
 
     /// End-to-end crash-safety invariant against the real `erlc`: one broken
