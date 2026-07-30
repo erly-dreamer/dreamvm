@@ -258,11 +258,38 @@ fn error_paths() {
     ));
     assert!(matches!(
         format("~", &[]),
-        Err(erly_io_lib::IoLibError::UnterminatedControl { .. })
+        Err(erly_io_lib::IoLibError::UnterminatedControl { offset: 0 })
+    ));
+    // Both offset-bearing variants anchor on the `~`, so `&fmt[offset..]`
+    // starts at the offending sequence.
+    assert!(matches!(
+        format("ab~", &[]),
+        Err(erly_io_lib::IoLibError::UnterminatedControl { offset: 2 })
     ));
     assert!(matches!(
         format("~z", &[i(1)]),
-        Err(erly_io_lib::IoLibError::UnknownControl { .. })
+        Err(erly_io_lib::IoLibError::UnknownControl {
+            control: 'z',
+            offset: 0
+        })
+    ));
+    // A field width, precision, pad char and modifiers all sit between the
+    // `~` and the control char; none of them move the reported offset.
+    assert!(matches!(
+        format("ab~-5.2.0tlkz", &[i(1)]),
+        Err(erly_io_lib::IoLibError::UnknownControl {
+            control: 'z',
+            offset: 2
+        })
+    ));
+    // A multi-byte literal before the `~`: the offset is a byte offset, so
+    // it counts the two bytes of `é`, not one character.
+    assert!(matches!(
+        format("\u{00E9}~z", &[i(1)]),
+        Err(erly_io_lib::IoLibError::UnknownControl {
+            control: 'z',
+            offset: 2
+        })
     ));
 }
 

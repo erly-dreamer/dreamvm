@@ -41,6 +41,10 @@ struct Spec {
     /// than in the `Term::Map` iteration order.
     map_sort: bool,
     control: char,
+    /// Byte offset of the `~` that opened this control sequence. Carried so
+    /// `UnknownControl` can report the real position rather than a hardcoded
+    /// 0, and so it anchors on the same byte `UnterminatedControl` does.
+    cseq_start: usize,
 }
 
 /// Render `format` against `args`. Entry point for `io_lib:format/2`.
@@ -222,6 +226,7 @@ fn collect_cseq(
             strings,
             map_sort,
             control,
+            cseq_start,
         },
         i,
     ))
@@ -404,8 +409,7 @@ fn render_control(
         other => {
             return Err(IoLibError::UnknownControl {
                 control: other,
-                // Offset is approximate (the control char position).
-                offset: 0,
+                offset: spec.cseq_start,
             });
         }
     }

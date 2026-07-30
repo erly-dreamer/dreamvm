@@ -16,11 +16,18 @@ use erly_etf::{TermDescription, describe_term};
 pub enum IoLibError {
     /// A `~` control sequence ran off the end of the format string before a
     /// control character was reached.
+    ///
+    /// `offset` is the byte offset of the opening `~` in the format string.
     #[error("unterminated control sequence at byte offset {offset}")]
     UnterminatedControl { offset: usize },
 
-    /// The byte following `~` (after any modifiers) is not a recognised
-    /// control character.
+    /// The byte following `~` (after any field width, precision, pad char,
+    /// and modifiers) is not a recognised control character.
+    ///
+    /// `offset` is the byte offset of the opening `~`, not of the control
+    /// character -- the same anchor [`IoLibError::UnterminatedControl`] uses,
+    /// so `&format[offset..]` starts at the whole offending sequence in both
+    /// cases. For `"~5z"` the offset is 0 and the control character is `z`.
     #[error("unknown control character `~{control}` at byte offset {offset}")]
     UnknownControl { control: char, offset: usize },
 
