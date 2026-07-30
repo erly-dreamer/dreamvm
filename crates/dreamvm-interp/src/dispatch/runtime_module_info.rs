@@ -129,11 +129,13 @@ pub(crate) fn module_info_answer(
         Ok(list)
     } else {
         // /2 -- single-key answer.
-        let key = match key_arg.map(|t| t.view()) {
-            Some(ReprView::Atom(a)) => a.atom().as_str().to_string(),
-            _ => return Err(Exception::badarg_no_interner()),
+        let Some(key_arg) = key_arg else {
+            return Err(Exception::badarg_no_interner());
         };
-        match answer_for(&key) {
+        let ReprView::Atom(key) = key_arg.view() else {
+            return Err(Exception::badarg_no_interner());
+        };
+        match answer_for(key.atom().as_str()) {
             Some(v) => Ok(v),
             None => Err(Exception::badarg_no_interner()),
         }
