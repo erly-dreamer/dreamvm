@@ -680,6 +680,22 @@ fn system_info_heap_sizes_list() {
     );
 }
 
+#[test]
+fn system_info_heap_sizes_bad_element_reports_heap_sizes_key() {
+    let reply = Term::List {
+        elements: vec![uint(233), atom_term("not_a_size")],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_system_info_reply(reply, SystemInfoKey::HeapSizes, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(
+        err,
+        SystemInfoError::DecodeKey {
+            key: erly_system_info::ErrorKey::SystemInfo(SystemInfoKey::HeapSizes),
+            ..
+        }
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // statistics: integer
 // ---------------------------------------------------------------------------

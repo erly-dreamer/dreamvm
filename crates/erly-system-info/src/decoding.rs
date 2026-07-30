@@ -251,10 +251,18 @@ pub fn parse_system_info_reply(
 
         // heap_sizes: list of non-neg integers
         SystemInfoKey::HeapSizes => {
-            let elems = expect_list_ref(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let elems = expect_list_ref(
+                &term,
+                ErrorKey::SystemInfo(SystemInfoKey::HeapSizes),
+                call,
+            )?;
             let mut sizes = Vec::with_capacity(elems.len());
             for e in elems {
-                sizes.push(expect_nonneg_integer(e, ErrorKey::SystemInfo(key.clone()), call)?);
+                sizes.push(expect_nonneg_integer(
+                    e,
+                    ErrorKey::SystemInfo(SystemInfoKey::HeapSizes),
+                    call,
+                )?);
             }
             Ok(SystemInfoValue::HeapSizes(sizes))
         }

@@ -312,7 +312,8 @@ bytes of a real OTP reply.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds.
-- **Budget.** "Don't be embarrassing."
+- **Budget.** "Don't be embarrassing." List decoders allocate only their
+  typed result and do not clone key context per element.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
 
 ## Test strategy
