@@ -57,18 +57,16 @@ not an active completion bar. See the
 [boot performance plan](../plans/boot-performance.md) and
 [quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md).
 
-### Build-time AOT — paused at the private object-consumer proof
+### Build-time AOT - active at private runtime certification
 
-The canonical per-module artifact plan now closes the earlier-batch S3d and
-recursion-SCC non-member local edges as definitions, validates exact persistent
-source identity, and hands completed definitions to a backend-neutral seam.
-Each definition now carries a canonical value-only emission recipe for its
-ordinary, specialized, SCC, fused, tail, or wrapper shape. The private
-object-consumer projection, strict import validation, and one deterministic
-ordinary-leaf object proof are complete. Work is paused before complete
-per-module objects and manifests; static linking, runtime registration, and a
-user-facing AOT workflow remain later open phases. See the
-[AOT plan](../plans/aot.md) and ADR 0038.
+Deterministic complete-module objects and manifests, static archive retention,
+exact descriptor discovery, generated-project registration, and ordinary
+retained execution are complete on the baseline target. Recursive SCC and
+fused-wrapper entries now bind their complete generation-local context group
+before publication. Generated-release execution for that broader graph,
+reload and tracing certification, differential coverage, measurements, and the
+product decision remain open. The capability stays internal and absent from
+user-facing claims. See the [AOT plan](../plans/aot.md) and ADR 0038.
 
 ## Parallel obligations
 

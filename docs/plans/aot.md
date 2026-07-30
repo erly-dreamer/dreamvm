@@ -12,19 +12,20 @@ make arbitrary OTP versions interchangeable.
 ADR 0038 owns the native ABI, artifact identity, target, and static-link
 decision. The [native-code scope](../crates/dreamvm-native-code.md) and
 [Cranelift JIT scope](../crates/dreamvm-jit-cranelift.md) own the current
-contracts. AOT is internal and unavailable to users until object production,
-assembly, binding, and an executable workflow exist.
+contracts. AOT is internal and unavailable to users until runtime
+certification, measurements, and the product decision are complete.
 
 ## Workflow
 
 Checked items are prerequisites already on main. AOT implementation is active
-at the internal object-and-manifest boundary. Canonical recipes, complete
-module emission for the represented material families, strict import
-validation, and a deterministic manifest derived from final ELF inspection are
-landed. Every current typed material family has a canonical object
-serialization. Generated baseline-target projects now materialize those exact
-objects and manifests, but AOT remains unavailable: no checked prerequisite
-implies that DREAM can statically link, retain, bind, or execute an AOT object.
+at the private runtime-certification boundary. Canonical recipes, complete
+module emission, strict import validation, deterministic objects and manifests,
+static archive retention, exact descriptor discovery, and ordinary retained
+execution in a generated release are landed. Recursive SCC and fused-wrapper
+catalog entries now bind their complete generation-local context group.
+Generated executable proof for that broader binding and the remaining
+runtime-semantic certification are still open. AOT remains unavailable to
+users until the product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -86,11 +87,13 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
 > exhaustive stable tagged encoding. Strict decoding reconstructs every
 > current material family after verifying its manifest identity and canonical
 > envelope. Generated executables now submit the retained catalog to
-> scheduler-local Cranelift hooks. The first binding slice reconciles the exact
-> BIF ABI and can materialize, bind, publish, and run ordinary independent
-> entries only for the exact committed current raw-BEAM generation. Recursive,
-> fused, and multi-definition context graphs remain explicit bytecode fallback
-> and are the next publication boundary.
+> scheduler-local Cranelift hooks. Ordinary independent entries bind, publish,
+> and run only for the exact committed current raw-BEAM generation. Recursive
+> SCC and fused-wrapper entries bind their complete context closure as one
+> generation-owned group before any member is published. Unsupported roles and
+> nonrecursive multi-definition roots remain typed bytecode fallback.
+> Generated-release execution proof for recursive binding is the next
+> publication boundary.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -143,33 +146,39 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
   scheduler-local hook reconciles its dense BIF fingerprint before admission.
   Exact raw-BEAM identity must also match the module table's current generation;
   staged `on_load` candidates and old generations cannot enter this path. The
-  initial ordinary independent entry subset owns decoded materials and a
+  ordinary independent entry subset owns decoded materials and a
   generation-specific context, and ext-call-safe entries publish through the
-  existing epoch-reset MFA slot. A generated release executable now proves a
-  retained entry from the committed `trace_events` fixture completes natively
-  with the pinned C BEAM result. Focused generation-identity coverage proves
-  staged and replacement generations cannot bind retained text. Completing
-  recursive, fused, and multi-definition local-context binding remains open.
+  existing epoch-reset MFA slot. Recursive SCC and fused-wrapper entries bind
+  the complete local-context closure before publishing any member. A generated
+  release executable proves a retained ordinary entry from the committed
+  `trace_events` fixture completes natively with the pinned C BEAM result.
+  Focused generation-identity coverage proves staged and replacement
+  generations cannot bind retained text. Recursive generated-release execution
+  and nonrecursive multi-definition policy remain open.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset coverage and typed fallback are in
   place for the initial ordinary subset; complete retained-entry coverage and
   certification remain open.
 
-### A4 — paused certification and product decision
+### A4 — certification and product decision
 
 - [ ] Differentially prove interpreter/JIT/AOT equivalence across supported
   instructions, errors, reductions, closures, tracing/deopt, reload, old code,
   and concurrent publication.
-- [ ] Prove reproducible object, manifest, archive-retention, duplicate-symbol,
+- [x] Prove reproducible object, manifest, archive-retention, duplicate-symbol,
   dead-stripping, and exact descriptor-discovery behavior in a generated
-  executable.
+  executable. Cross-process tests vary paths, timestamps, traversal order,
+  retained allocation addresses, JIT namespaces and controls, prior emitter
+  use, and process state. Release tests exercise real static archives, linker
+  roots, section garbage collection, exact catalog discovery, deduplication by
+  artifact identity, and named collision rejection.
 - [ ] Measure build time, object and executable size, boot-to-ready, faults,
   RSS, instruction counts, and representative workloads before widening
   targets or combining AOT with BootImage/application packaging.
 - [ ] Decide whether the evidence justifies a supported public AOT workflow;
   until then keep all user-facing capability claims absent.
 
-## Landed pause boundary
+## Current implementation boundary
 
 The codebase has an exact raw-source identity, deterministic persistent key and
 artifact-local symbols, a versioned two-pointer native entry/context ABI,
@@ -183,9 +192,11 @@ executable-side provenance are complete. Generated descriptors also retain and
 validate embedded canonical manifests and exact material slices. Generated
 startup submits those descriptors to scheduler-local hooks. The exact
 committed current raw-BEAM generation can bind and run an ordinary independent
-entry with decoded materials through the existing dispatch ownership. Broader
-generation-owned binding and execution remain absent for recursive, fused, and
-multi-definition context graphs.
+entry with decoded materials through the existing dispatch ownership.
+Recursive SCC and fused-wrapper entries now bind the complete local-context
+closure in one generation-owned group before publication. Their
+generated-release execution proof is still open, while unsupported roles and
+nonrecursive multi-definition roots stay on typed bytecode fallback.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the
@@ -207,9 +218,10 @@ slice. Startup validation rejects malformed manifests, stale or reordered
 catalog entries, and material identity mismatches before installing the
 immutable descriptor inventory. Scheduler-local reconciliation rejects a
 changed BIF inventory as typed bytecode fallback. Binding constructs a
-generation-specific `CodeCtx` only for an ordinary independent entry whose raw
-BEAM digest is the committed current module-table generation; the existing
-dispatch epoch retires that publication on reload.
+generation-specific `CodeCtx` for an ordinary independent entry or a complete
+recursive context group only when its raw BEAM digest is the committed current
+module-table generation. The existing dispatch epoch retires that publication
+on reload.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -259,8 +271,9 @@ material decoding are complete. Generated Rust directly references retained
 material symbols and embeds the matching canonical manifest, so runtime needs
 no filesystem sidecar to validate them. Runtime publication, construction of a
 generation-owned material store and `CodeCtx`, dispatch binding, and execution
-are complete only for the ordinary independent entry subset. Recursive, fused,
-and multi-definition binding remain open.
+are complete for the ordinary independent entry subset. Recursive SCC and
+fused-wrapper context binding are complete at the catalog boundary; executable
+execution certification and nonrecursive multi-definition policy remain open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
@@ -270,12 +283,12 @@ available.
 
 ## Completion gates
 
-- [ ] Object bytes and manifests depend only on the exact persistent key, accepted
-  target, source, IR, and declared imports—not paths, traversal order,
+- [x] Object bytes and manifests depend only on the exact persistent key, accepted
+  target, source, IR, and declared imports, not paths, traversal order,
   timestamps, pointers, JIT namespaces, or process state.
-- [ ] The static-link path proves archive retention, duplicate handling, dead
+- [x] The static-link path proves archive retention, duplicate handling, dead
   stripping, and exact descriptor discovery in a generated executable.
-- [ ] Runtime publication is current-generation-only and stale or incompatible
+- [x] Runtime publication is current-generation-only and stale or incompatible
   artifacts take a typed non-native fallback without corrupting code state.
 - [ ] Differential tests preserve BEAM behavior and scheduler accounting; AOT never
   becomes the only representation required to run a module.
