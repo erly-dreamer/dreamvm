@@ -705,10 +705,15 @@ mod tests {
     #[test]
     fn heap_word_size_handles_deep_map_fun_and_record_values_on_a_small_stack() {
         const DEPTH: usize = 10_000;
+        let _ = Term::from(AtomIndex::pack("key".parse().expect("valid atom"), 0, 0));
+        let module = AtomIndex::pack("module".parse().expect("valid atom"), 0, 0);
+        let function = AtomIndex::pack("function".parse().expect("valid atom"), 0, 0);
+        let record_name = AtomIndex::pack("record".parse().expect("valid atom"), 0, 0);
+        let field_name = AtomIndex::pack("field".parse().expect("valid atom"), 0, 0);
         std::thread::Builder::new()
             .name("deep-flat-size-composites".into())
             .stack_size(64 * 1024)
-            .spawn(|| {
+            .spawn(move || {
                 let map_key = AtomIndex::pack("key".parse().expect("valid atom"), 0, 0);
                 let mut map = Term::int(0);
                 for _ in 0..DEPTH {
@@ -716,8 +721,6 @@ mod tests {
                 }
                 assert_eq!(map.heap_word_size(), 6 * DEPTH as u64);
 
-                let module = AtomIndex::pack("module".parse().expect("valid atom"), 0, 0);
-                let function = AtomIndex::pack("function".parse().expect("valid atom"), 0, 0);
                 let mut fun = Term::int(0);
                 for _ in 0..DEPTH {
                     fun = Term::fun(FunClosure {
@@ -735,8 +738,6 @@ mod tests {
                 }
                 assert_eq!(fun.heap_word_size(), 8 * DEPTH as u64);
 
-                let record_name = AtomIndex::pack("record".parse().expect("valid atom"), 0, 0);
-                let field_name = AtomIndex::pack("field".parse().expect("valid atom"), 0, 0);
                 let mut record = Term::int(0);
                 for _ in 0..DEPTH {
                     record = Term::native_record(NativeRecord {
