@@ -84,16 +84,15 @@ fn erl_string(s: &str) -> Term {
 /// returns proper lists.
 fn to_vec(t: &Term) -> Vec<Term> {
     let mut out = Vec::new();
-    let mut cur = t.clone();
+    let mut cur = t;
     loop {
-        let next = match cur.view() {
+        match cur.view() {
             ReprView::Cons(head, tail) => {
                 out.push(head.clone());
-                tail.clone()
+                cur = tail;
             }
             _ => return out,
-        };
-        cur = next;
+        }
     }
 }
 
@@ -363,4 +362,26 @@ pub(crate) fn eval_ex(
         .filter(|e| e.len() == 2)
         .ok_or_else(|| TestVmError::ErlEval(format!("Code.eval_string/2 returned {outcome:?}")))?;
     Ok(pair[0].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{list, to_vec};
+    use dreamvm::Term;
+
+    #[test]
+    fn to_vec_borrows_list_spine_and_preserves_tail_policy() {
+        let proper = list(vec![Term::int(1), Term::int(2), Term::int(3)]);
+        assert_eq!(
+            to_vec(&proper),
+            vec![Term::int(1), Term::int(2), Term::int(3)]
+        );
+        assert_eq!(
+            to_vec(&proper),
+            vec![Term::int(1), Term::int(2), Term::int(3)]
+        );
+
+        let improper = Term::cons(Term::int(4), Term::int(5));
+        assert_eq!(to_vec(&improper), vec![Term::int(4)]);
+    }
 }
