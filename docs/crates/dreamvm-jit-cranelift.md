@@ -544,12 +544,18 @@ fallback. Admission rejection itself leaves the budget untouched, so fallback
 does not double-charge. A retained specialization miss likewise restores the
 original arguments and leaves the live process budget unchanged before typed
 bytecode replay, making that replay the sole owner of the executed-path charge.
+Focused recursive retained coverage maps the real finalized wrappers for
+`rec_mutual:mf/1` and `rec_mutual:ta/1` into their exact emitted catalog
+descriptors. Both rebuilt fused context graphs complete natively with the same
+result and reduction delta as typed bytecode fallback. BIF-incompatible
+admission leaves the recursive budget untouched before that fallback.
 
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
-estimate. That path is preemptible and fair, but its accounting is not yet as
-exact as the acyclic and self-tail paths. Do not claim instruction-exact
-recursion accounting until the implementation and differential tests provide
-it.
+estimate. The bounded `mf/1` and `ta/1` completion paths above are exact. Deeper
+burst and yield paths are preemptible and fair, but their accounting is not yet
+as exact as the acyclic and self-tail paths. Do not claim general
+instruction-exact recursion accounting until the implementation and
+differential tests provide it.
 
 The full contract, including proportional work and deopt behavior, lives in
 the [reduction cost model](../design/reduction-cost-model.md).

@@ -794,6 +794,24 @@ pub(crate) mod tests {
         AtomIndex,
         u32,
     ) {
+        fixture_artifact_with_entries(bif_abi, fixture, function_name, arity, |_| Some(entry))
+    }
+
+    pub(crate) fn fixture_artifact_with_entries(
+        bif_abi: Fingerprint,
+        fixture: &str,
+        function_name: &str,
+        arity: u32,
+        entry_for: impl Fn(
+            NativeFunctionIdentity,
+        )
+            -> Option<unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64>,
+    ) -> (
+        DreamModule,
+        &'static StaticArtifactRegistration,
+        AtomIndex,
+        u32,
+    ) {
         let bif_table = BifTable::new();
         let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
@@ -820,9 +838,10 @@ pub(crate) mod tests {
             plan.entries()
                 .iter()
                 .map(|planned| {
+                    let definition = planned.symbol().function();
                     StaticEntryDescriptor::new(
-                        entry,
-                        planned.symbol().function(),
+                        entry_for(definition).unwrap_or(retained_entry),
+                        definition,
                         ArtifactEntryOrdinal::new(planned.ordinal().get()),
                     )
                 })
