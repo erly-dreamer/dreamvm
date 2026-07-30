@@ -18,7 +18,7 @@
 
 use erly_erldist::{DistEvent, DistMessage, MonitorTarget, NodeDownReason};
 use erly_etf::Term;
-use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_otp_harness::mock_async::{MockAsyncAdapter, MockAsyncError, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid, Ref};
 
 use erly_cluster_tokio::{ClusterTokioClient, ClusterTokioClientError};
@@ -167,26 +167,28 @@ async fn drive_inner_drains_monitor_p_exit_auto_reply() {
 // Error paths
 // ---------------------------------------------------------------------------
 
-/// `MockAsyncAdapter::failing()` surfaces as `Adapter` variant.
+/// `MockAsyncAdapter::failing()` preserves the `probe` call label and source.
 #[tokio::test]
 async fn send_failure_surfaces_as_adapter_variant() {
     let live = build_failing_live();
     let err = live.probe().await.unwrap_err();
-    assert!(
-        matches!(err, ClusterTokioClientError::Adapter(_)),
-        "expected Adapter(_), got {err:?}"
-    );
+    let ClusterTokioClientError::Adapter { call, source } = err else {
+        panic!("expected Adapter, got {err:?}");
+    };
+    assert_eq!(call, "probe");
+    assert!(source.downcast_ref::<MockAsyncError>().is_some());
 }
 
-/// `process_list` send failure also surfaces as `Adapter(_)`.
+/// `process_list` preserves its own call label on adapter failure.
 #[tokio::test]
 async fn process_list_send_failure_surfaces_as_adapter_variant() {
     let live = build_failing_live();
     let err = live.process_list().await.unwrap_err();
-    assert!(
-        matches!(err, ClusterTokioClientError::Adapter(_)),
-        "expected Adapter(_), got {err:?}"
-    );
+    let ClusterTokioClientError::Adapter { call, source } = err else {
+        panic!("expected Adapter, got {err:?}");
+    };
+    assert_eq!(call, "process_list");
+    assert!(source.downcast_ref::<MockAsyncError>().is_some());
 }
 
 /// Channel close after send surfaces as `NodeDown`.

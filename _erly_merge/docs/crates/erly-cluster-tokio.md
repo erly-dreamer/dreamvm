@@ -165,7 +165,10 @@ under the unqualified name `NodeName` (returned by `nodes` /
 pub enum ClusterTokioClientError {
     Connect(DistTokioError),
     Cluster(SessionError<DistTokioError>),
-    Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
+    Adapter {
+        call: &'static str,
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str, reason: Option<NodeDownReason> },
     ZeroCreation(erly_rpc::ZeroCreation),
@@ -180,8 +183,9 @@ where E: std::error::Error + Send + Sync + 'static;
 
 `SessionError::Timeout` -> `RpcTimeout { call }`;
 `SessionError::NodeDown` -> `NodeDown { call, reason }`;
-`SessionError::Adapter(e)` -> `Adapter(Box::new(e))` (type-erased so the
-generic `ClusterTokioClient<A>` works with non-`DistTokioError` adapters);
+`SessionError::Adapter(e)` -> `Adapter { call, source: Box::new(e) }`
+(type-erased so the generic `ClusterTokioClient<A>` works with
+non-`DistTokioError` adapters while retaining the originating verb);
 `Cluster / BadReply / BadRpc` -> `Cluster(SessionError::...)`.
 `NodeDown.reason` carries the OTP-`nodedown_reason`-faithful coarse cause
 from `DistEvent::Closed` per ADR 0026, or `None` if no `Closed` was observed

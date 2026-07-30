@@ -32,15 +32,20 @@ pub enum ClusterTokioClientError {
     #[error("cluster session error: {0}")]
     Cluster(SessionError<DistTokioError>),
 
-    /// The transport adapter returned an error.
+    /// The transport adapter returned an error while executing `call`.
     ///
     /// Adapter errors from drive-loop verbs are type-erased into
     /// `Box<dyn Error>` so the generic `ClusterTokioClient<A>` works with any
     /// adapter (including `MockAsyncAdapter` in tests) while the `Cluster`
     /// variant retains a clean `SessionError<DistTokioError>` shape for
     /// production use.
-    #[error("adapter error: {0}")]
-    Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
+    #[error("adapter error during {call}: {source}")]
+    Adapter {
+        /// Name of the `ClusterTokioClient` method that encountered the error.
+        call: &'static str,
+        /// Typed adapter error.
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
 
     /// The per-call timeout elapsed before a reply arrived.
     ///
@@ -78,7 +83,7 @@ pub enum ClusterTokioClientError {
 /// Variant mapping:
 /// - `Timeout`        -> `RpcTimeout { call }`
 /// - `NodeDown`       -> `NodeDown { call }`
-/// - `Adapter(e)`     -> `Adapter(Box::new(e))` (type-erased)
+/// - `Adapter(e)`     -> `Adapter { call, source: Box::new(e) }`
 /// - `Cluster(e)`     -> `Cluster(SessionError::Cluster(e))`
 /// - `BadReply { r }` -> `Cluster(SessionError::BadReply { reason: r })`
 /// - `BadRpc(term)`   -> `Cluster(SessionError::BadRpc(term))`
@@ -89,7 +94,10 @@ where
     match err {
         SessionError::Timeout => ClusterTokioClientError::RpcTimeout { call },
         SessionError::NodeDown { reason } => ClusterTokioClientError::NodeDown { call, reason },
-        SessionError::Adapter(e) => ClusterTokioClientError::Adapter(Box::new(e)),
+        SessionError::Adapter(e) => ClusterTokioClientError::Adapter {
+            call,
+            source: Box::new(e),
+        },
         SessionError::Cluster(e) => ClusterTokioClientError::Cluster(SessionError::Cluster(e)),
         SessionError::BadReply { reason } => {
             ClusterTokioClientError::Cluster(SessionError::BadReply { reason })
