@@ -125,3 +125,8 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // Re-export `Status` so callers can match on `NodeDown { status, .. }`
 // without adding `erly-rpc` as a direct dep.
 pub use erly_rpc::Status;
+
+// Re-export Term and the rpc identity types that appear in public error
+// variants so callers can name them without adding direct deps.
+pub use erly_etf::Term;
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};

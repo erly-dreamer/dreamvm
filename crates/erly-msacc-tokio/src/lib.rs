@@ -121,6 +121,11 @@ pub use erly_erldist_tokio::ConnectOptions;
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
+// Re-export Term and the rpc identity types that appear in public error
+// variants so callers can name them without adding direct deps.
+pub use erly_etf::Term;
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
 /// Production callers should not depend on this module: shape and

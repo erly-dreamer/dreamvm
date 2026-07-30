@@ -137,3 +137,9 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // blocking sibling's pattern.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
+
+// Re-export Term and the rpc identity types that appear in public error
+// variants so callers can name them without adding direct deps.
+// TermDescription is already re-exported via erly-cover-blocking above.
+pub use erly_etf::Term;
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};

@@ -121,6 +121,11 @@ pub use erly_symbols::{Atom, Pid};
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
+// Re-export Term and the rpc identity types that appear in public error
+// variants so callers can name them without adding direct deps.
+pub use erly_etf::Term;
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+
 /// Internal helpers, exposed for tests only.
 #[doc(hidden)]
 pub mod _internals {
