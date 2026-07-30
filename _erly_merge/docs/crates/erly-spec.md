@@ -35,10 +35,10 @@ through OTP's `erl_pp` is the discipline (see Test strategy).
 ## Scope
 
 A single crate exposing a `SpecDb` value, the per-form `Spec`,
-`TypeDecl`, `Callback`, and `OptionalCallback` types, an
-`export_types` set, and a pretty-printer that produces source-
-level Erlang. Identity types live in `erly-symbols`; this crate
-does not define a parallel `FunctionRef` or `TypeRef`.
+`TypeDecl`, and `Callback` types, an `export_types` set, and a
+pretty-printer that produces source-level Erlang. Identity types
+live in `erly-symbols`; this crate does not define a parallel
+`FunctionRef` or `TypeRef`.
 
 ### Identity-types prerequisite
 

@@ -3,7 +3,7 @@
 - **Tier:** 2 (depends only on `erly-symbols`)
 - **Phase:** 10 (analysis tier; the keystone)
 - **Status:** ready (v0.1)
-- **Depends on:** `erly-symbols` (tier 1: `Atom`, `Mfa`, `ModuleRef`,
+- **Depends on:** `erly-symbols` (tier 1: `Atom`, `ModuleRef`,
   `TypeRef`).
 
 ## What this crate is
@@ -33,8 +33,8 @@ A **self-contained BDD manager**:
   No global state; no thread-locals (the expand-limit guard and the
   opaque-body table live on the ctx).
 - Identity from `erly-symbols` (ADR 0004): atoms are
-  `erly_symbols::Atom`; function / type identity uses `Mfa` / `TypeRef`
-  / `ModuleRef`. No identity types defined here.
+  `erly_symbols::Atom`; type identity uses `TypeRef` / `ModuleRef`.
+  No identity types defined here.
 - Operations are free functions over the ctx; cross-call memoization is
   the ctx's computed-table, not salsa.
 
@@ -257,8 +257,8 @@ not allocate or copy argument handles.
 - **Spec parsing.** Lifting `-spec` / Elixir `@spec` / Gleam signatures
   into lattice types belongs to the IR-lift layer, which calls these
   constructors. The lattice does not parse source.
-- **Identity types.** `Atom` / `Mfa` / `TypeRef` live in `erly-symbols`
-  (ADR 0004).
+- **Identity types.** `Atom` / `ModuleRef` / `TypeRef` live in
+  `erly-symbols` (ADR 0004).
 
 ### Deferred (with engineering reason)
 
