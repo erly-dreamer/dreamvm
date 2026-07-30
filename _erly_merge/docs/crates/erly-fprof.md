@@ -112,6 +112,11 @@ impl<'a> Iterator for EventStream<'a> {
 // Re-exported from erly-trace-events for caller ergonomics.
 pub use erly_trace_events::StreamItem;
 
+// Re-exported from erly-symbols so callers pattern-matching on
+// `FprofEvent` / `FprofMfaArgs` can name the identity types
+// without a direct dep on that crate.
+pub use erly_symbols::{Atom, Mfa, Pid};
+
 /// A parsed fprof profile.
 #[derive(Debug, Clone)]
 pub struct FprofProfile {

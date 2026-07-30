@@ -105,6 +105,11 @@ pub use stream::EventStream;
 // not need a direct dep on that crate.
 pub use erly_trace_events::{ExceptionClass, StreamItem, Timestamp};
 
+// Re-export the identity types carried by public event fields so
+// callers pattern-matching on FprofEvent / FprofMfaArgs can name
+// them without a direct dep on erly-symbols.
+pub use erly_symbols::{Atom, Mfa, Pid};
+
 /// Test whether `bytes` look like an OTP fprof binary trace file.
 ///
 /// Returns `true` when the bytes are structurally consistent with a trace

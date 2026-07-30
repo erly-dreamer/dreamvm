@@ -101,11 +101,16 @@ pub use procs::FprofProcs;
 
 // Re-export erly-fprof public types so callers get the full typed
 // output without needing a direct dep on erly-fprof.
-pub use erly_fprof::{FprofError, FprofEvent, FprofMfaArgs, FprofProfile, GcKind};
+pub use erly_fprof::{FprofError, FprofEvent, FprofMfaArgs, FprofProfile, GcKind, Mfa};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
+
+// Re-export identity types that appear in public variant fields and
+// method return types (`probe` -> `Atom`) so callers can name them
+// without adding a direct dep on erly-symbols.
+pub use erly_symbols::{Atom, Pid};
 
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///

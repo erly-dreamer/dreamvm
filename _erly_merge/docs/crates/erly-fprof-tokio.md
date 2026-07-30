@@ -85,7 +85,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
     pub fn peer(&self) -> &PeerInfo;
-    pub async fn close(self);
+    pub async fn close(self) -> ShutdownResult;
 
     // ----- server lifecycle ------------------------------------------
 
@@ -171,8 +171,10 @@ unexpectedly while the call was in flight. Not present on the blocking sibling.
 Re-exports: `FprofError`, `FprofEvent`, `Mfa`, `FprofMfaArgs`,
 `FprofProfile`, `GcKind` (from `erly-fprof`); `AsyncAdapter`, `DFlags`,
 `HandshakeIdentity`, `HandshakeRole`, `PeerInfo` (from `erly-erldist`);
-`ConnectOptions` (from `erly-erldist-tokio`); `FprofProcs`,
-`FprofServerIdentity`, `FprofStartOutcome` (from `erly-fprof-blocking`).
+`ConnectOptions` (from `erly-erldist-tokio`); `Atom`, `Pid` (from
+`erly-symbols`); `ClosedReason`, `ShutdownResult` (from
+`erly-rpc-tokio`); `FprofProcs`, `FprofServerIdentity`,
+`FprofStartOutcome` (from `erly-fprof-blocking`).
 
 Connect-time gleader bootstrap runs as a single async RPC against the raw
 adapter before `AsyncClient::spawn`; the drive loop polls `rpc.poll(pending_id)`

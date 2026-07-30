@@ -339,7 +339,7 @@ completeness asymmetry with the `erly-eprof-blocking` sibling's
 - Re-exports: `FprofError`, `FprofEvent`, `Mfa`, `FprofMfaArgs`,
   `FprofProfile`, `GcKind` (from `erly-fprof`); `Adapter`, `DFlags`,
   `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`, `ConnectOptions`;
-  `FprofProcs`, `FprofStartOutcome`.
+  `Atom`, `Pid` (from `erly-symbols`); `FprofProcs`, `FprofStartOutcome`.
 - Four test files: `wire_encoding`, `lifecycle`, `reply_unwrapping`
   (all run without `#[ignore]`); `realotp` (`OtpFixture` self-skip
   when `epmd`/`erl` are absent; the `fprof:profile/1` io:format hang
