@@ -244,11 +244,6 @@ pub struct SupervisorHost {
     dynamic_spec: Option<(erly_supervisor_host_core::ChildSpec, StartFn)>,
 }
 
-/// How long [`SupervisorHost::drive_pending`] waits per `recv` slice while
-/// awaiting a DOWN with no bounded deadline (brutal_kill / infinity, or after
-/// escalation).
-const DRIVE_SLICE: Duration = Duration::from_millis(50);
-
 impl SupervisorHost {
     /// Create a new `SupervisorHost` hosted by `node`. Allocates a local pid
     /// with a trap-exit mailbox via [`Node::substrate`].
@@ -631,7 +626,12 @@ impl SupervisorHost {
                             }
                             recv_with_timeout(self.mailbox(), deadline - elapsed).await
                         }
-                        _ => recv_with_timeout(self.mailbox(), DRIVE_SLICE).await,
+                        // BrutalKill, Infinity, and post-escalation children
+                        // have no shutdown deadline: the awaited MonitorDown
+                        // (or the supervisor's own death) is the only event
+                        // that advances the sequence, so await the mailbox
+                        // directly instead of re-arming a periodic timer.
+                        _ => recv_next(self.mailbox()).await,
                     };
                     match recv_outcome {
                         RecvOutcome::Event(boxed) => match *boxed {
@@ -753,6 +753,24 @@ async fn recv_with_timeout(mb: &mut AsyncMailbox, dur: Duration) -> RecvOutcome 
         Ok(Ok(event)) => RecvOutcome::Event(Box::new(event)),
         Ok(Err(_closed)) => RecvOutcome::Closed,
         Err(_elapsed) => RecvOutcome::Timeout,
+    }
+}
+
+/// `AsyncMailbox::recv` with no deadline. Used when a termination has no
+/// shutdown timeout to enforce (BrutalKill, Infinity, or an escalated child):
+/// the awaited MonitorDown or the supervisor's own death is the only event
+/// that can advance the sequence, so a bounded poll would only re-arm a timer
+/// with nothing to re-check on each wake.
+///
+/// Matches OTP, whose `shutdown/1` waits on a bare `receive {'DOWN', ...}` with
+/// no `after` clause for `brutal_kill` (`supervisor.erl:1609-1626`) and for the
+/// post-escalation wait that follows `exit(Pid, kill)` (`:1644-1656`); the
+/// timed clause's `after Time` is the only bounded wait, and `infinity` never
+/// fires it.
+async fn recv_next(mb: &mut AsyncMailbox) -> RecvOutcome {
+    match mb.recv().await {
+        Ok(event) => RecvOutcome::Event(Box::new(event)),
+        Err(_closed) => RecvOutcome::Closed,
     }
 }
 
