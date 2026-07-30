@@ -106,7 +106,9 @@ What this crate adds:
 - `FileClientError` with the full variant set.
 - Re-exports of the sans-io sibling's public surface (`FileInfo`,
   `FileType`, `Access`, `FileTime`, `FileTimeFormat`, `PosixError`,
-  `FileError`) so live-client callers do not need a second dep.
+  `FileError`, `TermDescription`) so live-client callers do not need a
+  second dep to name the `TermDescription` carried by `FileError`
+  variants they pattern-match.
 
 **Default cap rationale.** `read_file` applies 16 MiB by default because
 deployment agents, configuration readers, and forensic tools typically

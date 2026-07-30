@@ -88,7 +88,7 @@ mod error;
 pub use client::{DEFAULT_MAX_BYTES, FileClient};
 pub use erly_file::{
     Access, FileDateTime, FileError, FileInfo, FileInfoOptions, FileTime, FileTimeFormat, FileType,
-    PosixError, WriteFileOption,
+    PosixError, TermDescription, WriteFileOption,
 };
 pub use error::FileClientError;
 
