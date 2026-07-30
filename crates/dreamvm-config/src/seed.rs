@@ -128,10 +128,7 @@ pub fn collect_env_tuples_from_app(app: &App) -> Vec<EnvTuple> {
         .map(|(key, val)| {
             (
                 app_name.clone(),
-                erly_etf::Term::Atom(
-                    erly_symbols::Atom::from_utf8(key.as_str().as_bytes())
-                        .expect("app env key must be a valid atom"),
-                ),
+                erly_etf::Term::Atom(key.clone()),
                 val.clone(),
             )
         })
@@ -151,10 +148,7 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
     for (app, env) in config.merged_env() {
         let app_name = app.as_str().to_owned();
         for (key, val) in env {
-            let key_atom = erly_etf::Term::Atom(
-                erly_symbols::Atom::from_utf8(key.as_str().as_bytes())
-                    .expect("sys.config key must be a valid atom"),
-            );
+            let key_atom = erly_etf::Term::Atom(key);
             out.push((app_name.clone(), key_atom, val));
         }
     }
@@ -471,6 +465,34 @@ mod tests {
             EtsRegistry::new(dreamvm_term::VmIdentityDomain::new()),
             AtomTable::default(),
         )
+    }
+
+    #[test]
+    fn app_env_collection_preserves_maximum_length_unicode_atom() {
+        let key = "\u{3b1}".repeat(255);
+        let source = format!("{{application, demo, [{{env, [{{'{key}', ok}}]}}]}}.");
+        let app = erly_app_resource::from_source_bytes(source.as_bytes()).unwrap();
+
+        let tuples = collect_env_tuples_from_app(&app);
+
+        assert!(matches!(
+            &tuples[0].1,
+            erly_etf::Term::Atom(atom) if atom.as_str() == key
+        ));
+    }
+
+    #[test]
+    fn sys_config_collection_preserves_maximum_length_unicode_atom() {
+        let key = "\u{3b1}".repeat(255);
+        let source = format!("[{{kernel, [{{'{key}', ok}}]}}].");
+        let config = parse_sys_config(source.as_bytes()).unwrap();
+
+        let tuples = collect_env_tuples_from_sys_config(&config);
+
+        assert!(matches!(
+            &tuples[0].1,
+            erly_etf::Term::Atom(atom) if atom.as_str() == key
+        ));
     }
 
     /// Look up an env value directly from ac_tab for test assertions.
