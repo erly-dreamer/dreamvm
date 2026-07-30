@@ -47,6 +47,9 @@ no temporary element vector.
 `info/0` walks term structure with a bounded inline worklist. Immediate and
 shallow keys and values require no traversal allocation; deep or wide terms
 spill to heap storage while preserving iterative, stack-safe accounting.
+It clones detached roots into a small inline snapshot under the table read
+lock, then releases the lock before walking those roots. Writers are blocked
+only for the shallow snapshot, not for term-depth-dependent accounting.
 
 `get/0` and `info/0` report one raw reduction for each entry they inspect. The
 interpreter applies the active scheduling multiplier. Point operations report

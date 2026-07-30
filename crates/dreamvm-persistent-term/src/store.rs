@@ -197,6 +197,7 @@ pub(crate) enum PutNewOutcome {
 /// beyond `detach` / `into_term` / `Deref` / `PartialEq<Term>`, so it is a plain
 /// alias rather than a wrapper.
 type OffHeap = OffHeapTerm;
+type InfoSnapshot = SmallVec<[(OffHeap, OffHeap); 8]>;
 
 /// Per-VM persistent-term store.
 ///
@@ -317,10 +318,24 @@ impl PersistentTermTable {
     /// larger values) rather than identical to OTP. The returned shape
     /// (`#{count => N, memory => Bytes}`) matches OTP.
     pub fn info(&self) -> (usize, usize) {
-        let guard = self.read();
-        let count = guard.len();
+        let snapshot = self.info_snapshot();
+        Self::measure_info_snapshot(&snapshot)
+    }
+
+    /// Clone detached roots under the table lock so the structural walk can run
+    /// after releasing it. The inline capacity keeps ordinary small tables from
+    /// allocating their snapshot vector.
+    fn info_snapshot(&self) -> InfoSnapshot {
+        self.read()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    fn measure_info_snapshot(snapshot: &[(OffHeap, OffHeap)]) -> (usize, usize) {
+        let count = snapshot.len();
         let word_bytes = std::mem::size_of::<usize>();
-        let memory: usize = guard
+        let memory: usize = snapshot
             .iter()
             .map(|(k, v)| ENTRY_OVERHEAD_WORDS + term_heap_words(k) + term_heap_words(v))
             .sum::<usize>()
@@ -343,5 +358,33 @@ impl PersistentTermTable {
 impl Default for PersistentTermTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_snapshot_releases_the_lock_and_retains_detached_roots() {
+        let table = PersistentTermTable::new();
+        table.put(Term::int(1), Term::tuple2(Term::int(2), Term::int(3)));
+
+        let snapshot = table.info_snapshot();
+        let expected = PersistentTermTable::measure_info_snapshot(&snapshot);
+
+        let write_guard = table
+            .inner
+            .try_write()
+            .expect("info snapshot must release the table read lock");
+        drop(write_guard);
+        table.erase_all();
+
+        assert_eq!(expected.0, 1);
+        assert_eq!(
+            PersistentTermTable::measure_info_snapshot(&snapshot),
+            expected,
+            "detached roots must outlive later table mutation"
+        );
     }
 }
