@@ -131,6 +131,8 @@ reports `ok` after processing the list rather than returning per-path
 outcomes. `clear_cache` has the same typed `()` success.
 `ensure_modules_loaded` consumes `impl IntoIterator<Item = Atom>` so bulk
 module names move directly into the request envelope.
+`load_binary` accepts `impl Into<Vec<u8>>`; passing an owned vector moves
+the BEAM allocation into the request without copying it.
 
 `clash()` writes through the remote RPC worker's group leader. A standalone
 Mode-A client has no live local process serving distributed I/O requests, so

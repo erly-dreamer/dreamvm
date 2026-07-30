@@ -524,7 +524,7 @@ fn load_abs2_module_reply_returns_loaded() {
 fn load_binary_module_reply_returns_loaded() {
     let mut live = build_live(vec![module_reply("oracle_lb")]);
     let result = live
-        .load_binary(&atom("oracle_lb"), "oracle_lb.beam", &[1, 2, 3])
+        .load_binary(&atom("oracle_lb"), "oracle_lb.beam", vec![1, 2, 3])
         .expect("load_binary");
     assert_eq!(result, LoadOutcome::Loaded(atom("oracle_lb")));
 }

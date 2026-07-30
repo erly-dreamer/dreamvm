@@ -586,15 +586,19 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     ///
     /// **Destructive.** Loads object code for `module` directly from
     /// `binary`. Works even when the peer's code server is in `embedded`
-    /// mode. `filename` is a record-keeping label only.
+    /// mode. `filename` is a record-keeping label only. Passing an owned
+    /// `Vec<u8>` moves its allocation directly into the request.
     ///
     /// Reference: `lib/kernel/src/code.erl:667-668`.
-    pub async fn load_binary(
+    pub async fn load_binary<B>(
         &self,
         module: &Atom,
         filename: &str,
-        binary: &[u8],
-    ) -> Result<LoadOutcome, CodeTokioClientError> {
+        binary: B,
+    ) -> Result<LoadOutcome, CodeTokioClientError>
+    where
+        B: Into<Vec<u8>>,
+    {
         let reply = self
             .0
             .run_rpc(encode_load_binary_call(module, filename, binary))

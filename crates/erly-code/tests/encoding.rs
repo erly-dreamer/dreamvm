@@ -556,13 +556,23 @@ fn load_abs2_module_function_and_args() {
 fn load_binary_module_function_and_args() {
     let m = make_atom("oracle_lb");
     let bytes = vec![1u8, 2, 3, 4];
-    let env = encode_load_binary_call(&m, "oracle_lb.beam", &bytes);
+    let allocation = bytes.as_ptr();
+    let env = encode_load_binary_call(&m, "oracle_lb.beam", bytes);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "load_binary");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 3, "load_binary/3 takes 3 args");
     assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "oracle_lb"));
-    assert_eq!(elems[2], Term::Binary(bytes));
+    let binary = match &elems[2] {
+        Term::Binary(binary) => binary,
+        other => panic!("expected binary, got {other:?}"),
+    };
+    assert_eq!(binary, &[1, 2, 3, 4]);
+    assert_eq!(
+        binary.as_ptr(),
+        allocation,
+        "owned binary allocation must move into the envelope"
+    );
     assert_eq!(env.label, "code:load_binary");
 }
 

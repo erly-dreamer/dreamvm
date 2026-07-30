@@ -411,8 +411,9 @@ pub struct DeleteResult {
 
 /// Object code returned by `code:get_object_code/1`.
 ///
-/// The binary can be passed directly to `code:load_binary/3` on another
-/// node. `filename` is the source filename recorded by the code server.
+/// Move `binary` directly into `code:load_binary/3` on another node without
+/// copying the BEAM bytes. `filename` is the source filename recorded by the
+/// code server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectCode {
     /// Module named by the returned BEAM file.

@@ -170,9 +170,10 @@ round trip through an `Adapter`, and feeds replies to these decoders.
   the filename's basename).
 - `encode_load_abs2_call(file: &str, module: &Atom) -> RpcEnvelope` --
   the `code:load_abs(Filename, Module)` form (2-arity; explicit module).
-- `encode_load_binary_call(module: &Atom, filename: &str, binary: &[u8]) -> RpcEnvelope`
-  -- the `code:load_binary(Module, Filename, Binary)` form. `binary` is
-  encoded as `Term::Binary`.
+- `encode_load_binary_call(module: &Atom, filename: &str,
+  binary: impl Into<Vec<u8>>) -> RpcEnvelope` -- the
+  `code:load_binary(Module, Filename, Binary)` form. An owned vector moves
+  directly into `Term::Binary` without copying its bytes.
 - `encode_ensure_loaded_call(module: &Atom) -> RpcEnvelope` -- the
   `code:ensure_loaded(Module)` form.
 - `encode_ensure_modules_loaded_call(modules: impl IntoIterator<Item = Atom>)

@@ -291,7 +291,7 @@ async fn load_binary_module_returns_loaded() {
     use erly_code_tokio::LoadOutcome;
     let live = build_live(vec![module_reply("oracle_lb")]);
     let result = live
-        .load_binary(&Atom::known("oracle_lb"), "oracle_lb.beam", &[1, 2, 3])
+        .load_binary(&Atom::known("oracle_lb"), "oracle_lb.beam", vec![1, 2, 3])
         .await
         .expect("load_binary");
     assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_lb")));

@@ -594,8 +594,15 @@ pub fn encode_load_abs2_call(file: &str, module: &Atom) -> RpcEnvelope {
 /// This is the load path that works even when the peer's code server is in
 /// `embedded` mode.
 ///
+/// Passing an owned [`Vec<u8>`] moves its allocation directly into the ETF
+/// binary. Other byte containers may use their `Into<Vec<u8>>` conversion.
+///
 /// Reference: `lib/kernel/src/code.erl:667-668` (`load_binary/3`).
-pub fn encode_load_binary_call(module: &Atom, filename: &str, binary: &[u8]) -> RpcEnvelope {
+pub fn encode_load_binary_call(
+    module: &Atom,
+    filename: &str,
+    binary: impl Into<Vec<u8>>,
+) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("load_binary"),
@@ -603,7 +610,7 @@ pub fn encode_load_binary_call(module: &Atom, filename: &str, binary: &[u8]) -> 
             elements: vec![
                 Term::Atom(module.clone()),
                 str_to_charlist(filename),
-                Term::Binary(binary.to_vec()),
+                Term::Binary(binary.into()),
             ],
             tail: Box::new(Term::Nil),
         },
