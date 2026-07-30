@@ -40,6 +40,10 @@ The `ok`, `true`, and `false` results from point writes and erases use
 process-wide cached immediate atoms. Repeated operations therefore do not
 re-enter the atom registry or update an `erly_symbols::Atom` reference count.
 
+`get/0` constructs each returned `{Key, Value}` pair directly in inline tuple
+storage. Its per-entry allocations are the tuple box and result-list cons, with
+no temporary element vector.
+
 `get/0` and `info/0` report one raw reduction for each entry they inspect. The
 interpreter applies the active scheduling multiplier. Point operations report
 no extra work beyond ordinary BIF dispatch.
@@ -78,6 +82,8 @@ isolation and the existing observable behavior.
 
 - `tests/oracle.rs` covers all seven BIFs, error classes, empty-context
   fallbacks, per-table isolation, and operation-reported reductions.
+- `tests/get_all_allocations.rs` pins `get/0` to its snapshot vector, tuple box,
+  and result-list cons allocations.
 - `tests/oracles/persistent_term_oracle.toml` carries the pinned-OTP value and
   exception oracle. Run `cargo xtask gen-persistent-term-oracle` after an OTP
   bump and review the diff.

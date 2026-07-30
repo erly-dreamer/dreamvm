@@ -18,6 +18,7 @@ inventory = { workspace = true }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 erly-symbols = { workspace = true }
 serde = { workspace = true }
+stats_alloc = "0.1"
 toml = { workspace = true }
 
 [lints]

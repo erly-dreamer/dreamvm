@@ -53,7 +53,7 @@ pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<(Term,
     let pairs = table.all_pairs();
     let reductions = pairs.len().min(u32::MAX as usize) as u32;
     for (k, v) in pairs {
-        let pair = Term::tuple(vec![k, v]);
+        let pair = Term::tuple2(k, v);
         result = Term::cons(pair, result);
     }
     Ok((result, reductions))
