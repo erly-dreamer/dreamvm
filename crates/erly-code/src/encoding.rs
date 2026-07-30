@@ -889,7 +889,8 @@ fn string_list(items: &[String]) -> Term {
 /// `str_to_charlist` helper; `code`'s path and filename arguments are
 /// `file:filename()` over dist, the same charlist-only wire shape.
 fn str_to_charlist(s: &str) -> Term {
-    let elements: Vec<Term> = s.chars().map(|c| Term::Integer(c as i32)).collect();
+    let mut elements = Vec::with_capacity(s.len());
+    elements.extend(s.chars().map(|c| Term::Integer(c as i32)));
     if elements.is_empty() {
         Term::Nil
     } else {

@@ -312,7 +312,8 @@ fn nonnegative_integer(value: u64) -> Term {
 /// Each Unicode scalar is encoded as `Term::Integer(codepoint as i32)`.
 /// Empty strings produce `Term::Nil`.
 pub(crate) fn str_to_charlist(s: &str) -> Term {
-    let elements: Vec<Term> = s.chars().map(|c| Term::Integer(c as i32)).collect();
+    let mut elements = Vec::with_capacity(s.len());
+    elements.extend(s.chars().map(|c| Term::Integer(c as i32)));
     if elements.is_empty() {
         Term::Nil
     } else {

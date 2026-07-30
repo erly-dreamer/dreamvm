@@ -390,7 +390,9 @@ allocation-proportional to the content (binary bytes, charlist-to-string
 filename decoding, 14-field tuple). Reply tuple tags decode to a private
 enum without allocating an intermediate string. The decoder moves a
 `no_translation` filename binary from its owned error reply. No
-unnecessary clones.
+unnecessary clones. Path encoders reserve the UTF-8 byte length as an
+upper bound for charlist elements, avoiding vector growth for ASCII
+paths.
 
 **Benchmarks.** Deferred per ADR 0015 (cold path; no caller has
 surfaced a workload where the codec is the bottleneck).
