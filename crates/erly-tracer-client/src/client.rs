@@ -37,6 +37,27 @@ impl<R: Read> TracerClient<R> {
         }
     }
 
+    /// Borrow the underlying reader.
+    ///
+    /// This is useful for inspecting reader-specific configuration such as
+    /// a TCP stream's current read timeout.
+    pub fn get_ref(&self) -> &R {
+        &self.reader
+    }
+
+    /// Mutably borrow the underlying reader.
+    ///
+    /// This is useful for updating reader-specific configuration such as a
+    /// TCP stream's read timeout between event pulls.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.reader
+    }
+
+    /// Consume the client and return the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
     /// Pull the next event from the stream, blocking on the reader as needed.
     ///
     /// Returns `Ok(None)` on clean EOF at a frame boundary.  Returns

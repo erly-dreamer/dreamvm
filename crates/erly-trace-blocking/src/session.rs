@@ -10,7 +10,7 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
 use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use erly_symbols::{Atom, NodeName};
-use erly_tracer_client::{TraceEvent, TracerClient};
+use erly_tracer_client::{TraceEvent, TracerClient, TracerError};
 
 use erly_erldist_blocking::Adapter;
 
@@ -352,8 +352,10 @@ pub struct TraceSession<'a, A: Adapter = DistConnection> {
 }
 
 impl<'a, A: Adapter> TraceSession<'a, A> {
-    /// Pull the next typed event, blocking up to the recipe's
-    /// configured `read_timeout`.
+    /// Pull the next typed event.
+    ///
+    /// Each blocking read is bounded by the shorter of the recipe's
+    /// configured `read_timeout` and remaining `max_duration`.
     ///
     /// Returns `Ok(None)` on clean stop (limit reached, time up, or
     /// remote tracer closed); `Err(_)` on framing, transport, or RPC
@@ -369,6 +371,13 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
             return Ok(None);
         }
 
+        let read_timeout = self.limits.effective_read_timeout();
+        if read_timeout.is_some_and(|timeout| timeout.is_zero()) {
+            self.stopped = true;
+            self.stop_reason = StopReason::MaxDuration;
+            return Ok(None);
+        }
+
         let tracer = match self.tracer.as_mut() {
             Some(t) => t,
             None => {
@@ -377,6 +386,12 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
                 return Ok(None);
             }
         };
+
+        if let Err(error) = configure_tracer_read_timeout(tracer, read_timeout) {
+            self.stopped = true;
+            self.stop_reason = StopReason::Error;
+            return Err(TraceClientError::TraceStream(TracerError::Io(error)));
+        }
 
         match tracer.next_event() {
             Ok(Some(event)) => {
@@ -401,6 +416,11 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
                 Ok(None)
             }
             Err(e) => {
+                if let LimitDecision::StopMaxDuration = self.limits.check_duration() {
+                    self.stopped = true;
+                    self.stop_reason = StopReason::MaxDuration;
+                    return Ok(None);
+                }
                 self.stopped = true;
                 self.stop_reason = StopReason::Error;
                 Err(TraceClientError::TraceStream(e))
@@ -772,6 +792,13 @@ fn configure_read_timeout(
     stream.set_read_timeout(read_timeout)
 }
 
+fn configure_tracer_read_timeout(
+    tracer: &mut TracerClient<TraceStream>,
+    read_timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    configure_read_timeout(tracer.get_mut().get_mut(), read_timeout)
+}
+
 fn node_atom(node_name: &NodeName) -> Result<Atom, TraceClientError> {
     Atom::from_utf8(node_name.as_str().as_bytes())
         .map_err(|_| TraceClientError::InvalidRecipe("peer node name does not fit in an OTP atom"))
@@ -818,6 +845,47 @@ mod tests {
             stream.get_ref().read_timeout().expect("read timeout"),
             read_timeout
         );
+    }
+
+    #[test]
+    fn quiet_stream_stops_at_remaining_max_duration() {
+        use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("listener address");
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept tracer client");
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(2));
+        });
+        let stream = TcpStream::connect(addr).expect("connect tracer stream");
+        let tracer = TracerClient::new(BufReader::new(stream));
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(tracer),
+            limits: LimitTracker::new(crate::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_millis(50)),
+                read_timeout: None,
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        let started = std::time::Instant::now();
+        let event = session.next_event().expect("duration stop is clean");
+
+        assert!(event.is_none());
+        assert_eq!(session.stop_reason, StopReason::MaxDuration);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "remaining max_duration must tighten an otherwise unbounded read"
+        );
+        release.send(()).expect("release server");
+        server.join().expect("server thread");
     }
 
     // --- is_badrpc detection across all parsers ---

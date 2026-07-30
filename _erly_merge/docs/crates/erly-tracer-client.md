@@ -77,6 +77,15 @@ impl<R: Read> TracerClient<R> {
     /// Construct a reader over the given source.
     pub fn new(reader: R) -> Self;
 
+    /// Borrow the underlying reader.
+    pub fn get_ref(&self) -> &R;
+
+    /// Mutably borrow the underlying reader.
+    pub fn get_mut(&mut self) -> &mut R;
+
+    /// Consume the client and return the underlying reader.
+    pub fn into_inner(self) -> R;
+
     /// Pull the next event from the stream, blocking on the
     /// reader as needed. Returns `Ok(None)` on clean EOF;
     /// `Err(_)` on framing / decode / I/O error.
@@ -211,8 +220,8 @@ pub enum TracerError {
 
 ## Definition of done for v0.1
 
-- `TracerClient<R: Read>` struct with `new`, `next_event`,
-  and `Iterator` impl.
+- `TracerClient<R: Read>` struct with `new`, reader accessors,
+  `next_event`, and `Iterator` impl.
 - `connect(addr) -> Result<TracerClient<TcpStream>, TracerError>`.
 - `TracerError` with `Io`, `Trace`, `UnknownFrameOp`, `OversizedFrame` variants.
 - Re-exports of `TraceEvent`, `TraceEventKind`, and key

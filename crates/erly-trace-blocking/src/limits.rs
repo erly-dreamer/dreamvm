@@ -86,6 +86,25 @@ impl LimitTracker {
         }
         LimitDecision::Continue
     }
+
+    /// Return the remaining wall-clock budget, or `None` when unbounded.
+    fn remaining_duration(&self) -> Option<Duration> {
+        let cap = self.limits.max_duration?;
+        Some(cap.saturating_sub(self.started_at.elapsed()))
+    }
+
+    /// Return the timeout for the next blocking read.
+    ///
+    /// The configured per-read timeout is tightened to the remaining
+    /// wall-clock budget so a quiet stream cannot overrun `max_duration`.
+    pub fn effective_read_timeout(&self) -> Option<Duration> {
+        match (self.limits.read_timeout, self.remaining_duration()) {
+            (Some(read), Some(remaining)) => Some(read.min(remaining)),
+            (Some(read), None) => Some(read),
+            (None, Some(remaining)) => Some(remaining),
+            (None, None) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -120,6 +139,45 @@ mod tests {
     }
 
     #[test]
+    fn effective_read_timeout_tightens_to_remaining_budget() {
+        let tracker = LimitTracker {
+            limits: Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_secs(10)),
+                read_timeout: Some(Duration::from_secs(5)),
+            },
+            started_at: Instant::now() - Duration::from_secs(6),
+            events_seen: 0,
+        };
+
+        let timeout = tracker.effective_read_timeout().unwrap();
+        assert!(timeout <= Duration::from_secs(4));
+        assert!(timeout > Duration::from_secs(3));
+    }
+
+    #[test]
+    fn effective_read_timeout_uses_each_independent_limit() {
+        let read_only = LimitTracker::new(Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: Some(Duration::from_secs(2)),
+        });
+        assert_eq!(
+            read_only.effective_read_timeout(),
+            Some(Duration::from_secs(2))
+        );
+
+        let duration_only = LimitTracker::new(Limits {
+            max_events: None,
+            max_duration: Some(Duration::from_secs(2)),
+            read_timeout: None,
+        });
+        let timeout = duration_only.effective_read_timeout().unwrap();
+        assert!(timeout <= Duration::from_secs(2));
+        assert!(timeout > Duration::from_secs(1));
+    }
+
+    #[test]
     fn unbounded_session_never_stops_on_duration() {
         let tracker = LimitTracker::new(Limits {
             max_events: None,
@@ -127,6 +185,7 @@ mod tests {
             read_timeout: None,
         });
         assert_eq!(tracker.check_duration(), LimitDecision::Continue);
+        assert_eq!(tracker.effective_read_timeout(), None);
     }
 
     #[test]

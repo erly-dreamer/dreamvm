@@ -47,6 +47,9 @@
 //!   ready-to-iterate client.
 //! - [`TracerClientBuilder`] - configure connect and per-read timeouts before
 //!   opening the TCP connection.
+//! - [`TracerClient::get_ref`], [`TracerClient::get_mut`], and
+//!   [`TracerClient::into_inner`] - inspect, reconfigure, or recover the
+//!   underlying reader.
 //! - [`TracerClient::next_event`] - blocking pull of the next decoded event;
 //!   the [`Iterator`] impl drives the same loop.
 //! - The event and payload types ([`TraceEvent`], [`TraceEventKind`], [`Mfa`],

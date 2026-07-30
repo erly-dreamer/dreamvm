@@ -130,7 +130,10 @@ the same outcome fields as the blocking sibling. `events_seen` counts
 events returned by `next_event`, while `duration` measures wall-clock
 time from session creation through cleanup. The session and persistent
 reader use same-origin `LimitTracker` instances so queued read-ahead
-does not inflate the delivered-event count.
+does not inflate the delivered-event count. Before each blocking read,
+the worker tightens the socket timeout to the shorter of the configured
+`read_timeout` and remaining `max_duration`; a duration-only limit
+therefore also bounds a quiet stream.
 
 ### Cancellation safety
 
@@ -227,8 +230,8 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
 - Mock-adapter unit tests: control-plane reply shapes (tracer-setup
   RPCs), `BadRpc` detection, `RemoteRefused`, `UnexpectedReply`,
   and `NodeDown` paths, plus persistent-reader streaming, limit
-  enforcement, summary metrics, and configured socket read-timeout
-  coverage.
+  enforcement, summary metrics, configured socket read timeouts,
+  and remaining-duration tightening.
 - No oracle file per ADR 0016 (adapter-crate oracle carve-out; wire-format
   oracle is `erly-trace-events` / `erly-etf`).
 - All five workspace gates green.
@@ -251,13 +254,14 @@ per event. Benchmarks are deferred per ADR 0015.
   `BadRpc`, `RemoteRefused`, `UnexpectedReply`, `NodeDown` paths,
   including strict validation of OTP's `matched` and `saved` setup
   result items.
-- **Limit-enforcement test** (`session.rs` inline): the
-  `max_duration` short-circuit fires in `check_duration` before any
-  tracer read, so it is testable without a live peer. An in-memory
-  `TracerClient` test drives several frames through the persistent
-  reader and verifies that `max_events` stops before the next frame is
-  consumed. The shared `LimitTracker` decision logic itself is
-  unit-tested in `erly-trace-blocking`.
+- **Limit-enforcement tests** (`session.rs` inline): an expired
+  `max_duration` short-circuits before any tracer read, while a silent
+  TCP stream verifies that the persistent worker tightens an
+  in-progress read to the remaining duration. An in-memory
+  `TracerClient` drives several frames through the reader and verifies
+  that `max_events` stops before the next frame is consumed. The shared
+  `LimitTracker` decision logic itself is unit-tested in
+  `erly-trace-blocking`.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out);
   inherits oracle from `erly-trace-events` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the tokio path; the TCP

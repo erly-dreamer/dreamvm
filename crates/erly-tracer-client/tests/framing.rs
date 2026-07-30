@@ -72,6 +72,17 @@ fn drop_frame(count: u32) -> Vec<u8> {
     frame
 }
 
+#[test]
+fn reader_accessors_expose_the_underlying_source() {
+    let mut client = TracerClient::new(Cursor::new(vec![1, 2]));
+
+    assert_eq!(client.get_ref().get_ref(), &[1, 2]);
+    client.get_mut().get_mut().push(3);
+
+    let reader = client.into_inner();
+    assert_eq!(reader.into_inner(), vec![1, 2, 3]);
+}
+
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../crates/erly-trace-events/tests/fixtures"

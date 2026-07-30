@@ -147,8 +147,9 @@ impl<A: Adapter> TraceClient<A> {
 pub struct TraceSession<'a, A: Adapter = DistConnection> { /* private; borrows TraceClient */ }
 
 impl<'a> TraceSession<'a> {
-    /// Pull the next typed event. Blocks on the trace stream
-    /// up to the recipe's `read_timeout` (defaulted in v0.1).
+    /// Pull the next typed event. Each trace-stream read is
+    /// bounded by the shorter of `read_timeout` and the
+    /// remaining `max_duration`.
     /// Returns `Ok(None)` on clean stop (limit reached, time
     /// up, or remote tracer closed); `Err(_)` on framing,
     /// transport, or RPC failure.
@@ -190,7 +191,8 @@ pub fn encode_receive_match_spec_call() -> RpcEnvelope;
 The same module also re-exports the session limit tracker:
 
 ```text
-pub struct LimitTracker { /* private */ }  // LimitTracker::new, record_event, check_duration
+pub struct LimitTracker { /* private */ }  // new, record_event, check_duration,
+                                           // effective_read_timeout
 pub enum LimitDecision { Continue, StopMaxEvents, StopMaxDuration }
 ```
 
@@ -349,11 +351,12 @@ pub struct Limits {
     pub max_events: Option<u64>,
     /// Wall-clock cap. `None` is unbounded.
     pub max_duration: Option<Duration>,
-    /// Read timeout per `next_event` call. Bounded so a
-    /// quiet node does not hang the iterator past
-    /// `max_duration`. `None` is allowed for advanced
-    /// callers; `Limits::validate()` rejects when both
-    /// `max_duration` and `read_timeout` are `Some` and
+    /// Maximum timeout per `next_event` read. Each read is
+    /// tightened to the remaining `max_duration`. `None`
+    /// leaves reads unbounded only when `max_duration` is
+    /// also `None`; otherwise the remaining duration
+    /// supplies the timeout. `Limits::validate()` rejects
+    /// when both limits are `Some` and
     /// `read_timeout > max_duration`
     /// (see *Behavioural guarantees*).
     pub read_timeout: Option<Duration>,
@@ -529,9 +532,10 @@ disambiguation).
    for advanced callers, but the rustdoc on `Limits`
    calls it out plainly. Construction enforces the
    invariant `read_timeout <= max_duration` when both are
-   set, returning `InvalidRecipe` otherwise -- a quiet
-   stream cannot block the iterator past the wall-clock
-   cap.
+   set, returning `InvalidRecipe` otherwise. Before every
+   read the socket timeout is tightened to the remaining
+   `max_duration`, including when `read_timeout` is `None`,
+   so a quiet stream stops at the wall-clock cap.
 5. **Iterator is fused.** After `Iterator::next` yields
    `None` or `Some(Err(_))`, subsequent `.next()` calls
    return `None` (matching `erly-tracer-client`).
@@ -755,9 +759,10 @@ them with a concrete engineering blocker.
     `PatternScope` variant, and each `ProcessSelector`
     variant).
   - Limits enforcement: `max_events` stops after exactly N;
-    `max_duration` stops within tolerance; `read_timeout`
-    yields `Ok(None)` (or `MaxDuration` when paired) on a
-    quiet stream; constructor rejects
+    `max_duration` stops within tolerance; a standalone
+    `read_timeout` surfaces a typed stream error, while a
+    timeout at the wall-clock cap stops with `MaxDuration`;
+    constructor rejects
     `read_timeout > max_duration`.
   - `Drop` path issues the cleanup RPC: assertion via a
     fake control-plane `Adapter` (the `erly-cluster`
@@ -872,14 +877,15 @@ opportunity, but per the trust model that is out of scope.
   mid-session, post-condition trace state cleared. Uses
   `OtpFixture::start(...) -> Option` returning `None` when
   the OTP toolchain is absent; no `#[ignore]`.
-- **Inline unit tests**: `src/session.rs` (20 tests,
-  `is_badrpc` detection and reply parsing --
+- **Inline unit tests**: `src/session.rs` covers
+  `is_badrpc` detection and reply parsing:
   `check_trace_pattern_reply_*`, `check_setup_reply_*`,
   `parse_listen_port_reply_*`, configured socket read
-  timeouts); `src/limits.rs` (3 tests, `Limits` enforcement
-  for max_events, max_duration, and unbounded sessions);
-  `src/error.rs` (2 tests,
-  `TraceClientError::Display` correctness).
+  timeouts, and remaining-duration tightening.
+  `src/limits.rs` covers `Limits` enforcement for
+  max_events, max_duration, effective read timeouts, and
+  unbounded sessions. `src/error.rs` covers
+  `TraceClientError::Display` correctness.
 - **No separate oracle file.** Per ADR 0016 (adapter-crate oracle
   carve-out): the wire-format and event-shape oracles are owned by
   `erly-trace-events` (which inherits `erly-etf`'s
@@ -936,20 +942,7 @@ not `Sync` (one caller per session, by design).
    open. v0.1 stays composable; revisit when a tool builder
    composes the two and reports the friction (see
    *Speculative ergonomics*).
-5. **Per-call refresh of the tracer-port read timeout.**
-   Trace setup applies the recipe's configured `read_timeout`
-   to the tracer socket, but `TraceSession` cannot tighten it
-   to the remaining `max_duration` before each read:
-   `TracerClient<R>` does not expose a mutable handle to its
-   reader. The wall-clock cap is still enforced before each
-   read via `check_duration`, so the practical impact is one
-   extra `read_timeout` of waiting on a quiet stream after
-   `max_duration` elapses. Resolution needs an upstream
-   `TracerClient::set_read_timeout(Duration)` or
-   `inner_mut() -> &mut R` API; the gap is bounded to one
-   extra `read_timeout` of waiting, so it waits for an
-   upstream API extension rather than a local workaround.
-6. **`stop()` summary lost on cleanup error.**
+5. **`stop()` summary lost on cleanup error.**
    `TraceSession::stop` returns
    `Result<TraceSummary, TraceClientError>`, so a cleanup-RPC
    failure discards the partial summary (`events_seen`,

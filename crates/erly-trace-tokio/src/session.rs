@@ -27,9 +27,28 @@ struct TraceReader {
 }
 
 impl TraceReader {
-    fn spawn<R>(mut tracer: TracerClient<R>, mut limits: recipe::LimitTracker) -> Self
+    fn spawn(tracer: TracerClient<TraceStream>, limits: recipe::LimitTracker) -> Self {
+        Self::spawn_with_timeout(tracer, limits, |reader, read_timeout| {
+            configure_read_timeout(reader.get_mut(), read_timeout)
+        })
+    }
+
+    #[cfg(test)]
+    fn spawn_unconfigured<R>(tracer: TracerClient<R>, limits: recipe::LimitTracker) -> Self
     where
         R: Read + Send + 'static,
+    {
+        Self::spawn_with_timeout(tracer, limits, |_, _| Ok(()))
+    }
+
+    fn spawn_with_timeout<R, F>(
+        mut tracer: TracerClient<R>,
+        mut limits: recipe::LimitTracker,
+        mut configure_timeout: F,
+    ) -> Self
+    where
+        R: Read + Send + 'static,
+        F: FnMut(&mut R, Option<Duration>) -> std::io::Result<()> + Send + 'static,
     {
         // A single queued event bounds read-ahead while keeping the blocking
         // reader independent of the async caller's polling cadence.
@@ -40,6 +59,22 @@ impl TraceReader {
                     let _ = sender.blocking_send(TraceReadMessage {
                         result: Ok(None),
                         stop_reason: Some(StopReason::MaxDuration),
+                    });
+                    break;
+                }
+
+                let read_timeout = limits.effective_read_timeout();
+                if read_timeout.is_some_and(|timeout| timeout.is_zero()) {
+                    let _ = sender.blocking_send(TraceReadMessage {
+                        result: Ok(None),
+                        stop_reason: Some(StopReason::MaxDuration),
+                    });
+                    break;
+                }
+                if let Err(error) = configure_timeout(tracer.get_mut(), read_timeout) {
+                    let _ = sender.blocking_send(TraceReadMessage {
+                        result: Err(TracerError::Io(error)),
+                        stop_reason: Some(StopReason::Error),
                     });
                     break;
                 }
@@ -60,6 +95,17 @@ impl TraceReader {
                         result: Ok(None),
                         stop_reason: Some(StopReason::RemoteClosed),
                     },
+                    Err(_)
+                        if matches!(
+                            limits.check_duration(),
+                            recipe::LimitDecision::StopMaxDuration
+                        ) =>
+                    {
+                        TraceReadMessage {
+                            result: Ok(None),
+                            stop_reason: Some(StopReason::MaxDuration),
+                        }
+                    }
                     Err(error) => TraceReadMessage {
                         result: Err(error),
                         stop_reason: Some(StopReason::Error),
@@ -778,12 +824,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quiet_stream_stops_at_remaining_max_duration() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("listener address");
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept tracer client");
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(2));
+        });
+        let stream = TcpStream::connect(addr).expect("connect tracer stream");
+        let tracer = TracerClient::new(BufReader::new(stream));
+        let limits = recipe::LimitTracker::new(erly_trace_blocking::Limits {
+            max_events: None,
+            max_duration: Some(Duration::from_millis(50)),
+            read_timeout: None,
+        });
+        let mut reader = TraceReader::spawn(tracer, limits);
+
+        let started = std::time::Instant::now();
+        let message = reader.next_message().await.expect("duration stop message");
+
+        assert!(matches!(
+            message,
+            TraceReadMessage {
+                result: Ok(None),
+                stop_reason: Some(StopReason::MaxDuration),
+            }
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "remaining max_duration must tighten an otherwise unbounded read"
+        );
+        release.send(()).expect("release server");
+        server.join().expect("server thread");
+    }
+
+    #[tokio::test]
     async fn trace_reader_pump_streams_multiple_events() {
         let mut frames = drop_frame(3);
         frames.extend_from_slice(&drop_frame(5));
         let tracer = TracerClient::new(std::io::Cursor::new(frames));
         let limits = recipe::LimitTracker::new(erly_trace_blocking::Limits::default());
-        let mut reader = TraceReader::spawn(tracer, limits);
+        let mut reader = TraceReader::spawn_unconfigured(tracer, limits);
 
         let first = reader.next_message().await.expect("first reader message");
         assert!(matches!(
@@ -847,7 +929,7 @@ mod tests {
             max_duration: None,
             read_timeout: None,
         });
-        let mut reader = TraceReader::spawn(tracer, limits);
+        let mut reader = TraceReader::spawn_unconfigured(tracer, limits);
 
         let first = reader.next_message().await.expect("first reader message");
         assert!(matches!(
@@ -974,7 +1056,7 @@ mod tests {
         });
         let mut frames = drop_frame(3);
         frames.extend_from_slice(&drop_frame(5));
-        let reader = TraceReader::spawn(
+        let reader = TraceReader::spawn_unconfigured(
             TracerClient::new(std::io::Cursor::new(frames)),
             limits.fork(),
         );

@@ -227,12 +227,11 @@ pub struct Limits {
     pub max_events: Option<u64>,
     /// Wall-clock cap. `None` is unbounded.
     pub max_duration: Option<Duration>,
-    /// Read timeout per `next_event` call. Bounded so a quiet node
-    /// does not hang the iterator past `max_duration`. `None` is
-    /// allowed for advanced callers; pairing `max_duration: Some(_)`
-    /// with `read_timeout: None` is permitted but `read_timeout` MUST
-    /// NOT exceed `max_duration` when both are set (see
-    /// [`Limits::validate`]).
+    /// Maximum timeout per `next_event` read. Each read is tightened
+    /// to the remaining `max_duration`. `None` leaves reads unbounded
+    /// only when `max_duration` is also `None`; otherwise the remaining
+    /// duration supplies the timeout. `read_timeout` MUST NOT exceed
+    /// `max_duration` when both are set (see [`Limits::validate`]).
     pub read_timeout: Option<Duration>,
 }
 
