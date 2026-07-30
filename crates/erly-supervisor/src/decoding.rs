@@ -433,7 +433,7 @@ pub fn parse_get_childspec_reply(
 /// Reference: `lib/stdlib/src/supervisor.erl::startchild_ret/0` type,
 /// lines 607-608; `handle_call({start_child, ...}, ...)` at lines 1072-1095.
 pub fn parse_start_child_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<StartChildResult, SupervisorError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -442,26 +442,50 @@ pub fn parse_start_child_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    let unexpected = || SupervisorError::UnexpectedReply {
-        call,
-        term: Box::new(term.clone()),
-    };
-    match &term {
+
+    enum Shape {
+        Started(Option<Pid>),
+        StartedWithInfo(Option<Pid>),
+        Error,
+        Unexpected,
+    }
+
+    let shape = match &term {
         Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "ok" => Ok(StartChildResult::Started {
-                child: decode_child_pid_or_undefined(&fields[1]).ok_or_else(unexpected)?,
-            }),
-            Term::Atom(a) if a.as_str() == "error" => decode_start_child_error(&fields[1], call),
-            _ => Err(unexpected()),
+            Term::Atom(atom) if atom.as_str() == "ok" => {
+                decode_child_pid_or_undefined(&fields[1]).map_or(Shape::Unexpected, Shape::Started)
+            }
+            Term::Atom(atom) if atom.as_str() == "error" => Shape::Error,
+            _ => Shape::Unexpected,
         },
         Term::Tuple(fields) if fields.len() == 3 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "ok" => Ok(StartChildResult::StartedWithInfo {
-                child: decode_child_pid_or_undefined(&fields[1]).ok_or_else(unexpected)?,
-                info: fields[2].clone(),
-            }),
-            _ => Err(unexpected()),
+            Term::Atom(atom) if atom.as_str() == "ok" => decode_child_pid_or_undefined(&fields[1])
+                .map_or(Shape::Unexpected, Shape::StartedWithInfo),
+            _ => Shape::Unexpected,
         },
-        _ => Err(unexpected()),
+        _ => Shape::Unexpected,
+    };
+
+    match shape {
+        Shape::Started(child) => Ok(StartChildResult::Started { child }),
+        Shape::StartedWithInfo(child) => {
+            let Term::Tuple(fields) = &mut term else {
+                unreachable!("validated start_child info tuple");
+            };
+            let info = fields.pop().expect("validated start_child info field");
+            Ok(StartChildResult::StartedWithInfo { child, info })
+        }
+        Shape::Error => {
+            let Term::Tuple(fields) = &mut term else {
+                unreachable!("validated start_child error tuple");
+            };
+            let reason = fields.pop().expect("validated start_child error reason");
+            decode_start_child_error(reason, call)
+        }
+        Shape::Unexpected => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
     }
 }
 
@@ -483,32 +507,30 @@ fn decode_child_pid_or_undefined(t: &Term) -> Option<Option<Pid>> {
 
 /// Decode the error payload from `{error, Reason}` in a `start_child` reply.
 fn decode_start_child_error(
-    reason: &Term,
+    reason: Term,
     call: &'static str,
 ) -> Result<StartChildResult, SupervisorError> {
-    match reason {
-        Term::Atom(a) if a.as_str() == "already_present" => Ok(StartChildResult::AlreadyPresent),
-        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            // `{already_started, Child}` -- Child is the same closed pid|undefined
-            // slot, so an unrecognised term there is UnexpectedReply, not a
-            // coerced `child: None`.
-            Term::Atom(a) if a.as_str() == "already_started" => {
-                let child = decode_child_pid_or_undefined(&fields[1]).ok_or_else(|| {
-                    SupervisorError::UnexpectedReply {
-                        call,
-                        term: Box::new(reason.clone()),
-                    }
-                })?;
-                Ok(StartChildResult::AlreadyStarted { child })
-            }
-            _ => Ok(StartChildResult::StartError {
-                reason: reason.clone(),
-            }),
-        },
-        _ => Ok(StartChildResult::StartError {
-            reason: reason.clone(),
-        }),
+    if matches!(&reason, Term::Atom(atom) if atom.as_str() == "already_present") {
+        return Ok(StartChildResult::AlreadyPresent);
     }
+    if matches!(
+        &reason,
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "already_started")
+    ) {
+        let child = match &reason {
+            Term::Tuple(fields) => decode_child_pid_or_undefined(&fields[1]),
+            _ => unreachable!("validated already_started tuple"),
+        };
+        return child
+            .map(|child| StartChildResult::AlreadyStarted { child })
+            .ok_or(SupervisorError::UnexpectedReply {
+                call,
+                term: Box::new(reason),
+            });
+    }
+    Ok(StartChildResult::StartError { reason })
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +562,7 @@ fn decode_start_child_error(
 /// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`
 /// (spec at lines 677-685).
 pub fn parse_restart_child_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<RestartChildOk, SupervisorError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -549,31 +571,57 @@ pub fn parse_restart_child_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    let unexpected = || SupervisorError::UnexpectedReply {
-        call,
-        term: Box::new(term.clone()),
-    };
-    match &term {
+
+    enum Shape {
+        Restarted { child: Option<Pid>, has_info: bool },
+        Error,
+        Unexpected,
+    }
+
+    let shape = match &term {
         Term::Tuple(fields) if fields.len() == 2 || fields.len() == 3 => {
             match (&fields[0], fields.len()) {
-                (Term::Atom(a), 2) if a.as_str() == "ok" => Ok(RestartChildOk {
-                    child: decode_child_pid_or_undefined(&fields[1]).ok_or_else(unexpected)?,
-                    info: None,
-                }),
-                (Term::Atom(a), 3) if a.as_str() == "ok" => Ok(RestartChildOk {
-                    child: decode_child_pid_or_undefined(&fields[1]).ok_or_else(unexpected)?,
-                    info: Some(fields[2].clone()),
-                }),
-                (Term::Atom(a), 2) if a.as_str() == "error" => {
-                    Err(SupervisorError::ChildMutationFailed {
-                        call,
-                        reason: decode_restart_child_reason(&fields[1]),
+                (Term::Atom(atom), len) if atom.as_str() == "ok" => {
+                    decode_child_pid_or_undefined(&fields[1]).map_or(Shape::Unexpected, |child| {
+                        Shape::Restarted {
+                            child,
+                            has_info: len == 3,
+                        }
                     })
                 }
-                _ => Err(unexpected()),
+                (Term::Atom(atom), 2) if atom.as_str() == "error" => Shape::Error,
+                _ => Shape::Unexpected,
             }
         }
-        _ => Err(unexpected()),
+        _ => Shape::Unexpected,
+    };
+
+    match shape {
+        Shape::Restarted { child, has_info } => {
+            let info = if has_info {
+                let Term::Tuple(fields) = &mut term else {
+                    unreachable!("validated restart_child info tuple");
+                };
+                Some(fields.pop().expect("validated restart_child info field"))
+            } else {
+                None
+            };
+            Ok(RestartChildOk { child, info })
+        }
+        Shape::Error => {
+            let Term::Tuple(fields) = &mut term else {
+                unreachable!("validated restart_child error tuple");
+            };
+            let reason = fields.pop().expect("validated restart_child error reason");
+            Err(SupervisorError::ChildMutationFailed {
+                call,
+                reason: decode_restart_child_reason(reason),
+            })
+        }
+        Shape::Unexpected => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
     }
 }
 
@@ -687,8 +735,8 @@ pub fn parse_get_callback_module_reply(
     }
 }
 
-fn decode_restart_child_reason(t: &Term) -> ChildMutationReason {
-    match t {
+fn decode_restart_child_reason(term: Term) -> ChildMutationReason {
+    match &term {
         Term::Atom(a) => match a.as_str() {
             "running" => ChildMutationReason::Running,
             "restarting" => ChildMutationReason::Restarting,
@@ -698,9 +746,9 @@ fn decode_restart_child_reason(t: &Term) -> ChildMutationReason {
             // at supervisor.erl:1113-1114 fires for any id. The atom is
             // in the documented Error type at supervisor.erl:683.
             "simple_one_for_one" => ChildMutationReason::SimpleOneForOne,
-            _ => ChildMutationReason::Other(Box::new(t.clone())),
+            _ => ChildMutationReason::Other(Box::new(term)),
         },
-        _ => ChildMutationReason::Other(Box::new(t.clone())),
+        _ => ChildMutationReason::Other(Box::new(term)),
     }
 }
 

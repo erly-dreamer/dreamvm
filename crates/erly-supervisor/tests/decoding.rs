@@ -677,6 +677,23 @@ fn restart_child_ok_three_tuple_returns_pid_and_info() {
     assert_eq!(ok.info, Some(info));
 }
 
+#[test]
+fn restart_child_moves_info_from_owned_reply() {
+    let payload = vec![1, 2, 3, 4];
+    let payload_ptr = payload.as_ptr();
+    let info = Term::Tuple(vec![atom_term("info"), Term::Binary(payload)]);
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(fresh_pid()), info]);
+
+    let ok = parse_restart_child_reply(reply, RESTART_CHILD).expect("ok");
+    let Some(Term::Tuple(fields)) = &ok.info else {
+        panic!("expected tuple info");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary info payload");
+    };
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
 /// `{ok, undefined}` -- child's start function returned `ignore`.
 /// OTP's `handle_call({restart_child, ...}, ...)` reuses
 /// `handle_do_start_child_i_result` (`supervisor.erl:1116-1122`), which
@@ -758,6 +775,30 @@ fn restart_child_error_term_reason_is_other() {
     }
 }
 
+#[test]
+fn restart_child_moves_other_reason_from_owned_reply() {
+    let payload = vec![5, 6, 7, 8];
+    let payload_ptr = payload.as_ptr();
+    let reason = Term::Tuple(vec![atom_term("start_failed"), Term::Binary(payload)]);
+    let reply = Term::Tuple(vec![atom_term("error"), reason]);
+
+    let err = parse_restart_child_reply(reply, RESTART_CHILD).expect_err("error");
+    let SupervisorError::ChildMutationFailed {
+        reason: ChildMutationReason::Other(reason),
+        ..
+    } = err
+    else {
+        panic!("expected ChildMutationFailed::Other");
+    };
+    let Term::Tuple(fields) = &*reason else {
+        panic!("expected tuple reason");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary reason payload");
+    };
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
 /// The `Child` slot is OTP-closed (`pid() | 'undefined'`). An arbitrary
 /// atom there is a wire shape with no OTP contract; the decoder must
 /// surface `UnexpectedReply` rather than fabricate a `child: None`.
@@ -770,6 +811,29 @@ fn restart_child_arbitrary_atom_in_ok_is_unexpected() {
         matches!(err, SupervisorError::UnexpectedReply { .. }),
         "expected UnexpectedReply for an arbitrary atom in the Child slot, got {err:?}"
     );
+}
+
+#[test]
+fn restart_child_moves_malformed_reply_into_diagnostic() {
+    let payload = vec![9, 10, 11, 12];
+    let payload_ptr = payload.as_ptr();
+    let reply = Term::Tuple(vec![
+        atom_term("ok"),
+        Term::SmallInteger(7),
+        Term::Binary(payload),
+    ]);
+
+    let err = parse_restart_child_reply(reply, RESTART_CHILD).expect_err("not a pid");
+    let SupervisorError::UnexpectedReply { term, .. } = err else {
+        panic!("expected UnexpectedReply");
+    };
+    let Term::Tuple(fields) = &*term else {
+        panic!("expected tuple reply");
+    };
+    let Term::Binary(payload) = &fields[2] else {
+        panic!("expected binary reply payload");
+    };
+    assert_eq!(payload.as_ptr(), payload_ptr);
 }
 
 #[test]
@@ -953,6 +1017,26 @@ fn start_child_ok_three_tuple_pid_is_started_with_info() {
 }
 
 #[test]
+fn start_child_moves_info_from_owned_reply() {
+    let payload = vec![1, 3, 5, 7];
+    let payload_ptr = payload.as_ptr();
+    let info = Term::Tuple(vec![atom_term("info"), Term::Binary(payload)]);
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(fresh_pid()), info]);
+
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    let StartChildResult::StartedWithInfo { info, .. } = result else {
+        panic!("expected StartedWithInfo");
+    };
+    let Term::Tuple(fields) = &info else {
+        panic!("expected tuple info");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary info payload");
+    };
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
+#[test]
 fn start_child_error_already_present() {
     let reply = Term::Tuple(vec![atom_term("error"), atom_term("already_present")]);
     let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
@@ -984,6 +1068,26 @@ fn start_child_error_arbitrary_reason_is_start_error() {
         StartChildResult::StartError { reason } => assert_eq!(reason, inner),
         other => panic!("expected StartError, got {other:?}"),
     }
+}
+
+#[test]
+fn start_child_moves_arbitrary_reason_from_owned_reply() {
+    let payload = vec![2, 4, 6, 8];
+    let payload_ptr = payload.as_ptr();
+    let reason = Term::Tuple(vec![atom_term("shutdown"), Term::Binary(payload)]);
+    let reply = Term::Tuple(vec![atom_term("error"), reason]);
+
+    let result = parse_start_child_reply(reply, START_CHILD).expect("typed error");
+    let StartChildResult::StartError { reason } = result else {
+        panic!("expected StartError");
+    };
+    let Term::Tuple(fields) = &reason else {
+        panic!("expected tuple reason");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary reason payload");
+    };
+    assert_eq!(payload.as_ptr(), payload_ptr);
 }
 
 #[test]
@@ -1043,6 +1147,29 @@ fn start_child_unrecognised_child_slot_is_unexpected_reply() {
         matches!(err, SupervisorError::UnexpectedReply { .. }),
         "expected UnexpectedReply for a bad already_started child, got {err:?}"
     );
+}
+
+#[test]
+fn start_child_moves_malformed_reply_into_diagnostic() {
+    let payload = vec![10, 20, 30, 40];
+    let payload_ptr = payload.as_ptr();
+    let reply = Term::Tuple(vec![
+        atom_term("ok"),
+        Term::SmallInteger(7),
+        Term::Binary(payload),
+    ]);
+
+    let err = parse_start_child_reply(reply, START_CHILD).expect_err("not a pid");
+    let SupervisorError::UnexpectedReply { term, .. } = err else {
+        panic!("expected UnexpectedReply");
+    };
+    let Term::Tuple(fields) = &*term else {
+        panic!("expected tuple reply");
+    };
+    let Term::Binary(payload) = &fields[2] else {
+        panic!("expected binary reply payload");
+    };
+    assert_eq!(payload.as_ptr(), payload_ptr);
 }
 
 // ===========================================================================

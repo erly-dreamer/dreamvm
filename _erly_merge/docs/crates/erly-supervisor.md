@@ -511,7 +511,9 @@ hardening, no adversarial-input expectations.
   `count_children` borrows proplist keys and values without per-entry
   string or term clones. Extracting a pid or module atom retains one
   shared-backing clone because `Term`'s stack-safe `Drop` prevents moving
-  fields out of variants in safe Rust.
+  fields out of variants in safe Rust. The child-start decoders move
+  opaque info and failure terms from owned replies, including whole
+  malformed replies retained for diagnostics.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a
   workload that issues hundreds of `which_children` calls per second
