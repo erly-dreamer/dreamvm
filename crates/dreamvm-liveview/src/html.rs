@@ -19,6 +19,17 @@ pub trait ToHtml {
 /// Escape `text` into `out` using the five HTML significant characters,
 /// matching `Phoenix.HTML.Engine.html_escape/1` output for text content.
 pub fn escape_into(text: &str, out: &mut String) {
+    let escaped_len = text
+        .bytes()
+        .map(|byte| match byte {
+            b'&' | b'\'' => 5,
+            b'<' | b'>' => 4,
+            b'"' => 6,
+            _ => 1,
+        })
+        .sum();
+    out.reserve(escaped_len);
+
     for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
