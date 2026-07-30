@@ -4729,6 +4729,7 @@ mod tests {
         Integer(i64),
         Atom(&'static str),
         Binary(&'static [u8]),
+        Tuple(&'static [StaticExecutionArgument]),
     }
 
     impl StaticExecutionArgument {
@@ -4744,6 +4745,15 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+                Self::Tuple(elements) => format!(
+                    "{{{}}}",
+                    elements
+                        .iter()
+                        .copied()
+                        .map(StaticExecutionArgument::otp_source)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             }
         }
 
@@ -4756,6 +4766,15 @@ mod tests {
                 Self::Binary(bytes) => {
                     format!("dreamvm::Term::binary({bytes:?}.to_vec())")
                 }
+                Self::Tuple(elements) => format!(
+                    "dreamvm::Term::tuple(vec![{}])",
+                    elements
+                        .iter()
+                        .copied()
+                        .map(StaticExecutionArgument::generated_source)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             }
         }
     }
@@ -5367,6 +5386,27 @@ mod tests {
             required_material_kind: Some(
                 dreamvm_native_code::ArtifactMaterialKind::BitSyntaxCommands,
             ),
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::Native,
+        });
+    }
+
+    #[test]
+    fn generated_static_catalog_executes_linked_select_case_material() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "select_arity_test",
+            retained_function: "arity",
+            run_function: "call_arity",
+            args: &[StaticExecutionArgument::Tuple(&[
+                StaticExecutionArgument::Atom("one"),
+                StaticExecutionArgument::Atom("two"),
+                StaticExecutionArgument::Atom("three"),
+            ])],
+            expected_result: "three",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: Some(dreamvm_native_code::ArtifactMaterialKind::SelectCases),
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,

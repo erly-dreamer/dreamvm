@@ -32,9 +32,9 @@ ordinary retained entry and for a recursive group after native mutual-call
 descent. The retained recursive and fused deopt backstop retires complete
 publication groups until epoch reset. The remaining runtime-semantic
 certification is still open. A generated release now also decodes a retained
-bit-syntax command material and executes the matching ordinary entry natively
-against pinned C BEAM. AOT remains unavailable to users until the
-product-decision gate is complete.
+bit-syntax command material and a retained select-case vector, then executes
+the matching ordinary entries natively against pinned C BEAM. AOT remains
+unavailable to users until the product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -122,7 +122,9 @@ product-decision gate is complete.
 > selective-receive behavior through typed bytecode. A generated release
 > decodes the linked `bin_match:sum_words/1` bit-syntax command material,
 > completes the retained entry natively, and preserves the pinned C BEAM
-> result. Broader semantic modes remain open.
+> result. Another generated release decodes the exact linked select-case vector
+> for `select_arity_test:arity/1`, takes the three-element tuple branch natively,
+> and preserves the pinned C BEAM result. Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -188,9 +190,11 @@ product-decision gate is complete.
   the pinned C BEAM result. Another generated release requires the retained
   `bin_match:sum_words/1` definition to carry a linked bit-syntax command
   material, decodes that material into the generation-owned context, completes
-  native execution, and returns the pinned C BEAM result. A real
-  `trace_events:call_add/2` artifact certifies nonrecursive multi-definition
-  roots remain typed fallback.
+  native execution, and returns the pinned C BEAM result. The retained
+  `select_arity_test:arity/1` definition likewise carries its exact linked
+  select-case vector, takes the three-element tuple branch natively, and returns
+  the pinned C BEAM result. A real `trace_events:call_add/2` artifact certifies
+  nonrecursive multi-definition roots remain typed fallback.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
   recursive, and fused retained entries. Focused runtime coverage proves
@@ -287,6 +291,9 @@ through typed bytecode.
 The retained `bin_match:sum_words/1` entry consumes its linked bit-syntax
 command material and preserves the pinned C BEAM integer result through native
 execution.
+The retained `select_arity_test:arity/1` entry consumes its linked select-case
+vector, selects the three-element tuple branch, and preserves the pinned C BEAM
+atom result through native execution.
 Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
 fallback, with a real local-call artifact certifying the latter policy.
 
@@ -389,9 +396,12 @@ Generated-release bit-syntax coverage proves the retained manifest names the
 required command material, executable startup decodes the linked bytes into the
 exact code context, and the ordinary entry completes natively with the pinned
 C BEAM result.
+Generated-release select-case coverage proves the retained manifest names the
+exact control-flow vector, executable startup decodes its linked bytes into the
+matching code context, and the ordinary entry takes the expected branch
+natively with the pinned C BEAM result.
 Broader runtime-semantic certification remains open.
 
-If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
 defines a bounded maintainer use for deterministic artifacts as an offline
 introspection surface. That note does not reopen this program or make AOT
