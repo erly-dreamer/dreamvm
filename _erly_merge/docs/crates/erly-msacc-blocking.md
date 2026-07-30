@@ -3,7 +3,8 @@
 Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
-`erly-msacc`, `erly-rpc`, `erly-erldist-blocking`)
+`erly-msacc`, `erly-rpc`, `erly-rpc-blocking`, `erly-erldist`,
+`erly-erldist-blocking`)
 Peer-OTP: 19.0+ (per `msacc:available/0` `since` doc; default
 range per `docs/stewardship/peer-otp-range.md`)
 
@@ -362,8 +363,10 @@ pub enum MsaccClientError {
 - `MsaccClientError` defined with all listed variants.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`
   with explicit edges to `erly-rpc` (4),
-  `erly-erldist-blocking` (5, same-layer per ADR 0009),
-  `erly-msacc` (3), `erly-symbols` (1), `erly-etf` (2).
+  `erly-rpc-blocking` (5, same-layer per ADR 0009),
+  `erly-erldist` (4), `erly-erldist-blocking` (5, same-layer
+  per ADR 0009), `erly-msacc` (3), `erly-symbols` (1),
+  `erly-etf` (2).
 - Unit tests:
   - Argument encoding (golden ETF blobs): `msacc:available()`
     -> empty args; `msacc:start(Tmo)` -> `[Tmo]` with `Tmo`
@@ -462,9 +465,9 @@ property.
 
 I/O-allowed (Layer 5): owns a `DistConnection` (blocking I/O).
 Std-only plus `erly-symbols`, `erly-etf`, `erly-msacc`,
-`erly-rpc`, `erly-erldist-blocking`, and `thiserror`. No
-tokio, no async-std, no salsa, no logging. `Send`; not
-`Sync`.
+`erly-rpc`, `erly-rpc-blocking`, `erly-erldist`,
+`erly-erldist-blocking`, and `thiserror`. No tokio, no
+async-std, no salsa, no logging. `Send`; not `Sync`.
 
 ## Open questions
 
