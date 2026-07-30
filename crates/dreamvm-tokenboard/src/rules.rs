@@ -11,7 +11,8 @@
 //! The `score` BIF uses `#[import(inline)]`: the callee executes in the caller's
 //! process and is charged to the caller's reductions, without a helper process
 //! or message round trip. [`EnvImportHost`] provides that in-scheduler call path
-//! to a `#[bif(wants_env = true)]` body.
+//! to a `#[bif(wants_env = true)]` body. The document and token limits below
+//! keep the surrounding native loop bounded on that scheduler.
 //!
 //! # Suspended inline calls
 //!
@@ -32,6 +33,9 @@ use dreamvm_error::Exception;
 use dreamvm_messaging::EnvImportHost;
 use dreamvm_nif::{Bytes, ImportError, beam_module};
 use dreamvm_term::{ReprView, Term};
+
+const MAX_INLINE_SCORE_BYTES: usize = 16 * 1024;
+const MAX_INLINE_SCORE_TOKENS: usize = 128;
 
 // The scoring policy, in Elixir. Its Rust face is a body-less signature; the
 // bodies live in `acceptance/phoenix_app/lib/dream_acceptance/rules.ex`.
@@ -66,6 +70,9 @@ mod policy {
 /// the import boundary (the module was reloaded without the export, the callee
 /// crashed, or the callee suspended), the failure is raised as the matching
 /// exception: `undef`, `inline_apply_suspended`, `timeout`, or `import_failed`.
+/// Documents larger than 16 KiB or containing more than 128 tokens raise
+/// `system_limit`; inline imports need the caller's scheduler environment and
+/// therefore cannot move to a dirty worker.
 #[bif(
     module = "Elixir.ExTokenize",
     name = "score",
@@ -77,16 +84,14 @@ fn score(env: &mut dyn EnvOps, doc: Term) -> Result<Term, Exception> {
     let ReprView::Binary(bytes) = doc.view() else {
         return Err(Exception::badarg_no_interner());
     };
-    let tokens: Vec<Vec<u8>> = bytes
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_vec())
-        .collect();
+    let Some(tokens) = bounded_score_tokens(bytes) else {
+        return Err(Exception::system_limit_no_interner());
+    };
 
     let host = EnvImportHost::new(env);
     let mut total: i64 = 0;
     for token in tokens {
-        match policy::weight(&host, Bytes::from(token)) {
+        match policy::weight(&host, Bytes::from(token.to_vec())) {
             Ok(w) => total += w,
             // The import boundary failed (the module was reloaded without the
             // export, the callee crashed, the callee suspended). A scoring pass
@@ -96,6 +101,21 @@ fn score(env: &mut dyn EnvOps, doc: Term) -> Result<Term, Exception> {
         }
     }
     Ok(Term::int(total))
+}
+
+fn bounded_score_tokens(doc: &[u8]) -> Option<Vec<&[u8]>> {
+    if doc.len() > MAX_INLINE_SCORE_BYTES {
+        return None;
+    }
+    let tokens: Vec<_> = doc
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .take(MAX_INLINE_SCORE_TOKENS + 1)
+        .collect();
+    if tokens.len() > MAX_INLINE_SCORE_TOKENS {
+        return None;
+    }
+    Some(tokens)
 }
 
 /// `ExTokenize.score_suspending/1`: demonstrate an inline call that suspends.
@@ -161,6 +181,7 @@ fn atom(name: &str) -> Term {
 
 #[cfg(test)]
 mod tests {
+    use super::{MAX_INLINE_SCORE_BYTES, MAX_INLINE_SCORE_TOKENS, bounded_score_tokens};
     use dreamvm_nif::imports::registered_imports;
 
     #[test]
@@ -178,5 +199,29 @@ mod tests {
             ours.iter()
                 .any(|r| r.function == "suspending_weight" && r.arity == 1)
         );
+    }
+
+    #[test]
+    fn inline_scoring_accepts_exact_scheduler_resident_bounds() {
+        let max_bytes = vec![b'x'; MAX_INLINE_SCORE_BYTES];
+        assert_eq!(bounded_score_tokens(&max_bytes).unwrap().len(), 1);
+
+        let max_tokens = std::iter::repeat_n("x", MAX_INLINE_SCORE_TOKENS)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            bounded_score_tokens(max_tokens.as_bytes()).unwrap().len(),
+            MAX_INLINE_SCORE_TOKENS
+        );
+    }
+
+    #[test]
+    fn inline_scoring_rejects_inputs_beyond_either_bound() {
+        assert!(bounded_score_tokens(&vec![b'x'; MAX_INLINE_SCORE_BYTES + 1]).is_none());
+
+        let too_many_tokens = std::iter::repeat_n("x", MAX_INLINE_SCORE_TOKENS + 1)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(bounded_score_tokens(too_many_tokens.as_bytes()).is_none());
     }
 }

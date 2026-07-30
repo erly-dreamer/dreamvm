@@ -42,6 +42,11 @@ The rule-1.3 feature produces a separately linked executable. It does not imply
 dynamic Rust code loading: native updates replace an operating-system process,
 as described by ADR 0032.
 
+`ExTokenize.score/1` keeps its policy calls inline on the caller's process.
+Because that process environment cannot cross to a dirty worker, the native
+loop accepts at most 16 KiB and 128 tokens per call, and raises `system_limit`
+before invoking policy when either bound is exceeded.
+
 ## Validation
 
 Unit tests cover the native rule and service behavior. The Tokenboard

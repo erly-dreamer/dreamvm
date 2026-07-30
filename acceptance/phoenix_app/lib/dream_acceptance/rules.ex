@@ -7,7 +7,8 @@ defmodule DreamAcceptance.Rules do
   node, and native code is the thing you do not. `ExTokenize.score/1` tokenizes
   natively and then calls `weight/1` ONCE PER TOKEN through an
   `#[import(inline)]` -- the callee runs on the caller's own process and
-  reductions, with no process hop.
+  reductions, with no process hop. The native boundary limits each scoring
+  call to a scheduler-safe document and token count.
 
   A stock-BEAM NIF cannot do this at all: it has no way to call back into Erlang
   without scheduling a separate call. This module is what that gap looks like

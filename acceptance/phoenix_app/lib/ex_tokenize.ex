@@ -111,6 +111,9 @@ defmodule ExTokenize do
   A NIF that calls back into Elixir, once per token, on the caller's own
   reductions -- no process hop, no scheduling dance. A stock-BEAM NIF cannot do
   this; DREAM's typed imports can, and this is the hot path that uses one.
+
+  Documents larger than 16 KiB or containing more than 128 tokens raise
+  `system_limit` before any policy call.
   """
   def score(_doc), do: :erlang.nif_error(:nif_not_loaded)
 

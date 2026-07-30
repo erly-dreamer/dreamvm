@@ -237,8 +237,8 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   # `DreamAcceptance.Rules.weight/1` once per token through an
   # `#[import(inline)]`: the Elixir callee runs on the caller's own process and
   # reductions, with no process hop. The scoring RULE is policy and lives in
-  # Elixir (reloadable on a running node); the loop that applies it thousands of
-  # times is Rust. A stock-BEAM NIF cannot call back into Elixir at all.
+  # Elixir (reloadable on a running node); the bounded loop that applies it is
+  # Rust. A stock-BEAM NIF cannot call back into Elixir at all.
   @impl true
   def handle_event("score", _params, socket) do
     {:reply, %{"score" => ExTokenize.score(@sample)}, socket}
