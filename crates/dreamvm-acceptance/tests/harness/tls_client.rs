@@ -23,8 +23,10 @@
 //! Both paths use the `ring` rustls provider (matching the dist-TLS stack) so
 //! the harness and the VM agree on the crypto backend.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -116,11 +118,31 @@ pub async fn dist_tls_handshake_ok(
 
 /// Build a mutual-capable `ClientConfig`: trust `ca_pem`, present `cert_pem` +
 /// `key_pem`. Returns `None` on any PEM/parse error.
-fn https_client_config(
+type HttpsClientConfigKey = (PathBuf, PathBuf, PathBuf);
+
+static HTTPS_CLIENT_CONFIGS: OnceLock<Mutex<HashMap<HttpsClientConfigKey, Arc<ClientConfig>>>> =
+    OnceLock::new();
+
+pub(crate) fn https_client_config(
     ca_pem: &Path,
     cert_pem: &Path,
     key_pem: &Path,
 ) -> Option<Arc<ClientConfig>> {
+    let cache_key = (
+        ca_pem.to_path_buf(),
+        cert_pem.to_path_buf(),
+        key_pem.to_path_buf(),
+    );
+    let configs = HTTPS_CLIENT_CONFIGS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(config) = configs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&cache_key)
+        .cloned()
+    {
+        return Some(config);
+    }
+
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let mut roots = RootCertStore::empty();
@@ -140,7 +162,12 @@ fn https_client_config(
         .with_root_certificates(roots)
         .with_client_auth_cert(chain, key)
         .ok()?;
-    Some(Arc::new(config))
+    let config = Arc::new(config);
+    configs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(cache_key, Arc::clone(&config));
+    Some(config)
 }
 
 /// G1b seam: attempt to open a TLS connection to a node's client-facing HTTPS
