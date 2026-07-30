@@ -2550,10 +2550,12 @@ pub(crate) fn thread_spawn_factory(
             let spawned = std::thread::Builder::new()
                 .name(service.clone())
                 .spawn(move || {
-                    // The permit lives for the whole thread; dropping it here
-                    // (on any exit path) returns it to the pool.
-                    let _permit = permit;
                     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx)));
+                    // Publish termination only after replacement capacity is
+                    // available. Otherwise a supervisor can observe this
+                    // process's exit while its thread still holds the permit
+                    // and count a spurious saturation as a failed restart.
+                    drop(permit);
                     finalize_thread(outcome, &latch, &host_op_tx, &thread_pid, &service);
                 });
             if let Err(error) = spawned {
