@@ -111,17 +111,18 @@ pub fn parse_process_info_reply(
     };
     let mut info = ProcessInfo::default();
 
-    for (i, element) in elements.iter().enumerate() {
-        match element {
+    for (i, mut element) in elements.into_iter().enumerate() {
+        match &mut element {
             // Bare `undefined` atom in the proplist: a per-item
             // unavailability marker. Field stays None.
             Term::Atom(a) if a.as_str() == "undefined" => continue,
             Term::Tuple(elems) if elems.len() == 2 => {
-                let value = &elems[1];
+                let (key, value) = elems.split_at_mut(1);
 
-                match &elems[0] {
+                match &mut key[0] {
                     // `{atom_key, Value}` -- the common proplist entry shape.
                     Term::Atom(a) => {
+                        let value = std::mem::replace(&mut value[0], Term::Nil);
                         apply_proplist_entry(&mut info, a.as_str(), value, call)?;
                     }
                     // `{{dictionary, Key}, Value}` -- the OTP wire shape for per-key
@@ -140,13 +141,15 @@ pub fn parse_process_info_reply(
                         // DictionaryKey. Anything else (e.g. a bare `{dictionary, ...}`
                         // in a non-DictionaryKey position) falls to UnexpectedReply.
                         match requested_items.get(i) {
-                            Some(crate::Item::DictionaryKey(requested_key)) => {
-                                apply_dictionary_key_entry(&mut info, requested_key, value);
+                            Some(crate::Item::DictionaryKey(_)) => {
+                                let returned_key = std::mem::replace(&mut kt[1], Term::Nil);
+                                let value = std::mem::replace(&mut value[0], Term::Nil);
+                                apply_dictionary_key_entry(&mut info, returned_key, value);
                             }
                             _ => {
                                 return Err(ProcessInfoError::UnexpectedReply {
                                     call,
-                                    term: Box::new(element.clone()),
+                                    term: Box::new(element),
                                 });
                             }
                         }
@@ -154,15 +157,15 @@ pub fn parse_process_info_reply(
                     _ => {
                         return Err(ProcessInfoError::UnexpectedReply {
                             call,
-                            term: Box::new(element.clone()),
+                            term: Box::new(element),
                         });
                     }
                 }
             }
-            other => {
+            _ => {
                 return Err(ProcessInfoError::UnexpectedReply {
                     call,
-                    term: Box::new(other.clone()),
+                    term: Box::new(element),
                 });
             }
         }
@@ -208,13 +211,15 @@ pub fn parse_processes_reply(
         _ => unreachable!("already matched above"),
     };
     let mut pids = Vec::with_capacity(elements.len());
-    for item in &elements {
-        match item {
+    for item in elements {
+        match &item {
+            // Term's custom Drop makes deeply nested ETF destruction stack-safe,
+            // so Rust does not permit moving a variant field out of it.
             Term::Pid(p) => pids.push(p.clone()),
-            other => {
+            _ => {
                 return Err(ProcessInfoError::UnexpectedReply {
                     call,
-                    term: Box::new(other.clone()),
+                    term: Box::new(item),
                 });
             }
         }
@@ -267,132 +272,135 @@ pub fn parse_process_flag_save_calls_reply(
 pub(crate) fn apply_proplist_entry(
     info: &mut ProcessInfo,
     key: &str,
-    value: &Term,
+    mut value: Term,
     call: &'static str,
 ) -> Result<(), ProcessInfoError> {
     match key {
         "registered_name" => {
-            info.registered_name = decode_registered_name(value, call)?;
+            info.registered_name = decode_registered_name(&value, call)?;
         }
         "current_function" => {
             // OTP returns `undefined` when `rp->current == NULL`
             // (`erl_bif_info.c:2348-2383`). The field is `Option<Mfa>`;
             // `undefined` maps to `None`. `erlang.erl:8395-8396`:
             // `{current_function, {Module, Function, Arity} | undefined}`.
-            if !matches!(value, Term::Atom(a) if a.as_str() == "undefined") {
-                info.current_function = Some(decode_mfa(value, Item::CurrentFunction, call)?);
+            if !matches!(&value, Term::Atom(a) if a.as_str() == "undefined") {
+                info.current_function = Some(decode_mfa(&value, Item::CurrentFunction, call)?);
             }
         }
         "initial_call" => {
-            info.initial_call = Some(decode_mfa(value, Item::InitialCall, call)?);
+            info.initial_call = Some(decode_mfa(&value, Item::InitialCall, call)?);
         }
         "status" => {
-            info.status = Some(decode_status(value, call)?);
+            info.status = Some(decode_status(&value, call)?);
         }
         "messages" => {
-            let elems = expect_list(value, Item::Messages, call)?;
-            info.messages = Some(elems.iter().map(|t| (*t).clone()).collect());
+            info.messages = Some(take_list_elements(value, Item::Messages, call)?);
         }
         "message_queue_len" => {
             info.message_queue_len =
-                Some(expect_nonneg_integer(value, Item::MessageQueueLen, call)?);
+                Some(expect_nonneg_integer(&value, Item::MessageQueueLen, call)?);
         }
         "links" => {
-            info.links = Some(decode_links(value, call)?);
+            info.links = Some(decode_links(&value, call)?);
         }
         "monitors" => {
-            info.monitors = Some(decode_monitors(value, call)?);
+            info.monitors = Some(decode_monitors(&value, call)?);
         }
         "monitored_by" => {
-            info.monitored_by = Some(decode_monitored_by(value, call)?);
+            info.monitored_by = Some(decode_monitored_by(&value, call)?);
         }
         "dictionary" => {
-            let elems = expect_list(value, Item::Dictionary, call)?;
+            let elems = take_list_elements(value, Item::Dictionary, call)?;
             let mut pairs = Vec::with_capacity(elems.len());
-            for item in elems {
-                let tup = expect_tuple(item, 2, Item::Dictionary, call)?;
-                pairs.push((tup[0].clone(), tup[1].clone()));
+            for mut item in elems {
+                let fields = match &mut item {
+                    Term::Tuple(fields) if fields.len() == 2 => std::mem::take(fields),
+                    other => return Err(decode_error(Item::Dictionary, other, call)),
+                };
+                let [key, value]: [Term; 2] = fields.try_into().expect("tuple arity checked above");
+                pairs.push((key, value));
             }
             info.dictionary = Some(pairs);
         }
         "trap_exit" => {
-            info.trap_exit = Some(expect_bool(value, Item::TrapExit, call)?);
+            info.trap_exit = Some(expect_bool(&value, Item::TrapExit, call)?);
         }
         "error_handler" => {
-            info.error_handler = Some(expect_atom(value, Item::ErrorHandler, call)?);
+            info.error_handler = Some(expect_atom(&value, Item::ErrorHandler, call)?);
         }
         "heap_size" => {
-            info.heap_size = Some(expect_nonneg_integer(value, Item::HeapSize, call)?);
+            info.heap_size = Some(expect_nonneg_integer(&value, Item::HeapSize, call)?);
         }
         "stack_size" => {
-            info.stack_size = Some(expect_nonneg_integer(value, Item::StackSize, call)?);
+            info.stack_size = Some(expect_nonneg_integer(&value, Item::StackSize, call)?);
         }
         "memory" => {
-            info.memory = Some(expect_nonneg_integer(value, Item::Memory, call)?);
+            info.memory = Some(expect_nonneg_integer(&value, Item::Memory, call)?);
         }
         "garbage_collection" => {
-            info.garbage_collection = Some(decode_garbage_collection(value, call)?);
+            info.garbage_collection = Some(decode_garbage_collection(&value, call)?);
         }
         "group_leader" => {
-            info.group_leader = Some(expect_pid(value, Item::GroupLeader, call)?);
+            info.group_leader = Some(expect_pid(&value, Item::GroupLeader, call)?);
         }
         "reductions" => {
-            info.reductions = Some(expect_nonneg_integer(value, Item::Reductions, call)?);
+            info.reductions = Some(expect_nonneg_integer(&value, Item::Reductions, call)?);
         }
         "priority" => {
-            info.priority = Some(decode_priority(value, call)?);
+            info.priority = Some(decode_priority(&value, call)?);
         }
         "trace" => {
-            info.trace = Some(expect_nonneg_integer(value, Item::Trace, call)?);
+            info.trace = Some(expect_nonneg_integer(&value, Item::Trace, call)?);
         }
         "binary" => {
-            info.binary = Some(decode_binary_refs(value, call)?);
+            info.binary = Some(decode_binary_refs(&value, call)?);
         }
         "sequential_trace_token" => {
-            info.sequential_trace_token = Some(value.clone());
+            info.sequential_trace_token = Some(value);
         }
         "catchlevel" => {
-            info.catchlevel = Some(expect_nonneg_u32(value, Item::Catchlevel, call)?);
+            info.catchlevel = Some(expect_nonneg_u32(&value, Item::Catchlevel, call)?);
         }
-        "backtrace" => match value {
-            Term::Binary(bytes) => info.backtrace = Some(bytes.clone()),
+        "backtrace" => match &mut value {
+            Term::Binary(bytes) => info.backtrace = Some(std::mem::take(bytes)),
             other => {
                 return Err(decode_error(Item::Backtrace, other, call));
             }
         },
         "last_calls" => {
-            info.last_calls = Some(decode_last_calls(value, call)?);
+            info.last_calls = Some(decode_last_calls(&value, call)?);
         }
         "total_heap_size" => {
-            info.total_heap_size = Some(expect_nonneg_integer(value, Item::TotalHeapSize, call)?);
+            info.total_heap_size = Some(expect_nonneg_integer(&value, Item::TotalHeapSize, call)?);
         }
         "suspending" => {
-            info.suspending = Some(decode_suspending(value, call)?);
+            info.suspending = Some(decode_suspending(&value, call)?);
         }
         "min_heap_size" => {
-            info.min_heap_size = Some(expect_nonneg_integer(value, Item::MinHeapSize, call)?);
+            info.min_heap_size = Some(expect_nonneg_integer(&value, Item::MinHeapSize, call)?);
         }
         "min_bin_vheap_size" => {
             info.min_bin_vheap_size =
-                Some(expect_nonneg_integer(value, Item::MinBinVheapSize, call)?);
+                Some(expect_nonneg_integer(&value, Item::MinBinVheapSize, call)?);
         }
         "max_heap_size" => {
-            info.max_heap_size = Some(decode_max_heap_size(value, call)?);
+            info.max_heap_size = Some(decode_max_heap_size(&value, call)?);
         }
         "current_location" => {
             // `ERTS_PI_IX_CURRENT_LOCATION` calls the same C function as
             // `current_function` with `full_info=1` (`erl_bif_info.c:1640-1643`).
             // The `undefined` sentinel applies identically.
-            if !matches!(value, Term::Atom(a) if a.as_str() == "undefined") {
+            if !matches!(&value, Term::Atom(a) if a.as_str() == "undefined") {
                 info.current_location = Some(decode_mfa_with_location(
-                    value,
+                    &value,
                     Item::CurrentLocation,
                     call,
                 )?);
             }
         }
         "current_stacktrace" => {
-            let frames = expect_list(value, Item::CurrentStacktrace, call)?;
+            let frames = expect_list(&value, Item::CurrentStacktrace, call)?;
             let mut v = Vec::with_capacity(frames.len());
             for f in frames {
                 v.push(decode_stack_frame(f, call)?);
@@ -400,30 +408,31 @@ pub(crate) fn apply_proplist_entry(
             info.current_stacktrace = Some(v);
         }
         "message_queue_data" => {
-            info.message_queue_data = Some(decode_message_queue_data(value, call)?);
+            info.message_queue_data = Some(decode_message_queue_data(&value, call)?);
         }
         "garbage_collection_info" => {
-            info.garbage_collection_info = Some(value.clone());
+            info.garbage_collection_info = Some(value);
         }
         "magic_ref" => {
-            let elems = expect_list(value, Item::MagicRef, call)?;
-            let refs: Vec<Term> = elems.iter().map(|t| (*t).clone()).collect();
-            info.magic_ref = Some(refs);
+            info.magic_ref = Some(take_list_elements(value, Item::MagicRef, call)?);
         }
         "fullsweep_after" => {
-            info.fullsweep_after = Some(expect_nonneg_u32(value, Item::FullsweepAfter, call)?);
+            info.fullsweep_after = Some(expect_nonneg_u32(&value, Item::FullsweepAfter, call)?);
         }
         "parent" => {
-            info.parent = Some(decode_optional_pid(value, Item::Parent, call)?);
+            info.parent = Some(decode_optional_pid(&value, Item::Parent, call)?);
         }
         "async_dist" => {
-            info.async_dist = Some(expect_bool(value, Item::AsyncDist, call)?);
+            info.async_dist = Some(expect_bool(&value, Item::AsyncDist, call)?);
         }
         "label" => {
-            info.label = Some(decode_optional_term(value));
+            info.label = Some(match &value {
+                Term::Atom(a) if a.as_str() == "undefined" => None,
+                _ => Some(value),
+            });
         }
         "priority_messages" => {
-            info.priority_messages = Some(expect_bool(value, Item::PriorityMessages, call)?);
+            info.priority_messages = Some(expect_bool(&value, Item::PriorityMessages, call)?);
         }
         // Unknown atom keys: silently ignore for forward-compatibility with
         // newer OTP releases that may add process_info items this version of
@@ -439,19 +448,12 @@ pub(crate) fn apply_proplist_entry(
 /// The BIF returns `{dictionary, Value}` when the key exists, or
 /// `{dictionary, undefined}` when it does not. We surface the latter as
 /// `DictionaryEntry { key, value: None }`.
-pub(crate) fn apply_dictionary_key_entry(
-    info: &mut ProcessInfo,
-    requested_key: &Term,
-    value: &Term,
-) {
-    let v = match value {
+pub(crate) fn apply_dictionary_key_entry(info: &mut ProcessInfo, key: Term, value: Term) {
+    let value = match &value {
         Term::Atom(a) if a.as_str() == "undefined" => None,
-        other => Some(other.clone()),
+        _ => Some(value),
     };
-    info.dictionary_keys.push(DictionaryEntry {
-        key: requested_key.clone(),
-        value: v,
-    });
+    info.dictionary_keys.push(DictionaryEntry { key, value });
 }
 
 // ---------------------------------------------------------------------------
@@ -881,15 +883,6 @@ fn decode_optional_pid(
     }
 }
 
-/// `label`: any term or `undefined`. Returns `Option<Term>` where `None` =
-/// BIF returned `undefined`.
-fn decode_optional_term(t: &Term) -> Option<Term> {
-    match t {
-        Term::Atom(a) if a.as_str() == "undefined" => None,
-        other => Some(other.clone()),
-    }
-}
-
 /// Decode a string from a binary, charlist, or Nil term.
 ///
 /// Delegates to `erly_etf::decode_string`. Strict: invalid codepoints
@@ -941,6 +934,21 @@ fn expect_list<'a>(
     call: &'static str,
 ) -> Result<&'a [Term], ProcessInfoError> {
     etf_expect_list_ref(t).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
+}
+
+/// Consume a proper list term and return its existing element allocation.
+fn take_list_elements(
+    mut term: Term,
+    item: Item,
+    call: &'static str,
+) -> Result<Vec<Term>, ProcessInfoError> {
+    match &mut term {
+        Term::Nil => Ok(Vec::new()),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            Ok(std::mem::take(elements))
+        }
+        other => Err(decode_error(item, other, call)),
+    }
 }
 
 /// Expect a tuple of a specific arity and return a slice of its elements.

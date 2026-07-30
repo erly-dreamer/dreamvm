@@ -15,7 +15,7 @@
 //! integration tests live in `erly-process-info-blocking`.
 
 use erly_etf::Term;
-use erly_otp_harness::mock::{atom, atom_term};
+use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_process_info::{
     Item, LastCall, LastCalls, MessageQueueData, ProcessInfo, ProcessInfoError, ProcessPriority,
     ProcessStatus, QueryForm, parse_process_flag_save_calls_reply, parse_process_info_reply,
@@ -240,14 +240,17 @@ fn messages_empty_list() {
 
 #[test]
 fn messages_with_terms() {
+    let expected = vec![
+        Term::Tuple(vec![atom_term("event"), Term::SmallInteger(42)]),
+        proper_list(vec![atom_term("nested"), Term::SmallInteger(7)]),
+    ];
     let msg_list = Term::List {
-        elements: vec![atom_term("hello"), Term::SmallInteger(42)],
+        elements: expected.clone(),
         tail: Box::new(Term::Nil),
     };
     let reply = proplist_reply("messages", msg_list);
     let info = query_one(Item::Messages, reply).unwrap();
-    let msgs = info.messages.unwrap();
-    assert_eq!(msgs.len(), 2);
+    assert_eq!(info.messages, Some(expected));
 }
 
 #[test]
@@ -622,7 +625,9 @@ fn dictionary_empty() {
 
 #[test]
 fn dictionary_with_entries() {
-    let entry = Term::Tuple(vec![atom_term("key"), atom_term("value")]);
+    let key = Term::Tuple(vec![atom_term("tenant"), Term::SmallInteger(3)]);
+    let value = proper_list(vec![atom_term("active"), Term::SmallInteger(9)]);
+    let entry = Term::Tuple(vec![key.clone(), value.clone()]);
     let dict = Term::List {
         elements: vec![entry],
         tail: Box::new(Term::Nil),
@@ -631,8 +636,7 @@ fn dictionary_with_entries() {
     let info = query_one(Item::Dictionary, reply).unwrap();
     let d = info.dictionary.unwrap();
     assert_eq!(d.len(), 1);
-    assert_eq!(d[0].0, atom_term("key"));
-    assert_eq!(d[0].1, atom_term("value"));
+    assert_eq!(d[0], (key, value));
 }
 
 #[test]

@@ -378,7 +378,11 @@ hardening.
 - **Workload.** Encoder + decoder calls are microseconds.
   Live callers may issue thousands of `process_info` calls
   per session; per-call work scales with the requested item
-  set.
+  set. Owned mailbox messages, dictionary pairs, dictionary-key
+  results, and raw term fields move from the reply into
+  `ProcessInfo` without cloning their term trees. Identity fields
+  retain one shared-backing clone because `Term`'s stack-safe
+  `Drop` prevents moving variant fields in safe Rust.
 - **Budget.** "Don't be embarrassing." Per-item dispatch is a
   linear walk over the proplist.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger:
