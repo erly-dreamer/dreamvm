@@ -21008,12 +21008,30 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn retained_recursive_deopt_replay_matches_bytecode_until_group_demotion() {
+    fn assert_retained_outcome_matches(
+        actual: Result<Term, dreamvm_interp::InterpError>,
+        expected: &Result<Term, dreamvm_interp::InterpError>,
+        context: &str,
+    ) {
+        match (actual, expected) {
+            (Ok(actual), Ok(expected)) => assert_eq!(actual, *expected, "{context}"),
+            (
+                Err(dreamvm_interp::InterpError::Exception(actual)),
+                Err(dreamvm_interp::InterpError::Exception(expected)),
+            ) => assert_eq!(actual, *expected, "{context}"),
+            (actual, expected) => {
+                panic!("{context}: outcome mismatch: actual={actual:?}, expected={expected:?}")
+            }
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn assert_retained_recursive_deopt_demotion(function_name: &str, args: &[Term]) {
         const BUDGET: i32 = 100_000_000;
 
         let bif_table = Arc::new(BifTable::new());
-        let fixture = retained_recursive_accounting_fixture(&bif_table, "deopt_ev", 2);
+        let arity = args.len() as u32;
+        let fixture = retained_recursive_accounting_fixture(&bif_table, function_name, arity);
         assert_eq!(fixture.role, NativeFunctionRole::FusedEntry);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         let hook = retained_test_hook(&bif_table, fixture.registration);
@@ -21032,19 +21050,17 @@ mod tests {
         let publication_len = hook.static_entries.borrow().len();
         assert!(
             publication_len > 1,
-            "deopt_ev/2 publishes its complete retained SCC"
+            "{function_name}/{arity} publishes its complete retained SCC"
         );
 
-        let args = [Term::int(8), Term::int(1_i64 << 40)];
         let (bytecode_outcome, bytecode_reductions) = retained_bytecode_outcome(
             fixture.module.as_ref(),
             &fixture.function,
             fixture.arity,
-            &args,
+            args,
             &bif_table,
             BUDGET,
         );
-        let bytecode_result = bytecode_outcome.expect("all-bytecode overflow completes");
 
         for attempt in 0..JIT_DEOPT_DEMOTE_THRESHOLD {
             let node = "nonode@nohost"
@@ -21052,7 +21068,7 @@ mod tests {
                 .expect("node atom");
             let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
             let mut process = dreamvm_interp::Process::new(pid);
-            process.set_args(&args);
+            process.set_args(args);
             process.fcalls = BUDGET;
             let outcome = dreamvm_interp::LeafJitHook::try_call(
                 &hook,
@@ -21071,9 +21087,12 @@ mod tests {
                 panic!("deopt attempt {attempt} must unwind into bytecode");
             };
             let resumed =
-                resume_retained_unwind(&mut process, frames, fixture.module.as_ref(), &bif_table)
-                    .expect("unwound overflow completes");
-            assert_eq!(resumed, bytecode_result);
+                resume_retained_unwind(&mut process, frames, fixture.module.as_ref(), &bif_table);
+            assert_retained_outcome_matches(
+                resumed,
+                &bytecode_outcome,
+                &format!("{function_name}/{arity} deopt attempt {attempt}"),
+            );
             assert_eq!(
                 BUDGET - process.fcalls,
                 bytecode_reductions,
@@ -21118,9 +21137,9 @@ mod tests {
             ),
             LeafJitOutcome::InterpreterOnly
         ));
-        assert_eq!(&fallback_regs[..args.len()], &args);
+        assert_eq!(&fallback_regs[..args.len()], args);
         assert_eq!(fallback_fcalls, BUDGET);
-        let (fallback_result, fallback_reductions) = retained_bytecode_execution(
+        let (fallback_outcome, fallback_reductions) = retained_bytecode_outcome(
             fixture.module.as_ref(),
             &fixture.function,
             fixture.arity,
@@ -21128,8 +21147,33 @@ mod tests {
             &bif_table,
             fallback_fcalls,
         );
-        assert_eq!(fallback_result, bytecode_result);
+        assert_retained_outcome_matches(
+            fallback_outcome,
+            &bytecode_outcome,
+            &format!("{function_name}/{arity} post-demotion fallback"),
+        );
         assert_eq!(fallback_reductions, bytecode_reductions);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_deopt_replay_matches_bytecode_until_group_demotion() {
+        assert_retained_recursive_deopt_demotion(
+            "deopt_ev",
+            &[Term::int(8), Term::int(1_i64 << 40)],
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_exception_replay_matches_bytecode_until_group_demotion() {
+        assert_retained_recursive_deopt_demotion(
+            "rev",
+            &[
+                Term::int(8),
+                Term::atom("not_a_number".parse().expect("atom")),
+            ],
+        );
     }
 
     #[cfg(feature = "unsafe-jit")]

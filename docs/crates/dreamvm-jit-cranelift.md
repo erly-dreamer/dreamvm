@@ -510,7 +510,9 @@ returns the pinned result through its exact bytecode. Differential recursive
 deopt coverage drives the real retained `deopt_ev/2` group through the complete
 demotion threshold. Every reconstructed continuation matches typed bytecode in
 result and exact reductions, and post-demotion fallback cannot re-enter retained
-text.
+text. The equivalent retained `rev/2` exception path preserves the complete
+bytecode `badarith` exception and stack data on every replay through demotion
+and on the interpreter-only call that follows.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples
