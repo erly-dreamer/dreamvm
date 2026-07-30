@@ -19,6 +19,19 @@ use erly_cluster::system::{StatisticsKey, StatisticsValue, SystemInfoKey, System
 /// timeout.
 const POOL_FAN_OUT_CEILING: Duration = Duration::from_secs(600);
 
+fn extract_process_count(
+    value: SystemInfoValue,
+    context: &'static str,
+) -> Result<u64, erly_cluster::ReplyParseError> {
+    match value {
+        SystemInfoValue::UnsignedInteger(count) => Ok(count),
+        other => Err(erly_cluster::ReplyParseError::UnexpectedShape {
+            context,
+            got: erly_cluster::system::describe_system_info_value(&other),
+        }),
+    }
+}
+
 /// Ergonomics layer for fleet-wide cluster queries.
 ///
 /// Wraps a mutable [`Pool`] and exposes typed fleet-wide verbs. Each verb
@@ -127,15 +140,8 @@ where
     pub fn process_count(&mut self, timeout: Duration) -> FleetResult<u64> {
         self.fan_out(move |s| {
             let val = s.system_info_one(SystemInfoKey::ProcessCount, timeout)?;
-            match val {
-                SystemInfoValue::UnsignedInteger(n) => Ok(n),
-                _other => Err(SessionError::BadReply {
-                    reason: erly_cluster::ReplyParseError::UnexpectedShape {
-                        context: "system_info(process_count)",
-                        got: erly_cluster::TermDescription::Other,
-                    },
-                }),
-            }
+            extract_process_count(val, "system_info(process_count)")
+                .map_err(|reason| SessionError::BadReply { reason })
         })
     }
 
@@ -249,17 +255,9 @@ where
             let at = Instant::now();
 
             let pc_val = s.system_info_one(SystemInfoKey::ProcessCount, timeout)?;
-            let process_count = match pc_val {
-                SystemInfoValue::UnsignedInteger(n) => n,
-                other => {
-                    return Err(SessionError::BadReply {
-                        reason: erly_cluster::ReplyParseError::UnexpectedShape {
-                            context: "system_info(process_count) in health_fingerprint",
-                            got: erly_cluster::system::describe_system_info_value(&other),
-                        },
-                    });
-                }
-            };
+            let process_count =
+                extract_process_count(pc_val, "system_info(process_count) in health_fingerprint")
+                    .map_err(|reason| SessionError::BadReply { reason })?;
 
             let mem = s.memory(timeout)?;
             let memory_total = match mem.total {
@@ -349,6 +347,23 @@ mod tests {
 
     fn node(s: &str) -> NodeName {
         NodeName::parse(s).expect("valid node name in test")
+    }
+
+    #[test]
+    fn process_count_value_preserves_unexpected_shape() {
+        let error = extract_process_count(
+            SystemInfoValue::Boolean(false),
+            "system_info(process_count)",
+        )
+        .expect_err("boolean is not a process count");
+
+        assert_eq!(
+            error,
+            erly_cluster::ReplyParseError::UnexpectedShape {
+                context: "system_info(process_count)",
+                got: erly_cluster::TermDescription::Atom("false".to_owned()),
+            }
+        );
     }
 
     /// With the ADR 0030 thread-per-peer pool, the Rpc lives on the worker thread.
