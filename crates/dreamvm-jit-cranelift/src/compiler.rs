@@ -21348,6 +21348,99 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_publication_rebinds_across_equal_generation_vm_epochs() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let retained = retained_accounting_fixture(&bif_table);
+        let first_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let second_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        assert_eq!(first_epoch.load(), second_epoch.load());
+        assert!(!Arc::ptr_eq(&first_epoch, &second_epoch));
+
+        let hook = retained_test_hook(&bif_table, retained.registration);
+        hook.sync_epoch(&first_epoch);
+        let mut first_regs = vec![Term::int(19), Term::int(23)];
+        let mut first_fcalls = BUDGET;
+        match hook.try_retained_process_call(
+            retained.module.as_ref(),
+            Some(retained.module.as_ref()),
+            &retained.function,
+            retained.arity,
+            &mut first_regs,
+            &bif_table,
+            &mut first_fcalls,
+            false,
+            Some(&retained.module),
+            &first_epoch,
+            None,
+        ) {
+            Some(LeafJitOutcome::Ran(Ok(result))) => assert_eq!(result, Term::int(42)),
+            _ => panic!("the first VM must execute retained add/2"),
+        }
+
+        let key = cache_key(retained.module.as_ref(), &retained.function, retained.arity);
+        let first_target = hook
+            .static_entries
+            .borrow()
+            .get(&key)
+            .expect("the first VM publishes retained add/2")
+            .target();
+        let first_code_ctx = first_target.target.code_ctx;
+        assert!(
+            Arc::strong_count(&first_target) > 1,
+            "the hook and dispatch slot must retain the first VM target"
+        );
+
+        hook.sync_epoch(&second_epoch);
+        assert!(hook.static_entries.borrow().is_empty());
+        assert!(hook.static_fallbacks.borrow().is_empty());
+        assert!(hook.cache.borrow().compiled.is_empty());
+        assert_eq!(
+            Arc::strong_count(&first_target),
+            1,
+            "VM handoff must release the old retained and dispatch publications"
+        );
+        let epoch_state = hook.epoch.borrow();
+        let (owner, generation) = epoch_state.as_ref().expect("second VM epoch is recorded");
+        assert!(Arc::ptr_eq(owner, &second_epoch));
+        assert_eq!(*generation, second_epoch.load());
+        drop(epoch_state);
+
+        let mut second_regs = vec![Term::int(19), Term::int(23)];
+        let mut second_fcalls = BUDGET;
+        match hook.try_retained_process_call(
+            retained.module.as_ref(),
+            Some(retained.module.as_ref()),
+            &retained.function,
+            retained.arity,
+            &mut second_regs,
+            &bif_table,
+            &mut second_fcalls,
+            false,
+            Some(&retained.module),
+            &second_epoch,
+            None,
+        ) {
+            Some(LeafJitOutcome::Ran(Ok(result))) => assert_eq!(result, Term::int(42)),
+            _ => panic!("the second VM must rebuild and execute retained add/2"),
+        }
+        let second_target = hook
+            .static_entries
+            .borrow()
+            .get(&key)
+            .expect("the second VM publishes retained add/2")
+            .target();
+        assert!(!Arc::ptr_eq(&first_target, &second_target));
+        assert_ne!(
+            first_code_ctx, second_target.target.code_ctx,
+            "distinct VMs must not share a generation-local code context"
+        );
+        assert!(hook.cache.borrow().compiled.is_empty());
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_process_epoch_retry(
         function_name: &str,
         arity: u32,

@@ -520,10 +520,13 @@ cache admission, leaving exact bytecode to own execution and reductions.
 An epoch move during ordinary, recursive, or fused process-path binding
 publishes neither retained nor dynamic text; the next exact-current call
 rebuilds the retained binding or complete recursive group and executes it.
-Generated-release
-coverage separately certifies ordinary and recursive process call tracing keeps
-retained text inactive, and that an ordinary specialization miss replays through
-typed bytecode. Focused retained-runtime tests use the real `rec_mutual`
+Focused VM-handoff coverage also uses two distinct epoch owners at the same
+numeric generation to prove scheduler-local retained and dispatch publications
+are retired by VM identity, then rebuilt with a fresh generation-local context
+before the second VM executes retained text. Generated-release coverage
+separately certifies ordinary and recursive process call tracing keeps retained
+text inactive, and that an ordinary specialization miss replays through typed
+bytecode. Focused retained-runtime tests use the real `rec_mutual`
 recursive and fused publication graphs with a controlled native unwind to prove
 persistent deoptimization retires every group member as typed bytecode fallback
 and only epoch reset permits fresh binding. A separate old-code execution test
