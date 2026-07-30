@@ -37,6 +37,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
@@ -141,13 +142,11 @@ pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
 fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
     let mut verbs = Vec::new();
     for file in rust_sources(&root.join("crates"))? {
-        let text = std::fs::read_to_string(&file)
-            .map_err(|e| format!("reading {}: {e}", file.display()))?;
-        // Cheap pre-filter: only files that mention a first-party BIF module can
-        // contribute, and parsing every workspace source with syn is not free.
-        if !text.contains("module = \"dream") {
+        if !source_may_define_top_level_dream_bif(&file)? {
             continue;
         }
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| format!("reading {}: {e}", file.display()))?;
         let parsed: syn::File =
             syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
         let home = crate_name_of(&file, root)?;
@@ -178,6 +177,29 @@ fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
         }
     }
     Ok(verbs)
+}
+
+fn source_may_define_top_level_dream_bif(path: &Path) -> Result<bool, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        if read == 0 {
+            return Ok(false);
+        }
+        if line_is_top_level_dream_bif_attr(&line) {
+            return Ok(true);
+        }
+    }
+}
+
+fn line_is_top_level_dream_bif_attr(line: &str) -> bool {
+    line.starts_with("    module = \"dream")
+        || (line.starts_with("#[") && line.contains("module = \"dream"))
 }
 
 /// Pull `(module, name, arity)` out of a `#[bif(...)]` /
@@ -769,6 +791,22 @@ fn workspace_root() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_level_bif_prefilter_ignores_nested_test_attributes() {
+        assert!(line_is_top_level_dream_bif_attr(
+            "    module = \"dreamvm\",\n"
+        ));
+        assert!(line_is_top_level_dream_bif_attr(
+            "#[bif(module = \"dreamvm\", name = \"info\", arity = 0)]\n"
+        ));
+        assert!(!line_is_top_level_dream_bif_attr(
+            "        module = \"dreamvm_test\",\n"
+        ));
+        assert!(!line_is_top_level_dream_bif_attr(
+            "    #[bif(module = \"dreamvm_test\", name = \"probe\", arity = 0)]\n"
+        ));
+    }
 
     /// The tag parser reads both spellings the tree actually uses: the SDK
     /// module headers' prose form and the BIF bodies' bare tag.
