@@ -60,3 +60,5 @@ driven with the exact assigns-term shapes the adapter passes (including
 `__changed__` as a map, as `nil`, and absent). End-to-end acceptance (a
 mounted view over the LiveView WebSocket against real Phoenix) belongs to
 the Tokenboard-style acceptance tier once the demo example lands.
+`tests/view_ctx_message_allocations.rs` checks that server-push messages
+encode directly into a process term without an intermediate detached owner.

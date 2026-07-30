@@ -153,7 +153,7 @@ impl<'a> ViewCtx<'a> {
     /// scheduled send.
     pub fn send_after<T: Encode>(&mut self, delay: Duration, msg: &T) -> Result<(), ViewError> {
         let dest = dreamvm_native::bif::encode_return(self.env.self_pid());
-        let msg = dreamvm_native::bif::encode_return(OwnedTerm::encode(msg));
+        let msg = dreamvm_native::bif::encode_return(msg);
         self.env
             .send_after(&dest, delay.as_millis() as u64, msg)
             .map(|_| ())
@@ -168,7 +168,7 @@ impl<'a> ViewCtx<'a> {
     /// send.
     pub fn send_self<T: Encode>(&mut self, msg: &T) -> Result<(), ViewError> {
         let dest = dreamvm_native::bif::encode_return(self.env.self_pid());
-        let msg = dreamvm_native::bif::encode_return(OwnedTerm::encode(msg));
+        let msg = dreamvm_native::bif::encode_return(msg);
         self.env
             .send(&dest, msg)
             .map_err(|_| ViewError::custom("send failed"))

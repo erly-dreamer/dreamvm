@@ -11,5 +11,8 @@ dreamvm-native = { path = "../dreamvm-native" }
 dreamvm-liveview-macro = { path = "../dreamvm-liveview-macro" }
 inventory = { workspace = true }
 
+[dev-dependencies]
+stats_alloc = "0.1"
+
 [lints]
 workspace = true

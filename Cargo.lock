@@ -2066,6 +2066,7 @@ dependencies = [
  "dreamvm-liveview-macro",
  "dreamvm-native",
  "inventory",
+ "stats_alloc",
 ]
 
 [[package]]
