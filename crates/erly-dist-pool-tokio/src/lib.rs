@@ -102,6 +102,8 @@
 //!
 //! - [`Pool`] - the pool handle. Construct via [`Pool::with_connector`]; cheap
 //!   to clone, clones share one peer set.
+//! - [`Pool::with_liveness_probe`] - validate each fresh adapter before the
+//!   pool publishes it as `Up`.
 //! - [`PoolLayout`] - per-task (`TaskPerPeer`, default) or coordinator-shared
 //!   (`Multiplexed`) hosting; both expose the same API.
 //! - [`Pool::add_peer`] / [`Pool::remove_peer`] - register and tear down a peer

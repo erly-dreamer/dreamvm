@@ -87,6 +87,17 @@ where A::Error: Send + Sync + 'static
     where F: Fn(&NodeName) -> Fut + Send + Sync + 'static,
           Fut: Future<Output = Result<A, ConnectError>> + Send + 'static;
 
+    /// Run an async health check on every fresh adapter before
+    /// publishing PeerUp. Probe failures follow the typed
+    /// connect-failure and reconnect path.
+    pub fn with_liveness_probe<P>(self, probe: P) -> Self
+    where P: for<'a> Fn(
+              &'a mut A,
+          ) -> Pin<Box<
+              dyn Future<Output = Result<(), ConnectError>> + Send + 'a
+          >>
+          + Send + Sync + 'static;
+
     /// Register a peer; the connect attempt fires in a
     /// background task. Idempotent: re-arms `Failed` /
     /// `Reconnecting` entries; no-op on `Up` / `Connecting`.
@@ -171,6 +182,11 @@ impl futures_util::Stream for EventStream { /* Item = PoolEvent */ }
 
 `PoolError` and `ConnectError` are re-exported from
 `erly-dist-pool-types`; callers depend on this crate only.
+An optional `with_liveness_probe` callback runs after each
+connector success and before actor creation or `PeerUp`.
+Failures are emitted as typed `ReconnectFailed` errors and
+follow the configured reconnect policy; they do not emit
+`PeerDown` because the adapter never reached `Up`.
 Peer-actor panics surface as `PoolEvent::PeerDown { reason:
 PeerDownReason::Panicked(_) }` and trigger the same supervisor-
 driven state transition + reconnect path as adapter close --

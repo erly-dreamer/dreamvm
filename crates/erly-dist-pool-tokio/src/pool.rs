@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -29,6 +30,10 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 use crate::actor::{ActorRequest, PeerActor, make_with_peer_request};
 use crate::coordinator::{CoordinatorId, run_coordinator};
 use crate::layout::PoolLayout;
+
+type LivenessProbeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ConnectError>> + Send + 'a>>;
+type LivenessProbe<A> =
+    dyn for<'a> Fn(&'a mut A) -> LivenessProbeFuture<'a> + Send + Sync + 'static;
 
 /// Whole-pool grace period shared by peer, coordinator, and supervisor tasks.
 ///
@@ -164,6 +169,8 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
             + Send
             + Sync,
     >,
+    /// Optional async health check run before a fresh adapter becomes `Up`.
+    liveness_probe: Option<Arc<LivenessProbe<A>>>,
     peer_order: Vec<NodeName>,
     peers: HashMap<NodeName, PeerEntry<A>>,
     events_tx: mpsc::Sender<PoolEvent>,
@@ -406,6 +413,7 @@ where
             layout,
             local_caller,
             connector: Box::new(move |node| Box::pin(connector(node))),
+            liveness_probe: None,
             peer_order: Vec::new(),
             peers: HashMap::new(),
             events_tx,
@@ -436,6 +444,43 @@ where
             events_rx: Arc::new(AsyncMutex::new(events_rx)),
             handle: Arc::new(()),
         }
+    }
+
+    /// Attach an async health check for freshly connected adapters.
+    ///
+    /// The probe runs after every successful connector future, including
+    /// reconnects, and before the peer actor is created or
+    /// [`PoolEvent::PeerUp`] is emitted. A probe failure drops that adapter
+    /// and follows the normal typed connect-failure path (`ReconnectFailed`,
+    /// then retry or give up).
+    ///
+    /// The boxed future may borrow the adapter for its full duration:
+    ///
+    /// ```
+    /// # use erly_dist_pool_tokio::{AsyncAdapter, Pool};
+    /// # fn configure<A>(pool: Pool<A>) -> Pool<A>
+    /// # where
+    /// #     A: AsyncAdapter + Send + 'static,
+    /// #     A::Error: Send + Sync + 'static,
+    /// # {
+    /// pool.with_liveness_probe(|_adapter| Box::pin(async { Ok(()) }))
+    /// # }
+    /// ```
+    pub fn with_liveness_probe<P>(self, probe: P) -> Self
+    where
+        P: for<'a> Fn(
+                &'a mut A,
+            )
+                -> Pin<Box<dyn Future<Output = Result<(), ConnectError>> + Send + 'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.liveness_probe = Some(Arc::new(probe));
+        }
+        self
     }
 
     // -----------------------------------------------------------------------
@@ -1082,7 +1127,7 @@ where
     A: AsyncAdapter + Send + 'static,
     A::Error: Send + Sync + 'static,
 {
-    let (connector_fut, reconnect_policy, attempt) = {
+    let (connector_fut, liveness_probe, reconnect_policy, attempt) = {
         let inner_g = inner.lock().unwrap();
         let Some(entry) = inner_g.peers.get(&node) else {
             return;
@@ -1093,12 +1138,19 @@ where
             _ => return,
         };
         let fut = (inner_g.connector)(&node);
+        let probe = inner_g.liveness_probe.clone();
         let policy = entry.reconnect.clone();
-        (fut, policy, attempt)
+        (fut, probe, policy, attempt)
     };
 
     match connector_fut.await {
-        Ok(adapter) => {
+        Ok(mut adapter) => {
+            if let Some(probe) = liveness_probe
+                && let Err(error) = probe(&mut adapter).await
+            {
+                on_connect_failure_inner(inner, &node, error, attempt, &reconnect_policy);
+                return;
+            }
             spawn_peer_task_inner(inner, node, adapter, reconnect_policy).await;
         }
         Err(e) => {

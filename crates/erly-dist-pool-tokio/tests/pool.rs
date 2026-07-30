@@ -4,6 +4,8 @@
 //! parameterised over `PoolLayout::TaskPerPeer` and `PoolLayout::Multiplexed`
 //! where the two layouts are expected to behave equivalently.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use erly_dist_pool_tokio::{
@@ -1307,6 +1309,131 @@ async fn connect_failure_emits_reconnect_events() {
             .expect("snapshot preserves connector error")
             .code,
         111
+    );
+}
+
+#[tokio::test]
+async fn liveness_probe_runs_before_peer_up() {
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let probe_calls_for_closure = Arc::clone(&probe_calls);
+    let pool = mock_pool().with_liveness_probe(move |_adapter| {
+        let probe_calls = Arc::clone(&probe_calls_for_closure);
+        Box::pin(async move {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+
+    let node = test_node("probe_success@localhost");
+    pool.add_peer(node).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.healthy_count(), 1);
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, PoolEvent::PeerUp { .. }))
+    );
+}
+
+#[tokio::test]
+async fn liveness_probe_failure_never_publishes_peer_up() {
+    let pool = mock_pool().with_liveness_probe(|_adapter| {
+        Box::pin(async { Err(ConnectError::new(MarkerConnectError { code: 503 })) })
+    });
+
+    let node = test_node("probe_failure@localhost");
+    pool.add_peer(node.clone()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(pool.healthy_count(), 0);
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, PoolEvent::ReconnectFailed { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, PoolEvent::ReconnectGaveUp { .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PoolEvent::PeerUp { .. } | PoolEvent::PeerDown { .. }))
+    );
+
+    let snapshot = pool
+        .peers()
+        .into_iter()
+        .find(|snapshot| snapshot.node == node)
+        .expect("probe-failed peer remains registered");
+    let PeerState::Failed {
+        last_error: PeerFailure::Connect(error),
+        ..
+    } = snapshot.state
+    else {
+        panic!("expected probe failure in snapshot");
+    };
+    assert_eq!(
+        error
+            .source_ref()
+            .downcast_ref::<MarkerConnectError>()
+            .expect("probe error type is preserved")
+            .code,
+        503
+    );
+}
+
+#[tokio::test]
+async fn liveness_probe_runs_again_on_reconnect() {
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let probe_calls_for_closure = Arc::clone(&probe_calls);
+    let pool = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::ZERO,
+                max_attempts: Some(2),
+            },
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        |_node| {
+            let (adapter, _) = MockAsyncAdapter::new(vec![]);
+            futures_util::future::ready(Ok::<MockAsyncAdapter, ConnectError>(adapter))
+        },
+    )
+    .with_liveness_probe(move |_adapter| {
+        let probe_call = probe_calls_for_closure.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if probe_call == 0 {
+                Err(ConnectError::message("not ready"))
+            } else {
+                Ok(())
+            }
+        })
+    });
+
+    let node = test_node("probe_reconnect@localhost");
+    pool.add_peer(node).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(pool.healthy_count(), 1);
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, PoolEvent::ReconnectFailed { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, PoolEvent::PeerUp { .. }))
     );
 }
 
