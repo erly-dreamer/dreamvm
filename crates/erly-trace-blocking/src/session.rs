@@ -163,7 +163,7 @@ impl<A: Adapter> TraceClient<A> {
     ///
     /// Returns a [`TraceSession`] that yields typed events.
     pub fn trace(&mut self, recipe: &Recipe) -> Result<TraceSession<'_, A>, TraceClientError> {
-        recipe.limits.validate()?;
+        recipe.validate()?;
 
         // Step 1: ask the remote node for an ip-port spec fun.
         let port_fun = self.run_rpc(encode_trace_port_spec_call())?;

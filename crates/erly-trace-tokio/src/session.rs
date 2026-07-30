@@ -205,7 +205,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
         &mut self,
         recipe_cfg: &Recipe,
     ) -> Result<TraceTokioSession<'_, A>, TraceTokioClientError> {
-        recipe_cfg.limits.validate().map_err(map_recipe_error)?;
+        recipe_cfg.validate().map_err(map_recipe_error)?;
 
         // Step 1: ask the remote node for an ip-port spec fun.
         let port_fun = self

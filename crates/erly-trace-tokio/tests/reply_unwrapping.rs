@@ -152,3 +152,22 @@ async fn node_down_surfaces_node_down() {
         "expected NodeDown on adapter send failure, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn trace_rejects_empty_pid_selector_before_sending() {
+    let (adapter, sent) = MockAsyncAdapter::new(Vec::new());
+    let mut live = TraceTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let recipe = Recipe {
+        patterns: vec![],
+        processes: ProcessSelector::Pids(Vec::new()),
+        flags: ProcessFlags::default(),
+        limits: Limits::default(),
+    };
+
+    let error = trace_err(&mut live, &recipe).await;
+    assert!(matches!(
+        error,
+        TraceTokioClientError::InvalidRecipe("ProcessSelector::Pids must not be empty")
+    ));
+    assert!(sent.lock().expect("sent lock").is_empty());
+}

@@ -517,6 +517,24 @@ fn encodes_pid_selector_as_one_p_call_per_pid() {
 }
 
 #[test]
+fn rejects_empty_pid_selector() {
+    let recipe = Recipe {
+        patterns: vec![],
+        processes: ProcessSelector::Pids(Vec::new()),
+        flags: ProcessFlags::default(),
+        limits: Limits::default(),
+    };
+
+    let error = encode_recipe_envelopes(&recipe).unwrap_err();
+    match error {
+        erly_trace_blocking::TraceClientError::InvalidRecipe(message) => {
+            assert_eq!(message, "ProcessSelector::Pids must not be empty");
+        }
+        other => panic!("expected InvalidRecipe, got {other:?}"),
+    }
+}
+
+#[test]
 fn process_flags_emit_full_atom_set() {
     let flags = ProcessFlags {
         call: true,

@@ -320,6 +320,8 @@ pub enum ProcessSelector {
     All,
     Existing,
     New,
+    /// Must contain at least one pid. `Recipe::validate` rejects an
+    /// empty list before any remote trace setup begins.
     Pids(Vec<Pid>),
 }
 
@@ -753,8 +755,9 @@ them with a concrete engineering blocker.
   - `Drop` path issues the cleanup RPC: assertion via a
     fake control-plane `Adapter` (the `erly-cluster`
     pattern -- mock adapter that records sent envelopes).
-  - Recipe validation: `Pattern::Raw(Term)` with non-list
-    body returns `InvalidRecipe`.
+  - Recipe validation: invalid `Pattern::Raw(Term)` values and an
+    empty `ProcessSelector::Pids` return `InvalidRecipe` before any
+    remote setup RPC.
 - Integration test against the mise-pinned OTP toolchain:
   spawn an Erlang escript that boots a small
   named node, run a recipe (`{lists, seq, 2}` with

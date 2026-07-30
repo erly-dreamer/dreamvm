@@ -43,3 +43,22 @@ fn trace_surfaces_adapter_error_on_send_failure() {
         "expected Adapter error on send failure, got {err:?}"
     );
 }
+
+#[test]
+fn trace_rejects_empty_pid_selector_before_sending() {
+    let (adapter, sent) = MockAdapter::new(Vec::new());
+    let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let recipe = Recipe {
+        patterns: vec![],
+        processes: ProcessSelector::Pids(Vec::new()),
+        flags: ProcessFlags::default(),
+        limits: Limits::default(),
+    };
+
+    let error = live.trace(&recipe).err().expect("expected error");
+    assert!(matches!(
+        error,
+        TraceClientError::InvalidRecipe("ProcessSelector::Pids must not be empty")
+    ));
+    assert!(sent.lock().expect("sent lock").is_empty());
+}

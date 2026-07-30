@@ -39,6 +39,22 @@ pub struct Recipe {
     pub limits: Limits,
 }
 
+impl Recipe {
+    /// Validate invariants that must hold before trace setup starts.
+    ///
+    /// This rejects an empty [`ProcessSelector::Pids`] selection because it
+    /// would emit no `dbg:p/2` calls and silently trace no processes.
+    pub fn validate(&self) -> Result<(), TraceClientError> {
+        self.limits.validate()?;
+        if matches!(&self.processes, ProcessSelector::Pids(pids) if pids.is_empty()) {
+            return Err(TraceClientError::InvalidRecipe(
+                "ProcessSelector::Pids must not be empty",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A trace pattern.
 #[derive(Debug, Clone)]
 pub enum Pattern {
@@ -127,9 +143,10 @@ pub enum ProcessSelector {
     Existing,
     /// Atom `new`.
     New,
-    /// A specific list of pids. Each pid is included as a separate
+    /// A non-empty list of pids. Each pid is included as a separate
     /// `dbg:p(Pid, Flags)` call (this matches what redbug does for
-    /// per-pid sets and avoids surprising aggregate semantics).
+    /// per-pid sets and avoids surprising aggregate semantics). An empty
+    /// list is rejected by [`Recipe::validate`].
     Pids(Vec<Pid>),
 }
 
@@ -254,7 +271,7 @@ pub use erly_rpc::RpcEnvelope;
 /// because it depends on the trace-port spec returned by the prior
 /// `dbg:trace_port` round trip.
 pub fn encode_recipe_envelopes(recipe: &Recipe) -> Result<Vec<RpcEnvelope>, TraceClientError> {
-    recipe.limits.validate()?;
+    recipe.validate()?;
     let mut out = Vec::with_capacity(recipe.patterns.len() + 1);
 
     let dbg = Atom::known("dbg");
