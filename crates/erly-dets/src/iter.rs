@@ -338,11 +338,14 @@ fn decode_bag_body(
 fn decode_object(payload: &[u8], offset: u32, keypos: u32) -> Result<DetsObject, DetsError> {
     let term = erly_etf::decode_with_prefix(payload)
         .map_err(|source| DetsError::Etf { offset, source })?;
-    let key = extract_key(&term, keypos, offset)?;
-    Ok(DetsObject { key, object: term })
+    let key_index = extract_key_index(&term, keypos, offset)?;
+    Ok(DetsObject {
+        key_index,
+        object: term,
+    })
 }
 
-fn extract_key(term: &Term, keypos: u32, offset: u32) -> Result<Term, DetsError> {
+fn extract_key_index(term: &Term, keypos: u32, offset: u32) -> Result<usize, DetsError> {
     let elems = match term {
         Term::Tuple(e) => e,
         other => {
@@ -359,7 +362,7 @@ fn extract_key(term: &Term, keypos: u32, offset: u32) -> Result<Term, DetsError>
             offset,
         });
     }
-    Ok(elems[(keypos - 1) as usize].clone())
+    Ok((keypos - 1) as usize)
 }
 
 fn term_kind(term: &Term) -> &'static str {

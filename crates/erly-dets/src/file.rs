@@ -16,14 +16,34 @@ const MD5_DIGEST_SPAN_LEN: usize = 156; // HEADSZ(188) - MD5SZ(16) - FL_BASE(4) 
 /// OTP `dets_v9.erl`'s `?BIG`, the range passed to legacy `phash/2`.
 const LEGACY_DETS_PHASH_RANGE: u64 = 0x03ff_ffff;
 
-/// One DETS object plus its key. The key is the tuple element at
-/// `header.keypos` (1-indexed).
+/// One DETS object with access to its key at `header.keypos`.
+///
+/// The decoded tuple is stored once. A validated private index lets
+/// [`DetsObject::key`] borrow the key without cloning its term tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetsObject {
-    /// The key extracted from the stored tuple at `keypos`.
-    pub key: Term,
-    /// The full stored object (always a tuple).
-    pub object: Term,
+    pub(crate) key_index: usize,
+    pub(crate) object: Term,
+}
+
+impl DetsObject {
+    /// Borrow the key tuple element selected by the DETS `keypos`.
+    pub fn key(&self) -> &Term {
+        let Term::Tuple(elements) = &self.object else {
+            unreachable!("DetsObject construction validates tuple shape");
+        };
+        &elements[self.key_index]
+    }
+
+    /// Borrow the full stored object tuple.
+    pub fn object(&self) -> &Term {
+        &self.object
+    }
+
+    /// Consume this value and return the full stored object tuple.
+    pub fn into_object(self) -> Term {
+        self.object
+    }
 }
 
 /// A parsed DETS v9 file.
@@ -96,7 +116,7 @@ impl<'a> DetsFile<'a> {
         let mut hits = Vec::new();
         for object in ObjectIter::for_slot(self, slot) {
             let object = object?;
-            if &object.key == key {
+            if object.key() == key {
                 hits.push(object);
             }
         }
@@ -107,7 +127,7 @@ impl<'a> DetsFile<'a> {
         let mut hits = Vec::new();
         for object in self.objects() {
             let object = object?;
-            if &object.key == key {
+            if object.key() == key {
                 hits.push(object);
             }
         }

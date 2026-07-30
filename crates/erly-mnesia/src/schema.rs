@@ -23,7 +23,7 @@ pub fn parse_schema(bytes: &[u8]) -> Result<Schema, MnesiaError> {
     let mut tables: Vec<Cstruct> = Vec::with_capacity(capacity);
     for obj in dets.objects() {
         let obj = obj.map_err(|source| MnesiaError::Schema { source })?;
-        let cstruct = decode_schema_row(obj.object)?;
+        let cstruct = decode_schema_row(obj.into_object())?;
         tables.push(cstruct);
     }
     Ok(Schema { tables })

@@ -209,9 +209,10 @@ impl TableView {
                 ops,
                 ..
             } => fold_disc_copies(*table_type, records, ops),
-            TableView::DiscOnlyCopies { objects } => {
-                objects.iter().map(|o| o.object.clone()).collect()
-            }
+            TableView::DiscOnlyCopies { objects } => objects
+                .iter()
+                .map(|object| object.object().clone())
+                .collect(),
             TableView::RamCopies | TableView::External { .. } => Vec::new(),
         }
     }

@@ -72,8 +72,10 @@ fn target_slot(file: &DetsFile<'_>, key: &Term) -> u32 {
 fn key_with_marker(file: &DetsFile<'_>, marker: &str) -> Term {
     file.objects()
         .map(Result::unwrap)
-        .find_map(|object| match &object.object {
-            Term::Tuple(elements) if elements.get(1) == Some(&atom(marker)) => Some(object.key),
+        .find_map(|object| match object.object() {
+            Term::Tuple(elements) if elements.get(1) == Some(&atom(marker)) => {
+                Some(object.key().clone())
+            }
             _ => None,
         })
         .unwrap_or_else(|| panic!("fixture contains marker {marker}"))
@@ -92,10 +94,10 @@ fn set_lookup_hits_single_object() {
 
     let hits = dets.lookup(&Term::SmallInteger(5)).expect("lookup");
     assert_eq!(hits.len(), 1, "set key holds at most one object");
-    assert_eq!(hits[0].key, Term::SmallInteger(5));
+    assert_eq!(hits[0].key(), &Term::SmallInteger(5));
     assert_eq!(
-        hits[0].object,
-        Term::Tuple(vec![
+        hits[0].object(),
+        &Term::Tuple(vec![
             Term::SmallInteger(5),
             atom("epsilon"),
             Term::Integer(12345),
@@ -112,7 +114,7 @@ fn set_lookup_compound_key() {
     let key = Term::Tuple(vec![atom("compound"), atom("key")]);
     let hits = dets.lookup(&key).expect("lookup");
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].key, key);
+    assert_eq!(hits[0].key(), &key);
 }
 
 /// A key that is not present returns an empty vector, not an error.
@@ -152,7 +154,7 @@ fn bag_lookup_returns_all_objects_for_key() {
     let hits = dets.lookup(&atom("one")).expect("lookup");
     let values: Vec<Term> = hits
         .iter()
-        .map(|o| match &o.object {
+        .map(|o| match o.object() {
             Term::Tuple(elems) => elems[1].clone(),
             other => panic!("expected tuple object, got {other:?}"),
         })
@@ -165,7 +167,7 @@ fn bag_lookup_returns_all_objects_for_key() {
 
     // Every returned object carries the queried key.
     for hit in &hits {
-        assert_eq!(hit.key, atom("one"));
+        assert_eq!(hit.key(), &atom("one"));
     }
 }
 
@@ -178,8 +180,8 @@ fn bag_lookup_single_object_key() {
     let hits = dets.lookup(&atom("three")).expect("lookup");
     assert_eq!(hits.len(), 1);
     assert_eq!(
-        hits[0].object,
-        Term::Tuple(vec![atom("three"), atom("only")])
+        hits[0].object(),
+        &Term::Tuple(vec![atom("three"), atom("only")])
     );
 }
 
@@ -193,7 +195,7 @@ fn duplicate_bag_lookup_keeps_duplicates() {
     let hits = dets.lookup(&atom("key3")).expect("lookup");
     assert_eq!(hits.len(), 3, "duplicate_bag retains all three dupes");
     for hit in &hits {
-        assert_eq!(hit.object, Term::Tuple(vec![atom("key3"), atom("dupe")]));
+        assert_eq!(hit.object(), &Term::Tuple(vec![atom("key3"), atom("dupe")]));
     }
 }
 
@@ -223,8 +225,8 @@ fn indexed_lookup_filters_same_slot_collisions() {
             let hits = dets.lookup(&key).expect("indexed collision lookup");
             assert_eq!(hits.len(), 1, "{fixture}: collision must be filtered");
             assert_eq!(
-                hits[0].object,
-                Term::Tuple(vec![key, atom(marker)]),
+                hits[0].object(),
+                &Term::Tuple(vec![key, atom(marker)]),
                 "{fixture}: exact key selects its own object"
             );
         }
@@ -247,7 +249,7 @@ fn indexed_lookup_supports_compound_and_identity_keys() {
             let key = key_with_marker(&dets, marker);
             let hits = dets.lookup(&key).expect("indexed lookup");
             assert_eq!(hits.len(), 1, "{fixture}: {marker}");
-            assert_eq!(hits[0].key, key, "{fixture}: {marker}");
+            assert_eq!(hits[0].key(), &key, "{fixture}: {marker}");
         }
         assert!(
             dets.lookup(&atom("absent"))
@@ -289,7 +291,7 @@ fn indexed_lookup_falls_back_for_native_records() {
 
         let hits = dets.lookup(&key).expect("exact native-record fallback");
         assert_eq!(hits.len(), 1, "{fixture}");
-        assert_eq!(hits[0].key, key, "{fixture}");
+        assert_eq!(hits[0].key(), &key, "{fixture}");
     }
 }
 
@@ -303,12 +305,12 @@ fn indexed_lookup_reaches_grown_split_slots() {
     let key = dets
         .objects()
         .map(Result::unwrap)
-        .map(|object| object.key)
+        .map(|object| object.key().clone())
         .find(|key| target_slot(&dets, key) >= dets.header().m)
         .expect("grown fixture has an object in a split slot");
     let hits = dets.lookup(&key).expect("lookup split slot");
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].key, key);
+    assert_eq!(hits[0].key(), &key);
 }
 
 /// Point lookup consults only its target collection: unrelated corruption is

@@ -197,7 +197,7 @@ fn oracle_matches_every_fixture() {
                 let obj = res.unwrap_or_else(|e| {
                     panic!("{}: object decode failed: {e}", entry.fixture);
                 });
-                hex(&erly_etf::encode_with_prefix(&obj.object))
+                hex(&erly_etf::encode_with_prefix(obj.object()))
             })
             .collect();
         our_hex.sort();

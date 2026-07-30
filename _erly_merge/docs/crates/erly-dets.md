@@ -134,13 +134,18 @@ impl<'a> DetsFile<'a> {
         -> Result<Vec<DetsObject>, DetsError>;
 }
 
-/// One DETS object plus its key. The key is the tuple element
-/// at `header.keypos` (1-indexed); for a `set` type with a
-/// single field, key and object may coincide.
+/// One DETS object with access to the key tuple element selected
+/// by `header.keypos` (1-indexed). The decoded tuple is stored
+/// once; the key accessor borrows from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetsObject {
-    pub key: erly_etf::Term,
-    pub object: erly_etf::Term,
+    // private fields
+}
+
+impl DetsObject {
+    pub fn key(&self) -> &erly_etf::Term;
+    pub fn object(&self) -> &erly_etf::Term;
+    pub fn into_object(self) -> erly_etf::Term;
 }
 
 /// Parsed DETS v9 file-header fields. All fields surfaced; no
@@ -666,7 +671,8 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
    in-progress writes (e.g. crash-snapshot inspection), we
    loosen to surface-by-default.
 2. **`DetsObject` shape vs raw `Term` iterator.** v0.1
-   surfaces a `(key, object)` pair extracted via `keypos`.
+   surfaces key and object access through a value that stores
+   one tuple plus its validated `keypos` index.
    A simpler alternative is to return the raw `Term` and let
    the caller extract. The pair shape is ergonomic for the
    common "filter by key" pattern; the raw shape is one
