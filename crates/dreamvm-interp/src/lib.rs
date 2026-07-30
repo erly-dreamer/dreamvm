@@ -601,6 +601,11 @@ pub struct InitArgs {
     /// `-extra` flag was present. Returned as-is by
     /// `init:get_plain_arguments/0`.
     pub plain_arguments: Vec<String>,
+    /// Concrete `.boot` path returned by `init:script_name/0`.
+    ///
+    /// The CLI resolves this before BEAM code runs so the BIF dispatch path
+    /// never performs a synchronous filesystem query on a scheduler thread.
+    script_name: Option<String>,
     /// Select the interactive Erlang shell path documented in
     /// `docs/design/interactive-erl-shell.md`.
     ///
@@ -662,6 +667,7 @@ impl InitArgs {
             flags,
             ordered_flags,
             plain_arguments: Vec::new(),
+            script_name: None,
             interactive_shell: false,
             config_descriptors: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
@@ -675,6 +681,17 @@ impl InitArgs {
     pub fn with_plain_arguments(mut self, args: Vec<String>) -> Self {
         self.plain_arguments = args;
         self
+    }
+
+    /// Attach the concrete `.boot` path returned by `init:script_name/0`.
+    pub fn with_script_name(mut self, script_name: impl Into<String>) -> Self {
+        self.script_name = Some(script_name.into());
+        self
+    }
+
+    /// Return the concrete `.boot` path prepared during runtime startup.
+    pub fn script_name(&self) -> Option<&str> {
+        self.script_name.as_deref()
     }
 
     /// Mark this `InitArgs` as describing an interactive-shell boot.
@@ -3841,31 +3858,20 @@ fn dispatch_init<P: SchedulingPolicy>(
         // including the default `$ROOT/bin/start.boot` when no `-boot` flag was
         // supplied.
         ("script_name", 0) => {
-            let requested = ctx
+            let resolved = ctx
                 .init_args
                 .as_deref()
-                .and_then(|args| args.get("boot"))
-                .and_then(|occurrences| occurrences.last())
-                .and_then(|values| values.first())
-                .map(String::as_str)
-                .unwrap_or("start");
-            let as_given = if requested.ends_with(".boot") {
-                std::path::PathBuf::from(requested)
-            } else {
-                std::path::PathBuf::from(format!("{requested}.boot"))
-            };
-            let resolved = if as_given.is_file() {
-                as_given
-            } else if let Some(root) = root.as_deref() {
-                let requested = requested.strip_prefix("$ROOT/").unwrap_or(requested);
-                let requested = requested.strip_suffix(".boot").unwrap_or(requested);
-                std::path::Path::new(root)
-                    .join("bin")
-                    .join(format!("{requested}.boot"))
-            } else {
-                as_given
-            };
-            Some(Ok(charlist_from_str(&resolved.to_string_lossy())))
+                .and_then(InitArgs::script_name)
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| {
+                    let fallback = if let Some(root) = root.as_deref() {
+                        std::path::Path::new(root).join("bin").join("start.boot")
+                    } else {
+                        std::path::PathBuf::from("start.boot")
+                    };
+                    std::borrow::Cow::Owned(fallback.to_string_lossy().into_owned())
+                });
+            Some(Ok(charlist_from_str(&resolved)))
         }
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
         ("get_argument", 1) => {
@@ -36793,6 +36799,19 @@ mod tests {
             }
         }
         chars.into_iter().collect()
+    }
+
+    #[test]
+    fn init_script_name_returns_the_startup_resolved_path() {
+        let init_args = InitArgs::new().with_script_name("/opt/dream/bin/custom.boot");
+        let result =
+            call_dispatch_init_with_init_args("script_name", &init_args).expect("intercept");
+        let script_name = result.expect("script name");
+
+        assert_eq!(
+            charlist_to_string(script_name),
+            "/opt/dream/bin/custom.boot"
+        );
     }
 
     // -----------------------------------------------------------------------

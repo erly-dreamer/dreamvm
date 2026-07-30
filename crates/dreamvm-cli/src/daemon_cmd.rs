@@ -4020,6 +4020,7 @@ async fn run_node(
         effective_vm_args,
         may_own_native_dist,
     )?;
+    seed_init_script_name(&mut scheduler, &args, &bundle)?;
     let dynamic_remsh =
         config.node.is_none() && matches!(deferred_remsh, Some(DeferredRemoteShell::Erlang(_)));
     if dynamic_remsh
@@ -6611,6 +6612,37 @@ fn configure_init_args(
         .with_config_descriptors(config_descriptors);
     scheduler.set_init_args(init_args);
     Ok(deferred_remsh)
+}
+
+/// Resolve `init:script_name/0` before BEAM code reaches a scheduler thread.
+///
+/// This follows the same named-boot search as [`run_boot_script`], including
+/// the default `$ROOT/bin/start.boot` path when no explicit boot flag exists.
+fn seed_init_script_name(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) -> Result<(), DaemonError> {
+    let otp = resolve_otp_source(args, bundle)?;
+    let requested = args.boot.as_deref().unwrap_or_else(|| Path::new("start"));
+    let script_name = if requested.is_file() {
+        requested.to_path_buf()
+    } else {
+        resolve_boot_value(&requested.to_string_lossy(), &otp).ok_or_else(|| {
+            DaemonError::usage(format!(
+                "cannot resolve init script name {:?}: no such .boot file",
+                requested.display()
+            ))
+        })?
+    };
+
+    let current = Arc::clone(&*scheduler.init_args());
+    let updated = current
+        .as_ref()
+        .clone()
+        .with_script_name(script_name.to_string_lossy().into_owned());
+    scheduler.set_init_args(updated);
+    Ok(())
 }
 
 /// Execute the OTP erl-shim flags (`-s`, `-run`, `-eval`) that were passed on
@@ -14891,6 +14923,29 @@ mod tests {
             erl_flags: Vec::new(),
             erlexec_prepared: false,
         }
+    }
+
+    #[test]
+    fn seed_init_script_name_caches_the_default_boot_path() {
+        let otp = tempfile::TempDir::new().unwrap();
+        let bin = otp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let start = bin.join("start.boot");
+        std::fs::write(&start, b"").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.otp_root = Some(otp.path().to_string_lossy().into_owned());
+        let bundle = dreamvm_code_server::RuntimeBundle::minimal(
+            dreamvm_code_server::ApplicationBundle::empty(),
+        );
+        let mut scheduler = test_scheduler();
+
+        seed_init_script_name(&mut scheduler, &args, &bundle).unwrap();
+
+        assert_eq!(
+            scheduler.init_args().script_name(),
+            Some(start.to_string_lossy().as_ref())
+        );
     }
 
     #[tokio::test]
