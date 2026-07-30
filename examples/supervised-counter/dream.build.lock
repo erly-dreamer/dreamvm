@@ -1223,6 +1223,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-term",
  "erly-symbols",
+ "hashbrown 0.17.1",
  "inventory",
  "itoa",
  "num-bigint",
@@ -1691,9 +1692,11 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",
+ "dreamvm-loader",
  "dreamvm-native-code",
  "dreamvm-resources",
  "dreamvm-term",
+ "sha2",
  "smallvec",
  "stacker",
  "thiserror",
@@ -2312,6 +2315,7 @@ dependencies = [
  "erly-symbols",
  "erly-term-hash",
  "flate2",
+ "smallvec",
  "thiserror",
 ]
 

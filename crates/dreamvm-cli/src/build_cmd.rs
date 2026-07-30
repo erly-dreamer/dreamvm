@@ -2099,6 +2099,14 @@ fn materialize_static_application_artifacts(
     let catalog = generate_static_artifact_catalog(&provenance)?;
     write_exact_artifact_file(&staging.path().join("catalog.rs"), catalog.as_bytes())?;
 
+    if generated_directories_match(staging.path(), &destination).map_err(|error| {
+        BuildError::AotArtifact(format!(
+            "cannot compare generated artifact directory {}: {error}",
+            destination.display()
+        ))
+    })? {
+        return Ok(());
+    }
     remove_generated_directory(&destination)?;
     let staged = staging.keep();
     std::fs::rename(&staged, &destination).map_err(|error| {
@@ -2108,6 +2116,55 @@ fn materialize_static_application_artifacts(
         ))
     })?;
     Ok(())
+}
+
+fn generated_directories_match(expected: &Path, actual: &Path) -> std::io::Result<bool> {
+    let actual_metadata = match std::fs::symlink_metadata(actual) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !actual_metadata.file_type().is_dir() {
+        return Ok(false);
+    }
+
+    let entries = |directory: &Path| -> std::io::Result<
+        std::collections::BTreeMap<std::ffi::OsString, PathBuf>,
+    > {
+        std::fs::read_dir(directory)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), entry.path()))
+            })
+            .collect()
+    };
+    let expected_entries = entries(expected)?;
+    let actual_entries = entries(actual)?;
+    if expected_entries.keys().ne(actual_entries.keys()) {
+        return Ok(false);
+    }
+
+    for (name, expected_path) in expected_entries {
+        let actual_path = &actual_entries[&name];
+        let expected_metadata = std::fs::symlink_metadata(&expected_path)?;
+        let actual_metadata = std::fs::symlink_metadata(actual_path)?;
+        let expected_type = expected_metadata.file_type();
+        let actual_type = actual_metadata.file_type();
+        if expected_type.is_dir() && actual_type.is_dir() {
+            if !generated_directories_match(&expected_path, actual_path)? {
+                return Ok(false);
+            }
+        } else if expected_type.is_file() && actual_type.is_file() {
+            if expected_metadata.len() != actual_metadata.len()
+                || std::fs::read(&expected_path)? != std::fs::read(actual_path)?
+            {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn is_application_beam_path(path: &Path) -> bool {
@@ -4493,6 +4550,19 @@ mod tests {
             )));
         }
 
+        let catalog_path = artifact_root.join("catalog.rs");
+        let mut catalog_permissions = std::fs::metadata(&catalog_path).unwrap().permissions();
+        catalog_permissions.set_readonly(true);
+        std::fs::set_permissions(&catalog_path, catalog_permissions).unwrap();
+        #[cfg(unix)]
+        let original_identity = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                std::fs::metadata(&artifact_root).unwrap().ino(),
+                std::fs::metadata(&catalog_path).unwrap().ino(),
+            )
+        };
+
         materialize_static_application_artifacts(
             &generated,
             &bundle.applications,
@@ -4502,6 +4572,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first, static_artifact_files(&artifact_root));
+        assert!(
+            std::fs::metadata(&catalog_path)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "byte-identical static artifacts must retain their metadata"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                original_identity,
+                (
+                    std::fs::metadata(&artifact_root).unwrap().ino(),
+                    std::fs::metadata(&catalog_path).unwrap().ino(),
+                )
+            );
+        }
 
         std::fs::write(
             application_root.join("ebin/bignum_literal.beam"),
