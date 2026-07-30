@@ -96,8 +96,9 @@ protocol and must be released on match, timeout, or interruption.
 
 `ApplyFunContinuation` stores resumable state for higher-order list, map, and
 ETS operations. Algorithm drivers live in their BIF crates. Every stored term
-must appear in `term_roots_mut`; the arena build also detaches the continuation
-before it survives another scheduler slot.
+must pass through `visit_term_roots_mut`; the visitor avoids collector-time
+iterator allocation. The arena build also detaches the continuation before it
+survives another scheduler slot.
 
 `BifFn`, `BifRegistration`, and `BifDeclaration` are the shared stateless-BIF
 inventory vocabulary. `BifCostModel` is the executable descriptor vocabulary:

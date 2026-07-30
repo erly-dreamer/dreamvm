@@ -21,6 +21,7 @@ smallvec = { version = "1", features = ["union"] }
 
 [dev-dependencies]
 serde = { workspace = true }
+stats_alloc = "0.1"
 toml = { workspace = true }
 
 [lints]

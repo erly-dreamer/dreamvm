@@ -447,15 +447,15 @@ pub struct PendingApplyFun {
 }
 
 impl PendingApplyFun {
-    /// Mutable references to every collectable
-    /// `Term` slot the parked HO-BIF continuation holds, so a copying GC can
-    /// trace + rewrite them in place. A parked continuation outlives the slot
-    /// that installed it; its accumulator / input-snapshot cons spines would be
-    /// reclaimed by a collection between park and resume unless the trace reaches
-    /// them here. OTP roots NIF/BIF trap state the same way (`erl_gc.c`
+    /// Visit every mutable collectable `Term` slot the parked HO-BIF
+    /// continuation holds, so a copying GC can trace and rewrite them in
+    /// place. A parked continuation outlives the slot that installed it; its
+    /// accumulator and input-snapshot cons spines would be reclaimed by a
+    /// collection between park and resume unless the trace reaches them here.
+    /// OTP roots NIF/BIF trap state the same way (`erl_gc.c`
     /// `setup_rootset` -> `erts_setup_nif_export_rootset`).
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut dreamvm_term::Term> {
-        self.continuation.term_roots_mut()
+    pub fn visit_term_roots_mut<'a>(&'a mut self, visit: impl FnMut(&'a mut dreamvm_term::Term)) {
+        self.continuation.visit_term_roots_mut(visit);
     }
 }
 

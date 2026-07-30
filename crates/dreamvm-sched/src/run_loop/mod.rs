@@ -2812,7 +2812,7 @@ impl Scheduler {
                             roots.extend(exc.term_roots_mut());
                         }
                         for paf in task.interp.pending_apply_fun.iter_mut() {
-                            roots.extend(paf.term_roots_mut());
+                            paf.visit_term_roots_mut(|root| roots.push(root));
                         }
                         if let Some(continuation) = task.interp.yielding_bif.as_mut() {
                             roots.extend(continuation.term_roots_mut());
@@ -3039,9 +3039,11 @@ impl Scheduler {
                             }
                         }
                         for (n, paf) in task.interp.pending_apply_fun.iter_mut().enumerate() {
-                            for (m, t) in paf.term_roots_mut().enumerate() {
+                            let mut m = 0;
+                            paf.visit_term_roots_mut(|t| {
                                 report(&format!("interp.pending_apply_fun[{n}].root[{m}]"), t);
-                            }
+                                m += 1;
+                            });
                         }
                         if let Some(continuation) = task.interp.yielding_bif.as_mut() {
                             for (n, term) in continuation.term_roots_mut().enumerate() {
