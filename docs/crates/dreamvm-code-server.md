@@ -77,6 +77,11 @@ filesystem path and atoms such as `preloaded` or `cover_compiled`.
 still available. `can_load` is the side-effect-free callable-slot and pending
 candidate check used by higher-level reload coordination.
 
+A registry entry exists only while the module has a current, old, or pending
+generation. Aborting a first load, rejecting an immediately committed first
+load after `on_load`, or purging the old generation of a deleted module removes
+the entry instead of retaining an uncallable module name.
+
 `ensure_loaded` is the eager loading path. It short-circuits when a current
 generation exists; otherwise it resolves `<module>.beam`, reads and parses the
 bytes, asks the caller to lower the parsed module with VM-owned atom and BIF

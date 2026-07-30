@@ -246,6 +246,10 @@ impl ModuleEntry {
             pending: None,
         }
     }
+
+    fn has_generation(&self) -> bool {
+        self.curr.is_some() || self.old.is_some() || self.pending.is_some()
+    }
 }
 
 /// Module-keyed native state attached to one exact code generation.
@@ -941,7 +945,7 @@ impl CodeServer {
             if let Some(nif) = &mut candidate.nif {
                 nif.unlink_resource_types();
             }
-            entry.curr.is_none() && entry.old.is_none()
+            !entry.has_generation()
         };
         if remove_entry {
             self.modules.remove(&name);
@@ -1347,21 +1351,27 @@ impl CodeServer {
     /// Discard an immediately committed generation after a failed legacy
     /// `on_load`, restoring the complete old generation when one exists.
     pub(crate) fn discard_failed_current(&mut self, name: &Atom) {
-        let Some(entry) = self.modules.get_mut(name) else {
-            return;
+        let remove_entry = {
+            let Some(entry) = self.modules.get_mut(name) else {
+                return;
+            };
+            entry.curr = None;
+            entry.info = None;
+            entry.source_path = None;
+            if let Some(nif) = &mut entry.nif {
+                nif.unlink_resource_types();
+            }
+            entry.nif = None;
+            if entry.old.is_some() {
+                entry.curr = entry.old.take();
+                entry.info = entry.info_old.take();
+                entry.source_path = entry.source_path_old.take();
+                entry.nif = entry.nif_old.take();
+            }
+            !entry.has_generation()
         };
-        entry.curr = None;
-        entry.info = None;
-        entry.source_path = None;
-        if let Some(nif) = &mut entry.nif {
-            nif.unlink_resource_types();
-        }
-        entry.nif = None;
-        if entry.old.is_some() {
-            entry.curr = entry.old.take();
-            entry.info = entry.info_old.take();
-            entry.source_path = entry.source_path_old.take();
-            entry.nif = entry.nif_old.take();
+        if remove_entry {
+            self.modules.remove(name);
         }
     }
 
@@ -1768,7 +1778,7 @@ impl CodeServer {
     /// no-op. This is the old-generation slot clear OTP's `erts_code_purger`
     /// performs after its scan.
     pub fn remove_old(&mut self, name: &Atom) {
-        if let Some(entry) = self.modules.get_mut(name) {
+        let remove_entry = self.modules.get_mut(name).is_some_and(|entry| {
             entry.old = None;
             entry.info_old = None;
             entry.source_path_old = None;
@@ -1776,6 +1786,10 @@ impl CodeServer {
                 nif.unlink_resource_types();
             }
             entry.nif_old = None;
+            !entry.has_generation()
+        });
+        if remove_entry {
+            self.modules.remove(name);
         }
     }
 }
@@ -2519,6 +2533,23 @@ mod tests {
         let entry = cs.entry(&make_atom("m")).unwrap();
         assert!(entry.old.is_none(), "old must be cleared after remove_old");
         assert!(entry.curr.is_some(), "curr must be untouched by remove_old");
+    }
+
+    #[test]
+    fn remove_old_prunes_a_deleted_module_entry() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (module, info) = make_module("m");
+        assert_eq!(cs.load_module(module, info), LoadResult::Loaded);
+        assert_eq!(cs.delete_current(&name), DeleteResult::Deleted);
+        assert!(cs.is_registered(&name));
+
+        cs.remove_old(&name);
+
+        assert!(!cs.is_registered(&name));
+        assert!(cs.entry(&name).is_none());
+        assert_eq!(cs.len(), 0);
+        assert_eq!(cs.iter().count(), 0);
     }
 
     #[test]

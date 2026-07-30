@@ -443,6 +443,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_finish_failure_prunes_an_immediately_committed_first_load() {
+        let purger = PurgerState::new();
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (module, info) = make_module("m");
+        assert_eq!(cs.load_module(module, info), LoadResult::Loaded);
+
+        let result =
+            purger.finish_after_on_load(&name, OnLoadResult::Fail("bad".to_owned()), &mut cs);
+
+        assert!(matches!(result, OnLoadResult::Fail(_)));
+        assert!(!cs.is_registered(&name));
+        assert!(cs.entry(&name).is_none());
+        assert_eq!(cs.len(), 0);
+        assert_eq!(cs.iter().count(), 0);
+    }
+
+    #[test]
     fn legacy_finish_never_finalizes_a_pending_candidate_by_name() {
         let purger = PurgerState::new();
         let mut cs = CodeServer::new();
