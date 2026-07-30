@@ -59,6 +59,20 @@ fn trace_ets_pg(op: &str, table_arg: &Term, key_arg: &Term, result_summary: Opti
     );
 }
 
+fn insert_trace_key(object: &Term) -> &Term {
+    match object.view() {
+        ReprView::Tuple(elems) if !elems.is_empty() => &elems[0],
+        _ => object,
+    }
+}
+
+fn trace_ets_pg_insert(table_arg: &Term, object: &Term) {
+    if !tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
+        return;
+    }
+    trace_ets_pg("insert", table_arg, insert_trace_key(object), None);
+}
+
 // ---------------------------------------------------------------------------
 // EtsBifFn
 // ---------------------------------------------------------------------------
@@ -136,12 +150,7 @@ fn shim_insert_2(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    // Extract key from the tuple being inserted for the trace (first element of the tuple).
-    let key_for_trace: Term = match args[1].view() {
-        ReprView::Tuple(elems) if !elems.is_empty() => elems[0].clone(),
-        _ => args[1].clone(),
-    };
-    trace_ets_pg("insert", &args[0], &key_for_trace, None);
+    trace_ets_pg_insert(&args[0], &args[1]);
     // insert is &self (per-table lock only): read lock.
     ets.read()
         .expect("ets registry lock poisoned")
@@ -2156,6 +2165,18 @@ impl Default for EtsHoBifTable {
 mod tests {
     use super::*;
     use dreamvm_term::ReprOwned;
+
+    #[test]
+    fn insert_trace_key_borrows_the_object_or_tuple_key() {
+        let scalar = Term::int(7);
+        assert!(std::ptr::eq(insert_trace_key(&scalar), &scalar));
+
+        let object = Term::tuple(vec![Term::int(11), Term::int(13)]);
+        let ReprView::Tuple(elements) = object.view() else {
+            panic!("expected tuple");
+        };
+        assert!(std::ptr::eq(insert_trace_key(&object), &elements[0]));
+    }
 
     // -----------------------------------------------------------------------
     // ETS_BIF_REGISTRY coverage
