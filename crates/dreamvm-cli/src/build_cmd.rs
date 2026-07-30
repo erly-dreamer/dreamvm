@@ -1207,7 +1207,10 @@ pub fn generate_main_rs(
          \n\
          {uses}\n\
          fn main() -> std::process::ExitCode {{\n\
-         \x20   aot::retain_linked_artifacts();\n\
+         \x20   if let Err(error) = aot::validate_linked_artifacts() {{\n\
+         \x20       eprintln!(\"dreamvm: invalid linked static artifact: {{error}}\");\n\
+         \x20       return std::process::ExitCode::FAILURE;\n\
+         \x20   }}\n\
          \x20   dreamvm_cli::register_build_info(dreamvm_cli::BuildInfo {{\n\
          \x20       runtime_profile: {runtime_profile:?}.to_string(),\n\
          \x20       otp_archive_sha256: {otp_archive_sha256},\n\
@@ -1865,7 +1868,7 @@ fn materialize_application_bundle(
 }
 
 const STATIC_ARTIFACT_TARGET: &str = "x86_64-unknown-linux-gnu";
-const STATIC_ARTIFACT_PROVENANCE_MAGIC: &[u8] = b"DREAM_AOT_ASSEMBLY_V2";
+const STATIC_ARTIFACT_PROVENANCE_MAGIC: &[u8] = b"DREAM_AOT_ASSEMBLY_V3";
 const STATIC_ARTIFACT_LINK_PLAN_MAGIC: &str = "DREAM_AOT_LINK_PLAN_V1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1878,14 +1881,33 @@ struct StaticArtifactProvenance {
     object: [u8; 32],
     manifest: [u8; 32],
     catalog: String,
-    entries: Vec<(u32, String)>,
+    entries: Vec<StaticEntryProvenance>,
+    materials: Vec<StaticMaterialProvenance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaticEntryProvenance {
+    definition: dreamvm_native_code::NativeFunctionIdentity,
+    ordinal: u32,
+    symbol: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaticMaterialProvenance {
+    definition: dreamvm_native_code::NativeFunctionIdentity,
+    ordinal: u32,
+    symbol: String,
+    byte_len: u64,
+    sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StaticLinkedArtifact {
     artifact: [u8; 32],
+    manifest: [u8; 32],
     catalog: String,
-    entries: Vec<(u32, String)>,
+    entries: Vec<StaticEntryProvenance>,
+    materials: Vec<StaticMaterialProvenance>,
 }
 
 fn materialize_static_application_artifacts(
@@ -2046,7 +2068,22 @@ fn materialize_static_application_artifacts(
                     entries: registration
                         .entries()
                         .iter()
-                        .map(|entry| (entry.ordinal().get(), entry.symbol().linker_name()))
+                        .map(|entry| StaticEntryProvenance {
+                            definition: entry.symbol().function(),
+                            ordinal: entry.ordinal().get(),
+                            symbol: entry.symbol().linker_name(),
+                        })
+                        .collect(),
+                    materials: registration
+                        .materials()
+                        .iter()
+                        .map(|material| StaticMaterialProvenance {
+                            definition: material.definition(),
+                            ordinal: material.ordinal().get(),
+                            symbol: material.linker_name(registration.artifact()),
+                            byte_len: material.identity().byte_len(),
+                            sha256: *material.identity().sha256().as_bytes(),
+                        })
                         .collect(),
                 });
             }
@@ -2255,9 +2292,26 @@ fn encode_static_artifact_provenance(
             ))
         })?;
         bytes.extend_from_slice(&entry_count.to_le_bytes());
-        for (ordinal, symbol) in &record.entries {
-            bytes.extend_from_slice(&ordinal.to_le_bytes());
-            encode_artifact_string(&mut bytes, symbol)?;
+        for entry in &record.entries {
+            bytes.extend_from_slice(&entry.definition.entry_label().to_le_bytes());
+            bytes.push(entry.definition.role().code());
+            bytes.extend_from_slice(&entry.ordinal.to_le_bytes());
+            encode_artifact_string(&mut bytes, &entry.symbol)?;
+        }
+        let material_count = u32::try_from(record.materials.len()).map_err(|_| {
+            BuildError::AotArtifact(format!(
+                "module {:?} has too many static materials",
+                record.module
+            ))
+        })?;
+        bytes.extend_from_slice(&material_count.to_le_bytes());
+        for material in &record.materials {
+            bytes.extend_from_slice(&material.definition.entry_label().to_le_bytes());
+            bytes.push(material.definition.role().code());
+            bytes.extend_from_slice(&material.ordinal.to_le_bytes());
+            encode_artifact_string(&mut bytes, &material.symbol)?;
+            bytes.extend_from_slice(&material.byte_len.to_le_bytes());
+            bytes.extend_from_slice(&material.sha256);
         }
     }
     Ok(bytes)
@@ -2270,8 +2324,10 @@ fn linked_static_artifacts(
     for record in records {
         let linked = StaticLinkedArtifact {
             artifact: record.artifact,
+            manifest: record.manifest,
             catalog: record.catalog.clone(),
             entries: record.entries.clone(),
+            materials: record.materials.clone(),
         };
         match artifacts.entry(record.artifact) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -2298,8 +2354,8 @@ fn encode_static_artifact_link_plan(
         let digest = static_artifact_digest(&artifact.artifact);
         plan.push_str(&format!("object\tobjects/{digest}.o\n"));
         plan.push_str(&format!("retain\t{}\n", artifact.catalog));
-        for (_, symbol) in artifact.entries {
-            plan.push_str(&format!("retain\t{symbol}\n"));
+        for entry in artifact.entries {
+            plan.push_str(&format!("retain\t{}\n", entry.symbol));
         }
     }
     Ok(plan)
@@ -2311,11 +2367,13 @@ fn generate_static_artifact_catalog(
     let artifacts = linked_static_artifacts(records)?;
     let mut source =
         String::from("// GENERATED by `dreamvm build`. Runtime publication is separate.\n");
+    source.push_str("use dreamvm_native_code::StaticArtifactValidationError;\n");
     if !artifacts.is_empty() {
         source.push_str(
             "use dreamvm_native_code::{\n\
-             \x20   ArtifactEntryOrdinal, ArtifactKeyDigest, CodeCtx, NativeFrame,\n\
-             \x20   StaticArtifactRegistration, StaticEntryDescriptor,\n\
+             \x20   ArtifactEntryOrdinal, ArtifactKeyDigest, ArtifactMaterialOrdinal, CodeCtx,\n\
+             \x20   NativeFrame, NativeFunctionIdentity, NativeFunctionRole,\n\
+             \x20   StaticArtifactRegistration, StaticEntryDescriptor, StaticMaterialDescriptor,\n\
              };\n\n",
         );
     }
@@ -2323,25 +2381,60 @@ fn generate_static_artifact_catalog(
         let digest = static_artifact_digest(&artifact.artifact);
         let static_suffix = digest.to_ascii_uppercase();
         source.push_str("unsafe extern \"C\" {\n");
-        for (ordinal, symbol) in &artifact.entries {
+        for entry in &artifact.entries {
             source.push_str(&format!(
-                "\x20   #[link_name = {symbol:?}]\n\
-                 \x20   fn dream_aot_entry_{digest}_{ordinal}(\n\
+                "\x20   #[link_name = {:?}]\n\
+                 \x20   fn dream_aot_entry_{digest}_{}(\n\
                  \x20       frame: *mut NativeFrame,\n\
                  \x20       code: *const CodeCtx,\n\
-                 \x20   ) -> u64;\n"
+                 \x20   ) -> u64;\n",
+                entry.symbol, entry.ordinal,
+            ));
+        }
+        for (index, material) in artifact.materials.iter().enumerate() {
+            source.push_str(&format!(
+                "\x20   #[link_name = {:?}]\n\
+                 \x20   static dream_aot_material_{digest}_{index}: [u8; {}];\n",
+                material.symbol, material.byte_len
             ));
         }
         source.push_str("}\n\n");
         source.push_str(&format!(
+            "static DREAM_AOT_MANIFEST_{static_suffix}: &[u8] = include_bytes!(concat!(\n\
+             \x20   env!(\"CARGO_MANIFEST_DIR\"),\n\
+             \x20   \"/.dreamvm/aot/manifests/{digest}.manifest\"\n\
+             ));\n\n"
+        ));
+        source.push_str(&format!(
+            "static DREAM_AOT_MATERIALS_{static_suffix}: &[StaticMaterialDescriptor] = &[\n"
+        ));
+        for (index, material) in artifact.materials.iter().enumerate() {
+            source.push_str(&format!(
+                "\x20   StaticMaterialDescriptor::new(\n\
+                 \x20       NativeFunctionIdentity::new({}, {}),\n\
+                 \x20       ArtifactMaterialOrdinal::new({}),\n\
+                 \x20       unsafe {{ &dream_aot_material_{digest}_{index} }},\n\
+                 \x20   ),\n",
+                material.definition.entry_label(),
+                rust_native_function_role(material.definition.role()),
+                material.ordinal,
+            ));
+        }
+        source.push_str("];\n\n");
+        source.push_str(&format!(
             "static DREAM_AOT_ENTRIES_{static_suffix}: &[StaticEntryDescriptor] = &[\n"
         ));
-        for (ordinal, _) in &artifact.entries {
+        for entry in &artifact.entries {
             source.push_str(&format!(
-                "\x20   StaticEntryDescriptor {{\n\
-                 \x20       entry: dream_aot_entry_{digest}_{ordinal},\n\
-                 \x20       ordinal: ArtifactEntryOrdinal::new({ordinal}),\n\
-                 \x20   }},\n"
+                "\x20   StaticEntryDescriptor::new(\n\
+                 \x20       dream_aot_entry_{digest}_{},\n\
+                 \x20       NativeFunctionIdentity::new({}, {}),\n\
+                 \x20       ArtifactEntryOrdinal::new({}),\n\
+                 \x20   ),\n",
+                entry.ordinal,
+                entry.definition.entry_label(),
+                rust_native_function_role(entry.definition.role()),
+                entry.ordinal,
             ));
         }
         source.push_str("];\n\n");
@@ -2349,19 +2442,24 @@ fn generate_static_artifact_catalog(
             "#[used]\n\
              #[unsafe(export_name = {:?})]\n\
              static DREAM_AOT_CATALOG_{static_suffix}: StaticArtifactRegistration =\n\
-             \x20   StaticArtifactRegistration {{\n\
-             \x20       artifact: ArtifactKeyDigest::new({}),\n\
-             \x20       entries: DREAM_AOT_ENTRIES_{static_suffix},\n\
-             \x20   }};\n\n",
+             \x20   StaticArtifactRegistration::new(\n\
+             \x20       ArtifactKeyDigest::new({}),\n\
+             \x20       DREAM_AOT_MANIFEST_{static_suffix},\n\
+             \x20       DREAM_AOT_MATERIALS_{static_suffix},\n\
+             \x20       DREAM_AOT_ENTRIES_{static_suffix},\n\
+             \x20   );\n\n",
             artifact.catalog,
             rust_byte_array(&artifact.artifact),
         ));
     }
-    source.push_str("#[inline(never)]\npub(crate) fn retain_linked_artifacts() {\n");
+    source.push_str(
+        "#[inline(never)]\n\
+         pub(crate) fn validate_linked_artifacts() -> Result<(), StaticArtifactValidationError> {\n",
+    );
     for artifact in &artifacts {
         let static_suffix = static_artifact_digest(&artifact.artifact).to_ascii_uppercase();
         source.push_str(&format!(
-            "\x20   std::hint::black_box(&DREAM_AOT_CATALOG_{});\n",
+            "\x20   std::hint::black_box(DREAM_AOT_CATALOG_{}.validate()?);\n",
             static_suffix
         ));
     }
@@ -2370,9 +2468,22 @@ fn generate_static_artifact_catalog(
          \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
          \x20       \"/.dreamvm/aot/provenance.bin\"\n\
          \x20   )));\n\
+         \x20   Ok(())\n\
          }\n",
     );
     Ok(source)
+}
+
+fn rust_native_function_role(role: dreamvm_native_code::NativeFunctionRole) -> &'static str {
+    match role {
+        dreamvm_native_code::NativeFunctionRole::Entry => "NativeFunctionRole::Entry",
+        dreamvm_native_code::NativeFunctionRole::TailBody => "NativeFunctionRole::TailBody",
+        dreamvm_native_code::NativeFunctionRole::TailEntry => "NativeFunctionRole::TailEntry",
+        dreamvm_native_code::NativeFunctionRole::FusedCall => "NativeFunctionRole::FusedCall",
+        dreamvm_native_code::NativeFunctionRole::FusedBody => "NativeFunctionRole::FusedBody",
+        dreamvm_native_code::NativeFunctionRole::FusedEntry => "NativeFunctionRole::FusedEntry",
+        dreamvm_native_code::NativeFunctionRole::FusedTail => "NativeFunctionRole::FusedTail",
+    }
 }
 
 fn rust_byte_array(bytes: &[u8; 32]) -> String {
@@ -4280,13 +4391,18 @@ mod tests {
     }
 
     fn static_artifact_test_manifest(root: &Path, beam: &[u8]) -> BuildManifest {
+        let module = dreamvm_loader::parse_beam(beam)
+            .expect("static artifact fixture parses")
+            .name
+            .as_str()
+            .to_owned();
         std::fs::create_dir_all(root.join("ebin")).unwrap();
         std::fs::write(
             root.join("ebin/probe.app"),
-            b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [arith]}]}.",
+            format!("{{application, probe, [{{vsn, \"1.0.0\"}}, {{modules, [{module}]}}]}}."),
         )
         .unwrap();
-        std::fs::write(root.join("ebin/arith.beam"), beam).unwrap();
+        std::fs::write(root.join("ebin").join(format!("{module}.beam")), beam).unwrap();
         BuildManifest {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
@@ -4335,7 +4451,7 @@ mod tests {
         let generated = dir.path().join("generated");
         let manifest = static_artifact_test_manifest(
             &application_root,
-            dreamvm_test_fixtures::fixture_bytes("arith"),
+            dreamvm_test_fixtures::fixture_bytes("bignum_literal"),
         );
         let bundle = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
 
@@ -4389,6 +4505,10 @@ mod tests {
         assert!(link_plan.contains(&format!("retain\t{}", registration.catalog_linker_name())));
         let catalog = std::str::from_utf8(first.get("catalog.rs").unwrap()).unwrap();
         assert!(catalog.contains(&registration.catalog_linker_name()));
+        assert!(catalog.contains(&format!(
+            "/.dreamvm/aot/manifests/{}.manifest",
+            registration.artifact()
+        )));
         for entry in registration.entries() {
             assert!(
                 provenance
@@ -4397,6 +4517,23 @@ mod tests {
             );
             assert!(link_plan.contains(&format!("retain\t{}", entry.symbol().linker_name())));
             assert!(catalog.contains(&entry.symbol().linker_name()));
+        }
+        assert!(
+            !registration.materials().is_empty(),
+            "fixture must prove linked material generation"
+        );
+        for material in registration.materials() {
+            let symbol = material.linker_name(registration.artifact());
+            assert!(
+                provenance
+                    .windows(symbol.len())
+                    .any(|window| window == symbol.as_bytes())
+            );
+            assert!(catalog.contains(&symbol));
+            assert!(catalog.contains(&format!(
+                "ArtifactMaterialOrdinal::new({})",
+                material.ordinal().get()
+            )));
         }
 
         materialize_static_application_artifacts(
@@ -4409,7 +4546,11 @@ mod tests {
         .unwrap();
         assert_eq!(first, static_artifact_files(&artifact_root));
 
-        std::fs::write(application_root.join("ebin/arith.beam"), b"FOR1broken").unwrap();
+        std::fs::write(
+            application_root.join("ebin/bignum_literal.beam"),
+            b"FOR1broken",
+        )
+        .unwrap();
         let broken_bundle =
             materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
         let error = materialize_static_application_artifacts(
@@ -4433,14 +4574,14 @@ mod tests {
 
     #[test]
     fn generated_static_catalog_survives_release_dead_stripping() {
-        use object::{Object as _, ObjectSymbol as _};
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
         let dir = tempfile::tempdir().unwrap();
         let application_root = dir.path().join("probe");
         let generated = dir.path().join("generated");
         let manifest = static_artifact_test_manifest(
             &application_root,
-            dreamvm_test_fixtures::fixture_bytes("arith"),
+            dreamvm_test_fixtures::fixture_bytes("bignum_literal"),
         );
         let bundle = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
         materialize_static_application_artifacts(
@@ -4486,7 +4627,7 @@ mod tests {
              \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
              }\n\
              fn main() {\n\
-             \x20   aot::retain_linked_artifacts();\n\
+             \x20   aot::validate_linked_artifacts().unwrap();\n\
              }\n",
         )
         .unwrap();
@@ -4533,6 +4674,36 @@ mod tests {
                 executable.display()
             );
         }
+        let manifest_bytes = artifact_manifest.canonical_bytes();
+        assert!(
+            executable_bytes
+                .windows(manifest_bytes.len())
+                .any(|window| window == manifest_bytes),
+            "canonical manifest bytes are not embedded in {}",
+            executable.display()
+        );
+        assert!(
+            !registration.materials().is_empty(),
+            "fixture must emit at least one material"
+        );
+        for material in registration.materials() {
+            let name = material.linker_name(registration.artifact());
+            let symbol = executable_object
+                .symbol_by_name(&name)
+                .unwrap_or_else(|| panic!("{name} was stripped from {}", executable.display()));
+            assert!(symbol.is_definition());
+            let section = executable_object
+                .section_by_index(symbol.section_index().expect("material section"))
+                .expect("material section exists");
+            let offset =
+                usize::try_from(symbol.address() - section.address()).expect("material offset");
+            let size = usize::try_from(symbol.size()).expect("material size");
+            let bytes = &section.data().expect("material section bytes")[offset..offset + size];
+            material
+                .identity()
+                .validate_bytes(bytes)
+                .expect("linked material retains exact manifest identity");
+        }
         let provenance = std::fs::read(artifact_root.join("provenance.bin")).unwrap();
         assert!(
             executable_bytes
@@ -4541,6 +4712,10 @@ mod tests {
             "canonical artifact provenance is not embedded in {}",
             executable.display()
         );
+        let status = std::process::Command::new(&executable)
+            .status()
+            .expect("run release validation probe");
+        assert!(status.success(), "embedded descriptor validation failed");
     }
 
     #[test]

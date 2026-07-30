@@ -300,7 +300,9 @@ accepting assembly-owned runtime provenance.
 
 Portable literals and select-case vectors are embedded as canonical object
 data, as are pointer-free operand vectors. The current bit-syntax command
-family has an exhaustive typed encoding too. The static material decoder
+family has an exhaustive typed encoding too. Each canonical material data
+symbol is exported from the relocatable object so generated descriptor Rust
+can retain and reference its exact bytes. The static material decoder
 verifies the manifest identity before parsing, rejects noncanonical envelopes
 and typed payloads, and reconstructs every current material family without
 preallocating from an untrusted record count. Generated baseline-target

@@ -1,6 +1,11 @@
 //! Passive plans and descriptors for entries retained by static linking.
 
-use crate::{ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactManifest, NativeEntry};
+use std::fmt;
+
+use crate::{
+    ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactManifest, ArtifactManifestDecodeLimits,
+    ArtifactManifestError, ArtifactMaterial, NativeEntry, NativeFunctionIdentity,
+};
 
 /// Version of the generated static-catalog linker-symbol encoding.
 pub const STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION: u8 = 1;
@@ -22,6 +27,23 @@ impl ArtifactEntryOrdinal {
     }
 }
 
+/// Stable ordinal of one material within its owning native definition.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArtifactMaterialOrdinal(u32);
+
+impl ArtifactMaterialOrdinal {
+    /// Construct a dense ordinal assigned by the artifact emitter.
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Return the stable integer representation.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// One catalog entry selected from a validated artifact manifest.
 ///
 /// Static build glue uses the symbol to retain the matching object definition
@@ -30,6 +52,37 @@ impl ArtifactEntryOrdinal {
 pub struct PlannedStaticEntry {
     symbol: ArtifactFunctionSymbol,
     ordinal: ArtifactEntryOrdinal,
+}
+
+/// One serialized material selected from a validated artifact manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedStaticMaterial {
+    definition: NativeFunctionIdentity,
+    ordinal: ArtifactMaterialOrdinal,
+    identity: ArtifactMaterial,
+}
+
+impl PlannedStaticMaterial {
+    /// Definition whose dense code context owns this material.
+    pub const fn definition(self) -> NativeFunctionIdentity {
+        self.definition
+    }
+
+    /// Dense material ordinal within the owning definition.
+    pub const fn ordinal(self) -> ArtifactMaterialOrdinal {
+        self.ordinal
+    }
+
+    /// Exact canonical material identity recorded by the manifest.
+    pub const fn identity(self) -> ArtifactMaterial {
+        self.identity
+    }
+
+    /// Canonical linker symbol for the serialized material bytes.
+    pub fn linker_name(self, artifact: ArtifactKeyDigest) -> String {
+        self.identity
+            .linker_name(artifact, self.definition, self.ordinal.get())
+    }
 }
 
 impl PlannedStaticEntry {
@@ -53,6 +106,7 @@ impl PlannedStaticEntry {
 pub struct StaticArtifactRegistrationPlan {
     artifact: ArtifactKeyDigest,
     entries: Vec<PlannedStaticEntry>,
+    materials: Vec<PlannedStaticMaterial>,
 }
 
 impl StaticArtifactRegistrationPlan {
@@ -71,8 +125,31 @@ impl StaticArtifactRegistrationPlan {
                     })
             })
             .collect();
+        let materials = manifest
+            .definitions()
+            .iter()
+            .flat_map(|definition| {
+                definition
+                    .materials()
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(ordinal, identity)| PlannedStaticMaterial {
+                        definition: definition.identity(),
+                        ordinal: ArtifactMaterialOrdinal::new(
+                            u32::try_from(ordinal)
+                                .expect("validated manifest material ordinal fits u32"),
+                        ),
+                        identity,
+                    })
+            })
+            .collect();
 
-        Self { artifact, entries }
+        Self {
+            artifact,
+            entries,
+            materials,
+        }
     }
 
     /// Digest of the complete persistent artifact key.
@@ -83,6 +160,11 @@ impl StaticArtifactRegistrationPlan {
     /// Callable entries in canonical dense ordinal order.
     pub fn entries(&self) -> &[PlannedStaticEntry] {
         &self.entries
+    }
+
+    /// Serialized materials in canonical definition and dense ordinal order.
+    pub fn materials(&self) -> &[PlannedStaticMaterial] {
+        &self.materials
     }
 
     /// Render the canonical linker symbol for this artifact's catalog root.
@@ -115,23 +197,316 @@ fn push_hex_byte(out: &mut String, byte: u8) {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct StaticEntryDescriptor {
+    entry: NativeEntry,
+    definition: NativeFunctionIdentity,
+    ordinal: ArtifactEntryOrdinal,
+}
+
+impl StaticEntryDescriptor {
+    /// Construct one inert linked-entry descriptor.
+    pub const fn new(
+        entry: NativeEntry,
+        definition: NativeFunctionIdentity,
+        ordinal: ArtifactEntryOrdinal,
+    ) -> Self {
+        Self {
+            entry,
+            definition,
+            ordinal,
+        }
+    }
+
     /// Function retained in the executable's text.
-    pub entry: NativeEntry,
-    /// Entry ordinal in the versioned artifact manifest.
-    pub ordinal: ArtifactEntryOrdinal,
+    pub const fn entry(self) -> NativeEntry {
+        self.entry
+    }
+
+    /// Exact manifest definition implemented by the retained function.
+    pub const fn definition(self) -> NativeFunctionIdentity {
+        self.definition
+    }
+
+    /// Dense catalog ordinal in the versioned artifact manifest.
+    pub const fn ordinal(self) -> ArtifactEntryOrdinal {
+        self.ordinal
+    }
+}
+
+/// One statically linked canonical material blob.
+///
+/// The byte slice is the linked symbol's exact pointer and length. Definition
+/// identity and ordinal locate the matching material record in the embedded
+/// canonical manifest.
+#[derive(Debug, Clone, Copy)]
+pub struct StaticMaterialDescriptor {
+    definition: NativeFunctionIdentity,
+    ordinal: ArtifactMaterialOrdinal,
+    bytes: &'static [u8],
+}
+
+impl StaticMaterialDescriptor {
+    /// Construct one inert linked-material descriptor.
+    pub const fn new(
+        definition: NativeFunctionIdentity,
+        ordinal: ArtifactMaterialOrdinal,
+        bytes: &'static [u8],
+    ) -> Self {
+        Self {
+            definition,
+            ordinal,
+            bytes,
+        }
+    }
+
+    /// Definition whose dense code context owns this material.
+    pub const fn definition(self) -> NativeFunctionIdentity {
+        self.definition
+    }
+
+    /// Dense material ordinal within the owning definition.
+    pub const fn ordinal(self) -> ArtifactMaterialOrdinal {
+        self.ordinal
+    }
+
+    /// Exact linked symbol bytes.
+    pub const fn bytes(self) -> &'static [u8] {
+        self.bytes
+    }
 }
 
 /// Inert catalog record for one linked artifact.
 ///
-/// This type does not submit itself to a registry. Generated build glue will
-/// eventually retain and enumerate these values explicitly.
+/// This type does not submit itself to a registry. Its embedded manifest and
+/// linked material bytes must validate before a future runtime publisher can
+/// consume the resulting [`ValidatedStaticArtifactRegistration`].
 #[derive(Debug, Clone, Copy)]
 pub struct StaticArtifactRegistration {
-    /// Digest of the complete persistent artifact key.
-    pub artifact: ArtifactKeyDigest,
-    /// Statically retained entries described by the artifact manifest.
-    pub entries: &'static [StaticEntryDescriptor],
+    artifact: ArtifactKeyDigest,
+    manifest: &'static [u8],
+    materials: &'static [StaticMaterialDescriptor],
+    entries: &'static [StaticEntryDescriptor],
 }
+
+impl StaticArtifactRegistration {
+    /// Construct one inert static registration.
+    pub const fn new(
+        artifact: ArtifactKeyDigest,
+        manifest: &'static [u8],
+        materials: &'static [StaticMaterialDescriptor],
+        entries: &'static [StaticEntryDescriptor],
+    ) -> Self {
+        Self {
+            artifact,
+            manifest,
+            materials,
+            entries,
+        }
+    }
+
+    /// Digest of the complete persistent artifact key.
+    pub const fn artifact(&self) -> ArtifactKeyDigest {
+        self.artifact
+    }
+
+    /// Exact canonical manifest bytes embedded in the executable.
+    pub const fn manifest_bytes(&self) -> &'static [u8] {
+        self.manifest
+    }
+
+    /// Linked material descriptors in manifest order.
+    pub const fn materials(&self) -> &'static [StaticMaterialDescriptor] {
+        self.materials
+    }
+
+    /// Statically retained entries described by the artifact manifest.
+    pub const fn entries(&self) -> &'static [StaticEntryDescriptor] {
+        self.entries
+    }
+
+    /// Decode the canonical manifest and verify every linked entry and material.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for a malformed manifest, an artifact mismatch,
+    /// an incomplete or reordered entry or material inventory, or material
+    /// bytes whose exact length or digest differs from the manifest.
+    pub fn validate(
+        &self,
+    ) -> Result<ValidatedStaticArtifactRegistration<'_>, StaticArtifactValidationError> {
+        let manifest =
+            ArtifactManifest::decode(self.manifest, ArtifactManifestDecodeLimits::default())
+                .map_err(StaticArtifactValidationError::Manifest)?;
+        let actual_artifact = manifest.artifact();
+        if actual_artifact != self.artifact {
+            return Err(StaticArtifactValidationError::Artifact {
+                expected: self.artifact,
+                actual: actual_artifact,
+            });
+        }
+
+        let expected_entries: Vec<_> = manifest
+            .definitions()
+            .iter()
+            .filter_map(|definition| {
+                definition
+                    .entry_ordinal()
+                    .map(|ordinal| (definition.identity(), ordinal))
+            })
+            .collect();
+        if self.entries.len() != expected_entries.len() {
+            return Err(StaticArtifactValidationError::EntryCount {
+                expected: expected_entries.len(),
+                actual: self.entries.len(),
+            });
+        }
+        for (descriptor, (expected_definition, expected_ordinal)) in
+            self.entries.iter().zip(expected_entries)
+        {
+            if descriptor.definition != expected_definition
+                || descriptor.ordinal != expected_ordinal
+            {
+                return Err(StaticArtifactValidationError::EntryLocation {
+                    expected_definition,
+                    expected_ordinal,
+                    actual_definition: descriptor.definition,
+                    actual_ordinal: descriptor.ordinal,
+                });
+            }
+        }
+
+        let expected_count = manifest
+            .definitions()
+            .iter()
+            .map(|definition| definition.materials().len())
+            .sum();
+        if self.materials.len() != expected_count {
+            return Err(StaticArtifactValidationError::MaterialCount {
+                expected: expected_count,
+                actual: self.materials.len(),
+            });
+        }
+
+        let mut actual = self.materials.iter();
+        for definition in manifest.definitions() {
+            for (ordinal, identity) in definition.materials().iter().copied().enumerate() {
+                let descriptor = actual
+                    .next()
+                    .expect("material count is checked before identity validation");
+                let expected_ordinal = ArtifactMaterialOrdinal::new(
+                    u32::try_from(ordinal).expect("validated manifest material ordinal fits u32"),
+                );
+                if descriptor.definition != definition.identity()
+                    || descriptor.ordinal != expected_ordinal
+                {
+                    return Err(StaticArtifactValidationError::MaterialLocation {
+                        expected_definition: definition.identity(),
+                        expected_ordinal,
+                        actual_definition: descriptor.definition,
+                        actual_ordinal: descriptor.ordinal,
+                    });
+                }
+                identity
+                    .validate_bytes(descriptor.bytes)
+                    .map_err(|source| StaticArtifactValidationError::MaterialIdentity {
+                        definition: descriptor.definition,
+                        ordinal: descriptor.ordinal,
+                        source,
+                    })?;
+            }
+        }
+
+        Ok(ValidatedStaticArtifactRegistration {
+            registration: self,
+            manifest,
+        })
+    }
+}
+
+/// A static registration whose embedded manifest and linked materials match.
+#[derive(Debug)]
+pub struct ValidatedStaticArtifactRegistration<'a> {
+    registration: &'a StaticArtifactRegistration,
+    manifest: ArtifactManifest,
+}
+
+impl ValidatedStaticArtifactRegistration<'_> {
+    /// Validated inert registration.
+    pub const fn registration(&self) -> &StaticArtifactRegistration {
+        self.registration
+    }
+
+    /// Decoded canonical manifest owned by this validation result.
+    pub const fn manifest(&self) -> &ArtifactManifest {
+        &self.manifest
+    }
+}
+
+/// Why an inert static registration cannot be admitted for publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaticArtifactValidationError {
+    /// Embedded bytes are not one exact canonical artifact manifest.
+    Manifest(ArtifactManifestError),
+    /// The descriptor names a different persistent artifact key.
+    Artifact {
+        /// Digest named by the descriptor.
+        expected: ArtifactKeyDigest,
+        /// Digest decoded from the embedded manifest.
+        actual: ArtifactKeyDigest,
+    },
+    /// The linked catalog entry inventory is incomplete or has extra records.
+    EntryCount {
+        /// Number of catalog entries described by the manifest.
+        expected: usize,
+        /// Number of linked entry descriptors.
+        actual: usize,
+    },
+    /// A linked entry appears at the wrong definition or dense ordinal.
+    EntryLocation {
+        /// Definition required by the manifest.
+        expected_definition: NativeFunctionIdentity,
+        /// Dense ordinal required by the manifest.
+        expected_ordinal: ArtifactEntryOrdinal,
+        /// Definition carried by the descriptor.
+        actual_definition: NativeFunctionIdentity,
+        /// Dense ordinal carried by the descriptor.
+        actual_ordinal: ArtifactEntryOrdinal,
+    },
+    /// The linked material inventory is incomplete or has extra records.
+    MaterialCount {
+        /// Number of materials described by the manifest.
+        expected: usize,
+        /// Number of linked material descriptors.
+        actual: usize,
+    },
+    /// A linked blob appears at the wrong definition or dense ordinal.
+    MaterialLocation {
+        /// Definition required by the manifest.
+        expected_definition: NativeFunctionIdentity,
+        /// Dense ordinal required by the manifest.
+        expected_ordinal: ArtifactMaterialOrdinal,
+        /// Definition carried by the descriptor.
+        actual_definition: NativeFunctionIdentity,
+        /// Dense ordinal carried by the descriptor.
+        actual_ordinal: ArtifactMaterialOrdinal,
+    },
+    /// Linked material bytes do not match their manifest identity.
+    MaterialIdentity {
+        /// Definition owning the material.
+        definition: NativeFunctionIdentity,
+        /// Dense material ordinal.
+        ordinal: ArtifactMaterialOrdinal,
+        /// Exact length or digest mismatch.
+        source: ArtifactManifestError,
+    },
+}
+
+impl fmt::Display for StaticArtifactValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "invalid static artifact registration: {self:?}")
+    }
+}
+
+impl std::error::Error for StaticArtifactValidationError {}
 
 #[cfg(test)]
 mod tests {
@@ -142,31 +517,38 @@ mod tests {
     use super::*;
     use crate::{
         AbiKind, AbiLayout, AbiRequirement, ArtifactAbiRequirements, ArtifactCallConvention,
-        ArtifactDefinition, ArtifactDefinitionLinkage, ArtifactDimensions, ArtifactObjectIdentity,
-        ArtifactSchemaVersions, CodeCtx, CodegenPolicy, CompilerIdentity, CpuProfile, Fingerprint,
-        HELPER_CATALOG_VERSION, NativeFrame, NativeFunctionIdentity, NativeFunctionRole,
-        NativeHelper, PersistentArtifactKey, RuntimeIdentity, TargetSpec,
+        ArtifactDefinition, ArtifactDefinitionLinkage, ArtifactDimensions, ArtifactMaterialKind,
+        ArtifactObjectIdentity, ArtifactSchemaVersions, CodeCtx, CodegenPolicy, CompilerIdentity,
+        CpuProfile, Fingerprint, HELPER_CATALOG_VERSION, NativeFrame, NativeFunctionIdentity,
+        NativeFunctionRole, NativeHelper, PersistentArtifactKey, RuntimeIdentity, TargetSpec,
     };
 
     extern "C" fn inert_entry(_frame: *mut NativeFrame, _code: *const CodeCtx) -> u64 {
         0
     }
 
-    static ENTRIES: &[StaticEntryDescriptor] = &[StaticEntryDescriptor {
-        entry: inert_entry,
-        ordinal: ArtifactEntryOrdinal::new(7),
-    }];
-    static REGISTRATION: StaticArtifactRegistration = StaticArtifactRegistration {
-        artifact: ArtifactKeyDigest::new([0x55; 32]),
-        entries: ENTRIES,
-    };
+    static ENTRIES: &[StaticEntryDescriptor] = &[StaticEntryDescriptor::new(
+        inert_entry,
+        NativeFunctionIdentity::new(3, NativeFunctionRole::Entry),
+        ArtifactEntryOrdinal::new(7),
+    )];
+    static REGISTRATION: StaticArtifactRegistration = StaticArtifactRegistration::new(
+        ArtifactKeyDigest::new([0x55; 32]),
+        b"not a manifest",
+        &[],
+        ENTRIES,
+    );
 
     #[test]
     fn descriptors_are_passive_values() {
-        assert_eq!(REGISTRATION.artifact.as_bytes(), &[0x55; 32]);
-        assert_eq!(REGISTRATION.entries.len(), 1);
-        assert_eq!(REGISTRATION.entries[0].ordinal.get(), 7);
+        assert_eq!(REGISTRATION.artifact().as_bytes(), &[0x55; 32]);
+        assert_eq!(REGISTRATION.entries().len(), 1);
+        assert_eq!(REGISTRATION.entries()[0].ordinal().get(), 7);
+        assert_eq!(REGISTRATION.entries()[0].definition().entry_label(), 3);
+        assert!(REGISTRATION.materials().is_empty());
+        assert_eq!(REGISTRATION.manifest_bytes(), b"not a manifest");
         assert_eq!(core::mem::size_of::<ArtifactEntryOrdinal>(), 4);
+        assert_eq!(core::mem::size_of::<ArtifactMaterialOrdinal>(), 4);
         assert_eq!(core::mem::offset_of!(StaticEntryDescriptor, entry), 0);
     }
 
@@ -261,7 +643,10 @@ mod tests {
                     ArtifactCallConvention::SystemV,
                     8,
                     Vec::new(),
-                    Vec::new(),
+                    vec![ArtifactMaterial::from_bytes(
+                        ArtifactMaterialKind::LiteralEtf,
+                        b"canonical material",
+                    )],
                 ),
             ],
             Vec::new(),
@@ -277,6 +662,17 @@ mod tests {
 
         assert_eq!(plan.artifact(), manifest.artifact());
         assert_eq!(plan.entries().len(), 2);
+        assert_eq!(plan.materials().len(), 1);
+        assert_eq!(plan.materials()[0].definition().entry_label(), 2);
+        assert_eq!(plan.materials()[0].ordinal().get(), 0);
+        assert_eq!(
+            plan.materials()[0].linker_name(plan.artifact()),
+            plan.materials()[0].identity().linker_name(
+                plan.artifact(),
+                plan.materials()[0].definition(),
+                0,
+            )
+        );
         for (expected, entry) in plan.entries().iter().enumerate() {
             assert_eq!(entry.ordinal().get(), expected as u32);
             assert_eq!(entry.symbol().artifact(), manifest.artifact());
@@ -287,5 +683,172 @@ mod tests {
             plan.catalog_linker_name(),
             format!("dream_aot_c01_a{}", manifest.artifact())
         );
+    }
+
+    fn registration_with_material(
+        manifest: &ArtifactManifest,
+        definition: NativeFunctionIdentity,
+        ordinal: ArtifactMaterialOrdinal,
+        bytes: &'static [u8],
+    ) -> StaticArtifactRegistration {
+        let manifest_bytes = Box::leak(manifest.canonical_bytes().into_boxed_slice());
+        let materials = Box::leak(
+            vec![StaticMaterialDescriptor::new(definition, ordinal, bytes)].into_boxed_slice(),
+        );
+        let entries = static_entry_descriptors(manifest);
+        StaticArtifactRegistration::new(manifest.artifact(), manifest_bytes, materials, entries)
+    }
+
+    fn static_entry_descriptors(manifest: &ArtifactManifest) -> &'static [StaticEntryDescriptor] {
+        let plan = StaticArtifactRegistrationPlan::from_manifest(manifest);
+        Box::leak(
+            plan.entries()
+                .iter()
+                .map(|entry| {
+                    StaticEntryDescriptor::new(
+                        inert_entry,
+                        entry.symbol().function(),
+                        entry.ordinal(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+
+    #[test]
+    fn validation_decodes_manifest_and_checks_exact_material_identity() {
+        let manifest = manifest();
+        let material = StaticArtifactRegistrationPlan::from_manifest(&manifest).materials()[0];
+        let registration = registration_with_material(
+            &manifest,
+            material.definition(),
+            material.ordinal(),
+            b"canonical material",
+        );
+
+        let validated = registration.validate().expect("exact material validates");
+        assert_eq!(validated.manifest(), &manifest);
+        assert_eq!(validated.registration().artifact(), manifest.artifact());
+
+        let wrong_location = registration_with_material(
+            &manifest,
+            NativeFunctionIdentity::new(99, NativeFunctionRole::Entry),
+            material.ordinal(),
+            b"canonical material",
+        );
+        assert!(matches!(
+            wrong_location.validate(),
+            Err(StaticArtifactValidationError::MaterialLocation { .. })
+        ));
+
+        let wrong_bytes = registration_with_material(
+            &manifest,
+            material.definition(),
+            material.ordinal(),
+            b"changed material",
+        );
+        assert!(matches!(
+            wrong_bytes.validate(),
+            Err(StaticArtifactValidationError::MaterialIdentity { .. })
+        ));
+
+        let malformed = StaticArtifactRegistration::new(
+            manifest.artifact(),
+            b"not a manifest",
+            registration.materials(),
+            registration.entries(),
+        );
+        assert!(matches!(
+            malformed.validate(),
+            Err(StaticArtifactValidationError::Manifest(_))
+        ));
+    }
+
+    #[test]
+    fn validation_rejects_incomplete_reordered_or_wrong_ordinal_entries() {
+        let manifest = manifest();
+        let material = StaticArtifactRegistrationPlan::from_manifest(&manifest).materials()[0];
+        let valid = registration_with_material(
+            &manifest,
+            material.definition(),
+            material.ordinal(),
+            b"canonical material",
+        );
+
+        let missing = StaticArtifactRegistration::new(
+            manifest.artifact(),
+            valid.manifest_bytes(),
+            valid.materials(),
+            &[],
+        );
+        assert_eq!(
+            missing.validate().unwrap_err(),
+            StaticArtifactValidationError::EntryCount {
+                expected: 2,
+                actual: 0,
+            }
+        );
+
+        let entries = valid.entries();
+        let reordered = Box::leak(
+            vec![
+                StaticEntryDescriptor::new(
+                    entries[1].entry(),
+                    entries[1].definition(),
+                    entries[1].ordinal(),
+                ),
+                StaticEntryDescriptor::new(
+                    entries[0].entry(),
+                    entries[0].definition(),
+                    entries[0].ordinal(),
+                ),
+            ]
+            .into_boxed_slice(),
+        );
+        let reordered = StaticArtifactRegistration::new(
+            manifest.artifact(),
+            valid.manifest_bytes(),
+            valid.materials(),
+            reordered,
+        );
+        assert!(matches!(
+            reordered.validate(),
+            Err(StaticArtifactValidationError::EntryLocation {
+                expected_definition,
+                expected_ordinal,
+                actual_definition,
+                actual_ordinal,
+            }) if expected_definition == entries[0].definition()
+                && expected_ordinal == entries[0].ordinal()
+                && actual_definition == entries[1].definition()
+                && actual_ordinal == entries[1].ordinal()
+        ));
+
+        let wrong_ordinal = Box::leak(
+            vec![
+                StaticEntryDescriptor::new(
+                    entries[0].entry(),
+                    entries[0].definition(),
+                    ArtifactEntryOrdinal::new(99),
+                ),
+                entries[1],
+            ]
+            .into_boxed_slice(),
+        );
+        let wrong_ordinal = StaticArtifactRegistration::new(
+            manifest.artifact(),
+            valid.manifest_bytes(),
+            valid.materials(),
+            wrong_ordinal,
+        );
+        assert!(matches!(
+            wrong_ordinal.validate(),
+            Err(StaticArtifactValidationError::EntryLocation {
+                expected_ordinal,
+                actual_ordinal,
+                ..
+            }) if expected_ordinal.get() == 0 && actual_ordinal.get() == 99
+        ));
     }
 }

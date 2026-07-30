@@ -540,10 +540,14 @@ static registration plan, so this crate does not infer catalog membership or
 linker symbols. A canonical link plan passes each exact object directly to the
 baseline linker and roots the native-code-owned catalog symbol plus every
 planned entry under section garbage collection. Generated Rust constructs the
-inert descriptors from the same projection and embeds canonical provenance
-bytes in the executable. These are internal build products only; linked BIF
-inventory reconciliation, runtime registration, and AOT execution are not yet
-implemented or advertised.
+inert descriptors from the same projection, embeds each exact canonical
+manifest, and references every linked material symbol as an exact byte slice
+with its definition identity and dense ordinal. Executable startup decodes
+each embedded manifest and validates artifact identity, exact catalog entry
+count and order, dense entry ordinals, and every linked material length and
+digest. These are internal build products only; validation does not publish a
+catalog, construct a generation-owned code context, bind dispatch, or execute
+AOT code. No public AOT capability is implemented or advertised.
 
 Non-ejected builds use a self-cleaning workspace under
 `$XDG_CACHE_HOME/dreamvm/build` or `$HOME/.cache/dreamvm/build`; they never

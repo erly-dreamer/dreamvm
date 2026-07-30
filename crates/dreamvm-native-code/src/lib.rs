@@ -116,8 +116,10 @@ pub use manifest::{
     ArtifactRelocationKind,
 };
 pub use registration::{
-    ArtifactEntryOrdinal, PlannedStaticEntry, STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION,
-    StaticArtifactRegistration, StaticArtifactRegistrationPlan, StaticEntryDescriptor,
+    ArtifactEntryOrdinal, ArtifactMaterialOrdinal, PlannedStaticEntry, PlannedStaticMaterial,
+    STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION, StaticArtifactRegistration,
+    StaticArtifactRegistrationPlan, StaticArtifactValidationError, StaticEntryDescriptor,
+    StaticMaterialDescriptor, ValidatedStaticArtifactRegistration,
 };
 pub use symbol::{
     ARTIFACT_SYMBOL_ENCODING_VERSION, ArtifactFunctionSymbol, NativeFunctionIdentity,

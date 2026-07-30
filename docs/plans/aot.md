@@ -127,10 +127,14 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
   generated link plan passes each exact object directly to the baseline linker
   and roots both the native-code-owned catalog symbol and every planned entry.
   Generated Rust constructs the inert catalog descriptors from that same
-  projection and embeds canonical provenance bytes in the executable. A
-  release-link test inspects the final ELF after section garbage collection.
-  Linked-executable BIF-inventory reconciliation stays with runtime
-  registration because no descriptor is published or bound in this slice.
+  projection, embeds each exact canonical manifest, and references every
+  linked material symbol by definition identity, dense ordinal, pointer, and
+  length. Executable startup validates the artifact digest, exact catalog
+  entry inventory and order, dense entry ordinals, and every material identity.
+  A release-link test inspects the final ELF after section garbage collection
+  and proves manifest and material bytes survive. Linked-executable
+  BIF-inventory reconciliation stays with runtime registration because no
+  descriptor is published or bound in this slice.
 - [ ] Register the retained catalog without publishing stale artifacts and bind
   only the exact committed current module generation through existing dispatch
   slots.
@@ -161,8 +165,10 @@ private complete object-plus-manifest product for portable literals and
 select-case, operand, and bit-syntax vectors. JIT finalization and
 executable-memory ownership remain in the JIT adapter. Canonical static
 material decoding, generated static linking, descriptor retention, and
-executable-side provenance are complete. Object-section discovery, runtime
-materialization, registration, and execution remain absent.
+executable-side provenance are complete. Generated descriptors also retain and
+validate embedded canonical manifests and exact material slices. Runtime
+publication, generation-owned materialization and binding, and execution
+remain absent.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the
@@ -173,13 +179,17 @@ digest-named object and canonical manifest files, and replaces the generated
 AOT directory only after the complete set succeeds. A malformed or
 nonportable module leaves the last complete set untouched. The provenance
 inventory records application and module identity plus only the catalog
-symbols and ordinals supplied by the native-code registration projection.
+entry and material identities, symbols, and ordinals supplied by the
+native-code registration projection.
 The generated build script consumes a canonical explicit link plan, passes
 each digest-named object directly to the linker, and roots the canonical
 catalog and entry symbols under section garbage collection. Generated Rust
-constructs inert `StaticArtifactRegistration` values and embeds the complete
-canonical provenance record in the executable. It does not publish a catalog
-or construct a generation-specific `CodeCtx`.
+constructs inert `StaticArtifactRegistration` values, embeds the canonical
+manifest and provenance records, and references every exact linked material
+slice. Startup validation rejects malformed manifests, stale or reordered
+catalog entries, and material identity mismatches before any future
+publication boundary. It does not publish a catalog or construct a
+generation-specific `CodeCtx`.
 
 The canonical value-only per-module artifact plan closes both earlier-batch
 local graph edges—S3d local-native callees and recursion-SCC non-member
@@ -225,10 +235,11 @@ and relocations back to the object bytes. Context bindings describe the dense
 runtime table; relocations independently describe actual final-object call
 sites and must all resolve through that table. Generated-project file
 materialization, static linking and retention, executable provenance, and typed
-material decoding are complete. Object-section discovery, runtime
-materialization, registration, and execution remain open. No consumer
-discovers retained blobs in a linked object or turns them into a
-generation-owned runtime store yet.
+material decoding are complete. Generated Rust directly references retained
+material symbols and embeds the matching canonical manifest, so runtime needs
+no filesystem sidecar to validate them. Runtime publication, construction of a
+generation-owned material store and `CodeCtx`, dispatch binding, and execution
+remain open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

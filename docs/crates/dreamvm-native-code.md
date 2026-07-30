@@ -13,8 +13,8 @@ producers, static build assembly, and runtime binding. It owns versioned opaque
 entry/context vocabulary, stable helper identifiers, deterministic persistent
 artifact keys and artifact-local function symbols, the initial target-support
 decision, the deterministic per-module object-manifest format, and inert
-descriptors for statically linked entries. It does not compile or execute
-code.
+descriptors for statically linked entries, embedded manifests, and exact
+material blobs. It does not compile, publish, or execute code.
 
 ## Scope
 
@@ -41,10 +41,13 @@ code.
   `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
 - Target representation and a typed support result for the initial baseline
   x86_64 Linux ELF profile.
-- Safe, inert static entry/catalog descriptors and a deterministic
-  manifest-to-linker-symbol projection, including one canonical generated
-  catalog root per artifact. No process-wide registry is installed by this
-  crate.
+- Safe, inert static entry, material, and catalog descriptors plus a
+  deterministic manifest-to-linker-symbol projection, including one canonical
+  generated catalog root per artifact. Validation decodes the embedded
+  canonical manifest and requires the exact artifact digest, catalog entry
+  identities and dense order, and every material definition, ordinal, length,
+  and digest before returning a validated registration value. No process-wide
+  registry is installed by this crate.
 
 ## Out of scope
 
@@ -74,7 +77,8 @@ code.
   truncated context.
 - Runtime catalog submission waits for generation-specific materialization and
   BIF-inventory reconciliation. Generated builds now construct and retain this
-  crate's inert descriptors under dead stripping, but do not publish them.
+  crate's inert descriptors under dead stripping and validate them at
+  executable startup, but do not publish them.
 - Targets beyond baseline x86_64 Linux ELF wait for the corresponding
   Cranelift architecture feature plus link, relocation, and execution coverage.
 - Material serialization bytes remain producer-owned. The manifest records
@@ -122,10 +126,12 @@ code.
   a process-global counter. A shared fused SCC body uses its minimum member
   entry label, not the requested head, as its order-independent identity.
 - Unsupported target profiles return structured reasons.
-- Static catalog plans and descriptors are passive values. Plans project only
-  validated catalog definitions to canonical entry symbols, one artifact
-  catalog symbol, and dense ordinals; this crate contains no global registry,
-  object loader, or execution path.
+- Static catalog plans and descriptors are passive values. Plans project
+  validated catalog definitions and typed materials to canonical symbols,
+  definition identities, and dense ordinals. Descriptors carry the embedded
+  canonical manifest and linked material slices; validation rejects malformed,
+  stale, incomplete, or reordered entry and material inventories. This crate
+  contains no global registry, generation publisher, or execution path.
 - The layer checker and workspace gate pass.
 
 ## Performance budget
@@ -150,6 +156,10 @@ code.
   order independence, dense catalog ordinals, object and material integrity
   checks, closed local bindings, fallback-entry separation, relocation-free
   dense bindings, unbound-relocation rejection, and relocation bounds.
+- Static registration tests: decode the embedded manifest, accept the exact
+  projected entry and material inventories, and reject wrong artifact,
+  entry count, entry order, dense entry ordinal, material location, or material
+  bytes before publication.
 - Codec-negative tests: reject damaged magic/version/flags, unknown tags,
   noncanonical inventories, incompatible ABI records, excessive counts,
   truncation, and trailing bytes. Large in-limit counts on truncated input do

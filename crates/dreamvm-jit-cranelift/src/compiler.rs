@@ -2310,7 +2310,7 @@ fn define_artifact_materials(
         let symbol = material
             .identity()
             .linker_name(artifact, definition, ordinal);
-        let data_id = object_module.declare_data(&symbol, Linkage::Local, false, false)?;
+        let data_id = object_module.declare_data(&symbol, Linkage::Export, false, false)?;
         let mut description = DataDescription::new();
         description.define(material.bytes().to_vec().into_boxed_slice());
         description.set_align(1);
@@ -2470,8 +2470,8 @@ fn inspect_artifact_module_object(
             if !symbol.is_definition()
                 || symbol.kind() != SymbolKind::Data
                 || symbol.is_weak()
-                || !symbol.is_local()
-                || symbol.scope() != SymbolScope::Compilation
+                || !symbol.is_global()
+                || symbol.scope() != SymbolScope::Dynamic
                 || symbol.size() != material.bytes().len() as u64
                 || section
                     .as_ref()
@@ -17999,6 +17999,8 @@ mod tests {
                 let symbol = file
                     .symbol_by_name(&symbol_name)
                     .expect("manifested material symbol");
+                assert!(symbol.is_global());
+                assert_eq!(symbol.scope(), SymbolScope::Dynamic);
                 let section = file
                     .section_by_index(symbol.section_index().expect("material section"))
                     .expect("material section");
