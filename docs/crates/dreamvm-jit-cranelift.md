@@ -492,7 +492,9 @@ committed `trace_events` ordinary entry and `rec_mutual` fused entry and compare
 their results with the pinned C BEAM installation. Focused lifecycle tests use
 the real recursive fixture to prove reload and delete cannot republish an old
 generation and purge rebuilds generation-owned recursive and fused contexts.
-Old-code execution and tracing/deopt certification remain open.
+The real `trace_events:call_add/2` local-call artifact separately certifies
+nonrecursive multi-definition roots remain typed fallback. Old-code execution
+and tracing/deopt certification remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

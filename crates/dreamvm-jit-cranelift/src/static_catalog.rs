@@ -731,12 +731,13 @@ fn classify_material_error(_source: &StaticArtifactMaterialDecodeError) -> Stati
 pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use cranelift_object::object::{self, Object as _, ObjectSection as _, ObjectSymbol as _};
     use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{AtomLowerer, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_native_code::{
         ArtifactEntryOrdinal, CodeCtx, NativeFrame, PersistentArtifactKey, RuntimeIdentity,
-        StaticArtifactRegistrationPlan, StaticEntryDescriptor,
+        StaticArtifactRegistrationPlan, StaticEntryDescriptor, StaticMaterialDescriptor,
     };
 
     use super::*;
@@ -790,14 +791,6 @@ pub(crate) mod tests {
         let product = crate::compiler::emit_static_module_artifact(&module, &key, &bif_table)
             .unwrap_or_else(|error| panic!("{fixture} artifact emission succeeds: {error}"))
             .unwrap_or_else(|| panic!("{fixture} has native definitions"));
-        assert!(
-            product
-                .manifest()
-                .definitions()
-                .iter()
-                .all(|definition| definition.materials().is_empty()),
-            "catalog unit fixture must not need linked material symbols"
-        );
         let function = module
             .functions
             .iter()
@@ -819,12 +812,35 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         );
+        let file = object::File::parse(product.object()).expect("finished fixture object parses");
+        let materials: &'static [StaticMaterialDescriptor] = Box::leak(
+            plan.materials()
+                .iter()
+                .map(|material| {
+                    let symbol_name = material.linker_name(plan.artifact());
+                    let symbol = file
+                        .symbol_by_name(&symbol_name)
+                        .unwrap_or_else(|| panic!("fixture object contains {symbol_name}"));
+                    let section = file
+                        .section_by_index(symbol.section_index().expect("material section"))
+                        .expect("material section resolves");
+                    let offset = usize::try_from(symbol.address() - section.address())
+                        .expect("material offset fits usize");
+                    let size = usize::try_from(symbol.size()).expect("material size fits usize");
+                    let bytes =
+                        &section.data().expect("material section bytes")[offset..offset + size];
+                    let bytes = Box::leak(bytes.to_vec().into_boxed_slice());
+                    StaticMaterialDescriptor::new(material.definition(), material.ordinal(), bytes)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
         let manifest: &'static [u8] =
             Box::leak(product.manifest().canonical_bytes().into_boxed_slice());
         let registration = Box::leak(Box::new(StaticArtifactRegistration::new(
             plan.artifact(),
             manifest,
-            &[],
+            materials,
             entries,
         )));
         let definition = product
@@ -1074,6 +1090,29 @@ pub(crate) mod tests {
                     BeamSourceIdentity::RawBeam(beam) => beam,
                     BeamSourceIdentity::Synthetic => unreachable!(),
                 }
+        ));
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn nonrecursive_multidefinition_root_remains_typed_fallback() {
+        let bif_table = BifTable::new();
+        let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
+        let (module, registration, function, arity) =
+            fixture_artifact(bif, "trace_events", "call_add", 2);
+        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("local-call catalog validates");
+
+        assert!(matches!(
+            catalog.bind_entry(
+                &module,
+                Some(&module),
+                &function,
+                arity,
+                &bif_table,
+                Arc::new(dreamvm_interp::CodeLoadEpoch::default()),
+            ),
+            StaticEntryAdmission::NonNative(StaticEntryFallback::LocalContextGraph { .. })
         ));
     }
 }

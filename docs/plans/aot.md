@@ -96,8 +96,9 @@ until the product-decision gate is complete.
 > generation-owned group before any member is published. A separate generated
 > release proves retained fused-wrapper and fused-body execution against pinned
 > C BEAM. Unsupported roles and nonrecursive multi-definition roots remain
-> typed bytecode fallback. Reload, delete, and purge retirement are certified
-> for recursive and fused publication. Generated releases prove process call
+> typed bytecode fallback, with the latter policy certified against a real
+> local-call artifact. Reload, delete, and purge retirement are certified for
+> recursive and fused publication. Generated releases prove process call
 > tracing keeps an otherwise retained ordinary entry on typed bytecode
 > fallback. Deoptimization, old-code execution, and broader semantic modes are
 > the next runtime boundaries.
@@ -163,7 +164,8 @@ until the product-decision gate is complete.
   generations cannot bind retained text. A separate generated release proves
   that the retained `rec_mutual` fused wrapper enters native code, retains its
   complete fused-body context, completes without deoptimization, and returns
-  the pinned C BEAM result. Nonrecursive multi-definition policy remains open.
+  the pinned C BEAM result. A real `trace_events:call_add/2` artifact certifies
+  nonrecursive multi-definition roots remain typed fallback.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
   recursive, and fused retained entries. Focused runtime coverage proves
@@ -215,7 +217,7 @@ executes a retained fused wrapper and body with exact linked material identity
 and the pinned C BEAM result. Process call tracing keeps an otherwise retained
 ordinary entry on typed bytecode fallback in a generated release, while
 unsupported roles and nonrecursive multi-definition roots stay on typed
-bytecode fallback.
+bytecode fallback. A real local-call artifact certifies the latter policy.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the
@@ -295,8 +297,8 @@ generation-owned material store and `CodeCtx`, dispatch binding, and execution
 are complete for ordinary, recursive SCC, and fused-wrapper catalog entries.
 Reload, delete, and purge retirement are certified for those entries.
 Generated-release certification covers ordinary and recursive native execution
-and traced ordinary bytecode fallback. Nonrecursive multi-definition policy
-and broader runtime-semantic certification remain open.
+and traced ordinary bytecode fallback. Nonrecursive multi-definition roots are
+certified typed fallback. Broader runtime-semantic certification remains open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
