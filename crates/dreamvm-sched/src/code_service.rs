@@ -267,6 +267,16 @@ pub(crate) enum PreparedCodeOperation {
         stick: bool,
         reductions: u32,
     },
+    AddPath {
+        path: std::path::PathBuf,
+        prepend: bool,
+        reductions: u32,
+    },
+    ReplacePath {
+        application: String,
+        path: std::path::PathBuf,
+        reductions: u32,
+    },
 }
 
 pub(crate) struct CodeOperationPrepared {
@@ -595,6 +605,52 @@ fn prepare_query(
                 reductions,
             })
         }
+        CodeServiceOperation::AddPath { path, prepend } => {
+            if !path.is_dir() {
+                return Some(PreparedCodeOperation::Reply(code_reply(
+                    Ok(code_error("bad_directory")),
+                    1,
+                )));
+            }
+            Some(PreparedCodeOperation::AddPath {
+                path,
+                prepend,
+                reductions: 1,
+            })
+        }
+        CodeServiceOperation::ReplacePath { application, path } => {
+            let basename = path.file_name().map(|name| name.to_string_lossy());
+            let raw_name = match basename.as_deref() {
+                Some("ebin") => path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_default(),
+                Some(name) => std::borrow::Cow::Borrowed(name),
+                None => std::borrow::Cow::Borrowed(""),
+            };
+            let path_application = raw_name
+                .split_once('-')
+                .map(|(name, _)| name)
+                .unwrap_or(&raw_name);
+            if path_application != application {
+                return Some(PreparedCodeOperation::Reply(code_reply(
+                    Ok(code_error("bad_name")),
+                    1,
+                )));
+            }
+            if !path.is_dir() {
+                return Some(PreparedCodeOperation::Reply(code_reply(
+                    Ok(code_error("bad_directory")),
+                    1,
+                )));
+            }
+            Some(PreparedCodeOperation::ReplacePath {
+                application,
+                path,
+                reductions: 1,
+            })
+        }
         CodeServiceOperation::ReleaseInstallCheck {
             root,
             vsn,
@@ -633,6 +689,8 @@ fn prepare_operation(
             | CodeServiceOperation::ModuleStatus(_)
             | CodeServiceOperation::ModifiedModules
             | CodeServiceOperation::StickDir { .. }
+            | CodeServiceOperation::AddPath { .. }
+            | CodeServiceOperation::ReplacePath { .. }
             | CodeServiceOperation::ReleaseInstallCheck { .. }
     ) {
         return prepare_query(operation, &code_server, &path)
@@ -983,6 +1041,32 @@ impl Scheduler {
                 }
                 drop(server);
                 self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
+            }
+            PreparedCodeOperation::AddPath {
+                path,
+                prepend,
+                reductions,
+            } => {
+                let mut code_path = self.env.code_path.write().unwrap();
+                if prepend {
+                    code_path.add_patha(path);
+                } else {
+                    code_path.add_pathz(path);
+                }
+                drop(code_path);
+                self.finish_code_operation(code_reply(Ok(atom("true")), reductions));
+            }
+            PreparedCodeOperation::ReplacePath {
+                application,
+                path,
+                reductions,
+            } => {
+                self.env
+                    .code_path
+                    .write()
+                    .unwrap()
+                    .replace_path(&application, path);
+                self.finish_code_operation(code_reply(Ok(atom("true")), reductions));
             }
             PreparedCodeOperation::Single {
                 kind,

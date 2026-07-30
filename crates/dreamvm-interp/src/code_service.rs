@@ -67,6 +67,14 @@ pub enum CodeServiceOperation {
         path: PathBuf,
         stick: bool,
     },
+    AddPath {
+        path: PathBuf,
+        prepend: bool,
+    },
+    ReplacePath {
+        application: String,
+        path: PathBuf,
+    },
     ReleaseInstallCheck {
         root: PathBuf,
         vsn: String,

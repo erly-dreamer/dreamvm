@@ -5978,9 +5978,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // the filesystem before appending: a missing directory returns
         // `{error, bad_directory}` (verified OTP 29.0.1:
         //   `code:add_path("/no_such_dir") => {error, bad_directory}`).
-        // The old DREAM arm skipped the existence check and always returned
-        // `true`, which silently added non-existent directories to the path and
-        // diverged from OTP.
+        // DREAM's normalized code service performs that check on its blocking
+        // worker before this compatibility dispatcher can run.
         //
         // OTP source: `lib/kernel/src/code_server.erl::add_path/4` +
         // `check_path/2`.
@@ -6003,13 +6002,6 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 // (same as an unparseable charlist in the old arm).
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
             };
-            let dir_path = std::path::PathBuf::from(&dir);
-            // Existence check: OTP returns `{error, bad_directory}` when the
-            // target directory does not exist. This matches `code_server:check_path/2`
-            // which does `filelib:is_dir(Dir)` before appending.
-            if !dir_path.is_dir() {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
-            }
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             let path = path_guard.as_deref_mut().unwrap();
@@ -6176,9 +6168,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if dir_app_name != name_atom.as_str() {
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_name")])));
             }
-            if !dir.is_dir() {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
-            }
+            // The normalized code service verifies this directory off-thread.
+            // This compatibility arm is reached only without that service.
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             path_guard
@@ -17144,6 +17135,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("stick_dir", 1) | ("unstick_dir", 1) => Some(CodeServiceOperation::StickDir {
                 path: std::path::PathBuf::from(term_to_path_string(&args[0])?),
                 stick: function == "stick_dir",
+            }),
+            ("add_path", 1)
+            | ("add_path", 2)
+            | ("add_pathz", 1)
+            | ("add_pathz", 2)
+            | ("add_patha", 1)
+            | ("add_patha", 2) => Some(CodeServiceOperation::AddPath {
+                path: std::path::PathBuf::from(term_to_path_string(&args[0])?),
+                prepend: function == "add_patha",
+            }),
+            ("replace_path", 2) => Some(CodeServiceOperation::ReplacePath {
+                application: module(&args[0])?.as_str().to_owned(),
+                path: std::path::PathBuf::from(term_to_path_string(&args[1])?),
             }),
             _ => None,
         }

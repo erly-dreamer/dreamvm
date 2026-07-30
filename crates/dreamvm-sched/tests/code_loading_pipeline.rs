@@ -137,6 +137,44 @@ fn drive_caller_with(dir: &Path, caller: &str, configure: impl FnOnce(&mut Sched
 }
 
 #[test]
+fn code_path_mutations_validate_directories_off_thread() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("path-mutations");
+    let application_ebin = dir.join("sample-1.0").join("ebin");
+    std::fs::create_dir_all(&application_ebin).expect("create application ebin");
+    let missing = dir.join("missing");
+    let source = format!(
+        "-module(code_path_mutation_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {{code:add_patha(\"{}\"),\n\
+               code:add_pathz(\"{}\"),\n\
+               code:replace_path(sample, \"{}\")}}.\n",
+        application_ebin.display(),
+        missing.display(),
+        application_ebin.display()
+    );
+    compile(&erlc, &dir, "code_path_mutation_caller", &source);
+
+    let result = drive_caller(&dir, "code_path_mutation_caller");
+    let fields = result.as_tuple().expect("path operation result tuple");
+    assert!(matches!(fields[0].view(), ReprView::Atom(value) if value.atom().as_str() == "true"));
+    let missing_error = fields[1].as_tuple().expect("missing path error tuple");
+    assert!(
+        matches!(missing_error[0].view(), ReprView::Atom(value) if value.atom().as_str() == "error")
+    );
+    assert!(
+        matches!(missing_error[1].view(), ReprView::Atom(value) if value.atom().as_str() == "bad_directory")
+    );
+    assert!(matches!(fields[2].view(), ReprView::Atom(value) if value.atom().as_str() == "true"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
