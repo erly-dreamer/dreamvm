@@ -189,9 +189,8 @@ pub struct NodeEntry {
 }
 
 /// One trace event tagged with its source node, used by the
-/// merged iterator. `PartialEq`/`Eq` are *not* derived because
-/// `erly_trace_events::TraceEvent` does not derive them at v0.1.
-#[derive(Debug, Clone)]
+/// merged iterator.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NodeTraceEvent {
     pub node: Atom,
     pub event: TraceEvent,

@@ -23,10 +23,7 @@ pub struct NodeEntry {
 }
 
 /// One trace event tagged with its source node.
-///
-/// `PartialEq` and `Eq` are not derived because the underlying
-/// [`TraceEvent`] does not derive them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NodeTraceEvent {
     pub node: Atom,
     pub event: TraceEvent,

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
-use erly_ttb::{IntegrityIssue, PidInfo, TtbError, parse_metadata};
+use erly_trace_events::{Timestamp, TraceEvent, TraceEventKind, TraceMessage, Tracee};
+use erly_ttb::{IntegrityIssue, NodeTraceEvent, PidInfo, TtbError, parse_metadata};
 
 fn small_atom(name: &str) -> Term {
     Term::Atom(name.parse().unwrap())
@@ -580,6 +581,25 @@ fn read_merged_orders_events_across_nodes_by_timestamp() {
     let merged = session.read_merged().expect("read merged");
     let nodes: Vec<&str> = merged.iter().map(|event| event.node.as_str()).collect();
     assert_eq!(nodes, ["first@host", "second@host"]);
+
+    // Whole-value equality, not just the node tag: `NodeTraceEvent`
+    // derives PartialEq/Eq so the ordering assertion can pin the event
+    // that travelled with each node rather than only its label.
+    let expected: Vec<NodeTraceEvent> = ["first@host", "second@host"]
+        .iter()
+        .zip([10i64, 30])
+        .map(|(node, ts)| NodeTraceEvent {
+            node: node.parse().expect("valid atom"),
+            event: TraceEvent::trace(TraceMessage::new(
+                Tracee::Pid(make_pid()),
+                TraceEventKind::Exit {
+                    reason: Term::Atom("normal".parse().expect("valid atom")),
+                },
+                Some(Timestamp::Monotonic(ts)),
+            )),
+        })
+        .collect();
+    assert_eq!(merged, expected);
 }
 
 // ------------------------------------------------------------------
