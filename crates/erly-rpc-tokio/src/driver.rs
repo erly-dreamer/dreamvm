@@ -118,6 +118,18 @@ pub enum DriverCmd {
         /// Where to deliver the allocated pending id for cancellation.
         id_tx: oneshot::Sender<PendingId>,
     },
+    /// Encode and issue a legacy `rpc:cast` through the remote `rex`
+    /// server.
+    ///
+    /// No [`PendingId`] is allocated and no reply is expected.
+    IssueCast {
+        /// Remote module atom.
+        module: Atom,
+        /// Remote function atom.
+        function: Atom,
+        /// Argument list term.
+        args: Term,
+    },
     /// Encode and issue an `erpc:call` via the modern `spawn_request` path.
     ///
     /// The driver allocates a [`PendingId`] internally, registers `reply_tx`,
@@ -271,6 +283,21 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         self.wakers.insert(pending_id, reply_tx);
         let send_result = self.adapter.send(msg).await;
         (pending_id, send_result)
+    }
+
+    /// Issue a legacy `rpc:cast` by putting its rex request on the wire.
+    ///
+    /// No [`PendingId`] or reply waker is allocated. This is the
+    /// runtime-owned send half of
+    /// [`AsyncClient::try_rpc_cast`](crate::AsyncClient::try_rpc_cast).
+    pub async fn issue_cast(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Term,
+    ) -> Result<(), A::Error> {
+        let msg = self.rpc.cast(module, function, args);
+        self.adapter.send(msg).await
     }
 
     /// Issue an `erpc:call` via the modern `spawn_request` path, register the
@@ -565,6 +592,16 @@ pub async fn drive_loop<A: AsyncAdapter>(
                             // any already-Ready entry) and drain the waker, so
                             // the caller sees `NodeDown` rather than a stuck
                             // call, then tear the loop down with the reason.
+                            driver.close_and_drain_wakers();
+                            let reason = driver.rpc.close_reason()
+                                .map(|r| ClosedReason::from(r.clone()))
+                                .unwrap_or(ClosedReason::ConnectionClosed);
+                            emit_closed(&events_tx, reason);
+                            return;
+                        }
+                    }
+                    Some(DriverCmd::IssueCast { module, function, args }) => {
+                        if driver.issue_cast(module, function, args).await.is_err() {
                             driver.close_and_drain_wakers();
                             let reason = driver.rpc.close_reason()
                                 .map(|r| ClosedReason::from(r.clone()))

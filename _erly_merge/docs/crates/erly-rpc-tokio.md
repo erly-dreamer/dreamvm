@@ -150,6 +150,13 @@ pub enum DriverCmd {
         reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
         id_tx: tokio::sync::oneshot::Sender<PendingId>,
     },
+    /// Encode and issue a legacy `rpc:cast`. No PendingId or
+    /// reply channel is allocated.
+    IssueCast {
+        module: Atom,
+        function: Atom,
+        args: erly_etf::Term,
+    },
     /// Encode and issue an `erpc:call`. The driver allocates a
     /// PendingId internally and returns `Some(id)` on `id_tx`
     /// (or `None` on `SpawnNotNegotiated`, in which case
@@ -185,6 +192,11 @@ pub enum DriverCmd {
 pub enum CastFailure {
     SpawnNotNegotiated,
     NotSent(ClosedReason),
+}
+
+pub enum TryRpcCastError {
+    QueueFull { label: &'static str },
+    DriverGone { label: &'static str },
 }
 
 pub enum DriverEvent {
@@ -250,6 +262,14 @@ where E: std::error::Error + Send + Sync + 'static
         envelope: RpcEnvelope,
         timeout: Duration,
     ) -> Result<erly_etf::Term, E>;
+
+    /// Queue a legacy `rpc:cast` without awaiting driver
+    /// capacity or a remote result. Intended for best-effort
+    /// cleanup from `Drop`.
+    pub fn try_rpc_cast(
+        &self,
+        envelope: RpcEnvelope,
+    ) -> Result<(), TryRpcCastError>;
 
     /// Run one `erpc:call` round trip with the client's
     /// configured timeout. Delegates to `Rpc::erpc_call`
@@ -391,7 +411,9 @@ pub enum ProactiveCancel {
   `DriverCmd::IssueErpcCall` arm.
 - `erpc_cast` on `AsyncClient`, fire-and-forget via
   `Rpc::erpc_cast` and the new `DriverCmd::IssueErpcCast` arm.
-- `AsyncRpcDriver::issue_erpc_call` / `issue_erpc_cast`
+- `try_rpc_cast` on `AsyncClient`, a synchronous queue operation
+  for best-effort Drop cleanup through OTP's legacy rex cast path.
+- `AsyncRpcDriver::issue_cast` / `issue_erpc_call` / `issue_erpc_cast`
   primitives hosting-side callers can compose into their own
   select loops.
 - `CallOutcome::SpawnNotNegotiated` (new variant) and
@@ -399,6 +421,8 @@ pub enum ProactiveCancel {
   the wrapper error type can carry the spawn-not-negotiated
   failure without stringifying.
 - `CastFailure` enum for the cast command's send outcome.
+- `TryRpcCastError` distinguishes a full cleanup queue from a
+  stopped driver.
 - Re-export of `ErpcOptions`, `ErpcReply`, and
   `SpawnNotNegotiated` from the crate root so callers of the
   erpc family do not need a direct `erly-rpc` dep to name the

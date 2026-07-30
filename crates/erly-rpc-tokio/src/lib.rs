@@ -126,7 +126,7 @@ pub use driver::{
     AsyncRpcDriver, CallOutcome, CastFailure, DriverCmd, DriverConfig, DriverEvent,
     ProactiveCancel, StepResult, drive_loop,
 };
-pub use error::{ClosedReason, DriveError};
+pub use error::{ClosedReason, DriveError, TryRpcCastError};
 
 // Re-export the core types callers need so they don't also have to depend on
 // erly-rpc / erly-erldist directly for the driver tier.

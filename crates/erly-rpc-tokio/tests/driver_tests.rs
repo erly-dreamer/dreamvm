@@ -410,6 +410,62 @@ async fn async_client_run_rpc_returns_reply() {
     assert!(shutdown.clean, "expected clean shutdown");
 }
 
+#[tokio::test]
+async fn async_client_try_rpc_cast_queues_legacy_rex_cast() {
+    use erly_erldist::DistMessage;
+    use erly_rpc::RpcEnvelope;
+    use erly_rpc_tokio::AsyncClient;
+
+    #[derive(Debug)]
+    struct TestError(String);
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
+        }
+    }
+    impl std::error::Error for TestError {}
+    impl From<DriveError<erly_otp_harness::mock_async::MockAsyncError>> for TestError {
+        fn from(error: DriveError<erly_otp_harness::mock_async::MockAsyncError>) -> Self {
+            Self(format!("{error:?}"))
+        }
+    }
+
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+    let client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, mock_rpc());
+    client
+        .try_rpc_cast(RpcEnvelope {
+            module: atom("dbg"),
+            function: atom("stop"),
+            args: Term::Nil,
+            label: "dbg:stop",
+        })
+        .expect("queue rpc cast");
+    let shutdown = client.shutdown().await;
+    assert!(shutdown.clean, "expected clean shutdown");
+
+    let sent = sent.lock().unwrap();
+    let [
+        DistMessage::RegSend {
+            to_name, message, ..
+        },
+    ] = sent.as_slice()
+    else {
+        panic!("expected one RegSend, got {sent:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected gen cast envelope, got {message:?}");
+    };
+    assert!(matches!(&envelope[0], Term::Atom(tag) if tag.as_str() == "$gen_cast"));
+    let Term::Tuple(request) = &envelope[1] else {
+        panic!("expected rex cast request, got {:?}", envelope[1]);
+    };
+    assert!(matches!(&request[0], Term::Atom(tag) if tag.as_str() == "cast"));
+    assert!(matches!(&request[1], Term::Atom(module) if module.as_str() == "dbg"));
+    assert!(matches!(&request[2], Term::Atom(function) if function.as_str() == "stop"));
+    assert!(matches!(&request[3], Term::Nil));
+}
+
 // ---------------------------------------------------------------------------
 // AsyncClient: timeout propagation
 // ---------------------------------------------------------------------------

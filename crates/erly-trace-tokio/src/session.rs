@@ -316,10 +316,9 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 /// runtime is not blocked on reads and per-event task allocation is avoided.
 ///
 /// **Cleanup**: call [`stop`](TraceTokioSession::stop) for a clean shutdown
-/// with `dbg:stop()`. Dropping the session without calling `stop`
-/// is safe (the Drop impl is a no-op); however, the remote tracer process
-/// will persist until OTP's `dbg` server detects the broken TCP connection
-/// or the peer node restarts.
+/// with a checked `dbg:stop()` round trip. Dropping an unstopped session
+/// queues a best-effort `dbg:stop()` cast through the runtime-owned RPC
+/// driver, including when no Tokio runtime is currently entered.
 pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
     client: &'a AsyncClient<A, TraceTokioClientError>,
     tracer: Option<TracerClient<TraceStream>>,
@@ -447,6 +446,16 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
                 term: Box::new(reply),
             }),
         }
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Drop for TraceTokioSession<'_, A> {
+    fn drop(&mut self) {
+        if self.cleanup_done {
+            return;
+        }
+        let _ = self.client.try_rpc_cast(recipe::encode_stop_call());
+        self.cleanup_done = true;
     }
 }
 
@@ -922,7 +931,7 @@ mod tests {
         use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
         use erly_trace_blocking::Limits;
 
-        let (adapter, _sent) = MockAsyncAdapter::new(vec![Term::Atom(Atom::known("ok"))]);
+        let (adapter, sent) = MockAsyncAdapter::new(vec![Term::Atom(Atom::known("ok"))]);
         let client = AsyncClient::spawn(adapter, mock_rpc());
         let session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
             client: &client,
@@ -937,6 +946,66 @@ mod tests {
         let summary = session.stop().await.expect("stop session");
         assert_eq!(summary.events_seen, 0);
         assert_eq!(summary.stop_reason, StopReason::UserStop);
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "explicit stop must not queue a second cleanup from Drop"
+        );
+    }
+
+    #[test]
+    fn drop_queues_cleanup_outside_a_tokio_runtime() {
+        use erly_erldist::DistMessage;
+        use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
+        use erly_trace_blocking::Limits;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (client, sent) = runtime.block_on(async {
+            let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+            (AsyncClient::spawn(adapter, mock_rpc()), sent)
+        });
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
+            client: &client,
+            tracer: None,
+            reader: None,
+            limits: recipe::LimitTracker::new(Limits::default()),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: false,
+        };
+        drop(session);
+
+        let shutdown = runtime.block_on(client.shutdown());
+        assert!(
+            shutdown.clean,
+            "driver should process cleanup before shutdown"
+        );
+        let sent = sent.lock().unwrap();
+        let [
+            DistMessage::RegSend {
+                to_name, message, ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("expected one cleanup RegSend, got {sent:?}");
+        };
+        assert_eq!(to_name.as_str(), "rex");
+        let Term::Tuple(envelope) = message else {
+            panic!("expected gen cast envelope, got {message:?}");
+        };
+        assert!(matches!(&envelope[0], Term::Atom(tag) if tag.as_str() == "$gen_cast"));
+        let Term::Tuple(request) = &envelope[1] else {
+            panic!("expected rex cast request, got {:?}", envelope[1]);
+        };
+        assert!(matches!(&request[0], Term::Atom(tag) if tag.as_str() == "cast"));
+        assert!(matches!(&request[1], Term::Atom(module) if module.as_str() == "dbg"));
+        assert!(matches!(&request[2], Term::Atom(function) if function.as_str() == "stop"));
+        assert!(matches!(&request[3], Term::Nil));
     }
 
     #[test]

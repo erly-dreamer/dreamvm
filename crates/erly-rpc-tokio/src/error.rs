@@ -31,6 +31,24 @@ impl From<erly_erldist::NodeDownReason> for ClosedReason {
     }
 }
 
+/// Why [`AsyncClient::try_rpc_cast`](crate::AsyncClient::try_rpc_cast)
+/// could not queue a legacy `rpc:cast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TryRpcCastError {
+    /// The bounded driver command queue has no available capacity.
+    #[error("rpc cast queue is full during {label}")]
+    QueueFull {
+        /// Diagnostic label from the RPC envelope.
+        label: &'static str,
+    },
+    /// The driver task has ended and its command queue is closed.
+    #[error("rpc driver is gone during {label}")]
+    DriverGone {
+        /// Diagnostic label from the RPC envelope.
+        label: &'static str,
+    },
+}
+
 /// Errors from an [`AsyncClient`](crate::AsyncClient) or
 /// [`drive_loop`](crate::drive_loop) that prevent an RPC from completing.
 ///

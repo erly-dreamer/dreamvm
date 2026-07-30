@@ -97,6 +97,12 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     pub async fn stop(self) -> Result<TraceSummary, TraceTokioClientError>;
 }
 
+impl<A: AsyncAdapter + Send + 'static> Drop for TraceTokioSession<'_, A> {
+    /// Queue a best-effort `dbg:stop()` cast when explicit
+    /// cleanup has not completed.
+    fn drop(&mut self);
+}
+
 /// Outcome of a [`TraceTokioSession`].
 #[derive(Debug, Clone)]
 pub struct TraceSummary {
@@ -207,7 +213,8 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
   blocking reader drives the buffered `TcpStream` and feeds a bounded
   channel. The reader enforces `Limits` (`max_events` /
   `max_duration`) via the shared `LimitTracker`, matching the blocking
-  sibling without reading past `max_events`.
+  sibling without reading past `max_events`. Dropping an unstopped
+  session queues `dbg:stop()` through the async RPC driver.
 - `TraceSummary` (delivered events, stop reason, duration),
   `StopReason` (including `MaxEvents` / `MaxDuration`), and
   `TraceTokioClientError` defined.

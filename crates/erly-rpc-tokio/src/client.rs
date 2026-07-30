@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::driver::{AsyncRpcDriver, CallOutcome, CastFailure, DriverCmd, drive_loop};
-use crate::error::{ClosedReason, DriveError};
+use crate::error::{ClosedReason, DriveError, TryRpcCastError};
 
 /// The default per-call RPC round-trip deadline a freshly-built [`AsyncClient`]
 /// uses until [`AsyncClient::set_rpc_timeout`] overrides it.
@@ -169,6 +169,34 @@ where
                 Err(E::from(DriveError::Timeout { label, timeout }))
             }
         }
+    }
+
+    /// Queue a legacy `rpc:cast` without waiting for driver capacity or a
+    /// remote result.
+    ///
+    /// This synchronous entry point is intended for best-effort cleanup from
+    /// `Drop`, where awaiting [`run_rpc`](Self::run_rpc) is impossible. `Ok`
+    /// means the bounded driver queue accepted the command; the runtime-owned
+    /// driver still performs the asynchronous adapter send. The remote
+    /// function result is intentionally discarded, matching OTP
+    /// `rpc:cast/4`.
+    pub fn try_rpc_cast(&self, envelope: RpcEnvelope) -> Result<(), TryRpcCastError> {
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = envelope;
+        self.cmd_tx
+            .try_send(DriverCmd::IssueCast {
+                module,
+                function,
+                args,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => TryRpcCastError::QueueFull { label },
+                mpsc::error::TrySendError::Closed(_) => TryRpcCastError::DriverGone { label },
+            })
     }
 
     /// Diagnostic label threaded through the erpc-family `DriveError`
@@ -352,5 +380,68 @@ where
         let _ = self.cmd_tx.send(DriverCmd::Shutdown).await;
         let clean = self.task.await.is_ok();
         ShutdownResult { clean }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use erly_otp_harness::mock_async::{MockAsyncAdapter, MockAsyncError, mock_rpc};
+    use erly_rpc::RpcEnvelope;
+
+    use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0:?}")]
+    struct TestError(DriveError<MockAsyncError>);
+
+    impl From<DriveError<MockAsyncError>> for TestError {
+        fn from(error: DriveError<MockAsyncError>) -> Self {
+            Self(error)
+        }
+    }
+
+    fn envelope() -> RpcEnvelope {
+        RpcEnvelope {
+            module: Atom::known("dbg"),
+            function: Atom::known("stop"),
+            args: Term::Nil,
+            label: "dbg:stop",
+        }
+    }
+
+    #[test]
+    fn try_rpc_cast_reports_a_full_command_queue() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _guard = runtime.enter();
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let client: AsyncClient<MockAsyncAdapter, TestError> =
+            AsyncClient::spawn(adapter, mock_rpc());
+        for _ in 0..64 {
+            client
+                .cmd_tx
+                .try_send(DriverCmd::Shutdown)
+                .expect("fill command queue");
+        }
+
+        assert_eq!(
+            client.try_rpc_cast(envelope()),
+            Err(TryRpcCastError::QueueFull { label: "dbg:stop" })
+        );
+    }
+
+    #[tokio::test]
+    async fn try_rpc_cast_reports_a_stopped_driver() {
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let mut client: AsyncClient<MockAsyncAdapter, TestError> =
+            AsyncClient::spawn(adapter, mock_rpc());
+        client.task.abort();
+        let _ = (&mut client.task).await;
+
+        assert_eq!(
+            client.try_rpc_cast(envelope()),
+            Err(TryRpcCastError::DriverGone { label: "dbg:stop" })
+        );
     }
 }
