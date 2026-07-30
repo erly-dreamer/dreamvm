@@ -17642,6 +17642,7 @@ mod tests {
     const AOT_DETERMINISM_REVERSE_ROOTS: &str = "DREAM_AOT_DETERMINISM_REVERSE_ROOTS";
     const AOT_DETERMINISM_JIT_NAMESPACES: &str = "DREAM_AOT_DETERMINISM_JIT_NAMESPACES";
     const AOT_DETERMINISM_ALLOCATIONS: &str = "DREAM_AOT_DETERMINISM_ALLOCATIONS";
+    const AOT_DETERMINISM_WARM_EMITTER: &str = "DREAM_AOT_DETERMINISM_WARM_EMITTER";
     const AOT_DETERMINISM_RUNTIME_PROFILE: &str = "DREAM_AOT_DETERMINISM_RUNTIME_PROFILE";
 
     #[derive(Debug, PartialEq, Eq)]
@@ -17664,6 +17665,7 @@ mod tests {
         reverse_roots: bool,
         jit_namespaces: usize,
         allocations: usize,
+        warm_emitter: bool,
         runtime_profile: &str,
     ) -> DeterminismProduct {
         let mut command = Command::new(std::env::current_exe().expect("current test executable"));
@@ -17680,6 +17682,10 @@ mod tests {
             )
             .env(AOT_DETERMINISM_JIT_NAMESPACES, jit_namespaces.to_string())
             .env(AOT_DETERMINISM_ALLOCATIONS, allocations.to_string())
+            .env(
+                AOT_DETERMINISM_WARM_EMITTER,
+                if warm_emitter { "1" } else { "0" },
+            )
             .env(AOT_DETERMINISM_RUNTIME_PROFILE, runtime_profile)
             .env_remove("DREAM_JIT_BUDGET")
             .env_remove("DREAM_JIT_FORCE_INLINE");
@@ -17710,6 +17716,8 @@ mod tests {
             .expect("child allocation count")
             .parse::<usize>()
             .expect("allocation count");
+        let warm_emitter =
+            std::env::var(AOT_DETERMINISM_WARM_EMITTER).expect("child emitter state") == "1";
         let runtime_profile =
             std::env::var(AOT_DETERMINISM_RUNTIME_PROFILE).expect("child runtime profile");
 
@@ -17727,10 +17735,22 @@ mod tests {
         }
         std::hint::black_box(&retained_allocations);
 
+        let bif_table = BifTable::new();
+        if warm_emitter {
+            let warmup_module = lowered_fixture_module("arith", &bif_table);
+            let warmup_key = persistent_test_key(warmup_module.metadata.source_identity);
+            let warmup = emit_static_module_artifact(&warmup_module, &warmup_key, &bif_table)
+                .expect("warm-up production emission")
+                .expect("arith fixture must contain admitted definitions");
+            warmup
+                .manifest()
+                .validate_object(warmup.object())
+                .expect("warm-up product must validate");
+        }
+
         let bytes = std::fs::read(fixture).expect("child fixture bytes");
         let atoms = AtomTable::default();
         let repr = parse_beam(&bytes).expect("copied committed fixture must parse");
-        let bif_table = BifTable::new();
         let mut module =
             lower(&repr, &TableLowerer(&atoms), &bif_table).expect("fixture must lower");
         if reverse_roots {
@@ -17806,6 +17826,7 @@ mod tests {
             false,
             0,
             0,
+            false,
             "determinism",
         );
         let second = run_determinism_child(
@@ -17815,13 +17836,14 @@ mod tests {
             true,
             4096,
             4096,
+            true,
             "determinism",
         );
         assert_eq!(
             first, second,
             "paths, timestamps, root traversal, allocation pointers, JIT namespaces, \
-             JIT policy environment, and fresh-process state must not affect the \
-             production product"
+             JIT policy environment, prior production emission, and fresh-process state \
+             must not affect the production product"
         );
 
         let changed_key_output = temp.path().join("changed-key-output");
@@ -17832,6 +17854,7 @@ mod tests {
             true,
             8192,
             8192,
+            true,
             "determinism-changed",
         );
         assert_ne!(
