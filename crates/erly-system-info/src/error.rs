@@ -87,12 +87,13 @@ pub enum SystemInfoError {
     /// A `SystemFlag` u32 value exceeds `i32::MAX` for a flag whose OTP
     /// contract caps the accepted range at or below `i32::MAX`.
     ///
-    /// Applies to `schedulers_online`, `dirty_cpu_schedulers_online`, and
+    /// Applies to the heap sizing flags, scheduler counts, and
     /// `outstanding_system_requests_limit`. Values above `i32::MAX`
     /// (2 147 483 647) are rejected rather than silently wrapped to a
     /// negative integer on the wire.
     ///
-    /// Note: `backtrace_depth` and `fullsweep_after` are declared
+    /// Note: `backtrace_depth`, `fullsweep_after`, and `trace_control_word`
+    /// are declared
     /// `non_neg_integer()` and accept values above `i32::MAX`; they
     /// encode as `Term::BigInt` and never surface this error.
     #[error("system_flag value {value} for flag {flag} exceeds i32::MAX and cannot be encoded")]

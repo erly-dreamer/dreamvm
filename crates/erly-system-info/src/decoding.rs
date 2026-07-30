@@ -19,7 +19,8 @@ use erly_symbols::NodeName;
 
 use crate::error::{ErrorKey, SystemInfoError, TermDescription};
 use crate::keys::{
-    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
+    MaxHeapSizeSettings, MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag,
+    SystemInfoKey,
 };
 use crate::keys::{MultiSchedulingState, SystemFlagPrevious};
 use crate::types::{
@@ -1210,16 +1211,74 @@ pub fn parse_system_flag_reply(
             };
             Ok(SystemFlagPrevious::MultiSchedulingState(state))
         }
+        SystemFlag::MaxHeapSize(_) => {
+            let settings = parse_max_heap_size_settings(&term, flag_name, call)?;
+            Ok(SystemFlagPrevious::MaxHeapSize(settings))
+        }
+        SystemFlag::TimeOffsetFinalize => {
+            let a = expect_atom_str(&term, ErrorKey::SystemFlag(flag_name), call)?;
+            let offset = match a {
+                "preliminary" => TimeOffset::Preliminary,
+                "final" => TimeOffset::Final,
+                "volatile" => TimeOffset::Volatile,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemFlag(flag_name),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemFlagPrevious::TimeOffset(offset))
+        }
         SystemFlag::BacktraceDepth(_)
         | SystemFlag::FullsweepAfter(_)
+        | SystemFlag::MinHeapSize(_)
+        | SystemFlag::MinBinVHeapSize(_)
         | SystemFlag::SchedulersOnline(_)
         | SystemFlag::DirtyCpuSchedulersOnline(_)
-        | SystemFlag::OutstandingSystemRequestsLimit(_) => {
+        | SystemFlag::OutstandingSystemRequestsLimit(_)
+        | SystemFlag::TraceControlWord(_) => {
             // Previous value is an unsigned integer.
             let n = expect_nonneg_integer(&term, ErrorKey::SystemFlag(flag_name), call)?;
             Ok(SystemFlagPrevious::UnsignedInteger(n))
         }
     }
+}
+
+fn parse_max_heap_size_settings(
+    term: &Term,
+    flag_name: &'static str,
+    call: &'static str,
+) -> Result<MaxHeapSizeSettings, SystemInfoError> {
+    if !matches!(term, Term::Map(_)) {
+        return Err(SystemInfoError::DecodeKey {
+            call,
+            key: ErrorKey::SystemFlag(flag_name),
+            got: describe_term(term),
+        });
+    }
+    let value = |name| {
+        map_get(term, name).ok_or_else(|| SystemInfoError::DecodeKey {
+            call,
+            key: ErrorKey::SystemFlag(flag_name),
+            got: describe_term(term),
+        })
+    };
+    Ok(MaxHeapSizeSettings {
+        size: expect_nonneg_integer(value("size")?, ErrorKey::SystemFlag(flag_name), call)?,
+        kill: expect_bool(value("kill")?, ErrorKey::SystemFlag(flag_name), call)?,
+        error_logger: expect_bool(
+            value("error_logger")?,
+            ErrorKey::SystemFlag(flag_name),
+            call,
+        )?,
+        include_shared_binaries: expect_bool(
+            value("include_shared_binaries")?,
+            ErrorKey::SystemFlag(flag_name),
+            call,
+        )?,
+    })
 }
 
 // ---------------------------------------------------------------------------

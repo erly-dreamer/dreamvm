@@ -47,6 +47,9 @@ group-leader handling, test strategy).
   `statistics`, `memory`, `memory_one`, `nodes`,
   `nodes_filtered`, `nodes_with_info`, `nodes_with_info_iter`,
   `system_flag`, `schedulers_online`.
+- Re-exported mutation types include `MaxHeapSize`,
+  `MaxHeapSizeOptions`, `MaxHeapSizeSettings`, `SystemFlag`,
+  `SystemFlagPrevious`, and `TimeOffset`.
 - `SystemInfoClientError` -- ten variants (five codec-side
   re-surfaced via `From<SystemInfoError>`: `BadRpc`,
   `UnexpectedReply`, `DecodeKey`, `FlagValueOverflow`,
@@ -139,6 +142,8 @@ What this crate adds on top of the codec:
   connection-usable after error).
 - Reply-unwrapping tests cover top-level shapes and malformed
   paths for each BIF.
+- Real-OTP tests round-trip heap sizing, trace control, and
+  time-offset finalization on a disposable node.
 - Decoder edge-case tests cover each `SystemInfoKey` /
   `StatisticsKey` / `MemoryType` / `NodeFilter` variant.
 - `From<SystemInfoError>` flattens each codec variant into

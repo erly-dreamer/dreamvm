@@ -24,8 +24,9 @@
 
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_release};
 use erly_system_info_blocking::{
-    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, StatisticsValue, SystemFlag,
-    SystemFlagPrevious, SystemInfoClient, SystemInfoClientError, SystemInfoKey, SystemInfoValue,
+    MaxHeapSize, MaxHeapSizeOptions, MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey,
+    StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfoClient, SystemInfoClientError,
+    SystemInfoKey, SystemInfoValue, TimeOffset,
 };
 
 fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoClient {
@@ -198,6 +199,79 @@ fn system_info_many_returns_each_requested_key() {
         "SequentialTracer should be populated"
     );
 
+    live.close();
+}
+
+#[test]
+fn heap_trace_and_time_flags_round_trip_against_real_otp() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfoflags")) {
+        Some(f) => f,
+        None => return,
+    };
+    let mut live = connect_to_fixture(&fixture);
+
+    let previous_min_heap = live
+        .system_flag(SystemFlag::MinHeapSize(233))
+        .expect("set min_heap_size");
+    let previous_min_bin = live
+        .system_flag(SystemFlag::MinBinVHeapSize(46422))
+        .expect("set min_bin_vheap_size");
+    let previous_max = live
+        .system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Size(0)))
+        .expect("set max_heap_size");
+    let previous_trace = live
+        .system_flag(SystemFlag::TraceControlWord(17))
+        .expect("set trace_control_word");
+    let previous_time = live
+        .system_flag(SystemFlag::TimeOffsetFinalize)
+        .expect("finalize time_offset");
+
+    let previous_min_heap_value = match previous_min_heap {
+        SystemFlagPrevious::UnsignedInteger(value) => {
+            u32::try_from(value).expect("previous min_heap_size fits u32")
+        }
+        other => panic!("expected previous min_heap_size integer, got {other:?}"),
+    };
+    let previous_min_bin_value = match previous_min_bin {
+        SystemFlagPrevious::UnsignedInteger(value) => {
+            u32::try_from(value).expect("previous min_bin_vheap_size fits u32")
+        }
+        other => panic!("expected previous min_bin_vheap_size integer, got {other:?}"),
+    };
+    let previous_trace_value = match previous_trace {
+        SystemFlagPrevious::UnsignedInteger(value) => {
+            u32::try_from(value).expect("previous trace_control_word fits u32")
+        }
+        other => panic!("expected previous trace_control_word integer, got {other:?}"),
+    };
+    let previous_max_settings = match previous_max {
+        SystemFlagPrevious::MaxHeapSize(settings) => settings,
+        other => panic!("expected previous max_heap_size map, got {other:?}"),
+    };
+
+    live.system_flag(SystemFlag::MinHeapSize(previous_min_heap_value))
+        .expect("restore min_heap_size");
+    live.system_flag(SystemFlag::MinBinVHeapSize(previous_min_bin_value))
+        .expect("restore min_bin_vheap_size");
+    live.system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Options(
+        MaxHeapSizeOptions {
+            size: u32::try_from(previous_max_settings.size)
+                .expect("previous max_heap_size fits u32"),
+            kill: Some(previous_max_settings.kill),
+            error_logger: Some(previous_max_settings.error_logger),
+            include_shared_binaries: Some(previous_max_settings.include_shared_binaries),
+        },
+    )))
+    .expect("restore max_heap_size");
+    live.system_flag(SystemFlag::TraceControlWord(previous_trace_value))
+        .expect("restore trace_control_word");
+
+    assert!(matches!(
+        previous_time,
+        SystemFlagPrevious::TimeOffset(
+            TimeOffset::Preliminary | TimeOffset::Final | TimeOffset::Volatile
+        )
+    ));
     live.close();
 }
 

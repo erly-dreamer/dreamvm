@@ -15,7 +15,8 @@ use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
 use erly_system_info_tokio::{
-    ClosedReason, StatisticsKey, SystemInfoKey, SystemInfoTokioClient, SystemInfoTokioClientError,
+    ClosedReason, MaxHeapSize, MaxHeapSizeOptions, MaxHeapSizeSettings, StatisticsKey, SystemFlag,
+    SystemFlagPrevious, SystemInfoKey, SystemInfoTokioClient, SystemInfoTokioClientError,
 };
 
 fn atom_term(s: &str) -> Term {
@@ -114,6 +115,50 @@ async fn schedulers_online_returns_u32() {
     let live = build_live(vec![reply]);
     let n = live.schedulers_online().await.expect("schedulers_online");
     assert_eq!(n, 8u32);
+}
+
+#[tokio::test]
+async fn system_flag_max_heap_size_decodes_normalized_previous_options() {
+    let reply = Term::Map(vec![
+        (atom_term("size"), Term::Integer(100_000)),
+        (atom_term("kill"), atom_term("true")),
+        (atom_term("error_logger"), atom_term("false")),
+        (atom_term("include_shared_binaries"), atom_term("true")),
+    ]);
+    let live = build_live(vec![reply]);
+    let result = live
+        .system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Options(
+            MaxHeapSizeOptions {
+                size: 200_000,
+                kill: Some(false),
+                error_logger: None,
+                include_shared_binaries: Some(false),
+            },
+        )))
+        .await
+        .expect("system_flag(max_heap_size)");
+    assert_eq!(
+        result,
+        SystemFlagPrevious::MaxHeapSize(MaxHeapSizeSettings {
+            size: 100_000,
+            kill: true,
+            error_logger: false,
+            include_shared_binaries: true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn system_flag_malformed_heap_map_surfaces_decode_key() {
+    let live = build_live(vec![Term::Map(vec![(
+        atom_term("size"),
+        Term::Integer(100_000),
+    )])]);
+    let err = live
+        .system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Size(0)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SystemInfoTokioClientError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------

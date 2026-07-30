@@ -123,6 +123,14 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   `MultiScheduling`, ...) with their typed value shapes.
   Associated payload types carried by `SystemFlag` and
   `SystemFlagPrevious` variants:
+  - `MaxHeapSize` -- the bare integer and map input forms
+    accepted by `system_flag(max_heap_size, Value)`.
+  - `MaxHeapSizeOptions` -- the map input. `size` is required;
+    optional `kill`, `error_logger`, and
+    `include_shared_binaries` fields preserve the current
+    setting when omitted.
+  - `MaxHeapSizeSettings` -- the normalized map OTP returns as
+    the previous `max_heap_size` value.
   - `SystemFlagPrevious::UnsignedInteger(u64)` -- previous
     non-negative integer flag value, matching OTP's
     `non_neg_integer()` / `pos_integer()` return specs.
@@ -136,6 +144,9 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   - `MultiSchedulingState` -- the `blocked | blocked_normal |
     enabled | disabled` state carried by the `MultiScheduling`
     arm when the current value is a scheduler-state.
+  - `SystemFlagPrevious::TimeOffset(TimeOffset)` -- the
+    `preliminary | final | volatile` state returned when
+    `SystemFlag::TimeOffsetFinalize` finalizes the time offset.
 - `SystemInfoValue` -- typed union per key: `String`,
   `UnsignedInteger`, `Integer`, `Boolean`, `EmuFlavor`,
   `BuildKind`, `LogicalProcessors`, `TimeOffset`,
@@ -314,7 +325,10 @@ bytes of a real OTP reply.
   `erly-system-info-blocking::tests`.
 - **Real-OTP integration** lives in the blocking crate.
   It queries both ETS settings, the SNIF list, and the sequential
-  tracer through `system_info_many`.
+  tracer through `system_info_many`. A disposable node also
+  round-trips the minimum heap sizes, normalized maximum heap
+  options, trace control word, and time-offset finalization,
+  restoring every reversible flag before shutdown.
   The `-blocking` crate inherits oracle discipline from this
   crate per ADR 0016 (adapter-crate carve-out).
 

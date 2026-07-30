@@ -7,11 +7,12 @@
 use erly_etf::{BigInt, Sign, Term, encode_with_prefix};
 use erly_symbols::Atom;
 use erly_system_info::{
-    CpuTopologyVariant, MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState,
-    NodeFilter, NodesInfoOptions, RpcEnvelope, StatisticsKey, SystemFlag, SystemInfoError,
-    SystemInfoKey, SystemInfoValue, encode_memory_call, encode_memory_one_call, encode_nodes_call,
-    encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,
-    encode_system_flag_call, encode_system_info_call, parse_system_info_reply,
+    CpuTopologyVariant, MaxHeapSize, MaxHeapSizeOptions, MemoryType, MicrostateAccountingAction,
+    MultiSchedulingBlockState, NodeFilter, NodesInfoOptions, RpcEnvelope, StatisticsKey,
+    SystemFlag, SystemInfoError, SystemInfoKey, SystemInfoValue, encode_memory_call,
+    encode_memory_one_call, encode_nodes_call, encode_nodes_filtered_call,
+    encode_nodes_with_info_call, encode_statistics_call, encode_system_flag_call,
+    encode_system_info_call, parse_system_info_reply,
 };
 
 // ---------------------------------------------------------------------------
@@ -1108,6 +1109,66 @@ fn system_flag_fullsweep_after() {
 }
 
 #[test]
+fn system_flag_min_heap_size() {
+    let env = encode_system_flag_call(&SystemFlag::MinHeapSize(233)).unwrap();
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("min_heap_size"));
+    assert_eq!(val, &Term::Integer(233));
+}
+
+#[test]
+fn system_flag_min_bin_vheap_size() {
+    let env = encode_system_flag_call(&SystemFlag::MinBinVHeapSize(46422)).unwrap();
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("min_bin_vheap_size"));
+    assert_eq!(val, &Term::Integer(46422));
+}
+
+#[test]
+fn system_flag_max_heap_size_integer_form() {
+    let env = encode_system_flag_call(&SystemFlag::MaxHeapSize(MaxHeapSize::Size(1_000))).unwrap();
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("max_heap_size"));
+    assert_eq!(val, &Term::Integer(1_000));
+}
+
+#[test]
+fn system_flag_max_heap_size_map_omits_unspecified_options() {
+    let env = encode_system_flag_call(&SystemFlag::MaxHeapSize(MaxHeapSize::Options(
+        MaxHeapSizeOptions::new(2_000),
+    )))
+    .unwrap();
+    let (_, val) = two_args(&env);
+    assert_eq!(
+        val,
+        &Term::Map(vec![(atom_term("size"), Term::Integer(2_000))])
+    );
+}
+
+#[test]
+fn system_flag_max_heap_size_map_encodes_all_options() {
+    let env = encode_system_flag_call(&SystemFlag::MaxHeapSize(MaxHeapSize::Options(
+        MaxHeapSizeOptions {
+            size: 3_000,
+            kill: Some(false),
+            error_logger: Some(true),
+            include_shared_binaries: Some(false),
+        },
+    )))
+    .unwrap();
+    let (_, val) = two_args(&env);
+    assert_eq!(
+        val,
+        &Term::Map(vec![
+            (atom_term("size"), Term::Integer(3_000)),
+            (atom_term("kill"), atom_term("false")),
+            (atom_term("error_logger"), atom_term("true")),
+            (atom_term("include_shared_binaries"), atom_term("false")),
+        ])
+    );
+}
+
+#[test]
 fn system_flag_scheduler_wall_time_true() {
     let env = encode_system_flag_call(&SystemFlag::SchedulerWallTime(true)).unwrap();
     let (flag, val) = two_args(&env);
@@ -1216,6 +1277,56 @@ fn system_flag_outstanding_system_requests_limit() {
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("outstanding_system_requests_limit"));
     assert_eq!(val, &Term::Integer(100));
+}
+
+#[test]
+fn system_flag_trace_control_word_supports_full_u32_range() {
+    let env = encode_system_flag_call(&SystemFlag::TraceControlWord(u32::MAX)).unwrap();
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("trace_control_word"));
+    assert_eq!(
+        val,
+        &Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xff; 4],
+        })
+    );
+}
+
+#[test]
+fn system_flag_time_offset_finalizes() {
+    let env = encode_system_flag_call(&SystemFlag::TimeOffsetFinalize).unwrap();
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("time_offset"));
+    assert_eq!(val, &atom_term("finalize"));
+}
+
+#[test]
+fn heap_size_flags_reject_values_that_are_not_otp_small_integers() {
+    let values = [
+        SystemFlag::MinHeapSize(i32::MAX as u32 + 1),
+        SystemFlag::MinBinVHeapSize(i32::MAX as u32 + 1),
+        SystemFlag::MaxHeapSize(MaxHeapSize::Size(i32::MAX as u32 + 1)),
+        SystemFlag::MaxHeapSize(MaxHeapSize::Options(MaxHeapSizeOptions::new(
+            i32::MAX as u32 + 1,
+        ))),
+    ];
+    let expected_flags = [
+        "min_heap_size",
+        "min_bin_vheap_size",
+        "max_heap_size",
+        "max_heap_size",
+    ];
+    for (flag, expected_flag) in values.into_iter().zip(expected_flags) {
+        let err = encode_system_flag_call(&flag).unwrap_err();
+        assert!(matches!(
+            err,
+            SystemInfoError::FlagValueOverflow {
+                flag,
+                value
+            } if flag == expected_flag && value == i32::MAX as u32 + 1
+        ));
+    }
 }
 
 #[test]

@@ -13,8 +13,9 @@ use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_symbols::{Pid, Port};
 
 use erly_system_info::{
-    BuildKind, CpuTopologyVariant, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus,
-    NodeFilter, NodesInfoOptions, SequentialTracer, Snif, StatisticsKey, SystemFlag, SystemInfo,
+    BuildKind, CpuTopologyVariant, DynamicTrace, EmuFlavor, MaxHeapSize, MaxHeapSizeOptions,
+    MaxHeapSizeSettings, MemoryType, MultiSchedulingStatus, NodeFilter, NodesInfoOptions,
+    SequentialTracer, Snif, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfo,
     SystemInfoError, SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode,
     apply_system_info_value, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,
     parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
@@ -1070,6 +1071,95 @@ fn system_flag_previous_malformed() {
     let flag = SystemFlag::BacktraceDepth(20);
     let err = parse_system_flag_reply(atom_term("not_an_int"), &flag, SYSTEM_FLAG).unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_flag_previous_max_heap_size_map() {
+    let reply = Term::Map(vec![
+        (atom_term("size"), uint(10_000)),
+        (atom_term("kill"), atom_term("true")),
+        (atom_term("error_logger"), atom_term("false")),
+        (atom_term("include_shared_binaries"), atom_term("true")),
+    ]);
+    let flag = SystemFlag::MaxHeapSize(MaxHeapSize::Options(MaxHeapSizeOptions::new(20_000)));
+    let prev = parse_system_flag_reply(reply, &flag, SYSTEM_FLAG).unwrap();
+    assert_eq!(
+        prev,
+        SystemFlagPrevious::MaxHeapSize(MaxHeapSizeSettings {
+            size: 10_000,
+            kill: true,
+            error_logger: false,
+            include_shared_binaries: true,
+        })
+    );
+}
+
+#[test]
+fn system_flag_previous_max_heap_size_rejects_non_map() {
+    let flag = SystemFlag::MaxHeapSize(MaxHeapSize::Size(0));
+    let err = parse_system_flag_reply(uint(10), &flag, SYSTEM_FLAG).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_flag_previous_max_heap_size_requires_normalized_fields() {
+    let flag = SystemFlag::MaxHeapSize(MaxHeapSize::Size(0));
+    let missing = Term::Map(vec![
+        (atom_term("size"), uint(10_000)),
+        (atom_term("kill"), atom_term("true")),
+        (atom_term("error_logger"), atom_term("false")),
+    ]);
+    let err = parse_system_flag_reply(missing, &flag, SYSTEM_FLAG).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+
+    let wrong_bool = Term::Map(vec![
+        (atom_term("size"), uint(10_000)),
+        (atom_term("kill"), atom_term("sometimes")),
+        (atom_term("error_logger"), atom_term("false")),
+        (atom_term("include_shared_binaries"), atom_term("true")),
+    ]);
+    let err = parse_system_flag_reply(wrong_bool, &flag, SYSTEM_FLAG).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_flag_previous_time_offset_states() {
+    for (atom, expected) in [
+        ("preliminary", TimeOffset::Preliminary),
+        ("final", TimeOffset::Final),
+        ("volatile", TimeOffset::Volatile),
+    ] {
+        let prev = parse_system_flag_reply(
+            atom_term(atom),
+            &SystemFlag::TimeOffsetFinalize,
+            SYSTEM_FLAG,
+        )
+        .unwrap();
+        assert_eq!(prev, SystemFlagPrevious::TimeOffset(expected));
+    }
+}
+
+#[test]
+fn system_flag_previous_time_offset_rejects_unknown_atom() {
+    let err = parse_system_flag_reply(
+        atom_term("unstable"),
+        &SystemFlag::TimeOffsetFinalize,
+        SYSTEM_FLAG,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn new_integer_system_flags_decode_previous_values() {
+    for flag in [
+        SystemFlag::MinHeapSize(233),
+        SystemFlag::MinBinVHeapSize(46422),
+        SystemFlag::TraceControlWord(u32::MAX),
+    ] {
+        let prev = parse_system_flag_reply(uint(42), &flag, SYSTEM_FLAG).unwrap();
+        assert_eq!(prev, SystemFlagPrevious::UnsignedInteger(42));
+    }
 }
 
 // ---------------------------------------------------------------------------

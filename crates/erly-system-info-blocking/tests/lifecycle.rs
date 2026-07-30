@@ -16,9 +16,9 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_symbols::NodeName;
 use erly_system_info_blocking::{
-    MemoryType, MicrostateAccountingAction, NodeFilter, NodeInfo, NodeTypeInfo, NodesInfoOptions,
-    StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoClient, SystemInfoClientError,
-    SystemInfoKey,
+    MaxHeapSize, MaxHeapSizeOptions, MaxHeapSizeSettings, MemoryType, MicrostateAccountingAction,
+    NodeFilter, NodeInfo, NodeTypeInfo, NodesInfoOptions, StatisticsKey, SystemFlag,
+    SystemFlagPrevious, SystemInfoClient, SystemInfoClientError, SystemInfoKey, TimeOffset,
 };
 
 fn build_live_with_replies(
@@ -471,7 +471,23 @@ fn nodes_with_info_iter_rpc_failure_yields_one_err_then_stops() {
 
 #[test]
 fn system_flag_variants_send_expected_flag_atoms_and_decode_previous_values() {
-    let replies = vec![uint(10), uint(4), uint(2), uint(128), atom_term("true")];
+    let replies = vec![
+        uint(10),
+        uint(4),
+        uint(2),
+        uint(128),
+        atom_term("true"),
+        uint(233),
+        uint(46422),
+        Term::Map(vec![
+            (atom_term("size"), uint(0)),
+            (atom_term("kill"), atom_term("true")),
+            (atom_term("error_logger"), atom_term("true")),
+            (atom_term("include_shared_binaries"), atom_term("false")),
+        ]),
+        uint(7),
+        atom_term("volatile"),
+    ];
     let (mut live, sent) = build_live_with_replies(replies);
 
     assert_eq!(
@@ -501,6 +517,44 @@ fn system_flag_variants_send_expected_flag_atoms_and_decode_previous_values() {
         .expect("microstate_accounting"),
         SystemFlagPrevious::Boolean(true)
     );
+    assert_eq!(
+        live.system_flag(SystemFlag::MinHeapSize(376))
+            .expect("min_heap_size"),
+        SystemFlagPrevious::UnsignedInteger(233)
+    );
+    assert_eq!(
+        live.system_flag(SystemFlag::MinBinVHeapSize(50000))
+            .expect("min_bin_vheap_size"),
+        SystemFlagPrevious::UnsignedInteger(46422)
+    );
+    let max_options = MaxHeapSizeOptions {
+        size: 100_000,
+        kill: Some(false),
+        error_logger: Some(true),
+        include_shared_binaries: Some(true),
+    };
+    assert_eq!(
+        live.system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Options(
+            max_options.clone()
+        )))
+        .expect("max_heap_size"),
+        SystemFlagPrevious::MaxHeapSize(MaxHeapSizeSettings {
+            size: 0,
+            kill: true,
+            error_logger: true,
+            include_shared_binaries: false,
+        })
+    );
+    assert_eq!(
+        live.system_flag(SystemFlag::TraceControlWord(9))
+            .expect("trace_control_word"),
+        SystemFlagPrevious::UnsignedInteger(7)
+    );
+    assert_eq!(
+        live.system_flag(SystemFlag::TimeOffsetFinalize)
+            .expect("time_offset"),
+        SystemFlagPrevious::TimeOffset(TimeOffset::Volatile)
+    );
 
     let messages = sent.lock().unwrap();
     let expected = [
@@ -509,6 +563,11 @@ fn system_flag_variants_send_expected_flag_atoms_and_decode_previous_values() {
         "dirty_cpu_schedulers_online",
         "outstanding_system_requests_limit",
         "microstate_accounting",
+        "min_heap_size",
+        "min_bin_vheap_size",
+        "max_heap_size",
+        "trace_control_word",
+        "time_offset",
     ];
     assert_eq!(messages.len(), expected.len());
     for (message, flag_name) in messages.iter().zip(expected) {
@@ -519,4 +578,13 @@ fn system_flag_variants_send_expected_flag_atoms_and_decode_previous_values() {
         assert_eq!(args.len(), 2, "system_flag args");
         assert_eq!(args[0], atom_term(flag_name));
     }
+    assert_eq!(
+        extract_call_args(&messages[7])[1],
+        Term::Map(vec![
+            (atom_term("size"), uint(100_000)),
+            (atom_term("kill"), atom_term("false")),
+            (atom_term("error_logger"), atom_term("true")),
+            (atom_term("include_shared_binaries"), atom_term("true")),
+        ])
+    );
 }

@@ -216,6 +216,11 @@ impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
     /// returns the previous flag value directly (not wrapped in
     /// `{ok, ...}`).
     ///
+    /// Heap policy maps use [`erly_system_info::MaxHeapSizeOptions`].
+    /// Omitted booleans preserve their current defaults, and the previous
+    /// policy is returned as a normalized
+    /// [`erly_system_info::MaxHeapSizeSettings`] value.
+    ///
     /// Reference: `erts/preloaded/src/erlang.erl::system_flag/2`, lines 9912-9975.
     pub async fn system_flag(
         &self,

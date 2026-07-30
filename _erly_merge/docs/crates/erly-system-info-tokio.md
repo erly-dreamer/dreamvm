@@ -118,8 +118,9 @@ flattens the five codec-side error variants
 Re-exports from `erly-system-info`: all typed shapes and codec-public types
 (`SystemInfoKey`, `SystemInfoValue`, `SystemInfo`, `StatisticsKey`,
 `StatisticsValue`, `MemoryType`, `MemorySnapshot`, `NodeFilter`, `NodeInfo`,
-`NodesInfoOptions`, `SequentialTracer`, `Snif`, `SystemFlag`,
-`SystemFlagPrevious`, `SystemInfoError`,
+`NodesInfoOptions`, `SequentialTracer`, `Snif`, `MaxHeapSize`,
+`MaxHeapSizeOptions`, `MaxHeapSizeSettings`, `SystemFlag`,
+`SystemFlagPrevious`, `TimeOffset`, `SystemInfoError`,
 `ErrorKey`, `TermDescription`, and the remaining value and option types).
 Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
 `HandshakeRole`, `PeerInfo`; `ConnectOptions` from `erly-erldist-tokio`;

@@ -16,7 +16,8 @@ use erly_symbols::Atom;
 
 use crate::error::SystemInfoError;
 use crate::keys::{
-    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
+    MaxHeapSize, MaxHeapSizeOptions, MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey,
+    SystemFlag, SystemInfoKey,
 };
 
 pub use erly_rpc::RpcEnvelope;
@@ -163,10 +164,10 @@ pub fn encode_nodes_with_info_call(
 ///
 /// The reply is the previous value of the flag (not `{ok, PrevValue}`).
 ///
-/// `backtrace_depth` and `fullsweep_after` are declared `non_neg_integer()`
-/// in the OTP spec (`erlang.erl:9912-9928`) and accept any non-negative
-/// integer. Values that fit in `i32` encode as `Term::Integer`; values
-/// above `i32::MAX` encode as `Term::BigInt` (SMALL_BIG_EXT on the wire).
+/// `backtrace_depth`, `fullsweep_after`, and `trace_control_word` accept
+/// the full `u32` range. Values that fit in `i32` encode as `Term::Integer`;
+/// values above `i32::MAX` encode as `Term::BigInt` (SMALL_BIG_EXT on the
+/// wire).
 ///
 /// `schedulers_online`, `dirty_cpu_schedulers_online`, and
 /// `outstanding_system_requests_limit` have OTP-level caps at or below
@@ -245,6 +246,10 @@ fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError>
     let term = match flag {
         SystemFlag::BacktraceDepth(n) => u32_to_nonneg_integer_term(*n),
         SystemFlag::FullsweepAfter(n) => u32_to_nonneg_integer_term(*n),
+        SystemFlag::MinHeapSize(n) | SystemFlag::MinBinVHeapSize(n) => {
+            Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?)
+        }
+        SystemFlag::MaxHeapSize(value) => max_heap_size_to_term(value, flag.flag_name())?,
         SystemFlag::SchedulerWallTime(b) => {
             Term::Atom(Atom::known(if *b { "true" } else { "false" }))
         }
@@ -257,8 +262,43 @@ fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError>
         SystemFlag::OutstandingSystemRequestsLimit(n) => {
             Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?)
         }
+        SystemFlag::TraceControlWord(n) => u32_to_nonneg_integer_term(*n),
+        SystemFlag::TimeOffsetFinalize => Term::Atom(Atom::known("finalize")),
     };
     Ok(term)
+}
+
+fn max_heap_size_to_term(
+    value: &MaxHeapSize,
+    flag_name: &'static str,
+) -> Result<Term, SystemInfoError> {
+    match value {
+        MaxHeapSize::Size(size) => Ok(Term::Integer(u32_to_flag_i32(*size, flag_name)?)),
+        MaxHeapSize::Options(options) => max_heap_size_options_to_term(options, flag_name),
+    }
+}
+
+fn max_heap_size_options_to_term(
+    options: &MaxHeapSizeOptions,
+    flag_name: &'static str,
+) -> Result<Term, SystemInfoError> {
+    let mut pairs = vec![(
+        Term::Atom(Atom::known("size")),
+        Term::Integer(u32_to_flag_i32(options.size, flag_name)?),
+    )];
+    for (name, value) in [
+        ("kill", options.kill),
+        ("error_logger", options.error_logger),
+        ("include_shared_binaries", options.include_shared_binaries),
+    ] {
+        if let Some(value) = value {
+            pairs.push((
+                Term::Atom(Atom::known(name)),
+                Term::Atom(Atom::known(if value { "true" } else { "false" })),
+            ));
+        }
+    }
+    Ok(Term::Map(pairs))
 }
 
 /// Encode a `non_neg_integer()` u32 flag value as the most compact integer term.
@@ -266,7 +306,8 @@ fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError>
 /// Values that fit in `i32` use `Term::Integer`; values above `i32::MAX`
 /// use `Term::BigInt` with little-endian base-256 digits (SMALL_BIG_EXT
 /// on the wire). OTP's `system_flag/2` BIF accepts both shapes for flags
-/// declared `non_neg_integer()` (`backtrace_depth`, `fullsweep_after`).
+/// declared `non_neg_integer()` (`backtrace_depth`, `fullsweep_after`,
+/// `trace_control_word`).
 fn u32_to_nonneg_integer_term(n: u32) -> Term {
     match i32::try_from(n) {
         Ok(i) => Term::Integer(i),
@@ -285,8 +326,8 @@ fn u32_to_nonneg_integer_term(n: u32) -> Term {
 /// Guard a u32 flag value against overflow into i32.
 ///
 /// Used for flags whose OTP-level contract caps the accepted range at or
-/// below `i32::MAX` (`schedulers_online`, `dirty_cpu_schedulers_online`,
-/// `outstanding_system_requests_limit`). Values above `i32::MAX` are
+/// below `i32::MAX` (heap sizing flags, scheduler counts, and the outstanding
+/// system request limit). Values above `i32::MAX` are
 /// rejected rather than silently wrapped to a negative integer on the wire.
 fn u32_to_flag_i32(n: u32, flag: &'static str) -> Result<i32, SystemInfoError> {
     i32::try_from(n).map_err(|_| SystemInfoError::FlagValueOverflow { flag, value: n })

@@ -24,6 +24,23 @@
 //! assert_eq!(call.function, Atom::known("system_info"));
 //! ```
 //!
+//! Heap limits use the same typed codec, including OTP's map options:
+//!
+//! ```
+//! use erly_system_info::{
+//!     MaxHeapSize, MaxHeapSizeOptions, SystemFlag, encode_system_flag_call,
+//! };
+//!
+//! let mut options = MaxHeapSizeOptions::new(1_000_000);
+//! options.kill = Some(true);
+//! options.error_logger = Some(false);
+//! let call = encode_system_flag_call(&SystemFlag::MaxHeapSize(
+//!     MaxHeapSize::Options(options),
+//! )).unwrap();
+//!
+//! assert_eq!(call.label, "erlang:system_flag");
+//! ```
+//!
 //! ## Background
 //!
 //! OTP exposes VM-wide state through a small family of BIFs.
@@ -62,10 +79,12 @@
 //!   [`SystemInfo`] struct for multi-key aggregation.
 //!
 //! **Keys and flags**: [`SystemInfoKey`], [`StatisticsKey`],
-//! [`MemoryType`], [`NodeFilter`], [`NodesInfoOptions`], [`SystemFlag`].
+//! [`MemoryType`], [`NodeFilter`], [`NodesInfoOptions`], [`SystemFlag`],
+//! [`MaxHeapSize`], [`MaxHeapSizeOptions`].
 //!
 //! **Typed replies**: [`SystemInfoValue`], [`StatisticsValue`],
-//! [`MemorySnapshot`], [`NodeInfo`], [`SystemFlagPrevious`].
+//! [`MemorySnapshot`], [`NodeInfo`], [`SystemFlagPrevious`],
+//! [`MaxHeapSizeSettings`].
 //!
 //! **Errors**: [`SystemInfoError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
@@ -105,9 +124,9 @@ pub use encoding::{
 };
 pub use error::{ErrorKey, SystemInfoError, TermDescription};
 pub use keys::{
-    CpuTopologyVariant, MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState,
-    MultiSchedulingState, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag,
-    SystemFlagPrevious, SystemInfoKey,
+    CpuTopologyVariant, MaxHeapSize, MaxHeapSizeOptions, MaxHeapSizeSettings, MemoryType,
+    MicrostateAccountingAction, MultiSchedulingBlockState, MultiSchedulingState, NodeFilter,
+    NodesInfoOptions, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey,
 };
 pub use types::{
     BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,

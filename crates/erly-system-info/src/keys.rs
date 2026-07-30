@@ -686,15 +686,20 @@ pub struct NodesInfoOptions {
 /// Reference: `erts/preloaded/src/erlang.erl::system_flag/2` spec,
 /// lines 9912-9975.
 ///
-/// Covers the flags with a plain value argument. Flags whose argument
-/// needs a special shape (`cpu_topology`, `erts_alloc`, `time_offset`)
-/// are not included.
+/// Includes the integer, boolean, action-atom, and `max_heap_size` map
+/// arguments supported by the public OTP specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemFlag {
     /// `backtrace_depth` -- set the maximum depth of call backtraces.
     BacktraceDepth(u32),
     /// `fullsweep_after` -- set the default number of GC passes before fullsweep.
     FullsweepAfter(u32),
+    /// `min_heap_size` -- set the default minimum process heap size.
+    MinHeapSize(u32),
+    /// `min_bin_vheap_size` -- set the default minimum binary virtual heap size.
+    MinBinVHeapSize(u32),
+    /// `max_heap_size` -- set the default maximum process heap policy.
+    MaxHeapSize(MaxHeapSize),
     /// `scheduler_wall_time` -- enable or disable scheduler wall-time tracking.
     SchedulerWallTime(bool),
     /// `microstate_accounting` -- enable, disable, or reset microstate accounting.
@@ -707,6 +712,10 @@ pub enum SystemFlag {
     MultiScheduling(MultiSchedulingBlockState),
     /// `outstanding_system_requests_limit` -- cap outstanding system requests.
     OutstandingSystemRequestsLimit(u32),
+    /// `trace_control_word` -- set the VM-wide trace control word.
+    TraceControlWord(u32),
+    /// `time_offset` -- finalize the VM time offset.
+    TimeOffsetFinalize,
 }
 
 impl SystemFlag {
@@ -715,14 +724,70 @@ impl SystemFlag {
         match self {
             Self::BacktraceDepth(_) => "backtrace_depth",
             Self::FullsweepAfter(_) => "fullsweep_after",
+            Self::MinHeapSize(_) => "min_heap_size",
+            Self::MinBinVHeapSize(_) => "min_bin_vheap_size",
+            Self::MaxHeapSize(_) => "max_heap_size",
             Self::SchedulerWallTime(_) => "scheduler_wall_time",
             Self::MicrostateAccounting(_) => "microstate_accounting",
             Self::SchedulersOnline(_) => "schedulers_online",
             Self::DirtyCpuSchedulersOnline(_) => "dirty_cpu_schedulers_online",
             Self::MultiScheduling(_) => "multi_scheduling",
             Self::OutstandingSystemRequestsLimit(_) => "outstanding_system_requests_limit",
+            Self::TraceControlWord(_) => "trace_control_word",
+            Self::TimeOffsetFinalize => "time_offset",
         }
     }
+}
+
+/// The accepted value shapes for `system_flag(max_heap_size, Value)`.
+///
+/// OTP accepts either a bare size or a map. The map form can update the
+/// policy booleans independently; omitted booleans retain their current
+/// defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaxHeapSize {
+    /// Set only the size, retaining the current policy booleans.
+    Size(u32),
+    /// Set the size and any explicitly provided policy booleans.
+    Options(MaxHeapSizeOptions),
+}
+
+/// Map options accepted by `system_flag(max_heap_size, Options)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaxHeapSizeOptions {
+    /// Maximum heap size in words. Zero disables the size limit.
+    pub size: u32,
+    /// Whether exceeding the limit kills the process.
+    pub kill: Option<bool>,
+    /// Whether exceeding the limit logs an error.
+    pub error_logger: Option<bool>,
+    /// Whether shared off-heap binaries count toward the limit.
+    pub include_shared_binaries: Option<bool>,
+}
+
+impl MaxHeapSizeOptions {
+    /// Create map options that update the size and retain all policy booleans.
+    pub fn new(size: u32) -> Self {
+        Self {
+            size,
+            kill: None,
+            error_logger: None,
+            include_shared_binaries: None,
+        }
+    }
+}
+
+/// The normalized previous `max_heap_size` policy returned by OTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaxHeapSizeSettings {
+    /// Previous maximum heap size in words. Zero means no size limit.
+    pub size: u64,
+    /// Whether the VM killed processes that exceeded the limit.
+    pub kill: bool,
+    /// Whether the VM logged an error when the limit was exceeded.
+    pub error_logger: bool,
+    /// Whether shared off-heap binaries counted toward the limit.
+    pub include_shared_binaries: bool,
 }
 
 /// The action argument for `system_flag(microstate_accounting, Action)`.
@@ -779,6 +844,10 @@ pub enum SystemFlagPrevious {
     Boolean(bool),
     /// The previous value was a multi-scheduling state atom.
     MultiSchedulingState(MultiSchedulingState),
+    /// The previous value was a normalized `max_heap_size` policy map.
+    MaxHeapSize(MaxHeapSizeSettings),
+    /// The previous value was a time-offset state atom.
+    TimeOffset(crate::types::TimeOffset),
 }
 
 /// The atom returned as a previous value for `multi_scheduling`.
