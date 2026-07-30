@@ -20333,14 +20333,14 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
-    fn retained_bytecode_execution(
+    fn retained_bytecode_outcome(
         module: &DreamModule,
         function: &AtomIndex,
         arity: u32,
         args: &[Term],
         bif_table: &BifTable,
         budget: i32,
-    ) -> (Term, i32) {
+    ) -> (Result<Term, dreamvm_interp::InterpError>, i32) {
         let node = "nonode@nohost"
             .parse::<erly_symbols::Atom>()
             .expect("node atom");
@@ -20351,11 +20351,65 @@ mod tests {
             .resolve_function(function, arity)
             .expect("fixture entry resolves");
         process.fcalls = budget;
-        let result = dreamvm_interp::Dispatcher::new(&mut process, module, bif_table, None)
+        let outcome = dreamvm_interp::Dispatcher::new(&mut process, module, bif_table, None)
+            .with_preemptible(true)
+            .run();
+        (outcome, budget - process.fcalls)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn retained_bytecode_execution(
+        module: &DreamModule,
+        function: &AtomIndex,
+        arity: u32,
+        args: &[Term],
+        bif_table: &BifTable,
+        budget: i32,
+    ) -> (Term, i32) {
+        let (outcome, reductions) =
+            retained_bytecode_outcome(module, function, arity, args, bif_table, budget);
+        (
+            outcome.expect("fixture bytecode completes in one slot"),
+            reductions,
+        )
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn resume_retained_unwind(
+        process: &mut dreamvm_interp::Process,
+        frames: Vec<dreamvm_interp::UnwoundFrame>,
+        module: &DreamModule,
+        bif_table: &BifTable,
+    ) -> Result<Term, dreamvm_interp::InterpError> {
+        let frame_count = frames.len();
+        for (index, activation) in frames.into_iter().rev().enumerate() {
+            let y_len = activation.y_frame.len();
+            let y_base = process.y_top;
+            let y_top = y_base + y_len;
+            if process.y_stack.len() < y_top {
+                process.y_stack.resize(y_top, Term::nil());
+            }
+            for (offset, value) in activation.y_frame.into_iter().enumerate() {
+                process.y_stack[y_base + offset] = value;
+            }
+            process.y_top = y_top;
+            process.stack_words = process.stack_words.saturating_add(y_len.saturating_add(1));
+
+            if index + 1 == frame_count {
+                process.ip = activation.resume_ip;
+            } else {
+                process.call_stack.push(dreamvm_interp::ReturnFrame {
+                    return_ip: activation.resume_ip,
+                    return_module: None,
+                    caller_y_top: process.y_top,
+                    caller_stack_words: process.stack_words,
+                    return_trace: None,
+                });
+            }
+        }
+        dreamvm_interp::Dispatcher::new(process, module, bif_table, None)
             .with_preemptible(true)
             .run()
-            .expect("fixture bytecode completes in one slot");
-        (result, budget - process.fcalls)
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -20838,12 +20892,18 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn retained_recursive_miss_preserves_exact_resumed_reductions() {
+    fn retained_recursive_unwind_outcomes(
+        function_name: &str,
+        args: &[Term],
+    ) -> (
+        Result<Term, dreamvm_interp::InterpError>,
+        Result<Term, dreamvm_interp::InterpError>,
+    ) {
         const BUDGET: i32 = 100_000_000;
 
         let bif_table = Arc::new(BifTable::new());
-        let fixture = retained_recursive_accounting_fixture(&bif_table, "deopt_ev", 2);
+        let arity = args.len() as u32;
+        let fixture = retained_recursive_accounting_fixture(&bif_table, function_name, arity);
         assert_eq!(fixture.role, NativeFunctionRole::FusedEntry);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         let hook = retained_test_hook(&bif_table, fixture.registration);
@@ -20861,16 +20921,15 @@ mod tests {
         );
         assert!(
             hook.static_entries.borrow().len() > 1,
-            "deopt_ev/2 publishes its complete retained SCC"
+            "{function_name}/{arity} publishes its complete retained SCC"
         );
 
-        let args = [Term::int(8), Term::int(1_i64 << 40)];
         let node = "nonode@nohost"
             .parse::<erly_symbols::Atom>()
             .expect("node atom");
         let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
         let mut process = dreamvm_interp::Process::new(pid);
-        process.set_args(&args);
+        process.set_args(args);
         process.fcalls = BUDGET;
         let outcome = dreamvm_interp::LeafJitHook::try_call(
             &hook,
@@ -20886,7 +20945,7 @@ mod tests {
             None,
         );
         let LeafJitOutcome::Unwound { frames } = outcome else {
-            panic!("recursive overflow must unwind into bytecode continuations");
+            panic!("{function_name}/{arity} must unwind into bytecode continuations");
         };
         assert!(
             process.fcalls < BUDGET,
@@ -20897,56 +20956,54 @@ mod tests {
             "recursive miss must preserve every live native activation"
         );
 
-        let frame_count = frames.len();
-        for (index, activation) in frames.into_iter().rev().enumerate() {
-            let y_len = activation.y_frame.len();
-            let y_base = process.y_top;
-            let y_top = y_base + y_len;
-            if process.y_stack.len() < y_top {
-                process.y_stack.resize(y_top, Term::nil());
-            }
-            for (offset, value) in activation.y_frame.into_iter().enumerate() {
-                process.y_stack[y_base + offset] = value;
-            }
-            process.y_top = y_top;
-            process.stack_words = process.stack_words.saturating_add(y_len.saturating_add(1));
-
-            if index + 1 == frame_count {
-                process.ip = activation.resume_ip;
-            } else {
-                process.call_stack.push(dreamvm_interp::ReturnFrame {
-                    return_ip: activation.resume_ip,
-                    return_module: None,
-                    caller_y_top: process.y_top,
-                    caller_stack_words: process.stack_words,
-                    return_trace: None,
-                });
-            }
-        }
-        let resumed_result = dreamvm_interp::Dispatcher::new(
-            &mut process,
-            fixture.module.as_ref(),
-            &bif_table,
-            None,
-        )
-        .with_preemptible(true)
-        .run()
-        .expect("unwound bytecode continuation completes in one slot");
+        let resumed_outcome =
+            resume_retained_unwind(&mut process, frames, fixture.module.as_ref(), &bif_table);
         let resumed_reductions = BUDGET - process.fcalls;
 
-        let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
+        let (bytecode_outcome, bytecode_reductions) = retained_bytecode_outcome(
             fixture.module.as_ref(),
             &fixture.function,
             fixture.arity,
-            &args,
+            args,
             &bif_table,
             BUDGET,
         );
-        assert_eq!(resumed_result, bytecode_result);
         assert_eq!(
             resumed_reductions, bytecode_reductions,
-            "retained native prefix and resumed bytecode must charge the exact \
-             all-bytecode path"
+            "retained {function_name}/{arity} native prefix and resumed bytecode \
+             must charge the exact all-bytecode path"
+        );
+        (resumed_outcome, bytecode_outcome)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_miss_preserves_exact_resumed_reductions() {
+        let args = [Term::int(8), Term::int(1_i64 << 40)];
+        let (resumed, bytecode) = retained_recursive_unwind_outcomes("deopt_ev", &args);
+        assert_eq!(
+            resumed.expect("overflow continuation completes"),
+            bytecode.expect("all-bytecode overflow completes")
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_raise_preserves_exception_and_resumed_reductions() {
+        let args = [
+            Term::int(8),
+            Term::atom("not_a_number".parse().expect("atom")),
+        ];
+        let (resumed, bytecode) = retained_recursive_unwind_outcomes("rev", &args);
+        let Err(dreamvm_interp::InterpError::Exception(resumed)) = resumed else {
+            panic!("retained rev/2 must raise a BEAM exception");
+        };
+        let Err(dreamvm_interp::InterpError::Exception(bytecode)) = bytecode else {
+            panic!("all-bytecode rev/2 must raise a BEAM exception");
+        };
+        assert_eq!(
+            resumed, bytecode,
+            "retained unwind must preserve the exact bytecode exception"
         );
     }
 

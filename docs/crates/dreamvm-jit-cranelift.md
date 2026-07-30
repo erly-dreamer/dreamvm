@@ -552,6 +552,8 @@ admission leaves the recursive budget untouched before that fallback. A real
 `deopt_ev/2` retained group also descends through native mutual calls before an
 overflow miss. The charged native prefix plus reconstructed bytecode
 continuations consume the same reductions as the complete all-bytecode path.
+The equivalent retained `rev/2` path preserves that exact accounting while
+also reproducing the complete bytecode `badarith` exception and stack data.
 
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
 estimate. The bounded `mf/1` and `ta/1` completion paths above are exact. Deeper
