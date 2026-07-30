@@ -15,7 +15,8 @@ Proc-macros for `dreamvm-liveview` (see that crate's scope doc and
   the `@` references they contain.
 - `#[derive(LiveEvent)]`: maps event names onto enum variants (snake_case
   or `#[live_event(rename = "...")]`) and decodes named-variant fields from
-  the string-keyed client payload map.
+  the borrowed string-keyed client `Payload<'call>` map. Generated code looks
+  up and decodes only fields declared by the selected variant.
 
 ## Boundaries
 
@@ -33,4 +34,6 @@ Proc-macro crate; layer-exempt (`layer_excluded_crates`), like
 ## Testing
 
 Behavior is exercised through `dreamvm-liveview/tests/template.rs` (the
-macro output is what those tests compile and run).
+macro output is what those tests compile and run). Allocation behavior for
+flat and HAMT payload maps is pinned by
+`dreamvm-liveview/tests/event_payload_allocations.rs`.

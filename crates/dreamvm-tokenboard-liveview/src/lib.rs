@@ -152,6 +152,7 @@ register_live_view!(Counter);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_native::codec::DecodeRef;
 
     #[test]
     fn template_shape_matches_the_rendered_contract() {
@@ -183,16 +184,18 @@ mod tests {
 
     #[test]
     fn events_dispatch_by_name_and_payload() {
-        let empty = Payload::new();
+        let empty_term = dreamvm_native::bif::Term::map_from_pairs(vec![]);
+        let empty = Payload::decode_ref(dreamvm_native::codec::TermRef::new(&empty_term)).unwrap();
         assert_eq!(
             CounterEvent::decode_event("inc", &empty).unwrap(),
             CounterEvent::Inc
         );
-        let mut payload = Payload::new();
-        payload.insert(
-            "value".to_owned(),
-            dreamvm_native::codec::OwnedTerm::encode(&41_i64),
-        );
+        let payload_term = dreamvm_native::bif::Term::map_from_pairs(vec![(
+            dreamvm_native::bif::Term::binary(b"value".to_vec()),
+            dreamvm_native::bif::Term::int(41),
+        )]);
+        let payload =
+            Payload::decode_ref(dreamvm_native::codec::TermRef::new(&payload_term)).unwrap();
         assert_eq!(
             CounterEvent::decode_event("set", &payload).unwrap(),
             CounterEvent::Set { value: 41 }

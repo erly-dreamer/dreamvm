@@ -18,7 +18,9 @@ behaviour callbacks through. Design and the verified phoenix_live_view
   split (`statics == slots + 1`, per-slot assign dependency sets,
   fingerprint, root bit) with `__changed__`-driven `nil` dynamics.
 - HTML escape-by-default (`ToHtml`, `Raw` opt-out).
-- Client event decoding (`LiveEvent`, string-keyed payload maps).
+- Client event decoding (`LiveEvent`, borrowed string-keyed `Payload<'call>`
+  maps). Derived events decode only their declared fields directly from the
+  incoming BEAM term.
 - The view registry (inventory, `register_live_view!`) and the
   `dreamvm_liveview` BIF module: `template/1`, `mount/3`,
   `render_dynamics/3`, `handle_event/4`, `handle_info/3`.
@@ -71,3 +73,5 @@ encode directly into a process term without an intermediate detached owner.
 `tests/bif_string_allocations.rs` invokes the generated `template/1` shim and
 pins its allocation count so view-key decoding remains a borrowed `&str`
 instead of adding an owned buffer on every dispatch.
+`tests/event_payload_allocations.rs` verifies that derived event fields decode
+directly from flat and HAMT payload maps without an intermediate allocation.

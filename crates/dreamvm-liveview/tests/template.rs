@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use dreamvm_liveview::prelude::*;
 use dreamvm_liveview::registry;
+use dreamvm_native::bif::Term;
 use dreamvm_native::codec::OwnedTerm;
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::atom;
@@ -148,7 +149,9 @@ fn raw_opts_out_of_escaping() {
 
 #[test]
 fn live_event_decodes_names_payloads_and_renames() {
-    let empty = Payload::new();
+    let empty_term = Term::map_from_pairs(vec![]);
+    let empty = Payload::decode_ref(TermRef::new(&empty_term)).unwrap();
+    assert!(Payload::decode_ref(TermRef::new(&Term::nil())).is_err());
     assert_eq!(
         CounterEvent::decode_event("inc", &empty).unwrap(),
         CounterEvent::Inc
@@ -158,8 +161,8 @@ fn live_event_decodes_names_payloads_and_renames() {
         CounterEvent::Reset
     );
 
-    let mut payload = Payload::new();
-    payload.insert("value".to_owned(), OwnedTerm::encode(&41_i64));
+    let payload_term = Term::map_from_pairs(vec![(Term::binary(b"value".to_vec()), Term::int(41))]);
+    let payload = Payload::decode_ref(TermRef::new(&payload_term)).unwrap();
     assert_eq!(
         CounterEvent::decode_event("set", &payload).unwrap(),
         CounterEvent::Set { value: 41 }

@@ -415,7 +415,7 @@ pub fn derive_live_event(input: TokenStream) -> TokenStream {
         impl ::dreamvm_liveview::event::LiveEvent for #enum_name {
             fn decode_event(
                 name: &str,
-                payload: &::dreamvm_liveview::event::Payload,
+                payload: &::dreamvm_liveview::event::Payload<'_>,
             ) -> ::std::result::Result<Self, ::dreamvm_liveview::view::ViewError> {
                 match name {
                     #(#arms)*

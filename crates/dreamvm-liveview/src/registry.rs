@@ -132,7 +132,9 @@ fn erased_handle_event<V: LiveView>(
     assigns: &Term,
 ) -> Result<(Option<OwnedTerm>, OwnedTerm), ViewError> {
     let mut decoded: V::Assigns = decode_assigns(assigns)?;
-    let payload: Payload = TermRef::new(payload).decode().map_err(ViewError::Decode)?;
+    let payload: Payload<'_> = TermRef::new(payload)
+        .decode_ref()
+        .map_err(ViewError::Decode)?;
     let event = V::Event::decode_event(name, &payload)?;
     let mut ctx = ViewCtx::new(env);
     let outcome = V::handle_event(event, &mut decoded, &mut ctx)?;
