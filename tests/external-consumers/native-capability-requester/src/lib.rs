@@ -73,11 +73,17 @@ pub fn inspect_native_destination(
 /// Feature-independent startup categories used by this native-only consumer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootFailureKind {
+    /// The configured panic strategy prevents startup.
     PanicStrategy,
+    /// VM construction panics before startup completes.
     ConstructionPanic,
+    /// The asynchronous host startup task is cancelled.
     HostTaskCancelled,
+    /// The asynchronous host startup task panics.
     HostTaskPanicked,
+    /// The native runtime fails to start.
     Runtime,
+    /// A BEAM-capable startup fails.
     Beam,
 }
 
@@ -96,16 +102,21 @@ pub fn classify_boot_error(error: &BootError) -> BootFailureKind {
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Pong)]
+/// Typed request sent to the echo service.
 pub struct Ping {
+    /// Sequence copied into the reply.
     pub sequence: u64,
 }
 
 #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
 #[term(tuple)]
+/// Typed reply returned by the echo service.
 pub struct Pong {
+    /// Sequence copied from the request.
     pub sequence: u64,
 }
 
+/// Typed service that echoes each [`Ping`] sequence in a [`Pong`].
 pub struct Echo;
 
 impl TypedGenServer for Echo {
