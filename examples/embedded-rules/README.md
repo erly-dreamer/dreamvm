@@ -52,4 +52,6 @@ mise exec -- cargo test --frozen \
 Read [`build.rs`](build.rs) for the build-time path, then
 [`src/main.rs`](src/main.rs) and
 [`beam/order_rules.erl`](beam/order_rules.erl) for the runtime call in each
-direction.
+direction. The BEAM rule bounds its wait for the registered Rust service and
+raises `discount_rules_timeout` before the host call deadline if no reply
+arrives.
