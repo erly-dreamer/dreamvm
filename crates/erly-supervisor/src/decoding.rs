@@ -144,25 +144,24 @@ pub fn parse_check_childspecs_reply(
 }
 
 /// Decode one `{Id, Child, Type, Modules}` tuple from `which_children`.
-fn decode_child_tuple(elem: Term, call: &'static str) -> Result<ChildInfo, SupervisorError> {
-    let Term::Tuple(fields) = &elem else {
-        return Err(SupervisorError::DecodeChild {
-            call,
-            got: describe_term(&elem),
-        });
+fn decode_child_tuple(mut elem: Term, call: &'static str) -> Result<ChildInfo, SupervisorError> {
+    let (child, child_type, modules) = match &elem {
+        Term::Tuple(fields) if fields.len() == 4 => (
+            decode_child_state(&fields[1], call, &elem)?,
+            decode_child_type(&fields[2], call, &elem)?,
+            decode_child_modules(&fields[3], call, &elem)?,
+        ),
+        _ => {
+            return Err(SupervisorError::DecodeChild {
+                call,
+                got: describe_term(&elem),
+            });
+        }
     };
-
-    if fields.len() != 4 {
-        return Err(SupervisorError::DecodeChild {
-            call,
-            got: describe_term(&elem),
-        });
-    }
-
-    let id = fields[0].clone();
-    let child = decode_child_state(&fields[1], call, &elem)?;
-    let child_type = decode_child_type(&fields[2], call, &elem)?;
-    let modules = decode_child_modules(&fields[3], call, &elem)?;
+    let Term::Tuple(fields) = &mut elem else {
+        unreachable!("tuple shape validated above");
+    };
+    let id = std::mem::replace(&mut fields[0], Term::Nil);
 
     Ok(ChildInfo {
         id,
@@ -289,9 +288,9 @@ pub fn parse_count_children_reply(
     for item in elements {
         // Extract key and value term from the item, surfacing UnexpectedReply
         // for any shape that is not a 2-tuple with an atom key.
-        let (key_str, value_term) = match &item {
+        let (key, value_term) = match &item {
             Term::Tuple(pair) if pair.len() == 2 => match &pair[0] {
-                Term::Atom(a) => (a.as_str().to_owned(), pair[1].clone()),
+                Term::Atom(atom) => (atom.as_str(), &pair[1]),
                 _ => {
                     return Err(SupervisorError::UnexpectedReply {
                         call,
@@ -306,28 +305,25 @@ pub fn parse_count_children_reply(
                 });
             }
         };
-        if let k @ ("specs" | "active" | "supervisors" | "workers") = key_str.as_str() {
-            let key_static: &'static str = match k {
-                "specs" => "specs",
-                "active" => "active",
-                "supervisors" => "supervisors",
-                _ => "workers",
-            };
-            let value = extract_nonneg_int(&value_term).ok_or_else(|| {
-                SupervisorError::MalformedCountValue {
-                    call,
-                    key: key_static,
-                    got: describe_term(&value_term),
-                }
+        let key: &'static str = match key {
+            "specs" => "specs",
+            "active" => "active",
+            "supervisors" => "supervisors",
+            "workers" => "workers",
+            _ => continue,
+        };
+        let value =
+            extract_nonneg_int(value_term).ok_or_else(|| SupervisorError::MalformedCountValue {
+                call,
+                key,
+                got: describe_term(value_term),
             })?;
-            match key_static {
-                "specs" => specs = Some(value),
-                "active" => active = Some(value),
-                "supervisors" => supervisors = Some(value),
-                _ => workers = Some(value),
-            }
+        match key {
+            "specs" => specs = Some(value),
+            "active" => active = Some(value),
+            "supervisors" => supervisors = Some(value),
+            _ => workers = Some(value),
         }
-        // unknown future keys are tolerated (forward-compat)
     }
 
     Ok(ChildCounts {

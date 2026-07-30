@@ -19,10 +19,11 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_supervisor::{
     ChildCounts, ChildModules, ChildMutationReason, ChildSpecValidation, ChildState, ChildType,
-    StartChildResult, SupervisorError, parse_check_childspecs_reply, parse_count_children_reply,
-    parse_delete_child_reply, parse_get_callback_module_reply, parse_get_childspec_reply,
-    parse_restart_child_reply, parse_start_child_reply, parse_stop_reply,
-    parse_terminate_child_reply, parse_which_child_reply, parse_which_children_reply,
+    StartChildResult, SupervisorError, TermDescription, parse_check_childspecs_reply,
+    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
+    parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,
+    parse_stop_reply, parse_terminate_child_reply, parse_which_child_reply,
+    parse_which_children_reply,
 };
 use erly_symbols::Pid;
 
@@ -228,6 +229,23 @@ fn which_children_undefined_id_preserved_verbatim() {
 }
 
 #[test]
+fn which_children_compound_id_preserved_verbatim() {
+    let id = Term::Tuple(vec![
+        atom_term("pool"),
+        proper_list(vec![Term::SmallInteger(7), atom_term("blue")]),
+    ]);
+    let entry = child_tuple(
+        id.clone(),
+        pid_term(),
+        "worker",
+        proper_list(vec![atom_term("worker_mod")]),
+    );
+    let reply = proper_list(vec![entry]);
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert_eq!(result[0].id, id);
+}
+
+#[test]
 fn which_children_child_state_restarting() {
     let entry = child_tuple(
         atom_term("slow_child"),
@@ -318,7 +336,13 @@ fn which_children_wrong_arity_tuple_is_decode_child() {
     let entry = Term::Tuple(vec![atom_term("id"), pid_term(), atom_term("worker")]);
     let reply = proper_list(vec![entry]);
     let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
-    assert!(matches!(err, SupervisorError::DecodeChild { .. }));
+    assert!(matches!(
+        err,
+        SupervisorError::DecodeChild {
+            got: TermDescription::Tuple(3),
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -331,7 +355,13 @@ fn which_children_bad_child_type_is_decode_child() {
     );
     let reply = proper_list(vec![entry]);
     let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
-    assert!(matches!(err, SupervisorError::DecodeChild { .. }));
+    assert!(matches!(
+        err,
+        SupervisorError::DecodeChild {
+            got: TermDescription::Tuple(4),
+            ..
+        }
+    ));
 }
 
 #[test]

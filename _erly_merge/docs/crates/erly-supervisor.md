@@ -507,6 +507,11 @@ hardening, no adversarial-input expectations.
   live callers serialise many calls per session but the BIF round-trip
   dominates total cost. `which_children` on a busy supervisor with many
   children returns a list; decoding cost stays linear in the wire size.
+  The decoder moves arbitrary child-id terms into the result, and
+  `count_children` borrows proplist keys and values without per-entry
+  string or term clones. Extracting a pid or module atom retains one
+  shared-backing clone because `Term`'s stack-safe `Drop` prevents moving
+  fields out of variants in safe Rust.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a
   workload that issues hundreds of `which_children` calls per second
