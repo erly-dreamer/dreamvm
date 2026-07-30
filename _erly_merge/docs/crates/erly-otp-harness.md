@@ -74,7 +74,11 @@ References:
 ```text
 /// Returns a free localhost TCP port. Caller binds it to the
 /// EPMD daemon or the erl distribution port range.
-pub fn free_port() -> u16;
+pub fn free_port() -> Result<u16, FreePortError>;
+
+/// Error returned by [`free_port`] when all bind attempts fail.
+/// Fields are private; callers `Display` the error.
+pub struct FreePortError { /* private fields */ }
 
 /// Construct a command for an OTP tool. Uses PATH by default, or
 /// `mise exec erlang@<ERLY_OTP_VERSION> -- <program>` when the
