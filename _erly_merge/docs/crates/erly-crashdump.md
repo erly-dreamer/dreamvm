@@ -830,6 +830,8 @@ via `is_truncated()`.
   and write-concurrency settings also borrow from their sections.
   Port, ETS, process-stack, allocator, and timer projections
   reserve their result vectors from their tag-bucket lengths.
+  Full term materialization does the same for process heaps,
+  messages, dictionaries, and binaries.
 - Budget: linear in file size, under 2 seconds per GB on a
   modern machine for the typed-projection pipeline. The
   section-index build is the hot path; per-line parsing of

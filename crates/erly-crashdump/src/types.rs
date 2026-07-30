@@ -495,7 +495,7 @@ impl<'a> CrashDump<'a> {
     /// / etc. see the materialised data. Idempotent.
     pub fn load_all_terms(&mut self) {
         if self.proc_heaps.is_empty() {
-            let mut heaps = Vec::new();
+            let mut heaps = Vec::with_capacity(self.sections.sections_by_tag("proc_heap").len());
             let mut heap_warnings = Vec::new();
             self.iter_proc_heaps(|h, w| {
                 heaps.push(h);
@@ -505,7 +505,7 @@ impl<'a> CrashDump<'a> {
             self.parse_warnings.extend(heap_warnings);
         }
         if self.proc_messages_list.is_empty() {
-            let mut msgs = Vec::new();
+            let mut msgs = Vec::with_capacity(self.sections.sections_by_tag("proc_messages").len());
             let mut msg_warnings = Vec::new();
             self.iter_proc_messages(|m, w| {
                 msgs.push(m);
@@ -515,7 +515,8 @@ impl<'a> CrashDump<'a> {
             self.parse_warnings.extend(msg_warnings);
         }
         if self.proc_dictionaries.is_empty() {
-            let mut dicts = Vec::new();
+            let mut dicts =
+                Vec::with_capacity(self.sections.sections_by_tag("proc_dictionary").len());
             let mut dict_warnings = Vec::new();
             self.iter_proc_dictionaries(|d, w| {
                 dicts.push(d);
@@ -538,7 +539,7 @@ impl<'a> CrashDump<'a> {
             self.parse_warnings.extend(lit_warnings);
         }
         if self.binaries.is_empty() {
-            let mut bins = Vec::new();
+            let mut bins = Vec::with_capacity(self.sections.sections_by_tag("binary").len());
             let mut bin_warnings = Vec::new();
             self.iter_binaries(|b, w| {
                 if let Some(data) = b {
