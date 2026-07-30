@@ -104,6 +104,7 @@ mod incarnation;
 pub mod pool_manager;
 pub mod rules;
 pub mod timers;
+mod tokenizer;
 
 pub use config_cache::ConfigCall;
 pub use dispatch::{BIF_REGISTRY, BifEntry};
@@ -146,58 +147,11 @@ static CANCELLED_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// value goes nowhere.
 fn split_tokens(doc: &[u8], token: &CancelToken) -> Option<Vec<Vec<u8>>> {
     let mut tokens = Vec::new();
-    let mut token_start = None;
-    let mut since_check = 0usize;
-
-    for (index, &byte) in doc.iter().enumerate() {
-        since_check += 1;
-        if since_check >= CANCEL_CHECK_BYTES {
-            if token.is_cancelled() {
-                CANCELLED_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return None;
-            }
-            since_check = 0;
-        }
-
-        if byte.is_ascii_whitespace() {
-            if let Some(start) = token_start.take() {
-                tokens.push(doc[start..index].to_vec());
-            }
-        } else if let Some(start) = token_start {
-            if camel_case_boundary(doc, index) {
-                tokens.push(doc[start..index].to_vec());
-                token_start = Some(index);
-            }
-        } else {
-            token_start = Some(index);
-        }
-    }
-
-    if let Some(start) = token_start {
-        tokens.push(doc[start..].to_vec());
+    if tokenizer::visit_tokens(doc, token, |word| tokens.push(word.to_vec())).is_none() {
+        CANCELLED_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
     }
     Some(tokens)
-}
-
-#[cfg(not(feature = "rule-v1-3"))]
-#[inline]
-fn camel_case_boundary(_doc: &[u8], _index: usize) -> bool {
-    false
-}
-
-#[cfg(feature = "rule-v1-3")]
-fn camel_case_boundary(doc: &[u8], index: usize) -> bool {
-    let byte = doc[index];
-    if !byte.is_ascii_uppercase() || index == 0 {
-        return false;
-    }
-    let previous = doc[index - 1];
-    previous.is_ascii_lowercase()
-        || previous.is_ascii_digit()
-        || (previous.is_ascii_uppercase()
-            && doc
-                .get(index + 1)
-                .is_some_and(|next| next.is_ascii_lowercase()))
 }
 
 /// `ExTokenize.tokenize/1`: split a document into a list of token binaries.
@@ -238,18 +192,12 @@ fn tokenize(doc: Bytes, token: CancelToken) -> Result<Term, Exception> {
     schedule = "dirty_cpu"
 )]
 fn term_frequency(doc: Bytes, token: CancelToken) -> Result<Term, Exception> {
-    let Some(tokens) = split_tokens(doc.as_slice(), &token) else {
+    let Some(counts) = tokenizer::term_frequencies(doc.as_slice(), &token) else {
+        CANCELLED_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(cancelled());
     };
 
-    let mut counts: std::collections::HashMap<Vec<u8>, i64> = std::collections::HashMap::new();
-    for mut word in tokens {
-        word.make_ascii_lowercase();
-        *counts.entry(word).or_insert(0) += 1;
-    }
-
-    // A cancelled caller can still be waiting on the fold, which is O(tokens)
-    // on a document that was O(bytes) to split.
+    // Cancellation can arrive after the scanner's final chunk check.
     if token.is_cancelled() {
         return Ok(cancelled());
     }
@@ -424,12 +372,8 @@ mod tests {
     #[test]
     fn term_frequency_case_folds_and_counts() {
         let token = CancelToken::never();
-        let tokens = split_tokens(b"Fox fox FOX dog", &token).expect("not cancelled");
-        let mut counts: std::collections::HashMap<Vec<u8>, i64> = std::collections::HashMap::new();
-        for mut word in tokens {
-            word.make_ascii_lowercase();
-            *counts.entry(word).or_insert(0) += 1;
-        }
+        let counts =
+            tokenizer::term_frequencies(b"Fox fox FOX dog", &token).expect("not cancelled");
         assert_eq!(counts.get(b"fox".as_slice()), Some(&3));
         assert_eq!(counts.get(b"dog".as_slice()), Some(&1));
     }

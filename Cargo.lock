@@ -2554,6 +2554,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "inventory",
+ "stats_alloc",
  "tokio",
 ]
 

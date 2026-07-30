@@ -51,7 +51,11 @@ before invoking policy when either bound is exceeded.
 
 Unit tests cover the native rule and service behavior. The Tokenboard
 tokenizer tests also require each returned token to own only its exact final
-byte capacity, preventing per-token geometric buffer growth. Acceptance tests
-provide the load-bearing evidence by assembling the crate into an application
-executable and driving it through HTTPS, LiveView, OTP calls, supervision, and
+byte capacity, preventing per-token geometric buffer growth.
+`term_frequency/1` scans borrowed token slices, retains one owned buffer per
+distinct case-folded map key, and reuses one fold scratch buffer. Its allocation
+regression requires a repetitive document to use the same allocation count as a
+short document with the same vocabulary. Acceptance tests provide the
+load-bearing evidence by assembling the crate into an application executable
+and driving it through HTTPS, LiveView, OTP calls, supervision, and
 distribution.
