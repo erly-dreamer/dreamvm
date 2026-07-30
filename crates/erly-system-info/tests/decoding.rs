@@ -481,6 +481,33 @@ fn system_info_emu_flavor_unknown_atom() {
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
+#[test]
+fn system_info_atom_scalars_report_the_requested_key_on_type_errors() {
+    let keys = [
+        SystemInfoKey::EmuFlavor,
+        SystemInfoKey::EmuType,
+        SystemInfoKey::BuildType,
+        SystemInfoKey::TimeOffset,
+        SystemInfoKey::TimeWarpMode,
+        SystemInfoKey::DynamicTrace,
+        SystemInfoKey::MultiScheduling,
+        SystemInfoKey::TolerantTimeofday,
+        SystemInfoKey::UpdateCpuInfo,
+    ];
+
+    for key in keys {
+        let expected = key.clone();
+        let err = parse_system_info_reply(uint(7), key, SYSTEM_INFO).unwrap_err();
+        assert!(matches!(
+            err,
+            SystemInfoError::DecodeKey {
+                key: erly_system_info::ErrorKey::SystemInfo(actual),
+                ..
+            } if actual == expected
+        ));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // system_info: build_type / emu_type
 // ---------------------------------------------------------------------------
@@ -562,6 +589,29 @@ fn system_info_logical_processors_unknown() {
         ),
         "{val:?}"
     );
+}
+
+#[test]
+fn system_info_integer_scalars_report_the_requested_key_on_type_errors() {
+    let keys = [
+        SystemInfoKey::LogicalProcessors,
+        SystemInfoKey::LogicalProcessorsOnline,
+        SystemInfoKey::LogicalProcessorsAvailable,
+        SystemInfoKey::CpuQuota,
+    ];
+
+    for key in keys {
+        let expected = key.clone();
+        let err =
+            parse_system_info_reply(atom_term("not_an_integer"), key, SYSTEM_INFO).unwrap_err();
+        assert!(matches!(
+            err,
+            SystemInfoError::DecodeKey {
+                key: erly_system_info::ErrorKey::SystemInfo(actual),
+                ..
+            } if actual == expected
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------

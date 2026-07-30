@@ -173,7 +173,7 @@ pub fn parse_system_info_reply(
 
         // emu_flavor
         SystemInfoKey::EmuFlavor => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let a = expect_system_info_atom_str(&term, &key, call)?;
             let f = match a {
                 "emu" => EmuFlavor::Emu,
                 "jit" => EmuFlavor::Jit,
@@ -190,7 +190,7 @@ pub fn parse_system_info_reply(
 
         // emu_type / build_type
         SystemInfoKey::EmuType | SystemInfoKey::BuildType => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let a = expect_system_info_atom_str(&term, &key, call)?;
             let bk = decode_build_kind(a, key, call)?;
             Ok(SystemInfoValue::BuildKind(bk))
         }
@@ -203,7 +203,7 @@ pub fn parse_system_info_reply(
                 Ok(SystemInfoValue::LogicalProcessors(None))
             }
             _ => {
-                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+                let n = expect_system_info_nonneg_integer(&term, &key, call)?;
                 let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::SystemInfo(key),
@@ -215,7 +215,7 @@ pub fn parse_system_info_reply(
 
         // time_offset
         SystemInfoKey::TimeOffset => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let a = expect_system_info_atom_str(&term, &key, call)?;
             let to = match a {
                 "preliminary" => TimeOffset::Preliminary,
                 "final" => TimeOffset::Final,
@@ -233,7 +233,7 @@ pub fn parse_system_info_reply(
 
         // time_warp_mode
         SystemInfoKey::TimeWarpMode => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let a = expect_system_info_atom_str(&term, &key, call)?;
             let twm = match a {
                 "no_time_warp" => TimeWarpMode::NoTimeWarp,
                 "single_time_warp" => TimeWarpMode::SingleTimeWarp,
@@ -315,7 +315,7 @@ pub fn parse_system_info_reply(
         SystemInfoKey::CpuQuota => match &term {
             Term::Atom(a) if a.as_str() == "unknown" => Ok(SystemInfoValue::CpuQuota(None)),
             _ => {
-                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+                let n = expect_system_info_nonneg_integer(&term, &key, call)?;
                 let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::SystemInfo(key),
@@ -347,7 +347,7 @@ pub fn parse_system_info_reply(
         // erts/emulator/beam/erl_bif_info.c:3458-3460 also returns am_lttng
         // when OTP is built with --with-dynamic-trace=lttng.)
         SystemInfoKey::DynamicTrace => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let a = expect_system_info_atom_str(&term, &key, call)?;
             let dt = match a {
                 "none" => DynamicTrace::None,
                 "dtrace" => DynamicTrace::DTrace,
@@ -458,7 +458,7 @@ pub fn parse_system_info_reply(
 
         // multi_scheduling: disabled | blocked | blocked_normal | enabled
         SystemInfoKey::MultiScheduling => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let a = expect_system_info_atom_str(&term, &key, call)?;
             let ms = match a {
                 "disabled" => MultiSchedulingStatus::Disabled,
                 "blocked" => MultiSchedulingStatus::Blocked,
@@ -502,7 +502,7 @@ pub fn parse_system_info_reply(
 
         // tolerant_timeofday: enabled | disabled
         SystemInfoKey::TolerantTimeofday => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let a = expect_system_info_atom_str(&term, &key, call)?;
             let enabled = match a {
                 "enabled" => true,
                 "disabled" => false,
@@ -519,7 +519,7 @@ pub fn parse_system_info_reply(
 
         // update_cpu_info: changed | unchanged
         SystemInfoKey::UpdateCpuInfo => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
+            let a = expect_system_info_atom_str(&term, &key, call)?;
             let changed = match a {
                 "changed" => true,
                 "unchanged" => false,
@@ -1404,8 +1404,35 @@ fn expect_atom_str<'a>(
     }
 }
 
+fn expect_system_info_atom_str<'a>(
+    t: &'a Term,
+    key: &SystemInfoKey,
+    call: &'static str,
+) -> Result<&'a str, SystemInfoError> {
+    match t {
+        Term::Atom(atom) => Ok(atom.as_str()),
+        other => Err(SystemInfoError::DecodeKey {
+            call,
+            key: ErrorKey::SystemInfo(key.clone()),
+            got: describe_term(other),
+        }),
+    }
+}
+
 fn expect_bool(t: &Term, key: ErrorKey, call: &'static str) -> Result<bool, SystemInfoError> {
     etf_expect_bool(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
+}
+
+fn expect_system_info_nonneg_integer(
+    t: &Term,
+    key: &SystemInfoKey,
+    call: &'static str,
+) -> Result<u64, SystemInfoError> {
+    etf_expect_nonneg_integer(t).map_err(|got| SystemInfoError::DecodeKey {
+        call,
+        key: ErrorKey::SystemInfo(key.clone()),
+        got,
+    })
 }
 
 pub(crate) fn expect_nonneg_integer(
