@@ -493,8 +493,14 @@ their results with the pinned C BEAM installation. Focused lifecycle tests use
 the real recursive fixture to prove reload and delete cannot republish an old
 generation and purge rebuilds generation-owned recursive and fused contexts.
 The real `trace_events:call_add/2` local-call artifact separately certifies
-nonrecursive multi-definition roots remain typed fallback. Old-code execution
-and tracing/deopt certification remain open.
+nonrecursive multi-definition roots remain typed fallback. Generated-release
+coverage separately certifies ordinary and recursive process call tracing keeps
+retained text inactive, and that an ordinary specialization miss replays through
+typed bytecode. Focused retained-runtime tests use the real `rec_mutual`
+recursive and fused publication graphs with a controlled native unwind to prove
+persistent deoptimization retires every group member as typed bytecode fallback
+and only epoch reset permits fresh binding. Old-code execution and differential
+recursive deopt equivalence remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

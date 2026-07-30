@@ -15783,6 +15783,44 @@ impl CraneliftLeafJit {
         }
         StaticEntryInstall::Installed
     }
+
+    fn demote_entry_set(
+        &self,
+        module: &DreamModule,
+        func: &AtomIndex,
+        arity: u32,
+        scc_group: &[(AtomIndex, u32)],
+    ) {
+        let root = cache_key(module, func, arity);
+        let static_publication = self.static_entries.borrow().contains_key(&root);
+        if static_publication {
+            let mut entries = self.static_entries.borrow_mut();
+            let mut fallbacks = self.static_fallbacks.borrow_mut();
+            let cache = self.cache.borrow_mut();
+            let mut retire = |name: &AtomIndex, arity| {
+                let key = cache_key(module, name, arity);
+                if let Some(entry) = entries.remove(&key)
+                    && entry.ext_callable()
+                {
+                    let target = entry.target();
+                    cache
+                        .dispatch
+                        .clear_target_ptr_if(&key.mfa(), std::ptr::from_ref(&target.target));
+                }
+                fallbacks.insert(key, StaticEntryFallback::RuntimeDeopt);
+            };
+            if scc_group.is_empty() {
+                retire(func, arity);
+            } else {
+                for (name, arity) in scc_group {
+                    retire(name, *arity);
+                }
+            }
+        }
+
+        let mut cache = self.cache.borrow_mut();
+        demote_recursion_set(&mut cache, module, func, arity, scc_group);
+    }
 }
 
 /// Demote a recursion unit to `interpreter_only`. For a MUTUAL-recursion member
@@ -16129,10 +16167,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // NotCompiled. Standalone execution has no caller to resume and
             // keeps the context-free interpreter fallback.
             if LAST_RUN_BAILED.with(|b| b.get()) {
-                {
-                    let mut cache = self.cache.borrow_mut();
-                    demote_recursion_set(&mut cache, module, func, arity, &scc_group);
-                }
+                self.demote_entry_set(module, func, arity, &scc_group);
                 if owned_module.is_some() {
                     for (i, arg) in saved_args.iter().enumerate() {
                         x_regs[i] = arg.clone();
@@ -16172,8 +16207,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     *c >= JIT_DEOPT_DEMOTE_THRESHOLD
                 };
                 if demote {
-                    let mut cache = self.cache.borrow_mut();
-                    demote_recursion_set(&mut cache, module, func, arity, &scc_group);
+                    self.demote_entry_set(module, func, arity, &scc_group);
                 }
             }
             if runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
@@ -16273,9 +16307,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 *c >= JIT_DEOPT_DEMOTE_THRESHOLD
             };
             if demote {
-                let mut cache = self.cache.borrow_mut();
-                cache.retire_key(&key);
-                cache.mark_interpreter_only(module, func, arity);
+                self.demote_entry_set(module, func, arity, &[]);
             }
         }
         if runs_static_code && !deopted && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
@@ -20393,6 +20425,158 @@ mod tests {
     fn retained_recursive_publication_retires_across_code_transitions() {
         assert_retained_recursive_publication_lifecycle("ta", 1);
         assert_retained_recursive_publication_lifecycle("hev", 2);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    static RETAINED_TEST_UNWINDS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(feature = "unsafe-jit")]
+    unsafe extern "C" fn retained_unwind_entry(
+        _frame: *mut NativeFrame,
+        _ctx: *const dreamvm_native_code::CodeCtx,
+    ) -> u64 {
+        RETAINED_TEST_UNWINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        JITFRAME_UNWIND as u64
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn assert_retained_recursive_deopt_retirement(function_name: &str, arity: u32) {
+        let bif_table = Arc::new(BifTable::new());
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+            .expect("dense test BIF table");
+        let (module, registration, function, arity) =
+            crate::static_catalog::tests::fixture_artifact_with_entry(
+                bif_abi,
+                "rec_mutual",
+                function_name,
+                arity,
+                retained_unwind_entry,
+            );
+        let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("recursive retained catalog");
+        let hook = CraneliftLeafJit {
+            cache: std::cell::RefCell::new(JitCache::new()),
+            compiler: std::cell::RefCell::new(
+                JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler"),
+            ),
+            static_catalog,
+            static_entries: std::cell::RefCell::new(HashMap::new()),
+            static_fallbacks: std::cell::RefCell::new(HashMap::new()),
+            call_counts: std::cell::RefCell::new(HashMap::new()),
+            deopt_counts: std::cell::RefCell::new(HashMap::new()),
+            epoch: std::cell::RefCell::new(None),
+        };
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        hook.sync_epoch(&epoch);
+        assert_eq!(
+            hook.install_static_entry(
+                &module,
+                Some(&module),
+                &function,
+                arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+        let publication_len = hook.static_entries.borrow().len();
+        assert!(
+            publication_len > 1,
+            "{function_name}/{arity} publishes its complete retained group"
+        );
+
+        let owned_module = Arc::new(module.clone());
+        let unwind_before = RETAINED_TEST_UNWINDS.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..JIT_DEOPT_DEMOTE_THRESHOLD {
+            let mut x_regs = vec![Term::int(1); arity as usize];
+            let mut fcalls = 100;
+            assert!(matches!(
+                dreamvm_interp::LeafJitHook::try_call(
+                    &hook,
+                    &module,
+                    &function,
+                    arity,
+                    &mut x_regs,
+                    &bif_table,
+                    &mut fcalls,
+                    false,
+                    Some(&owned_module),
+                    &epoch,
+                    None,
+                ),
+                LeafJitOutcome::Unwound { .. }
+            ));
+        }
+
+        assert!(
+            hook.static_entries.borrow().is_empty(),
+            "deopt threshold retires the complete retained publication"
+        );
+        assert_eq!(hook.static_fallbacks.borrow().len(), publication_len);
+        assert!(
+            hook.static_fallbacks
+                .borrow()
+                .values()
+                .all(|reason| *reason == StaticEntryFallback::RuntimeDeopt),
+            "every retired member carries typed bytecode fallback"
+        );
+        let mut x_regs = vec![Term::int(1); arity as usize];
+        let mut fcalls = 100;
+        let unwind_after_demotion =
+            RETAINED_TEST_UNWINDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            unwind_after_demotion - unwind_before,
+            u64::from(JIT_DEOPT_DEMOTE_THRESHOLD),
+        );
+        assert!(
+            matches!(
+                dreamvm_interp::LeafJitHook::try_call(
+                    &hook,
+                    &module,
+                    &function,
+                    arity,
+                    &mut x_regs,
+                    &bif_table,
+                    &mut fcalls,
+                    false,
+                    Some(&owned_module),
+                    &epoch,
+                    None,
+                ),
+                LeafJitOutcome::InterpreterOnly
+            ),
+            "a demoted generation cannot re-enter retained text"
+        );
+        assert_eq!(
+            RETAINED_TEST_UNWINDS.load(std::sync::atomic::Ordering::Relaxed),
+            unwind_after_demotion,
+            "typed fallback must not invoke the retained entry again"
+        );
+
+        epoch.bump();
+        hook.sync_epoch(&epoch);
+        assert!(hook.static_fallbacks.borrow().is_empty());
+        assert_eq!(
+            hook.install_static_entry(
+                &module,
+                Some(&module),
+                &function,
+                arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+            "epoch reset permits a fresh generation-owned binding"
+        );
+        assert_eq!(hook.static_entries.borrow().len(), publication_len);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_deopt_retires_complete_publication_until_epoch_reset() {
+        assert_retained_recursive_deopt_retirement("ta", 1);
+        assert_retained_recursive_deopt_retirement("hev", 2);
     }
 
     /// S3d TRANSITIVE PURITY GATE (the ratified soundness invariant): a region

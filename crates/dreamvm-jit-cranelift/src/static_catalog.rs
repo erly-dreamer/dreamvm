@@ -537,6 +537,8 @@ pub enum StaticEntryFallback {
     NoCatalogEntry,
     /// More than one catalog definition claims one BEAM entry label.
     AmbiguousCatalogEntry,
+    /// The generation-local runtime deopt backstop retired this publication.
+    RuntimeDeopt,
     /// This bounded slice does not yet bind recursive or fused entry roles.
     UnsupportedRole {
         /// Definition kept on bytecode.
@@ -777,6 +779,21 @@ pub(crate) mod tests {
         AtomIndex,
         u32,
     ) {
+        fixture_artifact_with_entry(bif_abi, fixture, function_name, arity, retained_entry)
+    }
+
+    pub(crate) fn fixture_artifact_with_entry(
+        bif_abi: Fingerprint,
+        fixture: &str,
+        function_name: &str,
+        arity: u32,
+        entry: unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64,
+    ) -> (
+        DreamModule,
+        &'static StaticArtifactRegistration,
+        AtomIndex,
+        u32,
+    ) {
         let bif_table = BifTable::new();
         let atoms = AtomTable::default();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
@@ -802,11 +819,11 @@ pub(crate) mod tests {
         let entries: &'static [StaticEntryDescriptor] = Box::leak(
             plan.entries()
                 .iter()
-                .map(|entry| {
+                .map(|planned| {
                     StaticEntryDescriptor::new(
-                        retained_entry,
-                        entry.symbol().function(),
-                        ArtifactEntryOrdinal::new(entry.ordinal().get()),
+                        entry,
+                        planned.symbol().function(),
+                        ArtifactEntryOrdinal::new(planned.ordinal().get()),
                     )
                 })
                 .collect::<Vec<_>>()
