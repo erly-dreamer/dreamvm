@@ -5782,13 +5782,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     }));
                 }
             }
-            let path_arc = ctx.code_path.clone();
-            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
-            let path = path_guard.as_deref().unwrap();
-            match path.which(&m) {
-                Some(p) => Some(Ok(charlist_from_str(&p.to_string_lossy()))),
-                None => Some(Ok(atom("non_existing"))),
-            }
+            Some(Ok(atom("non_existing")))
         }
         // code:where_is_file(Filename) -> Absname | non_existing
         // OTP: code.erl where_is_file/1 -- resolve an arbitrary filename (e.g.
@@ -5800,13 +5794,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 // `code.erl:1807` head-guards `is_list(File)` -> function_clause.
                 return Some(Err(Exception::function_clause_no_interner()));
             };
-            let path_arc = ctx.code_path.clone();
-            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
-            let path = path_guard.as_deref().unwrap();
-            match path.where_is_file(&filename) {
-                Some(p) => Some(Ok(charlist_from_str(&p.to_string_lossy()))),
-                None => Some(Ok(atom("non_existing"))),
-            }
+            let _ = filename;
+            Some(Ok(atom("non_existing")))
         }
         // code:is_loaded(Module) -> {file, Loaded} | false
         // OTP: code.erl is_loaded/1 -> code_server:is_loaded/1.
@@ -17149,6 +17138,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 application: module(&args[0])?.as_str().to_owned(),
                 path: std::path::PathBuf::from(term_to_path_string(&args[1])?),
             }),
+            ("which", 1) => Some(CodeServiceOperation::Which(module(&args[0])?)),
+            ("where_is_file", 1) => Some(CodeServiceOperation::WhereIsFile(term_to_path_string(
+                &args[0],
+            )?)),
             _ => None,
         }
     }

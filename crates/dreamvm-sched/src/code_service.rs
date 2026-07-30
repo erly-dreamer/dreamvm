@@ -651,6 +651,35 @@ fn prepare_query(
                 reductions: 1,
             })
         }
+        CodeServiceOperation::Which(module) => {
+            let loaded = {
+                let server = code_server.lock().unwrap();
+                server.is_loaded(&module).then(|| {
+                    server
+                        .source_path(&module)
+                        .cloned()
+                        .unwrap_or(LoadedFilename::Atom("preloaded".to_owned()))
+                })
+            };
+            let result = match loaded {
+                Some(LoadedFilename::Path(path)) => charlist(&path.to_string_lossy()),
+                Some(LoadedFilename::Atom(name)) => {
+                    Term::atom(Atom::from_utf8(name.as_bytes()).expect("stored atom filename"))
+                }
+                None => path
+                    .which(&module)
+                    .map(|path| charlist(&path.to_string_lossy()))
+                    .unwrap_or_else(|| atom("non_existing")),
+            };
+            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), 1)))
+        }
+        CodeServiceOperation::WhereIsFile(filename) => {
+            let result = path
+                .where_is_file(&filename)
+                .map(|path| charlist(&path.to_string_lossy()))
+                .unwrap_or_else(|| atom("non_existing"));
+            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), 1)))
+        }
         CodeServiceOperation::ReleaseInstallCheck {
             root,
             vsn,
@@ -691,6 +720,8 @@ fn prepare_operation(
             | CodeServiceOperation::StickDir { .. }
             | CodeServiceOperation::AddPath { .. }
             | CodeServiceOperation::ReplacePath { .. }
+            | CodeServiceOperation::Which(_)
+            | CodeServiceOperation::WhereIsFile(_)
             | CodeServiceOperation::ReleaseInstallCheck { .. }
     ) {
         return prepare_query(operation, &code_server, &path)

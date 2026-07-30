@@ -75,6 +75,8 @@ pub enum CodeServiceOperation {
         application: String,
         path: PathBuf,
     },
+    Which(Atom),
+    WhereIsFile(String),
     ReleaseInstallCheck {
         root: PathBuf,
         vsn: String,

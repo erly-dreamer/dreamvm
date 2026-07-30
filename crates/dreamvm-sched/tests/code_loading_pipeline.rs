@@ -215,6 +215,43 @@ fn erlang_loaded_returns_unique_sorted_module_atoms() {
 }
 
 #[test]
+fn code_path_queries_resolve_through_the_code_service() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("path-queries");
+    compile(
+        &erlc,
+        &dir,
+        "code_path_query_target",
+        "-module(code_path_query_target).\n-export([value/0]).\nvalue() -> ok.\n",
+    );
+    std::fs::write(dir.join("sample.app"), b"{}.\n").expect("write app resource");
+    compile(
+        &erlc,
+        &dir,
+        "code_path_query_caller",
+        "-module(code_path_query_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {is_list(code:which(code_path_query_target)),\n\
+              is_list(code:where_is_file(\"sample.app\")),\n\
+              code:which(code_path_query_missing)}.\n",
+    );
+
+    let result = drive_caller(&dir, "code_path_query_caller");
+    let fields = result.as_tuple().expect("path query result tuple");
+    assert!(matches!(fields[0].view(), ReprView::Atom(value) if value.atom().as_str() == "true"));
+    assert!(matches!(fields[1].view(), ReprView::Atom(value) if value.atom().as_str() == "true"));
+    assert!(
+        matches!(fields[2].view(), ReprView::Atom(value) if value.atom().as_str() == "non_existing")
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
