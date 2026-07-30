@@ -440,6 +440,9 @@ pub enum SysError {
 }
 ```
 
+Except for opaque `get_state` replies, `BadRpc` retains the peer's owned
+reason term verbatim.
+
 The blocking wrapping (`erly-sys-blocking::SysClientError`) re-surfaces all
 six variants verbatim and adds five blocking-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).

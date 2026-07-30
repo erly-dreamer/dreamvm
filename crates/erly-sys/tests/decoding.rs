@@ -1184,6 +1184,26 @@ fn get_status_badrpc_exit_preserves_reason() {
 }
 
 #[test]
+fn get_status_badrpc_moves_reason_from_owned_reply() {
+    let payload = vec![1, 2, 3, 4];
+    let payload_ptr = payload.as_ptr();
+    let reason = Term::Tuple(vec![atom_term("EXIT"), Term::Binary(payload)]);
+
+    let err = parse_get_status_reply(badrpc(reason), GET_STATUS).expect_err("badrpc");
+    let SysError::BadRpc { reason, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    let Term::Tuple(fields) = reason.as_ref() else {
+        panic!("expected EXIT tuple");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary reason payload");
+    };
+
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
+#[test]
 fn get_state_preserves_badrpc_shaped_state() {
     let state = badrpc(atom_term("legitimate_state"));
     let parsed = parse_get_state_reply(state.clone(), GET_STATE)

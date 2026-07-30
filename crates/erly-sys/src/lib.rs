@@ -82,7 +82,8 @@
 //! `UnexpectedReply` (the reply did not match the expected shape),
 //! and `Decode*` variants for specific field mismatches.
 //! `get_state` is the exception to BadRpc lifting because its opaque
-//! state may legitimately be `{badrpc, Reason}`.
+//! state may legitimately be `{badrpc, Reason}`. Other decoders retain
+//! the peer's badrpc reason term verbatim.
 //!
 //! ## Related crates
 //!

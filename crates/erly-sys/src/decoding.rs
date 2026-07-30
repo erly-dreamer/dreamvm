@@ -20,7 +20,7 @@
 use erly_etf::{
     Term, TermDescription, describe_term, expect_nonneg_integer, expect_tuple_ref, term_to_u64,
 };
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 
 use crate::error::SysError;
 use crate::types::{DateTime, LogReply, Statistics, StatisticsReply, SysState, SysStatus};
@@ -48,10 +48,10 @@ use crate::types::{DateTime, LogReply, Statistics, StatisticsReply, SysState, Sy
 ///
 /// Reference: `lib/stdlib/src/sys.erl::get_status/5` lines 1005-1016.
 pub fn parse_get_status_reply(mut term: Term, call: &'static str) -> Result<SysStatus, SysError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SysError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     // Outer shape: {status, Pid, {module, Module}, [SItem]}
@@ -208,10 +208,10 @@ pub fn parse_trace_reply(term: Term, call: &'static str) -> Result<(), SysError>
 /// The input is a debug structure, usually [`crate::SysStatus::debug`].
 /// Events remain opaque because OTP's `system_event()` includes an open term.
 pub fn parse_get_log_reply(mut term: Term, call: &'static str) -> Result<Vec<Term>, SysError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SysError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut term {
@@ -249,11 +249,11 @@ pub fn parse_resume_reply(term: Term, call: &'static str) -> Result<(), SysError
     parse_bare_ok_reply(term, call)
 }
 
-fn parse_bare_ok_reply(term: Term, call: &'static str) -> Result<(), SysError> {
-    if let Some(reason) = is_badrpc(&term) {
+fn parse_bare_ok_reply(mut term: Term, call: &'static str) -> Result<(), SysError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SysError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -312,10 +312,10 @@ pub fn parse_remove_reply(term: Term, call: &'static str) -> Result<(), SysError
 ///
 /// Reference: `lib/stdlib/src/sys.erl::change_code/4` spec, lines 517-524.
 pub fn parse_change_code_reply(mut term: Term, call: &'static str) -> Result<(), SysError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SysError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "ok") {
@@ -356,10 +356,10 @@ pub fn parse_change_code_reply(mut term: Term, call: &'static str) -> Result<(),
 /// (lines 1029-1046); the load-bearing `{log, get}` clause returning
 /// `{ok, [system_event()]}` is at line 1040.
 pub fn parse_log_reply(mut term: Term, call: &'static str) -> Result<LogReply, SysError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SysError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut term {
@@ -489,11 +489,14 @@ pub fn decode_datetime(term: &Term) -> Result<DateTime, TermDescription> {
 /// Missing required keys surface as `MissingStatisticsKey`.
 ///
 /// Reference: `lib/stdlib/src/sys.erl::statistics/2` spec, lines 639-652.
-pub fn parse_statistics_reply(term: Term, call: &'static str) -> Result<StatisticsReply, SysError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_statistics_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<StatisticsReply, SysError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SysError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
