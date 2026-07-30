@@ -1124,9 +1124,11 @@ fn snapshot_map_pairs(map: &Term) -> Option<Vec<MapPair>> {
 
 #[bif]
 fn map_iterator_decode_count(map: Term) -> Result<usize, Exception> {
-    snapshot_map_pairs(&map)
-        .map(|pairs| pairs.len())
-        .ok_or_else(Exception::badarg)
+    match map.view() {
+        ReprView::Map(map) => Ok(map.len()),
+        ReprView::HamtMap(map) => Ok(map.len()),
+        _ => Err(Exception::badarg()),
+    }
 }
 
 fn map_pair_list(pairs: Vec<MapPair>) -> Term {
