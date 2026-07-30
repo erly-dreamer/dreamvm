@@ -61,6 +61,10 @@ snapshot. The `allow` hot gate takes no lock and performs one borrowed hash
 lookup; rare configuration writes clone and atomically replace the snapshot
 under a writer mutex.
 
+The native `emit_log_event/1` bridge borrows `level`, `msg`, and `meta` from
+both compact and HAMT maps in one pass. Large event maps are not copied or
+sorted before rendering.
+
 The Rust handler registry is a DREAM extension, not OTP's handler registry.
 Adding an extension with an existing id replaces it. BEAM applications use
 `logger:add_handler/3`, whose duplicate-id and configuration semantics remain

@@ -41,6 +41,33 @@ fn as_atom_str(t: &Term) -> Option<&str> {
     }
 }
 
+#[derive(Default)]
+struct LogEventFields<'a> {
+    level: Option<Level>,
+    msg: Option<&'a Term>,
+    meta: Option<&'a Term>,
+}
+
+fn log_event_fields<'a>(
+    pairs: impl IntoIterator<Item = (&'a Term, &'a Term)>,
+) -> LogEventFields<'a> {
+    let mut fields = LogEventFields::default();
+    for (key, value) in pairs {
+        match as_atom_str(key) {
+            Some("level") => {
+                fields.level = as_atom_str(value).and_then(Level::from_atom_name);
+            }
+            Some("msg") => fields.msg = Some(value),
+            Some("meta") => fields.meta = Some(value),
+            _ => {}
+        }
+        if fields.level.is_some() && fields.msg.is_some() && fields.meta.is_some() {
+            break;
+        }
+    }
+    fields
+}
+
 // ---------------------------------------------------------------------------
 // dreamvm_internal:emit_log_event/1
 // ---------------------------------------------------------------------------
@@ -70,46 +97,20 @@ fn as_atom_str(t: &Term) -> Option<&str> {
     cost = 2
 )]
 pub fn bif_dreamvm_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exception> {
-    // Extract map pairs from either representation (small SortedMap or large HamtMap).
-    let pairs_owned: Option<std::borrow::Cow<'_, [(dreamvm_term::Term, dreamvm_term::Term)]>> =
-        match log_event.view() {
-            ReprView::Map(sm) => Some(std::borrow::Cow::Borrowed(sm.as_slice())),
-            ReprView::HamtMap(hamt) => {
-                let mut v: Vec<(dreamvm_term::Term, dreamvm_term::Term)> =
-                    hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-                Some(std::borrow::Cow::Owned(v))
-            }
-            _ => None,
-        };
-    let Some(pairs) = pairs_owned else {
+    let fields = match log_event.view() {
+        ReprView::Map(map) => log_event_fields(map.iter().map(|(key, value)| (key, value))),
+        ReprView::HamtMap(map) => log_event_fields(map.iter()),
+        _ => return Ok(atom_ok()),
+    };
+
+    let Some(level) = fields.level else {
         return Ok(atom_ok());
     };
 
-    let level = pairs
-        .iter()
-        .find(|(k, _)| as_atom_str(k) == Some("level"))
-        .and_then(|(_, v)| as_atom_str(v))
-        .and_then(Level::from_atom_name);
-
-    let Some(level) = level else {
-        return Ok(atom_ok());
-    };
-
-    let msg = pairs
-        .iter()
-        .find(|(k, _)| as_atom_str(k) == Some("msg"))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_else(Term::nil);
-
-    let meta = pairs
-        .iter()
-        .find(|(k, _)| as_atom_str(k) == Some("meta"))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_else(|| Term::map_from_pairs(vec![]));
-
-    let message = render_msg(&msg);
-    let meta_pairs = flatten_meta(&meta);
+    let message = fields
+        .msg
+        .map_or_else(|| render_msg(&Term::nil()), render_msg);
+    let meta_pairs = fields.meta.map_or_else(Vec::new, flatten_meta);
     backend::emit(LogEvent::new(level, message, meta_pairs));
     Ok(atom_ok())
 }
@@ -565,6 +566,44 @@ mod tests {
     // Direct tests share the standalone scalar-settings fallback.
     use std::sync::Mutex as DepthMutex;
     static DEPTH_SERIAL: DepthMutex<()> = DepthMutex::new(());
+
+    #[test]
+    fn log_event_fields_borrow_large_map_entries_in_one_pass() {
+        let mut pairs: Vec<_> = (0..40)
+            .map(|index| {
+                (
+                    Term::atom(Atom::from_utf8(format!("extra_{index}").as_bytes()).unwrap()),
+                    Term::int(index),
+                )
+            })
+            .collect();
+        let msg = Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"string").unwrap()),
+            Term::binary(b"large event".to_vec()),
+        ]);
+        let meta = Term::map_from_pairs(vec![(
+            Term::atom(Atom::from_utf8(b"line").unwrap()),
+            Term::int(42),
+        )]);
+        pairs.extend([
+            (
+                Term::atom(Atom::from_utf8(b"level").unwrap()),
+                Term::atom(Atom::from_utf8(b"warning").unwrap()),
+            ),
+            (Term::atom(Atom::from_utf8(b"msg").unwrap()), msg.clone()),
+            (Term::atom(Atom::from_utf8(b"meta").unwrap()), meta.clone()),
+        ]);
+        let event = Term::map_from_pairs(pairs);
+        let ReprView::HamtMap(map) = event.view() else {
+            panic!("more than 32 entries must use the HAMT representation");
+        };
+
+        let fields = log_event_fields(map.iter());
+
+        assert_eq!(fields.level, Some(Level::Warning));
+        assert_eq!(fields.msg, Some(&msg));
+        assert_eq!(fields.meta, Some(&meta));
+    }
 
     /// `error_logger:get_format_depth/0` returns `unlimited` when the kernel env
     /// key `error_logger_format_depth` is unset.
