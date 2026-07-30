@@ -51,7 +51,9 @@ These cover Phoenix.PubSub's pg-based broadcast membership query surface.
   and one table can be shared by concurrent scheduler workers without an
   exclusive wrapper lock.
 - `term_conv` -- minimal DREAM<->ETF converter for pg BIF arguments and
-  results. Covers atoms, integers, binaries, tuples, lists, pids.
+  results. Covers atoms, integers, binaries, tuples, lists, pids. Fixed-width
+  integers outside ETF's signed 32-bit form trim their stack magnitude directly
+  into the final digit vector rather than allocating a second temporary vector.
 - `error` -- `PgBifError` type; Scope/group shape errors map to `badarg`,
   `join/3` / `leave/3` PidOrPids guard misses to `function_clause`, non-local
   pids / non-pid list elements to `error:{nolocal, Bad}`, client errors to

@@ -227,6 +227,33 @@ fn dream_to_etf_group_integer() {
     assert_eq!(etf, EtfTerm::Integer(42));
 }
 
+/// Fixed-width integers outside INTEGER_EXT use one canonical magnitude.
+#[test]
+fn dream_to_etf_group_wide_integer_uses_canonical_digits() {
+    use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
+
+    for value in [
+        i64::from(i32::MIN) - 1,
+        i64::from(i32::MAX) + 1,
+        -(1i64 << 60),
+        (1i64 << 60) - 1,
+    ] {
+        let etf = dream_to_etf_group(&Term::int(value)).expect("convert wide integer group");
+        let EtfTerm::BigInt(ref actual) = etf else {
+            panic!("{value} must use ETF BigInt");
+        };
+        let (expected_sign, expected_digits) = NumBigInt::from(value).to_bytes_le();
+        assert_eq!(
+            actual.sign,
+            match expected_sign {
+                NumSign::Minus => erly_etf::Sign::Negative,
+                NumSign::Plus | NumSign::NoSign => erly_etf::Sign::Positive,
+            }
+        );
+        assert_eq!(actual.digits, expected_digits);
+    }
+}
+
 /// Binary term converts to ETF Binary.
 #[test]
 fn dream_to_etf_group_binary() {

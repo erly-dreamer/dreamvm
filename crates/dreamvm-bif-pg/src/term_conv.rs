@@ -83,34 +83,19 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
             } else {
                 // Represent as a BigInt in ETF for values outside i32.
                 // erly_etf::BigInt is little-endian base-256 magnitude + sign.
-                let (sign_etf, magnitude) = if n < 0 {
-                    let magnitude = n.unsigned_abs().to_le_bytes();
-                    let trimmed: Vec<u8> = magnitude
-                        .iter()
-                        .rev()
-                        .skip_while(|&&b| b == 0)
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
-                    (erly_etf::Sign::Negative, trimmed)
+                let (sign, magnitude) = if n < 0 {
+                    (erly_etf::Sign::Negative, n.unsigned_abs())
                 } else {
-                    let bytes = n.to_le_bytes();
-                    let trimmed: Vec<u8> = bytes
-                        .iter()
-                        .rev()
-                        .skip_while(|&&b| b == 0)
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
-                    (erly_etf::Sign::Positive, trimmed)
+                    (erly_etf::Sign::Positive, n as u64)
                 };
+                let bytes = magnitude.to_le_bytes();
+                let digits_len = bytes
+                    .iter()
+                    .rposition(|&byte| byte != 0)
+                    .map_or(0, |index| index + 1);
                 Ok(EtfTerm::BigInt(erly_etf::BigInt {
-                    sign: sign_etf,
-                    digits: magnitude,
+                    sign,
+                    digits: bytes[..digits_len].to_vec(),
                 }))
             }
         }
