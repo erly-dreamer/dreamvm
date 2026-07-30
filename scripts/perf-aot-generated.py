@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Measure the private generated-executable AOT boundary.
+
+This is maintainer infrastructure, not a supported AOT user workflow. It
+assembles one real application through ``dreamvm build --eject``, verifies the
+established mutual-recursion workload against pinned OTP, and records build,
+artifact, startup, resource, and instruction evidence as JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from typing import Any, Mapping, NoReturn, Sequence
+
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FIXTURE = ROOT / "crates/dreamvm-test-fixtures/fixtures/rec_mutual.beam"
+WORKLOAD_MFA = "rec_mutual:mf/1"
+WORKLOAD_ARG = "40"
+WORKLOAD_ANSWER = "102334155"
+BOOT_ARG = "0"
+BOOT_ANSWER = "0"
+PERF_EVENT = "instructions:u"
+GENERATED_RUNTIME_ENV_VARS = (
+    "DREAM_OTP_ROOT",
+    "DREAM_EMBED_OTP_ROOT",
+    "DREAM_EMBED_OTP_ARCHIVE",
+    "DREAM_EMBED_OTP_BOOT_IMAGE",
+    "DREAM_EMBED_OTP_ZIP_POLICY",
+    "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE",
+)
+
+
+def fail(message: str) -> NoReturn:
+    raise SystemExit(f"perf-aot-generated: {message}")
+
+
+def run(
+    command: Sequence[os.PathLike[str] | str],
+    *,
+    cwd: pathlib.Path = ROOT,
+    env: dict[str, str] | None = None,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    rendered = [os.fspath(part) for part in command]
+    return subprocess.run(
+        rendered,
+        cwd=cwd,
+        env=env,
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def command_output(command: Sequence[os.PathLike[str] | str]) -> str:
+    return run(command, capture=True).stdout.strip()
+
+
+def cargo_target_dir() -> pathlib.Path:
+    metadata = json.loads(
+        command_output(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+        )
+    )
+    return pathlib.Path(metadata["target_directory"]).resolve()
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def summarize(samples: Sequence[float | int]) -> dict[str, float | int]:
+    if not samples:
+        raise ValueError("cannot summarize an empty sample set")
+    median = statistics.median(samples)
+    deviations = [abs(sample - median) for sample in samples]
+    return {
+        "samples": list(samples),
+        "median": median,
+        "mad": statistics.median(deviations),
+        "minimum": min(samples),
+        "maximum": max(samples),
+    }
+
+
+def prepare_fixture(work_root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    input_root = work_root / "input"
+    app_root = input_root / "_build/prod/lib/aot_probe"
+    ebin = app_root / "ebin"
+    ebin.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(FIXTURE, ebin / FIXTURE.name)
+    (ebin / "aot_probe.app").write_text(
+        '{application, aot_probe, [{vsn, "1.0.0"}, '
+        "{modules, [rec_mutual]}]}.\n",
+        encoding="ascii",
+    )
+    manifest = input_root / "dream.build.toml"
+    manifest.write_text(
+        '[runtime]\nprofile = "otp"\n\n'
+        "[[applications]]\n"
+        'name = "aot_probe"\n'
+        'version = "1.0.0"\n'
+        'path = "_build/prod/lib/aot_probe"\n',
+        encoding="ascii",
+    )
+    return manifest, ebin / FIXTURE.name
+
+
+def timed_build(
+    dreamvm: pathlib.Path,
+    manifest: pathlib.Path,
+    eject: pathlib.Path,
+    executable: pathlib.Path,
+    log_path: pathlib.Path,
+    *,
+    locked: bool,
+) -> float:
+    command = [
+        dreamvm,
+        "build",
+        "--manifest",
+        manifest,
+        "--eject",
+        eject,
+        "--output",
+        executable,
+    ]
+    if locked:
+        command.append("--locked")
+    started = time.monotonic_ns()
+    with log_path.open("wb") as log:
+        completed = subprocess.run(
+            [os.fspath(part) for part in command],
+            cwd=manifest.parent,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    elapsed_ms = (time.monotonic_ns() - started) / 1_000_000
+    if completed.returncode != 0:
+        fail(
+            f"generated build exited {completed.returncode}; inspect {log_path}"
+        )
+    return elapsed_ms
+
+
+def checked_answer(
+    command: Sequence[os.PathLike[str] | str],
+    *,
+    env: dict[str, str] | None = None,
+) -> str:
+    completed = run(command, env=env, capture=True)
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if not lines:
+        fail(f"command produced no answer: {' '.join(map(os.fspath, command))}")
+    return lines[-1]
+
+
+def generated_run_command(
+    executable: pathlib.Path, fixture: pathlib.Path, argument: str
+) -> list[str]:
+    return [
+        os.fspath(executable),
+        "run",
+        os.fspath(fixture),
+        WORKLOAD_MFA,
+        argument,
+    ]
+
+
+def otp_run_command(
+    erl: pathlib.Path, fixture_dir: pathlib.Path, argument: str
+) -> list[str]:
+    expression = (
+        f'io:format("~p~n", [rec_mutual:mf({argument})]), erlang:halt(0).'
+    )
+    return [
+        os.fspath(erl),
+        "+S",
+        "1:1",
+        "+sbwt",
+        "none",
+        "-noshell",
+        "-pa",
+        os.fspath(fixture_dir),
+        "-eval",
+        expression,
+    ]
+
+
+def detached_runtime_env(
+    source: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    env = dict(os.environ if source is None else source)
+    for name in GENERATED_RUNTIME_ENV_VARS:
+        env.pop(name, None)
+    return env
+
+
+def parse_proc_startup_resources(
+    stat_text: str, status_text: str
+) -> dict[str, int]:
+    closing_parenthesis = stat_text.rfind(")")
+    if closing_parenthesis < 0:
+        raise ValueError("process stat has no command terminator")
+    fields = stat_text[closing_parenthesis + 2 :].split()
+    if len(fields) <= 9:
+        raise ValueError("process stat is missing fault fields")
+    status = {}
+    for line in status_text.splitlines():
+        name, separator, value = line.partition(":")
+        if separator and name in {"VmRSS", "VmHWM"}:
+            parts = value.split()
+            if len(parts) != 2 or parts[1] != "kB":
+                raise ValueError(f"process status has invalid {name}")
+            status[name] = int(parts[0])
+    if status.keys() != {"VmRSS", "VmHWM"}:
+        raise ValueError("process status is missing VmRSS or VmHWM")
+    return {
+        "minor_faults": int(fields[7]),
+        "major_faults": int(fields[9]),
+        "rss_at_ready_kb": status["VmRSS"],
+        "max_rss_at_ready_kb": status["VmHWM"],
+    }
+
+
+def proc_startup_resources(pid: int) -> dict[str, int]:
+    proc = pathlib.Path("/proc") / str(pid)
+    return parse_proc_startup_resources(
+        (proc / "stat").read_text(encoding="ascii"),
+        (proc / "status").read_text(encoding="ascii"),
+    )
+
+
+def boot_to_ready(
+    executable: pathlib.Path,
+    socket_dir: pathlib.Path,
+    sample: int,
+    timeout: float,
+    generated_env: Mapping[str, str],
+) -> dict[str, float | int]:
+    notify_path = socket_dir / f"notify-{sample}.sock"
+    receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    receiver.bind(os.fspath(notify_path))
+    receiver.settimeout(timeout)
+    env = dict(generated_env)
+    env["NOTIFY_SOCKET"] = os.fspath(notify_path)
+    command = [os.fspath(executable), "erl", "-noshell"]
+    with open(os.devnull, "rb") as stdin, open(os.devnull, "wb") as output:
+        started = time.monotonic_ns()
+        process = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            env=env,
+            stdin=stdin,
+            stdout=output,
+            stderr=output,
+        )
+        try:
+            while True:
+                payload = receiver.recv(4096)
+                if b"READY=1" in payload:
+                    ready_ns = time.monotonic_ns()
+                    startup_resources = proc_startup_resources(process.pid)
+                    break
+        except BaseException:
+            process.kill()
+            _, status, _ = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+            raise
+        finally:
+            receiver.close()
+            notify_path.unlink(missing_ok=True)
+        process.send_signal(signal.SIGTERM)
+        _, status, _ = os.wait4(process.pid, 0)
+        process.returncode = os.waitstatus_to_exitcode(status)
+    if process.returncode != 0:
+        fail(f"boot-to-ready subject exited {process.returncode}")
+    return {
+        "ready_ms": (ready_ns - started) / 1_000_000,
+        **startup_resources,
+    }
+
+
+def parse_perf_stat(path: pathlib.Path) -> dict[str, float | int]:
+    values: list[float] = []
+    relative_stddev: list[float] = []
+    event_runtime: list[float] = []
+    with path.open(newline="", encoding="utf-8") as source:
+        for row in csv.reader(source):
+            if len(row) < 3 or "instructions" not in row[2]:
+                continue
+            try:
+                values.append(float(row[0]))
+            except ValueError:
+                continue
+            if len(row) > 3 and row[3].endswith("%"):
+                relative_stddev.append(float(row[3].removesuffix("%")))
+            if len(row) > 5:
+                try:
+                    event_runtime.append(float(row[5]))
+                except ValueError:
+                    pass
+    if not values:
+        raise ValueError(f"{path} contains no counted instructions event")
+    return {
+        "count": round(sum(values)),
+        "relative_stddev_percent": max(relative_stddev, default=0.0),
+        "event_runtime_percent": min(event_runtime, default=100.0),
+    }
+
+
+def perf_instructions(
+    command: Sequence[os.PathLike[str] | str],
+    repetitions: int,
+    output: pathlib.Path,
+    *,
+    env: dict[str, str] | None = None,
+) -> dict[str, float | int]:
+    completed = subprocess.run(
+        [
+            "perf",
+            "stat",
+            "-x,",
+            "-r",
+            str(repetitions),
+            "-e",
+            PERF_EVENT,
+            "-o",
+            os.fspath(output),
+            "--",
+            *[os.fspath(part) for part in command],
+        ],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if completed.returncode != 0:
+        fail(f"perf stat exited {completed.returncode} for {command[0]}")
+    try:
+        return parse_perf_stat(output)
+    except ValueError as error:
+        fail(str(error))
+
+
+def git_metadata() -> dict[str, Any]:
+    status = command_output(["git", "status", "--porcelain"])
+    return {
+        "revision": command_output(["git", "rev-parse", "HEAD"]),
+        "dirty": bool(status),
+    }
+
+
+def governor_values() -> list[str]:
+    values = set()
+    for path in pathlib.Path("/sys/devices/system/cpu").glob(
+        "cpu[0-9]*/cpufreq/scaling_governor"
+    ):
+        try:
+            values.add(path.read_text(encoding="ascii").strip())
+        except OSError:
+            pass
+    return sorted(values)
+
+
+def cpu_model() -> str:
+    try:
+        for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor()
+
+
+def artifact_inventory(eject: pathlib.Path, executable: pathlib.Path) -> dict[str, Any]:
+    objects = sorted((eject / ".dreamvm/aot/objects").rglob("*.o"))
+    manifests = sorted((eject / ".dreamvm/aot/manifests").glob("*"))
+    application_archives = sorted(
+        (eject / ".dreamvm/applications").glob("*.zip")
+    )
+    if not objects:
+        fail(f"generated build emitted no AOT objects under {eject}")
+    if not executable.is_file():
+        fail(f"generated executable is missing: {executable}")
+    return {
+        "object_count": len(objects),
+        "object_bytes": sum(path.stat().st_size for path in objects),
+        "objects": [
+            {
+                "name": path.name,
+                "bytes": path.stat().st_size,
+                "sha256": sha256_file(path),
+            }
+            for path in objects
+        ],
+        "manifest_count": len(manifests),
+        "manifest_bytes": sum(
+            path.stat().st_size for path in manifests if path.is_file()
+        ),
+        "application_archive_bytes": sum(
+            path.stat().st_size for path in application_archives
+        ),
+        "executable_bytes": executable.stat().st_size,
+        "executable_sha256": sha256_file(executable),
+    }
+
+
+def positive_integer(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def owned_work_root(candidate: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+    target = target.resolve()
+    ownership_root = (target / "perf-aot-generated").resolve()
+    work_root = candidate.resolve()
+    try:
+        relative = work_root.relative_to(ownership_root)
+    except ValueError as error:
+        raise ValueError(
+            f"--work-root must be below {ownership_root}, got {work_root}"
+        ) from error
+    if not relative.parts:
+        raise ValueError(
+            f"--work-root must be a child of {ownership_root}, not the root itself"
+        )
+    return work_root
+
+
+def reset_owned_work_root(
+    candidate: pathlib.Path, target: pathlib.Path
+) -> pathlib.Path:
+    work_root = owned_work_root(candidate, target)
+    if work_root.exists():
+        shutil.rmtree(work_root)
+    return work_root
+
+
+def arguments(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--report",
+        type=pathlib.Path,
+        help="JSON destination (default: <Cargo target>/perf-aot-generated/report.json)",
+    )
+    parser.add_argument(
+        "--work-root",
+        type=pathlib.Path,
+        help=(
+            "persistent work root below <Cargo target>/perf-aot-generated/ "
+            "(default: .../work)"
+        ),
+    )
+    parser.add_argument("--repetitions", type=positive_integer, default=7)
+    parser.add_argument("--perf-repetitions", type=positive_integer, default=5)
+    parser.add_argument("--ready-timeout", type=float, default=30.0)
+    parser.add_argument(
+        "--reuse-generated",
+        action="store_true",
+        help="reuse an existing generated executable and omit build-time rows",
+    )
+    parser.add_argument(
+        "--skip-cli-build",
+        action="store_true",
+        help="require an existing release dreamvm CLI instead of building it",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] = sys.argv[1:]) -> int:
+    args = arguments(argv)
+    if sys.platform != "linux":
+        fail("the readiness, rusage, and perf lanes currently require Linux")
+    load_before = os.getloadavg()
+    for command in ("cargo", "git", "mise", "perf"):
+        if shutil.which(command) is None:
+            fail(f"required command not found: {command}")
+    if not FIXTURE.is_file():
+        fail(f"fixture not found: {FIXTURE}")
+
+    target = cargo_target_dir()
+    default_root = target / "perf-aot-generated"
+    work_root_candidate = args.work_root or default_root / "work"
+    try:
+        work_root = owned_work_root(work_root_candidate, target)
+    except ValueError as error:
+        fail(str(error))
+    report_path = (args.report or default_root / "report.json").resolve()
+    dreamvm = target / "release/dreamvm"
+    if not args.skip_cli_build:
+        print("perf-aot-generated: building release dreamvm-cli", file=sys.stderr)
+        run(["cargo", "build", "--release", "-p", "dreamvm-cli"])
+    if not os.access(dreamvm, os.X_OK):
+        fail(f"release CLI not found or not executable: {dreamvm}")
+
+    if not args.reuse_generated:
+        work_root = reset_owned_work_root(work_root, target)
+    work_root.mkdir(parents=True, exist_ok=True)
+    manifest, fixture = prepare_fixture(work_root)
+    eject = work_root / "generated"
+    executable = work_root / "generated-dreamvm"
+    build_evidence: dict[str, Any] = {
+        "cold_build_ms": None,
+        "warm_build_ms": None,
+        "timing_samples": 0,
+    }
+    if not args.reuse_generated:
+        print("perf-aot-generated: assembling generated release", file=sys.stderr)
+        build_evidence = {
+            "cold_build_ms": timed_build(
+                dreamvm,
+                manifest,
+                eject,
+                executable,
+                work_root / "cold-build.log",
+                locked=False,
+            ),
+            "warm_build_ms": timed_build(
+                dreamvm,
+                manifest,
+                eject,
+                executable,
+                work_root / "warm-build.log",
+                locked=True,
+            ),
+            "timing_samples": 1,
+        }
+    elif not os.access(executable, os.X_OK):
+        fail(f"--reuse-generated requires {executable}")
+
+    generated_env = detached_runtime_env()
+    generated_answer = checked_answer(
+        generated_run_command(executable, fixture, WORKLOAD_ARG),
+        env=generated_env,
+    )
+    otp_root = pathlib.Path(command_output(["mise", "where", "erlang"]))
+    erl = otp_root / "bin/erl"
+    if not os.access(erl, os.X_OK):
+        fail(f"pinned OTP erl not found: {erl}")
+    otp_answer = checked_answer(
+        otp_run_command(erl, fixture.parent, WORKLOAD_ARG)
+    )
+    if generated_answer != WORKLOAD_ANSWER or otp_answer != WORKLOAD_ANSWER:
+        fail(
+            "mutual-recursion correctness mismatch: "
+            f"generated={generated_answer!r}, otp={otp_answer!r}, "
+            f"expected={WORKLOAD_ANSWER!r}"
+        )
+    boot_answer = checked_answer(
+        generated_run_command(executable, fixture, BOOT_ARG),
+        env=generated_env,
+    )
+    if boot_answer != BOOT_ANSWER:
+        fail(f"generated boot baseline returned {boot_answer!r}")
+
+    print(
+        f"perf-aot-generated: measuring {args.repetitions} boot-to-ready starts",
+        file=sys.stderr,
+    )
+    socket_dir = work_root / "notify"
+    socket_dir.mkdir(exist_ok=True)
+    ready_rows = [
+        boot_to_ready(
+            executable,
+            socket_dir,
+            sample,
+            args.ready_timeout,
+            generated_env,
+        )
+        for sample in range(args.repetitions)
+    ]
+
+    print(
+        "perf-aot-generated: recording boot-subtracted instruction counts",
+        file=sys.stderr,
+    )
+    generated_boot = perf_instructions(
+        generated_run_command(executable, fixture, BOOT_ARG),
+        args.perf_repetitions,
+        work_root / "generated-boot-perf.csv",
+        env=generated_env,
+    )
+    generated_workload = perf_instructions(
+        generated_run_command(executable, fixture, WORKLOAD_ARG),
+        args.perf_repetitions,
+        work_root / "generated-workload-perf.csv",
+        env=generated_env,
+    )
+    otp_boot = perf_instructions(
+        [
+            erl,
+            "+S",
+            "1:1",
+            "+sbwt",
+            "none",
+            "-noshell",
+            "-eval",
+            "erlang:halt(0).",
+        ],
+        args.perf_repetitions,
+        work_root / "otp-boot-perf.csv",
+    )
+    otp_workload = perf_instructions(
+        otp_run_command(erl, fixture.parent, WORKLOAD_ARG),
+        args.perf_repetitions,
+        work_root / "otp-workload-perf.csv",
+    )
+    generated_net = generated_workload["count"] - generated_boot["count"]
+    otp_net = otp_workload["count"] - otp_boot["count"]
+    if generated_net <= 0 or otp_net <= 0:
+        fail("workload is too small for positive boot-subtracted instructions")
+
+    load_after = os.getloadavg()
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "subject": "private-generated-executable-aot",
+        "generated_at_utc": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+        ),
+        "source": git_metadata(),
+        "toolchain": {
+            "rustc": command_output(["rustc", "--version"]),
+            "cargo": command_output(["cargo", "--version"]),
+            "otp": command_output(
+                [
+                    erl,
+                    "-noshell",
+                    "-eval",
+                    'io:format("~s", [erlang:system_info(system_version)]), '
+                    "erlang:halt(0).",
+                ]
+            ),
+            "perf": command_output(["perf", "version"]),
+        },
+        "host": {
+            "hostname": platform.node(),
+            "platform": platform.platform(),
+            "cpu_model": cpu_model(),
+            "logical_cpus": os.cpu_count(),
+            "affinity_cpus": sorted(os.sched_getaffinity(0)),
+            "governors": governor_values(),
+            "load_average_before": list(load_before),
+            "load_average_after": list(load_after),
+        },
+        "fixture": {
+            "beam": str(FIXTURE.relative_to(ROOT)),
+            "beam_sha256": sha256_file(FIXTURE),
+            "application": "aot_probe-1.0.0",
+            "workload": f"{WORKLOAD_MFA} {WORKLOAD_ARG}",
+            "expected_answer": WORKLOAD_ANSWER,
+            "otp_answer": otp_answer,
+            "generated_answer": generated_answer,
+        },
+        "build": build_evidence,
+        "artifacts": artifact_inventory(eject, executable),
+        "boot_to_ready": {
+            "boundary": "process spawn to READY=1, followed by immediate SIGTERM",
+            "repetitions": args.repetitions,
+            "ready_ms": summarize([row["ready_ms"] for row in ready_rows]),
+            "minor_faults": summarize(
+                [row["minor_faults"] for row in ready_rows]
+            ),
+            "major_faults": summarize(
+                [row["major_faults"] for row in ready_rows]
+            ),
+            "rss_at_ready_kb": summarize(
+                [row["rss_at_ready_kb"] for row in ready_rows]
+            ),
+            "max_rss_at_ready_kb": summarize(
+                [row["max_rss_at_ready_kb"] for row in ready_rows]
+            ),
+        },
+        "instructions": {
+            "event": PERF_EVENT,
+            "repetitions": args.perf_repetitions,
+            "generated": {
+                "boot": generated_boot,
+                "workload": generated_workload,
+                "net": generated_net,
+                "boot_share_percent": 100
+                * generated_boot["count"]
+                / generated_workload["count"],
+            },
+            "otp": {
+                "scheduler_flags": "+S 1:1 +sbwt none",
+                "boot": otp_boot,
+                "workload": otp_workload,
+                "net": otp_net,
+                "boot_share_percent": 100
+                * otp_boot["count"]
+                / otp_workload["count"],
+            },
+            "generated_to_otp_net_ratio": generated_net / otp_net,
+        },
+        "limitations": [
+            "AOT remains an internal generated-build implementation detail.",
+            "Build and boot wall time require a quiet host for a performance claim.",
+            "The build rows contain one cold and one warm sample by design.",
+            "RSS and faults are sampled from Linux procfs at READY=1.",
+            "Instruction counts report physical work, not elapsed speed.",
+            "The generated workload uses the default DREAM scheduler policy; OTP is pinned to one scheduler.",
+        ],
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    print(f"perf-aot-generated: wrote {report_path}", file=sys.stderr)
+    print(
+        json.dumps(
+            {
+                "report": os.fspath(report_path),
+                "object_bytes": report["artifacts"]["object_bytes"],
+                "executable_bytes": report["artifacts"]["executable_bytes"],
+                "ready_ms_median": report["boot_to_ready"]["ready_ms"]["median"],
+                "generated_net_instructions": generated_net,
+                "otp_net_instructions": otp_net,
+                "generated_to_otp_net_ratio": report["instructions"][
+                    "generated_to_otp_net_ratio"
+                ],
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

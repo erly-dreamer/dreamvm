@@ -175,6 +175,12 @@ test: _guard-cargo-target
 perf-throughput: _guard-cargo-target
     bash scripts/perf-throughput.sh
 
+# Measure the internal generated-executable AOT boundary through the production
+# `dreamvm build --eject` path. This is maintainer evidence, not a public AOT
+# workflow. See docs/perf/aot-generated-measurement.md.
+perf-aot-generated: _guard-cargo-target
+    python3 scripts/perf-aot-generated.py
+
 # Provision the acceptance app's pinned language tools and source-backed build
 # tree. Release Tokenboard scenarios compile and embed the same locked project
 # through `dreamvm build`; VM-focused tests and `acceptance-test-dev` use this

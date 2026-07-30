@@ -27,7 +27,9 @@ The maintained entry points are:
 - `scripts/perf-app-latency.sh` and
   `scripts/perf-phoenix-liveview-load.sh` for application workloads;
 - `scripts/perf-spawn-rss.sh` for process memory;
-- `scripts/perf-cold-start.sh` for startup; and
+- `scripts/perf-cold-start.sh` for startup;
+- `scripts/perf-aot-generated.py` for the private generated-executable AOT
+  boundary; and
 - `scripts/perf-dist-throughput.sh` for distribution round trips.
 
 `just native-boundary-bench` measures codec and resident native-service calls
@@ -55,9 +57,12 @@ The subsequent
 [production-default spot](runs/production-default-cold-start-spot-2026-07-22.md)
 confirms the ordinary selector-free Stored archive and detached-image
 configuration without repeating the completed A/B.
-The [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
-records a bounded future use of deterministic AOT artifacts for offline
-inspection; AOT itself remains paused and unavailable.
+The [generated AOT measurement](aot-generated-measurement.md) runbook records
+the private generated-executable build, size, startup, resource, and counter
+boundary. The
+[AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
+retains the earlier offline-inspection method. AOT remains internal and
+unavailable as a supported user workflow.
 The
 [Rustler performance-isolation audit](experiments/rustler-performance-isolation.md)
 maps compatibility-only work to its normal, dirty, resource, load, and ETF
@@ -110,6 +115,8 @@ The durable implementation queue belongs in
   counter setup.
 - [native-cost-calibration.md](native-cost-calibration.md): checked advisory
   instruction evidence for eligible linked native functions.
+- [aot-generated-measurement.md](aot-generated-measurement.md): private
+  generated-executable AOT build, size, startup, resource, and counter method.
 - [experiments/aot-jit-codegen-comparison.md](experiments/aot-jit-codegen-comparison.md):
   provenance and stop conditions for a future offline AOT/live-JIT codegen
   comparison.
