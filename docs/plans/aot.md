@@ -318,13 +318,16 @@ product-decision gate is complete.
   generated `rec_mutual:mf/1 40` comparison exposed retained full-unwind work:
   `39,243,881,539` boot-subtracted instructions versus `15,716,764,204` for the
   matched fallback control (`2.496944x`). After retained typed resume, the same
-  seven-run boundary records `14,690,486,963` versus `15,726,835,230`
-  (`0.934103x`), with workload relative standard deviations of `0.00%` and
-  `0.08%`. The reproducible generated-release harness now pairs that retained
-  row with a sustained float-register loop whose catalog rejection and zero
-  native attempts certify typed-bytecode execution. This closes the
-  retained-resume symptom and adds the representative fallback control, but
-  not the broader measurement gate.
+  clean generated-release matrix records `14,588,142,006` versus
+  `15,699,642,508` (`0.929202x`), with workload relative standard deviations
+  of `0.00%` and `0.06%`. Its certified typed-bytecode float control records
+  `19,349,535,777` versus `19,348,384,359` (`1.000060x`), with `0.00%`
+  variability for both rows. This closes stable representative-workload
+  instruction attribution and records exact object and executable sizes. Host
+  load rose from 5.31 to 15.15 during concurrent gates, so the captured build,
+  boot-to-ready, fault, and RSS rows remain diagnostic. Rerun those wall and
+  procfs boundaries on a quiet host before closing the broader measurement
+  gate or making a comparative claim.
 - [ ] Decide whether the evidence justifies a supported public AOT workflow;
   until then keep all user-facing capability claims absent.
 
