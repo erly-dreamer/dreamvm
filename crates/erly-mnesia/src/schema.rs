@@ -19,7 +19,8 @@ use crate::error::MnesiaError;
 /// when a create-list field or storage declaration is malformed.
 pub fn parse_schema(bytes: &[u8]) -> Result<Schema, MnesiaError> {
     let dets = erly_dets::parse(bytes).map_err(|source| MnesiaError::Schema { source })?;
-    let mut tables: Vec<Cstruct> = Vec::new();
+    let capacity = (dets.header().no_objects as usize).min(bytes.len());
+    let mut tables: Vec<Cstruct> = Vec::with_capacity(capacity);
     for obj in dets.objects() {
         let obj = obj.map_err(|source| MnesiaError::Schema { source })?;
         let cstruct = decode_schema_row(&obj.object)?;

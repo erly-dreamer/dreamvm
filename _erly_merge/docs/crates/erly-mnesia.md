@@ -909,7 +909,9 @@ total over input shape, never panic.
   - `MnesiaDirectory::read_table`: O(file size) for the table
     being read; no whole-directory scan. DCL parsing moves keys,
     values, and operation atoms from each decoded entry into the
-    typed operation without cloning their term trees.
+    typed operation without cloning their term trees. Schema and
+    disc-only readers reserve output storage from the DETS object
+    count, capped by the input length for malformed headers.
   - `TableView::current_state` builds one key-to-live-slots index
     over the DCD snapshot and maintains it while replaying the DCL.
     Set / ordered-set writes and counter updates use a keyed

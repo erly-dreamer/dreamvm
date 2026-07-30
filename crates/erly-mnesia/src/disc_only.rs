@@ -27,7 +27,8 @@ pub(crate) fn parse_disc_only_for(
         table: table.clone(),
         source,
     })?;
-    let mut objects = Vec::new();
+    let capacity = (dets.header().no_objects as usize).min(bytes.len());
+    let mut objects = Vec::with_capacity(capacity);
     for obj in dets.objects() {
         let obj = obj.map_err(|source| MnesiaError::DiscOnly {
             table: table.clone(),
