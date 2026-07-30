@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use dreamvm_code_server::LoadedFilename;
 use dreamvm_process::TrapFuture;
-use dreamvm_term::Pid;
+use dreamvm_term::{OffHeapTerm, Pid};
 use erly_symbols::Atom;
 
 /// Private result tag for an off-thread release-registry check.
@@ -57,7 +57,7 @@ pub enum CodeServiceOperation {
     LoadBinary {
         module: Atom,
         filename: LoadedFilename,
-        bytes: Vec<u8>,
+        binary: OffHeapTerm,
     },
     AtomicLoad(Vec<AtomicLoadInput>),
     FinishLoading(Vec<AtomicLoadInput>),

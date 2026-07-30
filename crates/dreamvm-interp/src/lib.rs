@@ -6357,11 +6357,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // Binary arg: must be a Repr::Binary carrying the .beam bytes.
             // OTP: `is_binary(Bin)` guard -> `function_clause` for a non-binary.
             let beam_bytes = match args[2].view() {
-                ReprView::Binary(b) => b.to_vec(),
+                ReprView::Binary(b) => b,
                 _ => return Some(Err(Exception::function_clause_no_interner())),
             };
             // Parse the .beam bytes.
-            let repr = match dreamvm_loader::parse_beam(&beam_bytes) {
+            let repr = match dreamvm_loader::parse_beam(beam_bytes) {
                 Ok(r) => r,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
@@ -8244,6 +8244,12 @@ fn prepared_code_handles(term: &Term) -> Option<Vec<dreamvm_term::Ref>> {
             _ => return None,
         }
     }
+}
+
+/// Detach a binary shell while retaining its immutable byte backing.
+fn detach_code_service_binary(term: &Term) -> Option<OffHeapTerm> {
+    term.as_binary()?;
+    Some(OffHeapTerm::detach(term))
 }
 
 /// Iterate the elements of a proper list term (stops at the first non-cons).
@@ -17122,10 +17128,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("load_binary", 3) => Some(CodeServiceOperation::LoadBinary {
                 module: module(&args[0])?,
                 filename: filename(&args[1])?,
-                bytes: match args[2].view() {
-                    ReprView::Binary(bytes) => bytes.to_vec(),
-                    _ => return None,
-                },
+                binary: detach_code_service_binary(&args[2])?,
             }),
             ("atomic_load", 1) => {
                 let mut binaries = Vec::new();
@@ -32604,6 +32607,21 @@ mod tests {
             Some("dream")
         );
         assert!(term_to_string(&Term::binary(vec![0xff])).is_none());
+    }
+
+    #[test]
+    fn code_service_binary_retains_shared_bytes() {
+        let binary = Term::binary(vec![0x46; 4096]);
+        let original = binary.as_binary().expect("binary");
+        let original_pointer = original.as_ptr();
+
+        let detached = detach_code_service_binary(&binary).expect("binary detaches");
+        let shared = detached.as_binary().expect("detached binary");
+        assert_eq!(shared.as_ptr(), original_pointer);
+        assert_eq!(shared, original);
+
+        drop(binary);
+        assert_eq!(detached.as_binary(), Some(shared));
     }
 
     // -----------------------------------------------------------------------

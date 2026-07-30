@@ -375,11 +375,11 @@ fn module_exception(tag: &'static str, modules: impl IntoIterator<Item = Atom>) 
 fn prepare_candidate(
     module: Atom,
     source: LoadedFilename,
-    bytes: Vec<u8>,
+    bytes: &[u8],
     atom_table: &dreamvm_atom_table::AtomTable,
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<PreparedCandidate, &'static str> {
-    let repr = dreamvm_loader::parse_beam(&bytes).map_err(|_| "badfile")?;
+    let repr = dreamvm_loader::parse_beam(bytes).map_err(|_| "badfile")?;
     if repr.name != module {
         return Err("badfile");
     }
@@ -788,7 +788,7 @@ fn prepare_operation(
                     prepare_candidate(
                         module,
                         LoadedFilename::Path(path),
-                        bytes,
+                        &bytes,
                         &atom_table,
                         &bif_table,
                     )
@@ -808,9 +808,12 @@ fn prepare_operation(
         CodeServiceOperation::LoadBinary {
             module,
             filename,
-            bytes,
+            binary,
         } => {
             reductions = reductions.saturating_add(1);
+            let bytes = binary
+                .as_binary()
+                .expect("validated code-service binary changed representation");
             match prepare_candidate(module, filename, bytes, &atom_table, &bif_table) {
                 Ok(candidate) => Ok(PreparedCodeOperation::Single {
                     kind: SingleLoadKind::Load,
@@ -917,7 +920,7 @@ fn prepare_atomic_inputs(
                 bytes,
             } => {
                 let prepared =
-                    prepare_candidate(module.clone(), filename, bytes, atom_table, bif_table);
+                    prepare_candidate(module.clone(), filename, &bytes, atom_table, bif_table);
                 (module, prepared)
             }
         };
