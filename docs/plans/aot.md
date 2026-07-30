@@ -109,7 +109,9 @@ product-decision gate is complete.
 > descent. Persistent recursive or fused deoptimization retires the complete
 > retained publication group until epoch reset. Focused and generated-release
 > old-generation coverage rejects retained text and executes the exact bytecode.
-> Broader semantic modes are the next runtime boundaries.
+> A generated release also enters a recursive retained group before a deep
+> arithmetic guard miss, then preserves the pinned `error:badarith` class and
+> reason through typed replay. Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -196,7 +198,11 @@ product-decision gate is complete.
   links the committed first `delete_reload_target` generation, replaces it with
   the committed second generation after spawning an old process, observes no
   retained-text attempt or completion, and preserves both pinned C BEAM results.
-  Broader semantic-mode coverage remains open.
+  A generated release enters the retained `rec_mutual:rev/2` fused group,
+  descends through native mutual calls, and reaches a non-numeric arithmetic
+  guard miss. It observes no native completion and preserves the pinned C BEAM
+  `error:badarith` class and reason through whole-group bytecode replay. Broader
+  semantic-mode coverage remains open.
 
 ### A4 — certification and product decision
 
@@ -241,6 +247,9 @@ retained entry and for a recursive group after native mutual-call descent.
 Persistent recursive or fused deoptimization retires the complete retained
 publication group until epoch reset. Focused and generated-release
 old-generation coverage rejects retained text and runs through exact bytecode.
+Generated-release recursive error replay enters retained text, exits on a deep
+arithmetic guard miss, and preserves the pinned C BEAM exception class and
+reason through bytecode.
 Unsupported roles and nonrecursive multi-definition roots stay on typed bytecode
 fallback, with a real local-call artifact certifying the latter policy.
 
@@ -325,10 +334,12 @@ Generated-release certification covers ordinary and recursive native execution
 and traced ordinary and recursive bytecode fallback. Ordinary and recursive
 specialization-miss replay are also certified, with the recursive case
 descending through native mutual calls. Nonrecursive multi-definition roots are
-certified typed fallback. Focused deopt-backstop coverage retires complete
-recursive and fused publication groups until epoch reset. Focused and
-generated-release old-generation coverage rejects retained text before exact
-bytecode execution. Broader runtime-semantic certification remains open.
+certified typed fallback. Generated-release recursive error replay preserves
+`error:badarith` after a deep native guard miss. Focused deopt-backstop coverage
+retires complete recursive and fused publication groups until epoch reset.
+Focused and generated-release old-generation coverage rejects retained text
+before exact bytecode execution. Broader runtime-semantic certification remains
+open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

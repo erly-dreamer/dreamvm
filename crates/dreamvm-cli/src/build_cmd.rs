@@ -4713,7 +4713,32 @@ mod tests {
     enum StaticExecutionExpectation {
         Native,
         Deoptimized,
+        DeoptimizedException,
         TypedFallback,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StaticExecutionArgument {
+        Integer(i64),
+        Atom(&'static str),
+    }
+
+    impl StaticExecutionArgument {
+        fn otp_source(self) -> String {
+            match self {
+                Self::Integer(value) => value.to_string(),
+                Self::Atom(name) => name.to_owned(),
+            }
+        }
+
+        fn generated_source(self) -> String {
+            match self {
+                Self::Integer(value) => format!("dreamvm::Term::from({value}i64)"),
+                Self::Atom(name) => {
+                    format!("dreamvm::Term::atom({name:?}.parse().unwrap())")
+                }
+            }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -4721,7 +4746,7 @@ mod tests {
         fixture: &'static str,
         retained_function: &'static str,
         run_function: &'static str,
-        args: [i64; 2],
+        args: [StaticExecutionArgument; 2],
         entry_role: dreamvm_native_code::NativeFunctionRole,
         local_context_role: Option<dreamvm_native_code::NativeFunctionRole>,
         exact_source_fallback: bool,
@@ -4734,15 +4759,31 @@ mod tests {
         let erl = otp
             .executable("erl")
             .expect("the pinned OTP installation supplies erl");
-        let eval = format!(
-            "{{ok, Bytes}} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
-             {{module, {module}}} = code:load_binary({module}, \"fixture\", Bytes), \
-             io:format(\"~p~n\", [{module}:{function}({arg0}, {arg1})]), halt().",
+        let call = format!(
+            "{module}:{function}({arg0}, {arg1})",
             module = case.fixture,
             function = case.run_function,
-            arg0 = case.args[0],
-            arg1 = case.args[1],
+            arg0 = case.args[0].otp_source(),
+            arg1 = case.args[1].otp_source(),
         );
+        let eval = match case.execution {
+            StaticExecutionExpectation::DeoptimizedException => format!(
+                "{{ok, Bytes}} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
+                 {{module, {module}}} = code:load_binary({module}, \"fixture\", Bytes), \
+                 try {call} of \
+                     Value -> io:format(\"return|~p~n\", [Value]) \
+                 catch \
+                     Class:Reason -> io:format(\"~p|~p~n\", [Class, Reason]) \
+                 end, halt().",
+                module = case.fixture,
+            ),
+            _ => format!(
+                "{{ok, Bytes}} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
+                 {{module, {module}}} = code:load_binary({module}, \"fixture\", Bytes), \
+                 io:format(\"~p~n\", [{call}]), halt().",
+                module = case.fixture,
+            ),
+        };
         let output = std::process::Command::new(erl)
             .args(["-noshell", "-eval", &eval])
             .env("DREAM_AOT_FIXTURE", fixture)
@@ -4961,8 +5002,8 @@ mod tests {
              \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
              \x20   let fallback = vm.run_scheduled(\n\
              \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
-             \x20           dreamvm::Term::from(__ARG0__i64),\n\
-             \x20           dreamvm::Term::from(__ARG1__i64),\n\
+             \x20           __ARG0__,\n\
+             \x20           __ARG1__,\n\
              \x20       ],\n\
              \x20   ).unwrap();\n\
              \x20   assert_eq!(fallback.to_string(), \"42\");\n\
@@ -4992,12 +5033,65 @@ mod tests {
                  \x20   assert_eq!(after, before,\n\
                  \x20       \"guard-missed retained entry completed natively\");\n"
             }
+            StaticExecutionExpectation::DeoptimizedException => "",
             StaticExecutionExpectation::TypedFallback => {
                 "\x20   assert_eq!(attempts_after, attempts_before,\n\
                  \x20       \"traced bytecode entered retained text\");\n\
                  \x20   assert_eq!(after, before,\n\
                  \x20       \"traced bytecode completed retained text\");\n"
             }
+        };
+        let execution_source = match case.execution {
+            StaticExecutionExpectation::DeoptimizedException => "\x20   let attempts_before =\n\
+                 \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+                 \x20   let before =\n\
+                 \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+                 \x20   let error = vm.run_scheduled(\n\
+                 \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
+                 \x20           __ARG0__,\n\
+                 \x20           __ARG1__,\n\
+                 \x20       ],\n\
+                 \x20   ).expect_err(\"guard replay must preserve the exception\");\n\
+                 \x20   let attempts_after =\n\
+                 \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+                 \x20   let after =\n\
+                 \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+                 \x20   assert!(attempts_after > attempts_before,\n\
+                 \x20       \"retained entry was not invoked before the guard miss\");\n\
+                 \x20   assert_eq!(after, before,\n\
+                 \x20       \"raising retained entry completed natively\");\n\
+                 \x20   let exception = match error {\n\
+                 \x20       dreamvm::VmError::CallError(\n\
+                 \x20           dreamvm_interp::InterpError::Exception(exception),\n\
+                 \x20       ) => exception,\n\
+                 \x20       other => panic!(\"expected a BEAM exception, got {other:?}\"),\n\
+                 \x20   };\n\
+                 \x20   assert_eq!(exception.class, dreamvm::Class::Error);\n\
+                 \x20   assert_eq!(exception.value.to_string(), \"badarith\");\n\
+                 \x20   println!(\"{}|{}\", exception.class.as_str(), exception.value);\n"
+                .to_owned(),
+            _ => "\x20   let attempts_before =\n\
+                 \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+                 \x20   let before =\n\
+                 \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+                 \x20   let current = vm.run_scheduled(\n\
+                 \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
+                 \x20           __ARG0__,\n\
+                 \x20           __ARG1__,\n\
+                 \x20       ],\n\
+                 \x20   ).unwrap();\n\
+                 \x20   let rendered = current.to_string();\n\
+                 \x20   assert_eq!(rendered, \"42\");\n\
+                 \x20   let attempts_after =\n\
+                 \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+                 \x20   let after =\n\
+                 \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+                 __EXECUTION_ASSERTIONS__\
+                 __EXACT_SOURCE_FALLBACK__\
+                 \x20   let current = rendered;\n\
+                 \x20   println!(\"{current}\");\n"
+                .replace("__EXECUTION_ASSERTIONS__", execution_assertions)
+                .replace("__EXACT_SOURCE_FALLBACK__", exact_source_fallback_source),
         };
         let probe_source = "mod aot {\n\
              \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
@@ -5023,36 +5117,13 @@ mod tests {
              \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
              \x20       \"/.dreamvm/aot-test/current.beam\",\n\
              \x20   ))).unwrap();\n\
-             \x20   let attempts_before =\n\
-             \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
-             \x20   let before =\n\
-             \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
-             \x20   let current = vm.run_scheduled(\n\
-             \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
-             \x20           dreamvm::Term::from(__ARG0__i64),\n\
-             \x20           dreamvm::Term::from(__ARG1__i64),\n\
-             \x20       ],\n\
-             \x20   ).unwrap();\n\
-             \x20   let rendered = current.to_string();\n\
-             \x20   assert_eq!(rendered, \"42\");\n\
-             \x20   let attempts_after =\n\
-             \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
-             \x20   let after =\n\
-             \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
-             __EXECUTION_ASSERTIONS__\
-             __EXACT_SOURCE_FALLBACK__\
-             \x20   let current = rendered;\n\
-             \x20   println!(\"{current}\");\n\
+             __CASE_EXECUTION__\
              }\n"
-            .replace(
-                "__EXACT_SOURCE_FALLBACK__",
-                exact_source_fallback_source,
-            )
-            .replace("__EXECUTION_ASSERTIONS__", execution_assertions)
+            .replace("__CASE_EXECUTION__", &execution_source)
             .replace("__MODULE__", case.fixture)
             .replace("__FUNCTION__", case.run_function)
-            .replace("__ARG0__", &case.args[0].to_string())
-            .replace("__ARG1__", &case.args[1].to_string());
+            .replace("__ARG0__", &case.args[0].generated_source())
+            .replace("__ARG1__", &case.args[1].generated_source());
         std::fs::write(generated.join("src/main.rs"), probe_source).unwrap();
         let lock = std::process::Command::new("cargo")
             .args(["generate-lockfile", "--offline"])
@@ -5140,7 +5211,10 @@ mod tests {
             fixture: "trace_events",
             retained_function: "add",
             run_function: "call_add",
-            args: [20, 2],
+            args: [
+                StaticExecutionArgument::Integer(20),
+                StaticExecutionArgument::Integer(2),
+            ],
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: true,
@@ -5154,7 +5228,10 @@ mod tests {
             fixture: "rec_mutual",
             retained_function: "hev",
             run_function: "hev",
-            args: [12, 42],
+            args: [
+                StaticExecutionArgument::Integer(12),
+                StaticExecutionArgument::Integer(42),
+            ],
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
@@ -5384,7 +5461,10 @@ mod tests {
             fixture: "trace_events",
             retained_function: "add",
             run_function: "traced_call_add",
-            args: [20, 2],
+            args: [
+                StaticExecutionArgument::Integer(20),
+                StaticExecutionArgument::Integer(2),
+            ],
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5398,7 +5478,10 @@ mod tests {
             fixture: "trace_events",
             retained_function: "add",
             run_function: "deopt_call_add",
-            args: [20, 22],
+            args: [
+                StaticExecutionArgument::Integer(20),
+                StaticExecutionArgument::Integer(22),
+            ],
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
@@ -5412,11 +5495,31 @@ mod tests {
             fixture: "rec_mutual",
             retained_function: "deopt_ev",
             run_function: "deopt_call_ev",
-            args: [12, 42],
+            args: [
+                StaticExecutionArgument::Integer(12),
+                StaticExecutionArgument::Integer(42),
+            ],
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
             execution: StaticExecutionExpectation::Deoptimized,
+        });
+    }
+
+    #[test]
+    fn generated_recursive_static_catalog_replays_deoptimized_exception() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "rec_mutual",
+            retained_function: "rev",
+            run_function: "rev",
+            args: [
+                StaticExecutionArgument::Integer(12),
+                StaticExecutionArgument::Atom("not_a_number"),
+            ],
+            entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
+            local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::DeoptimizedException,
         });
     }
 
@@ -5426,7 +5529,10 @@ mod tests {
             fixture: "rec_mutual",
             retained_function: "hev",
             run_function: "traced_hev",
-            args: [20, 42],
+            args: [
+                StaticExecutionArgument::Integer(20),
+                StaticExecutionArgument::Integer(42),
+            ],
             entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
             local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
