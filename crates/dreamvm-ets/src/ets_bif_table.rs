@@ -1905,16 +1905,18 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
 /// Callers must check `module == "ets"` before calling `lookup`. The dispatch
 /// index is an opaque `usize`; pass it directly to `dispatch`.
 pub struct EtsBifTable {
-    by_fa: HashMap<(String, u32), usize>,
+    by_arity: HashMap<u32, HashMap<&'static str, usize>>,
 }
 
 impl EtsBifTable {
     /// Build from [`ETS_BIF_REGISTRY`].
     pub fn new() -> Self {
-        let mut by_fa = HashMap::with_capacity(ETS_BIF_REGISTRY.len());
+        let mut by_arity: HashMap<u32, HashMap<&'static str, usize>> = HashMap::new();
         for (idx, entry) in ETS_BIF_REGISTRY.iter().enumerate() {
-            let key = (entry.function.to_string(), entry.arity);
-            let existing = by_fa.insert(key, idx);
+            let existing = by_arity
+                .entry(entry.arity)
+                .or_default()
+                .insert(entry.function, idx);
             debug_assert!(
                 existing.is_none(),
                 "duplicate ETS BIF: ets:{}/{} at index {idx}",
@@ -1922,7 +1924,7 @@ impl EtsBifTable {
                 entry.arity,
             );
         }
-        Self { by_fa }
+        Self { by_arity }
     }
 
     /// Look up an ETS BIF by function name and arity.
@@ -1930,7 +1932,10 @@ impl EtsBifTable {
     /// Returns `Some(idx)` if registered, `None` otherwise. Callers must
     /// confirm `module == "ets"` before calling this.
     pub fn lookup(&self, function: &str, arity: u32) -> Option<usize> {
-        self.by_fa.get(&(function.to_string(), arity)).copied()
+        self.by_arity
+            .get(&arity)
+            .and_then(|by_function| by_function.get(function))
+            .copied()
     }
 
     /// Dispatch an ETS BIF call.
@@ -2054,16 +2059,18 @@ pub static ETS_HO_BIF_REGISTRY: &[EtsHoBifEntry] = &[
 /// Callers must check `module == "ets"` before calling `lookup`. The dispatch
 /// index is an opaque `usize`; pass it directly to `dispatch`.
 pub struct EtsHoBifTable {
-    by_fa: HashMap<(String, u32), usize>,
+    by_arity: HashMap<u32, HashMap<&'static str, usize>>,
 }
 
 impl EtsHoBifTable {
     /// Build from [`ETS_HO_BIF_REGISTRY`].
     pub fn new() -> Self {
-        let mut by_fa = HashMap::with_capacity(ETS_HO_BIF_REGISTRY.len());
+        let mut by_arity: HashMap<u32, HashMap<&'static str, usize>> = HashMap::new();
         for (idx, entry) in ETS_HO_BIF_REGISTRY.iter().enumerate() {
-            let key = (entry.function.to_string(), entry.arity);
-            let existing = by_fa.insert(key, idx);
+            let existing = by_arity
+                .entry(entry.arity)
+                .or_default()
+                .insert(entry.function, idx);
             debug_assert!(
                 existing.is_none(),
                 "duplicate ETS HO-BIF: ets:{}/{} at index {idx}",
@@ -2071,7 +2078,7 @@ impl EtsHoBifTable {
                 entry.arity,
             );
         }
-        Self { by_fa }
+        Self { by_arity }
     }
 
     /// Look up an ETS HO-BIF by function name and arity.
@@ -2079,7 +2086,10 @@ impl EtsHoBifTable {
     /// Returns `Some(idx)` if registered, `None` otherwise. Callers must
     /// confirm `module == "ets"` before calling this.
     pub fn lookup(&self, function: &str, arity: u32) -> Option<usize> {
-        self.by_fa.get(&(function.to_string(), arity)).copied()
+        self.by_arity
+            .get(&arity)
+            .and_then(|by_function| by_function.get(function))
+            .copied()
     }
 
     /// The [`FoldKind`] for a resolved registry index.
@@ -2336,6 +2346,36 @@ mod tests {
                 entry.arity,
             );
         }
+    }
+
+    #[test]
+    fn lookup_borrows_runtime_function_names_from_static_keys() {
+        let table = EtsBifTable::new();
+        let runtime_name = String::from("lookup");
+        let index = table.lookup(runtime_name.as_str(), 2).unwrap();
+
+        assert_eq!(ETS_BIF_REGISTRY[index].function, runtime_name);
+        assert!(
+            table.by_arity[&2]
+                .keys()
+                .any(|function| std::ptr::eq(*function, ETS_BIF_REGISTRY[index].function)),
+            "the dispatch index must retain the registry's static name",
+        );
+    }
+
+    #[test]
+    fn higher_order_lookup_borrows_runtime_function_names_from_static_keys() {
+        let table = EtsHoBifTable::new();
+        let runtime_name = String::from("foldl");
+        let index = table.lookup(runtime_name.as_str(), 3).unwrap();
+
+        assert_eq!(ETS_HO_BIF_REGISTRY[index].function, runtime_name);
+        assert!(
+            table.by_arity[&3]
+                .keys()
+                .any(|function| std::ptr::eq(*function, ETS_HO_BIF_REGISTRY[index].function)),
+            "the dispatch index must retain the registry's static name",
+        );
     }
 
     // -----------------------------------------------------------------------

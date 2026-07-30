@@ -28,6 +28,10 @@ The exact BEAM-facing function inventory lives in `ETS_BIF_REGISTRY` and
 tests, rather than a hand-maintained list in this document, are the authority
 for which OTP functions are present.
 
+Both dispatch tables index their static function names by arity. Runtime
+resolution probes those static names through a borrowed `&str`; it does not
+allocate an owned function name for each interpreter dispatch.
+
 ## Runtime ownership
 
 Each VM owns one `EtsRegistry`. The scheduler environment shares that registry
