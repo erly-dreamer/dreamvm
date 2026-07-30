@@ -4439,6 +4439,18 @@ mod tests {
         }
     }
 
+    fn with_ignored_beam_chunk(source: &[u8], id: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        assert_eq!(&source[..4], b"FOR1");
+        let mut out = source.to_vec();
+        out.extend_from_slice(&id);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out.extend(std::iter::repeat_n(0, (4 - payload.len() % 4) % 4));
+        let form_size = u32::try_from(out.len() - 8).expect("test BEAM fits IFF length");
+        out[4..8].copy_from_slice(&form_size.to_be_bytes());
+        out
+    }
+
     fn static_artifact_files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         fn collect(
             root: &Path,
@@ -4754,6 +4766,21 @@ mod tests {
         std::fs::create_dir_all(&fixture_dir).unwrap();
         let current_fixture = dreamvm_test_fixtures::fixture_path("trace_events");
         std::fs::copy(&current_fixture, fixture_dir.join("current.beam")).unwrap();
+        let variant_fixture = with_ignored_beam_chunk(
+            dreamvm_test_fixtures::fixture_bytes("trace_events"),
+            *b"DvID",
+            b"generated-release-fallback",
+        );
+        let current_repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
+                .unwrap();
+        let variant_repr = dreamvm_loader::parse_beam(&variant_fixture).unwrap();
+        assert_eq!(current_repr.md5, variant_repr.md5);
+        assert_ne!(
+            current_repr.source_identity, variant_repr.source_identity,
+            "ignored BEAM chunk must change exact raw source identity"
+        );
+        std::fs::write(fixture_dir.join("variant.beam"), variant_fixture).unwrap();
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
             .unwrap();
         let atoms = dreamvm_atom_table::AtomTable::default();
@@ -4869,8 +4896,33 @@ mod tests {
              \x20       \"retained entry was not invoked\");\n\
              \x20   assert!(after > before,\n\
              \x20       \"retained entry invoked but deoptimized\");\n\
-             \x20   let current = rendered;\n\
-             \x20   println!(\"{current}\");\n\
+             \x20   vm.load_bytes(include_bytes!(concat!(\n\
+             \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
+             \x20       \"/.dreamvm/aot-test/variant.beam\",\n\
+             \x20   ))).unwrap();\n\
+             \x20   let fallback_attempts_before =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+             \x20   let fallback_completions_before =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+             \x20   let fallback = vm.run_scheduled(\n\
+             \x20       \"trace_events\", \"call_add\", &[\n\
+             \x20           dreamvm::Term::from(20i64),\n\
+             \x20           dreamvm::Term::from(2i64),\n\
+             \x20       ],\n\
+             \x20   ).unwrap();\n\
+             \x20   let fallback = fallback.to_string();\n\
+             \x20   assert_eq!(fallback, \"42\");\n\
+             \x20   assert_eq!(\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_attempts(),\n\
+             \x20       fallback_attempts_before,\n\
+             \x20       \"different raw BEAM generation entered retained text\",\n\
+             \x20   );\n\
+             \x20   assert_eq!(\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_completions(),\n\
+             \x20       fallback_completions_before,\n\
+             \x20       \"different raw BEAM generation completed retained text\",\n\
+             \x20   );\n\
+             \x20   println!(\"{fallback}\");\n\
              }\n",
         )
         .unwrap();
