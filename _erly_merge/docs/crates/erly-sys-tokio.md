@@ -25,7 +25,7 @@ term decoding. Its methods cover the same BIF surfaces present in
 Introspection queries:
 - `get_status(name)`: pid, callback module, sys-state, parent, and opaque
   `pdict` / `debug` / `misc` payloads as a [`SysStatus`].
-- `get_status_many(names)`: sequential batched dispatch over `get_status`;
+- `get_status_many(names)`: sequential batched dispatch over owned names;
   per-entry errors isolated in the returned `Vec`.
 - `get_state(name)`: the callback module's state as an opaque `Term`.
 - `log(name, flag)`: debug-log control and event retrieval.
@@ -108,7 +108,8 @@ via `AsyncClient::run_rpc`, and decodes the reply via the codec's decoder.
 Return types mirror the blocking sibling:
 
 - `get_status(&self, name: Term) -> Result<SysStatus, SysTokioClientError>`
-- `get_status_many(&self, names: &[Term]) -> Vec<Result<SysStatus, SysTokioClientError>>`
+- `get_status_many(&self, names: impl IntoIterator<Item = Term>) ->
+  Vec<Result<SysStatus, SysTokioClientError>>`
 - `get_state(&self, name: Term) -> Result<Term, SysTokioClientError>`
 - `log(&self, name: Term, flag: LogFlag) -> Result<LogReply, SysTokioClientError>`
 - `statistics(&self, name: Term, flag: StatisticsFlag) -> Result<StatisticsReply, SysTokioClientError>`

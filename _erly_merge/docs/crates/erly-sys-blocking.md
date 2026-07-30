@@ -37,9 +37,10 @@ layer 4); this crate owns the connection-driving wrapper:
   Every process operation also has a `_with_timeout` companion
   that sets OTP's peer-side system-message deadline independently
   of this client's distribution round-trip timeout.
-- `get_status_many(&mut self, names: &[Term]) -> Vec<Result<SysStatus, SysClientError>>` --
-  sequential batched dispatch over `get_status`; per-entry errors
-  are isolated in the returned `Vec` rather than aborting the batch.
+- `get_status_many(&mut self, names: impl IntoIterator<Item = Term>) ->
+  Vec<Result<SysStatus, SysClientError>>` -- sequential batched dispatch
+  over owned names; per-entry errors are isolated in the returned `Vec`
+  rather than aborting the batch.
 - `SysClientError` -- the blocking error type, with eleven variants
   covering both codec-side failures (re-surfaced via
   `From<SysError>`: `BadRpc`, `UnexpectedReply`, `DecodeStatus`,
@@ -113,8 +114,8 @@ What this crate adds on top of the codec:
   `statistics`, `suspend`, `resume`, `terminate`, `no_debug`,
   `change_code`, `remove`) that drive each round trip through an
   `Adapter`.
-- `get_status_many` -- sequential-dispatch batch wrapper over
-  `get_status`; per-entry error isolation via `Vec<Result<...>>`.
+- `get_status_many` -- sequential-dispatch batch wrapper over owned
+  names; per-entry error isolation via `Vec<Result<...>>`.
 - The five blocking-only `SysClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 - `From<SysError>` so codec errors flatten naturally into the

@@ -562,12 +562,12 @@ fn get_status_many_isolates_per_entry_errors() {
     let good2 = status_reply("other_server");
 
     let mut live = build_live(vec![good, bad, good2]);
-    let names = vec![
+    let names = [
         atom_term("my_server"),
         atom_term("dead_proc"),
         atom_term("other_server"),
     ];
-    let results = live.get_status_many(&names);
+    let results = live.get_status_many(names);
 
     assert_eq!(results.len(), 3, "must return one slot per input name");
     assert!(
@@ -585,4 +585,29 @@ fn get_status_many_isolates_per_entry_errors() {
         "third entry should succeed, got {:?}",
         results[2]
     );
+}
+
+/// Empty owned iterators return immediately without attempting an RPC.
+#[test]
+fn get_status_many_accepts_empty_owned_iterator() {
+    let mut live = build_live(Vec::new());
+
+    let results = live.get_status_many(std::iter::empty());
+
+    assert!(results.is_empty());
+}
+
+/// Iterator adapters can produce names lazily while preserving input order.
+#[test]
+fn get_status_many_accepts_owned_iterator_adapter() {
+    let mut live = build_live(vec![status_reply("first"), status_reply("second")]);
+    let names = ["first", "second"].into_iter().map(atom_term);
+
+    let results = live.get_status_many(names);
+
+    let modules: Vec<_> = results
+        .into_iter()
+        .map(|result| result.expect("status").module.as_str().to_owned())
+        .collect();
+    assert_eq!(modules, ["first", "second"]);
 }

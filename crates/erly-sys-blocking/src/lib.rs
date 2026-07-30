@@ -65,7 +65,7 @@
 //! - `no_debug` - cancels all debugging for the target process.
 //! - `change_code` - hot-code-swap via `Module:system_code_change/4`.
 //! - `remove` - removes a previously-installed debug function by `FuncId`.
-//! - `get_status_many` - batched `get_status` over a slice of names.
+//! - `get_status_many` - batched `get_status` over owned names.
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
