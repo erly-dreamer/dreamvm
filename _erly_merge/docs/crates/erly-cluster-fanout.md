@@ -73,7 +73,8 @@ impl<'a, A: erly_erldist::Adapter + Send + 'static> FleetSession<'a, A> {
     where
         F: Fn(&mut erly_cluster::Session<'_, A>)
             -> Result<R, erly_cluster::SessionError<A::Error>>
-            + Send + Sync + Clone + 'static;
+            + Send + Sync + Clone + 'static,
+        R: Send + 'static;
 
     // -- Typed cluster-wide queries built on fan_out --
 

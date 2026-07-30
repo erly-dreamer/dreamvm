@@ -542,9 +542,9 @@ impl<'a, A: Adapter> Session<'a, A> {
     pub fn process_info(
         &mut self,
         pid: Pid,
-        keys: ProcessInfoKeys,
+        keys: process::ProcessInfoKeys,
         timeout: Duration,
-    ) -> Result<Option<ProcessInfo>, SessionError<A::Error>>;
+    ) -> Result<Option<process::ProcessInfo>, SessionError<A::Error>>;
     // ... one method per submodule entry point ...
 
     // Zero-side-effect readiness probe.
@@ -554,8 +554,8 @@ impl<'a, A: Adapter> Session<'a, A> {
     // ADR 0017). Each method builds the RPC via the sibling's
     // `encode_*_call` and parses the reply via its `parse_*_reply`.
     // app submodule delegation
-    pub fn supervision_tree(&mut self, root: SupervisorRef, timeout: Duration) -> Result<SupervisionTree, SessionError<A::Error>>;
-    pub fn count_children(&mut self, root: SupervisorRef, timeout: Duration) -> Result<app::ChildCounts, SessionError<A::Error>>;
+    pub fn supervision_tree(&mut self, root: app::SupervisorRef, timeout: Duration) -> Result<app::SupervisionTree, SessionError<A::Error>>;
+    pub fn count_children(&mut self, root: app::SupervisorRef, timeout: Duration) -> Result<app::ChildCounts, SessionError<A::Error>>;
     pub fn application_master(&mut self, app_name: Atom, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;
     pub fn application_master_child(&mut self, master: Pid, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;
 
