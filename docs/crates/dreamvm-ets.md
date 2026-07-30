@@ -37,6 +37,10 @@ Dispatch introspection passes those borrowed names directly into registry
 lookups. Owned strings are created only when the named-table index must retain
 a name independently of the source term.
 
+Hash-backed table clearing drains each bucket once, accounting for removed bag
+objects during destruction instead of scanning every bucket before clearing
+the same storage.
+
 ## Runtime ownership
 
 Each VM owns one `EtsRegistry`. The scheduler environment shares that registry

@@ -2150,16 +2150,16 @@ impl Table {
         let removed = match &self.storage {
             TableBackend::Hash(l) => {
                 let mut map = l.write().unwrap();
-                let removed = map.values().map(|v| v.len() as u64).sum();
-                map.clear();
-                removed
+                map.drain().map(|(_, objects)| objects.len() as u64).sum()
             }
             TableBackend::ShardedHash(s) => {
                 let mut removed = 0;
                 for shard in s.shards.iter() {
                     let mut map = shard.write().unwrap();
-                    removed += map.values().map(|v| v.len() as u64).sum::<u64>();
-                    map.clear();
+                    removed += map
+                        .drain()
+                        .map(|(_, objects)| objects.len() as u64)
+                        .sum::<u64>();
                 }
                 removed
             }
