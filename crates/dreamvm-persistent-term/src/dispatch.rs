@@ -82,12 +82,7 @@ fn fallback_get_2(args: &[Term]) -> dreamvm_error::NativeOutcome {
 
 fn fallback_erase_1(_args: &[Term]) -> dreamvm_error::NativeOutcome {
     // Key absent in empty table -> false.
-    static FALSE_ATOM: OnceLock<Atom> = OnceLock::new();
-    dreamvm_error::NativeOutcome::Return(Term::atom(
-        FALSE_ATOM
-            .get_or_init(|| Atom::from_utf8(b"false").expect("atom"))
-            .clone(),
-    ))
+    dreamvm_error::NativeOutcome::Return(Term::cached_false())
 }
 
 fn fallback_info_0(_args: &[Term]) -> dreamvm_error::NativeOutcome {

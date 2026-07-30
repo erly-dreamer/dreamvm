@@ -299,7 +299,9 @@ fn persistent_term_oracle_file_loads_cleanly() {
 fn put_returns_ok_atom() {
     let t = Arc::new(PersistentTermTable::new());
     let r = call(&t, "put", 2, &[atom("k"), int(1)]).unwrap();
-    assert_eq!(expect_term(r), atom("ok"));
+    let result = expect_term(r);
+    assert_eq!(result, atom("ok"));
+    assert_eq!(result, Term::cached_ok());
 }
 
 #[test]
@@ -319,7 +321,9 @@ fn get2_returns_default_on_absent_key() {
 fn erase1_returns_false_on_absent_key() {
     let t = Arc::new(PersistentTermTable::new());
     let r = call(&t, "erase", 1, &[atom("no_key")]).unwrap();
-    assert_eq!(expect_term(r), atom("false"));
+    let result = expect_term(r);
+    assert_eq!(result, atom("false"));
+    assert_eq!(result.as_boolean(), Some(false));
 }
 
 #[test]
@@ -327,7 +331,9 @@ fn erase1_returns_true_on_present_key() {
     let t = Arc::new(PersistentTermTable::new());
     call(&t, "put", 2, &[atom("k"), int(1)]).unwrap();
     let r = call(&t, "erase", 1, &[atom("k")]).unwrap();
-    assert_eq!(expect_term(r), atom("true"));
+    let result = expect_term(r);
+    assert_eq!(result, atom("true"));
+    assert_eq!(result.as_boolean(), Some(true));
 }
 
 #[test]
@@ -428,7 +434,9 @@ fn bif_table_matches_the_pinned_otp_surface() {
 fn put_new_absent_key_returns_ok() {
     let t = Arc::new(PersistentTermTable::new());
     let r = call(&t, "put_new", 2, &[atom("pn_key"), int(42)]).unwrap();
-    assert_eq!(expect_term(r), atom("ok"));
+    let result = expect_term(r);
+    assert_eq!(result, atom("ok"));
+    assert_eq!(result, Term::cached_ok());
 }
 
 #[test]
@@ -540,7 +548,9 @@ fn no_ctx_erase_1_returns_false() {
     // OTP: erl_bif_persistent.c erase_1 line 548 BIF_RET(am_false).
     let t = BifTable::new();
     let r = no_ctx_dispatch(&t, "erase", 1, &[atom("any_key")]).unwrap();
-    assert_eq!(expect_term(r), atom("false"));
+    let result = expect_term(r);
+    assert_eq!(result, atom("false"));
+    assert_eq!(result.as_boolean(), Some(false));
 }
 
 #[test]

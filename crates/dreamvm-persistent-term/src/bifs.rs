@@ -8,22 +8,13 @@ use dreamvm_term::Term;
 use crate::helpers::{atom_term, badarg};
 use crate::store::{PersistentTermTable, PutNewOutcome};
 
-/// The interned `ok` atom term, shared by `put/2` and `put_new/2`.
-fn ok_atom() -> Term {
-    static OK: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    Term::atom(
-        OK.get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("atom"))
-            .clone(),
-    )
-}
-
 pub fn persistent_term_put_inner(
     key: Term,
     value: Term,
     table: &PersistentTermTable,
 ) -> Result<(Term, u32), Exception> {
     table.put(key, value);
-    Ok((ok_atom(), 0))
+    Ok((Term::cached_ok(), 0))
 }
 
 pub fn persistent_term_get_1_inner(
@@ -49,18 +40,12 @@ pub fn persistent_term_erase_1_inner(
     table: &PersistentTermTable,
 ) -> Result<(Term, u32), Exception> {
     let removed = table.erase(&key);
-    static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let atom = if removed {
-        TRUE_ATOM
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("atom"))
-            .clone()
+    let result = if removed {
+        Term::cached_true()
     } else {
-        FALSE_ATOM
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"false").expect("atom"))
-            .clone()
+        Term::cached_false()
     };
-    Ok((Term::atom(atom), 0))
+    Ok((result, 0))
 }
 
 pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<(Term, u32), Exception> {
@@ -90,7 +75,7 @@ pub fn persistent_term_put_new_2_inner(
     table: &PersistentTermTable,
 ) -> Result<(Term, u32), Exception> {
     match table.put_new(key, value) {
-        PutNewOutcome::Inserted | PutNewOutcome::AlreadyPresentSame => Ok((ok_atom(), 0)),
+        PutNewOutcome::Inserted | PutNewOutcome::AlreadyPresentSame => Ok((Term::cached_ok(), 0)),
         PutNewOutcome::AlreadyPresentDifferent => Err(badarg()),
     }
 }

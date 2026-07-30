@@ -36,6 +36,10 @@ value before returning it. That is different from OTP's shared literal-area
 representation, but it keeps ownership simple and safe: a process cannot retain
 a pointer into storage that a later write reclaims.
 
+The `ok`, `true`, and `false` results from point writes and erases use
+process-wide cached immediate atoms. Repeated operations therefore do not
+re-enter the atom registry or update an `erly_symbols::Atom` reference count.
+
 `get/0` and `info/0` report one raw reduction for each entry they inspect. The
 interpreter applies the active scheduling multiplier. Point operations report
 no extra work beyond ordinary BIF dispatch.
