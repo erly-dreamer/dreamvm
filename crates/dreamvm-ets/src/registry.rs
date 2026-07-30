@@ -1616,15 +1616,9 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        // OTP lookup_element/4 distinguishes two failure modes:
-        // - key not found  -> return Default (not an error)
-        // - key found but pos > tuple_size(Obj) -> raise badarg
-        // Source: erl_db.c::ets_lookup_element_4 switch on db_get_element
-        // return codes (DB_ERROR_BADKEY vs DB_ERROR_BADITEM); line ~2990.
-        if !t.member(&key) {
-            return Ok(default);
-        }
-        t.lookup_element(&key, pos)
+        // OTP lookup_element/4 distinguishes a missing key from an invalid
+        // position. Keep that distinction inside one keyed storage read.
+        Ok(t.lookup_element_if_present(&key, pos)?.unwrap_or(default))
     }
 
     // -----------------------------------------------------------------------

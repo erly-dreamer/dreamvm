@@ -1958,45 +1958,37 @@ impl Table {
     /// dispatcher expects an enumerable, raising `Protocol.UndefinedError`
     /// inside Phoenix.PubSub.dispatch.)
     ///
-    /// Returns `Err(EtsError::ElementNotFound)` if no object matches the key or
-    /// any matching tuple is shorter than `pos` (OTP raises `error:badarg` in
-    /// either case).
+    /// Returns `Err(EtsError::ElementNotFound)` if any matching tuple is shorter
+    /// than `pos`, or `Err(EtsError::BadKey)` if no object matches the key.
     pub(crate) fn lookup_element(&self, key: &Term, pos: usize) -> Result<Term, EtsError> {
+        self.lookup_element_if_present(key, pos)?
+            .ok_or(EtsError::BadKey)
+    }
+
+    /// Return the selected element, or `None` when `key` is absent.
+    ///
+    /// This is the shared storage operation for `lookup_element/3,4`. It holds
+    /// one keyed read lock and copies only selected element graphs into the
+    /// reader's arena, rather than copying each complete stored tuple first.
+    pub(crate) fn lookup_element_if_present(
+        &self,
+        key: &Term,
+        pos: usize,
+    ) -> Result<Option<Term>, EtsError> {
         if pos == 0 {
             // OTP: position out of range -> badarg with NO cause.
             return Err(EtsError::ElementNotFound);
         }
-        let objects = self.lookup(key);
-        if objects.is_empty() {
-            // OTP: no object matches the key -> badarg with cause `badkey`
-            // (erl_db.c `EXI_BAD_KEY`).
-            return Err(EtsError::BadKey);
+        let mut arena = Arena::current();
+        if self.storage.is_hash() {
+            self.storage.with_keyed_hash_read(key, |map| {
+                copy_lookup_element(map.get(key), pos, self.options.table_type, &mut arena)
+            })
+        } else {
+            self.storage.with_keyed_btree_read(key, |map| {
+                copy_lookup_element(map.get(key), pos, self.options.table_type, &mut arena)
+            })
         }
-        let idx = pos.wrapping_sub(1);
-        if self.options.table_type.is_bag() {
-            // Bag / duplicate_bag: build a proper Erlang list of pos-th
-            // elements from every matching object, in storage order. If
-            // any object's arity is < pos, raise (OTP: `error:badarg`).
-            let mut elems: Vec<Term> = Vec::with_capacity(objects.len());
-            for obj in &objects {
-                let ReprView::Tuple(t) = obj.view() else {
-                    return Err(EtsError::ElementNotFound);
-                };
-                let el = t.get(idx).ok_or(EtsError::ElementNotFound)?;
-                elems.push(el.clone());
-            }
-            let mut list = Term::nil();
-            for el in elems.into_iter().rev() {
-                list = Term::cons(el, list);
-            }
-            return Ok(list);
-        }
-        // set / ordered_set: at most one object; return its pos-th element bare.
-        let obj = objects.into_iter().next().unwrap(); // non-empty checked above
-        let ReprView::Tuple(elems) = obj.view() else {
-            return Err(EtsError::ElementNotFound);
-        };
-        elems.get(idx).cloned().ok_or(EtsError::ElementNotFound)
     }
 
     // -----------------------------------------------------------------------
@@ -2964,6 +2956,45 @@ pub(crate) fn pid_term(p: Pid) -> Term {
 /// Used by `select_delete` to decide whether a match-spec body marks an
 /// object for deletion.  OTP compares the body result against `am_true`
 /// (`erl_db_hash.c::select_delete_on_match_res`).
+fn copy_lookup_element(
+    objects: Option<&Vec<Stored>>,
+    pos: usize,
+    table_type: TableType,
+    arena: &mut Arena<'_>,
+) -> Result<Option<Term>, EtsError> {
+    let Some(objects) = objects.filter(|objects| !objects.is_empty()) else {
+        return Ok(None);
+    };
+    let index = pos - 1;
+
+    if table_type.is_bag() {
+        let selected = objects
+            .iter()
+            .map(|object| {
+                let ReprView::Tuple(elements) = object.view() else {
+                    return Err(EtsError::ElementNotFound);
+                };
+                elements.get(index).ok_or(EtsError::ElementNotFound)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut list = Term::nil();
+        for element in selected.into_iter().rev() {
+            list = Term::cons(element.copy_into(arena), list);
+        }
+        return Ok(Some(list));
+    }
+
+    let ReprView::Tuple(elements) = objects[0].view() else {
+        return Err(EtsError::ElementNotFound);
+    };
+    Ok(Some(
+        elements
+            .get(index)
+            .ok_or(EtsError::ElementNotFound)?
+            .copy_into(arena),
+    ))
+}
+
 fn is_true_atom(t: &Term) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
 }

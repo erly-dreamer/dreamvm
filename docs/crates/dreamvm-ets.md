@@ -41,6 +41,11 @@ Hash-backed table clearing drains each bucket once, accounting for removed bag
 objects during destruction instead of scanning every bucket before clearing
 the same storage.
 
+Element lookup acquires one keyed storage read lock and copies only the selected
+element graph into the caller arena. The shared `/3` and `/4` path preserves the
+distinction between an absent key and an invalid tuple position without a
+preliminary membership lookup.
+
 ## Runtime ownership
 
 Each VM owns one `EtsRegistry`. The scheduler environment shares that registry
