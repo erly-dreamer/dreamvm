@@ -175,6 +175,7 @@ pub enum MsaccTokioClientError {
 - `DriveError::NodeDown` -> `NodeDown`
 - `DriveError::Adapter` -> `Adapter`
 - `DriveError::DriverGone` -> `DriverGone`
+- `DriveError::SpawnNotNegotiated` -> `SpawnNotNegotiated`
 
 ### Behavioural guarantees
 

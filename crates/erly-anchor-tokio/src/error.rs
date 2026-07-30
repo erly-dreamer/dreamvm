@@ -188,7 +188,9 @@ where
             },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
-            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
+            DriveError::SpawnNotNegotiated { label: _ } => {
+                Self::SpawnNotNegotiated(SpawnNotNegotiated)
+            }
         }
     }
 }
@@ -378,6 +380,16 @@ mod tests {
         let err: AnchorTokioClientError =
             DriveError::<MockAsyncError>::DriverGone { label: "test" }.into();
         assert!(matches!(err, AnchorTokioClientError::DriverGone { .. }));
+    }
+
+    #[test]
+    fn from_drive_error_spawn_not_negotiated_maps_to_spawn_not_negotiated() {
+        let err: AnchorTokioClientError =
+            DriveError::<MockAsyncError>::SpawnNotNegotiated { label: "erpc_call" }.into();
+        assert!(
+            matches!(err, AnchorTokioClientError::SpawnNotNegotiated(_)),
+            "expected SpawnNotNegotiated, got {err:?}"
+        );
     }
 
     #[test]

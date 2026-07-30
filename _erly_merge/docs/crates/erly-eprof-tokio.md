@@ -181,7 +181,7 @@ pub enum EprofTokioClientError {
 
 `From<DriveError<E>>` implemented (maps Timeout -> RpcTimeout, NodeDown ->
 NodeDown, Adapter -> Adapter, DriverGone -> DriverGone, SpawnNotNegotiated
--> DriverGone).
+-> SpawnNotNegotiated).
 
 `From<SpawnNotNegotiated>`, `From<FileError>`, and `From<EprofError>`
 implemented.

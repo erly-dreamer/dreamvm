@@ -191,7 +191,9 @@ where
             },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
-            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
+            DriveError::SpawnNotNegotiated { label: _ } => {
+                Self::SpawnNotNegotiated(SpawnNotNegotiated)
+            }
         }
     }
 }
@@ -308,6 +310,16 @@ mod tests {
         assert!(
             matches!(err, CoverTokioClientError::NodeDown { .. }),
             "expected NodeDown, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_spawn_not_negotiated_maps_to_spawn_not_negotiated() {
+        let err: CoverTokioClientError =
+            DriveError::<MockAsyncError>::SpawnNotNegotiated { label: "erpc_call" }.into();
+        assert!(
+            matches!(err, CoverTokioClientError::SpawnNotNegotiated(_)),
+            "expected SpawnNotNegotiated, got {err:?}"
         );
     }
 
