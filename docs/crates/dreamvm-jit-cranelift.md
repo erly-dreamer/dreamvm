@@ -512,7 +512,10 @@ demotion threshold. Every reconstructed continuation matches typed bytecode in
 result and exact reductions, and post-demotion fallback cannot re-enter retained
 text. The equivalent retained `rev/2` exception path preserves the complete
 bytecode `badarith` exception and stack data on every replay through demotion
-and on the interpreter-only call that follows.
+and on the interpreter-only call that follows. Epoch reset then clears the
+generation-local fallback, republishes the complete retained graph, and
+re-enters native text with the same exact value or exception and reduction
+charge.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples

@@ -21062,7 +21062,7 @@ mod tests {
             BUDGET,
         );
 
-        for attempt in 0..JIT_DEOPT_DEMOTE_THRESHOLD {
+        let run_retained = |context: &str| {
             let node = "nonode@nohost"
                 .parse::<erly_symbols::Atom>()
                 .expect("node atom");
@@ -21084,18 +21084,19 @@ mod tests {
                 None,
             );
             let LeafJitOutcome::Unwound { frames } = outcome else {
-                panic!("deopt attempt {attempt} must unwind into bytecode");
+                panic!("{context} must unwind into bytecode");
             };
             let resumed =
                 resume_retained_unwind(&mut process, frames, fixture.module.as_ref(), &bif_table);
-            assert_retained_outcome_matches(
-                resumed,
-                &bytecode_outcome,
-                &format!("{function_name}/{arity} deopt attempt {attempt}"),
-            );
+            (resumed, BUDGET - process.fcalls)
+        };
+
+        for attempt in 0..JIT_DEOPT_DEMOTE_THRESHOLD {
+            let context = format!("{function_name}/{arity} deopt attempt {attempt}");
+            let (resumed, reductions) = run_retained(&context);
+            assert_retained_outcome_matches(resumed, &bytecode_outcome, &context);
             assert_eq!(
-                BUDGET - process.fcalls,
-                bytecode_reductions,
+                reductions, bytecode_reductions,
                 "deopt attempt {attempt} must charge the all-bytecode path"
             );
             if attempt + 1 < JIT_DEOPT_DEMOTE_THRESHOLD {
@@ -21153,6 +21154,35 @@ mod tests {
             &format!("{function_name}/{arity} post-demotion fallback"),
         );
         assert_eq!(fallback_reductions, bytecode_reductions);
+
+        epoch.bump();
+        hook.sync_epoch(&epoch);
+        assert!(
+            hook.static_fallbacks.borrow().is_empty(),
+            "epoch reset clears generation-local RuntimeDeopt state"
+        );
+        assert_eq!(
+            hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+        assert_eq!(hook.static_entries.borrow().len(), publication_len);
+
+        let rebound_context = format!("{function_name}/{arity} rebound deopt");
+        let (rebound_outcome, rebound_reductions) = run_retained(&rebound_context);
+        assert_retained_outcome_matches(rebound_outcome, &bytecode_outcome, &rebound_context);
+        assert_eq!(rebound_reductions, bytecode_reductions);
+        assert_eq!(
+            hook.static_entries.borrow().len(),
+            publication_len,
+            "one rebound miss remains below the fresh generation threshold"
+        );
     }
 
     #[cfg(feature = "unsafe-jit")]
