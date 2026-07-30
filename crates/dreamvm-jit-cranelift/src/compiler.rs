@@ -21219,6 +21219,88 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    fn assert_retained_recursive_process_epoch_retry(
+        function_name: &str,
+        arity: u32,
+        args: &[Term],
+    ) {
+        const BUDGET: i32 = 100_000_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let retained = retained_recursive_accounting_fixture(&bif_table, function_name, arity);
+        assert_eq!(retained.role, NativeFunctionRole::FusedEntry);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, retained.registration);
+        hook.sync_epoch(&epoch);
+
+        epoch.bump();
+        let mut raced_regs = args.to_vec();
+        let mut raced_fcalls = BUDGET;
+        assert!(matches!(
+            hook.try_retained_process_call(
+                retained.module.as_ref(),
+                Some(retained.module.as_ref()),
+                &retained.function,
+                retained.arity,
+                &mut raced_regs,
+                &bif_table,
+                &mut raced_fcalls,
+                false,
+                Some(&retained.module),
+                &epoch,
+                None,
+            ),
+            Some(LeafJitOutcome::NotCompiled)
+        ));
+        assert_eq!(raced_regs, args);
+        assert_eq!(raced_fcalls, BUDGET);
+        assert!(hook.static_entries.borrow().is_empty());
+        assert!(hook.static_fallbacks.borrow().is_empty());
+        assert!(hook.cache.borrow().compiled.is_empty());
+
+        let (bytecode_result, _) = retained_bytecode_execution(
+            retained.module.as_ref(),
+            &retained.function,
+            retained.arity,
+            args,
+            &bif_table,
+            BUDGET,
+        );
+        let mut retry_regs = args.to_vec();
+        let mut retry_fcalls = BUDGET;
+        match hook.try_retained_process_call(
+            retained.module.as_ref(),
+            Some(retained.module.as_ref()),
+            &retained.function,
+            retained.arity,
+            &mut retry_regs,
+            &bif_table,
+            &mut retry_fcalls,
+            false,
+            Some(&retained.module),
+            &epoch,
+            None,
+        ) {
+            Some(LeafJitOutcome::Ran(Ok(result))) => assert_eq!(result, bytecode_result),
+            _ => panic!("the exact-current retry must execute retained {function_name}/{arity}"),
+        }
+        assert!(
+            hook.static_entries.borrow().len() > 1,
+            "the retry must publish the complete recursive group"
+        );
+        assert!(retry_fcalls < BUDGET);
+        assert!(hook.cache.borrow().compiled.is_empty());
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_recursive_process_calls_retry_complete_groups_after_epoch_race() {
+        assert_retained_recursive_process_epoch_retry("ta", 1, &[Term::int(24)]);
+        let held = Term::tuple(vec![Term::int(11), Term::int(31)]);
+        assert_retained_recursive_process_epoch_retry("hev", 2, &[Term::int(9), held]);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_reductions(
         function_name: &str,
         arity: u32,

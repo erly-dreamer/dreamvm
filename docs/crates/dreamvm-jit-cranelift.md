@@ -511,8 +511,9 @@ process cache, while rejected `apply_badarity/0` remains typed fallback instead
 of compiling replacement text. That process path also records staged candidates
 and replaced retained generations as typed generation fallback before dynamic
 cache admission, leaving exact bytecode to own execution and reductions.
-An epoch move during process-path binding publishes neither retained nor dynamic
-text; the next exact-current call rebuilds the retained binding and executes it.
+An epoch move during ordinary, recursive, or fused process-path binding
+publishes neither retained nor dynamic text; the next exact-current call
+rebuilds the retained binding or complete recursive group and executes it.
 Generated-release
 coverage separately certifies ordinary and recursive process call tracing keeps
 retained text inactive, and that an ordinary specialization miss replays through
