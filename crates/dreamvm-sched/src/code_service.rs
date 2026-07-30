@@ -7,7 +7,10 @@ use dreamvm_code_server::{
     CodePath, CodeServer, LoadedFilename, StageModuleError, StagedModuleToken,
 };
 use dreamvm_error::{Exception, OffHeapException};
-use dreamvm_interp::{AtomicLoadInput, CodeService, CodeServiceOperation, ModuleStatusRequest};
+use dreamvm_interp::{
+    AtomicLoadInput, CodeService, CodeServiceOperation, ModuleStatusRequest,
+    RELEASE_INSTALL_CHECK_MARKER, RELEASE_INSTALL_CONTINUE, RELEASE_INSTALL_MISMATCH,
+};
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::TrapFuture;
@@ -319,6 +322,12 @@ fn charlist(value: &str) -> Term {
         })
 }
 
+fn unicode_charlist(value: &str) -> Term {
+    value.chars().rev().fold(Term::nil(), |tail, ch| {
+        Term::cons(Term::int(ch as i64), tail)
+    })
+}
+
 fn code_error(reason: &str) -> Term {
     tuple(vec![atom("error"), atom(reason)])
 }
@@ -586,6 +595,27 @@ fn prepare_query(
                 reductions,
             })
         }
+        CodeServiceOperation::ReleaseInstallCheck {
+            root,
+            vsn,
+        } => {
+            let mismatch = dreamvm_config::Releases::read(&root)
+                .ok()
+                .and_then(|entries| entries.into_iter().find(|entry| entry.vsn == vsn))
+                .is_some_and(|target| {
+                    target.erts_vsn != dreamvm_interp::pinned_erts_version()
+                });
+            let result = tuple(vec![
+                atom(RELEASE_INSTALL_CHECK_MARKER),
+                atom(if mismatch {
+                    RELEASE_INSTALL_MISMATCH
+                } else {
+                    RELEASE_INSTALL_CONTINUE
+                }),
+                unicode_charlist(&vsn),
+            ]);
+            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), 1)))
+        }
         _ => None,
     }
 }
@@ -603,6 +633,7 @@ fn prepare_operation(
             | CodeServiceOperation::ModuleStatus(_)
             | CodeServiceOperation::ModifiedModules
             | CodeServiceOperation::StickDir { .. }
+            | CodeServiceOperation::ReleaseInstallCheck { .. }
     ) {
         return prepare_query(operation, &code_server, &path)
             .ok_or_else(|| "unrecognized code query".to_string());

@@ -127,7 +127,9 @@ DREAM cannot replace its emulator inside a running Rust process.
 - A target release whose `erts_vsn` differs from the running DREAM ERTS version
   is rejected before installation with `{error, no_erts_upgrade_path}`. This
   prevents OTP's `restart_new_emulator` continuation from promising a new ERTS
-  binary that DREAM cannot launch.
+  binary that DREAM cannot launch. The registry read runs on the scheduler's
+  blocking code-service worker; the calling process traps while the check is in
+  flight.
 - DREAM does not run OTP's external `heart` program. The small `heart` command
   surface used by `release_handler` is therefore a no-op, allowing the supported
   clean-shutdown path to reach `init:reboot/0` without an unrelated `badarg`.

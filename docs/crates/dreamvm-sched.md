@@ -130,6 +130,11 @@ while its transaction state is scheduler-local. Worker replies use detached
 terms, and their measured record/file work is charged to the caller when its
 trap resumes.
 
+Release-registry checks share this lane because parsing `releases/RELEASES` is
+also blocking filesystem work. The worker returns a tagged decision plus the
+normalized original version argument; the interpreter retries the call and
+either rejects a cross-ERTS target or continues into OTP release handling.
+
 Off-scheduler tasks never borrow a `ProcessTable`. They send typed effects or
 queries to its owner. The scheduler applies those effects under its own
 `&mut`, which keeps lifecycle state single-owned and makes cross-thread ordering

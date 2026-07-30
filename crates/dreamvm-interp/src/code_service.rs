@@ -13,6 +13,16 @@ use dreamvm_process::TrapFuture;
 use dreamvm_term::Pid;
 use erly_symbols::Atom;
 
+/// Private result tag for an off-thread release-registry check.
+#[doc(hidden)]
+pub const RELEASE_INSTALL_CHECK_MARKER: &str = "$dreamvm_release_install_check";
+
+/// Decision atoms carried by a release-registry check result.
+#[doc(hidden)]
+pub const RELEASE_INSTALL_MISMATCH: &str = "mismatch";
+#[doc(hidden)]
+pub const RELEASE_INSTALL_CONTINUE: &str = "continue";
+
 /// A prepared input for `code:atomic_load/1`.
 #[doc(hidden)]
 pub enum AtomicLoadInput {
@@ -56,6 +66,10 @@ pub enum CodeServiceOperation {
     StickDir {
         path: PathBuf,
         stick: bool,
+    },
+    ReleaseInstallCheck {
+        root: PathBuf,
+        vsn: String,
     },
 }
 

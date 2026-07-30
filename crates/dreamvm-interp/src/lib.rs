@@ -127,6 +127,7 @@ pub fn warm_host_system_info() {
 #[doc(hidden)]
 pub use code_service::{
     AtomicLoadInput, CodeService, CodeServiceHandle, CodeServiceOperation, ModuleStatusRequest,
+    RELEASE_INSTALL_CHECK_MARKER, RELEASE_INSTALL_CONTINUE, RELEASE_INSTALL_MISMATCH,
 };
 
 use dispatch_trace::{
@@ -2800,6 +2801,14 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// loop once consumed, and by the scheduler on a successful load, so it
     /// never leaks into an unrelated later call.
     pub failed_autoload: Option<AtomIndex>,
+
+    /// An off-thread release-registry check will retry its call instruction.
+    ///
+    /// The code service returns a tagged result containing the original first
+    /// argument. On retry, the release-handler intercept restores that argument
+    /// and either fails a cross-ERTS target loud or continues into OTP's
+    /// `release_handler.beam`.
+    pub pending_release_install_check: bool,
 
     /// One-shot: terminate the process with `x_regs[0]` at the next slot entry.
     ///
@@ -8433,6 +8442,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
             failed_autoload: None,
+            pending_release_install_check: false,
             terminate_on_resume: false,
             mailbox_await_parked: false,
             yielding_bif: None,
@@ -18533,16 +18543,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// runs, and the caller was told to expect a continuation that never
     /// comes.
     ///
-    /// DREAM's decided divergence: fail loud with `{error,
+    /// DREAM's decided divergence: ask the scheduler-owned code service to read
+    /// the on-disk `RELEASES` registry, then fail loud with `{error,
     /// no_erts_upgrade_path}` before ever calling into the real
-    /// `release_handler.beam`, whenever the target release's `erts_vsn`
-    /// (read from the on-disk `RELEASES` registry -- the same registry
-    /// `release_handler` itself consults, via `dreamvm-config`'s
-    /// `Releases::read`) differs from [`pinned_erts_version`], the only
-    /// ERTS DREAM can ever report itself as running. A same-ERTS target
-    /// (the common case: app-level relups with at most a plain
-    /// `restart_emulator`) falls through to the real, unmodified
-    /// `release_handler.beam`, which -- combined with the
+    /// `release_handler.beam` whenever the target release's `erts_vsn` differs
+    /// from [`pinned_erts_version`], the only ERTS DREAM can ever report itself
+    /// as running. The service performs the synchronous file read on its
+    /// blocking worker. A same-ERTS target (the common case: app-level relups
+    /// with at most a plain `restart_emulator`) falls through to the real,
+    /// unmodified `release_handler.beam`, which -- combined with the
     /// [`Self::try_intercept_heart`] no-op -- reaches `init:reboot/0` and
     /// DREAM's existing clean-halt intercept.
     ///
@@ -18564,6 +18573,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return None;
         }
+        if self.process.pending_release_install_check {
+            self.process.pending_release_install_check = false;
+            let completion = match self.process.x_regs[0].view() {
+                ReprView::Tuple(fields)
+                    if fields.len() == 3
+                        && matches!(
+                            fields[0].view(),
+                            ReprView::Atom(atom)
+                                if atom.atom().as_str() == RELEASE_INSTALL_CHECK_MARKER
+                        ) =>
+                {
+                    let decision = match fields[1].view() {
+                        ReprView::Atom(atom) => atom.atom().as_str(),
+                        _ => return None,
+                    };
+                    Some((decision == RELEASE_INSTALL_MISMATCH, fields[2].clone()))
+                }
+                _ => None,
+            };
+            if let Some((mismatch, original)) = completion {
+                self.process.x_regs[0] = original;
+                if !mismatch {
+                    return None;
+                }
+                let atom = |s: &str| {
+                    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+                };
+                let error = Term::tuple(vec![atom("error"), atom("no_erts_upgrade_path")]);
+                trace_call_ext_intercept(is_tail, module_name, func_name, arity);
+                return Some(self.finish_intercept_value(error, is_tail));
+            }
+        }
         let vsn = term_to_string(&self.process.x_regs[0])?;
         let ctx = self.proc_ctx.as_deref()?;
         let path_arc = ctx.code_path.clone();
@@ -18571,15 +18612,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             resolve_dream_root(path_guard.as_deref())
         };
-        let entries = dreamvm_config::Releases::read(std::path::Path::new(&root)).ok()?;
-        let target = entries.iter().find(|e| e.vsn == vsn)?;
-        if target.erts_vsn == pinned_erts_version() {
-            return None; // Same ERTS -- let the real release_handler.beam run.
-        }
-        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-        let error = Term::tuple(vec![atom("error"), atom("no_erts_upgrade_path")]);
-        trace_call_ext_intercept(is_tail, module_name, func_name, arity);
-        Some(self.finish_intercept_value(error, is_tail))
+        let (service, caller) = self.proc_ctx.as_ref().and_then(|ctx| {
+            let caller = ctx
+                .table
+                .resident_pid_by_local_key(ctx.current_process.as_ref()?.key)?;
+            Some((ctx.code_service.as_ref()?.clone(), caller))
+        })?;
+        self.process.pending_release_install_check = true;
+        let future = service.submit(
+            caller,
+            CodeServiceOperation::ReleaseInstallCheck {
+                root: std::path::PathBuf::from(root),
+                vsn,
+            },
+        );
+        Some(Err(InterpError::Trapped {
+            resume_ip: self.process.ip,
+            future: DebugFuture(future),
+        }))
     }
 
     /// Mirror the live `error_logger_format_depth` kernel-env value from

@@ -309,6 +309,12 @@ sequential `on_load`, cancellation, and the caller's proportional reduction
 charge. Invalid arguments remain on the synchronous compatibility dispatcher so
 their exact OTP exception class is decided in one place.
 
+The release-install ERTS guard uses the same service. It submits the release
+root and target version, traps at the current call instruction, and retries
+with the original argument after the worker reads `releases/RELEASES`.
+Cross-ERTS targets return DREAM's explicit `no_erts_upgrade_path`; same-ERTS
+and unknown targets continue into OTP's `release_handler.beam`.
+
 Compatibility load paths likewise derive `LoadedModuleInfo` before dropping
 the decoded `ModuleRepr`. Runtime reflection and source provenance continue to
 read the lowered `DreamModule`; object-code operations reread the selected
