@@ -167,11 +167,15 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     /// targets an explicit pid, typically one obtained from
     /// [`list_processes`](Self::list_processes) or [`info`](Self::info).
     ///
+    /// Takes ownership of `pid` so values returned by [`list_processes`]
+    /// move directly into request envelopes. Clone the pid explicitly when
+    /// it must also be used to restore the previous flag value.
+    ///
     /// Reference: `erts/preloaded/src/erlang.erl::process_flag/3` spec,
     /// lines 5517-5521.
     pub async fn process_flag_save_calls(
         &self,
-        pid: &Pid,
+        pid: Pid,
         n: u16,
     ) -> Result<u16, ProcessInfoTokioClientError> {
         let reply = self

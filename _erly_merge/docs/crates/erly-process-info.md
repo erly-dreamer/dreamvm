@@ -88,7 +88,7 @@ References:
 pub fn encode_process_info_call(pid: Pid) -> RpcEnvelope;
 pub fn encode_process_info_items_call(pid: Pid, items: &[Item]) -> RpcEnvelope;
 pub fn encode_processes_call() -> RpcEnvelope;
-pub fn encode_process_flag_save_calls_call(pid: &Pid, n: u16) -> RpcEnvelope;
+pub fn encode_process_flag_save_calls_call(pid: Pid, n: u16) -> RpcEnvelope;
 
 pub struct RpcEnvelope {
     pub module: Atom,

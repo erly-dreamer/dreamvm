@@ -102,18 +102,18 @@ async fn process_info_tokio_methods_round_trip_against_real_otp() {
     assert!(selected.message_queue_len.is_some());
 
     let previous = client
-        .process_flag_save_calls(&code_server, 5)
+        .process_flag_save_calls(code_server.clone(), 5)
         .await
         .expect("set save_calls");
     let observed = client
-        .process_flag_save_calls(&code_server, previous)
+        .process_flag_save_calls(code_server, previous)
         .await
         .expect("restore save_calls");
     assert_eq!(observed, 5);
 
     let foreign = Pid::new(Atom::known("foreign@127.0.0.1"), 1, 0, 1);
     let error = client
-        .process_flag_save_calls(&foreign, 1)
+        .process_flag_save_calls(foreign, 1)
         .await
         .expect_err("non-local pid");
     assert!(matches!(error, ProcessInfoTokioClientError::BadRpc { .. }));

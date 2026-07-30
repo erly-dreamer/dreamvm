@@ -176,7 +176,7 @@ async fn process_flag_save_calls_integer_reply_returns_old_value() {
     let live = build_live(vec![Term::SmallInteger(0)]);
     let pid = make_pid();
     let old = live
-        .process_flag_save_calls(&pid, 5)
+        .process_flag_save_calls(pid, 5)
         .await
         .expect("process_flag_save_calls");
     assert_eq!(old, 0);
@@ -190,7 +190,7 @@ async fn process_flag_save_calls_badrpc_surfaces_bad_rpc() {
     let reply = Term::Tuple(vec![atom_term("badrpc"), reason]);
     let live = build_live(vec![reply]);
     let pid = make_pid();
-    let err = live.process_flag_save_calls(&pid, 5).await.unwrap_err();
+    let err = live.process_flag_save_calls(pid, 5).await.unwrap_err();
     assert!(
         matches!(err, ProcessInfoTokioClientError::BadRpc { .. }),
         "expected BadRpc, got {err:?}"

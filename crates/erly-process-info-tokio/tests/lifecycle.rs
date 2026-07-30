@@ -75,7 +75,7 @@ async fn sequential_calls_share_one_driver_and_preserve_order() {
         .expect("live process");
     assert_eq!(info.status, Some(ProcessStatus::Waiting));
     assert_eq!(
-        live.process_flag_save_calls(&target, 5)
+        live.process_flag_save_calls(target, 5)
             .await
             .expect("process_flag"),
         0

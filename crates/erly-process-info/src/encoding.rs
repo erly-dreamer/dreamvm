@@ -85,6 +85,9 @@ pub fn encode_processes_call() -> RpcEnvelope {
 /// disables call saving (the default). The BIF returns the flag's
 /// previous value.
 ///
+/// The encoder takes ownership so a pid obtained from [`encode_processes_call`]
+/// can move directly into the request envelope without cloning.
+///
 /// `N` is typed `u16` (max 65535) rather than a wider integer: OTP's
 /// documented valid range tops out at 10000 (`erlang.erl` line 8259's
 /// prose, not the `-spec`'s unbounded `non_neg_integer()`), and `u16`
@@ -103,12 +106,12 @@ pub fn encode_processes_call() -> RpcEnvelope {
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::process_flag/3` spec,
 /// lines 5517-5521.
-pub fn encode_process_flag_save_calls_call(pid: &Pid, n: u16) -> RpcEnvelope {
+pub fn encode_process_flag_save_calls_call(pid: Pid, n: u16) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("erlang"),
         function: Atom::known("process_flag"),
         args: list(vec![
-            Term::Pid(pid.clone()),
+            Term::Pid(pid),
             Term::Atom(Atom::known("save_calls")),
             Term::Integer(i32::from(n)),
         ]),

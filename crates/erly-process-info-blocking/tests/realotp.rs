@@ -352,12 +352,12 @@ fn process_flag_save_calls_live_against_real_otp() {
         .expect("code_server process not found");
 
     let old1 = live
-        .process_flag_save_calls(&target, 5)
+        .process_flag_save_calls(target.clone(), 5)
         .expect("process_flag_save_calls(5)");
     assert_eq!(old1, 0, "save_calls default should be 0 before this test");
 
     let old2 = live
-        .process_flag_save_calls(&target, 0)
+        .process_flag_save_calls(target, 0)
         .expect("process_flag_save_calls(0)");
     assert_eq!(old2, 5, "previous value should reflect the just-set 5");
 
@@ -381,7 +381,7 @@ fn process_flag_save_calls_nonlocal_pid_is_badrpc() {
     let nonlocal_pid = Pid::new(foreign_node, 1, 0, 1);
 
     let err = live
-        .process_flag_save_calls(&nonlocal_pid, 1)
+        .process_flag_save_calls(nonlocal_pid, 1)
         .expect_err("non-local pid should raise badarg -> BadRpc");
     assert!(
         matches!(err, ProcessInfoClientError::BadRpc { .. }),
