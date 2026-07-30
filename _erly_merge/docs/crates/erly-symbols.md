@@ -147,9 +147,11 @@ Identity types and their construction / conversion helpers:
   OTP's enforced bound is 255 but text-log producers can emit
   larger values). Derives `Debug + Clone + PartialEq + Eq + Hash +
   PartialOrd + Ord`. `Display` renders as `module:function/arity`
-  with Erlang-convention atom quoting. Per ADR 0019: consolidates
-  `FprofMfa`, `EprofMfa`, `CprofMfa`, and the arity-only half of
-  `erly-trace-events::Mfa`.
+  with Erlang-convention atom quoting. With the `serde` feature,
+  derives `Serialize` / `Deserialize` directly: the structural
+  shape is the only invariant, so any `(Atom, Atom, u32)` triple
+  is valid. Per ADR 0019: consolidates `FprofMfa`, `EprofMfa`,
+  `CprofMfa`, and the arity-only half of `erly-trace-events::Mfa`.
 
 Public surface beyond the types: `Atom::as_str`, `Atom::as_bytes`,
 the typed `AtomError`, `NodeNameError`, and `ConstructionError`
@@ -452,9 +454,9 @@ implemented or classified as out-of-domain above.
 - **Additional integration test files:**
   - `tests/monitor_target.rs` (7 tests): `MonitorTarget` variant
     construction, equality, and accessor correctness.
-  - `tests/serde_roundtrip.rs` (9 tests): `Atom`, `NodeName`,
-    `Pid`, `Port`, `Ref`, `MonitorTarget` serde feature round-trips
-    (requires `features = ["serde"]`).
+  - `tests/serde_roundtrip.rs` (10 tests): `Atom`, `NodeName`,
+    `Pid`, `Port`, `Ref`, `MonitorTarget`, `Mfa` serde feature
+    round-trips (requires `features = ["serde"]`).
 - **Inline tests in source files** (46 tests total):
   `src/atom_quoting.rs` (19), `src/function_ref.rs` (10),
   `src/mfa.rs` (9), `src/type_ref.rs` (7), `src/node_name.rs` (1).
@@ -472,9 +474,9 @@ Serde is opt-in via the `serde` feature per ADR 0014. The feature
 is off by default. `Atom` and `NodeName` deserialize via their
 validating constructors (`Atom::from_str`, `NodeName::parse`) so
 the OTP 255-character cap and `name@host` form are honoured on
-deserialize. `Pid`, `Port`, and `MonitorTarget` deserialize directly
-because their only invariant is structural (any combination of
-fields is valid per ADR 0012). `Ref` round-trips through a private
+deserialize. `Pid`, `Port`, `MonitorTarget`, and `Mfa` deserialize
+directly because their only invariant is structural (any combination
+of fields is valid per ADR 0012). `Ref` round-trips through a private
 `RefRepr` shape so the `1..=REF_MAX_IDS` invariant on `ids` is
 enforced on deserialize.
 

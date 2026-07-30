@@ -9,7 +9,7 @@
 
 use std::str::FromStr;
 
-use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Port, Ref};
+use erly_symbols::{Atom, Mfa, MonitorTarget, NodeName, Pid, Port, Ref};
 
 #[test]
 fn atom_roundtrip_via_string() {
@@ -88,4 +88,16 @@ fn monitor_target_roundtrip() {
     let json = serde_json::to_string(&mt).unwrap();
     let back: MonitorTarget = serde_json::from_str(&json).unwrap();
     assert_eq!(mt, back);
+}
+
+#[test]
+fn mfa_roundtrip_struct_form() {
+    let m = Mfa::new(
+        Atom::from_str("lists").unwrap(),
+        Atom::from_str("reverse").unwrap(),
+        1,
+    );
+    let json = serde_json::to_string(&m).unwrap();
+    let back: Mfa = serde_json::from_str(&json).unwrap();
+    assert_eq!(m, back);
 }
