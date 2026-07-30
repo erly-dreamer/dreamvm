@@ -108,7 +108,8 @@
 //! **Errors**: [`CodeError`] carries typed failures including `BadRpc`
 //! (the peer's RPC layer returned an error), `UnexpectedReply` (the
 //! reply did not match the expected shape), and per-field mismatch
-//! variants for specific decoder failures.
+//! variants for specific decoder failures. `BadRpc` retains the peer's
+//! reason term verbatim.
 //!
 //! ## Related crates
 //!

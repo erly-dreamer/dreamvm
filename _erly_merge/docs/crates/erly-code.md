@@ -326,7 +326,8 @@ reply; malformed replies remain typed errors.
 `CodeError` covers codec-side failure modes:
 
 - `BadRpc { call, reason: Box<Term> }` -- the remote node returned
-  `{badrpc, Reason}`. Detected before any success-shape matching.
+  `{badrpc, Reason}`. Detected before any success-shape matching and
+  retains the peer's owned reason term verbatim.
 - `UnexpectedReply { call, got: TermDescription }` -- the reply was not
   the shape this decoder expected for the named call.
 - `WrongElementType { call, got }` -- a list element (e.g. in the

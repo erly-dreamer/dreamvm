@@ -51,7 +51,7 @@
 //! `TermDescription` of the bad term; no value is synthesised.
 
 use erly_etf::Term;
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 
 use crate::error::{CodeError, describe_term};
 use crate::types::{
@@ -82,10 +82,10 @@ use crate::types::{
 /// Reference: `lib/kernel/src/code.erl:794-797`.
 pub fn parse_all_loaded_reply(mut term: Term) -> Result<Vec<ModuleEntry>, CodeError> {
     let call = "code:all_loaded";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elements = match &mut term {
@@ -146,12 +146,12 @@ pub fn parse_all_loaded_reply(mut term: Term) -> Result<Vec<ModuleEntry>, CodeEr
 /// - `Err(...)` on any other shape.
 ///
 /// Reference: `lib/kernel/src/code.erl:1779-1789`.
-pub fn parse_which_reply(term: Term) -> Result<Option<ModuleSource>, CodeError> {
+pub fn parse_which_reply(mut term: Term) -> Result<Option<ModuleSource>, CodeError> {
     let call = "code:which";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -184,12 +184,12 @@ pub fn parse_which_reply(term: Term) -> Result<Option<ModuleSource>, CodeError> 
 /// `Err(CodeError::UnexpectedReply)` for non-atom terms.
 ///
 /// Reference: `lib/kernel/src/code.erl:2049, 2083-2089`.
-pub fn parse_module_status_reply(term: Term) -> Result<ModuleStatus, CodeError> {
+pub fn parse_module_status_reply(mut term: Term) -> Result<ModuleStatus, CodeError> {
     let call = "code:module_status";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_module_status_atom(term, call)
@@ -209,12 +209,12 @@ pub fn parse_module_status_reply(term: Term) -> Result<ModuleStatus, CodeError> 
 /// Reference: `lib/kernel/src/code.erl` `purge/1` -doc;
 /// `lib/kernel/src/code_server.erl:1202-1204` (discards `WasOld`, surfaces
 /// only `DidKill`).
-pub fn parse_purge_reply(term: Term) -> Result<PurgeResult, CodeError> {
+pub fn parse_purge_reply(mut term: Term) -> Result<PurgeResult, CodeError> {
     let call = "code:purge";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -248,12 +248,12 @@ pub fn parse_purge_reply(term: Term) -> Result<PurgeResult, CodeError> {
 ///
 /// Reference: `lib/kernel/src/code.erl:738-740`;
 /// `lib/kernel/doc/references/code.md`.
-pub fn parse_soft_purge_reply(term: Term) -> Result<SoftPurgeResult, CodeError> {
+pub fn parse_soft_purge_reply(mut term: Term) -> Result<SoftPurgeResult, CodeError> {
     let call = "code:soft_purge";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -272,7 +272,7 @@ pub fn parse_soft_purge_reply(term: Term) -> Result<SoftPurgeResult, CodeError> 
 /// bytes, and filename.
 pub fn parse_get_object_code_reply(mut term: Term) -> Result<Option<ObjectCode>, CodeError> {
     let call = "code:get_object_code";
-    reject_badrpc(&term, call)?;
+    reject_badrpc(&mut term, call)?;
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "error") {
         return Ok(None);
     }
@@ -310,7 +310,7 @@ pub fn parse_get_object_code_reply(mut term: Term) -> Result<Option<ObjectCode>,
 /// Parse `code:atomic_load/1`.
 pub fn parse_atomic_load_reply(mut term: Term) -> Result<AtomicLoadOutcome, CodeError> {
     let call = "code:atomic_load";
-    reject_badrpc(&term, call)?;
+    reject_badrpc(&mut term, call)?;
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "ok") {
         return Ok(AtomicLoadOutcome::Loaded);
     }
@@ -352,7 +352,7 @@ pub fn parse_atomic_load_reply(mut term: Term) -> Result<AtomicLoadOutcome, Code
 
 /// Parse `code:get_doc/1,2`.
 pub fn parse_get_doc_reply(mut term: Term, call: &'static str) -> Result<DocOutcome, CodeError> {
-    reject_badrpc(&term, call)?;
+    reject_badrpc(&mut term, call)?;
     let fields = match &mut term {
         Term::Tuple(fields) if fields.len() == 2 => fields,
         _ => {
@@ -383,9 +383,9 @@ pub fn parse_clash_reply(term: Term) -> Result<(), CodeError> {
 }
 
 /// Parse `code:modified_modules/0`.
-pub fn parse_modified_modules_reply(term: Term) -> Result<Vec<erly_symbols::Atom>, CodeError> {
+pub fn parse_modified_modules_reply(mut term: Term) -> Result<Vec<erly_symbols::Atom>, CodeError> {
     let call = "code:modified_modules";
-    reject_badrpc(&term, call)?;
+    reject_badrpc(&mut term, call)?;
     take_proper_list(term, call)?
         .into_iter()
         .map(|term| expect_atom(term, call, "module"))
@@ -393,9 +393,9 @@ pub fn parse_modified_modules_reply(term: Term) -> Result<Vec<erly_symbols::Atom
 }
 
 /// Parse `code:get_debug_info/1`.
-pub fn parse_get_debug_info_reply(term: Term) -> Result<DebugInfo, CodeError> {
+pub fn parse_get_debug_info_reply(mut term: Term) -> Result<DebugInfo, CodeError> {
     let call = "code:get_debug_info";
-    reject_badrpc(&term, call)?;
+    reject_badrpc(&mut term, call)?;
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "none") {
         return Ok(DebugInfo::None);
     }
@@ -442,13 +442,13 @@ pub fn parse_get_chunk_reply(term: Term) -> Result<Option<Vec<u8>>, CodeError> {
 ///
 /// Reference: `lib/kernel/src/code.erl:2085-2087`.
 pub fn parse_module_status_list_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Vec<(erly_symbols::Atom, ModuleStatus)>, CodeError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_module_status_pair_list(term, call)
@@ -472,13 +472,13 @@ pub fn parse_module_status_list_reply(
 ///
 /// Reference: `lib/kernel/src/code.erl:2054-2057`.
 pub fn parse_module_status_all_reply(
-    term: Term,
+    mut term: Term,
 ) -> Result<Vec<(erly_symbols::Atom, ModuleStatus)>, CodeError> {
     let call = "code:module_status/0";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_module_status_pair_list(term, call)
@@ -503,10 +503,10 @@ pub fn parse_module_status_all_reply(
 /// Reference: `lib/kernel/src/code.erl:1063-1065`.
 pub fn parse_get_path_reply(mut term: Term) -> Result<Vec<String>, CodeError> {
     let call = "code:get_path";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elements = match &mut term {
@@ -551,12 +551,12 @@ pub fn parse_get_path_reply(mut term: Term) -> Result<Vec<String>, CodeError> {
 /// `Err(CodeError::UnexpectedReply)` for non-atom terms.
 ///
 /// Reference: `lib/kernel/src/code.erl:1278-1279`.
-pub fn parse_get_mode_reply(term: Term) -> Result<CodeMode, CodeError> {
+pub fn parse_get_mode_reply(mut term: Term) -> Result<CodeMode, CodeError> {
     let call = "code:get_mode";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -576,12 +576,12 @@ pub fn parse_get_mode_reply(term: Term) -> Result<CodeMode, CodeError> {
 }
 
 /// Parse `code:where_is_file/1` as an optional absolute path.
-pub fn parse_where_is_file_reply(term: Term) -> Result<Option<String>, CodeError> {
+pub fn parse_where_is_file_reply(mut term: Term) -> Result<Option<String>, CodeError> {
     let call = "code:where_is_file/1";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "non_existing") {
@@ -593,10 +593,10 @@ pub fn parse_where_is_file_reply(term: Term) -> Result<Option<String>, CodeError
 /// Parse `code:is_loaded/1` as an optional loaded-module source.
 pub fn parse_is_loaded_reply(mut term: Term) -> Result<Option<ModuleSource>, CodeError> {
     let call = "code:is_loaded/1";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "false") {
@@ -627,11 +627,11 @@ pub fn parse_clear_cache_reply(term: Term) -> Result<(), CodeError> {
     parse_ok_reply(term, "code:clear_cache/0")
 }
 
-fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), CodeError> {
-    if let Some(reason) = is_badrpc(&term) {
+fn parse_ok_reply(mut term: Term, call: &'static str) -> Result<(), CodeError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {
@@ -650,12 +650,12 @@ fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), CodeError> {
 /// Parse the reply from `code:add_path(Dir)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:1071`.
-pub fn parse_add_path_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
+pub fn parse_add_path_reply(mut term: Term) -> Result<AddPathOutcome, CodeError> {
     let call = "code:add_path";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_add_path_outcome(term, call)
@@ -664,12 +664,12 @@ pub fn parse_add_path_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
 /// Parse the reply from `code:add_patha(Dir)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:1106`.
-pub fn parse_add_patha_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
+pub fn parse_add_patha_reply(mut term: Term) -> Result<AddPathOutcome, CodeError> {
     let call = "code:add_patha";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_add_path_outcome(term, call)
@@ -678,12 +678,12 @@ pub fn parse_add_patha_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
 /// Parse the reply from `code:add_pathz(Dir)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:1082`.
-pub fn parse_add_pathz_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
+pub fn parse_add_pathz_reply(mut term: Term) -> Result<AddPathOutcome, CodeError> {
     let call = "code:add_pathz";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_add_path_outcome(term, call)
@@ -699,12 +699,12 @@ pub fn parse_add_pathz_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
 /// `{error, bad_name}` (invalid argument).
 ///
 /// Reference: `lib/kernel/src/code.erl:1209`.
-pub fn parse_del_path_reply(term: Term) -> Result<DelPathOutcome, CodeError> {
+pub fn parse_del_path_reply(mut term: Term) -> Result<DelPathOutcome, CodeError> {
     let call = "code:del_path";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -743,12 +743,12 @@ pub fn parse_del_path_reply(term: Term) -> Result<DelPathOutcome, CodeError> {
 /// Parse the reply from `code:set_path(PathList)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:1022`.
-pub fn parse_set_path_reply(term: Term) -> Result<SetPathOutcome, CodeError> {
+pub fn parse_set_path_reply(mut term: Term) -> Result<SetPathOutcome, CodeError> {
     let call = "code:set_path";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -788,12 +788,12 @@ pub fn parse_set_path_reply(term: Term) -> Result<SetPathOutcome, CodeError> {
 /// shape.
 ///
 /// Reference: `lib/kernel/src/code.erl:1228-1266`.
-pub fn parse_replace_path_reply(term: Term) -> Result<ReplacePathOutcome, CodeError> {
+pub fn parse_replace_path_reply(mut term: Term) -> Result<ReplacePathOutcome, CodeError> {
     let call = "code:replace_path";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -849,12 +849,12 @@ pub fn parse_replace_path_reply(term: Term) -> Result<ReplacePathOutcome, CodeEr
 /// Parse the reply from `code:load_file(Module)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:559`.
-pub fn parse_load_file_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+pub fn parse_load_file_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:load_file";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_load_outcome(term, call)
@@ -863,12 +863,12 @@ pub fn parse_load_file_reply(term: Term) -> Result<LoadOutcome, CodeError> {
 /// Parse the reply from `code:load_abs(Filename)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:627-628`.
-pub fn parse_load_abs_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+pub fn parse_load_abs_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:load_abs/1";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_load_outcome(term, call)
@@ -877,12 +877,12 @@ pub fn parse_load_abs_reply(term: Term) -> Result<LoadOutcome, CodeError> {
 /// Parse the reply from `code:load_abs(Filename, Module)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:633`.
-pub fn parse_load_abs2_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+pub fn parse_load_abs2_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:load_abs/2";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_load_outcome(term, call)
@@ -891,12 +891,12 @@ pub fn parse_load_abs2_reply(term: Term) -> Result<LoadOutcome, CodeError> {
 /// Parse the reply from `code:load_binary(Module, Filename, Binary)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:667-668`.
-pub fn parse_load_binary_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+pub fn parse_load_binary_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:load_binary";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_load_outcome(term, call)
@@ -905,12 +905,12 @@ pub fn parse_load_binary_reply(term: Term) -> Result<LoadOutcome, CodeError> {
 /// Parse the reply from `code:ensure_loaded(Module)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:581`.
-pub fn parse_ensure_loaded_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+pub fn parse_ensure_loaded_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:ensure_loaded";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     decode_load_outcome(term, call)
@@ -931,10 +931,10 @@ pub fn parse_ensure_modules_loaded_reply(
     mut term: Term,
 ) -> Result<EnsureModulesLoadedOutcome, CodeError> {
     let call = "code:ensure_modules_loaded";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut term {
@@ -1005,12 +1005,12 @@ pub fn parse_ensure_modules_loaded_reply(
 /// Parse the reply from `code:delete(Module)`.
 ///
 /// Reference: `lib/kernel/src/code.erl:702`.
-pub fn parse_delete_reply(term: Term) -> Result<DeleteResult, CodeError> {
+pub fn parse_delete_reply(mut term: Term) -> Result<DeleteResult, CodeError> {
     let call = "code:delete";
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -1149,11 +1149,11 @@ fn decode_atomic_load_reason(
     }
 }
 
-fn reject_badrpc(term: &Term, call: &'static str) -> Result<(), CodeError> {
-    if let Some(reason) = is_badrpc(term) {
+fn reject_badrpc(term: &mut Term, call: &'static str) -> Result<(), CodeError> {
+    if let Some(reason) = take_badrpc_reason(term) {
         Err(CodeError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         })
     } else {
         Ok(())
@@ -1188,8 +1188,8 @@ fn take_proper_list(mut term: Term, call: &'static str) -> Result<Vec<Term>, Cod
     }
 }
 
-fn parse_optional_binary(term: Term, call: &'static str) -> Result<Option<Vec<u8>>, CodeError> {
-    reject_badrpc(&term, call)?;
+fn parse_optional_binary(mut term: Term, call: &'static str) -> Result<Option<Vec<u8>>, CodeError> {
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(atom) if atom.as_str() == "undefined" => Ok(None),
         Term::Binary(bytes) => Ok(Some(bytes.clone())),
@@ -1204,8 +1204,8 @@ fn parse_optional_binary(term: Term, call: &'static str) -> Result<Option<Vec<u8
 ///
 /// Shared by [`parse_module_status_list_reply`] and
 /// [`parse_module_status_all_reply`]; both return the same OTP shape with
-/// different `call` labels. The `is_badrpc` guard lives in each public
-/// entry point, not here.
+/// different `call` labels. The badrpc extraction guard lives in each
+/// public entry point, not here.
 fn decode_module_status_pair_list(
     mut term: Term,
     call: &'static str,
@@ -1857,6 +1857,25 @@ mod tests {
             panic!("expected BadRpc");
         };
         assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn all_loaded_badrpc_moves_reason_from_owned_reply() {
+        let payload = vec![1, 2, 3, 4];
+        let payload_ptr = payload.as_ptr();
+        let reason = Term::Tuple(vec![atom_term("EXIT"), Term::Binary(payload)]);
+
+        let Err(CodeError::BadRpc { reason, .. }) = parse_all_loaded_reply(badrpc(reason)) else {
+            panic!("expected BadRpc");
+        };
+        let Term::Tuple(fields) = reason.as_ref() else {
+            panic!("expected EXIT tuple");
+        };
+        let Term::Binary(payload) = &fields[1] else {
+            panic!("expected binary reason payload");
+        };
+
+        assert_eq!(payload.as_ptr(), payload_ptr);
     }
 
     #[test]

@@ -72,6 +72,26 @@ fn object_code_rejects_bad_fields_and_badrpc() {
 }
 
 #[test]
+fn object_code_badrpc_moves_reason_from_owned_reply() {
+    let payload = vec![5, 6, 7, 8];
+    let payload_ptr = payload.as_ptr();
+    let reason = Term::Tuple(vec![atom("EXIT"), Term::Binary(payload)]);
+    let reply = Term::Tuple(vec![atom("badrpc"), reason]);
+
+    let Err(CodeError::BadRpc { reason, .. }) = parse_get_object_code_reply(reply) else {
+        panic!("expected BadRpc");
+    };
+    let Term::Tuple(fields) = reason.as_ref() else {
+        panic!("expected EXIT tuple");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary reason payload");
+    };
+
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
+#[test]
 fn atomic_load_decodes_every_documented_failure_reason() {
     let reasons = [
         ("badfile", AtomicLoadErrorReason::BadFile),
