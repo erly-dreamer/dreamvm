@@ -536,35 +536,36 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
     pub fn exit(&mut self, pid: Pid, reason: Term, timeout: Duration)
         -> Result<(), SessionError<A::Error>>;
     pub fn exit_opts(&mut self, pid: Pid, reason: Term,
-                     opts: ExitOpts, timeout: Duration)
+                     opts: process::ExitOpts, timeout: Duration)
         -> Result<(), SessionError<A::Error>>;
     pub fn suspend(&mut self, pid: Pid, timeout: Duration)
         -> Result<(), SessionError<A::Error>>;
-    pub fn suspend_opts(&mut self, pid: Pid, opts: SuspendOpts,
+    pub fn suspend_opts(&mut self, pid: Pid, opts: process::SuspendOpts,
                         timeout: Duration)
-        -> Result<SuspendResult, SessionError<A::Error>>;
+        -> Result<process::SuspendResult, SessionError<A::Error>>;
     pub fn resume(&mut self, pid: Pid, timeout: Duration)
         -> Result<(), SessionError<A::Error>>;
 
     // code submodule methods
     pub fn purge(&mut self, module: Atom, timeout: Duration)
-        -> Result<PurgeResult, SessionError<A::Error>>;
+        -> Result<code::PurgeResult, SessionError<A::Error>>;
     pub fn soft_purge(&mut self, module: Atom, timeout: Duration)
-        -> Result<SoftPurgeResult, SessionError<A::Error>>;
+        -> Result<code::SoftPurgeResult, SessionError<A::Error>>;
 
     // app submodule methods
     pub fn start_app(&mut self, app: Atom, timeout: Duration)
-        -> Result<AppStartResult, SessionError<A::Error>>;
-    pub fn start_app_typed(&mut self, app: Atom, start_type: AppStartType,
+        -> Result<app::AppStartResult, SessionError<A::Error>>;
+    pub fn start_app_typed(&mut self, app: Atom, start_type: app::AppStartType,
                            timeout: Duration)
-        -> Result<AppStartResult, SessionError<A::Error>>;
+        -> Result<app::AppStartResult, SessionError<A::Error>>;
     pub fn ensure_started_app(&mut self, app: Atom, timeout: Duration)
-        -> Result<AppStartResult, SessionError<A::Error>>;
+        -> Result<app::AppStartResult, SessionError<A::Error>>;
     pub fn ensure_started_app_typed(&mut self, app: Atom,
-                                    start_type: AppStartType, timeout: Duration)
-        -> Result<AppStartResult, SessionError<A::Error>>;
+                                    start_type: app::AppStartType,
+                                    timeout: Duration)
+        -> Result<app::AppStartResult, SessionError<A::Error>>;
     pub fn stop_app(&mut self, app: Atom, timeout: Duration)
-        -> Result<AppStopResult, SessionError<A::Error>>;
+        -> Result<app::AppStopResult, SessionError<A::Error>>;
 
     // name submodule methods
     pub fn register(&mut self, name: Atom, pid: Pid, timeout: Duration)
@@ -573,22 +574,23 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
         -> Result<(), SessionError<A::Error>>;
 
     // flag submodule methods
-    pub fn set_flag(&mut self, flag: ProcessFlag, timeout: Duration)
-        -> Result<ProcessFlag, SessionError<A::Error>>;
+    pub fn set_flag(&mut self, flag: flag::ProcessFlag, timeout: Duration)
+        -> Result<flag::ProcessFlag, SessionError<A::Error>>;
     pub fn set_save_calls(&mut self, pid: Pid, n: u32, timeout: Duration)
         -> Result<u32, SessionError<A::Error>>;
 
     // supervisor submodule methods
-    pub fn start_child(&mut self, sup: SupervisorRef, spec_or_args: Term,
+    pub fn start_child(&mut self, sup: supervisor::SupervisorRef,
+                       spec_or_args: Term,
                        timeout: Duration)
-        -> Result<StartChildResult, SessionError<A::Error>>;
-    pub fn restart_child(&mut self, sup: SupervisorRef, id: Term,
+        -> Result<supervisor::StartChildResult, SessionError<A::Error>>;
+    pub fn restart_child(&mut self, sup: supervisor::SupervisorRef, id: Term,
                          timeout: Duration)
-        -> Result<RestartChildOk, SessionError<A::Error>>;
-    pub fn terminate_child(&mut self, sup: SupervisorRef, id: Term,
+        -> Result<supervisor::RestartChildOk, SessionError<A::Error>>;
+    pub fn terminate_child(&mut self, sup: supervisor::SupervisorRef, id: Term,
                            timeout: Duration)
         -> Result<(), SessionError<A::Error>>;
-    pub fn delete_child(&mut self, sup: SupervisorRef, id: Term,
+    pub fn delete_child(&mut self, sup: supervisor::SupervisorRef, id: Term,
                         timeout: Duration)
         -> Result<(), SessionError<A::Error>>;
 }
