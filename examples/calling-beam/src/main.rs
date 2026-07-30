@@ -102,12 +102,8 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
     let range: Vec<i64> = node.eval_blocking("lists", "seq", &[1_i64, 5], CALL_TIMEOUT)?;
     println!("   lists:seq(1, 5) = {range:?}");
 
-    let shouted: String = node.eval_blocking(
-        "Elixir.String",
-        "upcase",
-        &["dream".to_owned()],
-        CALL_TIMEOUT,
-    )?;
+    let shouted: String =
+        node.eval_blocking("Elixir.String", "upcase", &["dream"], CALL_TIMEOUT)?;
     println!("   Elixir.String.upcase(\"dream\") = {shouted:?}");
 
     // Heterogeneous arguments do not share one Rust type, so they travel as
@@ -116,8 +112,8 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
         "Elixir.Enum",
         "join",
         vec![
-            OwnedTerm::encode(&vec![1_i64, 2, 3]),
-            OwnedTerm::encode_owned("-".to_owned()),
+            OwnedTerm::encode([1_i64, 2, 3].as_slice()),
+            OwnedTerm::encode("-"),
         ],
         CALL_TIMEOUT,
     )?;
@@ -141,7 +137,7 @@ fn call_your_own_module(node: &Node) -> Result<Total, Error> {
     let _: OwnedTerm = node.eval_blocking(
         "Elixir.Code",
         "compile_string",
-        &[ORDERS_MODULE.to_owned()],
+        &[ORDERS_MODULE],
         COMPILE_TIMEOUT,
     )?;
 

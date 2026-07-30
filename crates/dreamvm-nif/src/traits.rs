@@ -41,8 +41,8 @@ pub trait DecodeRef<'a>: Sized {
     message = "`{Self}` cannot be encoded into a term",
     label = "not an `Encode` type",
     note = "derive it with `#[derive(Encode)]`. Encoding must own term storage: \
-            pass `String` for text or `Bytes` for a BEAM binary. `Vec<u8>` is a \
-            BEAM list of integers, not a binary"
+            pass `str` or `String` for text and `Bytes` for a BEAM binary. \
+            `[u8]` and `Vec<u8>` are BEAM lists of integers, not binaries"
 )]
 pub trait Encode {
     /// Encode `self` into the sink.

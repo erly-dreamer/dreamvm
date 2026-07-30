@@ -422,6 +422,24 @@ fn borrowing_set_round_trips() {
 }
 
 #[test]
+fn borrowed_values_encode_without_intermediate_owners() {
+    let text = "hello".to_term();
+    assert_eq!(String::decode(TermRef::new(&text)), Ok("hello".to_owned()));
+
+    let values = [1_i64, 2, 3];
+    let list = values.as_slice().to_term();
+    assert_eq!(Vec::<i64>::decode(TermRef::new(&list)), Ok(values.to_vec()));
+
+    let bytes = [104_u8, 105];
+    let byte_list = bytes.as_slice().to_term();
+    assert!(!byte_list.is_binary());
+    assert_eq!(
+        Vec::<u8>::decode(TermRef::new(&byte_list)),
+        Ok(bytes.to_vec())
+    );
+}
+
+#[test]
 fn explicit_byte_list_round_trips_as_a_proper_list() {
     let encoded = ByteList::from(vec![1, 2, 255]).into_term();
     assert!(!encoded.is_binary());

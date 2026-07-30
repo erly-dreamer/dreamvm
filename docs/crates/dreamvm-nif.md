@@ -44,6 +44,10 @@ cannot depend on the SDK facade.
   boundary, so a wrapper can provide an unconditional codec without forcing
   the same bound onto its marker parameter. Redacted inspection fields need no
   codec implementation.
+- Borrowed `str` encodes directly as a binary, and borrowed `[T]` encodes
+  directly as a proper list, without an intermediate owned Rust container.
+  A borrowed `[u8]` therefore follows list semantics rather than binary
+  semantics.
 - `Bytes` is an owned BEAM binary with slice access and an explicit
   `into_vec` handoff. `ByteList` is the corresponding explicit owned proper
   list of byte integers. `Vec<T>`, including `Vec<u8>`, is a proper BEAM list. A
@@ -96,10 +100,10 @@ The derives use these default shapes:
 | `#[term(tuple)]` struct | tuple |
 | Enum unit variant | atom |
 | Enum data variant | tagged tuple |
-| `Vec<T>` | proper list |
+| `Vec<T>` / `[T]` | proper list |
 | `ByteList` | proper list of byte integers |
 | `Bytes` | binary |
-| `String` | UTF-8 binary |
+| `String` / `str` | UTF-8 binary |
 | `()` | empty tuple `{}` |
 | `Option<T>` | value or `nil` |
 | `HashMap` / `BTreeMap` | map |
@@ -123,10 +127,10 @@ its underlying name (`r#type` becomes `type`). Explicit names are used exactly
 as written.
 
 Borrowed byte slices and strings decode without copying. Encoding borrowed
-buffers is intentionally unsupported because term construction must own the
-result. Use `Bytes::copy_from_slice`, `String`, or another explicit owned
-conversion. A derived borrowed view may use several output lifetimes; each is
-bounded by the source term's lifetime.
+values copies directly into owned term storage: `str` produces a UTF-8 binary,
+while `[T]`, including `[u8]`, produces a proper list. Use `Bytes` when byte
+input must produce a binary. A derived borrowed view may use several output
+lifetimes; each is bounded by the source term's lifetime.
 
 ## Atom safety
 

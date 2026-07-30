@@ -1137,8 +1137,7 @@ impl Encode for erly_symbols::Atom {
     }
 }
 
-// --- the zero-copy borrowing set (DecodeRef ONLY -- owned decode is Decode,
-// --- and borrowed ENCODE is deliberately absent: the copy must be visible) --
+// --- the zero-copy borrowed decode set --------------------------------------
 
 impl<'term, 'borrow> DecodeRef<'term> for &'borrow [u8]
 where
@@ -1379,6 +1378,14 @@ impl Decode for String {
     }
 }
 
+impl Encode for str {
+    /// Encoding borrowed text copies its bytes directly into the term.
+    #[inline]
+    fn encode(&self, b: &mut TermBuilder) {
+        b.produce(Term::binary(self.as_bytes().to_vec()))
+    }
+}
+
 impl Encode for String {
     /// Encoding by reference copies the string bytes.
     #[inline]
@@ -1479,6 +1486,18 @@ impl<T: Encode> Encode for Vec<T> {
         let mut list = Term::nil();
         for elem in self.into_iter().rev() {
             list = Term::cons(encode_owned_to_term(elem), list);
+        }
+        b.produce(list)
+    }
+}
+
+/// Encode a borrowed slice as a proper Erlang list without first collecting
+/// its elements into an owned vector.
+impl<T: Encode> Encode for [T] {
+    fn encode(&self, b: &mut TermBuilder) {
+        let mut list = Term::nil();
+        for elem in self.iter().rev() {
+            list = Term::cons(encode_to_term(elem), list);
         }
         b.produce(list)
     }
