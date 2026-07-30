@@ -4458,6 +4458,72 @@ mod tests {
         files
     }
 
+    fn archive_static_artifact_with_gc_probe(artifact_root: &Path) -> (&'static str, &'static str) {
+        const RETAINED: &str = "dream_aot_archive_retained_probe";
+        const STRIPPED: &str = "dream_aot_archive_stripped_probe";
+
+        let object_path = std::fs::read_dir(artifact_root.join("objects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "o"))
+            .expect("one generated static object");
+        let member_path = artifact_root.join("aot-object-member.o");
+        std::fs::rename(&object_path, &member_path).unwrap();
+
+        let probe_source = artifact_root.join("archive-probe.c");
+        let probe_object = artifact_root.join("archive-probe.o");
+        std::fs::write(
+            &probe_source,
+            format!(
+                "__attribute__((used, noinline)) void {RETAINED}(void) {{}}\n\
+                 __attribute__((used, noinline)) void {STRIPPED}(void) {{}}\n"
+            ),
+        )
+        .unwrap();
+        let compile = std::process::Command::new("cc")
+            .args([
+                "-c",
+                "-fPIC",
+                "-ffunction-sections",
+                "-fdata-sections",
+                "-o",
+            ])
+            .arg(&probe_object)
+            .arg(&probe_source)
+            .output()
+            .expect("archive probe compiler starts");
+        assert!(
+            compile.status.success(),
+            "archive probe compilation failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let archive = std::process::Command::new("ar")
+            .arg("crs")
+            .arg(&object_path)
+            .arg(&member_path)
+            .arg(&probe_object)
+            .output()
+            .expect("static archiver starts");
+        assert!(
+            archive.status.success(),
+            "static archive creation failed:\n{}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        assert!(
+            std::fs::read(&object_path)
+                .unwrap()
+                .starts_with(b"!<arch>\n"),
+            "{} must be a static archive",
+            object_path.display()
+        );
+
+        let link_plan_path = artifact_root.join("link-plan.txt");
+        let mut link_plan = std::fs::read_to_string(&link_plan_path).unwrap();
+        link_plan.push_str(&format!("retain\t{RETAINED}\n"));
+        std::fs::write(link_plan_path, link_plan).unwrap();
+        (RETAINED, STRIPPED)
+    }
+
     #[test]
     fn generated_project_materializes_exact_static_artifacts_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -4900,6 +4966,9 @@ mod tests {
             STATIC_ARTIFACT_TARGET,
         )
         .unwrap();
+        let artifact_root = generated.join(".dreamvm/aot");
+        let (archive_retained, archive_stripped) =
+            archive_static_artifact_with_gc_probe(&artifact_root);
 
         std::fs::create_dir_all(generated.join("src")).unwrap();
         std::fs::write(generated.join("build.rs"), generate_static_build_rs()).unwrap();
@@ -4961,7 +5030,6 @@ mod tests {
             .filter_map(|symbol| symbol.name().ok().map(str::to_owned))
             .collect();
 
-        let artifact_root = generated.join(".dreamvm/aot");
         let manifest_path = std::fs::read_dir(artifact_root.join("manifests"))
             .unwrap()
             .next()
@@ -4984,6 +5052,14 @@ mod tests {
                 executable.display()
             );
         }
+        assert!(
+            defined_symbols.contains(archive_retained),
+            "the generated -u root did not extract the archive probe member"
+        );
+        assert!(
+            !defined_symbols.contains(archive_stripped),
+            "an unreferenced function section survived release dead stripping"
+        );
         let manifest_bytes = artifact_manifest.canonical_bytes();
         assert!(
             executable_bytes
