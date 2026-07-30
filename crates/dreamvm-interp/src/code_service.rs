@@ -60,6 +60,7 @@ pub enum CodeServiceOperation {
         bytes: Vec<u8>,
     },
     AtomicLoad(Vec<AtomicLoadInput>),
+    FinishLoading(Vec<AtomicLoadInput>),
     AllAvailable,
     ModuleStatus(ModuleStatusRequest),
     ModifiedModules,

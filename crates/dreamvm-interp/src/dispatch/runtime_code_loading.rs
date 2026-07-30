@@ -365,12 +365,11 @@ pub(crate) fn dispatch_code_loading_bif(
         // commits them (all-or-nothing). Used by `erl_prim_loader` after every
         // batch of `init:primLoad` modules.
         //
-        // DREAM: the "atomicity" is advisory at v0.5 (single-scheduler; no
-        // concurrent loads). We parse + lower each handle in order; if ALL
-        // succeed, commit them to the `CodeServer` in one pass. If any fails,
-        // return `{error, [{Module, badfile}]}` for the failing entries and
-        // commit nothing. Loaded modules are visible to `erlang:module_loaded/1`
-        // via `CodeServer::is_loaded` immediately after return.
+        // The direct external-call path consumes a validated handle batch and
+        // traps through `CodeService`, which parses and lowers off scheduler
+        // threads. This implementation remains for constructed interpreter
+        // contexts without a code service and for dynamic apply dispatch that
+        // cannot trap. It commits only after every candidate lowers.
         //
         // Module-table mirror: `module_table` in `ProcessBifCtx` is an
         // `Arc<HashMap<...>>` snapshot -- we cannot mutate it in place from

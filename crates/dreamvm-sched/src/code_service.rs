@@ -262,6 +262,10 @@ pub(crate) enum PreparedCodeOperation {
         candidates: Vec<PreparedCandidate>,
         reductions: u32,
     },
+    Finish {
+        candidates: Vec<PreparedCandidate>,
+        reductions: u32,
+    },
     StickDir {
         modules: Vec<Atom>,
         stick: bool,
@@ -354,6 +358,18 @@ fn error_list(errors: Vec<(Atom, &'static str)>) -> Term {
             Term::cons(tuple(vec![Term::atom(module), atom(reason)]), tail)
         });
     tuple(vec![atom("error"), list])
+}
+
+fn module_exception(tag: &'static str, modules: impl IntoIterator<Item = Atom>) -> Term {
+    let modules = modules
+        .into_iter()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, module| {
+            Term::cons(Term::atom(module), tail)
+        });
+    tuple(vec![atom(tag), modules])
 }
 
 fn prepare_candidate(
@@ -829,82 +845,124 @@ fn prepare_operation(
                 reductions,
             })
         }
-        CodeServiceOperation::AtomicLoad(inputs) => {
-            let mut names = inputs
-                .iter()
-                .map(|input| match input {
-                    AtomicLoadInput::Module(module) => module,
-                    AtomicLoadInput::Binary { module, .. } => module,
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-            let mut duplicates = Vec::new();
-            for pair in names.windows(2) {
-                if pair[0] == pair[1] {
-                    duplicates.insert(0, (pair[0].clone(), "duplicated"));
-                }
-            }
-            if !duplicates.is_empty() {
-                return Ok(PreparedCodeOperation::Reply(code_reply(
-                    Ok(error_list(duplicates)),
-                    reductions,
-                )));
-            }
-            let mut candidates = Vec::new();
-            let mut errors = Vec::new();
-            for input in inputs {
-                reductions = reductions.saturating_add(1);
-                let (module, prepared) = match input {
-                    AtomicLoadInput::Module(module) => {
-                        let prepared =
-                            resolved_candidate(module.clone(), &path, &atom_table, &bif_table);
-                        (module, prepared)
-                    }
-                    AtomicLoadInput::Binary {
-                        module,
-                        filename,
-                        bytes,
-                    } => {
-                        let prepared = prepare_candidate(
-                            module.clone(),
-                            filename,
-                            bytes,
-                            &atom_table,
-                            &bif_table,
-                        );
-                        (module, prepared)
-                    }
-                };
-                match prepared {
-                    Ok(candidate) => candidates.push(candidate),
-                    Err(reason) => errors.push((module, reason)),
-                }
-            }
-            if !errors.is_empty() {
-                return Ok(PreparedCodeOperation::Reply(code_reply(
-                    Ok(error_list(errors)),
-                    reductions,
-                )));
-            }
-            let on_load = candidates
-                .iter()
-                .filter(|candidate| candidate.info.on_load.is_some())
-                .map(|candidate| (candidate.module.clone(), "on_load_not_allowed"))
-                .collect::<Vec<_>>();
-            if !on_load.is_empty() {
-                return Ok(PreparedCodeOperation::Reply(code_reply(
-                    Ok(error_list(on_load)),
-                    reductions,
-                )));
-            }
-            Ok(PreparedCodeOperation::Atomic {
-                candidates,
-                reductions,
-            })
-        }
+        CodeServiceOperation::AtomicLoad(inputs) => prepare_atomic_inputs(
+            inputs,
+            &path,
+            &atom_table,
+            &bif_table,
+            false,
+        ),
+        CodeServiceOperation::FinishLoading(inputs) => prepare_atomic_inputs(
+            inputs,
+            &path,
+            &atom_table,
+            &bif_table,
+            true,
+        ),
         _ => Err("unrecognized code operation".to_string()),
     }
+}
+
+fn prepare_atomic_inputs(
+    inputs: Vec<AtomicLoadInput>,
+    path: &CodePath,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    finish_loading: bool,
+) -> Result<PreparedCodeOperation, String> {
+    let mut names = inputs
+        .iter()
+        .map(|input| match input {
+            AtomicLoadInput::Module(module) => module,
+            AtomicLoadInput::Binary { module, .. } => module,
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    let mut duplicates = Vec::new();
+    for pair in names.windows(2) {
+        if pair[0] == pair[1] {
+            duplicates.insert(0, (pair[0].clone(), "duplicated"));
+        }
+    }
+    let mut reductions = 0u32;
+    if !duplicates.is_empty() {
+        let result = if finish_loading {
+            module_exception(
+                "duplicated",
+                duplicates.into_iter().map(|(module, _)| module),
+            )
+        } else {
+            error_list(duplicates)
+        };
+        return Ok(PreparedCodeOperation::Reply(code_reply(
+            Ok(result),
+            reductions,
+        )));
+    }
+
+    let mut candidates = Vec::new();
+    let mut errors = Vec::new();
+    for input in inputs {
+        reductions = reductions.saturating_add(1);
+        let (module, prepared) = match input {
+            AtomicLoadInput::Module(module) => {
+                let prepared =
+                    resolved_candidate(module.clone(), path, atom_table, bif_table);
+                (module, prepared)
+            }
+            AtomicLoadInput::Binary {
+                module,
+                filename,
+                bytes,
+            } => {
+                let prepared =
+                    prepare_candidate(module.clone(), filename, bytes, atom_table, bif_table);
+                (module, prepared)
+            }
+        };
+        match prepared {
+            Ok(candidate) => candidates.push(candidate),
+            Err(reason) => errors.push((module, reason)),
+        }
+    }
+    if !errors.is_empty() {
+        return Ok(PreparedCodeOperation::Reply(code_reply(
+            Ok(error_list(errors)),
+            reductions,
+        )));
+    }
+    let on_load = candidates
+        .iter()
+        .filter(|candidate| candidate.info.on_load.is_some())
+        .map(|candidate| (candidate.module.clone(), "on_load_not_allowed"))
+        .collect::<Vec<_>>();
+    if !on_load.is_empty() {
+        if finish_loading {
+            if candidates.len() > 1 {
+                return Ok(PreparedCodeOperation::Reply(code_reply(
+                    Err(Exception::system_limit_no_interner()),
+                    reductions,
+                )));
+            }
+        } else {
+            return Ok(PreparedCodeOperation::Reply(code_reply(
+                Ok(error_list(on_load)),
+                reductions,
+            )));
+        }
+    }
+    Ok(if finish_loading {
+        PreparedCodeOperation::Finish {
+            candidates,
+            reductions,
+        }
+    } else {
+        PreparedCodeOperation::Atomic {
+            candidates,
+            reductions,
+        }
+    })
 }
 
 pub(crate) struct CodeOperationState {
@@ -1113,6 +1171,10 @@ impl Scheduler {
                 candidates,
                 reductions,
             } => self.install_atomic(candidates, reductions),
+            PreparedCodeOperation::Finish {
+                candidates,
+                reductions,
+            } => self.install_finish_loading(candidates, reductions),
         }
     }
 
@@ -1438,6 +1500,90 @@ impl Scheduler {
                 result,
                 dreamvm_code_server::LoadResult::NotPurged,
                 "atomic load changed after final can_load preflight while holding code-server lock"
+            );
+            server.set_loaded_filename(&candidate.module, candidate.source.clone());
+        }
+        let mut modules = self.env.modules.write().unwrap();
+        modules.commit_etf_entries_for_modules(
+            candidates
+                .iter()
+                .map(|candidate| candidate.candidate.as_ref()),
+        );
+        for candidate in candidates {
+            let module = candidate.module.clone();
+            modules.register(candidate.candidate);
+            self.env.native_imports.record_module_reload(
+                module.as_str(),
+                diagnostics.get(&module).map(Vec::as_slice).unwrap_or(&[]),
+            );
+        }
+        self.env
+            .module_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.env.code_load_epoch.bump();
+        drop(modules);
+        drop(server);
+        self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
+    }
+
+    fn install_finish_loading(
+        &mut self,
+        candidates: Vec<PreparedCandidate>,
+        reductions: u32,
+    ) {
+        let server = self.env.code_server.lock().unwrap();
+        let not_purged = candidates
+            .iter()
+            .filter(|candidate| !server.can_load(&candidate.module))
+            .map(|candidate| candidate.module.clone())
+            .collect::<Vec<_>>();
+        drop(server);
+        if !not_purged.is_empty() {
+            self.finish_code_operation(code_reply(
+                Ok(module_exception("not_purged", not_purged)),
+                reductions,
+            ));
+            return;
+        }
+
+        let mut diagnostics = HashMap::new();
+        for candidate in &candidates {
+            match self.check_code_candidate(&candidate.candidate) {
+                Ok(missing) => {
+                    diagnostics.insert(candidate.module.clone(), missing);
+                }
+                Err(error) => {
+                    self.finish_code_operation(code_reply(
+                        Ok(self.native_import_error_term(&error)),
+                        reductions,
+                    ));
+                    return;
+                }
+            }
+        }
+
+        let mut server = self.env.code_server.lock().unwrap();
+        let not_purged = candidates
+            .iter()
+            .filter(|candidate| !server.can_load(&candidate.module))
+            .map(|candidate| candidate.module.clone())
+            .collect::<Vec<_>>();
+        if !not_purged.is_empty() {
+            drop(server);
+            self.finish_code_operation(code_reply(
+                Ok(module_exception("not_purged", not_purged)),
+                reductions,
+            ));
+            return;
+        }
+
+        for candidate in &candidates {
+            let result =
+                server.load_module(Arc::clone(&candidate.candidate), candidate.info.clone());
+            assert_ne!(
+                result,
+                dreamvm_code_server::LoadResult::NotPurged,
+                "finish_loading changed after final can_load preflight while holding code-server lock"
             );
             server.set_loaded_filename(&candidate.module, candidate.source.clone());
         }

@@ -56,6 +56,34 @@ impl PreparedCodeRegistry {
             .remove(handle)
     }
 
+    /// Consume a complete handle batch atomically.
+    ///
+    /// Missing or duplicate handles leave the registry unchanged. This lets
+    /// `finish_loading/1` validate its full opaque-handle list before handing
+    /// the owned byte images to an off-thread code service.
+    pub fn take_many(&self, handles: &[Ref]) -> Option<Vec<Prepared>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("prepared-code registry is not poisoned");
+        let unique = handles.iter().collect::<std::collections::HashSet<_>>();
+        if unique.len() != handles.len()
+            || handles.iter().any(|handle| !entries.contains_key(handle))
+        {
+            return None;
+        }
+        Some(
+            handles
+                .iter()
+                .map(|handle| {
+                    entries
+                        .remove(handle)
+                        .expect("validated prepared handle disappeared while locked")
+                })
+                .collect(),
+        )
+    }
+
     /// Number of prepared images retained by this VM.
     pub fn len(&self) -> usize {
         self.entries
@@ -115,6 +143,28 @@ mod tests {
 
         let recreated_vm = crate::VmRegistries::new();
         assert!(recreated_vm.prepared_code.peek(&reference).is_none());
+    }
+
+    #[test]
+    fn take_many_is_atomic_for_missing_and_duplicate_handles() {
+        let registry = PreparedCodeRegistry::new();
+        let first = handle(11);
+        let second = handle(12);
+        registry.stash(first.clone(), atom("first"), vec![1]);
+        registry.stash(second.clone(), atom("second"), vec![2]);
+
+        assert!(
+            registry
+                .take_many(&[first.clone(), first.clone()])
+                .is_none()
+        );
+        assert!(registry.take_many(&[first.clone(), handle(13)]).is_none());
+        assert_eq!(registry.len(), 2);
+
+        let batch = registry.take_many(&[first, second]).expect("valid batch");
+        assert_eq!(batch[0].0.as_str(), "first");
+        assert_eq!(batch[1].0.as_str(), "second");
+        assert!(registry.is_empty());
     }
 
     #[test]

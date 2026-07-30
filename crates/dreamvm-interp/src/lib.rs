@@ -8227,6 +8227,25 @@ fn term_to_charlist_string(term: &Term) -> Option<String> {
     }
 }
 
+/// Borrow a proper list of prepared-code references without cloning its spine.
+fn prepared_code_handles(term: &Term) -> Option<Vec<dreamvm_term::Ref>> {
+    let mut handles = Vec::new();
+    let mut cursor = term;
+    loop {
+        match cursor.view() {
+            ReprView::Nil => return Some(handles),
+            ReprView::Cons(head, tail) => {
+                let ReprView::Ref(handle) = head.view() else {
+                    return None;
+                };
+                handles.push(handle.clone());
+                cursor = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Iterate the elements of a proper list term (stops at the first non-cons).
 fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
     let mut cur = list.clone();
@@ -18790,6 +18809,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if !runtime_bif_may_intercept(module_name, func_name, arity) {
             return None;
+        }
+        if module_name == "erlang"
+            && func_name == "finish_loading"
+            && arity == 1
+            && let Some((service, caller, prepared_code)) = self.proc_ctx.as_ref().and_then(|ctx| {
+                let caller = ctx
+                    .table
+                    .resident_pid_by_local_key(ctx.current_process.as_ref()?.key)?;
+                Some((
+                    ctx.code_service.as_ref()?.clone(),
+                    caller,
+                    Arc::clone(&ctx.prepared_code),
+                ))
+            })
+            && let Some(handles) = prepared_code_handles(&self.process.x_regs[0])
+            && let Some(prepared) = prepared_code.take_many(&handles)
+        {
+            let inputs = prepared
+                .into_iter()
+                .map(|(module, bytes)| AtomicLoadInput::Binary {
+                    module,
+                    filename: dreamvm_code_server::LoadedFilename::Atom("preloaded".to_owned()),
+                    bytes,
+                })
+                .collect();
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(self.bif_trap_step(
+                service.submit(caller, CodeServiceOperation::FinishLoading(inputs)),
+                is_tail,
+            ));
         }
         let args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
