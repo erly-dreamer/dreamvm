@@ -20285,6 +20285,27 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    fn retained_test_hook(
+        bif_table: &Arc<BifTable>,
+        registration: &'static dreamvm_native_code::StaticArtifactRegistration,
+    ) -> CraneliftLeafJit {
+        let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("retained test catalog");
+        CraneliftLeafJit {
+            cache: std::cell::RefCell::new(JitCache::new()),
+            compiler: std::cell::RefCell::new(
+                JitCompiler::new(Arc::clone(bif_table)).expect("test JIT compiler"),
+            ),
+            static_catalog,
+            static_entries: std::cell::RefCell::new(HashMap::new()),
+            static_fallbacks: std::cell::RefCell::new(HashMap::new()),
+            call_counts: std::cell::RefCell::new(HashMap::new()),
+            deopt_counts: std::cell::RefCell::new(HashMap::new()),
+            epoch: std::cell::RefCell::new(None),
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_publication_lifecycle(function_name: &str, arity: u32) {
         let bif_table = Arc::new(BifTable::new());
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
@@ -20296,20 +20317,7 @@ mod tests {
                 function_name,
                 arity,
             );
-        let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("recursive retained catalog");
-        let hook = CraneliftLeafJit {
-            cache: std::cell::RefCell::new(JitCache::new()),
-            compiler: std::cell::RefCell::new(
-                JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler"),
-            ),
-            static_catalog,
-            static_entries: std::cell::RefCell::new(HashMap::new()),
-            static_fallbacks: std::cell::RefCell::new(HashMap::new()),
-            call_counts: std::cell::RefCell::new(HashMap::new()),
-            deopt_counts: std::cell::RefCell::new(HashMap::new()),
-            epoch: std::cell::RefCell::new(None),
-        };
+        let hook = retained_test_hook(&bif_table, registration);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         hook.sync_epoch(&epoch);
 
@@ -20446,6 +20454,10 @@ mod tests {
         std::sync::atomic::AtomicU64::new(0);
 
     #[cfg(feature = "unsafe-jit")]
+    static RETAINED_CONCURRENT_ATTEMPTS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(feature = "unsafe-jit")]
     unsafe extern "C" fn retained_unwind_entry(
         _frame: *mut NativeFrame,
         _ctx: *const dreamvm_native_code::CodeCtx,
@@ -20464,6 +20476,140 @@ mod tests {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    unsafe extern "C" fn retained_concurrent_entry(
+        _frame: *mut NativeFrame,
+        _ctx: *const dreamvm_native_code::CodeCtx,
+    ) -> u64 {
+        RETAINED_CONCURRENT_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        JITFRAME_OK as u64
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn concurrent_retained_publication_stays_scheduler_local_and_generation_owned() {
+        const SCHEDULERS: usize = 4;
+
+        let bif_table = Arc::new(BifTable::new());
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+            .expect("dense test BIF table");
+        let (module, registration, function, arity) =
+            crate::static_catalog::tests::fixture_artifact_with_entry(
+                bif_abi,
+                "trace_events",
+                "add",
+                2,
+                retained_concurrent_entry,
+            );
+        assert!(matches!(
+            module.metadata.source_identity,
+            dreamvm_ir::BeamSourceIdentity::RawBeam(_)
+        ));
+
+        let module = Arc::new(module);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let phases = Arc::new(std::sync::Barrier::new(SCHEDULERS));
+        let attempts_before =
+            RETAINED_CONCURRENT_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed);
+
+        let observations = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(SCHEDULERS);
+            for scheduler in 0..SCHEDULERS {
+                let bif_table = Arc::clone(&bif_table);
+                let module = Arc::clone(&module);
+                let epoch = Arc::clone(&epoch);
+                let phases = Arc::clone(&phases);
+                let function = function.clone();
+                handles.push(scope.spawn(move || {
+                    let hook = retained_test_hook(&bif_table, registration);
+                    hook.sync_epoch(&epoch);
+
+                    phases.wait();
+                    assert_eq!(
+                        hook.install_static_entry(
+                            module.as_ref(),
+                            Some(module.as_ref()),
+                            &function,
+                            arity,
+                            &bif_table,
+                            &epoch,
+                        ),
+                        StaticEntryInstall::Installed,
+                    );
+
+                    let key = cache_key(module.as_ref(), &function, arity);
+                    let (context_addr, target_addr) = {
+                        let entries = hook.static_entries.borrow();
+                        let entry = entries.get(&key).expect("retained entry is published");
+                        let target = entry.target();
+                        (entry.code_ctx() as usize, Arc::as_ptr(&target) as usize)
+                    };
+                    let slot_addr = {
+                        let cache = hook.cache.borrow();
+                        let slot = cache
+                            .dispatch
+                            .get(&key.mfa())
+                            .expect("external retained entry publishes a dispatch slot");
+                        assert!(!slot.is_trampoline());
+                        assert_eq!(slot.generation(), epoch.load());
+                        slot.addr()
+                    };
+
+                    // Keep every publication live before any scheduler executes it.
+                    phases.wait();
+                    let mut x_regs = vec![Term::int(scheduler as i64), Term::int(100)];
+                    let mut fcalls = 100;
+                    match dreamvm_interp::LeafJitHook::try_call(
+                        &hook,
+                        module.as_ref(),
+                        &function,
+                        arity,
+                        &mut x_regs,
+                        &bif_table,
+                        &mut fcalls,
+                        false,
+                        Some(&module),
+                        &epoch,
+                        None,
+                    ) {
+                        LeafJitOutcome::Ran(Ok(value)) => {
+                            assert_eq!(value, Term::int(scheduler as i64));
+                        }
+                        _ => panic!("retained entry must execute"),
+                    }
+
+                    // Keep every hook alive until every retained entry has run.
+                    phases.wait();
+                    (context_addr, target_addr, slot_addr)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("scheduler publication succeeds"))
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(
+            RETAINED_CONCURRENT_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
+                - attempts_before,
+            SCHEDULERS as u64,
+        );
+        let contexts: HashSet<_> = observations
+            .iter()
+            .map(|&(context, _, _)| context)
+            .collect();
+        let targets: HashSet<_> = observations.iter().map(|&(_, target, _)| target).collect();
+        let slots: HashSet<_> = observations.iter().map(|&(_, _, slot)| slot).collect();
+        assert_eq!(contexts.len(), SCHEDULERS);
+        assert_eq!(targets.len(), SCHEDULERS);
+        assert_eq!(slots.len(), SCHEDULERS);
+        assert_eq!(
+            Arc::strong_count(&epoch),
+            1,
+            "dropping every scheduler hook releases its generation owners"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn assert_retained_recursive_deopt_retirement(function_name: &str, arity: u32) {
         let bif_table = Arc::new(BifTable::new());
         let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
@@ -20476,20 +20622,7 @@ mod tests {
                 arity,
                 retained_unwind_entry,
             );
-        let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("recursive retained catalog");
-        let hook = CraneliftLeafJit {
-            cache: std::cell::RefCell::new(JitCache::new()),
-            compiler: std::cell::RefCell::new(
-                JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler"),
-            ),
-            static_catalog,
-            static_entries: std::cell::RefCell::new(HashMap::new()),
-            static_fallbacks: std::cell::RefCell::new(HashMap::new()),
-            call_counts: std::cell::RefCell::new(HashMap::new()),
-            deopt_counts: std::cell::RefCell::new(HashMap::new()),
-            epoch: std::cell::RefCell::new(None),
-        };
+        let hook = retained_test_hook(&bif_table, registration);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         hook.sync_epoch(&epoch);
         assert_eq!(
@@ -20620,20 +20753,7 @@ mod tests {
                 arity,
                 retained_old_generation_entry,
             );
-        let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("recursive retained catalog");
-        let hook = CraneliftLeafJit {
-            cache: std::cell::RefCell::new(JitCache::new()),
-            compiler: std::cell::RefCell::new(
-                JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler"),
-            ),
-            static_catalog,
-            static_entries: std::cell::RefCell::new(HashMap::new()),
-            static_fallbacks: std::cell::RefCell::new(HashMap::new()),
-            call_counts: std::cell::RefCell::new(HashMap::new()),
-            deopt_counts: std::cell::RefCell::new(HashMap::new()),
-            epoch: std::cell::RefCell::new(None),
-        };
+        let hook = retained_test_hook(&bif_table, registration);
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         hook.sync_epoch(&epoch);
 

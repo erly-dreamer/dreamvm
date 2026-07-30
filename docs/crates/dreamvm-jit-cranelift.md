@@ -492,6 +492,10 @@ committed `trace_events` ordinary entry and `rec_mutual` fused entry and compare
 their results with the pinned C BEAM installation. Focused lifecycle tests use
 the real recursive fixture to prove reload and delete cannot republish an old
 generation and purge rebuilds generation-owned recursive and fused contexts.
+Focused concurrent-publication coverage releases several scheduler-local hooks
+against one real retained ordinary artifact and one shared epoch. Every hook
+publishes and executes through distinct target, context, and dispatch-slot
+ownership, then releases its generation pins on drop.
 The real `trace_events:call_add/2` local-call artifact separately certifies
 nonrecursive multi-definition roots remain typed fallback. Generated-release
 coverage separately certifies ordinary and recursive process call tracing keeps
