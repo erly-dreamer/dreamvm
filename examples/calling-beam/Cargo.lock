@@ -1094,10 +1094,6 @@ dependencies = [
 name = "dreamvm-config"
 version = "0.8.0-dev"
 dependencies = [
- "dreamvm-atom-table",
- "dreamvm-etf",
- "dreamvm-ets",
- "dreamvm-term",
  "erly-app-resource",
  "erly-config",
  "erly-erl-term",

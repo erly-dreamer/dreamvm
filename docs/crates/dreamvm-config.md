@@ -162,10 +162,8 @@ experience.
 
 ## Dependencies
 
-- `dreamvm-term`, `dreamvm-atom-table`, and `dreamvm-etf` convert parsed ETF
-  values into VM terms;
-- `dreamvm-ets` supports the environment seeding helpers;
 - `erly-config`, `erly-app-resource`, and `erly-erl-term` parse OTP formats;
+- `erly-etf` and `erly-symbols` carry parsed values and canonical atoms;
 - `serde`, `toml`, and `thiserror` provide the DREAM file schema and typed
   errors.
 

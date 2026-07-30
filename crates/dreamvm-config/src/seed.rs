@@ -31,26 +31,8 @@
 //!
 //! The net order is `set_env > sys.config > .app env`, matching OTP.
 //!
-//! ## Legacy ETS-write API
-//!
-//! [`seed_app_env`] and [`seed_sys_config`] remain for unit tests in
-//! `dreamvm-config` itself that assert on the ETS shape directly. They are not
-//! called from the daemon boot path.
-
-use dreamvm_atom_table::AtomTable;
-use dreamvm_etf::etf_to_dream;
-use dreamvm_ets::{AccessMode, EtsRegistry, TableOptions, TableType};
-use dreamvm_term::{Pid, Term};
 use erly_app_resource::App;
 use erly_config::SysConfig;
-
-/// Error converting a parsed config value into a DREAM term while seeding.
-#[derive(Debug, thiserror::Error)]
-pub enum SeedError {
-    /// An `erly_etf::Term` value could not be converted to a DREAM term.
-    #[error("failed to convert config value to a DREAM term: {0}")]
-    TermConversion(#[from] dreamvm_etf::EtfError),
-}
 
 /// A `kernel` `sync_nodes_*` option held an invalid value.
 ///
@@ -87,17 +69,6 @@ pub struct BadSyncOpt {
     pub expectation: &'static str,
 }
 
-/// Error parsing a `.app` resource off disk.
-#[derive(Debug, thiserror::Error)]
-pub enum LoadAppError {
-    /// `erly-app-resource` failed to parse the source bytes.
-    #[error("parse: {0}")]
-    Parse(#[from] erly_app_resource::AppResourceError),
-    /// A value did not convert to a DREAM term.
-    #[error("term conversion: {0}")]
-    Term(#[from] dreamvm_etf::EtfError),
-}
-
 /// A raw `(application_name, key_name, value)` env triple.
 ///
 /// These are collected from `.app` env sections and `sys.config` files and
@@ -119,8 +90,6 @@ pub type EnvTuple = (String, erly_etf::Term, erly_etf::Term);
 /// Returns one `(app_name, key_atom, val)` entry per key in the env list.
 /// The app name is taken from [`App::name`].
 ///
-/// This is the tuple-returning counterpart to [`seed_app_env`]: same data,
-/// no ETS write.
 pub fn collect_env_tuples_from_app(app: &App) -> Vec<EnvTuple> {
     let app_name = app.name.as_str().to_owned();
     app.env
@@ -141,8 +110,6 @@ pub fn collect_env_tuples_from_app(app: &App) -> Vec<EnvTuple> {
 /// duplicate `App` entries) and returns one `(app_name, key_atom, val)` entry
 /// per `(App, Key)` pair.
 ///
-/// This is the tuple-returning counterpart to [`seed_sys_config`]: same data,
-/// no ETS write.
 pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
     let mut out = Vec::new();
     for (app, env) in config.merged_env() {
@@ -153,35 +120,6 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
         }
     }
     out
-}
-
-/// Seed an application's `.app` env section into `ac_tab` (precedence rung 1).
-///
-/// Writes `{{env, App, Key}, Val}` objects for each `{env, [...]}` entry in
-/// the `.app` resource. Creates `ac_tab` if it does not yet exist (it is
-/// pre-created here so the boot script finds env already in place when the
-/// real OTP `application_controller.beam` starts).
-///
-/// `controller_pid` is the registered `application_controller` placeholder
-/// process that owns the `ac_tab` ETS table.
-///
-/// # Errors
-///
-/// Returns [`SeedError::TermConversion`] if a config value cannot be converted
-/// to a DREAM term.
-pub fn seed_app_env(
-    ets: &mut EtsRegistry,
-    atoms: &AtomTable,
-    controller_pid: &Pid,
-    app: &App,
-) -> Result<(), SeedError> {
-    let app_name = app.name.as_str();
-    for (key, val) in &app.env {
-        let key_term = atom_term(atoms, key.as_str());
-        let val_term = etf_to_dream(val, atoms)?;
-        put_env(ets, atoms, controller_pid, app_name, key_term, val_term);
-    }
-    Ok(())
 }
 
 /// Extract `kernel` application `sync_nodes_*` keys from a parsed `sys.config`.
@@ -364,108 +302,11 @@ fn render_value(term: &erly_etf::Term) -> String {
     }
 }
 
-/// Seed a parsed `sys.config` into `ac_tab` (precedence rung 2).
-///
-/// Walks the merged per-application env (OTP `merge_env/2` last-wins across
-/// duplicate `App` entries) and writes each `{App, Key, Val}` triplet as a
-/// `{{env, App, Key}, Val}` object, overwriting any `.app`-seeded value for
-/// the same key. Returns the number of `(App, Key)` pairs seeded.
-///
-/// # Errors
-///
-/// Returns [`SeedError::TermConversion`] if a config value cannot be converted
-/// to a DREAM term.
-pub fn seed_sys_config(
-    ets: &mut EtsRegistry,
-    atoms: &AtomTable,
-    controller_pid: &Pid,
-    config: &SysConfig,
-) -> Result<usize, SeedError> {
-    let mut seeded = 0usize;
-    for (app, env) in config.merged_env() {
-        let app_name = app.as_str();
-        for (key, val) in env {
-            let key_term = atom_term(atoms, key.as_str());
-            let val_term = etf_to_dream(&val, atoms)?;
-            put_env(ets, atoms, controller_pid, app_name, key_term, val_term);
-            seeded += 1;
-        }
-    }
-    Ok(seeded)
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Ensure `ac_tab` exists and insert `{{env, App, Key}, Val}` into it.
-fn put_env(
-    ets: &mut EtsRegistry,
-    atoms: &AtomTable,
-    controller_pid: &Pid,
-    app: &str,
-    key: Term,
-    val: Term,
-) {
-    let tid_term = ensure_ac_tab(ets, atoms, controller_pid);
-    let env_tuple = Term::tuple(vec![
-        Term::atom_indexed(atoms.intern("env").expect("atom cap")),
-        atom_term(atoms, app),
-        key,
-    ]);
-    let object = Term::tuple(vec![env_tuple, val]);
-    ets.insert(&tid_term, controller_pid, object)
-        .expect("ac_tab insert must succeed");
-}
-
-/// Ensure `ac_tab` exists (creates it if needed).
-///
-/// Returns the atom term `ac_tab` which can be used as a `tid` by
-/// `EtsRegistry::insert` (named-table resolution).
-fn ensure_ac_tab(ets: &mut EtsRegistry, atoms: &AtomTable, controller_pid: &Pid) -> Term {
-    let name_term = atom_term(atoms, "ac_tab");
-    if ets.get_by_name("ac_tab").is_none() {
-        // Create with the OTP shape: `[set, public, named_table,
-        // {read_concurrency, true}]` (OTP application_controller.erl:544).
-        let opts = TableOptions {
-            table_type: TableType::Set,
-            access: AccessMode::Public,
-            named_table: true,
-            read_concurrency: true,
-            ..TableOptions::default()
-        };
-        ets.new_table(name_term.clone(), opts, controller_pid.clone())
-            .expect("ac_tab creation must succeed");
-    }
-    // Use the atom name as the tid for all subsequent operations
-    // (EtsRegistry::resolve accepts atom names for named tables).
-    name_term
-}
-
-/// Intern an atom name into a DREAM atom term.
-fn atom_term(atoms: &AtomTable, name: &str) -> Term {
-    Term::atom_indexed(atoms.intern(name).expect("atom table cap exceeded seeding"))
-}
-
 #[cfg(test)]
 mod tests {
-    use dreamvm_term::ReprView;
     use erly_config::parse_sys_config;
 
     use super::*;
-
-    fn controller_pid(ets: &EtsRegistry) -> Pid {
-        ets.identity_domain()
-            .mint_pid(0, 0)
-            .expect("test controller pid")
-    }
-
-    fn setup() -> (EtsRegistry, AtomTable) {
-        (
-            EtsRegistry::new(dreamvm_term::VmIdentityDomain::new()),
-            AtomTable::default(),
-        )
-    }
 
     #[test]
     fn app_env_collection_preserves_maximum_length_unicode_atom() {
@@ -493,34 +334,6 @@ mod tests {
             &tuples[0].1,
             erly_etf::Term::Atom(atom) if atom.as_str() == key
         ));
-    }
-
-    /// Look up an env value directly from ac_tab for test assertions.
-    fn get_env_from_ets(
-        ets: &EtsRegistry,
-        atoms: &AtomTable,
-        controller_pid: &Pid,
-        app: &str,
-        key: &str,
-    ) -> Option<Term> {
-        // Use the atom name as tid (named-table resolution in EtsRegistry).
-        let tid = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
-        let env_key = Term::tuple(vec![
-            Term::atom_indexed(atoms.intern("env").unwrap()),
-            Term::atom_indexed(atoms.intern(app).unwrap()),
-            Term::atom_indexed(atoms.intern(key).unwrap()),
-        ]);
-        let objects = ets.lookup(&tid, controller_pid, env_key).ok()?;
-        let mut cur = &objects;
-        while let ReprView::Cons(pair_h, pair_t) = cur.view() {
-            if let ReprView::Tuple(elems) = pair_h.view()
-                && elems.len() >= 2
-            {
-                return Some(elems[1].clone());
-            }
-            cur = pair_t;
-        }
-        None
     }
 
     // -- extract_kernel_sync_nodes (#co-3) ------------------------------------
@@ -722,63 +535,5 @@ mod tests {
             Some(erly_etf::Term::List { elements, tail })
                 if elements.len() == 2 && matches!(tail.as_ref(), erly_etf::Term::Nil)
         ));
-    }
-
-    #[test]
-    fn sys_config_seeds_into_ac_tab_observable_via_lookup() {
-        let (mut ets, atoms) = setup();
-        let pid = controller_pid(&ets);
-        let cfg = parse_sys_config(b"[{myapp, [{port, 8080}, {host, localhost}]}].").unwrap();
-        let n = seed_sys_config(&mut ets, &atoms, &pid, &cfg).unwrap();
-        assert_eq!(n, 2);
-
-        match get_env_from_ets(&ets, &atoms, &pid, "myapp", "port") {
-            Some(t) => assert_eq!(t, Term::int(8080)),
-            None => panic!("port not seeded"),
-        }
-    }
-
-    #[test]
-    fn sys_config_overrides_app_env() {
-        let (mut ets, atoms) = setup();
-        let pid = controller_pid(&ets);
-        // Seed .app env first.
-        let app = erly_app_resource::App {
-            name: "myapp".parse().unwrap(),
-            description: None,
-            id: None,
-            vsn: None,
-            modules: vec![],
-            registered: vec![],
-            applications: vec![],
-            optional_applications: vec![],
-            env: vec![
-                ("port".parse().unwrap(), erly_etf::Term::Integer(4000)),
-                ("only_in_app".parse().unwrap(), erly_etf::Term::Integer(1)),
-            ],
-            mod_callback: None,
-            start_phases: None,
-            included_applications: vec![],
-            max_p: None,
-            max_t: None,
-            runtime_dependencies: vec![],
-            other: vec![],
-        };
-        seed_app_env(&mut ets, &atoms, &pid, &app).unwrap();
-        assert_eq!(
-            get_env_from_ets(&ets, &atoms, &pid, "myapp", "port"),
-            Some(Term::int(4000))
-        );
-
-        let cfg = parse_sys_config(b"[{myapp, [{port, 8080}]}].").unwrap();
-        seed_sys_config(&mut ets, &atoms, &pid, &cfg).unwrap();
-        assert_eq!(
-            get_env_from_ets(&ets, &atoms, &pid, "myapp", "port"),
-            Some(Term::int(8080))
-        );
-        assert_eq!(
-            get_env_from_ets(&ets, &atoms, &pid, "myapp", "only_in_app"),
-            Some(Term::int(1))
-        );
     }
 }
