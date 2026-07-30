@@ -197,12 +197,8 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 filter = 'test(dream_rebar3_compile_and_eunit_matches_otp)'
 slow-timeout = { period = "60s", terminate-after = 8 }
 
-# mix_project otp_zoo + eex: latent members hardened before they flaked
-# (2026-07-12 audit sweep: otp_zoo PASS 126s, eex PASS 90s). Both carry internal
-# DREAM caps at or above the 180s harness default (240s otp_zoo, 180s eex), so a
-# heavier box would hit the harness cap before the internal one -- the same
-# harness-fires-first trap. 60s x 8 = 480s keeps the harness cap above the
-# dominant internal sum (120s oracle + 240s DREAM).
+# The otp_zoo Mix project carries a 240-second DREAM child bound and a
+# 120-second oracle bound. Keep nextest's final watchdog above their sum.
 [[profile.default.overrides]]
-filter = 'test(dream_mix_test_otp_zoo_matches_oracle) | test(dream_mix_keeps_eex_on_code_path_matching_oracle)'
+filter = 'test(dream_mix_test_otp_zoo_matches_oracle)'
 slow-timeout = { period = "60s", terminate-after = 8 }

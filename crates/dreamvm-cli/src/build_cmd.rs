@@ -3153,6 +3153,7 @@ fn cargo_fetch_args(target: &str, locked: bool) -> Vec<&str> {
     args
 }
 
+#[cfg(test)]
 fn cargo_build_args(target: &str, locked: bool) -> Vec<&str> {
     let mut args = vec!["build", "--release"];
     if locked {
@@ -3169,12 +3170,29 @@ fn cargo_build_args(target: &str, locked: bool) -> Vec<&str> {
 }
 
 fn run_cargo_build(dir: &Path, target: &str, locked: bool) -> Result<PathBuf, u8> {
+    run_cargo_build_in_target(dir, target, locked, Path::new("target"))
+}
+
+fn run_cargo_build_in_target(
+    dir: &Path,
+    target: &str,
+    locked: bool,
+    target_dir: &Path,
+) -> Result<PathBuf, u8> {
     use std::io::BufRead as _;
     use std::process::Stdio;
 
-    let args = cargo_build_args(target, locked);
-    let mut child = std::process::Command::new("cargo")
-        .args(&args)
+    let mut command = std::process::Command::new("cargo");
+    command.arg("build").arg("--release");
+    if locked {
+        command.arg("--locked");
+    }
+    let mut child = command
+        .arg("--target-dir")
+        .arg(target_dir)
+        .arg("--target")
+        .arg(target)
+        .arg("--message-format=json-render-diagnostics")
         .current_dir(dir)
         .stdout(Stdio::piped())
         .spawn()
@@ -3248,6 +3266,35 @@ fn is_generated_binary_artifact(message: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_target_root() -> PathBuf {
+        std::env::current_exe()
+            .expect("test executable")
+            .ancestors()
+            .nth(3)
+            .expect("Cargo target root")
+            .to_path_buf()
+    }
+
+    fn cargo_test_tempdir() -> std::io::Result<tempfile::TempDir> {
+        let scratch = test_target_root().join("dreamvm-cli-test-scratch");
+        std::fs::create_dir_all(&scratch)?;
+        tempfile::Builder::new()
+            .prefix("build-cmd-")
+            .tempdir_in(scratch)
+    }
+
+    fn run_generated_cargo_build(dir: &Path, target: &str, locked: bool) -> Result<PathBuf, u8> {
+        let target_dir = test_target_root().join("generated-cargo-builds");
+        std::fs::create_dir_all(&target_dir).map_err(|error| {
+            eprintln!(
+                "dreamvm build test: cannot create generated Cargo target {}: {error}",
+                target_dir.display()
+            );
+            EXIT_BUILD_FAILED
+        })?;
+        run_cargo_build_in_target(dir, target, locked, &target_dir)
+    }
 
     const SAMPLE: &str = r#"
         [runtime]
@@ -3364,7 +3411,7 @@ mod tests {
 
     #[test]
     fn generated_build_workspace_is_removed_when_its_owner_drops() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = cargo_test_tempdir().unwrap();
         let workspace = resolve_crate_dir(None, Some(scratch.path())).unwrap();
         let workspace_path = workspace.path().to_path_buf();
 
@@ -3380,7 +3427,7 @@ mod tests {
     fn ejected_build_rejects_a_symlink_root_without_touching_its_target() {
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = cargo_test_tempdir().unwrap();
         let outside = temp.path().join("outside");
         let eject = temp.path().join("ejected");
         std::fs::create_dir(&outside).unwrap();
@@ -3485,7 +3532,7 @@ mod tests {
 
     #[test]
     fn cargo_reports_the_completed_target_executable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(
             dir.path().join("Cargo.toml"),
@@ -3495,7 +3542,8 @@ mod tests {
         std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
 
         let target = resolve_rust_target(None).expect("Cargo reports its host target");
-        let executable = run_cargo_build(dir.path(), &target, false).expect("tiny binary builds");
+        let executable =
+            run_generated_cargo_build(dir.path(), &target, false).expect("tiny binary builds");
 
         assert!(executable.is_file(), "{}", executable.display());
         assert_eq!(
@@ -3778,7 +3826,7 @@ mod tests {
 
     #[test]
     fn external_path_liveview_consumer_uses_the_bundled_public_companion() {
-        let app = tempfile::tempdir().expect("application directory");
+        let app = cargo_test_tempdir().expect("application directory");
         let native = app.path().join("native/counter");
         std::fs::create_dir_all(&native).expect("native crate directory");
         std::fs::write(
@@ -3805,7 +3853,7 @@ mod tests {
 
     #[test]
     fn unrelated_external_path_native_does_not_patch_liveview() {
-        let app = tempfile::tempdir().expect("application directory");
+        let app = cargo_test_tempdir().expect("application directory");
         let native = app.path().join("native/worker");
         std::fs::create_dir_all(&native).expect("native crate directory");
         std::fs::write(
@@ -4047,7 +4095,7 @@ mod tests {
 
     #[test]
     fn missing_source_bundle_has_an_actionable_error() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = cargo_test_tempdir().expect("tempdir");
         let error = materialize_runtime_source_from(temp.path(), &[]).unwrap_err();
         assert!(error.contains("without the `embedded-source` feature"));
         assert!(error.contains("install a distribution build"));
@@ -4070,7 +4118,7 @@ mod tests {
 
     #[test]
     fn changed_source_bundle_updates_only_changed_files_and_prunes_stale_files() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = cargo_test_tempdir().expect("tempdir");
         let first = source_archive(&[
             ("dreamvm/Cargo.toml", b"unchanged"),
             ("dreamvm/crates/example/src/lib.rs", b"old"),
@@ -4127,7 +4175,7 @@ mod tests {
 
     #[test]
     fn matching_source_marker_still_repairs_modified_missing_and_stale_files() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = cargo_test_tempdir().expect("tempdir");
         let archive = source_archive(&[
             ("dreamvm/Cargo.toml", b"expected manifest"),
             ("dreamvm/README.md", b"unchanged"),
@@ -4184,7 +4232,7 @@ mod tests {
             &[".cargo"][..],
             &["src"][..],
         ] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = cargo_test_tempdir().unwrap();
             let generated = temp.path().join("generated");
             let outside = temp.path().join("outside");
             std::fs::create_dir_all(&generated).unwrap();
@@ -4212,7 +4260,7 @@ mod tests {
 
     #[test]
     fn selected_runtime_archives_are_carried_byte_for_byte() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = cargo_test_tempdir().expect("tempdir");
         let provenance = materialize_runtime_archives_from(
             temp.path(),
             ManifestRuntimeProfile::Elixir,
@@ -4269,7 +4317,7 @@ mod tests {
 
     #[test]
     fn selected_runtime_requires_a_distribution_that_carries_it() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = cargo_test_tempdir().expect("tempdir");
         let error = materialize_runtime_archives_from(
             temp.path(),
             ManifestRuntimeProfile::Otp,
@@ -4298,7 +4346,7 @@ mod tests {
     /// needed by `cargo check` must travel inside the copied project.
     #[test]
     fn copied_away_generated_project_checks_with_bundled_sources() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = cargo_test_tempdir().expect("tempdir");
         let original_app = temp.path().join("original-app");
         let generated = original_app.join("build/dreamvm");
         let native = original_app.join("native/local-native");
@@ -4469,7 +4517,7 @@ mod tests {
 
     #[test]
     fn application_archive_is_deterministic_and_runtime_validated() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let root = dir.path().join("probe-1.0.0");
         std::fs::create_dir_all(root.join("ebin")).unwrap();
         std::fs::create_dir_all(root.join("priv/nested")).unwrap();
@@ -4672,7 +4720,7 @@ mod tests {
 
     #[test]
     fn generated_project_materializes_exact_static_artifacts_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let application_root = dir.path().join("probe");
         let generated = dir.path().join("generated");
         let manifest = static_artifact_test_manifest(
@@ -5043,7 +5091,7 @@ mod tests {
     fn generated_static_catalog_executes_case(case: StaticExecutionCase) {
         use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let application_root = dir.path().join("probe");
         let generated = dir.path().join("generated");
         let manifest = static_artifact_test_manifest(
@@ -5449,8 +5497,8 @@ mod tests {
             "probe lockfile generation failed:\n{}",
             String::from_utf8_lossy(&lock.stderr)
         );
-        let executable =
-            run_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true).expect("probe links");
+        let executable = run_generated_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
+            .expect("probe links");
         let executable_bytes = std::fs::read(&executable).unwrap();
         let executable_object = object::File::parse(executable_bytes.as_slice()).unwrap();
         let defined_symbols: std::collections::BTreeSet<_> = executable_object
@@ -5704,7 +5752,7 @@ mod tests {
 
     #[test]
     fn generated_static_catalog_executes_old_generation_through_bytecode() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let application_root = dir.path().join("probe");
         let generated = dir.path().join("generated");
         let old_bytes = dreamvm_test_fixtures::fixture_bytes("delete_reload_target");
@@ -5901,7 +5949,7 @@ mod tests {
             "old-code probe lockfile generation failed:\n{}",
             String::from_utf8_lossy(&lock.stderr)
         );
-        let executable = run_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
+        let executable = run_generated_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
             .expect("old-code probe links");
         let output = std::process::Command::new(executable)
             .output()
@@ -6090,7 +6138,7 @@ mod tests {
     fn generated_static_catalog_survives_release_dead_stripping() {
         use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let application_root = dir.path().join("probe");
         let generated = dir.path().join("generated");
         let manifest = static_artifact_test_manifest(
@@ -6160,8 +6208,8 @@ mod tests {
             "probe lockfile generation failed:\n{}",
             String::from_utf8_lossy(&lock.stderr)
         );
-        let executable =
-            run_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true).expect("probe links");
+        let executable = run_generated_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
+            .expect("probe links");
         let executable_bytes = std::fs::read(&executable).unwrap();
         let executable_object = object::File::parse(executable_bytes.as_slice()).unwrap();
         let defined_symbols: std::collections::BTreeSet<_> = executable_object
@@ -6248,7 +6296,7 @@ mod tests {
     fn generated_static_catalog_handles_duplicates_and_discovers_exact_descriptors() {
         use object::{Object as _, ObjectSymbol as _};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let generated = dir.path().join("generated");
         let duplicate_beam = dreamvm_test_fixtures::fixture_bytes("bignum_literal");
         let manifest = BuildManifest {
@@ -6395,8 +6443,8 @@ mod tests {
             "probe lockfile generation failed:\n{}",
             String::from_utf8_lossy(&lock.stderr)
         );
-        let executable =
-            run_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true).expect("probe links");
+        let executable = run_generated_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true)
+            .expect("probe links");
         let executable_bytes = std::fs::read(&executable).unwrap();
         let executable_object = object::File::parse(executable_bytes.as_slice()).unwrap();
         let discovered_catalogs: std::collections::BTreeSet<_> = executable_object
@@ -6442,7 +6490,14 @@ mod tests {
         ));
         std::fs::write(artifact_root.join("link-plan.txt"), duplicate_plan).unwrap();
         let duplicate = std::process::Command::new("cargo")
-            .args(cargo_build_args(STATIC_ARTIFACT_TARGET, true))
+            .args(["build", "--release", "--locked"])
+            .arg("--target-dir")
+            .arg(test_target_root().join("generated-cargo-builds"))
+            .args([
+                "--target",
+                STATIC_ARTIFACT_TARGET,
+                "--message-format=json-render-diagnostics",
+            ])
             .current_dir(&generated)
             .output()
             .expect("duplicate-symbol release build starts");
@@ -6470,7 +6525,7 @@ mod tests {
 
     #[test]
     fn application_bundle_preserves_unchanged_archives_and_removes_stale_ones() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let root = dir.path().join("probe");
         std::fs::create_dir_all(root.join("ebin")).unwrap();
         std::fs::write(
@@ -6546,7 +6601,7 @@ mod tests {
     fn application_bundle_replaces_a_symlinked_generated_root_without_pruning_its_target() {
         use std::os::unix::fs::symlink;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let application = dir.path().join("probe");
         std::fs::create_dir_all(application.join("ebin")).unwrap();
         std::fs::write(
@@ -6594,7 +6649,7 @@ mod tests {
 
     #[test]
     fn application_bundle_rejects_overlapping_archive_roots() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let root = dir.path().join("shared");
         std::fs::create_dir_all(root.join("ebin")).unwrap();
         std::fs::write(
@@ -6619,7 +6674,7 @@ mod tests {
     fn explicit_application_rejects_an_executable_port() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         let root = dir.path().join("probe");
         std::fs::create_dir_all(root.join("ebin")).unwrap();
         std::fs::create_dir_all(root.join("priv")).unwrap();
@@ -6654,7 +6709,7 @@ mod tests {
 
     #[test]
     fn application_packer_rejects_an_oversized_file_before_reading_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         let oversized = std::fs::File::create(dir.path().join("ebin/huge.beam")).unwrap();
         oversized
@@ -6675,7 +6730,7 @@ mod tests {
 
     #[test]
     fn application_resource_rejects_an_oversized_file_before_reading_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         let resource = std::fs::File::create(dir.path().join("ebin/probe.app")).unwrap();
         resource
@@ -6710,7 +6765,7 @@ mod tests {
 
     #[test]
     fn application_resource_must_match_manifest_identity() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         std::fs::write(
             dir.path().join("ebin/probe.app"),
@@ -6734,7 +6789,7 @@ mod tests {
 
     #[test]
     fn otp_profile_rejects_an_elixir_application_dependency() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         std::fs::write(
             dir.path().join("ebin/probe.app"),
@@ -6758,7 +6813,7 @@ mod tests {
 
     #[test]
     fn minimal_profile_requires_declared_application_dependencies() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         std::fs::write(
             dir.path().join("ebin/probe.app"),
@@ -6808,7 +6863,7 @@ mod tests {
 
     #[test]
     fn publishes_the_built_binary_to_the_requested_path() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = cargo_test_tempdir().expect("tempdir");
         let built = dir.path().join("target/release/dreamvm");
         std::fs::create_dir_all(built.parent().unwrap()).expect("target dir");
         std::fs::write(&built, b"assembled-dreamvm").expect("built binary");
@@ -6826,7 +6881,7 @@ mod tests {
     /// project before an assembled binary can be built.
     #[test]
     fn the_generated_crate_resolves_with_cargo() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = cargo_test_tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("src")).expect("mkdir");
         materialize_runtime_source(dir.path()).expect("extract runtime source bundle");
 

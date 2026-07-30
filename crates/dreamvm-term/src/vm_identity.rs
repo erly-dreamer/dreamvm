@@ -2164,24 +2164,23 @@ mod tests {
 
     #[test]
     fn concurrent_readers_never_observe_a_torn_wire_identity() {
-        let first = wire("reader-first@host", 11);
-        let second = wire("reader-second@host", 22);
+        let first_node = NodeName::parse("reader-first@host").unwrap();
+        let second_node = NodeName::parse("reader-second@host").unwrap();
         let non_distributed = non_distributed_wire_identity();
         let domain = VmIdentityDomain::new();
         let writer_domain = domain.clone();
-        let writer_first = first.clone();
-        let writer_second = second.clone();
+        let writer_first = first_node.clone();
+        let writer_second = second_node.clone();
         let writer = std::thread::spawn(move || {
             for index in 0..20_000 {
                 let token = writer_domain.begin_distribution_incarnation().unwrap();
-                let selected = if index % 2 == 0 {
-                    writer_first.clone()
+                let (selected_node, creation) = if index % 2 == 0 {
+                    (writer_first.clone(), index + 1)
                 } else {
-                    writer_second.clone()
+                    (writer_second.clone(), index + 1)
                 };
                 let mut reservation =
-                    NodeIdentityReservation::exact(selected.node().clone(), selected.creation())
-                        .unwrap();
+                    NodeIdentityReservation::exact(selected_node, creation).unwrap();
                 writer_domain
                     .activate_distribution(&token, &mut reservation)
                     .unwrap();
@@ -2191,8 +2190,11 @@ mod tests {
 
         for _ in 0..20_000 {
             let observed = domain.wire_identity();
+            let correlated = (observed.node() == &first_node
+                && !observed.creation().is_multiple_of(2))
+                || (observed.node() == &second_node && observed.creation().is_multiple_of(2));
             assert!(
-                observed == non_distributed || observed == first || observed == second,
+                observed == non_distributed || correlated,
                 "node and creation must come from one published snapshot"
             );
         }

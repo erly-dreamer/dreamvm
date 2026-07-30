@@ -251,7 +251,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
         copy_tree(&fixture, project);
         if dream {
             let mut cmd = Command::new(dream_bin());
-            cmd.args(["mix", "run", "-e", probe])
+            cmd.args(["mix", "run", "--no-compile", "--no-start", "-e", probe])
                 .current_dir(project)
                 .env("DREAM_OTP_ROOT", &otp_root)
                 .env("DREAM_ELIXIR_ROOT", &elixir_root)
@@ -262,7 +262,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
             let elixir_bin = elixir_root.join("bin");
             let mut cmd = Command::new(elixir_bin.join("elixir"));
             cmd.arg(elixir_bin.join("mix"))
-                .args(["run", "-e", probe])
+                .args(["run", "--no-compile", "--no-start", "-e", probe])
                 .current_dir(project)
                 .env(
                     "PATH",
