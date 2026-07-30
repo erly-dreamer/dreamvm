@@ -248,7 +248,9 @@ per event. Benchmarks are deferred per ADR 0015.
 
 - **Mock-async-adapter tests** (`session.rs` inline, `tests/reply_unwrapping.rs`):
   drive control-plane RPCs through `MockAsyncAdapter`; exercise
-  `BadRpc`, `RemoteRefused`, `UnexpectedReply`, `NodeDown` paths.
+  `BadRpc`, `RemoteRefused`, `UnexpectedReply`, `NodeDown` paths,
+  including strict validation of OTP's `matched` and `saved` setup
+  result items.
 - **Limit-enforcement test** (`session.rs` inline): the
   `max_duration` short-circuit fires in `check_duration` before any
   tracer read, so it is testable without a live peer. An in-memory

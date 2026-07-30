@@ -787,7 +787,9 @@ them with a concrete engineering blocker.
   bias risk is upstream; lifecycle correctness is exercised
   end-to-end.
 - Per-error-variant unit tests (`UnexpectedReply`,
-  `RemoteRefused`, `InvalidRecipe`).
+  `RemoteRefused`, `InvalidRecipe`). Setup reply validation accepts
+  only OTP's `matched` and `saved` list-item forms and reports the
+  offending term for malformed items.
 - All five gates green (build, test, clippy, fmt,
   check-layers).
 - Scope-doc Status set to `ready` (Release: v0.1) and the

@@ -565,15 +565,34 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceTokio
                     tail,
                 } if matches!(tail.as_ref(), Term::Nil) => {
                     for item in items {
-                        if let Term::Tuple(t) = item
-                            && t.len() == 4
-                            && atom_eq(&t[0], "matched")
-                        {
-                            return Err(TraceTokioClientError::TracePatternRefused {
-                                call: label,
-                                node: Box::new(t[1].clone()),
-                                rpc_error: Box::new(t[3].clone()),
-                            });
+                        match item {
+                            Term::Tuple(t)
+                                if t.len() == 3
+                                    && atom_eq(&t[0], "matched")
+                                    && matches!(&t[1], Term::Atom(_))
+                                    && is_nonnegative_integer(&t[2]) => {}
+                            Term::Tuple(t)
+                                if t.len() == 4
+                                    && atom_eq(&t[0], "matched")
+                                    && matches!(&t[1], Term::Atom(_))
+                                    && is_integer_zero(&t[2]) =>
+                            {
+                                return Err(TraceTokioClientError::TracePatternRefused {
+                                    call: label,
+                                    node: Box::new(t[1].clone()),
+                                    rpc_error: Box::new(t[3].clone()),
+                                });
+                            }
+                            Term::Tuple(t)
+                                if t.len() == 2
+                                    && atom_eq(&t[0], "saved")
+                                    && is_pattern_id(&t[1]) => {}
+                            _ => {
+                                return Err(TraceTokioClientError::UnexpectedReply {
+                                    call: label,
+                                    term: Box::new(item.clone()),
+                                });
+                            }
                         }
                     }
                     Ok(())
@@ -588,6 +607,38 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceTokio
             call: label,
             term: Box::new(reply.clone()),
         }),
+    }
+}
+
+fn is_nonnegative_integer(term: &Term) -> bool {
+    match term {
+        Term::SmallInteger(_) => true,
+        Term::Integer(value) => *value >= 0,
+        Term::BigInt(value) => value.sign == erly_etf::Sign::Positive,
+        _ => false,
+    }
+}
+
+fn is_integer_zero(term: &Term) -> bool {
+    match term {
+        Term::SmallInteger(value) => *value == 0,
+        Term::Integer(value) => *value == 0,
+        Term::BigInt(value) => {
+            value.sign == erly_etf::Sign::Positive && value.digits.iter().all(|digit| *digit == 0)
+        }
+        _ => false,
+    }
+}
+
+fn is_pattern_id(term: &Term) -> bool {
+    match term {
+        Term::Atom(_) => true,
+        Term::SmallInteger(value) => *value > 0,
+        Term::Integer(value) => *value > 0,
+        Term::BigInt(value) => {
+            value.sign == erly_etf::Sign::Positive && value.digits.iter().any(|digit| *digit != 0)
+        }
+        _ => false,
     }
 }
 
@@ -1135,6 +1186,75 @@ mod tests {
             },
         ]);
         assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_accepts_saved_pattern() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(Atom::known("saved")),
+                    Term::SmallInteger(1),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+
+        assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_rejects_malformed_match_items() {
+        let malformed_items = [
+            Term::Atom(Atom::known("matched")),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("unknown")),
+                Term::Atom(Atom::known("node@host")),
+                Term::SmallInteger(1),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::SmallInteger(7),
+                Term::SmallInteger(1),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::Atom(Atom::known("node@host")),
+                Term::Atom(Atom::known("one")),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::Atom(Atom::known("node@host")),
+                Term::SmallInteger(1),
+                Term::Atom(Atom::known("not_a_zero_count_failure")),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("saved")),
+                Term::SmallInteger(0),
+            ]),
+        ];
+
+        for item in malformed_items {
+            let reply = Term::Tuple(vec![
+                Term::Atom(Atom::known("ok")),
+                Term::List {
+                    elements: vec![item.clone()],
+                    tail: Box::new(Term::Nil),
+                },
+            ]);
+            let error = check_setup_reply("dbg:tp", &reply).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    TraceTokioClientError::UnexpectedReply {
+                        call: "dbg:tp",
+                        term,
+                    } if **term == item
+                ),
+                "expected UnexpectedReply for {item:?}, got {error:?}"
+            );
+        }
     }
 
     #[test]
