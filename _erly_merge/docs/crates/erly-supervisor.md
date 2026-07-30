@@ -513,7 +513,8 @@ hardening, no adversarial-input expectations.
   shared-backing clone because `Term`'s stack-safe `Drop` prevents moving
   fields out of variants in safe Rust. The child-start decoders move
   opaque info and failure terms from owned replies, including whole
-  malformed replies retained for diagnostics.
+  malformed replies retained for diagnostics. `get_childspec` likewise
+  moves the opaque map or legacy tuple from its owned success reply.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a
   workload that issues hundreds of `which_children` calls per second

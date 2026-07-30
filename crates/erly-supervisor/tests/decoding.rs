@@ -644,10 +644,22 @@ fn get_childspec_nil_reply_is_unexpected_reply() {
 fn get_childspec_ok_map_spec_passes_through() {
     // OTP-26+ returns ChildSpec as a map; the Term::Map variant should
     // round-trip through the opaque decoder unchanged.
-    let spec = Term::Map(vec![(atom_term("id"), atom_term("child1"))]);
-    let reply = Term::Tuple(vec![atom_term("ok"), spec.clone()]);
-    let result = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect("get_childspec");
-    assert_eq!(result, Some(spec));
+    let payload = vec![1, 2, 3, 4];
+    let payload_ptr = payload.as_ptr();
+    let spec = Term::Map(vec![(atom_term("id"), Term::Binary(payload))]);
+    let reply = Term::Tuple(vec![atom_term("ok"), spec]);
+    let result = parse_get_childspec_reply(reply, GET_CHILDSPEC)
+        .expect("get_childspec")
+        .expect("present spec");
+
+    let Term::Map(pairs) = &result else {
+        panic!("expected map spec");
+    };
+    let Term::Binary(payload) = &pairs[0].1 else {
+        panic!("expected binary child id");
+    };
+    assert_eq!(payload, &[1, 2, 3, 4]);
+    assert_eq!(payload.as_ptr(), payload_ptr);
 }
 
 // ===========================================================================

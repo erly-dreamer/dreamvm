@@ -373,7 +373,7 @@ fn extract_nonneg_int(t: &Term) -> Option<u64> {
 /// Reference: `lib/stdlib/src/supervisor.erl::get_childspec/2` spec,
 /// lines 752-758.
 pub fn parse_get_childspec_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Option<Term>, SupervisorError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -382,26 +382,32 @@ pub fn parse_get_childspec_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    match &term {
-        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "ok" => Ok(Some(fields[1].clone())),
-            Term::Atom(a) if a.as_str() == "error" => match &fields[1] {
-                Term::Atom(b) if b.as_str() == "not_found" => Ok(None),
-                _ => Err(SupervisorError::UnexpectedReply {
-                    call,
-                    term: Box::new(term),
-                }),
-            },
-            _ => Err(SupervisorError::UnexpectedReply {
-                call,
-                term: Box::new(term),
-            }),
-        },
-        _ => Err(SupervisorError::UnexpectedReply {
-            call,
-            term: Box::new(term),
-        }),
+    if matches!(
+        &term,
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "ok")
+    ) {
+        let Term::Tuple(fields) = &mut term else {
+            unreachable!("validated get_childspec success tuple");
+        };
+        return Ok(Some(
+            fields.pop().expect("validated get_childspec spec field"),
+        ));
     }
+    if matches!(
+        &term,
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error")
+                && matches!(&fields[1], Term::Atom(atom) if atom.as_str() == "not_found")
+    ) {
+        return Ok(None);
+    }
+    Err(SupervisorError::UnexpectedReply {
+        call,
+        term: Box::new(term),
+    })
 }
 
 // ---------------------------------------------------------------------------
