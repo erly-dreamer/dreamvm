@@ -436,14 +436,11 @@ pub fn bif_prim_file_get_cwd_0() -> Result<NativeOutcome, Exception> {
 
 /// `prim_file:set_cwd(Dirname) -> ok | {error, Posix}`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "set_cwd", arity = 1, cost = 1)]
-pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<NativeOutcome, Exception> {
     let Ok(path) = extract_path(&dirname) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match env::set_current_dir(&path) {
-        Ok(()) => Ok(ok_atom()),
-        Err(e) => Ok(error_posix(io_error_to_posix(&e))),
-    }
+    trap_posix_unit(move || env::set_current_dir(&path).map_err(|e| io_error_to_posix(&e)))
 }
 
 // ---------------------------------------------------------------------------
@@ -648,7 +645,10 @@ fn parse_write_modes(modes: &Term) -> Result<(bool, bool), Exception> {
 ///
 /// OTP defaults to `{time, local}` for the `#file_info{}` time fields.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file_info", arity = 2, cost = 5)]
-pub fn bif_prim_file_write_file_info_2(filename: Term, info: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_write_file_info_2(
+    filename: Term,
+    info: Term,
+) -> Result<NativeOutcome, Exception> {
     write_file_info_with_time_opt(&filename, &info, TimeOpt::Known(FileTimeFormat::Local))
 }
 
@@ -666,7 +666,7 @@ pub fn bif_prim_file_write_file_info_3(
     filename: Term,
     info: Term,
     opts: Term,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     write_file_info_with_time_opt(&filename, &info, time_opt_from_opts(&opts)?)
 }
 
@@ -679,27 +679,24 @@ fn write_file_info_with_time_opt(
     filename: &Term,
     info: &Term,
     time_opt: TimeOpt,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let fields = parse_write_file_info_record(info)?;
 
     let fmt = match time_opt {
         TimeOpt::Known(fmt) => fmt,
-        TimeOpt::Badarg => return Ok(error_named_reason("badarg")),
+        TimeOpt::Badarg => return Ok(NativeOutcome::Return(error_named_reason("badarg"))),
     };
 
     let update = match parse_write_file_info_fields(fields, fmt) {
         Some(update) => update,
-        None => return Ok(error_named_reason("badarg")),
+        None => return Ok(NativeOutcome::Return(error_named_reason("badarg"))),
     };
 
     let Ok(path) = extract_path(filename) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
 
-    match apply_write_file_info(&path, update) {
-        Ok(()) => Ok(ok_atom()),
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    trap_posix_unit(move || apply_write_file_info(&path, update))
 }
 
 struct FileInfoFields<'a> {
@@ -915,6 +912,19 @@ fn rustix_errno_to_posix(errno: rustix::io::Errno) -> PosixError {
     }
 }
 
+fn trap_posix_unit<F>(operation: F) -> Result<NativeOutcome, Exception>
+where
+    F: FnOnce() -> Result<(), PosixError> + Send + 'static,
+{
+    crate::trap::trap_io_cancellable_build(
+        move |_token| operation(),
+        |result| match result {
+            Ok(()) => ok_atom(),
+            Err(posix) => error_posix(posix),
+        },
+    )
+}
+
 // ---------------------------------------------------------------------------
 // prim_file:delete/1
 // ---------------------------------------------------------------------------
@@ -923,14 +933,11 @@ fn rustix_errno_to_posix(errno: rustix::io::Errno) -> PosixError {
 ///
 /// OTP reference: `prim_file:delete/1`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "delete", arity = 1, cost = 5)]
-pub fn bif_prim_file_delete_1(path: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_delete_1(path: Term) -> Result<NativeOutcome, Exception> {
     let Ok(p) = extract_path(&path) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::delete(&p) {
-        Ok(()) => Ok(ok_atom()),
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    trap_posix_unit(move || fs_ops::delete(&p))
 }
 
 // ---------------------------------------------------------------------------
@@ -941,14 +948,11 @@ pub fn bif_prim_file_delete_1(path: Term) -> Result<Term, Exception> {
 ///
 /// OTP reference: `prim_file:rename/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "rename", arity = 2, cost = 5)]
-pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<NativeOutcome, Exception> {
     let (Ok(from), Ok(to)) = (extract_path(&src), extract_path(&dst)) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::rename(&from, &to) {
-        Ok(()) => Ok(ok_atom()),
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    trap_posix_unit(move || fs_ops::rename(&from, &to))
 }
 
 // ---------------------------------------------------------------------------
@@ -959,14 +963,11 @@ pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<Term, Exception> {
 ///
 /// Single-level mkdir (not recursive). OTP reference: `prim_file:make_dir/1`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_dir", arity = 1, cost = 5)]
-pub fn bif_prim_file_make_dir_1(path: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_make_dir_1(path: Term) -> Result<NativeOutcome, Exception> {
     let Ok(p) = extract_path(&path) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::make_dir(&p) {
-        Ok(()) => Ok(ok_atom()),
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    trap_posix_unit(move || fs_ops::make_dir(&p))
 }
 
 // ---------------------------------------------------------------------------
@@ -977,14 +978,11 @@ pub fn bif_prim_file_make_dir_1(path: Term) -> Result<Term, Exception> {
 ///
 /// Remove an empty directory. OTP reference: `prim_file:del_dir/1`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "del_dir", arity = 1, cost = 5)]
-pub fn bif_prim_file_del_dir_1(path: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_del_dir_1(path: Term) -> Result<NativeOutcome, Exception> {
     let Ok(p) = extract_path(&path) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::del_dir(&p) {
-        Ok(()) => Ok(ok_atom()),
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    trap_posix_unit(move || fs_ops::del_dir(&p))
 }
 
 // ---------------------------------------------------------------------------
@@ -995,14 +993,11 @@ pub fn bif_prim_file_del_dir_1(path: Term) -> Result<Term, Exception> {
 ///
 /// Create a hard link. OTP reference: `prim_file:make_link/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_link", arity = 2, cost = 5)]
-pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<NativeOutcome, Exception> {
     let (Ok(e_path), Ok(n_path)) = (extract_path(&existing), extract_path(&new)) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::make_link(&e_path, &n_path) {
-        Ok(()) => Ok(ok_atom()),
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    trap_posix_unit(move || fs_ops::make_link(&e_path, &n_path))
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,14 +1009,11 @@ pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<Term, Exce
 /// Create a symbolic link. Unix-only (returns `{error, enotsup}` on non-Unix).
 /// OTP reference: `prim_file:make_symlink/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_symlink", arity = 2, cost = 5)]
-pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<Term, Exception> {
+pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<NativeOutcome, Exception> {
     let (Ok(e_path), Ok(n_path)) = (extract_path(&existing), extract_path(&new)) else {
-        return Ok(error_named_reason("badarg"));
+        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
-    match fs_ops::make_symlink(&e_path, &n_path) {
-        Ok(()) => Ok(ok_atom()),
-        Err(posix) => Ok(error_posix(posix)),
-    }
+    trap_posix_unit(move || fs_ops::make_symlink(&e_path, &n_path))
 }
 
 // ---------------------------------------------------------------------------

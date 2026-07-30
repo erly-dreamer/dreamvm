@@ -146,15 +146,17 @@ synchronously. This includes bounded handle reads, seeks, and truncation. They
 never call `Handle::block_on` from a scheduler thread.
 
 Operations that may hold a thread for a long time use DREAM's dirty-I/O trap
-path. `open`, handle `write`, path metadata and link reads, `get_cwd`,
-`read_line`, `pread`, `pwrite`, `sync`, `datasync`, `advise`, `allocate`,
-`copy`, and `sendfile` move their blocking work off the scheduler and park the
-BEAM process until the result is ready. Path reads decode filenames and time
-options before parking; workers return typed metadata, raw paths, or POSIX
-errors, and the process-owned reply term is built at resume. Open validates the
-filename and modes before parking, then performs the host open and post-open
-type check on the worker. Handle write validates and flattens iodata before
-parking, then checks cancellation between partial host writes.
+path. `open`, handle `write`, path metadata, mutation, directory, and link
+calls, cwd operations, file-info writes, `read_line`, `pread`, `pwrite`,
+`sync`, `datasync`, `advise`, `allocate`, `copy`, and `sendfile` move their
+blocking work off the scheduler and park the BEAM process until the result is
+ready. Path operations decode filenames and options before parking. File-info
+writes additionally validate and convert the complete record before worker
+admission. Workers return typed metadata, raw paths, or POSIX results, and the
+process-owned reply term is built at resume. Open validates the filename and
+modes before parking, then performs the host open and post-open type check on
+the worker. Handle write validates and flattens iodata before parking, then
+checks cancellation between partial host writes.
 `prim_file:read_line/1` keeps scanning until newline or EOF with no fixed
 line-size cap, so the complete scan runs on the worker and checks cancellation
 between reads. For `file:copy/2,3`, the interpreter performs only the pure

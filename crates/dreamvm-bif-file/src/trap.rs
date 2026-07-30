@@ -2,9 +2,10 @@
 //!
 //! Two shapes, chosen by op cost:
 //!
-//! - **Long-blocking ops** (`open`, handle `write`, path metadata and link
-//!   reads, `get_cwd`, `sync`, `datasync`, `advise`, `allocate`, `read_line`,
-//!   and `pread`/`pwrite`) offload to a worker and park the process on a trap
+//! - **Long-blocking ops** (`open`, handle `write`, path metadata, mutation,
+//!   directory, and link calls, cwd operations, file-info writes, `sync`,
+//!   `datasync`, `advise`, `allocate`, `read_line`, and `pread`/`pwrite`)
+//!   offload to a worker and park the process on a trap
 //!   ([`trap_io_cancellable`]); freeing the scheduler thread pays for the park.
 //!   Tokio supplies its blocking pool when present; a no-runtime scheduler
 //!   drive uses the VM's bounded standard-worker fallback.
