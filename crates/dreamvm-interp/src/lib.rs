@@ -7796,7 +7796,7 @@ fn dispatch_runtime_bif(
     // baseline-only apart from fixed wrapper costs.
     if module_name == "erlang" && func_name == "statistics" && arity == 1 {
         let key = match args[0].view() {
-            ReprView::Atom(a) => a.atom().as_str().to_string(),
+            ReprView::Atom(a) => a.atom().as_str(),
             _ => {
                 return Some(RuntimeBifDispatch::baseline(Err(
                     Exception::badarg_no_interner(),
@@ -7805,7 +7805,7 @@ fn dispatch_runtime_bif(
         };
         return Some(
             match dispatch::runtime_statistics::statistics_value(
-                &key,
+                key,
                 ctx,
                 caller.current_slot_reductions,
             ) {
@@ -7924,8 +7924,8 @@ fn dispatch_erlang_runtime_bif(
             // Tuple-form key: e.g. erlang:system_info({wordsize, internal}).
             // OTP source: erl_bif_info.c::system_info_1 -- handles both
             // atom keys and specific tuple keys like {wordsize, internal|external}.
-            let key = match args[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
+            let key: std::borrow::Cow<'_, str> = match args[0].view() {
+                ReprView::Atom(a) => std::borrow::Cow::Borrowed(a.atom().as_str()),
                 // `{allocator, A}` / `{allocator_sizes, A}` -- recon_alloc /
                 // observer_cli read these. OTP returns a per-instance info list
                 // for an enabled allocator, `false` for a disabled one, and
@@ -7983,14 +7983,18 @@ fn dispatch_erlang_runtime_bif(
                     // Unknown tuple shapes fall through to badarg (OTP-compat).
                     match (elems[0].view(), elems.get(1).map(|t| t.view())) {
                         (ReprView::Atom(head), Some(ReprView::Atom(tail))) => {
-                            format!("{}_{}", head.atom().as_str(), tail.atom().as_str())
+                            std::borrow::Cow::Owned(format!(
+                                "{}_{}",
+                                head.atom().as_str(),
+                                tail.atom().as_str()
+                            ))
                         }
                         _ => return Some(Err(Exception::badarg_no_interner())),
                     }
                 }
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            match dispatch::runtime_system_info::system_info_value(&key, ctx) {
+            match dispatch::runtime_system_info::system_info_value(key.as_ref(), ctx) {
                 Some(v) => Some(Ok(v)),
                 None => Some(Err(Exception::badarg_no_interner())),
             }
