@@ -252,6 +252,44 @@ fn code_path_queries_resolve_through_the_code_service() {
 }
 
 #[test]
+fn code_path_service_rejects_non_otp_argument_shapes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("path-argument-shapes");
+    compile(
+        &erlc,
+        &dir,
+        "code_path_argument_caller",
+        "-module(code_path_argument_caller).\n\
+         -export([run/0]).\n\
+         classify(Fun) ->\n\
+             try Fun() of _ -> returned\n\
+             catch error:function_clause -> function_clause\n\
+             end.\n\
+         run() ->\n\
+             {classify(fun() -> code:add_patha(path_atom) end),\n\
+              classify(fun() -> code:add_patha(<<\"path\">>) end),\n\
+              classify(fun() -> code:add_patha(\"path\", invalid_cache) end),\n\
+              classify(fun() -> code:where_is_file(file_atom) end),\n\
+              classify(fun() -> code:where_is_file(<<\"file.app\">>) end),\n\
+              classify(fun() -> code:replace_path(<<\"sample\">>, path_atom) end),\n\
+              classify(fun() -> code:replace_path(sample, <<\"path\">>) end)}.\n",
+    );
+
+    let result = drive_caller(&dir, "code_path_argument_caller");
+    let fields = result.as_tuple().expect("argument classification tuple");
+    assert_eq!(fields.len(), 7);
+    assert!(fields.iter().all(|field| {
+        matches!(field.view(), ReprView::Atom(value)
+            if value.atom().as_str() == "function_clause")
+    }));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");

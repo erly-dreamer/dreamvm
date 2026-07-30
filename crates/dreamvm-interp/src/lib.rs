@@ -5782,7 +5782,12 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     }));
                 }
             }
-            Some(Ok(atom("non_existing")))
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            match path_guard.as_deref().unwrap().which(&m) {
+                Some(path) => Some(Ok(charlist_from_str(&path.to_string_lossy()))),
+                None => Some(Ok(atom("non_existing"))),
+            }
         }
         // code:where_is_file(Filename) -> Absname | non_existing
         // OTP: code.erl where_is_file/1 -- resolve an arbitrary filename (e.g.
@@ -5790,12 +5795,16 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // `application:load/1` uses to locate an app's `.app` resource before
         // `file:consult`ing it, so it is on the daemon release-boot path.
         ("where_is_file", 1) => {
-            let Some(filename) = term_to_path_string(&args[0]) else {
+            let Some(filename) = term_to_charlist_string(&args[0]) else {
                 // `code.erl:1807` head-guards `is_list(File)` -> function_clause.
                 return Some(Err(Exception::function_clause_no_interner()));
             };
-            let _ = filename;
-            Some(Ok(atom("non_existing")))
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            match path_guard.as_deref().unwrap().where_is_file(&filename) {
+                Some(path) => Some(Ok(charlist_from_str(&path.to_string_lossy()))),
+                None => Some(Ok(atom("non_existing"))),
+            }
         }
         // code:is_loaded(Module) -> {file, Loaded} | false
         // OTP: code.erl is_loaded/1 -> code_server:is_loaded/1.
@@ -5961,8 +5970,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // (append). The 2-arity forms add OTP 26's cache flag, which does not
         // change DREAM's path list.
         //
-        // OTP: `code.erl add_path/1,2` guards `is_list(Dir) orelse is_atom(Dir)`
-        // (a non-string non-atom raises `function_clause`), then
+        // OTP: `code.erl add_path/1,2` guards `is_list(Dir)` and restricts the
+        // optional cache value to `cache | nocache`, then
         // `code_server:add_path/4` checks that the directory actually exists on
         // the filesystem before appending: a missing directory returns
         // `{error, bad_directory}` (verified OTP 29.0.1:
@@ -5978,19 +5987,21 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         | ("add_pathz", 2)
         | ("add_patha", 1)
         | ("add_patha", 2) => {
-            let Some(dir) = term_to_path_string(&args[0]) else {
-                // OTP: `is_list(Dir) orelse is_atom(Dir)` guard -> function_clause
-                // when neither (e.g. an integer). Re-use bad_directory for the
-                // charlist-decode failure since `term_to_path_string` only
-                // returns None on a non-string/non-atom argument whose individual
-                // character decode failed (it already handles atoms by
-                // stringifying them). The realistic path: an integer argument
-                // raises function_clause in OTP, but our interceptor catches the
-                // call before `code.erl` gets a chance to guard -- return
-                // `{error, bad_directory}` as a conservative safe fallback
-                // (same as an unparseable charlist in the old arm).
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            let Some(dir) = term_to_charlist_string(&args[0]) else {
+                return Some(Err(Exception::function_clause_no_interner()));
             };
+            if arity == 2
+                && !matches!(
+                    args[1].view(),
+                    ReprView::Atom(value)
+                        if matches!(value.atom().as_str(), "cache" | "nocache")
+                )
+            {
+                return Some(Err(Exception::function_clause_no_interner()));
+            }
+            if !std::path::Path::new(&dir).is_dir() {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            }
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             let path = path_guard.as_deref_mut().unwrap();
@@ -6130,11 +6141,25 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP source: `lib/kernel/src/code_server.erl::replace_path/6` +
         // `check_pars/2` + `get_name/1`.
         ("replace_path", 2) => {
-            let Some(name_atom) = module_atom(&args[0]) else {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_name")])));
+            let name = match args[0].view() {
+                ReprView::Atom(name) => name.atom().as_str().to_owned(),
+                ReprView::Nil | ReprView::Cons(_, _) => {
+                    let Some(name) = term_to_charlist_string(&args[0]) else {
+                        return Some(Err(Exception::function_clause_no_interner()));
+                    };
+                    name
+                }
+                _ => return Some(Err(Exception::function_clause_no_interner())),
             };
-            let Some(dir_str) = term_to_path_string(&args[1]) else {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            let dir_str = match args[1].view() {
+                ReprView::Atom(dir) => dir.atom().as_str().to_owned(),
+                ReprView::Nil | ReprView::Cons(_, _) => {
+                    let Some(dir) = term_to_charlist_string(&args[1]) else {
+                        return Some(Err(Exception::function_clause_no_interner()));
+                    };
+                    dir
+                }
+                _ => return Some(Err(Exception::function_clause_no_interner())),
             };
             let dir = std::path::PathBuf::from(&dir_str);
             // OTP `check_pars`: the new dir's app-name (from its basename) must
@@ -6154,17 +6179,15 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     .map(|(prefix, _)| prefix.to_string())
                     .unwrap_or(raw)
             };
-            if dir_app_name != name_atom.as_str() {
+            if dir_app_name != name {
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_name")])));
             }
-            // The normalized code service verifies this directory off-thread.
-            // This compatibility arm is reached only without that service.
+            if !dir.is_dir() {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            }
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
-            path_guard
-                .as_deref_mut()
-                .unwrap()
-                .replace_path(name_atom.as_str(), dir);
+            path_guard.as_deref_mut().unwrap().replace_path(&name, dir);
             Some(Ok(atom("true")))
         }
 
@@ -8178,23 +8201,29 @@ fn term_to_string(term: &Term) -> Option<String> {
     match term.view() {
         ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
         ReprView::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
-        ReprView::Nil => Some(String::new()),
-        ReprView::Cons(_, _) => {
-            // charlist -> String
-            let mut s = String::new();
-            for ch in proper_list_iter(term) {
-                if let ReprView::Int(c) = ch.view()
-                    && (0..=0x10FFFF).contains(&c)
-                    && let Some(ch) = char::from_u32(c as u32)
-                {
-                    s.push(ch);
-                } else {
-                    return None;
-                }
-            }
-            Some(s)
-        }
+        ReprView::Nil | ReprView::Cons(_, _) => term_to_charlist_string(term),
         _ => None,
+    }
+}
+
+/// Decode one proper list of Unicode codepoints without accepting other
+/// filename forms or an improper list tail.
+fn term_to_charlist_string(term: &Term) -> Option<String> {
+    let mut string = String::new();
+    let mut cursor = term;
+    loop {
+        match cursor.view() {
+            ReprView::Nil => return Some(string),
+            ReprView::Cons(head, tail) => {
+                let ReprView::Int(codepoint) = head.view() else {
+                    return None;
+                };
+                let codepoint = u32::try_from(codepoint).ok()?;
+                string.push(char::from_u32(codepoint)?);
+                cursor = tail;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -17026,6 +17055,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dreamvm_code_server::LoadedFilename::Path(std::path::PathBuf::from(path))
             }),
         };
+        let charlist = |term: &Term| term_to_charlist_string(term);
+        let atom_or_charlist = |term: &Term| match term.view() {
+            ReprView::Atom(atom) => Some(atom.atom().as_str().to_owned()),
+            ReprView::Nil | ReprView::Cons(_, _) => charlist(term),
+            _ => None,
+        };
+        let cache_option = |term: &Term| {
+            matches!(
+                term.view(),
+                ReprView::Atom(value)
+                    if matches!(value.atom().as_str(), "cache" | "nocache")
+            )
+        };
 
         match (function, arity) {
             ("ensure_loaded", 1) => {
@@ -17130,18 +17172,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             | ("add_pathz", 1)
             | ("add_pathz", 2)
             | ("add_patha", 1)
-            | ("add_patha", 2) => Some(CodeServiceOperation::AddPath {
-                path: std::path::PathBuf::from(term_to_path_string(&args[0])?),
-                prepend: function == "add_patha",
-            }),
+            | ("add_patha", 2) => {
+                if arity == 2 && !cache_option(&args[1]) {
+                    return None;
+                }
+                Some(CodeServiceOperation::AddPath {
+                    path: std::path::PathBuf::from(charlist(&args[0])?),
+                    prepend: function == "add_patha",
+                })
+            }
             ("replace_path", 2) => Some(CodeServiceOperation::ReplacePath {
-                application: module(&args[0])?.as_str().to_owned(),
-                path: std::path::PathBuf::from(term_to_path_string(&args[1])?),
+                application: atom_or_charlist(&args[0])?,
+                path: std::path::PathBuf::from(atom_or_charlist(&args[1])?),
             }),
             ("which", 1) => Some(CodeServiceOperation::Which(module(&args[0])?)),
-            ("where_is_file", 1) => Some(CodeServiceOperation::WhereIsFile(term_to_path_string(
-                &args[0],
-            )?)),
+            ("where_is_file", 1) => Some(CodeServiceOperation::WhereIsFile(charlist(&args[0])?)),
             _ => None,
         }
     }
@@ -49298,6 +49343,20 @@ mod tests {
             "add_patha/2 must prepend the requested directory"
         );
         drop(guard);
+
+        let missing = root.join("missing");
+        process.x_regs[0] = charlist_from_str(&missing.to_string_lossy());
+        let result = dispatch_code_bif(&mut process, &mut ctx, "add_patha", 1, &bif_resolver);
+        let Some(Ok(error)) = result else {
+            panic!("missing path must return an error tuple, got {result:?}");
+        };
+        let fields = error.as_tuple().expect("missing path error tuple");
+        assert!(matches!(fields.as_ref(), [tag, reason]
+                if matches!(tag.view(), ReprView::Atom(value) if value.atom().as_str() == "error")
+                    && matches!(reason.view(), ReprView::Atom(value)
+                        if value.atom().as_str() == "bad_directory")));
+        assert!(!code_path.read().unwrap().get_path().contains(&missing));
+
         let _ = std::fs::remove_dir_all(root);
     }
 
