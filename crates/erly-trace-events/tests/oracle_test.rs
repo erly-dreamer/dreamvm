@@ -16,6 +16,7 @@
 
 use erly_trace_events::TraceError;
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
@@ -138,16 +139,19 @@ fn check_entry(entry: &OracleEntry) {
         entry.fixture
     );
 
-    // Check that every expected tag appears at least once in the successfully
-    // decoded events. Frames that fail ETF/symbol decode are skipped (see
-    // module-level comment).
-    for expected_tag in &entry.event_tags {
-        assert!(
-            event_tags.iter().any(|t| t == expected_tag),
-            "fixture {}: expected tag `{expected_tag}` not found in events",
-            entry.fixture
-        );
-    }
+    assert_event_tag_set(&entry.fixture, &event_tags, &entry.event_tags);
+}
+
+fn assert_event_tag_set(fixture: &str, actual: &[String], expected: &[String]) {
+    // Frames that fail ETF/symbol decode are skipped (see module-level
+    // comment). Every successfully decoded tag must still match the OTP
+    // oracle in both directions.
+    let actual: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    let expected: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(
+        actual, expected,
+        "fixture {fixture}: decoded event tag set does not match OTP oracle"
+    );
 }
 
 fn tag_name(kind: &erly_trace_events::TraceEventKind) -> &'static str {
@@ -195,4 +199,25 @@ fn tag_name(kind: &erly_trace_events::TraceEventKind) -> &'static str {
         GcMajorEnd { .. } => "gc_major_end",
         GcMaxHeapSize { .. } => "gc_max_heap_size",
     }
+}
+
+#[test]
+fn event_tag_set_accepts_repeated_events() {
+    let actual = vec![
+        "call".to_owned(),
+        "return_from".to_owned(),
+        "call".to_owned(),
+    ];
+    let expected = vec!["call".to_owned(), "return_from".to_owned()];
+
+    assert_event_tag_set("repeated-events.trc", &actual, &expected);
+}
+
+#[test]
+#[should_panic(expected = "decoded event tag set does not match OTP oracle")]
+fn event_tag_set_rejects_unexpected_events() {
+    let actual = vec!["call".to_owned(), "unexpected".to_owned()];
+    let expected = vec!["call".to_owned()];
+
+    assert_event_tag_set("unexpected-event.trc", &actual, &expected);
 }

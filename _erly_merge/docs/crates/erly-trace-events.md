@@ -896,7 +896,8 @@ exposed via `TraceEvent::Drop(N)` with the count.
   cleanly too).
 - **Differential oracle.** Per ADR 0008. Probe drives
   `dbg:trace_client(file, _)` and emits a per-event TOML
-  digest; our parser's output matches. Regenerate via
+  digest; our parser's frame totals, drop totals, timestamp
+  presence, and exact distinct event-tag set match. Regenerate via
   `cargo xtask gen-trace-events-oracle` against
   `mise.toml`-pinned OTP. The oracle is the load-bearing
   correctness check for tag-shape parsing -- property tests
