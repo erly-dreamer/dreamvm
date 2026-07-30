@@ -22,6 +22,7 @@
 
 use dreamvm_error::Exception;
 use dreamvm_process::{Process, ProcessStatus};
+use dreamvm_resources::Resource;
 #[cfg(test)]
 use dreamvm_term::Pid;
 use dreamvm_term::{ReprView, Term};
@@ -80,14 +81,22 @@ fn binary(s: &str) -> Term {
 /// - `initial_call == {dreamvm_native, TypeName, 0}` -- every host installed
 ///   through `Scheduler::install_rust_host` (gen_server / supervisor / async /
 ///   thread + the system-host roles).
-fn native_type_of(proc: &Process) -> Option<String> {
+fn native_type_of(proc: &Process) -> Option<&str> {
     if proc.flags.is_fiber {
-        return Some("fiber".to_string());
+        return Some("fiber");
     }
     match proc.initial_call.as_ref() {
-        Some((m, f, _)) if m.atom().as_str() == NATIVE_MODULE => {
-            Some(f.atom().as_str().to_string())
-        }
+        Some((m, f, _)) if m.atom().as_str() == NATIVE_MODULE => Some(f.atom().as_str()),
+        _ => None,
+    }
+}
+
+fn native_type_atom(proc: &Process) -> Option<Atom> {
+    if proc.flags.is_fiber {
+        return Some(Atom::known("fiber"));
+    }
+    match proc.initial_call.as_ref() {
+        Some((m, f, _)) if m.atom().as_str() == NATIVE_MODULE => Some(f.atom().clone()),
         _ => None,
     }
 }
@@ -188,15 +197,15 @@ fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> (Term, u32) {
 
 /// Collect the native pids in a stable (pid-sorted) order, paired with their
 /// type name. This scans the process table; the caller pages the result.
-fn collect_natives(ctx: &ProcessBifCtx<'_>) -> (Vec<(dreamvm_term::Pid, String)>, u32) {
+fn collect_natives(ctx: &ProcessBifCtx<'_>) -> (Vec<(dreamvm_term::Pid, Atom)>, u32) {
     let mut visited = 0u32;
-    let mut natives: Vec<(dreamvm_term::Pid, String)> = ctx
+    let mut natives: Vec<(dreamvm_term::Pid, Atom)> = ctx
         .table
         .iter_pids()
         .filter_map(|pid| {
             visited = visited.saturating_add(1);
             let process = ctx.table.get(&pid)?;
-            let ty = native_type_of(process)?;
+            let ty = native_type_atom(process)?;
             Some((process.pid.clone(), ty))
         })
         .collect();
@@ -209,25 +218,37 @@ struct NativePage {
     visited: u32,
 }
 
+struct NativeInfoSnapshot {
+    natives: Vec<(dreamvm_term::Pid, Atom)>,
+}
+
 /// Build the `native_info/0`-style page `{Page, Continuation}` starting at
 /// `offset` into the pid-sorted native list. `Page` is a list of
 /// `{Pid, TypeAtom}`; `Continuation` is `'$end_of_natives'` when the walk is
-/// complete, else `{'$dreamvm_native_info_cont', NextOffset}`.
-fn page_from(ctx: &ProcessBifCtx<'_>, offset: usize) -> NativePage {
-    let (natives, visited) = collect_natives(ctx);
+/// complete, else an opaque snapshot resource plus its next offset.
+fn page_from_snapshot(
+    natives: &[(dreamvm_term::Pid, Atom)],
+    snapshot: &Resource<NativeInfoSnapshot>,
+    offset: usize,
+    visited: u32,
+) -> NativePage {
     let end = (offset + NATIVE_INFO_PAGE).min(natives.len());
     let slice = natives.get(offset..end).unwrap_or(&[]);
 
     let mut page = Term::nil();
     for (pid, ty) in slice.iter().rev() {
-        let entry = Term::tuple(vec![Term::pid(pid.clone()), atom(ty)]);
+        let entry = Term::tuple(vec![Term::pid(pid.clone()), Term::atom(ty.clone())]);
         page = Term::cons(entry, page);
     }
 
     let continuation = if end >= natives.len() {
         atom("$end_of_natives")
     } else {
-        Term::tuple(vec![atom(CONT_TAG), Term::int(end as i64)])
+        Term::tuple(vec![
+            atom(CONT_TAG),
+            Term::resource(snapshot.as_resource_ref()),
+            Term::int(end as i64),
+        ])
     };
     NativePage {
         term: Term::tuple(vec![page, continuation]),
@@ -288,7 +309,7 @@ fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &dreamvm_term::Pid) -> (Term, u32) {
 ///   [`NATIVE_INFO_PAGE`] entries with a continuation.
 /// - `native_info(Pid)`: **O(1)** process lookup plus one reduction per
 ///   dangling-import and NIF-interception entry copied into its node-wide lens.
-/// - `native_info(Continuation)`: same class as `native_info/0`.
+/// - `native_info(Continuation)`: **O(page_size)** snapshot read.
 ///
 /// Returns `None` for any `(func_name, arity)` outside `native_info/{0,1}` so
 /// the caller falls through to the layer-6 `dreamvm_mod` BIF table (where
@@ -301,7 +322,13 @@ pub(crate) fn dispatch(
 ) -> Option<NativeInfoDispatch> {
     match (func_name, arity) {
         ("native_info", 0) => {
-            let page = page_from(ctx, 0);
+            let (natives, visited) = collect_natives(ctx);
+            let snapshot = Resource::new_unregistered(NativeInfoSnapshot { natives });
+            let page = snapshot
+                .with_value(|snapshot_value| {
+                    page_from_snapshot(&snapshot_value.natives, &snapshot, 0, visited)
+                })
+                .expect("fresh native-info snapshot is open");
             Some(NativeInfoDispatch {
                 result: Ok(page.term),
                 extra_reductions: page.visited,
@@ -313,8 +340,8 @@ pub(crate) fn dispatch(
 }
 
 /// `native_info/1`: polymorphic on its argument (the `ets:select/1` idiom).
-/// A pid is the per-pid lens; the opaque `{'$dreamvm_native_info_cont', N}`
-/// continuation resumes a `native_info/0` walk; anything else is `badarg`.
+/// A pid is the per-pid lens; the opaque snapshot continuation resumes a
+/// `native_info/0` walk; anything else is `badarg`.
 fn native_info_1(arg: &Term, ctx: &ProcessBifCtx<'_>) -> NativeInfoDispatch {
     match arg.view() {
         ReprView::Pid(pid) => {
@@ -330,18 +357,52 @@ fn native_info_1(arg: &Term, ctx: &ProcessBifCtx<'_>) -> NativeInfoDispatch {
             }
         }
         ReprView::Tuple(elems)
-            if elems.len() == 2
+            if elems.len() == 3
                 && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == CONT_TAG) =>
         {
-            match elems[1].view() {
-                ReprView::Int(n) if n >= 0 => {
-                    let page = page_from(ctx, n as usize);
-                    NativeInfoDispatch {
-                        result: Ok(page.term),
-                        extra_reductions: page.visited,
-                    }
-                }
-                _ => NativeInfoDispatch {
+            let Some(resource_ref) = elems[1].as_resource() else {
+                return NativeInfoDispatch {
+                    result: Err(Exception::badarg_no_interner()),
+                    extra_reductions: 0,
+                };
+            };
+            let ReprView::Int(offset) = elems[2].view() else {
+                return NativeInfoDispatch {
+                    result: Err(Exception::badarg_no_interner()),
+                    extra_reductions: 0,
+                };
+            };
+            let Ok(offset) = usize::try_from(offset) else {
+                return NativeInfoDispatch {
+                    result: Err(Exception::badarg_no_interner()),
+                    extra_reductions: 0,
+                };
+            };
+            let Ok(snapshot) = Resource::<NativeInfoSnapshot>::from_resource_ref(resource_ref)
+            else {
+                return NativeInfoDispatch {
+                    result: Err(Exception::badarg_no_interner()),
+                    extra_reductions: 0,
+                };
+            };
+            match snapshot.with_value(|snapshot_value| {
+                page_from_snapshot(
+                    &snapshot_value.natives,
+                    &snapshot,
+                    offset,
+                    snapshot_value
+                        .natives
+                        .len()
+                        .saturating_sub(offset)
+                        .min(NATIVE_INFO_PAGE)
+                        .min(u32::MAX as usize) as u32,
+                )
+            }) {
+                Ok(page) => NativeInfoDispatch {
+                    result: Ok(page.term),
+                    extra_reductions: page.visited,
+                },
+                Err(_) => NativeInfoDispatch {
                     result: Err(Exception::badarg_no_interner()),
                     extra_reductions: 0,
                 },
@@ -584,9 +645,17 @@ mod tests {
         assert_eq!(first.extra_reductions, total as u32);
         let (page1, cont1) = page_parts(&first.result.unwrap());
         assert_eq!(page1.len(), NATIVE_INFO_PAGE, "first page is capped");
-        // cont1 = {'$dreamvm_native_info_cont', NATIVE_INFO_PAGE}
+        drop(ctx);
+        for _ in 0..10 {
+            let pid = table.spawn(SpawnOpts::default());
+            stamp_native(&mut table, &pid, "thread");
+        }
+        let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
+
+        // The continuation owns the point-in-time snapshot. Later processes
+        // neither force a process-table rescan nor appear in its remaining page.
         let second = dispatch("native_info", 1, std::slice::from_ref(&cont1), &ctx).unwrap();
-        assert_eq!(second.extra_reductions, total as u32);
+        assert_eq!(second.extra_reductions, 40);
         let (page2, cont2) = page_parts(&second.result.unwrap());
         assert_eq!(page2.len(), 40, "second page holds the remainder");
         assert_eq!(cont2, atom("$end_of_natives"), "the walk terminates");
