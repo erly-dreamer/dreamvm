@@ -122,7 +122,7 @@ pub fn info(
     rpc: &mut Rpc,
     pid: Pid,
     keys: ProcessInfoKeys,
-) -> Result<(PendingId, DistMessage, ReplyParser<ProcessInfo>), ClusterError>;
+) -> Result<(PendingId, DistMessage, ReplyParser<Option<ProcessInfo>>), ClusterError>;
 
 pub fn registered(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<RegisteredEntry>>), ClusterError>;
 
@@ -181,9 +181,10 @@ A caller wanting `initial_call` or `parent` constructs its own
 `ProcessInfoKeys` set rather than waiting for the default to
 grow; the typed surface accepts every documented variant.
 
-`ProcessInfo` is the typed record the parser produces. Every
-field is `Option<T>` because `process_info/2` returns only the
-keys it could resolve. Field types use `erly-symbols`
+`info` returns `None` when OTP replies `undefined` because the
+process exited, otherwise `Some(ProcessInfo)`. Every field in
+`ProcessInfo` is `Option<T>` because `process_info/2` returns
+only the keys it could resolve. Field types use `erly-symbols`
 (`Atom`, `Pid`, `Reference`) and bare integer/string types.
 
 `ProcessInfoMfa` -- a typed `(module, function, arity, source_loc)`
