@@ -13,14 +13,20 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+rustc-hash = { workspace = true }
 smallvec = { version = "1", features = ["union"] }
 
 [dev-dependencies]
+criterion = { workspace = true }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 erly-symbols = { workspace = true }
 serde = { workspace = true }
 stats_alloc = "0.1"
 toml = { workspace = true }
+
+[[bench]]
+name = "read_contention"
+harness = false
 
 [lints]
 workspace = true

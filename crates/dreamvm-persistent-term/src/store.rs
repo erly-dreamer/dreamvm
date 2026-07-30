@@ -1,9 +1,11 @@
 //! Per-VM storage and memory accounting for `persistent_term`.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dreamvm_term::{Arena, OffHeapTerm, ReprView, Term};
+use rustc_hash::FxHasher;
 use smallvec::SmallVec;
 
 // ---------------------------------------------------------------------------
@@ -186,18 +188,31 @@ pub(crate) enum PutNewOutcome {
 /// A persistent_term value guaranteed off-heap (table-owned `Box`-RAII cells,
 /// not any process's collectable young `Region`).
 ///
-/// The compile-time half of the store's ownership-boundary guard. The store
-/// holds `HashMap<Term, OffHeap>`, and an `OffHeap` can ONLY be built by
-/// [`OffHeapTerm::detach`] (`copy_into(off_heap)` + the debug tripwire), so a
-/// value cannot be stored by a sharing `clone` that would dangle after the
-/// putting process GCs. `Deref<Target = Term>` keeps read sites unchanged.
+/// The compile-time half of the store's ownership-boundary guard. Every shard
+/// holds `HashMap<OffHeap, OffHeap>`, and an `OffHeap` can only be built by
+/// [`OffHeapTerm::detach`] (`copy_into(off_heap)` plus the debug tripwire), so
+/// no stored root can share a cell that dangles after the putting process GCs.
+/// `Deref<Target = Term>` keeps read sites unchanged.
 ///
 /// This is the shared [`dreamvm_term::OffHeapTerm`] primitive (the same detach
 /// ETS and the timer wheel use); the store has no value-specific behaviour
 /// beyond `detach` / `into_term` / `Deref` / `PartialEq<Term>`, so it is a plain
 /// alias rather than a wrapper.
 type OffHeap = OffHeapTerm;
+type StoreMap = HashMap<OffHeap, OffHeap>;
+type ReadGuards<'a> = SmallVec<[RwLockReadGuard<'a, StoreMap>; SHARD_COUNT]>;
+type WriteGuards<'a> = SmallVec<[RwLockWriteGuard<'a, StoreMap>; SHARD_COUNT]>;
 type InfoSnapshot = SmallVec<[(OffHeap, OffHeap); 8]>;
+
+/// Number of independent point-operation locks. Must remain a power of two.
+const SHARD_COUNT: usize = 16;
+const SHARD_MASK: u64 = (SHARD_COUNT as u64) - 1;
+
+fn shard_index(key: &Term) -> usize {
+    let mut hasher = FxHasher::default();
+    key.hash(&mut hasher);
+    (hasher.finish() & SHARD_MASK) as usize
+}
 
 /// Per-VM persistent-term store.
 ///
@@ -207,25 +222,45 @@ type InfoSnapshot = SmallVec<[(OffHeap, OffHeap); 8]>;
 /// [`OffHeapTerm`], guaranteeing at compile time that no stored value shares a
 /// process-collectable arena cell.
 pub struct PersistentTermTable {
-    inner: RwLock<HashMap<OffHeap, OffHeap>>,
+    shards: [RwLock<StoreMap>; SHARD_COUNT],
 }
 
 impl PersistentTermTable {
     /// Create a new, empty table.
     pub fn new() -> Self {
         Self {
-            inner: RwLock::new(HashMap::new()),
+            shards: core::array::from_fn(|_| RwLock::new(HashMap::new())),
         }
     }
 
-    /// Acquire a shared (read) lock. Panics on lock poisoning.
-    fn read(&self) -> RwLockReadGuard<'_, HashMap<OffHeap, OffHeap>> {
-        self.inner.read().expect("persistent-term RwLock poisoned")
+    /// Acquire one key's shared shard lock. Panics on lock poisoning.
+    fn read(&self, key: &Term) -> RwLockReadGuard<'_, StoreMap> {
+        self.shards[shard_index(key)]
+            .read()
+            .expect("persistent-term shard poisoned")
     }
 
-    /// Acquire an exclusive (write) lock. Panics on lock poisoning.
-    fn write(&self) -> RwLockWriteGuard<'_, HashMap<OffHeap, OffHeap>> {
-        self.inner.write().expect("persistent-term RwLock poisoned")
+    /// Acquire one key's exclusive shard lock. Panics on lock poisoning.
+    fn write(&self, key: &Term) -> RwLockWriteGuard<'_, StoreMap> {
+        self.shards[shard_index(key)]
+            .write()
+            .expect("persistent-term shard poisoned")
+    }
+
+    /// Acquire every shared lock in shard order for a coherent VM-wide view.
+    fn read_all(&self) -> ReadGuards<'_> {
+        self.shards
+            .iter()
+            .map(|shard| shard.read().expect("persistent-term shard poisoned"))
+            .collect()
+    }
+
+    /// Acquire every exclusive lock in shard order for an atomic VM-wide edit.
+    fn write_all(&self) -> WriteGuards<'_> {
+        self.shards
+            .iter()
+            .map(|shard| shard.write().expect("persistent-term shard poisoned"))
+            .collect()
     }
 
     /// Insert or replace the value for `key`, returning the previous value if
@@ -237,8 +272,11 @@ impl PersistentTermTable {
     /// out from under the table. A reader always receives its own copy (see
     /// [`PersistentTermTable::get`]), never an alias into this storage.
     pub fn put(&self, key: Term, value: Term) -> Option<Term> {
+        let shard_index = shard_index(&key);
         let key = OffHeap::detach(&key);
-        self.write()
+        self.shards[shard_index]
+            .write()
+            .expect("persistent-term shard poisoned")
             .insert(key, OffHeap::detach(&value))
             .map(OffHeap::into_term)
     }
@@ -258,12 +296,15 @@ impl PersistentTermTable {
     /// `erase/1`.
     pub(crate) fn put_new(&self, key: Term, value: Term) -> PutNewOutcome {
         use std::collections::hash_map::Entry;
-        // Off-heap before storage (see `put` -- same table-owned discipline).
+        // Off-heap before storage, following `put`'s table-owned discipline.
         // The `=:=` compare against the incoming `value` is value-based, so
         // off-heaping first does not change the present-with-same-value branch.
+        let shard_index = shard_index(&key);
         let key = OffHeap::detach(&key);
         let value = OffHeap::detach(&value);
-        let mut guard = self.write();
+        let mut guard = self.shards[shard_index]
+            .write()
+            .expect("persistent-term shard poisoned");
         match guard.entry(key) {
             Entry::Vacant(e) => {
                 e.insert(value);
@@ -287,19 +328,21 @@ impl PersistentTermTable {
     /// [`erase`](Self::erase) could invalidate.
     pub fn get(&self, key: &Term) -> Option<Term> {
         let mut arena = Arena::current();
-        self.read().get(key).map(|v| v.copy_into(&mut arena))
+        self.read(key).get(key).map(|v| v.copy_into(&mut arena))
     }
 
     /// Remove the entry for `key`. Returns `true` if it was present.
     pub fn erase(&self, key: &Term) -> bool {
-        self.write().remove(key).is_some()
+        self.write(key).remove(key).is_some()
     }
 
     /// Remove all entries. Returns the count removed.
     pub fn erase_all(&self) -> usize {
-        let mut guard = self.write();
-        let count = guard.len();
-        guard.clear();
+        let mut guards = self.write_all();
+        let count = guards.iter().map(|shard| shard.len()).sum();
+        for shard in &mut guards {
+            shard.clear();
+        }
         count
     }
 
@@ -326,8 +369,10 @@ impl PersistentTermTable {
     /// after releasing it. The inline capacity keeps ordinary small tables from
     /// allocating their snapshot vector.
     fn info_snapshot(&self) -> InfoSnapshot {
-        self.read()
+        let guards = self.read_all();
+        guards
             .iter()
+            .flat_map(|shard| shard.iter())
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
     }
@@ -348,9 +393,11 @@ impl PersistentTermTable {
         // Copy OUT into the reader's arena (see `get`): the returned terms are
         // the reader's to own/GC, never aliases into the table-owned store.
         let mut arena = Arena::current();
-        self.read()
+        let guards = self.read_all();
+        guards
             .iter()
-            .map(|(k, v)| (k.copy_into(&mut arena), v.copy_into(&mut arena)))
+            .flat_map(|shard| shard.iter())
+            .map(|(key, value)| (key.copy_into(&mut arena), value.copy_into(&mut arena)))
             .collect()
     }
 }
@@ -364,6 +411,8 @@ impl Default for PersistentTermTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
 
     #[test]
     fn info_snapshot_releases_the_lock_and_retains_detached_roots() {
@@ -373,11 +422,12 @@ mod tests {
         let snapshot = table.info_snapshot();
         let expected = PersistentTermTable::measure_info_snapshot(&snapshot);
 
-        let write_guard = table
-            .inner
-            .try_write()
-            .expect("info snapshot must release the table read lock");
-        drop(write_guard);
+        for shard in &table.shards {
+            let write_guard = shard
+                .try_write()
+                .expect("info snapshot must release every shard read lock");
+            drop(write_guard);
+        }
         table.erase_all();
 
         assert_eq!(expected.0, 1);
@@ -386,5 +436,110 @@ mod tests {
             expected,
             "detached roots must outlive later table mutation"
         );
+    }
+
+    #[test]
+    fn point_reads_on_distinct_shards_do_not_share_a_lock() {
+        let first = Term::int(0);
+        let second_value = (1..)
+            .find(|candidate| shard_index(&Term::int(*candidate)) != shard_index(&first))
+            .expect("integer keys must cover multiple shards");
+        let second = Term::int(second_value);
+
+        let table = Arc::new(PersistentTermTable::new());
+        table.put(first.clone(), Term::int(10));
+        table.put(second, Term::int(20));
+
+        let blocked_shard = shard_index(&first);
+        let write_guard = table.shards[blocked_shard]
+            .write()
+            .expect("persistent-term shard poisoned");
+        let reader_table = Arc::clone(&table);
+        let (sender, receiver) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            sender
+                .send(
+                    reader_table
+                        .get(&Term::int(second_value))
+                        .and_then(|term| term.as_int()),
+                )
+                .expect("test receiver remains live");
+        });
+
+        let result = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("another shard's point read must not wait for this write lock");
+        drop(write_guard);
+        reader.join().expect("persistent-term reader panicked");
+
+        assert_eq!(result, Some(20));
+    }
+
+    #[test]
+    fn concurrent_put_new_keeps_one_exact_duplicate_key_winner() {
+        let table = Arc::new(PersistentTermTable::new());
+        let start = Arc::new(Barrier::new(3));
+        let (sender, receiver) = mpsc::channel();
+        let mut writers = Vec::new();
+
+        for value in [10, 20] {
+            let table = Arc::clone(&table);
+            let start = Arc::clone(&start);
+            let sender = sender.clone();
+            writers.push(std::thread::spawn(move || {
+                start.wait();
+                sender
+                    .send(table.put_new(Term::int(7), Term::int(value)))
+                    .expect("test receiver remains live");
+            }));
+        }
+
+        start.wait();
+        let first = receiver.recv().expect("first writer reports");
+        let second = receiver.recv().expect("second writer reports");
+        for writer in writers {
+            writer.join().expect("persistent-term writer panicked");
+        }
+
+        assert!(
+            matches!(
+                (first, second),
+                (
+                    PutNewOutcome::Inserted,
+                    PutNewOutcome::AlreadyPresentDifferent
+                ) | (
+                    PutNewOutcome::AlreadyPresentDifferent,
+                    PutNewOutcome::Inserted
+                )
+            ),
+            "one same-key insert must win atomically"
+        );
+        assert!(matches!(
+            table.get(&Term::int(7)).and_then(|term| term.as_int()),
+            Some(10 | 20)
+        ));
+    }
+
+    #[test]
+    fn vm_wide_operations_cover_every_shard() {
+        let table = PersistentTermTable::new();
+        let mut keys = [None; SHARD_COUNT];
+        for candidate in 0..10_000 {
+            let key = Term::int(candidate);
+            keys[shard_index(&key)].get_or_insert(candidate);
+            if keys.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        assert!(keys.iter().all(Option::is_some));
+
+        for key in keys.into_iter().flatten() {
+            table.put(Term::int(key), Term::int(key + 1));
+        }
+
+        assert_eq!(table.info().0, SHARD_COUNT);
+        assert_eq!(table.all_pairs().len(), SHARD_COUNT);
+        assert_eq!(table.erase_all(), SHARD_COUNT);
+        assert_eq!(table.info().0, 0);
     }
 }

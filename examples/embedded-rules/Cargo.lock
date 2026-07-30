@@ -1459,6 +1459,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "rustc-hash",
  "smallvec",
 ]
 

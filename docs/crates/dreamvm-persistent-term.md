@@ -31,10 +31,17 @@ and a fallback for direct dispatch without a VM context. That fallback behaves
 like an empty table for reads and erases, and returns `badarg` for writes because
 there is nowhere to retain them.
 
-The table is currently an `RwLock<HashMap<Term, Term>>`. Reads clone the stored
-value before returning it. That is different from OTP's shared literal-area
-representation, but it keeps ownership simple and safe: a process cannot retain
-a pointer into storage that a later write reclaims.
+The table uses sixteen `RwLock<HashMap<OffHeapTerm, OffHeapTerm>>` shards
+selected by exact term hash. Point reads and writes lock only one shard, so
+schedulers accessing different keys do not update one shared reader-count
+cache line. `put_new/2` keeps its compare and insert under that key's one write
+lock. VM-wide operations acquire every shard in fixed order, preserving
+coherent `get/0` and `info/0` snapshots and atomic test/reset erasure without
+lock-order cycles.
+
+Reads clone the stored value before returning it. That is different from OTP's
+shared literal-area representation, but it keeps ownership simple and safe: a
+process cannot retain a pointer into storage that a later write reclaims.
 
 The `ok`, `true`, and `false` results from point writes and erases use
 process-wide cached immediate atoms. Repeated operations therefore do not
@@ -47,9 +54,10 @@ no temporary element vector.
 `info/0` walks term structure with a bounded inline worklist. Immediate and
 shallow keys and values require no traversal allocation; deep or wide terms
 spill to heap storage while preserving iterative, stack-safe accounting.
-It clones detached roots into a small inline snapshot under the table read
-lock, then releases the lock before walking those roots. Writers are blocked
-only for the shallow snapshot, not for term-depth-dependent accounting.
+It clones detached roots into a small inline snapshot while holding all shard
+read locks, then releases the locks before walking those roots. Writers are
+blocked only for the shallow coherent snapshot, not for term-depth-dependent
+accounting.
 
 `get/0` and `info/0` report one raw reduction for each entry they inspect. The
 interpreter applies the active scheduling multiplier. Point operations report
@@ -64,8 +72,8 @@ only component that performs runtime accounting.
 
 - Missing `get/1` keys raise bare `badarg`, matching
   `erl_bif_persistent.c::get_1`.
-- `put_new/2` makes its compare-and-insert decision under one write lock. Its
-  equality check uses exact BEAM equality (`=:=`).
+- `put_new/2` makes its compare-and-insert decision under one shard write lock.
+  Its equality check uses exact BEAM equality (`=:=`).
 - `get/0` returns a proper list; callers must not depend on table iteration
   order.
 - `info/0` reports an estimated memory size based on stored term shapes and
@@ -80,10 +88,10 @@ shape only alongside a shared term representation and a scheduler/GC
 coordination design. Adding the coordination first would create unused
 machinery, while adding shared references first would make reclamation unsafe.
 
-A lock-free snapshot or hazard-pointer table is likewise a performance change,
-not a semantic requirement. Measure contention and value-copy cost before
-replacing the current table. Any new representation must preserve per-VM
-isolation and the existing observable behavior.
+A lock-free snapshot or hazard-pointer table is likewise a separate performance
+change, not a semantic requirement. Measure contention and value-copy cost
+before replacing the sharded table. Any new representation must preserve
+per-VM isolation and the existing observable behavior.
 
 ## Testing
 
@@ -93,6 +101,12 @@ isolation and the existing observable behavior.
   and result-list cons allocations.
 - `tests/info_allocations.rs` pins immediate-term memory accounting to zero
   traversal allocations.
+- `benches/read_contention.rs` keeps reader threads alive across iterations and
+  compares the real table with the former single-lock shape. On the loaded
+  development host, matched sixteen-reader runs put the sharded table between
+  30 and 72 percent below the legacy arm in wall time. Treat those percentages
+  as directional, load-qualified evidence; rerun the benchmark for a target
+  machine rather than carrying the wall values across hosts.
 - `tests/oracles/persistent_term_oracle.toml` carries the pinned-OTP value and
   exception oracle. Run `cargo xtask gen-persistent-term-oracle` after an OTP
   bump and review the diff.

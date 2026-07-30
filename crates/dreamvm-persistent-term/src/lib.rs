@@ -36,11 +36,11 @@
 //! an ETS lookup; the tradeoff is that writes coordinate reclamation with
 //! process heaps. This crate reproduces the observable behavior (per-VM
 //! isolation, the seven BIFs, `badarg` on the documented failures) over a
-//! `RwLock<HashMap<Term, Term>>`: reads clone the stored value, so a process can
-//! never hold a pointer into storage that a later write reclaims. The memory
-//! figure reported by `info/0` is a DREAM-side estimate proportional to term
-//! content, not a byte count, because DREAM's term layout differs from BEAM's
-//! boxed-pointer representation.
+//! sharded table: reads clone the stored value, so a process can never hold a
+//! pointer into storage that a later write reclaims. The memory figure reported
+//! by `info/0` is a DREAM-side estimate proportional to term content, not a byte
+//! count, because DREAM's term layout differs from BEAM's boxed-pointer
+//! representation.
 //!
 //! # Main entry points
 //!
@@ -67,12 +67,12 @@
 //!
 //! # Runtime stance
 //!
-//! Runtime-bound. The table is `Sync` (`Arc<PersistentTermTable>`) and guarded
-//! by an `RwLock`; it holds no scheduler or I/O of its own. Reads clone stored
-//! terms into the caller's arena; writes detach them into table-owned storage so
-//! a process garbage collection can never relocate or reclaim a stored value.
-//! Methods that take the lock panic on lock poisoning, matching the standard
-//! `RwLock` contract.
+//! Runtime-bound. The table is `Sync` (`Arc<PersistentTermTable>`) and uses
+//! key-selected `RwLock` shards; it holds no scheduler or I/O of its own. Reads
+//! clone stored terms into the caller's arena; writes detach them into
+//! table-owned storage so a process garbage collection can never relocate or
+//! reclaim a stored value. Methods that take a lock panic on lock poisoning,
+//! matching the standard `RwLock` contract.
 //!
 //! [`persistent_term`]: https://www.erlang.org/doc/man/persistent_term.html
 
