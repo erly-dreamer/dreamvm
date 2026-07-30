@@ -118,6 +118,12 @@ pub mod cpu_topology;
 mod dispatch;
 mod dispatch_trace;
 
+/// Cache host facts needed by `erlang:system_info/1` before BEAM work starts.
+#[doc(hidden)]
+pub fn warm_host_system_info() {
+    dispatch::runtime_system_info::warm_host_system_info();
+}
+
 #[doc(hidden)]
 pub use code_service::{
     AtomicLoadInput, CodeService, CodeServiceHandle, CodeServiceOperation, ModuleStatusRequest,

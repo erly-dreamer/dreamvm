@@ -95,6 +95,38 @@ fn read_nofile_limit() -> Option<i64> {
     }
 }
 
+struct HostSystemInfo {
+    cpu_topology: Option<crate::cpu_topology::CpuTopology>,
+    logical_processors: i64,
+    nofile_limit: i64,
+}
+
+impl HostSystemInfo {
+    fn detect() -> Self {
+        let logical_processors = crate::cpu_topology::online_count()
+            .map(|count| count as i64)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|parallelism| parallelism.get() as i64)
+                    .unwrap_or(1)
+            });
+        Self {
+            cpu_topology: crate::cpu_topology::detect(),
+            logical_processors,
+            nofile_limit: read_nofile_limit().unwrap_or(524_288),
+        }
+    }
+}
+
+fn host_system_info() -> &'static HostSystemInfo {
+    static HOST_SYSTEM_INFO: std::sync::OnceLock<HostSystemInfo> = std::sync::OnceLock::new();
+    HOST_SYSTEM_INFO.get_or_init(HostSystemInfo::detect)
+}
+
+pub(crate) fn warm_host_system_info() {
+    let _ = host_system_info();
+}
+
 /// Build the OTP crash-dump `procs` text binary from a slice of process
 /// snapshots. Called by the `"procs"` arm of `system_info_value`.
 ///
@@ -656,16 +688,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `available_parallelism` (the cpuset-visible count) when sysfs is
         // unreadable. OTP source: `erl_bif_info.c::system_info_1`
         // `am_logical_processors` -> `erts_get_logical_processors`.
-        "logical_processors" => {
-            let n = crate::cpu_topology::online_count()
-                .map(|c| c as i64)
-                .unwrap_or_else(|| {
-                    std::thread::available_parallelism()
-                        .map(|p| p.get() as i64)
-                        .unwrap_or(1)
-                });
-            Some(Term::from(n))
-        }
+        "logical_processors" => Some(Term::from(host_system_info().logical_processors)),
         // `logical_processors_available` -- the CPUs *available* to this VM,
         // i.e. after the cpuset / CPU-affinity mask is applied.
         // `available_parallelism` reflects exactly that mask.
@@ -1421,7 +1444,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: erts/preloaded/src/erlang.erl `cput_i2e/1`;
         //   erl_cpu_topology.c `get_cpu_topology_term`.
         "cpu_topology" | "cpu_topology_detected" => Some(
-            crate::cpu_topology::detect()
+            host_system_info()
+                .cpu_topology
+                .as_ref()
                 .map(|t| t.to_term())
                 .unwrap_or_else(|| atom("undefined")),
         ),
@@ -1489,12 +1514,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         "check_io" => {
             let int = |n: i64| Term::from(n);
             let pair = |k: &str, v: Term| tuple(vec![atom(k), v]);
-            // Best-effort max_fds: read RLIMIT_NOFILE from /proc/self/limits
-            // (Linux), or fall back to 524288 (the OTP 29.0.1 default on
-            // Linux with the default `ulimit -n`). We avoid libc/unsafe here
-            // (dreamvm-interp has `unsafe_code = "forbid"`); parsing
-            // /proc/self/limits is pure safe I/O.
-            let max_fds: i64 = read_nofile_limit().unwrap_or(524_288);
+            // The host snapshot is warmed before the scheduler starts running
+            // BEAM processes, so this query never reads procfs on-slot.
+            let max_fds = host_system_info().nofile_limit;
             let entry = {
                 let pairs = vec![
                     pair("name", atom("erts_poll")),
@@ -1787,6 +1809,17 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         super::system_info_value(key, &ctx)
+    }
+
+    #[test]
+    fn host_system_info_reuses_the_warmed_snapshot() {
+        super::warm_host_system_info();
+        let first = super::host_system_info();
+        let second = super::host_system_info();
+
+        assert!(std::ptr::eq(first, second));
+        assert!(first.logical_processors > 0);
+        assert!(first.nofile_limit > 0);
     }
 
     #[test]

@@ -1107,6 +1107,10 @@ impl Scheduler {
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
     ) -> Self {
+        // Host filesystem probes belong to VM setup, before any BEAM process
+        // can occupy this scheduler. `system_info/1` reads the cached snapshot.
+        dreamvm_interp::warm_host_system_info();
+
         let spawn_defaults = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
         // Register the bootstrap BIF before the table is frozen into the
         // dispatch structures below. The synthetic `dreamvm_fiber:boot/1`
