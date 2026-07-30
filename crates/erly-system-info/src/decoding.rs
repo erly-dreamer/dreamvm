@@ -14,7 +14,7 @@ use erly_etf::{
     expect_bool as etf_expect_bool, expect_list_ref as etf_expect_list_ref,
     expect_nonneg_integer as etf_expect_nonneg_integer, expect_tuple_ref as etf_expect_tuple_ref,
 };
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 use erly_symbols::NodeName;
 
 use crate::error::{ErrorKey, SystemInfoError, TermDescription};
@@ -37,14 +37,14 @@ use crate::types::{
 ///
 /// Returns `Ok(SystemInfoValue)` on success, or an error on shape mismatch.
 pub fn parse_system_info_reply(
-    term: Term,
+    mut term: Term,
     key: SystemInfoKey,
     call: &'static str,
 ) -> Result<SystemInfoValue, SystemInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SystemInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match key {
@@ -933,14 +933,14 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: &SystemInfoKey, val: 
 
 /// Parse the reply term from `erlang:statistics(Key)`.
 pub fn parse_statistics_reply(
-    term: Term,
+    mut term: Term,
     key: StatisticsKey,
     call: &'static str,
 ) -> Result<StatisticsValue, SystemInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SystemInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match key {
@@ -1041,13 +1041,13 @@ pub fn parse_statistics_reply(
 ///
 /// Unknown keys from newer OTP releases are silently ignored.
 pub fn parse_memory_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<MemorySnapshot, SystemInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SystemInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elems =
@@ -1094,14 +1094,14 @@ pub fn parse_memory_reply(
 
 /// Parse the reply from `erlang:memory(Type)` -- a single integer.
 pub fn parse_memory_one_reply(
-    term: Term,
+    mut term: Term,
     ty: MemoryType,
     call: &'static str,
 ) -> Result<u64, SystemInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SystemInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     expect_nonneg_integer(&term, ErrorKey::Memory(ty), call)
@@ -1118,10 +1118,10 @@ pub fn parse_nodes_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Vec<NodeName>, SystemInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SystemInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -1172,10 +1172,10 @@ pub fn parse_nodes_with_info_reply(
     opts: &NodesInfoOptions,
     call: &'static str,
 ) -> Result<Vec<NodeInfo>, SystemInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SystemInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -1278,14 +1278,14 @@ pub fn parse_nodes_with_info_reply(
 ///
 /// The BIF returns the previous value directly (not wrapped in `{ok, ...}`).
 pub fn parse_system_flag_reply(
-    term: Term,
+    mut term: Term,
     flag: &SystemFlag,
     call: &'static str,
 ) -> Result<SystemFlagPrevious, SystemInfoError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(SystemInfoError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let flag_name = flag.flag_name();

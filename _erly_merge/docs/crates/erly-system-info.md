@@ -6,7 +6,7 @@ Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 newer `SystemInfoKey` variants raise `badarg` on older peers,
 which `rpc:call/4` wraps in a `{badrpc, Reason}` envelope; the
-decoder's `is_badrpc` check surfaces it as `BadRpc`)
+decoder extracts that reason into `BadRpc`)
 
 ## What this crate is
 
@@ -218,6 +218,9 @@ pub enum ErrorKey {
     SystemFlag(&'static str),
 }
 ```
+
+`BadRpc` moves the peer's reason term into the error verbatim, preserving
+its nested storage.
 
 `UnexpectedReply` retains the malformed owned reply term verbatim.
 

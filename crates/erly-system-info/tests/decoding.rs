@@ -2313,8 +2313,25 @@ fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
 
-fn exit_tuple(reason: &str) -> Term {
-    Term::Tuple(vec![atom_term("EXIT"), atom_term(reason)])
+fn binary_reason() -> (Term, *const u8) {
+    let bytes = vec![1, 2, 3, 4];
+    let allocation = bytes.as_ptr();
+    (Term::Binary(bytes), allocation)
+}
+
+fn assert_binary_reason_moved(error: SystemInfoError, call: &'static str, allocation: *const u8) {
+    let SystemInfoError::BadRpc {
+        call: got_call,
+        reason,
+    } = error
+    else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(got_call, call);
+    let Term::Binary(bytes) = reason.as_ref() else {
+        panic!("expected binary reason");
+    };
+    assert_eq!(bytes.as_ptr(), allocation);
 }
 
 #[test]
@@ -2338,18 +2355,11 @@ fn system_info_badrpc_nodedown_returns_bad_rpc() {
 }
 
 #[test]
-fn system_info_badrpc_exit_preserves_reason() {
-    let reason = exit_tuple("system_limit");
-    let err = parse_system_info_reply(
-        badrpc(reason.clone()),
-        SystemInfoKey::ProcessCount,
-        SYSTEM_INFO,
-    )
-    .expect_err("badrpc");
-    let SystemInfoError::BadRpc { reason: got, .. } = err else {
-        panic!("expected BadRpc");
-    };
-    assert_eq!(*got, reason);
+fn system_info_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err = parse_system_info_reply(badrpc(reason), SystemInfoKey::ProcessCount, SYSTEM_INFO)
+        .expect_err("badrpc");
+    assert_binary_reason_moved(err, SYSTEM_INFO, allocation);
 }
 
 #[test]
@@ -2373,18 +2383,11 @@ fn statistics_badrpc_nodedown_returns_bad_rpc() {
 }
 
 #[test]
-fn statistics_badrpc_exit_preserves_reason() {
-    let reason = exit_tuple("badarg");
-    let err = parse_statistics_reply(
-        badrpc(reason.clone()),
-        StatisticsKey::Reductions,
-        STATISTICS,
-    )
-    .expect_err("badrpc");
-    let SystemInfoError::BadRpc { reason: got, .. } = err else {
-        panic!("expected BadRpc");
-    };
-    assert_eq!(*got, reason);
+fn statistics_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err = parse_statistics_reply(badrpc(reason), StatisticsKey::Reductions, STATISTICS)
+        .expect_err("badrpc");
+    assert_binary_reason_moved(err, STATISTICS, allocation);
 }
 
 #[test]
@@ -2403,13 +2406,10 @@ fn memory_badrpc_nodedown_returns_bad_rpc() {
 }
 
 #[test]
-fn memory_badrpc_exit_preserves_reason() {
-    let reason = exit_tuple("system_limit");
-    let err = parse_memory_reply(badrpc(reason.clone()), MEMORY).expect_err("badrpc");
-    let SystemInfoError::BadRpc { reason: got, .. } = err else {
-        panic!("expected BadRpc");
-    };
-    assert_eq!(*got, reason);
+fn memory_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err = parse_memory_reply(badrpc(reason), MEMORY).expect_err("badrpc");
+    assert_binary_reason_moved(err, MEMORY, allocation);
 }
 
 #[test]
@@ -2429,14 +2429,11 @@ fn memory_one_badrpc_nodedown_returns_bad_rpc() {
 }
 
 #[test]
-fn memory_one_badrpc_exit_preserves_reason() {
-    let reason = exit_tuple("undef");
-    let err = parse_memory_one_reply(badrpc(reason.clone()), MemoryType::Processes, MEMORY)
-        .expect_err("badrpc");
-    let SystemInfoError::BadRpc { reason: got, .. } = err else {
-        panic!("expected BadRpc");
-    };
-    assert_eq!(*got, reason);
+fn memory_one_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err =
+        parse_memory_one_reply(badrpc(reason), MemoryType::Processes, MEMORY).expect_err("badrpc");
+    assert_binary_reason_moved(err, MEMORY, allocation);
 }
 
 #[test]
@@ -2455,13 +2452,10 @@ fn nodes_badrpc_nodedown_returns_bad_rpc() {
 }
 
 #[test]
-fn nodes_badrpc_exit_preserves_reason() {
-    let reason = exit_tuple("badarg");
-    let err = parse_nodes_reply(badrpc(reason.clone()), NODES).expect_err("badrpc");
-    let SystemInfoError::BadRpc { reason: got, .. } = err else {
-        panic!("expected BadRpc");
-    };
-    assert_eq!(*got, reason);
+fn nodes_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
+    let err = parse_nodes_reply(badrpc(reason), NODES).expect_err("badrpc");
+    assert_binary_reason_moved(err, NODES, allocation);
 }
 
 #[test]
@@ -2483,16 +2477,13 @@ fn nodes_with_info_badrpc_nodedown_returns_bad_rpc() {
 }
 
 #[test]
-fn nodes_with_info_badrpc_exit_preserves_reason() {
-    let reason = exit_tuple("undef");
+fn nodes_with_info_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
     let filter = NodeFilter::Visible;
     let opts = NodesInfoOptions::default();
-    let err = parse_nodes_with_info_reply(badrpc(reason.clone()), &filter, &opts, NODES)
-        .expect_err("badrpc");
-    let SystemInfoError::BadRpc { reason: got, .. } = err else {
-        panic!("expected BadRpc");
-    };
-    assert_eq!(*got, reason);
+    let err =
+        parse_nodes_with_info_reply(badrpc(reason), &filter, &opts, NODES).expect_err("badrpc");
+    assert_binary_reason_moved(err, NODES, allocation);
 }
 
 #[test]
@@ -2513,13 +2504,10 @@ fn system_flag_badrpc_nodedown_returns_bad_rpc() {
 }
 
 #[test]
-fn system_flag_badrpc_exit_preserves_reason() {
-    let reason = exit_tuple("system_limit");
+fn system_flag_badrpc_moves_reason_storage() {
+    let (reason, allocation) = binary_reason();
     let flag = SystemFlag::SchedulersOnline(4);
-    let err = parse_system_flag_reply(badrpc(reason.clone()), &flag, "erlang:system_flag")
-        .expect_err("badrpc");
-    let SystemInfoError::BadRpc { reason: got, .. } = err else {
-        panic!("expected BadRpc");
-    };
-    assert_eq!(*got, reason);
+    let err =
+        parse_system_flag_reply(badrpc(reason), &flag, "erlang:system_flag").expect_err("badrpc");
+    assert_binary_reason_moved(err, "erlang:system_flag", allocation);
 }

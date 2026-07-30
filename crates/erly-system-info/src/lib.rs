@@ -90,7 +90,8 @@
 //! **Errors**: [`SystemInfoError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
 //! (the reply did not match the expected shape), and `DecodeKey` for
-//! specific field mismatches.
+//! specific field mismatches. `BadRpc` retains the peer's reason term
+//! verbatim without rebuilding its nested storage.
 //!
 //! ## Related crates
 //!
