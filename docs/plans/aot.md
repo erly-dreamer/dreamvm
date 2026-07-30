@@ -27,8 +27,10 @@ natively in the generated release proof. Scheduler-local reload, delete, and
 purge retirement is certified for both recursive and fused publication.
 Required process call tracing has generated-release proof that it keeps
 ordinary and recursive retained text inactive and runs through typed bytecode
-fallback. The remaining runtime-semantic certification is still open. AOT
-remains unavailable to users until the product-decision gate is complete.
+fallback. A separate generated release proves an ordinary retained entry exits
+on a specialization miss and replays through typed bytecode. The remaining
+runtime-semantic certification is still open. AOT remains unavailable to users
+until the product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -99,9 +101,11 @@ remains unavailable to users until the product-decision gate is complete.
 > typed bytecode fallback, with the latter policy certified against a real
 > local-call artifact. Reload, delete, and purge retirement are certified for
 > recursive and fused publication. Generated releases prove process call
-> tracing keeps otherwise retained ordinary and recursive entries
-> on typed bytecode fallback. Deoptimization, old-code execution, and broader
-> semantic modes are the next runtime boundaries.
+> tracing keeps otherwise retained ordinary and recursive entries on typed
+> bytecode fallback. An ordinary retained entry also has generated-release
+> proof of specialization-miss deoptimization to bytecode. Old-code execution,
+> recursive deoptimization, and broader semantic modes are the next runtime
+> boundaries.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -174,8 +178,11 @@ remains unavailable to users until the product-decision gate is complete.
   releases activate process call tracing in real BEAM code before reaching
   otherwise retained ordinary and recursive entries, observe no static
   execution attempt or completion, and preserve the pinned C BEAM results
-  through bytecode. Old-code execution, deoptimization, and broader
-  semantic-mode coverage remain open.
+  through bytecode. A generated release also enters an ordinary retained entry
+  with non-fixnum operands, observes no native completion after the guard miss,
+  and preserves the pinned C BEAM result through bytecode replay. Old-code
+  execution, recursive deoptimization, and broader semantic-mode coverage
+  remain open.
 
 ### A4 — certification and product decision
 
@@ -215,9 +222,10 @@ closure in one generation-owned group before publication. A generated release
 executes a retained fused wrapper and body with exact linked material identity
 and the pinned C BEAM result. Process call tracing keeps otherwise retained
 ordinary and recursive entries on typed bytecode fallback in generated
-releases, while
-unsupported roles and nonrecursive multi-definition roots stay on typed
-bytecode fallback. A real local-call artifact certifies the latter policy.
+releases. An ordinary retained entry also exits on a specialization miss and
+replays through typed bytecode with the pinned C BEAM result. Unsupported roles
+and nonrecursive multi-definition roots stay on typed bytecode fallback, with a
+real local-call artifact certifying the latter policy.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the
@@ -297,9 +305,10 @@ generation-owned material store and `CodeCtx`, dispatch binding, and execution
 are complete for ordinary, recursive SCC, and fused-wrapper catalog entries.
 Reload, delete, and purge retirement are certified for those entries.
 Generated-release certification covers ordinary and recursive native execution
-and traced ordinary and recursive bytecode fallback. Nonrecursive
-multi-definition roots are certified typed fallback. Broader runtime-semantic
-certification remains open.
+and traced ordinary and recursive bytecode fallback. Ordinary retained
+specialization-miss replay is also certified. Nonrecursive multi-definition
+roots are certified typed fallback. Recursive deoptimization and broader
+runtime-semantic certification remain open.
 
 If object emission later widens to material-bearing plans, the
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)

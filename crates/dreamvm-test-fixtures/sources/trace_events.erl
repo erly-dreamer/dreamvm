@@ -7,7 +7,7 @@
 %%   - erts/emulator/beam/erl_trace.c  (trace event shapes)
 %%   - erts/preloaded/src/erlang.erl   (trace/3 API)
 -module(trace_events).
--export([add/2, call_add/2, traced_call_add/2, send_msg/2, recv_one/0, spawn_child/0, do_gc/0, do_nothing_exit/0]).
+-export([add/2, call_add/2, traced_call_add/2, deopt_call_add/2, send_msg/2, recv_one/0, spawn_child/0, do_gc/0, do_nothing_exit/0]).
 -export([enable_receive_trace/2, enable_send_trace/2]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
@@ -49,6 +49,11 @@ call_add(A, B) ->
 traced_call_add(A, B) ->
     1 = erlang:trace(self(), true, [call]),
     call_add(A, B).
+
+%% Supplies non-fixnum operands to the retained fixnum-specialized entry. The
+%% native guard must exit to bytecode, which performs the exact float addition.
+deopt_call_add(A, B) ->
+    trunc(add(A + 0.0, B + 0.0)).
 
 %% Sends a message to a pid and returns the message.
 send_msg(To, Msg) ->

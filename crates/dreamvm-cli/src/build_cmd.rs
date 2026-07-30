@@ -2386,11 +2386,17 @@ fn generate_static_artifact_catalog(
     if !artifacts.is_empty() {
         source.push_str(
             "use dreamvm_native_code::{\n\
-             \x20   ArtifactEntryOrdinal, ArtifactKeyDigest, ArtifactMaterialOrdinal, CodeCtx,\n\
+             \x20   ArtifactEntryOrdinal, ArtifactKeyDigest, CodeCtx,\n\
              \x20   NativeFrame, NativeFunctionIdentity, NativeFunctionRole,\n\
              \x20   StaticEntryDescriptor, StaticMaterialDescriptor,\n\
              };\n\n",
         );
+    }
+    if artifacts
+        .iter()
+        .any(|artifact| !artifact.materials.is_empty())
+    {
+        source.push_str("use dreamvm_native_code::ArtifactMaterialOrdinal;\n\n");
     }
     for artifact in &artifacts {
         let digest = static_artifact_digest(&artifact.artifact);
@@ -4706,6 +4712,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum StaticExecutionExpectation {
         Native,
+        Deoptimized,
         TypedFallback,
     }
 
@@ -4834,6 +4841,15 @@ mod tests {
             dreamvm_native_code::ArtifactManifestDecodeLimits::default(),
         )
         .unwrap();
+        let catalog = std::fs::read_to_string(artifact_root.join("catalog.rs")).unwrap();
+        assert_eq!(
+            catalog.contains("use dreamvm_native_code::ArtifactMaterialOrdinal;"),
+            artifact_manifest
+                .definitions()
+                .iter()
+                .any(|definition| !definition.materials().is_empty()),
+            "catalog material-ordinal import must follow manifest material use"
+        );
         let bindable: Vec<_> = artifact_manifest
             .definitions()
             .iter()
@@ -4933,6 +4949,12 @@ mod tests {
                  \x20       \"retained entry was not invoked\");\n\
                  \x20   assert!(after > before,\n\
                  \x20       \"retained entry invoked but deoptimized\");\n"
+            }
+            StaticExecutionExpectation::Deoptimized => {
+                "\x20   assert!(attempts_after > attempts_before,\n\
+                 \x20       \"retained entry was not invoked before deoptimization\");\n\
+                 \x20   assert_eq!(after, before,\n\
+                 \x20       \"guard-missed retained entry completed natively\");\n"
             }
             StaticExecutionExpectation::TypedFallback => {
                 "\x20   assert_eq!(attempts_after, attempts_before,\n\
@@ -5115,6 +5137,20 @@ mod tests {
             local_context_role: None,
             exact_source_fallback: false,
             execution: StaticExecutionExpectation::TypedFallback,
+        });
+    }
+
+    #[test]
+    fn generated_static_catalog_deoptimizes_to_typed_bytecode() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "trace_events",
+            retained_function: "add",
+            run_function: "deopt_call_add",
+            args: [20, 22],
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::Deoptimized,
         });
     }
 
