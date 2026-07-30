@@ -25,6 +25,12 @@ blocking client mutates connection state):
 - `module_status_all()` -- bulk status for all tracked modules.
 - `get_path()` -- the code server's current load path.
 - `get_mode()` -- `Interactive` or `Embedded` boot mode.
+- `get_object_code(module)` -- return transferable BEAM bytes.
+- `get_doc(module)` / `get_doc_with_sources(module, sources)` -- return
+  EEP-48 docs using default or caller-selected source order.
+- `modified_modules()`, `get_debug_info(module)`, `module_md5(beam)`,
+  `get_chunk(beam, chunk)`, and `clash()` -- inspect module state, BEAM
+  metadata, and code-path collisions.
 
 Destructive:
 - `purge(module)` -- remove old code. See *Destructive verbs* note.
@@ -47,6 +53,8 @@ Destructive:
   object code for a module. Return `LoadOutcome`.
 - `ensure_modules_loaded(modules)` -- load a list of modules, collecting
   per-module failures. Returns `EnsureModulesLoadedOutcome`.
+- `atomic_load(items)` -- load an all-or-nothing module batch. Returns
+  `AtomicLoadOutcome`.
 - `delete(module)` -- mark the current version of a module as old.
   Returns `DeleteResult`.
 
@@ -72,7 +80,7 @@ test strategy).
 ### Crate-wide shape
 
 One struct (`CodeClient<A: Adapter>`), three entry-point constructors,
-thirty-six BIF-wrapper methods, one error type (`CodeClientError`), and
+forty-five BIF-wrapper methods, one error type (`CodeClientError`), and
 re-exports of the codec's public surface.
 
 ### Entry points
@@ -121,6 +129,12 @@ path mutation is exposed as `add_paths`, `add_pathsa`, `add_pathsz`, and
 Every bulk operation returns `Result<(), CodeClientError>` because OTP
 reports `ok` after processing the list rather than returning per-path
 outcomes. `clear_cache` has the same typed `()` success.
+
+`clash()` writes through the remote RPC worker's group leader. A standalone
+Mode-A client has no live local process serving distributed I/O requests, so
+OTP can return `BadRpc` with an `io:terminated` reason. Node-bound callers
+with a real group leader can receive the report; the client preserves either
+OTP result without synthesising output.
 
 ### Error type
 

@@ -3,27 +3,33 @@
 use std::time::Duration;
 
 use erly_code::{
-    AddPathOutcome, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
-    LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PathCache, PathNameOrDir, PurgeResult,
+    AddPathOutcome, AtomicLoadItem, AtomicLoadOutcome, CodeMode, DebugInfo, DelPathOutcome,
+    DeleteResult, DocOutcome, DocSource, EnsureModulesLoadedOutcome, LoadOutcome, ModuleEntry,
+    ModuleSource, ModuleStatus, ObjectCode, PathCache, PathNameOrDir, PurgeResult,
     ReplacePathOutcome, SetPathOutcome, SoftPurgeResult, encode_add_path_cache_call,
     encode_add_path_call, encode_add_patha_cache_call, encode_add_patha_call,
     encode_add_paths_cache_call, encode_add_paths_call, encode_add_pathsa_cache_call,
     encode_add_pathsa_call, encode_add_pathsz_cache_call, encode_add_pathsz_call,
     encode_add_pathz_cache_call, encode_add_pathz_call, encode_all_loaded_call,
-    encode_clear_cache_call, encode_del_path_call, encode_del_paths_call, encode_delete_call,
-    encode_ensure_loaded_call, encode_ensure_modules_loaded_call, encode_get_mode_call,
-    encode_get_path_call, encode_is_loaded_call, encode_load_abs_call, encode_load_abs2_call,
-    encode_load_binary_call, encode_load_file_call, encode_module_status_all_call,
+    encode_atomic_load_call, encode_clash_call, encode_clear_cache_call, encode_del_path_call,
+    encode_del_paths_call, encode_delete_call, encode_ensure_loaded_call,
+    encode_ensure_modules_loaded_call, encode_get_chunk_call, encode_get_debug_info_call,
+    encode_get_doc_call, encode_get_doc_with_sources_call, encode_get_mode_call,
+    encode_get_object_code_call, encode_get_path_call, encode_is_loaded_call, encode_load_abs_call,
+    encode_load_abs2_call, encode_load_binary_call, encode_load_file_call,
+    encode_modified_modules_call, encode_module_md5_call, encode_module_status_all_call,
     encode_module_status_call, encode_purge_call, encode_replace_path_cache_call,
     encode_replace_path_call, encode_set_path_cache_call, encode_set_path_call,
     encode_soft_purge_call, encode_where_is_file_call, encode_which_call, parse_add_path_reply,
-    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_bulk_path_reply,
-    parse_clear_cache_reply, parse_del_path_reply, parse_delete_reply, parse_ensure_loaded_reply,
-    parse_ensure_modules_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
-    parse_is_loaded_reply, parse_load_abs_reply, parse_load_abs2_reply, parse_load_binary_reply,
-    parse_load_file_reply, parse_module_status_all_reply, parse_module_status_reply,
-    parse_purge_reply, parse_replace_path_reply, parse_set_path_reply, parse_soft_purge_reply,
-    parse_where_is_file_reply, parse_which_reply,
+    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_atomic_load_reply,
+    parse_bulk_path_reply, parse_clash_reply, parse_clear_cache_reply, parse_del_path_reply,
+    parse_delete_reply, parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply,
+    parse_get_chunk_reply, parse_get_debug_info_reply, parse_get_doc_reply, parse_get_mode_reply,
+    parse_get_object_code_reply, parse_get_path_reply, parse_is_loaded_reply, parse_load_abs_reply,
+    parse_load_abs2_reply, parse_load_binary_reply, parse_load_file_reply,
+    parse_modified_modules_reply, parse_module_md5_reply, parse_module_status_all_reply,
+    parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
+    parse_soft_purge_reply, parse_where_is_file_reply, parse_which_reply,
 };
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_rpc::{LocalCaller, Rpc};
@@ -643,5 +649,82 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     pub async fn delete(&self, module: &Atom) -> Result<DeleteResult, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_delete_call(module)).await?;
         parse_delete_reply(reply).map_err(Into::into)
+    }
+
+    /// Return the peer's BEAM object code for `module`, or `None`.
+    pub async fn get_object_code(
+        &self,
+        module: &Atom,
+    ) -> Result<Option<ObjectCode>, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_object_code_call(module)).await?;
+        parse_get_object_code_reply(reply).map_err(Into::into)
+    }
+
+    /// Atomically load every requested module.
+    ///
+    /// **Destructive.** OTP loads all items together or leaves all modules
+    /// unchanged when preparation fails.
+    pub async fn atomic_load(
+        &self,
+        items: &[AtomicLoadItem],
+    ) -> Result<AtomicLoadOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_atomic_load_call(items)).await?;
+        parse_atomic_load_reply(reply).map_err(Into::into)
+    }
+
+    /// Return EEP-48 documentation using OTP's default source order.
+    pub async fn get_doc(&self, module: &Atom) -> Result<DocOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_doc_call(module)).await?;
+        parse_get_doc_reply(reply, "code:get_doc/1").map_err(Into::into)
+    }
+
+    /// Return EEP-48 documentation using the requested source order.
+    pub async fn get_doc_with_sources(
+        &self,
+        module: &Atom,
+        sources: &[DocSource],
+    ) -> Result<DocOutcome, CodeTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_get_doc_with_sources_call(module, sources))
+            .await?;
+        parse_get_doc_reply(reply, "code:get_doc/2").map_err(Into::into)
+    }
+
+    /// Search the peer's code path for module-name clashes.
+    ///
+    /// Standalone clients can receive `BadRpc` with an `io:terminated`
+    /// reason because the report is written through the caller group leader.
+    pub async fn clash(&self) -> Result<(), CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_clash_call()).await?;
+        parse_clash_reply(reply).map_err(Into::into)
+    }
+
+    /// List loaded modules whose on-disk object code has changed.
+    pub async fn modified_modules(&self) -> Result<Vec<Atom>, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_modified_modules_call()).await?;
+        parse_modified_modules_reply(reply).map_err(Into::into)
+    }
+
+    /// Return runtime debugger metadata for `module`.
+    pub async fn get_debug_info(&self, module: &Atom) -> Result<DebugInfo, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_debug_info_call(module)).await?;
+        parse_get_debug_info_reply(reply).map_err(Into::into)
+    }
+
+    /// Compute the module MD5 recorded by a BEAM binary.
+    pub async fn module_md5(&self, beam: &[u8]) -> Result<Option<Vec<u8>>, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_module_md5_call(beam)).await?;
+        parse_module_md5_reply(reply).map_err(Into::into)
+    }
+
+    /// Extract a named chunk from a BEAM binary.
+    pub async fn get_chunk(
+        &self,
+        beam: &[u8],
+        chunk: &str,
+    ) -> Result<Option<Vec<u8>>, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_get_chunk_call(beam, chunk)).await?;
+        parse_get_chunk_reply(reply).map_err(Into::into)
     }
 }

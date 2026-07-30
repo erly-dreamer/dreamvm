@@ -32,7 +32,8 @@
 use std::time::Duration;
 
 use erly_code_blocking::{
-    CodeClient, CodeClientError, CodeMode, ModuleSource, ModuleStatus, PathCache, PathNameOrDir,
+    AtomicLoadErrorReason, AtomicLoadItem, AtomicLoadOutcome, CodeClient, CodeClientError,
+    CodeMode, DebugInfo, DocOutcome, ModuleSource, ModuleStatus, PathCache, PathNameOrDir,
     PurgeResult, SoftPurgeResult,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
@@ -210,6 +211,85 @@ fn code_live_bulk_path_and_cache_verbs_against_real_otp() {
     .expect("del_paths");
     live.clear_cache().expect("clear_cache");
 
+    live.close();
+}
+
+/// Advanced inspection and atomic-loading shapes against pinned OTP.
+#[test]
+fn code_live_advanced_inspection_against_real_otp() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("codeadvanced")) {
+        Some(fixture) => fixture,
+        None => return,
+    };
+    let mut live = connect_to_fixture(&fixture);
+    let code = Atom::known("code");
+
+    let object = live
+        .get_object_code(&code)
+        .expect("get_object_code")
+        .expect("code object exists");
+    assert_eq!(object.module, code);
+    assert!(object.filename.ends_with("/code.beam"));
+    assert_eq!(
+        live.get_object_code(&Atom::known("erly_code_absent_xyz"))
+            .expect("missing object"),
+        None
+    );
+    assert_eq!(
+        live.module_md5(&object.binary)
+            .expect("module_md5")
+            .expect("valid BEAM md5")
+            .len(),
+        16
+    );
+    assert!(
+        live.get_chunk(&object.binary, "AtU8")
+            .expect("get_chunk AtU8")
+            .is_some()
+    );
+    assert_eq!(
+        live.get_chunk(&object.binary, "ZZZZ")
+            .expect("missing chunk"),
+        None
+    );
+
+    assert!(matches!(
+        live.get_doc(&code).expect("get_doc"),
+        DocOutcome::Found(_)
+    ));
+    assert!(matches!(
+        live.get_doc_with_sources(&code, &[])
+            .expect("get_doc empty sources"),
+        DocOutcome::Failed(reason) if reason.as_str() == "missing"
+    ));
+    assert!(
+        live.modified_modules()
+            .expect("modified_modules")
+            .is_empty()
+    );
+    assert!(matches!(
+        live.get_debug_info(&code).expect("get_debug_info"),
+        DebugInfo::None | DebugInfo::Lines(_)
+    ));
+    assert_eq!(
+        live.atomic_load(&[]).expect("atomic_load empty"),
+        AtomicLoadOutcome::Loaded
+    );
+    assert_eq!(
+        live.atomic_load(&[AtomicLoadItem::Module(Atom::known("erly_code_absent_xyz"))])
+            .expect("atomic_load missing"),
+        AtomicLoadOutcome::Failed(vec![(
+            Atom::known("erly_code_absent_xyz"),
+            AtomicLoadErrorReason::NoFile
+        )])
+    );
+    assert!(matches!(
+        live.clash(),
+        Err(CodeClientError::BadRpc {
+            call: "code:clash",
+            ..
+        })
+    ));
     live.close();
 }
 

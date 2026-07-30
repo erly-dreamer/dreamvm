@@ -58,7 +58,7 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-use crate::types::{PathCache, PathNameOrDir};
+use crate::types::{AtomicLoadItem, DocSource, PathCache, PathNameOrDir};
 
 pub use erly_rpc::RpcEnvelope;
 
@@ -670,6 +670,138 @@ pub fn encode_delete_call(module: &Atom) -> RpcEnvelope {
         function: Atom::known("delete"),
         args: list1(Term::Atom(module.clone())),
         label: "code:delete",
+    }
+}
+
+/// Encode `code:get_object_code(Module)`.
+pub fn encode_get_object_code_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("get_object_code"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:get_object_code",
+    }
+}
+
+/// Encode `code:atomic_load(Modules)`.
+///
+/// **Destructive.** OTP prepares every item before making all modules
+/// current atomically. A preparation failure leaves every module unchanged.
+pub fn encode_atomic_load_call(items: &[AtomicLoadItem]) -> RpcEnvelope {
+    let modules = proper_list(
+        items
+            .iter()
+            .map(|item| match item {
+                AtomicLoadItem::Module(module) => Term::Atom(module.clone()),
+                AtomicLoadItem::Binary {
+                    module,
+                    filename,
+                    binary,
+                } => Term::Tuple(vec![
+                    Term::Atom(module.clone()),
+                    str_to_charlist(filename),
+                    Term::Binary(binary.clone()),
+                ]),
+            })
+            .collect(),
+    );
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("atomic_load"),
+        args: list1(modules),
+        label: "code:atomic_load",
+    }
+}
+
+/// Encode `code:get_doc(Module)` using OTP's default source order.
+pub fn encode_get_doc_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("get_doc"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:get_doc/1",
+    }
+}
+
+/// Encode `code:get_doc(Module, #{sources => Sources})`.
+///
+/// OTP tries sources in slice order. An empty slice requests no sources and
+/// therefore produces `{error, missing}` for an existing module.
+pub fn encode_get_doc_with_sources_call(module: &Atom, sources: &[DocSource]) -> RpcEnvelope {
+    let sources = proper_list(
+        sources
+            .iter()
+            .map(|source| {
+                Term::Atom(Atom::known(match source {
+                    DocSource::Eep48 => "eep48",
+                    DocSource::DebugInfo => "debug_info",
+                }))
+            })
+            .collect(),
+    );
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("get_doc"),
+        args: proper_list(vec![
+            Term::Atom(module.clone()),
+            Term::Map(vec![(Term::Atom(Atom::known("sources")), sources)]),
+        ]),
+        label: "code:get_doc/2",
+    }
+}
+
+/// Encode `code:clash()`.
+///
+/// The peer writes its clash report to its RPC caller's group leader.
+pub fn encode_clash_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("clash"),
+        args: Term::Nil,
+        label: "code:clash",
+    }
+}
+
+/// Encode `code:modified_modules()`.
+pub fn encode_modified_modules_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("modified_modules"),
+        args: Term::Nil,
+        label: "code:modified_modules",
+    }
+}
+
+/// Encode `code:get_debug_info(Module)`.
+pub fn encode_get_debug_info_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("get_debug_info"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:get_debug_info",
+    }
+}
+
+/// Encode `code:module_md5(Beam)`.
+pub fn encode_module_md5_call(beam: &[u8]) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("module_md5"),
+        args: list1(Term::Binary(beam.to_vec())),
+        label: "code:module_md5",
+    }
+}
+
+/// Encode `code:get_chunk(Beam, Chunk)`.
+///
+/// `chunk` is the four-character BEAM chunk identifier, such as `AtU8`,
+/// `Code`, or `Docs`. OTP reports invalid identifiers through `badrpc`.
+pub fn encode_get_chunk_call(beam: &[u8], chunk: &str) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("get_chunk"),
+        args: proper_list(vec![Term::Binary(beam.to_vec()), str_to_charlist(chunk)]),
+        label: "code:get_chunk",
     }
 }
 

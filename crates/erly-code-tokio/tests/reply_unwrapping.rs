@@ -433,3 +433,103 @@ async fn new_async_methods_lift_badrpc() {
         "expected BadRpc, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn advanced_inspection_and_atomic_load_flow_through_async_client() {
+    use erly_code_tokio::{AtomicLoadItem, AtomicLoadOutcome, DebugInfo, DocOutcome, DocSource};
+
+    let replies = vec![
+        Term::Tuple(vec![
+            atom_term("sample"),
+            Term::Binary(vec![1, 2, 3]),
+            charlist("sample.beam"),
+        ]),
+        atom_term("ok"),
+        Term::Tuple(vec![atom_term("ok"), atom_term("docs_v1_payload")]),
+        Term::Tuple(vec![atom_term("error"), atom_term("missing")]),
+        atom_term("ok"),
+        proper_list(vec![atom_term("sample")]),
+        atom_term("none"),
+        Term::Binary(vec![4; 16]),
+        Term::Binary(vec![5, 6]),
+    ];
+    let live = build_live(replies);
+    assert_eq!(
+        live.get_object_code(&Atom::known("sample"))
+            .await
+            .unwrap()
+            .unwrap()
+            .binary,
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        live.atomic_load(&[AtomicLoadItem::Module(Atom::known("sample"))])
+            .await
+            .unwrap(),
+        AtomicLoadOutcome::Loaded
+    );
+    assert!(matches!(
+        live.get_doc(&Atom::known("sample")).await.unwrap(),
+        DocOutcome::Found(_)
+    ));
+    assert!(matches!(
+        live.get_doc_with_sources(&Atom::known("sample"), &[DocSource::DebugInfo])
+            .await
+            .unwrap(),
+        DocOutcome::Failed(reason) if reason.as_str() == "missing"
+    ));
+    live.clash().await.unwrap();
+    assert_eq!(
+        live.modified_modules().await.unwrap(),
+        vec![Atom::known("sample")]
+    );
+    assert_eq!(
+        live.get_debug_info(&Atom::known("sample")).await.unwrap(),
+        DebugInfo::None
+    );
+    assert_eq!(live.module_md5(&[1]).await.unwrap(), Some(vec![4; 16]));
+    assert_eq!(
+        live.get_chunk(&[1], "Atom").await.unwrap(),
+        Some(vec![5, 6])
+    );
+}
+
+#[tokio::test]
+async fn advanced_async_methods_preserve_misses_errors_and_badrpc() {
+    use erly_code_tokio::{AtomicLoadErrorReason, AtomicLoadOutcome};
+
+    let atomic_failure = Term::Tuple(vec![
+        atom_term("error"),
+        proper_list(vec![Term::Tuple(vec![
+            atom_term("missing"),
+            atom_term("nofile"),
+        ])]),
+    ]);
+    let live = build_live(vec![
+        atom_term("error"),
+        atomic_failure,
+        atom_term("undefined"),
+        atom_term("wrong"),
+        Term::Tuple(vec![atom_term("badrpc"), atom_term("badarg")]),
+    ]);
+    assert_eq!(
+        live.get_object_code(&Atom::known("missing")).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        live.atomic_load(&[]).await.unwrap(),
+        AtomicLoadOutcome::Failed(vec![(
+            Atom::known("missing"),
+            AtomicLoadErrorReason::NoFile
+        )])
+    );
+    assert_eq!(live.module_md5(&[]).await.unwrap(), None);
+    assert!(matches!(
+        live.modified_modules().await,
+        Err(CodeTokioClientError::Codec(_))
+    ));
+    assert!(matches!(
+        live.get_chunk(&[], "Atom").await,
+        Err(CodeTokioClientError::BadRpc { .. })
+    ));
+}

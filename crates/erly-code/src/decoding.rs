@@ -55,9 +55,10 @@ use erly_rpc::is_badrpc;
 
 use crate::error::{CodeError, describe_term};
 use crate::types::{
-    AddPathOutcome, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
-    LoadErrorReason, LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult,
-    ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
+    AddPathOutcome, AtomicLoadErrorReason, AtomicLoadOutcome, CodeMode, DebugInfo, DelPathOutcome,
+    DeleteResult, DocOutcome, EnsureModulesLoadedOutcome, LoadErrorReason, LoadOutcome,
+    ModuleEntry, ModuleSource, ModuleStatus, ObjectCode, PurgeResult, ReplacePathOutcome,
+    SetPathOutcome, SoftPurgeResult,
 };
 
 // ---------------------------------------------------------------------------
@@ -261,6 +262,152 @@ pub fn parse_soft_purge_reply(term: Term) -> Result<SoftPurgeResult, CodeError> 
             got: describe_term(other),
         }),
     }
+}
+
+/// Parse `code:get_object_code/1`.
+///
+/// OTP's `error` miss becomes `None`; a hit preserves the module, BEAM
+/// bytes, and filename.
+pub fn parse_get_object_code_reply(mut term: Term) -> Result<Option<ObjectCode>, CodeError> {
+    let call = "code:get_object_code";
+    reject_badrpc(&term, call)?;
+    if matches!(&term, Term::Atom(atom) if atom.as_str() == "error") {
+        return Ok(None);
+    }
+    let fields = match &mut term {
+        Term::Tuple(fields) if fields.len() == 3 => fields,
+        _ => {
+            return Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&term),
+            });
+        }
+    };
+    let filename = fields.pop().expect("len == 3");
+    let binary = fields.pop().expect("len == 2");
+    let module = fields.pop().expect("len == 1");
+    let module = expect_atom(module, call, "module")?;
+    let binary = match &binary {
+        Term::Binary(bytes) => bytes.clone(),
+        other => {
+            return Err(CodeError::WrongValueType {
+                key: "binary",
+                call,
+                got: describe_term(other),
+            });
+        }
+    };
+    let filename = decode_charlist_path(filename, call, "filename")?;
+    Ok(Some(ObjectCode {
+        module,
+        binary,
+        filename,
+    }))
+}
+
+/// Parse `code:atomic_load/1`.
+pub fn parse_atomic_load_reply(mut term: Term) -> Result<AtomicLoadOutcome, CodeError> {
+    let call = "code:atomic_load";
+    reject_badrpc(&term, call)?;
+    if matches!(&term, Term::Atom(atom) if atom.as_str() == "ok") {
+        return Ok(AtomicLoadOutcome::Loaded);
+    }
+    let failures = match &mut term {
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error") =>
+        {
+            fields.pop().expect("len == 2")
+        }
+        _ => {
+            return Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&term),
+            });
+        }
+    };
+    let failures = take_proper_list(failures, call)?;
+    let mut decoded = Vec::with_capacity(failures.len());
+    for mut failure in failures {
+        let fields = match &mut failure {
+            Term::Tuple(fields) if fields.len() == 2 => fields,
+            _ => {
+                return Err(CodeError::WrongElementType {
+                    call,
+                    got: describe_term(&failure),
+                });
+            }
+        };
+        let reason = fields.pop().expect("len == 2");
+        let module = fields.pop().expect("len == 1");
+        decoded.push((
+            expect_atom(module, call, "module")?,
+            decode_atomic_load_reason(reason, call)?,
+        ));
+    }
+    Ok(AtomicLoadOutcome::Failed(decoded))
+}
+
+/// Parse `code:get_doc/1,2`.
+pub fn parse_get_doc_reply(mut term: Term, call: &'static str) -> Result<DocOutcome, CodeError> {
+    reject_badrpc(&term, call)?;
+    let fields = match &mut term {
+        Term::Tuple(fields) if fields.len() == 2 => fields,
+        _ => {
+            return Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&term),
+            });
+        }
+    };
+    let value = fields.pop().expect("len == 2");
+    let tag = fields.pop().expect("len == 1");
+    match &tag {
+        Term::Atom(atom) if atom.as_str() == "ok" => Ok(DocOutcome::Found(value)),
+        Term::Atom(atom) if atom.as_str() == "error" => {
+            Ok(DocOutcome::Failed(expect_atom(value, call, "reason")?))
+        }
+        other => Err(CodeError::WrongValueType {
+            key: "tag",
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+/// Parse the literal `ok` reply from `code:clash/0`.
+pub fn parse_clash_reply(term: Term) -> Result<(), CodeError> {
+    parse_ok_reply(term, "code:clash")
+}
+
+/// Parse `code:modified_modules/0`.
+pub fn parse_modified_modules_reply(term: Term) -> Result<Vec<erly_symbols::Atom>, CodeError> {
+    let call = "code:modified_modules";
+    reject_badrpc(&term, call)?;
+    take_proper_list(term, call)?
+        .into_iter()
+        .map(|term| expect_atom(term, call, "module"))
+        .collect()
+}
+
+/// Parse `code:get_debug_info/1`.
+pub fn parse_get_debug_info_reply(term: Term) -> Result<DebugInfo, CodeError> {
+    let call = "code:get_debug_info";
+    reject_badrpc(&term, call)?;
+    if matches!(&term, Term::Atom(atom) if atom.as_str() == "none") {
+        return Ok(DebugInfo::None);
+    }
+    Ok(DebugInfo::Lines(take_proper_list(term, call)?))
+}
+
+/// Parse `code:module_md5/1`.
+pub fn parse_module_md5_reply(term: Term) -> Result<Option<Vec<u8>>, CodeError> {
+    parse_optional_binary(term, "code:module_md5")
+}
+
+/// Parse `code:get_chunk/2`.
+pub fn parse_get_chunk_reply(term: Term) -> Result<Option<Vec<u8>>, CodeError> {
+    parse_optional_binary(term, "code:get_chunk")
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1114,84 @@ fn decode_load_error_reason(term: Term, call: &'static str) -> Result<LoadErrorR
         },
         other => Err(CodeError::WrongValueType {
             key: "reason",
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+fn decode_atomic_load_reason(
+    term: Term,
+    call: &'static str,
+) -> Result<AtomicLoadErrorReason, CodeError> {
+    match &term {
+        Term::Atom(atom) => match atom.as_str() {
+            "badfile" => Ok(AtomicLoadErrorReason::BadFile),
+            "nofile" => Ok(AtomicLoadErrorReason::NoFile),
+            "on_load_not_allowed" => Ok(AtomicLoadErrorReason::OnLoadNotAllowed),
+            "duplicated" => Ok(AtomicLoadErrorReason::Duplicated),
+            "not_purged" => Ok(AtomicLoadErrorReason::NotPurged),
+            "sticky_directory" => Ok(AtomicLoadErrorReason::StickyDirectory),
+            "pending_on_load" => Ok(AtomicLoadErrorReason::PendingOnLoad),
+            other => Err(CodeError::UnknownAtomValue {
+                what: "atomic_load_error_reason",
+                value: other.to_owned(),
+                call,
+            }),
+        },
+        other => Err(CodeError::WrongValueType {
+            key: "reason",
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+fn reject_badrpc(term: &Term, call: &'static str) -> Result<(), CodeError> {
+    if let Some(reason) = is_badrpc(term) {
+        Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn expect_atom(
+    term: Term,
+    call: &'static str,
+    key: &'static str,
+) -> Result<erly_symbols::Atom, CodeError> {
+    match &term {
+        Term::Atom(atom) => Ok(atom.clone()),
+        other => Err(CodeError::WrongValueType {
+            key,
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+fn take_proper_list(mut term: Term, call: &'static str) -> Result<Vec<Term>, CodeError> {
+    match &mut term {
+        Term::Nil => Ok(Vec::new()),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            Ok(std::mem::take(elements))
+        }
+        _ => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&term),
+        }),
+    }
+}
+
+fn parse_optional_binary(term: Term, call: &'static str) -> Result<Option<Vec<u8>>, CodeError> {
+    reject_badrpc(&term, call)?;
+    match &term {
+        Term::Atom(atom) if atom.as_str() == "undefined" => Ok(None),
+        Term::Binary(bytes) => Ok(Some(bytes.clone())),
+        other => Err(CodeError::UnexpectedReply {
             call,
             got: describe_term(other),
         }),

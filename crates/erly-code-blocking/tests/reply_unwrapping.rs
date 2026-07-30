@@ -12,7 +12,8 @@
 //! - Live-only error variants the codec cannot exercise.
 
 use erly_etf::Term;
-use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
+use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
+use erly_symbols::Atom;
 
 use erly_code_blocking::{
     AddPathOutcome, CodeClient, CodeClientError, CodeMode, DelPathOutcome, DeleteResult,
@@ -653,4 +654,95 @@ fn new_client_methods_lift_badrpc() {
         matches!(err, CodeClientError::BadRpc { .. }),
         "expected BadRpc, got {err:?}"
     );
+}
+
+#[test]
+fn advanced_inspection_and_atomic_load_flow_through_client() {
+    use erly_code_blocking::{AtomicLoadItem, AtomicLoadOutcome, DebugInfo, DocOutcome, DocSource};
+
+    let object = Term::Tuple(vec![
+        atom_term("sample"),
+        Term::Binary(vec![1, 2, 3]),
+        charlist("sample.beam"),
+    ]);
+    let doc = Term::Tuple(vec![atom_term("ok"), atom_term("docs_v1_payload")]);
+    let replies = vec![
+        object,
+        atom_term("ok"),
+        doc,
+        Term::Tuple(vec![atom_term("error"), atom_term("missing")]),
+        atom_term("ok"),
+        proper_list(vec![atom_term("sample")]),
+        atom_term("none"),
+        Term::Binary(vec![4; 16]),
+        Term::Binary(vec![5, 6]),
+    ];
+    let mut live = build_live(replies);
+    let object = live
+        .get_object_code(&Atom::known("sample"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(object.binary, vec![1, 2, 3]);
+    assert_eq!(
+        live.atomic_load(&[AtomicLoadItem::Module(Atom::known("sample"))])
+            .unwrap(),
+        AtomicLoadOutcome::Loaded
+    );
+    assert!(matches!(
+        live.get_doc(&Atom::known("sample")).unwrap(),
+        DocOutcome::Found(_)
+    ));
+    assert!(matches!(
+        live.get_doc_with_sources(&Atom::known("sample"), &[DocSource::Eep48])
+            .unwrap(),
+        DocOutcome::Failed(reason) if reason.as_str() == "missing"
+    ));
+    live.clash().unwrap();
+    assert_eq!(
+        live.modified_modules().unwrap(),
+        vec![Atom::known("sample")]
+    );
+    assert_eq!(
+        live.get_debug_info(&Atom::known("sample")).unwrap(),
+        DebugInfo::None
+    );
+    assert_eq!(live.module_md5(&[1]).unwrap(), Some(vec![4; 16]));
+    assert_eq!(live.get_chunk(&[1], "Atom").unwrap(), Some(vec![5, 6]));
+}
+
+#[test]
+fn advanced_methods_preserve_domain_misses_codec_errors_and_badrpc() {
+    use erly_code_blocking::{AtomicLoadErrorReason, AtomicLoadOutcome};
+
+    let atomic_failure = Term::Tuple(vec![
+        atom_term("error"),
+        proper_list(vec![Term::Tuple(vec![
+            atom_term("missing"),
+            atom_term("nofile"),
+        ])]),
+    ]);
+    let mut live = build_live(vec![
+        atom_term("error"),
+        atomic_failure,
+        atom_term("undefined"),
+        atom_term("wrong"),
+        Term::Tuple(vec![atom_term("badrpc"), atom_term("badarg")]),
+    ]);
+    assert_eq!(live.get_object_code(&Atom::known("missing")).unwrap(), None);
+    assert_eq!(
+        live.atomic_load(&[]).unwrap(),
+        AtomicLoadOutcome::Failed(vec![(
+            Atom::known("missing"),
+            AtomicLoadErrorReason::NoFile
+        )])
+    );
+    assert_eq!(live.module_md5(&[]).unwrap(), None);
+    assert!(matches!(
+        live.modified_modules(),
+        Err(CodeClientError::Codec(_))
+    ));
+    assert!(matches!(
+        live.get_chunk(&[], "Atom"),
+        Err(CodeClientError::BadRpc { .. })
+    ));
 }

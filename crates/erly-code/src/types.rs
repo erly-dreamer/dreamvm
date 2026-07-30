@@ -30,6 +30,7 @@
 //! Reference: `lib/kernel/src/code.erl` and
 //! `lib/kernel/doc/references/code.md`.
 
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -406,4 +407,96 @@ pub struct DeleteResult {
     /// already existed and needed to be purged first, or `Module` was not
     /// loaded.
     pub deleted: bool,
+}
+
+/// Object code returned by `code:get_object_code/1`.
+///
+/// The binary can be passed directly to `code:load_binary/3` on another
+/// node. `filename` is the source filename recorded by the code server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectCode {
+    /// Module named by the returned BEAM file.
+    pub module: Atom,
+    /// Complete BEAM object-code bytes.
+    pub binary: Vec<u8>,
+    /// Source filename associated with the object code.
+    pub filename: String,
+}
+
+/// One input to `code:atomic_load/1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicLoadItem {
+    /// Find and load this module from the peer's code path.
+    Module(Atom),
+    /// Load the supplied BEAM bytes under `module`.
+    Binary {
+        /// Expected module name.
+        module: Atom,
+        /// Filename recorded for the loaded module.
+        filename: String,
+        /// Complete BEAM object-code bytes.
+        binary: Vec<u8>,
+    },
+}
+
+/// Per-module failure reason returned by `code:atomic_load/1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicLoadErrorReason {
+    /// The object code is malformed or names another module.
+    BadFile,
+    /// No object-code file exists on the code path.
+    NoFile,
+    /// The module contains an `-on_load` function.
+    OnLoadNotAllowed,
+    /// The same module occurs more than once in the request.
+    Duplicated,
+    /// An old version still exists and has not been purged.
+    NotPurged,
+    /// The object code resides in a sticky directory.
+    StickyDirectory,
+    /// A previous `-on_load` function has not completed.
+    PendingOnLoad,
+}
+
+/// Result of `code:atomic_load/1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicLoadOutcome {
+    /// Every requested module was loaded at the same instant.
+    Loaded,
+    /// No module was loaded; these modules failed preparation.
+    Failed(Vec<(Atom, AtomicLoadErrorReason)>),
+}
+
+/// Documentation source consulted by `code:get_doc/2`.
+///
+/// Sources are attempted in slice order. OTP's default is EEP-48 first,
+/// followed by debug information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocSource {
+    /// Read the EEP-48 `Docs` chunk.
+    Eep48,
+    /// Generate EEP-48 documentation from abstract debug information.
+    DebugInfo,
+}
+
+/// Result of `code:get_doc/1,2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocOutcome {
+    /// An EEP-48 `docs_v1` record, preserved as an ETF term.
+    Found(Term),
+    /// OTP's reason atom, including `non_existing`, `missing`, or a POSIX
+    /// file error such as `enoent`.
+    Failed(Atom),
+}
+
+/// Result of `code:get_debug_info/1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebugInfo {
+    /// OTP returned `none`; the loaded module has no debug-line metadata.
+    None,
+    /// The debug-line entries, preserved as ETF terms.
+    ///
+    /// Each OTP 29 entry is `{Line, Map}` where the map contains
+    /// `frame_size`, `vars`, and `calls`.
+    Lines(Vec<Term>),
 }

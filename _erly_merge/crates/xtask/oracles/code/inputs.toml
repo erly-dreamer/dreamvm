@@ -132,6 +132,65 @@ bif         = "get_mode"
 call_arg    = "-"
 
 # ---------------------------------------------------------------------------
+# Advanced module inspection and atomic loading
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_object_code loaded ephemeral module returns BEAM bytes"
+bif         = "get_object_code_present"
+call_arg    = "-"
+
+[[input]]
+description = "get_object_code absent module returns error"
+bif         = "get_object_code_absent"
+call_arg    = "-"
+
+[[input]]
+description = "atomic_load empty module list returns ok"
+bif         = "atomic_load_empty"
+call_arg    = "-"
+
+[[input]]
+description = "atomic_load absent module returns nofile failure"
+bif         = "atomic_load_nofile"
+call_arg    = "-"
+
+[[input]]
+description = "get_doc with no sources returns missing"
+bif         = "get_doc_empty_sources"
+call_arg    = "-"
+
+[[input]]
+description = "get_doc absent module returns non_existing"
+bif         = "get_doc_absent"
+call_arg    = "-"
+
+[[input]]
+description = "modified_modules returns an atom list"
+bif         = "modified_modules"
+call_arg    = "-"
+
+[[input]]
+description = "get_debug_info code returns none without debug lines"
+bif         = "get_debug_info_none"
+call_arg    = "-"
+
+[[input]]
+description = "module_md5 valid ephemeral BEAM returns 16-byte digest"
+bif         = "module_md5"
+call_arg    = "-"
+
+[[input]]
+description = "get_chunk AtU8 returns an object-code chunk"
+bif         = "get_chunk_present"
+call_arg    = "-"
+
+[[input]]
+description = "get_chunk unknown chunk returns undefined"
+bif         = "get_chunk_absent"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
 # Bulk paths and clear_cache -- literal ok replies
 # ---------------------------------------------------------------------------
 

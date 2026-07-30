@@ -41,20 +41,30 @@
 //!   add_paths/add_pathsa/add_pathsz -> () for default/cache forms
 //!   del_paths_mixed             -> ()
 //!   clear_cache                 -> ()
+//!   get_object_code             -> ObjectCode or None
+//!   atomic_load                 -> Loaded or nofile failure
+//!   get_doc                     -> missing or non_existing
+//!   modified_modules            -> Vec<Atom>
+//!   get_debug_info              -> DebugInfo::None
+//!   module_md5                  -> 16-byte digest
+//!   get_chunk                   -> bytes or None
 //!
 //! Test runs by default -- committed bytes need no live OTP at test time.
 //!
 //! See ADR 0008 for the oracle discipline.
 
 use erly_code::{
-    AddPathOutcome, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
-    LoadErrorReason, LoadOutcome, ModuleSource, ModuleStatus, PurgeResult, ReplacePathOutcome,
-    SetPathOutcome, SoftPurgeResult, parse_add_path_reply, parse_all_loaded_reply,
-    parse_bulk_path_reply, parse_clear_cache_reply, parse_del_path_reply, parse_delete_reply,
-    parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply, parse_get_mode_reply,
-    parse_get_path_reply, parse_is_loaded_reply, parse_load_abs_reply, parse_load_binary_reply,
-    parse_load_file_reply, parse_module_status_reply, parse_purge_reply, parse_replace_path_reply,
-    parse_set_path_reply, parse_soft_purge_reply, parse_where_is_file_reply, parse_which_reply,
+    AddPathOutcome, AtomicLoadErrorReason, AtomicLoadOutcome, CodeMode, DebugInfo, DelPathOutcome,
+    DeleteResult, DocOutcome, EnsureModulesLoadedOutcome, LoadErrorReason, LoadOutcome,
+    ModuleSource, ModuleStatus, PurgeResult, ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
+    parse_add_path_reply, parse_all_loaded_reply, parse_atomic_load_reply, parse_bulk_path_reply,
+    parse_clear_cache_reply, parse_del_path_reply, parse_delete_reply, parse_ensure_loaded_reply,
+    parse_ensure_modules_loaded_reply, parse_get_chunk_reply, parse_get_debug_info_reply,
+    parse_get_doc_reply, parse_get_mode_reply, parse_get_object_code_reply, parse_get_path_reply,
+    parse_is_loaded_reply, parse_load_abs_reply, parse_load_binary_reply, parse_load_file_reply,
+    parse_modified_modules_reply, parse_module_md5_reply, parse_module_status_reply,
+    parse_purge_reply, parse_replace_path_reply, parse_set_path_reply, parse_soft_purge_reply,
+    parse_where_is_file_reply, parse_which_reply,
 };
 use erly_etf::{Term, decode_with_prefix};
 
@@ -128,6 +138,70 @@ fn code_decoders_match_otp() {
             "module_status_not_loaded" => assert_module_status_not_loaded(entry, reply),
             "get_path" => assert_get_path(entry, reply),
             "get_mode" => assert_get_mode(entry, reply),
+            "get_object_code_present" => {
+                let object = parse_get_object_code_reply(reply).expect("object-code reply");
+                let object = object.expect("loaded object code");
+                assert_eq!(object.module.as_str(), "oracle_eph");
+                assert!(!object.binary.is_empty());
+                assert!(object.filename.ends_with("/oracle_eph.beam"));
+            }
+            "get_object_code_absent" => {
+                assert_eq!(parse_get_object_code_reply(reply).unwrap(), None);
+            }
+            "atomic_load_empty" => {
+                assert_eq!(
+                    parse_atomic_load_reply(reply).unwrap(),
+                    AtomicLoadOutcome::Loaded
+                );
+            }
+            "atomic_load_nofile" => {
+                let AtomicLoadOutcome::Failed(failures) = parse_atomic_load_reply(reply).unwrap()
+                else {
+                    panic!("expected atomic-load failure");
+                };
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0].0.as_str(), "oracle_absent_atomic");
+                assert_eq!(failures[0].1, AtomicLoadErrorReason::NoFile);
+            }
+            "get_doc_empty_sources" => {
+                assert!(matches!(
+                    parse_get_doc_reply(reply, "code:get_doc/2").unwrap(),
+                    DocOutcome::Failed(reason) if reason.as_str() == "missing"
+                ));
+            }
+            "get_doc_absent" => {
+                assert!(matches!(
+                    parse_get_doc_reply(reply, "code:get_doc/1").unwrap(),
+                    DocOutcome::Failed(reason) if reason.as_str() == "non_existing"
+                ));
+            }
+            "modified_modules" => {
+                parse_modified_modules_reply(reply).expect("module atom list");
+            }
+            "get_debug_info_none" => {
+                assert_eq!(parse_get_debug_info_reply(reply).unwrap(), DebugInfo::None);
+            }
+            "module_md5" => {
+                assert_eq!(
+                    parse_module_md5_reply(reply)
+                        .unwrap()
+                        .expect("valid BEAM digest")
+                        .len(),
+                    16
+                );
+            }
+            "get_chunk_present" => {
+                assert!(
+                    parse_get_chunk_reply(reply)
+                        .unwrap()
+                        .expect("AtU8 chunk")
+                        .len()
+                        > 4
+                );
+            }
+            "get_chunk_absent" => {
+                assert_eq!(parse_get_chunk_reply(reply).unwrap(), None);
+            }
             "add_paths_default" => assert_bulk_path_ok(entry, reply, "code:add_paths/1"),
             "add_paths_cache" => assert_bulk_path_ok(entry, reply, "code:add_paths/2"),
             "add_pathsa_default" => assert_bulk_path_ok(entry, reply, "code:add_pathsa/1"),

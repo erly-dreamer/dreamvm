@@ -107,6 +107,7 @@ main(_) ->
     %% captured reply is the real load_binary/3 wire shape.
     load_eph(Peer, oracle_eph),
     load_eph(Peer, oracle_eph2),
+    true = peer:call(Peer, code, add_pathz, ["/tmp"]),
     Lines = read_lines(),
     lists:foreach(fun(Line) -> run_scenario(PeerNode, Line) end, Lines),
     peer:stop(Peer),
@@ -121,7 +122,9 @@ read_lines() ->
 
 load_eph(Peer, Name) ->
     {Mod, Bin} = compile_eph(Name),
-    {module, Mod} = peer:call(Peer, code, load_binary, [Mod, atom_to_list(Name) ++ ".beam", Bin]),
+    File = filename:join("/tmp", atom_to_list(Name) ++ ".beam"),
+    ok = file:write_file(File, Bin),
+    {module, Mod} = peer:call(Peer, code, load_binary, [Mod, File, Bin]),
     ok.
 
 compile_eph(Name) ->
@@ -165,6 +168,31 @@ invoke_bif(PeerNode, "get_path", _) ->
     rpc:call(PeerNode, code, get_path, []);
 invoke_bif(PeerNode, "get_mode", _) ->
     rpc:call(PeerNode, code, get_mode, []);
+invoke_bif(PeerNode, "get_object_code_present", _) ->
+    rpc:call(PeerNode, code, get_object_code, [oracle_eph]);
+invoke_bif(PeerNode, "get_object_code_absent", _) ->
+    rpc:call(PeerNode, code, get_object_code, [oracle_absent_xyz]);
+invoke_bif(PeerNode, "atomic_load_empty", _) ->
+    rpc:call(PeerNode, code, atomic_load, [[]]);
+invoke_bif(PeerNode, "atomic_load_nofile", _) ->
+    rpc:call(PeerNode, code, atomic_load, [[oracle_absent_atomic]]);
+invoke_bif(PeerNode, "get_doc_empty_sources", _) ->
+    rpc:call(PeerNode, code, get_doc, [code, #{sources => []}]);
+invoke_bif(PeerNode, "get_doc_absent", _) ->
+    rpc:call(PeerNode, code, get_doc, [oracle_absent_xyz]);
+invoke_bif(PeerNode, "modified_modules", _) ->
+    rpc:call(PeerNode, code, modified_modules, []);
+invoke_bif(PeerNode, "get_debug_info_none", _) ->
+    rpc:call(PeerNode, code, get_debug_info, [code]);
+invoke_bif(PeerNode, "module_md5", _) ->
+    {_Mod, Bin} = compile_eph(oracle_md5),
+    rpc:call(PeerNode, code, module_md5, [Bin]);
+invoke_bif(PeerNode, "get_chunk_present", _) ->
+    {_Mod, Bin} = compile_eph(oracle_chunk),
+    rpc:call(PeerNode, code, get_chunk, [Bin, "AtU8"]);
+invoke_bif(PeerNode, "get_chunk_absent", _) ->
+    {_Mod, Bin} = compile_eph(oracle_chunk_absent),
+    rpc:call(PeerNode, code, get_chunk, [Bin, "ZZZZ"]);
 invoke_bif(PeerNode, "add_paths_default", _) ->
     rpc:call(PeerNode, code, add_paths,
              [["/definitely/absent/bulk_paths_default"]]);

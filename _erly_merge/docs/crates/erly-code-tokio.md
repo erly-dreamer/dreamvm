@@ -25,6 +25,12 @@ Read-only:
 - `module_status_all()` -- bulk status for all tracked modules.
 - `get_path()` -- the code server's current load path.
 - `get_mode()` -- `Interactive` or `Embedded` boot mode.
+- `get_object_code(module)` -- return transferable BEAM bytes.
+- `get_doc(module)` / `get_doc_with_sources(module, sources)` -- return
+  EEP-48 docs using default or caller-selected source order.
+- `modified_modules()`, `get_debug_info(module)`, `module_md5(beam)`,
+  `get_chunk(beam, chunk)`, and `clash()` -- inspect module state, BEAM
+  metadata, and code-path collisions.
 
 Destructive:
 - `purge(module)` -- remove old code. See *Destructive verbs* note in
@@ -48,6 +54,8 @@ Destructive:
   object code for a module. Return `LoadOutcome`.
 - `ensure_modules_loaded(modules)` -- load a list of modules, collecting
   per-module failures. Returns `EnsureModulesLoadedOutcome`.
+- `atomic_load(items)` -- load an all-or-nothing module batch. Returns
+  `AtomicLoadOutcome`.
 - `delete(module)` -- mark the current version of a module as old.
   Returns `DeleteResult`.
 
@@ -72,7 +80,7 @@ test strategy).
 ### Crate-wide shape
 
 One struct (`CodeTokioClient<A: AsyncAdapter + Send + 'static>`), two
-entry-point constructors, thirty-six async BIF-wrapper methods, two timeout
+entry-point constructors, forty-five async BIF-wrapper methods, two timeout
 accessors, one peer accessor, one graceful shutdown method, one error type
 (`CodeTokioClientError`), and re-exports of the codec's public surface.
 
@@ -137,6 +145,11 @@ enforces it. The same non-error-outcome discipline applies to the
 `AddPathOutcome`, `DelPathOutcome`, `SetPathOutcome`, `ReplacePathOutcome`,
 `LoadOutcome`, `EnsureModulesLoadedOutcome`, and `DeleteResult` error-shaped
 variants -- every one is a domain result carried in `Ok`.
+
+`clash()` writes through the remote RPC worker's group leader. Standalone
+Mode-A clients do not serve distributed I/O requests, so OTP can return a
+typed `BadRpc` with an `io:terminated` reason. A node-bound caller with a
+real group leader can receive the report.
 
 ### Error type
 

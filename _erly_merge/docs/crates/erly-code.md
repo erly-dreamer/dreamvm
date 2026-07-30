@@ -3,8 +3,9 @@
 Status: ready
 Release: v0.1
 Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
-Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default; all
-BIF surfaces covered here are stable since well before OTP 26.)
+Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default).
+`get_debug_info/1` requires OTP 28.0+; older peers return `badrpc` with
+`undef`, which remains a typed `CodeError::BadRpc`.
 
 ## What this crate is
 
@@ -30,6 +31,18 @@ Read-only inspection:
   directory strings.
 - `code:get_mode/0` -- retrieve the code-server mode (`interactive` or
   `embedded`).
+- `code:get_object_code/1` -- retrieve transferable BEAM bytes and their
+  recorded filename.
+- `code:get_doc/1,2` -- retrieve EEP-48 documentation with a typed,
+  ordered `sources` option.
+- `code:modified_modules/0` -- list modules whose loaded code differs
+  from disk.
+- `code:get_debug_info/1` -- retrieve OTP 28+ runtime debugger metadata,
+  distinguishing the runtime's undocumented `none` result.
+- `code:module_md5/1`, `code:get_chunk/2` -- inspect a supplied BEAM
+  binary without loading it.
+- `code:clash/0` -- scan the peer's code path for duplicate module names;
+  the report is written through the RPC caller's group leader.
 
 Destructive mutation (code-server side-effects):
 
@@ -48,6 +61,8 @@ Destructive mutation (code-server side-effects):
 - `code:ensure_loaded/1` -- load a module only if not already loaded.
 - `code:ensure_modules_loaded/1` -- load a list of modules, collecting
   per-module failures rather than stopping at the first.
+- `code:atomic_load/1` -- prepare a batch and make every module current
+  atomically, or leave every module unchanged on failure.
 - `code:delete/1` -- mark the current version of a module as old.
 
 No static-analysis counterpart. The wire shapes are straightforward; this
@@ -68,7 +83,7 @@ Reference: `lib/kernel/src/code.erl` and
 
 ### Crate-wide shape
 
-Thirty-seven public encoders, twenty-six public decoders, one shared error
+Forty-six public encoders, thirty-four public decoders, one shared error
 type. All functions are pure: `Term` in, `Result<T, CodeError>` out. No
 I/O, no `Adapter`, no connection management. (Seven singular and bulk
 path encoders --
@@ -352,9 +367,6 @@ consolidation discipline.
 
 ### Out of domain
 
-- **`code:get_object_code/1`.** Returns the raw `.beam` bytes;
-  closer to a format extraction tool than a code-server status
-  query. Not the same caller profile.
 - **`code:start_link/0`, `code:start/0`.** Code-server lifecycle
   verbs. The code server is always running on a functioning
   node; these are not BIF-style encode-RPC-parse-reply calls a

@@ -3,8 +3,9 @@
 use std::time::{Duration, Instant};
 
 use erly_code_tokio::{
-    CodeMode, CodeTokioClient, CodeTokioClientError, ConnectOptions, ModuleSource, ModuleStatus,
-    PathCache, PathNameOrDir,
+    AtomicLoadErrorReason, AtomicLoadItem, AtomicLoadOutcome, CodeMode, CodeTokioClient,
+    CodeTokioClientError, ConnectOptions, DebugInfo, DocOutcome, DocSource, ModuleSource,
+    ModuleStatus, PathCache, PathNameOrDir,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec};
 use erly_symbols::Atom;
@@ -97,6 +98,65 @@ async fn code_tokio_methods_round_trip_against_real_otp() {
     assert_eq!(
         client.get_mode().await.expect("get_mode"),
         CodeMode::Interactive
+    );
+
+    let object = client
+        .get_object_code(&Atom::known("code"))
+        .await
+        .expect("get_object_code")
+        .expect("code object exists");
+    assert_eq!(
+        client
+            .module_md5(&object.binary)
+            .await
+            .expect("module_md5")
+            .expect("valid BEAM md5")
+            .len(),
+        16
+    );
+    assert!(
+        client
+            .get_chunk(&object.binary, "AtU8")
+            .await
+            .expect("get_chunk")
+            .is_some()
+    );
+    assert!(matches!(
+        client
+            .get_doc_with_sources(&Atom::known("code"), &[DocSource::Eep48])
+            .await
+            .expect("get_doc eep48"),
+        DocOutcome::Found(_)
+    ));
+    assert!(matches!(
+        client
+            .get_debug_info(&Atom::known("code"))
+            .await
+            .expect("get_debug_info"),
+        DebugInfo::None | DebugInfo::Lines(_)
+    ));
+    assert_eq!(
+        client.atomic_load(&[]).await.expect("atomic_load empty"),
+        AtomicLoadOutcome::Loaded
+    );
+    assert_eq!(
+        client
+            .atomic_load(&[AtomicLoadItem::Module(Atom::known(
+                "erly_code_tokio_absent"
+            ))])
+            .await
+            .expect("atomic_load absent"),
+        AtomicLoadOutcome::Failed(vec![(
+            Atom::known("erly_code_tokio_absent"),
+            AtomicLoadErrorReason::NoFile
+        )])
+    );
+    assert!(
+        client
+            .modified_modules()
+            .await
+            .expect("modified_modules")
+            .is_empty()
     );
 
     let absent_dirs = vec!["/definitely/absent/erly_code_tokio".to_owned()];

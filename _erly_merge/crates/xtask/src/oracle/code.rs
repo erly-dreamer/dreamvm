@@ -28,6 +28,13 @@
 //!   - `module_status_not_loaded` -> `ModuleStatus::NotLoaded`
 //!   - `get_path`          -> `Vec<String>` non-empty
 //!   - `get_mode`          -> `CodeMode::Interactive`
+//!   - `get_object_code`   -> object bytes or `None`
+//!   - `atomic_load`       -> loaded or per-module failures
+//!   - `get_doc`           -> typed error outcomes
+//!   - `modified_modules`  -> module atom list
+//!   - `get_debug_info`    -> `DebugInfo::None`
+//!   - `module_md5`        -> 16-byte digest
+//!   - `get_chunk`         -> bytes or `None`
 //!   - `purge_no_kill`     -> `PurgeResult { did_kill: false }`
 //!   - `soft_purge_purged` -> `SoftPurgeResult::Purged`
 //!   - `load_binary_loaded` -> `LoadOutcome::Loaded`
@@ -140,9 +147,11 @@ pub fn gen_code_oracle() -> Result<(), String> {
     let header = format!(
         "# code_oracle.toml -- committed differential oracle for\n\
          # erly-code's BIF decoders (all_loaded, which, module_status,\n\
-         # get_path, get_mode, purge, soft_purge, load_binary, load_file,\n\
-         # load_abs, ensure_loaded, ensure_modules_loaded, delete,\n\
-         # add_pathz, del_path, replace_path, set_path).\n\
+         # get_path, get_mode, get_object_code, atomic_load, get_doc,\n\
+         # modified_modules, get_debug_info, module_md5, get_chunk, purge,\n\
+         # soft_purge, load_binary, load_file, load_abs, ensure_loaded,\n\
+         # ensure_modules_loaded, delete, add_pathz, del_path,\n\
+         # replace_path, set_path).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-code-oracle\n\
