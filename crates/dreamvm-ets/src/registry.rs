@@ -955,7 +955,7 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(t, t.first()))
+        Ok(key_lookup_pair(t.first_lookup()))
     }
 
     /// Return `{Key, [Object]}` for the last key, or `'$end_of_table'`.
@@ -965,7 +965,7 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(t, t.last()))
+        Ok(key_lookup_pair(t.last_lookup()))
     }
 
     /// Return `{NextKey, [Object]}` for the key after `key`, or
@@ -980,7 +980,7 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(t, t.next(&key)))
+        Ok(key_lookup_pair(t.next_lookup(&key)))
     }
 
     /// Return `{PrevKey, [Object]}` for the key before `key`, or
@@ -991,7 +991,7 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(t, t.prev(&key)))
+        Ok(key_lookup_pair(t.prev_lookup(&key)))
     }
 
     // -----------------------------------------------------------------------
@@ -2648,12 +2648,9 @@ fn end_of_table() -> Term {
 /// every matching object for bag/duplicate_bag -- matching OTP's
 /// `{Key, [Object]}` spec for `first_lookup`/`next_lookup`/`last_lookup`/
 /// `prev_lookup` (`ets.erl`).
-fn key_lookup_pair(t: &Table, key: Option<Term>) -> Term {
-    match key {
-        Some(k) => {
-            let objects = vec_to_list(t.lookup(&k));
-            Term::tuple(vec![k, objects])
-        }
+fn key_lookup_pair(entry: Option<(Term, Vec<Term>)>) -> Term {
+    match entry {
+        Some((key, objects)) => Term::tuple(vec![key, vec_to_list(objects)]),
         None => end_of_table(),
     }
 }

@@ -142,21 +142,29 @@ impl OrderedTree {
     }
 
     pub(crate) fn first_key(&self) -> Option<&OrderedKey> {
+        self.first_entry().map(|(key, _)| key)
+    }
+
+    pub(crate) fn first_entry(&self) -> Option<(&OrderedKey, &Vec<Stored>)> {
         let mut cursor = self.root.as_deref()?;
         while let Some(left) = cursor.left.as_deref() {
             cursor = left;
         }
         self.seed_traversal(&cursor.key, 0);
-        Some(&cursor.key)
+        Some((&cursor.key, &cursor.value))
     }
 
     pub(crate) fn last_key(&self) -> Option<&OrderedKey> {
+        self.last_entry().map(|(key, _)| key)
+    }
+
+    pub(crate) fn last_entry(&self) -> Option<(&OrderedKey, &Vec<Stored>)> {
         let mut cursor = self.root.as_deref()?;
         while let Some(right) = cursor.right.as_deref() {
             cursor = right;
         }
         self.seed_traversal(&cursor.key, self.len() - 1);
-        Some(&cursor.key)
+        Some((&cursor.key, &cursor.value))
     }
 
     /// Find the physical successor reached by OTP's current-comparator search.
@@ -169,16 +177,31 @@ impl OrderedTree {
         key: &Term,
         after_selection: impl FnOnce(),
     ) -> Option<&OrderedKey> {
+        self.next_entry_with_hook(key, after_selection)
+            .map(|(key, _)| key)
+    }
+
+    pub(crate) fn next_entry(&self, key: &Term) -> Option<(&OrderedKey, &Vec<Stored>)> {
+        self.next_entry_with_hook(key, || {})
+    }
+
+    fn next_entry_with_hook(
+        &self,
+        key: &Term,
+        after_selection: impl FnOnce(),
+    ) -> Option<(&OrderedKey, &Vec<Stored>)> {
         let mut traversal = self
             .traversal
             .lock()
             .expect("ordered-tree traversal cursor poisoned");
         let located = match self.reusable_cursor_index(key, &traversal) {
-            Some(index) => self.nth_entry(index + 1),
-            None => self.search_next(key),
+            Some(index) => self
+                .nth_entry_with_value(index + 1)
+                .map(|(key, value)| (key, value, index + 1)),
+            None => self.search_next_entry(key),
         };
         after_selection();
-        self.finish_traversal(&mut traversal, located)
+        self.finish_entry_traversal(&mut traversal, located)
     }
 
     /// Find the physical predecessor reached by OTP's current-comparator search.
@@ -191,16 +214,32 @@ impl OrderedTree {
         key: &Term,
         after_selection: impl FnOnce(),
     ) -> Option<&OrderedKey> {
+        self.prev_entry_with_hook(key, after_selection)
+            .map(|(key, _)| key)
+    }
+
+    pub(crate) fn prev_entry(&self, key: &Term) -> Option<(&OrderedKey, &Vec<Stored>)> {
+        self.prev_entry_with_hook(key, || {})
+    }
+
+    fn prev_entry_with_hook(
+        &self,
+        key: &Term,
+        after_selection: impl FnOnce(),
+    ) -> Option<(&OrderedKey, &Vec<Stored>)> {
         let mut traversal = self
             .traversal
             .lock()
             .expect("ordered-tree traversal cursor poisoned");
         let located = match self.reusable_cursor_index(key, &traversal) {
-            Some(index) => index.checked_sub(1).and_then(|index| self.nth_entry(index)),
-            None => self.search_prev(key),
+            Some(index) => index.checked_sub(1).and_then(|index| {
+                self.nth_entry_with_value(index)
+                    .map(|(key, value)| (key, value, index))
+            }),
+            None => self.search_prev_entry(key),
         };
         after_selection();
-        self.finish_traversal(&mut traversal, located)
+        self.finish_entry_traversal(&mut traversal, located)
     }
 
     /// Borrow every entry in the retained physical in-order traversal.
@@ -304,30 +343,25 @@ impl OrderedTree {
         })
     }
 
-    fn finish_traversal<'a>(
+    fn finish_entry_traversal<'a>(
         &self,
         traversal: &mut Option<TraversalCursor>,
-        located: Option<(&'a OrderedKey, usize)>,
-    ) -> Option<&'a OrderedKey> {
+        located: Option<(&'a OrderedKey, &'a Vec<Stored>, usize)>,
+    ) -> Option<(&'a OrderedKey, &'a Vec<Stored>)> {
         match located {
-            Some((key, index)) => {
+            Some((key, value, index)) => {
                 *traversal = Some(TraversalCursor {
                     key: key.clone(),
                     physical_index: index,
                     mutation_epoch: self.mutation_epoch,
                 });
-                Some(key)
+                Some((key, value))
             }
             None => {
                 *traversal = None;
                 None
             }
         }
-    }
-
-    fn nth_entry(&self, index: usize) -> Option<(&OrderedKey, usize)> {
-        self.nth_entry_with_value(index)
-            .map(|(key, _)| (key, index))
     }
 
     fn nth_entry_with_value(&self, index: usize) -> Option<(&OrderedKey, &Vec<Stored>)> {
@@ -369,7 +403,7 @@ impl OrderedTree {
         candidate
     }
 
-    fn search_next(&self, key: &Term) -> Option<(&OrderedKey, usize)> {
+    fn search_next_entry(&self, key: &Term) -> Option<(&OrderedKey, &Vec<Stored>, usize)> {
         let mut cursor = self.root.as_deref();
         let mut base = 0;
         let mut successor = None;
@@ -377,20 +411,25 @@ impl OrderedTree {
             let index = base + size(&node.left);
             match cmp_ordered_keys(key, node.key.as_term()) {
                 Ordering::Less => {
-                    successor = Some((&node.key, index));
+                    successor = Some((&node.key, &node.value, index));
                     cursor = node.left.as_deref();
                 }
                 Ordering::Greater => {
                     base = index + 1;
                     cursor = node.right.as_deref();
                 }
-                Ordering::Equal => return self.nth_entry(index + 1).or(successor),
+                Ordering::Equal => {
+                    return self
+                        .nth_entry_with_value(index + 1)
+                        .map(|(key, value)| (key, value, index + 1))
+                        .or(successor);
+                }
             }
         }
         successor
     }
 
-    fn search_prev(&self, key: &Term) -> Option<(&OrderedKey, usize)> {
+    fn search_prev_entry(&self, key: &Term) -> Option<(&OrderedKey, &Vec<Stored>, usize)> {
         let mut cursor = self.root.as_deref();
         let mut base = 0;
         let mut predecessor = None;
@@ -399,14 +438,17 @@ impl OrderedTree {
             match cmp_ordered_keys(key, node.key.as_term()) {
                 Ordering::Less => cursor = node.left.as_deref(),
                 Ordering::Greater => {
-                    predecessor = Some((&node.key, index));
+                    predecessor = Some((&node.key, &node.value, index));
                     base = index + 1;
                     cursor = node.right.as_deref();
                 }
                 Ordering::Equal => {
                     return index
                         .checked_sub(1)
-                        .and_then(|index| self.nth_entry(index))
+                        .and_then(|index| {
+                            self.nth_entry_with_value(index)
+                                .map(|(key, value)| (key, value, index))
+                        })
                         .or(predecessor);
                 }
             }

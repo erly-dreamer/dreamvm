@@ -682,6 +682,16 @@ impl Shards {
         None
     }
 
+    fn first_lookup(&self, arena: &mut Arena) -> Option<(Term, Vec<Term>)> {
+        for shard in self.shards.iter() {
+            let map = shard.read().unwrap();
+            if let Some((key, objects)) = map.iter().next() {
+                return Some(copy_lookup_entry(key.as_term(), objects, arena));
+            }
+        }
+        None
+    }
+
     /// The key after `key` in sharded-iteration order (shard-then-bucket), or
     /// `None` if `key` is the last key in order or is not present. Matches the
     /// single-map `hash_next_after` semantics for the absent-key case (a key
@@ -711,6 +721,32 @@ impl Shards {
             let g = shard.read().unwrap();
             if let Some(k) = g.keys().next() {
                 return Some(k.as_term().clone());
+            }
+        }
+        None
+    }
+
+    fn next_lookup(&self, key: &Term, arena: &mut Arena) -> Option<(Term, Vec<Term>)> {
+        let idx = self.idx(key);
+        let mut found = false;
+        {
+            let map = self.shards[idx].read().unwrap();
+            for (stored_key, objects) in map.iter() {
+                if found {
+                    return Some(copy_lookup_entry(stored_key.as_term(), objects, arena));
+                }
+                if stored_key.as_term() == key {
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+        for shard in self.shards[idx + 1..].iter() {
+            let map = shard.read().unwrap();
+            if let Some((stored_key, objects)) = map.iter().next() {
+                return Some(copy_lookup_entry(stored_key.as_term(), objects, arena));
             }
         }
         None
@@ -2125,6 +2161,104 @@ impl Table {
         }
     }
 
+    /// Return the first key and all of its objects in one storage read.
+    pub(crate) fn first_lookup(&self) -> Option<(Term, Vec<Term>)> {
+        let mut arena = Arena::current();
+        match &self.storage {
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                map.iter()
+                    .next()
+                    .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
+            }
+            TableBackend::ShardedHash(shards) => shards.first_lookup(&mut arena),
+            _ => self.storage.with_all_btree_read(|view| {
+                view.maps()
+                    .iter()
+                    .filter_map(|map| map.first_entry())
+                    .min_by(|left, right| left.0.cmp(right.0))
+                    .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
+            }),
+        }
+    }
+
+    /// Return the last key and all of its objects in one storage read.
+    pub(crate) fn last_lookup(&self) -> Option<(Term, Vec<Term>)> {
+        let mut arena = Arena::current();
+        match &self.storage {
+            // OTP's hash backend defines last as first.
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                map.iter()
+                    .next()
+                    .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
+            }
+            TableBackend::ShardedHash(shards) => shards.first_lookup(&mut arena),
+            _ => self.storage.with_all_btree_read(|view| {
+                view.maps()
+                    .iter()
+                    .filter_map(|map| map.last_entry())
+                    .max_by(|left, right| left.0.cmp(right.0))
+                    .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
+            }),
+        }
+    }
+
+    /// Return the successor key and all of its objects in one storage read.
+    pub(crate) fn next_lookup(&self, key: &Term) -> Option<(Term, Vec<Term>)> {
+        let mut arena = Arena::current();
+        match &self.storage {
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                let mut found = false;
+                map.iter().find_map(|(stored_key, objects)| {
+                    if found {
+                        Some(copy_lookup_entry(stored_key.as_term(), objects, &mut arena))
+                    } else {
+                        found = stored_key.as_term() == key;
+                        None
+                    }
+                })
+            }
+            TableBackend::ShardedHash(shards) => shards.next_lookup(key, &mut arena),
+            _ => self.storage.with_all_btree_read(|view| {
+                view.maps()
+                    .iter()
+                    .filter_map(|map| map.next_entry(key))
+                    .min_by(|left, right| left.0.cmp(right.0))
+                    .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
+            }),
+        }
+    }
+
+    /// Return the predecessor key and all of its objects in one storage read.
+    pub(crate) fn prev_lookup(&self, key: &Term) -> Option<(Term, Vec<Term>)> {
+        let mut arena = Arena::current();
+        match &self.storage {
+            // OTP's hash backend defines prev as next.
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                let mut found = false;
+                map.iter().find_map(|(stored_key, objects)| {
+                    if found {
+                        Some(copy_lookup_entry(stored_key.as_term(), objects, &mut arena))
+                    } else {
+                        found = stored_key.as_term() == key;
+                        None
+                    }
+                })
+            }
+            TableBackend::ShardedHash(shards) => shards.next_lookup(key, &mut arena),
+            _ => self.storage.with_all_btree_read(|view| {
+                view.maps()
+                    .iter()
+                    .filter_map(|map| map.prev_entry(key))
+                    .max_by(|left, right| left.0.cmp(right.0))
+                    .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
+            }),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // clear (delete_all_objects)
     // -----------------------------------------------------------------------
@@ -2997,6 +3131,15 @@ fn copy_lookup_element(
 
 fn is_true_atom(t: &Term) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
+}
+
+fn copy_lookup_entry(key: &Term, objects: &[Stored], arena: &mut Arena) -> (Term, Vec<Term>) {
+    let key = key.copy_into(arena);
+    let objects = objects
+        .iter()
+        .map(|object| object.copy_into(arena))
+        .collect();
+    (key, objects)
 }
 
 /// Hash-backend `next`/`prev` core: scan `keys` and return the first key that

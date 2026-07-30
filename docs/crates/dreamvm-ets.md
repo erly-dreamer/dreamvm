@@ -95,6 +95,11 @@ relation. Lookup, membership, next/previous traversal, range bounds, and
 mutation searches therefore do not allocate or copy a temporary off-heap key.
 Only a key that becomes table-owned is detached at insertion.
 
+The OTP 25 combined iteration family (`first_lookup`, `last_lookup`,
+`next_lookup`, and `prev_lookup`) selects the key and copies its object vector
+while holding the same storage read guard. It does not reacquire the backend
+lock or search the selected key a second time.
+
 VM-local pids, ports, and references follow the VM's visible node identity
 through distribution activation, stop, and restart. As in OTP, an
 `ordered_set` retains its existing physical tree topology when that visible
