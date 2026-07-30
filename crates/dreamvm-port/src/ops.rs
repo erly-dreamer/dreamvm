@@ -914,7 +914,7 @@ pub fn port_command(
     // write completes. Off-slot (tests) it falls back to `block_on` and
     // returns `NativeOutcome::Return(result)`. The inner term is the `true` atom on
     // success, or `error` atom on write failure.
-    let bif_return = table.write(&port, &bytes)?;
+    let bif_return = table.write_owned(&port, bytes)?;
     // For the off-slot (NativeOutcome::Return) path: map `error` atom to badarg.
     // For the on-slot (NativeOutcome::Trap) path: the future resolves to the `true`
     // atom directly; the scheduler writes it into X[0] on resume.

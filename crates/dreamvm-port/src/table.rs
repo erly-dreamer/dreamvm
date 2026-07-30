@@ -90,6 +90,20 @@ pub struct PortInfoSnapshot {
 // PortTable
 // ---------------------------------------------------------------------------
 
+enum PortWriteData<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl PortWriteData<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Owned(data) => data,
+        }
+    }
+}
+
 /// Per-scheduler registry of all open ports.
 ///
 /// The table maps each validated local port's compact numeric ID to the
@@ -816,6 +830,28 @@ impl PortTable {
     ///
     /// Delegates to [`Port::write`] which uses `trap_io`.
     pub fn write(&mut self, port: &DreamPort, data: &[u8]) -> Result<NativeOutcome, Exception> {
+        self.write_data(port, PortWriteData::Borrowed(data))
+    }
+
+    /// Write an owned payload without copying its flattened byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Exception::badarg` when the port is foreign, missing, closed,
+    /// or rejects the payload or write.
+    pub(crate) fn write_owned(
+        &mut self,
+        port: &DreamPort,
+        data: Vec<u8>,
+    ) -> Result<NativeOutcome, Exception> {
+        self.write_data(port, PortWriteData::Owned(data))
+    }
+
+    fn write_data(
+        &mut self,
+        port: &DreamPort,
+        data: PortWriteData<'_>,
+    ) -> Result<NativeOutcome, Exception> {
         let port_id = self
             .require_local_port(port)
             .map_err(|_| Exception::badarg_no_interner())?;
@@ -824,8 +860,8 @@ impl PortTable {
         // `true` atom; the reply is delivered to the owner's mailbox on the
         // next drain as `{Port, {data, Reply}}`.
         if let Some((ram, _, _)) = self.ram_files.get_mut(&port_id) {
-            self.io_accounting.record_output(data.len());
-            if ram.command(data) {
+            self.io_accounting.record_output(data.as_slice().len());
+            if ram.command(data.as_slice()) {
                 self.pending_messages.fetch_add(1, Ordering::Relaxed);
             }
             let true_atom =
@@ -851,7 +887,10 @@ impl PortTable {
         // (`erl_process.c:9396`).
         let suspending = port.is_busy();
         let port_ident = port.id.clone();
-        let outcome = port.write(data);
+        let outcome = match data {
+            PortWriteData::Borrowed(data) => port.write(data),
+            PortWriteData::Owned(data) => port.write_owned(data),
+        };
         if suspending && let Some(pid) = dreamvm_resources::async_bif::current_pid() {
             self.busy_suspends.push((pid, port_ident));
         }

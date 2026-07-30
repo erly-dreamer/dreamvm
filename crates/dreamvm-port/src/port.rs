@@ -1297,11 +1297,27 @@ impl Port {
     /// Returns `Exception::badarg` if the payload is too large for the packet
     /// header width.
     pub fn write(&mut self, data: &[u8]) -> Result<NativeOutcome, Exception> {
+        self.io_accounting.record_output(data.len());
+        let payload_len = data.len();
+        let framed = frame_packet_output(self.packet, data)?;
+        self.write_framed(framed, payload_len)
+    }
+
+    /// Write an owned payload without copying it on the port-command hot path.
+    pub(crate) fn write_owned(&mut self, data: Vec<u8>) -> Result<NativeOutcome, Exception> {
         // OTP attributes the command payload when it enters the port command
         // path, before the possibly-off-thread OS write completes.
         self.io_accounting.record_output(data.len());
         let payload_len = data.len();
-        let framed = frame_packet_output(self.packet, data)?;
+        let framed = frame_packet_output_owned(self.packet, data)?;
+        self.write_framed(framed, payload_len)
+    }
+
+    fn write_framed(
+        &mut self,
+        framed: Vec<u8>,
+        payload_len: usize,
+    ) -> Result<NativeOutcome, Exception> {
         let queued_len = framed.len() as u64;
 
         let limits = self.busy_limits;
@@ -1531,8 +1547,14 @@ impl Port {
 /// whose length does not fit the header width returns `badarg` (OTP fails the
 /// port with `EINVAL`; see [`Port::write`] for the deviation note).
 fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exception> {
+    frame_packet_output_owned(mode, payload.to_vec())
+}
+
+/// Frame an owned payload in place, retaining its allocation when capacity
+/// permits and always retaining it for raw and line modes.
+fn frame_packet_output_owned(mode: PacketMode, mut payload: Vec<u8>) -> Result<Vec<u8>, Exception> {
     let pb = match mode {
-        PacketMode::Raw | PacketMode::Line(_) => return Ok(payload.to_vec()),
+        PacketMode::Raw | PacketMode::Line(_) => return Ok(payload),
         PacketMode::N1 => 1usize,
         PacketMode::N2 => 2,
         PacketMode::N4 => 4,
@@ -1550,10 +1572,11 @@ fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exce
     }
     // Big-endian header: the low `pb` bytes of the 32-bit length.
     let be = (len as u32).to_be_bytes();
-    let mut out = Vec::with_capacity(pb + len);
-    out.extend_from_slice(&be[4 - pb..]);
-    out.extend_from_slice(payload);
-    Ok(out)
+    payload.reserve(pb);
+    payload.resize(len + pb, 0);
+    payload.copy_within(..len, pb);
+    payload[..pb].copy_from_slice(&be[4 - pb..]);
+    Ok(payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -2646,6 +2669,22 @@ mod tests {
             frame_packet_output(PacketMode::Line(80), b"hi").unwrap(),
             b"hi"
         );
+    }
+
+    #[test]
+    fn owned_packet_framing_reuses_the_payload_allocation() {
+        let mut raw = Vec::with_capacity(8);
+        raw.extend_from_slice(b"hi");
+        let raw_ptr = raw.as_ptr();
+        let raw = frame_packet_output_owned(PacketMode::Raw, raw).unwrap();
+        assert_eq!(raw.as_ptr(), raw_ptr);
+
+        let mut packet = Vec::with_capacity(8);
+        packet.extend_from_slice(b"hi");
+        let packet_ptr = packet.as_ptr();
+        let packet = frame_packet_output_owned(PacketMode::N2, packet).unwrap();
+        assert_eq!(packet.as_ptr(), packet_ptr);
+        assert_eq!(packet, [0x00, 0x02, b'h', b'i']);
     }
 
     #[test]
