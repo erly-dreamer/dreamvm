@@ -1071,8 +1071,9 @@ fn list_helpers(
 ) -> (Vec<i64>, usize, i64, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
     let mut reversed = values.clone();
     reversed.reverse();
-    let mut prepended = values.clone();
-    prepended.insert(0, 0);
+    let mut prepended = Vec::with_capacity(values.len() + 1);
+    prepended.push(0);
+    prepended.extend_from_slice(&values);
     (
         values.clone(),
         values.len(),
