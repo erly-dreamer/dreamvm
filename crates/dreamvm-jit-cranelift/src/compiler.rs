@@ -17657,7 +17657,8 @@ mod tests {
         allocations: usize,
         runtime_profile: &str,
     ) -> DeterminismProduct {
-        let status = Command::new(std::env::current_exe().expect("current test executable"))
+        let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+        command
             .arg("--exact")
             .arg("compiler::tests::aot_determinism_child")
             .arg("--nocapture")
@@ -17671,8 +17672,14 @@ mod tests {
             .env(AOT_DETERMINISM_JIT_NAMESPACES, jit_namespaces.to_string())
             .env(AOT_DETERMINISM_ALLOCATIONS, allocations.to_string())
             .env(AOT_DETERMINISM_RUNTIME_PROFILE, runtime_profile)
-            .status()
-            .expect("determinism child must start");
+            .env_remove("DREAM_JIT_BUDGET")
+            .env_remove("DREAM_JIT_FORCE_INLINE");
+        if reverse_roots {
+            command
+                .env("DREAM_JIT_BUDGET", "1")
+                .env("DREAM_JIT_FORCE_INLINE", "1");
+        }
+        let status = command.status().expect("determinism child must start");
         assert!(status.success(), "determinism child failed: {status}");
         read_determinism_product(output)
     }
@@ -17804,7 +17811,8 @@ mod tests {
         assert_eq!(
             first, second,
             "paths, timestamps, root traversal, allocation pointers, JIT namespaces, \
-             and fresh-process state must not affect the production product"
+             JIT policy environment, and fresh-process state must not affect the \
+             production product"
         );
 
         let changed_key_output = temp.path().join("changed-key-output");
