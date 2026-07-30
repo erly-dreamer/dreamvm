@@ -48,7 +48,10 @@
 //! }
 //!
 //! let summary = session.stop().await?;
-//! println!("stop reason: {:?}", summary.stop_reason);
+//! println!(
+//!     "{} events in {:?}: {:?}",
+//!     summary.events_seen, summary.duration, summary.stop_reason
+//! );
 //!
 //! client.close().await;
 //! # Ok(())

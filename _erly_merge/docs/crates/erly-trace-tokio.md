@@ -100,7 +100,9 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
 /// Outcome of a [`TraceTokioSession`].
 #[derive(Debug, Clone)]
 pub struct TraceSummary {
+    pub events_seen: u64,
     pub stop_reason: StopReason,
+    pub duration: Duration,
 }
 
 /// Reason a [`TraceTokioSession`] ended.
@@ -115,14 +117,12 @@ pub enum StopReason {
 ```
 
 Note: `TraceSummary` and `StopReason` are defined independently in
-this crate (not re-exported from `erly-trace-blocking`). The session
-now enforces `Limits` client-side via the shared `LimitTracker`
-(re-exported from `erly-trace-blocking::_recipe_internals`), so
-`StopReason` gained the `MaxEvents` / `MaxDuration` arms. The two
-`TraceSummary` shapes still differ (the blocking sibling also carries
-`events_seen` and `duration`), so independent definitions remain the
-honest shape; see *Out of scope* (`Deferred`) for the unification
-question.
+this crate (not re-exported from `erly-trace-blocking`), but expose
+the same outcome fields as the blocking sibling. `events_seen` counts
+events returned by `next_event`, while `duration` measures wall-clock
+time from session creation through cleanup. The session and persistent
+reader use same-origin `LimitTracker` instances so queued read-ahead
+does not inflate the delivered-event count.
 
 ### Cancellation safety
 
@@ -198,17 +198,6 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
   crate. *Engineering reason:* the persistent reader removes per-event
   task allocation while preserving the tested blocking framing
   implementation. A second framing implementation is not justified.
-- **`TraceSummary` / `StopReason` type unification with the
-  blocking sibling.** Both sessions now own a `LimitTracker` and
-  enforce the same budget, and `StopReason` is now structurally
-  identical across the two crates. The `TraceSummary` shapes
-  still differ: the blocking sibling carries `events_seen` and
-  `duration` alongside `stop_reason`, while the tokio summary
-  carries only `stop_reason`. *Engineering reason:* pre-1.0 the
-  shapes may merge once the tokio summary surfaces the same
-  bookkeeping; until then, independently-defined types are the
-  honest shape and a unifying alias would lie about structural
-  equality.
 
 ## Definition of done for v0.1
 
@@ -219,16 +208,16 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
   channel. The reader enforces `Limits` (`max_events` /
   `max_duration`) via the shared `LimitTracker`, matching the blocking
   sibling without reading past `max_events`.
-- `TraceSummary`, `StopReason` (including `MaxEvents` /
-  `MaxDuration`), `TraceTokioClientError` defined.
+- `TraceSummary` (delivered events, stop reason, duration),
+  `StopReason` (including `MaxEvents` / `MaxDuration`), and
+  `TraceTokioClientError` defined.
 - `with_adapter` constructor (ADR-0024) for sharing an existing
   adapter across BIF families or wiring a non-default transport.
 - Mock-adapter unit tests: control-plane reply shapes (tracer-setup
   RPCs), `BadRpc` detection, `RemoteRefused`, `UnexpectedReply`,
   and `NodeDown` paths, plus persistent-reader streaming, limit
-  enforcement, and configured socket read-timeout coverage. Test
-  count: 23 (18 inline in `session.rs`, 5 in
-  `tests/reply_unwrapping.rs`).
+  enforcement, summary metrics, and configured socket read-timeout
+  coverage.
 - No oracle file per ADR 0016 (adapter-crate oracle carve-out; wire-format
   oracle is `erly-trace-events` / `erly-etf`).
 - All five workspace gates green.

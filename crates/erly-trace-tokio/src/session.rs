@@ -255,7 +255,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
                 client: &self.inner,
                 tracer: Some(tracer_client),
                 reader: None,
-                limits: Some(recipe::LimitTracker::new(recipe_cfg.limits)),
+                limits: recipe::LimitTracker::new(recipe_cfg.limits),
                 stopped: false,
                 stop_reason: StopReason::UserStop,
                 cleanup_done: false,
@@ -324,7 +324,7 @@ pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
     client: &'a AsyncClient<A, TraceTokioClientError>,
     tracer: Option<TracerClient<TraceStream>>,
     reader: Option<TraceReader>,
-    limits: Option<recipe::LimitTracker>,
+    limits: recipe::LimitTracker,
     stopped: bool,
     stop_reason: StopReason,
     cleanup_done: bool,
@@ -352,11 +352,7 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
             // the blocking sibling (`erly-trace-blocking` session.rs): a
             // quiet stream that has already exceeded `max_duration` stops
             // here rather than starting the persistent reader.
-            let limits = self
-                .limits
-                .as_ref()
-                .expect("limits remain in the session until the reader starts");
-            if let recipe::LimitDecision::StopMaxDuration = limits.check_duration() {
+            if let recipe::LimitDecision::StopMaxDuration = self.limits.check_duration() {
                 self.stopped = true;
                 self.stop_reason = StopReason::MaxDuration;
                 return Ok(None);
@@ -371,11 +367,7 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
                 }
             };
 
-            let limits = self
-                .limits
-                .take()
-                .expect("limits remain in the session until the reader starts");
-            self.reader = Some(TraceReader::spawn(tracer, limits));
+            self.reader = Some(TraceReader::spawn(tracer, self.limits.fork()));
         }
 
         let message_result = self
@@ -395,6 +387,7 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
 
         match message.result {
             Ok(Some(event)) => {
+                let _ = self.limits.record_event();
                 if let Some(reason) = message.stop_reason {
                     self.stopped = true;
                     self.stop_reason = reason;
@@ -430,7 +423,9 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
         drop(self.tracer.take());
         drop(self.reader.take());
         let summary = TraceSummary {
+            events_seen: self.limits.events_seen(),
             stop_reason: self.stop_reason,
+            duration: self.limits.duration(),
         };
         result.map(|()| summary)
     }
@@ -458,8 +453,12 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
 /// Outcome of a [`TraceTokioSession`].
 #[derive(Debug, Clone)]
 pub struct TraceSummary {
+    /// Number of trace events delivered by [`TraceTokioSession::next_event`].
+    pub events_seen: u64,
     /// Why the session ended.
     pub stop_reason: StopReason,
+    /// Wall-clock time from session creation through cleanup.
+    pub duration: Duration,
 }
 
 /// Reason a [`TraceTokioSession`] ended.
@@ -797,20 +796,20 @@ mod tests {
         use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
         use erly_trace_blocking::Limits;
 
-        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![Term::Atom(Atom::known("ok"))]);
         let client = AsyncClient::spawn(adapter, mock_rpc());
         let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
             client: &client,
             tracer: None,
             reader: None,
-            limits: Some(recipe::LimitTracker::new(Limits {
+            limits: recipe::LimitTracker::new(Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_millis(1)),
                 read_timeout: None,
-            })),
+            }),
             stopped: false,
             stop_reason: StopReason::UserStop,
-            cleanup_done: true,
+            cleanup_done: false,
         };
 
         // Exhaust the wall-clock budget.
@@ -825,6 +824,11 @@ mod tests {
 
         // A stopped session stays stopped and keeps returning Ok(None).
         assert!(session.next_event().await.expect("still ok").is_none());
+
+        let summary = session.stop().await.expect("stop session");
+        assert_eq!(summary.events_seen, 0);
+        assert_eq!(summary.stop_reason, StopReason::MaxDuration);
+        assert!(summary.duration >= Duration::from_millis(5));
     }
 
     #[tokio::test]
@@ -849,7 +853,7 @@ mod tests {
             client: &client,
             tracer: Some(TracerClient::new(BufReader::new(stream))),
             reader: None,
-            limits: Some(recipe::LimitTracker::new(Limits::default())),
+            limits: recipe::LimitTracker::new(Limits::default()),
             stopped: false,
             stop_reason: StopReason::UserStop,
             cleanup_done: true,
@@ -867,6 +871,72 @@ mod tests {
             "cancellation must not discard the in-flight read; got {event:?}"
         );
         writer.join().expect("writer thread");
+    }
+
+    #[tokio::test]
+    async fn stop_reports_delivered_events_and_session_duration() {
+        use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
+        use erly_trace_blocking::Limits;
+
+        let limits = recipe::LimitTracker::new(Limits {
+            max_events: Some(2),
+            max_duration: None,
+            read_timeout: None,
+        });
+        let mut frames = drop_frame(3);
+        frames.extend_from_slice(&drop_frame(5));
+        let reader = TraceReader::spawn(
+            TracerClient::new(std::io::Cursor::new(frames)),
+            limits.fork(),
+        );
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![Term::Atom(Atom::known("ok"))]);
+        let client = AsyncClient::spawn(adapter, mock_rpc());
+        let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
+            client: &client,
+            tracer: None,
+            reader: Some(reader),
+            limits,
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: false,
+        };
+
+        assert!(matches!(
+            session.next_event().await.expect("first event"),
+            Some(TraceEvent::Drop(3))
+        ));
+        assert!(matches!(
+            session.next_event().await.expect("second event"),
+            Some(TraceEvent::Drop(5))
+        ));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        let summary = session.stop().await.expect("stop session");
+        assert_eq!(summary.events_seen, 2);
+        assert_eq!(summary.stop_reason, StopReason::MaxEvents);
+        assert!(summary.duration >= Duration::from_millis(2));
+    }
+
+    #[tokio::test]
+    async fn user_stop_reports_zero_events() {
+        use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
+        use erly_trace_blocking::Limits;
+
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![Term::Atom(Atom::known("ok"))]);
+        let client = AsyncClient::spawn(adapter, mock_rpc());
+        let session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
+            client: &client,
+            tracer: None,
+            reader: None,
+            limits: recipe::LimitTracker::new(Limits::default()),
+            stopped: false,
+            stop_reason: StopReason::MaxDuration,
+            cleanup_done: false,
+        };
+
+        let summary = session.stop().await.expect("stop session");
+        assert_eq!(summary.events_seen, 0);
+        assert_eq!(summary.stop_reason, StopReason::UserStop);
     }
 
     #[test]

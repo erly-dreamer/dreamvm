@@ -41,11 +41,26 @@ impl LimitTracker {
         }
     }
 
-    pub(crate) fn events_seen(&self) -> u64 {
+    /// Start an independent event counter with the same limits and
+    /// wall-clock origin.
+    ///
+    /// The Tokio sibling uses one fork for read-side limit enforcement
+    /// while retaining the original tracker for delivered-event metrics.
+    pub fn fork(&self) -> Self {
+        Self {
+            limits: self.limits,
+            started_at: self.started_at,
+            events_seen: 0,
+        }
+    }
+
+    /// Number of events recorded by this tracker.
+    pub fn events_seen(&self) -> u64 {
         self.events_seen
     }
 
-    pub(crate) fn duration(&self) -> Duration {
+    /// Wall-clock time elapsed since this tracker was created.
+    pub fn duration(&self) -> Duration {
         self.started_at.elapsed()
     }
 
@@ -112,5 +127,21 @@ mod tests {
             read_timeout: None,
         });
         assert_eq!(tracker.check_duration(), LimitDecision::Continue);
+    }
+
+    #[test]
+    fn fork_preserves_budget_origin_with_an_independent_count() {
+        let mut tracker = LimitTracker::new(Limits {
+            max_events: Some(2),
+            max_duration: Some(Duration::from_secs(1)),
+            read_timeout: None,
+        });
+        assert_eq!(tracker.record_event(), LimitDecision::Continue);
+
+        let fork = tracker.fork();
+
+        assert_eq!(tracker.events_seen(), 1);
+        assert_eq!(fork.events_seen(), 0);
+        assert_eq!(fork.started_at, tracker.started_at);
     }
 }
