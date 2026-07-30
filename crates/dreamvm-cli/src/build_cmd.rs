@@ -4730,6 +4730,7 @@ mod tests {
         Atom(&'static str),
         Binary(&'static [u8]),
         List(&'static [StaticExecutionArgument]),
+        Map(&'static [(StaticExecutionArgument, StaticExecutionArgument)]),
         Tuple(&'static [StaticExecutionArgument]),
     }
 
@@ -4752,6 +4753,19 @@ mod tests {
                         .iter()
                         .copied()
                         .map(StaticExecutionArgument::otp_source)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Self::Map(pairs) => format!(
+                    "#{{{}}}",
+                    pairs
+                        .iter()
+                        .copied()
+                        .map(|(key, value)| format!(
+                            "{} => {}",
+                            key.otp_source(),
+                            value.otp_source()
+                        ))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
@@ -4784,6 +4798,19 @@ mod tests {
                         .iter()
                         .copied()
                         .map(StaticExecutionArgument::generated_source)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Self::Map(pairs) => format!(
+                    "dreamvm::Term::map_from_pairs(vec![{}])",
+                    pairs
+                        .iter()
+                        .copied()
+                        .map(|(key, value)| format!(
+                            "({}, {})",
+                            key.generated_source(),
+                            value.generated_source()
+                        ))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
@@ -5482,6 +5509,30 @@ mod tests {
                 StaticExecutionArgument::List(&[StaticExecutionArgument::Atom("seed")]),
             ],
             expected_result: "[seed]",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::Native,
+        });
+    }
+
+    #[test]
+    fn generated_static_catalog_executes_map_assoc_helper() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "map_ops_test",
+            retained_function: "assoc_guarded",
+            run_function: "call_assoc_key",
+            args: &[
+                StaticExecutionArgument::Map(&[(
+                    StaticExecutionArgument::Atom("seed"),
+                    StaticExecutionArgument::Integer(1),
+                )]),
+                StaticExecutionArgument::Atom("answer"),
+                StaticExecutionArgument::Integer(42),
+            ],
+            expected_result: "{1,42}",
             artifact: StaticArtifactExpectation::RetainedEntry,
             required_material_kind: None,
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,

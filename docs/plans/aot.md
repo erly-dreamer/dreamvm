@@ -34,8 +34,10 @@ publication groups until epoch reset. The remaining runtime-semantic
 certification is still open. A generated release now also decodes a retained
 literal ETF, a retained bit-syntax command material, and a retained select-case
 vector, plus a retained operand vector with dense literal references, then
-executes the matching ordinary entries natively against pinned C BEAM. AOT
-remains unavailable to users until the product-decision gate is complete.
+executes the matching ordinary entries natively against pinned C BEAM. A
+retained map-association entry also accepts and returns heap-owned maps across
+the native boundary while preserving pinned C BEAM behavior. AOT remains
+unavailable to users until the product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -131,6 +133,9 @@ remains unavailable to users until the product-decision gate is complete.
 > bignum result. The retained `jit_shared_callout_literals:wrap/1` entry resolves
 > its linked operand vector to three generation-owned atom literals and the live
 > argument register, completes natively, and preserves the pinned tuple result.
+> A retained `map_ops_test:assoc_guarded/3` entry updates a heap-owned map
+> through the indirect runtime-helper table, returns the complete map to its
+> bytecode wrapper, and preserves the pinned C BEAM field values.
 > Broader semantic modes remain open.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
@@ -209,7 +214,10 @@ remains unavailable to users until the product-decision gate is complete.
   result. A retained `callext_bif_loop:run/2` self-tail loop repeatedly reaches
   the pinned `erlang:++/2` implementation through the generated executable's
   indirect runtime-helper table, completes natively, and preserves the pinned
-  C BEAM list result. A real `trace_events:call_add/2` artifact certifies
+  C BEAM list result. A retained `map_ops_test:assoc_guarded/3` entry invokes
+  `put_map_assoc` through that table, preserves an existing field, inserts the
+  requested field, and returns the heap-owned map to bytecode with the pinned
+  C BEAM result. A real `trace_events:call_add/2` artifact certifies
   nonrecursive multi-definition roots remain typed fallback.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
@@ -433,6 +441,9 @@ register operand natively with the pinned C BEAM result.
 Generated-release runtime-helper coverage proves a retained self-tail loop
 repeatedly calls `erlang:++/2` through the executable's indirect helper table,
 completes natively, and preserves the pinned C BEAM list result.
+Generated-release map coverage proves a retained guarded entry accepts a
+heap-owned map, performs `put_map_assoc` through the indirect helper table, and
+returns the complete update to bytecode with the pinned C BEAM field values.
 Broader runtime-semantic certification remains open.
 
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
