@@ -144,21 +144,37 @@ fn assert_get_status(entry: &Entry, reply: Term) {
 }
 
 /// `sys:get_state/1` returns the bare State (sys.erl `get_state/1` lines
-/// 341-345 unwraps `{ok, State} -> State`). For our gen_server with
-/// `init([]) -> {ok, initial_state}`, the state is the atom
-/// `initial_state`. The decoder is a passthrough.
+/// 341-345 unwraps `{ok, State} -> State`). The decoder is a lossless
+/// passthrough, including when the callback state has the legacy RPC
+/// failure shape `{badrpc, Reason}`.
 fn assert_get_state(entry: &Entry, reply: Term) {
     let state = parse_get_state_reply(reply, "sys:get_state")
         .unwrap_or_else(|e| panic!("{}: parse_get_state_reply failed: {e:?}", entry.description));
 
-    // The gen_server callback initial state is the atom `initial_state`
-    // (probe.erl `oracle_sys_cb:init/1`).
-    match &state {
-        Term::Atom(a) if a.as_str() == "initial_state" => {}
-        other => panic!(
-            "{}: get_state should return atom 'initial_state', got {other:?}",
+    if entry
+        .setup_ops
+        .split(';')
+        .any(|operation| operation == "state_badrpc")
+    {
+        assert!(
+            matches!(
+                &state,
+                Term::Tuple(fields)
+                    if fields
+                        == &[
+                            Term::Atom(erly_symbols::Atom::known("badrpc")),
+                            Term::Atom(erly_symbols::Atom::known("legitimate_state")),
+                        ]
+            ),
+            "{}: get_state must preserve the badrpc-shaped callback state, got {state:?}",
             entry.description
-        ),
+        );
+    } else {
+        assert!(
+            matches!(&state, Term::Atom(atom) if atom.as_str() == "initial_state"),
+            "{}: get_state should return atom initial_state, got {state:?}",
+            entry.description
+        );
     }
 }
 

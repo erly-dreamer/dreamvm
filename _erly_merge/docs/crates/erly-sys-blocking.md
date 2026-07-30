@@ -275,6 +275,11 @@ the live-node blocking family.
   sites use `?` naturally. `BadRpc` and `UnexpectedReply` map
   1:1 from the codec, preserving the signal distinction
   (transient remote failure vs. protocol violation).
+- **`get_state` preserves badrpc-shaped state.** OTP permits any
+  callback state term. Legacy rex failures use the same
+  `{badrpc, Reason}` shape, so this one open-result method returns
+  that tuple unchanged. Other methods retain normal `BadRpc`
+  lifting, and transport failures remain client errors.
 - **realotp test uses `code_server`, not a custom gen_server.**
   Starting a custom gen_server would require either a callback
   module file or a complex inline eval expression.

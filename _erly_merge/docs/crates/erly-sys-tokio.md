@@ -144,6 +144,8 @@ pub enum SysTokioClientError {
 `BadRpc`: the remote node returned a `{badrpc, Reason}` envelope. Lifted
 top-level from `SysError::BadRpc` for caller-uniform retry logic across the
 `-tokio` family per `docs/stewardship/capability-family-shape.md`.
+`get_state` is the exception: OTP permits that exact tuple as callback
+state, so its lossless decoder returns the tuple instead of lifting it.
 `UnexpectedReply`: the remote returned a well-formed term whose shape does
 not match the codec's typed reply expectation for the named call. Carries
 the raw `Term` for diagnostic.

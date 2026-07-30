@@ -13,13 +13,9 @@
 //!   and `sys_state = Running`. `pdict` / `debug` / `misc` are preserved as
 //!   opaque `Term` and shape-checked only structurally -- their contents are
 //!   not pinned because code_server's pdict may legitimately be empty.
-//! - `get_state(code_server)` returns `BadRpc`: code_server is a hand-rolled
-//!   sys process that does not implement `system_get_state`; OTP wraps the
-//!   exception as `{badrpc, {'EXIT', {unknown_system_msg, get_state}}}`, which
-//!   erly correctly surfaces as `SysClientError::BadRpc` (propagated from
-//!   `SysError::BadRpc`). This is a correctness fix: the pre-sweep decoder
-//!   silently passed the badrpc envelope through as `Ok(state)`, fabricating a
-//!   state from an error reply.
+//! - `get_state(code_server)` returns the raw `{badrpc, {'EXIT', ...}}` term.
+//!   `code_server` does not implement `system_get_state`, but this legacy rex
+//!   failure shape is indistinguishable from a legitimate badrpc-shaped state.
 //! - `log(code_server, Get)` returns `Events(_)` or `Ok`. For a well-behaved
 //!   gen_server `debug_cmd({log, get}, Debug)` returns `{ok, [Events]}` per
 //!   sys.erl line 1042. However, `code_server` is a hand-rolled sys-protocol
@@ -137,28 +133,21 @@ fn sys_live_against_real_otp() {
     // -- get_state(code_server) --
     // code_server is a hand-rolled sys-protocol process that does NOT implement
     // system_get_state (added in OTP for gen_server/gen_statem). Calling
-    // sys:get_state(code_server) elicits {badrpc, {'EXIT', {unknown_system_msg,
-    // get_state}}} from the remote node. The codec's is_badrpc check fires and
-    // surfaces this as SysClientError::BadRpc (propagated from SysError::BadRpc).
-    // This is the right error: the remote process rejected the call with a
-    // documented OTP badrpc envelope; it is not a protocol violation.
-    //
-    // Before the BadRpc detection sweep, parse_get_state_reply silently returned
-    // Ok({badrpc, {'EXIT', ...}}) for this reply, fabricating a "state" from an
-    // error envelope. That was a correctness bug: the test now verifies the
-    // decoder correctly rejects the badrpc reply rather than passing it through.
+    // sys:get_state(code_server) elicits {badrpc, {'EXIT',
+    // {unknown_system_msg, get_state}}} from the remote node. Legacy rex uses
+    // exactly the same shape that a callback may legitimately use as state, so
+    // the lossless decoder returns it as an opaque state term.
     let get_state_result = live.get_state(name.clone());
     eprintln!("get_state(code_server): {get_state_result:?}");
+    let state = get_state_result.expect("get_state preserves the raw rex reply");
     assert!(
         matches!(
-            get_state_result,
-            Err(SysClientError::BadRpc {
-                call: "sys:get_state",
-                ..
-            })
+            &state,
+            Term::Tuple(fields)
+                if fields.len() == 2
+                    && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "badrpc")
         ),
-        "code_server does not implement system_get_state; expected BadRpc, \
-         got {get_state_result:?}"
+        "code_server get_state failure has the ambiguous badrpc shape; got {state:?}"
     );
 
     // -- log(code_server, Get) --

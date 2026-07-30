@@ -169,18 +169,18 @@ fn decode_sys_state(term: &Term, call: &'static str) -> Result<SysState, SysErro
 ///
 /// `sys:get_state/1` unwraps `{ok, State} -> State` internally; rex returns
 /// the bare `State` value. The decoder passes it through unchanged without
-/// imposing any shape constraint -- except that `{badrpc, Reason}` is
-/// detected first and surfaced as `BadRpc` rather than silently returned as
-/// a "state" term.
+/// imposing any shape constraint. In particular, `{badrpc, Reason}` is a
+/// legitimate state because OTP declares `State :: term()`.
+///
+/// The legacy rex protocol also represents remote call failures as
+/// `{badrpc, Reason}`. Those two cases are indistinguishable on this wire
+/// path, so state fidelity takes precedence and this decoder does not lift
+/// `BadRpc`. Transport-level timeout and node-down failures still surface
+/// from the blocking or Tokio RPC driver before this decoder is called.
 ///
 /// Reference: `lib/stdlib/src/sys.erl::get_state/1` lines 338-345.
-pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<Term, SysError> {
-    if let Some(reason) = is_badrpc(&term) {
-        return Err(SysError::BadRpc {
-            call,
-            reason: Box::new(reason.clone()),
-        });
-    }
+// erly-no-badrpc-check: State :: term() includes the legacy {badrpc, Reason} shape
+pub fn parse_get_state_reply(term: Term, _call: &'static str) -> Result<Term, SysError> {
     Ok(term)
 }
 

@@ -34,6 +34,7 @@
 %%   setup_ops : ';'-separated ops applied before the BIF call:
 %%                 suspend  -- sys:suspend(Name)
 %%                 log_on   -- sys:log(Name, true) (enable debug log)
+%%                 state_badrpc -- set state to {badrpc, legitimate_state}
 %%               Empty string means no setup.
 %%   bif       : get_status | get_status_pid | get_state | suspend |
 %%               resume | no_debug | terminate | change_code
@@ -63,7 +64,8 @@ callback_src() ->
     "start_link(Name) ->\n"
     "    gen_server:start_link({local, Name}, oracle_sys_cb, [], []).\n"
     "init([]) -> {ok, initial_state}.\n"
-    "handle_call(get, _From, S) -> {reply, S, S}.\n"
+    "handle_call(get, _From, S) -> {reply, S, S};\n"
+    "handle_call({set_state, New}, _From, _S) -> {reply, ok, New}.\n"
     "handle_cast(_, S) -> {noreply, S}.\n"
     "handle_info(_, S) -> {noreply, S}.\n"
     "terminate(_Reason, _State) -> ok.\n"
@@ -163,6 +165,9 @@ apply_one_op(Peer, Name, "suspend") ->
     peer:call(Peer, sys, suspend, [Name]);
 apply_one_op(Peer, Name, "log_on") ->
     peer:call(Peer, sys, log, [Name, true]);
+apply_one_op(Peer, Name, "state_badrpc") ->
+    peer:call(Peer, gen_server, call,
+              [Name, {set_state, {badrpc, legitimate_state}}]);
 apply_one_op(_Peer, _Name, Unknown) ->
     %% Fail loud: a typo'd setup op would otherwise capture a fixture
     %% without its setup and misattribute the reply shape.

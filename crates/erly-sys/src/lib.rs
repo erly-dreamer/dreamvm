@@ -80,6 +80,8 @@
 //! `BadRpc` (the peer's RPC layer returned an error),
 //! `UnexpectedReply` (the reply did not match the expected shape),
 //! and `Decode*` variants for specific field mismatches.
+//! `get_state` is the exception to BadRpc lifting because its opaque
+//! state may legitimately be `{badrpc, Reason}`.
 //!
 //! ## Related crates
 //!

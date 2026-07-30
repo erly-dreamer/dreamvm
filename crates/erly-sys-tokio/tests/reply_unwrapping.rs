@@ -269,7 +269,7 @@ async fn get_status_malformed_items_list_is_decode_status() {
 /// `get_state` always succeeds (passthrough decoder).
 #[tokio::test]
 async fn get_state_any_term_returns_ok() {
-    let reply = Term::SmallInteger(42);
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("legitimate_state")]);
     let live = build_live(vec![reply.clone()]);
     let result = live.get_state(atom_term("s")).await.expect("get_state");
     assert_eq!(result, reply);

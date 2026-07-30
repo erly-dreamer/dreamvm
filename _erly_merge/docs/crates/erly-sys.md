@@ -246,15 +246,21 @@ construction; the position-based decode trusts the call path.
 
 `sys:get_state/1` (lines 338-345) calls `send_system_msg(Name,
 get_state)` and pattern-matches the reply: `{ok, State} -> State`
-on success; `{error, Reason} -> error(Reason)` on failure (which
-surfaces through RPC as `{badrpc, {'EXIT', ...}}` and is handled
-at the erly-rpc tier).
+on success; `{error, Reason} -> error(Reason)` on failure.
 
 The decoder returns the raw `Term` payload as-is; no shape
 constraint. `State` is opaque at v0.1 -- `gen_server` returns the
 callback state, `gen_statem` returns `{CurrentState, Data}`,
 `gen_event` returns a list of `{Module, Id, HandlerState}` tuples.
 Tool builders pattern-match on the shape they expect.
+
+`State :: term()` includes `{badrpc, Reason}`. Legacy rex also
+uses that exact tuple for remote call failures, so the two meanings
+cannot be distinguished from the reply term. `parse_get_state_reply`
+therefore preserves the tuple as state. Transport failures detected
+before a reply exists, such as local timeout or a closed distribution
+connection, remain typed client errors. Other `sys` decoders continue
+to lift `{badrpc, Reason}` into `SysError::BadRpc`.
 
 ### `log` reply shape
 
@@ -559,7 +565,8 @@ path cannot fail.
   state, missing items, wrong status atom, malformed module
   pair, non-pid pid field, list of wrong length); `get_state`
   (raw term passthrough, edge case of `{ok, _}` shape that
-  should NOT be unwrapped because rex returns the bare value);
+  should NOT be unwrapped because rex returns the bare value,
+  and lossless `{badrpc, Reason}` state passthrough);
   `log` (bare ok, get with empty events, get with multiple
   events, get with non-list payload); `statistics` (bare ok,
   get with no_statistics, get with full proplist, each required
@@ -567,7 +574,7 @@ path cannot fail.
   / `terminate` / `no_debug` / `remove` (bare ok, non-ok atom);
   `change_code` (bare ok, `{error, Reason}` preserves the reason
   term, unrecognised shape); `badrpc` detection for every
-  decoder above.
+  closed-shape decoder above.
 - Differential oracle: committed for the query and idempotent-mutation
   BIFs (`get_status`, `get_state`, `suspend`, `resume`, `no_debug`,
   `terminate`, `change_code`) at
@@ -717,7 +724,9 @@ foundation-tier for the `sys` codec.
   across behaviours (gen_server / gen_statem / gen_event) and
   across callback modules within each behaviour; typed
   decoding without committed fixtures from each shape is
-  premature. The opaque `Term` is the safe starting point.
+  premature. The opaque `Term` is the safe starting point. It
+  also avoids stealing the valid `{badrpc, Reason}` state shape
+  for legacy rex error interpretation.
 - **`remove`'s `func_or_func_id` argument is `Term`, not a typed
   `FuncId`.** OTP's union type is `Func | FuncId` and both are
   wire terms; the encoder has no way to distinguish "the caller

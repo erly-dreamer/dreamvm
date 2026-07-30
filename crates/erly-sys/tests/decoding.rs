@@ -1034,32 +1034,21 @@ fn get_status_badrpc_exit_preserves_reason() {
     assert_eq!(*got, reason);
 }
 
-/// Critical: parse_get_state_reply previously returned Ok(term) for ANY
-/// input including {badrpc, _}. This test documents the correct behavior.
 #[test]
-fn get_state_badrpc_nodedown_returns_bad_rpc_not_ok() {
-    let err = parse_get_state_reply(badrpc(atom_term("nodedown")), GET_STATE)
-        .expect_err("badrpc should fail, not return Ok with the badrpc tuple as state");
-    assert!(
-        matches!(
-            err,
-            SysError::BadRpc {
-                call: "sys:get_state",
-                ..
-            }
-        ),
-        "{err:?}"
-    );
+fn get_state_preserves_badrpc_shaped_state() {
+    let state = badrpc(atom_term("legitimate_state"));
+    let parsed = parse_get_state_reply(state.clone(), GET_STATE)
+        .expect("all state terms pass through losslessly");
+    assert_eq!(parsed, state);
 }
 
 #[test]
-fn get_state_badrpc_exit_preserves_reason() {
+fn get_state_preserves_badrpc_exit_shaped_state() {
     let reason = exit_tuple("undef");
-    let err = parse_get_state_reply(badrpc(reason.clone()), GET_STATE).expect_err("badrpc");
-    let SysError::BadRpc { reason: got, .. } = err else {
-        panic!("expected BadRpc");
-    };
-    assert_eq!(*got, reason);
+    let state = badrpc(reason);
+    let parsed = parse_get_state_reply(state.clone(), GET_STATE)
+        .expect("badrpc-shaped state is not an error envelope");
+    assert_eq!(parsed, state);
 }
 
 #[test]

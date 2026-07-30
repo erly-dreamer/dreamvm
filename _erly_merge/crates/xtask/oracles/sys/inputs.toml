@@ -15,6 +15,7 @@
 #   setup_ops    -- ';'-separated ops applied before the call:
 #                     suspend  -- sys:suspend(Name)
 #                     log_on   -- sys:log(Name, true) (enable debug log)
+#                     state_badrpc -- set state to {badrpc, legitimate_state}
 #                   Empty string means no setup.
 #   bif          -- one of: get_status | get_status_pid | get_state |
 #                              suspend | resume | no_debug | terminate |
@@ -54,6 +55,12 @@ call_args   = "-"
 [[input]]
 description = "get_state returns callback state atom"
 setup_ops   = ""
+bif         = "get_state"
+call_args   = "-"
+
+[[input]]
+description = "get_state preserves badrpc-shaped callback state"
+setup_ops   = "state_badrpc"
 bif         = "get_state"
 call_args   = "-"
 

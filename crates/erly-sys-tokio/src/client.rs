@@ -151,6 +151,11 @@ impl<A: AsyncAdapter + Send + 'static> SysTokioClient<A> {
     /// gen_statem returns `{CurrentState, Data}`, gen_event returns a list of
     /// per-handler state tuples.
     ///
+    /// OTP permits any state term, including `{badrpc, Reason}`. Legacy rex
+    /// uses that same shape for remote failures, so this method returns such
+    /// a reply as state rather than guessing which meaning the peer intended.
+    /// Transport failures detected by the RPC driver remain typed errors.
+    ///
     /// Reference: `lib/stdlib/src/sys.erl::get_state/1`, lines 336-345.
     pub async fn get_state(&self, name: Term) -> Result<Term, SysTokioClientError> {
         let reply = self.0.run_rpc(encode_get_state_call(name)).await?;
