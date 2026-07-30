@@ -495,7 +495,9 @@ hundreds per query cycle for enumeration; individual calls for purge.
 
 **Budget.** "Don't be embarrassing" for cold paths. The `all_loaded`
 decoder is allocation-proportional to the module count and the charlist
-path lengths; `Vec::with_capacity` on known-length lists.
+path lengths; `Vec::with_capacity` on known-length lists. Extracting a
+module atom retains one shared-backing clone because `Term`'s stack-safe
+`Drop` prevents moving variant fields in safe Rust.
 
 **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a second
 caller whose performance profile makes the codec a bottleneck.

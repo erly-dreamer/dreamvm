@@ -127,9 +127,10 @@ fn all_loaded_multiple_entries_decoded_in_order() {
     ];
     let term = proper_list(entries);
     let result = parse_all_loaded_reply(term).unwrap();
-    assert_eq!(result.len(), 3);
-    assert_eq!(result[0].module.as_str(), "kernel");
-    assert_eq!(result[1].module.as_str(), "stdlib");
+    let modules: Vec<_> = result.iter().map(|entry| entry.module.as_str()).collect();
+    assert_eq!(modules, vec!["kernel", "stdlib", "erlang"]);
+    assert_eq!(result[0].source, ModuleSource::File(path_k.to_owned()));
+    assert_eq!(result[1].source, ModuleSource::File(path_s.to_owned()));
     assert_eq!(result[2].source, ModuleSource::Preloaded);
 }
 

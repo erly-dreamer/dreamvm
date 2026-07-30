@@ -113,8 +113,10 @@ pub fn parse_all_loaded_reply(mut term: Term) -> Result<Vec<ModuleEntry>, CodeEr
                 });
             }
         };
+        // Term's custom Drop makes deeply nested ETF destruction stack-safe,
+        // so Rust does not permit moving a variant field out of it.
         let module = match &module_term {
-            Term::Atom(a) => a.clone(),
+            Term::Atom(atom) => atom.clone(),
             other => {
                 return Err(CodeError::WrongValueType {
                     key: "module",
