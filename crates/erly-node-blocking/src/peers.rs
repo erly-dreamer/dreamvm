@@ -6,15 +6,9 @@ use erly_erldist::DFlags;
 use erly_symbols::{Atom, NodeName};
 
 use crate::conn::PeerConn;
-use crate::events::PeerDirection;
 
 /// State stored for each connected peer.
-#[allow(dead_code)]
 pub(crate) struct PeerEntry {
-    /// Whether this peer dialled us or we dialled them.
-    pub(crate) direction: PeerDirection,
-    /// The creation counter the peer reported during the handshake.
-    pub(crate) creation: u32,
     /// The capability flags negotiated during the handshake.
     pub(crate) dflags: DFlags,
     /// The live dist connection (plaintext or TLS, homogeneous per node).

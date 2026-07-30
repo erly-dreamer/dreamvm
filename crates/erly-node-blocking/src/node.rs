@@ -1455,8 +1455,6 @@ impl NodeCore {
                     }
 
                     let entry = PeerEntry {
-                        direction: PeerDirection::Inbound,
-                        creation: peer_info.creation,
                         dflags: negotiated,
                         connection: conn,
                     };
@@ -1792,11 +1790,8 @@ impl NodeCore {
     /// blocking handshake runs without a `core` borrow held; the registry
     /// mutation then happens under a fresh `borrow_mut`.
     fn insert_outbound_peer(&mut self, peer: NodeName, conn: PeerConn) {
-        let peer_info = conn.peer().clone();
         let negotiated = conn.negotiated_flags();
         let entry = PeerEntry {
-            direction: PeerDirection::Outbound,
-            creation: peer_info.creation,
             dflags: negotiated,
             connection: conn,
         };

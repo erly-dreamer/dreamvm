@@ -3,14 +3,17 @@
 Status: ready
 Release: v0.1
 Layer: 7 (see xtask layer map)
-Dependencies: `erly-symbols`, `erly-etf`, `erly-erldist`,
-`erly-erldist-blocking` (consumes the acceptor flow added by the
-foundation buildout amendment). v0.1 does not depend on
-`erly-rpc`, `erly-dist-pool-blocking`, `erly-cookie`, or
-`erly-erldist-tls-blocking`; those land if and when the
-corresponding feature (outbound RPC convenience, pool-managed
-outbound peers, cookie validation surface, TLS listener) is
-implemented.
+Dependencies: `erly-symbols`, `erly-etf`, `erly-node-substrate` (the
+`NodeSubstrate` seam, ADR 0034), `erly-erldist`, `erly-erldist-blocking`
+(consumes the acceptor flow added by the foundation buildout amendment),
+`erly-erldist-tls-blocking` (the TLS listener / outbound path, selected
+when `NodeConfig::tls` / `tls_connect` is set), `erly-epmd-blocking`,
+`erly-rpc` (node-bound RPC client construction via `Node::start_rpc`),
+and the `erly-X-blocking` client families wired by the
+`Node::start_X_blocking` constructors (ADR 0025). v0.1 does not depend
+on `erly-dist-pool-blocking` or `erly-cookie`: outbound peers are driven
+by a direct per-peer poll loop (no pool layer), and cookie validation
+lives inside the `erly-erldist-blocking` handshake.
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default)
 
 ## What this crate is
@@ -370,21 +373,25 @@ does is reachable through that surface.
 ```text
 pub struct Node {
     // owns:
-    //   identity: NodeName + creation
-    //   listener: TcpListener (bound on configured addr)
-    //   epmd_registration: handle to the EPMD entry
-    //   peer_registry: PeerRegistry
-    //   peer_inbound: HashMap<NodeName, AcceptedConnection>
+    //   identity: NodeName + creation (cached on Node; authoritative copy on NodeCore)
+    //   listener: NodeListener (plaintext or TLS, bound on configured addr)
+    //   pending_outbounds: Arc<Mutex<HashSet<NodeName>>> (simultaneous-connect tiebreak)
+    //   core: Rc<RefCell<NodeCore>>  (shared so Node-hosted client adapters can
+    //                                 drive the same routing target as Node::poll)
+    //
+    // NodeCore owns:
+    //   peer_registry: PeerRegistry  (single registry, both inbound and outbound)
     //   process_registry: ProcessRegistry
-    //   named_processes: HashMap<Atom, Pid>
-    //   mailboxes: HashMap<Pid, MailboxState>
+    //   named_processes: NamedProcessRegistry
+    //   mailbox_manager: MailboxManager
     //   pending_events: VecDeque<NodeEvent>
     //   pending_spawn_requests: HashMap<Ref, SpawnRequestHandle>
     //     (node-internal stashed reply slots, keyed by request ref)
+    //   link_registry / monitor_registry
     //   mode: NodeMode
     //   global_strategy: GlobalStrategy
     //   net_kernel_strategy: NetKernelStrategy
-    //   system_message_handler: Option<Box<dyn SystemMessageHandler>>
+    //   system_message_handler: Option<Arc<dyn SystemMessageHandler>>
 }
 
 pub struct NodeConfig {
@@ -1307,14 +1314,13 @@ single-commit buildout. The seven subsystems are:
    `erts/preloaded/src/erlang.erl:8131-8141` -- fires EXIT /
    DOWN signals and dead-letters the subscription).
 
-3. **Peer registry.** `HashMap<NodeName, PeerEntry>` tracking
-   both inbound (accepted) and outbound (pool-managed)
-   connections. `PeerEntry` carries the `NodeName`, the
-   `PeerDirection`, the `DistConnection` handle (or
-   pool-slot reference), the negotiated `creation`, and the
-   negotiated `DFlags`. The pool and the inbound map share the
-   same registry surface to the rest of the node; the
-   distinction is internal bookkeeping.
+3. **Peer registry.** `PeerRegistry` (`HashMap<NodeName, PeerEntry>`)
+   tracking both inbound (accepted) and outbound (dialled) connections
+   in one map. `PeerEntry` carries the negotiated `DFlags` and the
+   live `PeerConn` (plaintext or TLS). Direction is surfaced on the
+   `PeerConnected` / `PeerDisconnected` events rather than stored on
+   the entry; the registry is direction-agnostic to the rest of the
+   node.
 
 4. **Net_kernel responder.** Matches inbound `REG_SEND`
    envelopes addressed to the atom `net_kernel`. For each
@@ -1548,16 +1554,18 @@ shape for "did this message land?" is monitor-or-rpc.
 
 A single call sequences:
 
-1. Drain pending TCP accepts and drive their handshakes.
-2. Drive every `Up` outbound adapter's `poll` for a slice
-   (per `erly-dist-pool-blocking::tick` semantics), translating
-   adapter events into node-level dispatch (inbound message
-   delivery to mailboxes, net_kernel / global responder
-   dispatch, SPAWN_REQUEST handler dispatch).
-3. Drive every accepted inbound adapter equivalently.
-4. Run the pool's reconnect bookkeeping for outbound peers
-   that have dropped.
-5. Drain `pending_events` and return them.
+1. Drain pending TCP accepts and drive their handshakes
+   (`accept_pending`, bounded by the call deadline).
+2. Snapshot the pollable peer set (`pollable_peers`, after applying
+   backpressure) and read each established peer's socket once in its
+   own `borrow_mut` scope (`poll_peer`), translating adapter events
+   into node-level dispatch (inbound message delivery to mailboxes,
+   net_kernel / global responder dispatch, SPAWN_REQUEST handler
+   dispatch). Inbound and outbound peers share one registry and are
+   polled uniformly.
+3. Sweep stale spawn-defer requests if `spawn_defer_timeout` is
+   configured and the cached sweep deadline has elapsed.
+4. Drain `pending_events` and return them.
 
 `poll` returns as soon as one event is available *or* the
 timeout elapses, whichever comes first, mirroring
@@ -1565,16 +1573,17 @@ timeout elapses, whichever comes first, mirroring
 
 ### `connect`
 
-Establishes an outbound dist connection to the named peer
-through the internal `erly-dist-pool-blocking`. The pool's connector
-closure is wired internally by `Node::start` against the node's
-own cookie / handshake identity / TLS config; callers do not
-build it. On success the call returns a mutable borrow of the
-`DistConnection`; callers wire RPC envelopes through it the
-same way they would with `erly-erldist-blocking::connect`
-directly. The pool's reconnect logic continues to apply: if the
-returned connection later drops, the next `connect(peer)` call
-triggers a reconnect attempt.
+Establishes an outbound dist connection to the named peer directly
+(no pool layer). `Node::connect` returns `Result<(), NodeError>`: on
+success the peer is inserted into the shared `PeerRegistry` and a
+`PeerConnected` event is queued; on failure the typed handshake error
+surfaces as `NodeError::ConnectFailed { node, source }`. The blocking
+handshake runs against the node's own cookie / handshake identity /
+TLS config (`tls_connect` selects the TLS outbound path; otherwise
+`erly-erldist-blocking::connect`). Callers route subsequent traffic
+through `Node::send` / the `Node::start_X_blocking` client
+constructors, which look the peer up in the registry; there is no
+returned connection handle to drive directly.
 
 ### Dist opcode coverage
 
@@ -2349,7 +2358,7 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   enqueue and kill transitions wake it directly, with no sleep-poll
   loop or fixed latency floor.
   Per-peer poll cost is `erly-erldist-blocking::poll`'s cost
-  plus the pool's bookkeeping.
+  (a single socket read per peer per `poll` slice).
 - **"Don't be embarrassing."** The node is not in any hot
   loop today.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
