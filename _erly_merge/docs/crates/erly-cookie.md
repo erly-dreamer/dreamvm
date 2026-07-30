@@ -26,7 +26,7 @@ rules rather than approximations.
 
 ## Scope
 
-A `Cookie` newtype wrapping `Atom`, plus four entry points:
+A `Cookie` newtype wrapping `Atom`, plus six entry points:
 
 - `pub fn read_default() -> Result<Cookie, CookieError>` -- reads
   the cookie using OTP's two-tier path search (`auth.erl:432-477`,
@@ -47,6 +47,16 @@ A `Cookie` newtype wrapping `Atom`, plus four entry points:
   -- reads from an arbitrary path. Used by tests and by callers
   that already have the path (release deployments, container
   setups, override flags).
+- `pub fn read_default_ignore_perms() -> Result<Cookie, CookieError>`
+  and `pub fn read_from_path_ignore_perms(path: &Path)
+  -> Result<Cookie, CookieError>` -- the same two-tier / explicit-path
+  readers as `read_default` / `read_from_path` but skipping Unix
+  permission enforcement. Use when a bad-permission condition has
+  already been detected (e.g. `CookieError::BadPermissions`) and
+  the caller wants the value for a warn-and-continue policy. All
+  other validations (regular-file, non-empty, printable ASCII body)
+  still apply. On Windows both are identical to their non-ignore
+  counterparts (no Unix mode bits).
 - `pub fn ensure_default() -> Result<Cookie, CookieError>` -- reads
   using the same two-tier search as `read_default`; if no cookie
   is found, creates one at the preferred location: `$HOME/.erlang.cookie`
@@ -169,9 +179,10 @@ pulling in a full `std::fs::FileType` re-export. There is no
 
 ### v0.1
 
-- `Cookie` newtype + four entry points (`read_default`,
-  `read_from_path`, `ensure_default`, `create_at_path`) +
-  `CookieError` enum landed per the surface above. No `panic!`
+- `Cookie` newtype + six entry points (`read_default`,
+  `read_from_path`, `read_default_ignore_perms`,
+  `read_from_path_ignore_perms`, `ensure_default`, `create_at_path`)
+  + `CookieError` enum landed per the surface above. No `panic!`
   on user input; no `unwrap` outside tests.
 - Permission validation matches OTP's `check_attributes/4`
   exactly: regular-file check on all platforms; `mode & 0o077`
