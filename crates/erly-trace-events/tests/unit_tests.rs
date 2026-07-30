@@ -1,6 +1,6 @@
 //! Unit tests for frame parsing and event parsing error paths.
 
-use erly_etf::{BigInt, Sign, Term};
+use erly_etf::{BigInt, Sign, Term, TermDescription};
 use erly_symbols::{Atom, Pid};
 use erly_trace_events::{
     ReceiveMessage, TraceError, TraceEvent, TraceEventKind, Tracee, frames, parse_event,
@@ -152,9 +152,11 @@ fn invalid_tracee_not_pid_or_port() {
 fn unknown_trace_shape_non_tuple() {
     let t = atom("hello");
     let err = parse_event(t).unwrap_err();
-    assert!(
-        matches!(err, TraceError::UnknownTraceShape { .. }),
-        "got {err:?}"
+    assert_eq!(
+        err,
+        TraceError::UnknownTraceShape {
+            term: TermDescription::Atom("hello".to_owned()),
+        }
     );
 }
 
@@ -162,9 +164,11 @@ fn unknown_trace_shape_non_tuple() {
 fn unknown_trace_shape_empty_tuple() {
     let t = tuple(vec![]);
     let err = parse_event(t).unwrap_err();
-    assert!(
-        matches!(err, TraceError::UnknownTraceShape { .. }),
-        "got {err:?}"
+    assert_eq!(
+        err,
+        TraceError::UnknownTraceShape {
+            term: TermDescription::Tuple(0),
+        }
     );
 }
 
@@ -172,9 +176,11 @@ fn unknown_trace_shape_empty_tuple() {
 fn unknown_trace_shape_unknown_tag() {
     let t = tuple(vec![atom("foobar"), atom("x")]);
     let err = parse_event(t).unwrap_err();
-    assert!(
-        matches!(err, TraceError::UnknownTraceShape { .. }),
-        "got {err:?}"
+    assert_eq!(
+        err,
+        TraceError::UnknownTraceShape {
+            term: TermDescription::Tuple(2),
+        }
     );
 }
 

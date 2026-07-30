@@ -15,16 +15,16 @@ use erly_symbols::Mfa;
 pub fn parse_event(term: Term) -> Result<TraceEvent, TraceError> {
     let tuple = match &term {
         Term::Tuple(els) => els,
-        _ => return Err(TraceError::UnknownTraceShape { term }),
+        _ => return Err(unknown_trace_shape(&term)),
     };
 
     if tuple.is_empty() {
-        return Err(TraceError::UnknownTraceShape { term });
+        return Err(unknown_trace_shape(&term));
     }
 
     let tag_atom = match &tuple[0] {
         Term::Atom(a) => a.as_str(),
-        _ => return Err(TraceError::UnknownTraceShape { term }),
+        _ => return Err(unknown_trace_shape(&term)),
     };
 
     match tag_atom {
@@ -32,7 +32,13 @@ pub fn parse_event(term: Term) -> Result<TraceEvent, TraceError> {
         "trace_ts" => parse_trace(term, true),
         "drop" => parse_drop(term),
         "seq_trace" => parse_seq_trace(term),
-        _ => Err(TraceError::UnknownTraceShape { term }),
+        _ => Err(unknown_trace_shape(&term)),
+    }
+}
+
+fn unknown_trace_shape(term: &Term) -> TraceError {
+    TraceError::UnknownTraceShape {
+        term: describe_term(term),
     }
 }
 
@@ -47,7 +53,7 @@ fn parse_drop(term: Term) -> Result<TraceEvent, TraceError> {
         match term_to_u32(&els[1]) {
             Ok(n) => return Ok(TraceEvent::Drop(n)),
             Err(TermConvertError::NotInteger) => {
-                return Err(TraceError::UnknownTraceShape { term });
+                return Err(unknown_trace_shape(&term));
             }
             Err(TermConvertError::Overflow(desc)) => {
                 return Err(TraceError::IntegerOverflow {
@@ -57,13 +63,13 @@ fn parse_drop(term: Term) -> Result<TraceEvent, TraceError> {
             }
         }
     }
-    Err(TraceError::UnknownTraceShape { term })
+    Err(unknown_trace_shape(&term))
 }
 
 fn parse_trace(mut term: Term, has_ts: bool) -> Result<TraceEvent, TraceError> {
     let mut tuple = match &mut term {
         Term::Tuple(els) => std::mem::take(els),
-        _ => return Err(TraceError::UnknownTraceShape { term }),
+        _ => return Err(unknown_trace_shape(&term)),
     };
 
     // Every supported OTP trace tag carries at least one payload element.
@@ -725,7 +731,7 @@ fn parse_seq_trace(mut term: Term) -> Result<TraceEvent, TraceError> {
     // {seq_trace, Label, Info} or {seq_trace, Label, Info, Timestamp}
     let mut tuple = match &mut term {
         Term::Tuple(els) => std::mem::take(els),
-        _ => return Err(TraceError::UnknownTraceShape { term }),
+        _ => return Err(unknown_trace_shape(&term)),
     };
 
     if tuple.len() < 3 {

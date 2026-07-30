@@ -630,11 +630,12 @@ pub enum TraceError {
     Etf(erly_etf::DecodeError),
 
     /// The decoded term did not match any known
-    /// trace-message tuple shape. Carries the raw term so the
-    /// caller can inspect it. Typical causes: a future OTP
-    /// version added a tag we do not yet enumerate, or the
-    /// file came from a non-standard tracer NIF.
-    UnknownTraceShape { term: erly_etf::Term },
+    /// trace-message tuple shape. Carries a shallow term
+    /// description without retaining a potentially large
+    /// decoded tree. Typical causes: a future OTP version
+    /// added a tag we do not yet enumerate, or the file came
+    /// from a non-standard tracer NIF.
+    UnknownTraceShape { term: TermDescription },
 
     /// The decoded term matched a known tag at the outer
     /// shape, but a per-tag inner field had the wrong shape

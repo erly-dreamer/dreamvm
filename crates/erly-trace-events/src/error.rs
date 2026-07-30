@@ -31,8 +31,8 @@ pub enum TraceError {
 
     /// The decoded term did not match any known trace-message tuple shape.
     UnknownTraceShape {
-        /// The raw decoded term.
-        term: erly_etf::Term,
+        /// Shallow diagnostic shape of the decoded term.
+        term: TermDescription,
     },
 
     /// The decoded term matched a known tag but a per-tag field had the wrong
