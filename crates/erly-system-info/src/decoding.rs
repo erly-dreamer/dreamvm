@@ -24,9 +24,9 @@ use crate::keys::{
 };
 use crate::keys::{MultiSchedulingState, SystemFlagPrevious};
 use crate::types::{
-    BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,
-    NodeTypeInfo, SchedulerWallTime, SequentialTracer, Snif, StatisticsValue, SystemInfo,
-    SystemInfoValue, SystemLogger, TimeOffset, TimeWarpMode,
+    BuildKind, DynamicTrace, EmuFlavor, Endianness, MemorySnapshot, MultiSchedulingStatus,
+    NodeInfo, NodeTypeInfo, OsFamily, OsType, OsVersion, SchedulerWallTime, SequentialTracer, Snif,
+    StatisticsValue, SystemInfo, SystemInfoValue, SystemLogger, TimeOffset, TimeWarpMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -99,9 +99,76 @@ pub fn parse_system_info_reply(
         | SystemInfoKey::KernelPoll
         | SystemInfoKey::DebugCompiled
         | SystemInfoKey::EtsReallocMoves
-        | SystemInfoKey::EtsAlwaysCompress => {
+        | SystemInfoKey::EtsAlwaysCompress
+        | SystemInfoKey::BreakIgnored => {
             let b = expect_bool(&term, ErrorKey::SystemInfo(key), call)?;
             Ok(SystemInfoValue::Boolean(b))
+        }
+
+        // os_type: {unix | win32, OsNameAtom}
+        SystemInfoKey::OsType => {
+            let fields = expect_tuple_ref(&term, 2, ErrorKey::SystemInfo(key.clone()), call)?;
+            let family = match expect_atom_str(
+                &fields[0],
+                ErrorKey::SystemInfo(key.clone()),
+                call,
+            )? {
+                "unix" => OsFamily::Unix,
+                "win32" => OsFamily::Win32,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            let name = match &fields[1] {
+                Term::Atom(name) => name.clone(),
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: describe_term(other),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::OsType(OsType { family, name }))
+        }
+
+        // os_version: {Major, Minor, Release}
+        SystemInfoKey::OsVersion => {
+            let fields = expect_tuple_ref(&term, 3, ErrorKey::SystemInfo(key.clone()), call)?;
+            Ok(SystemInfoValue::OsVersion(OsVersion {
+                major: expect_nonneg_integer(
+                    &fields[0],
+                    ErrorKey::SystemInfo(key.clone()),
+                    call,
+                )?,
+                minor: expect_nonneg_integer(
+                    &fields[1],
+                    ErrorKey::SystemInfo(key.clone()),
+                    call,
+                )?,
+                release: expect_nonneg_integer(&fields[2], ErrorKey::SystemInfo(key), call)?,
+            }))
+        }
+
+        // endian: big | little
+        SystemInfoKey::Endian => {
+            let endian =
+                match expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)? {
+                    "big" => Endianness::Big,
+                    "little" => Endianness::Little,
+                    other => {
+                        return Err(SystemInfoError::DecodeKey {
+                            call,
+                            key: ErrorKey::SystemInfo(key),
+                            got: TermDescription::Atom(other.to_owned()),
+                        });
+                    }
+                };
+            Ok(SystemInfoValue::Endianness(endian))
         }
 
         // emu_flavor
@@ -539,6 +606,26 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
         SystemInfoKey::CompatRel => {
             if let SystemInfoValue::UnsignedInteger(n) = val {
                 info.compat_rel = Some(n);
+            }
+        }
+        SystemInfoKey::OsType => {
+            if let SystemInfoValue::OsType(os_type) = val {
+                info.os_type = Some(os_type);
+            }
+        }
+        SystemInfoKey::OsVersion => {
+            if let SystemInfoValue::OsVersion(version) = val {
+                info.os_version = Some(version);
+            }
+        }
+        SystemInfoKey::Endian => {
+            if let SystemInfoValue::Endianness(endian) = val {
+                info.endianness = Some(endian);
+            }
+        }
+        SystemInfoKey::BreakIgnored => {
+            if let SystemInfoValue::Boolean(ignored) = val {
+                info.break_ignored = Some(ignored);
             }
         }
         SystemInfoKey::ProcessCount => {

@@ -82,8 +82,9 @@
 //! [`MemoryType`], [`NodeFilter`], [`NodesInfoOptions`], [`SystemFlag`],
 //! [`MaxHeapSize`], [`MaxHeapSizeOptions`].
 //!
-//! **Typed replies**: [`SystemInfoValue`], [`StatisticsValue`],
-//! [`MemorySnapshot`], [`NodeInfo`], [`SystemFlagPrevious`],
+//! **Typed replies**: [`SystemInfoValue`], [`SystemInfo`], [`OsType`],
+//! [`OsVersion`], [`Endianness`], [`StatisticsValue`],
+//! [`MemorySnapshot`], [`NodeInfo`], [`SystemFlagPrevious`], and
 //! [`MaxHeapSizeSettings`].
 //!
 //! **Errors**: [`SystemInfoError`] carries typed failures including
@@ -129,7 +130,7 @@ pub use keys::{
     NodesInfoOptions, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey,
 };
 pub use types::{
-    BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,
-    NodeTypeInfo, SchedulerWallTime, SequentialTracer, Snif, StatisticsValue, SystemInfo,
-    SystemInfoValue, SystemLogger, TimeOffset, TimeWarpMode,
+    BuildKind, DynamicTrace, EmuFlavor, Endianness, MemorySnapshot, MultiSchedulingStatus,
+    NodeInfo, NodeTypeInfo, OsFamily, OsType, OsVersion, SchedulerWallTime, SequentialTracer, Snif,
+    StatisticsValue, SystemInfo, SystemInfoValue, SystemLogger, TimeOffset, TimeWarpMode,
 };

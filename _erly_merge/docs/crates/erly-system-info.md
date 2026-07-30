@@ -114,6 +114,9 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   `erl_bif_info.c:2508-2545`.
   `CompatRel` exposes the positive compatibility-release integer
   returned by `system_info(compat_rel)`.
+  `OsType`, `OsVersion`, `Endian`, and `BreakIgnored` expose the
+  standard ERTS host-classification, numeric version, native byte
+  order, and break-handling queries.
 - `CpuTopologyVariant` -- helper enum (`Defined`, `Detected`,
   `Used`) for the `{cpu_topology, Variant}` key arg.
 - `StatisticsKey` -- 19 variants covering the public surface
@@ -151,7 +154,8 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
     `SystemFlag::TimeOffsetFinalize` finalizes the time offset.
 - `SystemInfoValue` -- typed union per key: `String`,
   `UnsignedInteger`, `Integer`, `Boolean`, `EmuFlavor`,
-  `BuildKind`, `LogicalProcessors`, `TimeOffset`,
+  `BuildKind`, `OsType`, `OsVersion`, `Endianness`,
+  `LogicalProcessors`, `TimeOffset`,
   `TimeWarpMode`, `HeapSizes`, `OpaqueTerm` (for keys whose
   reply shape is complex and deferred to caller-side
   decoding), plus the following variant payload types:
@@ -170,6 +174,13 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
     `asan`, `gprof`, `lcnt`, or `frmptr`. The `asan` arm
     follows the OTP C runtime; OTP 29.0.1's Erlang type spec
     omits the atom even though an AddressSanitizer build emits it.
+  - `OsType` -- the `{OsFamily, OsName}` result from
+    `system_info(os_type)`. `OsFamily` is `Unix` or `Win32`;
+    the platform-specific name remains an `Atom`.
+  - `OsVersion` -- the numeric major, minor, and release tuple
+    returned by `system_info(os_version)`.
+  - `Endianness` -- `Big` or `Little`, decoded from
+    `system_info(endian)`.
   - `SystemLogger` -- payload of `SystemInfoValue::SystemLogger`;
     decoded from `system_info(system_logger)`. Variants:
     `Logger`, `Undefined`, `Pid(Pid)`.
@@ -179,8 +190,8 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
 - `SystemInfo` -- assembled struct keyed by `SystemInfoKey`
   for multi-call accumulation (`apply_system_info_value`
   applies one decoded value to one field), including typed ETS
-  settings, compatibility release, SNIF entries, and the
-  sequential tracer.
+  settings, compatibility release, OS details, native byte order,
+  break handling, SNIF entries, and the sequential tracer.
 
 ### Error type
 

@@ -24,9 +24,9 @@
 
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_release};
 use erly_system_info_blocking::{
-    MaxHeapSize, MaxHeapSizeOptions, MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey,
-    StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfoClient, SystemInfoClientError,
-    SystemInfoKey, SystemInfoValue, TimeOffset,
+    Endianness, MaxHeapSize, MaxHeapSizeOptions, MemoryType, NodeFilter, NodesInfoOptions,
+    OsFamily, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfoClient,
+    SystemInfoClientError, SystemInfoKey, SystemInfoValue, TimeOffset,
 };
 
 fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoClient {
@@ -170,6 +170,10 @@ fn system_info_many_returns_each_requested_key() {
     let keys = &[
         SystemInfoKey::SchedulersOnline,
         SystemInfoKey::CompatRel,
+        SystemInfoKey::OsType,
+        SystemInfoKey::OsVersion,
+        SystemInfoKey::Endian,
+        SystemInfoKey::BreakIgnored,
         SystemInfoKey::ProcessCount,
         SystemInfoKey::EtsReallocMoves,
         SystemInfoKey::EtsAlwaysCompress,
@@ -189,6 +193,21 @@ fn system_info_many_returns_each_requested_key() {
     assert!(
         info.compat_rel.is_some_and(|release| release > 0),
         "CompatRel should be populated"
+    );
+    assert!(
+        info.os_type
+            .as_ref()
+            .is_some_and(|os_type| matches!(os_type.family, OsFamily::Unix | OsFamily::Win32)),
+        "OsType should be populated"
+    );
+    assert!(info.os_version.is_some(), "OsVersion should be populated");
+    assert!(
+        matches!(info.endianness, Some(Endianness::Big | Endianness::Little)),
+        "Endian should be populated"
+    );
+    assert!(
+        info.break_ignored.is_some(),
+        "BreakIgnored should be populated"
     );
     assert!(
         info.ets_realloc_moves.is_some(),

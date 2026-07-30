@@ -77,6 +77,14 @@ pub enum SystemInfoKey {
     BuildType,
     /// `compat_rel` -- the active OTP compatibility release.
     CompatRel,
+    /// `os_type` -- `{unix | win32, atom()}`.
+    OsType,
+    /// `os_version` -- `{non_neg_integer(), non_neg_integer(), non_neg_integer()}`.
+    OsVersion,
+    /// `endian` -- `big | little`.
+    Endian,
+    /// `break_ignored` -- `boolean()`.
+    BreakIgnored,
 
     // ----- Counts / limits -----
     /// `process_count` -- `pos_integer()`.
@@ -285,6 +293,10 @@ impl SystemInfoKey {
         Self::EmuType,
         Self::BuildType,
         Self::CompatRel,
+        Self::OsType,
+        Self::OsVersion,
+        Self::Endian,
+        Self::BreakIgnored,
         Self::ProcessCount,
         Self::ProcessLimit,
         Self::PortCount,
@@ -381,6 +393,10 @@ impl SystemInfoKey {
             Self::EmuType => "emu_type",
             Self::BuildType => "build_type",
             Self::CompatRel => "compat_rel",
+            Self::OsType => "os_type",
+            Self::OsVersion => "os_version",
+            Self::Endian => "endian",
+            Self::BreakIgnored => "break_ignored",
             Self::ProcessCount => "process_count",
             Self::ProcessLimit => "process_limit",
             Self::PortCount => "port_count",

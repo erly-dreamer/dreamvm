@@ -151,6 +151,35 @@ fn system_info_key_compat_rel() {
 }
 
 #[test]
+fn system_info_key_os_type() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::OsType),
+        atom_term("os_type")
+    );
+}
+
+#[test]
+fn system_info_key_os_version() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::OsVersion),
+        atom_term("os_version")
+    );
+}
+
+#[test]
+fn system_info_key_endian() {
+    assert_eq!(system_info_wire(SystemInfoKey::Endian), atom_term("endian"));
+}
+
+#[test]
+fn system_info_key_break_ignored() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::BreakIgnored),
+        atom_term("break_ignored")
+    );
+}
+
+#[test]
 fn system_info_key_process_count() {
     assert_eq!(
         system_info_wire(SystemInfoKey::ProcessCount),

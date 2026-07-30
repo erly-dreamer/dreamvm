@@ -10,6 +10,10 @@
 #   system_info -> String          (otp_release)
 #   system_info -> UnsignedInteger (schedulers)
 #   system_info -> UnsignedInteger (compat_rel key coverage)
+#   system_info -> OsType          (os_type)
+#   system_info -> OsVersion       (os_version)
+#   system_info -> Endianness      (endian)
+#   system_info -> Boolean         (break_ignored)
 #   system_info -> Integer/signed  (creation)
 #   system_info -> Boolean         (smp_support)
 #   system_info -> Snifs           (snifs)
@@ -55,6 +59,26 @@ call_arg    = "schedulers"
 description = "system_info unsigned_integer: compat_rel"
 bif         = "system_info"
 call_arg    = "compat_rel"
+
+[[input]]
+description = "system_info os_type"
+bif         = "system_info"
+call_arg    = "os_type"
+
+[[input]]
+description = "system_info os_version"
+bif         = "system_info"
+call_arg    = "os_version"
+
+[[input]]
+description = "system_info endian"
+bif         = "system_info"
+call_arg    = "endian"
+
+[[input]]
+description = "system_info boolean: break_ignored"
+bif         = "system_info"
+call_arg    = "break_ignored"
 
 [[input]]
 description = "system_info signed_integer: creation"

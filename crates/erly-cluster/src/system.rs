@@ -284,6 +284,7 @@ fn describe_system_info_value(value: &SystemInfoValue) -> TermDescription {
         SystemInfoValue::Boolean(_) => TermDescription::Atom("boolean".to_owned()),
         SystemInfoValue::EmuFlavor(_)
         | SystemInfoValue::BuildKind(_)
+        | SystemInfoValue::Endianness(_)
         | SystemInfoValue::DynamicTrace(_)
         | SystemInfoValue::MultiScheduling(_)
         | SystemInfoValue::TimeOffset(_)
@@ -304,7 +305,9 @@ fn describe_system_info_value(value: &SystemInfoValue) -> TermDescription {
         SystemInfoValue::Snifs(values) => TermDescription::List {
             length: values.len(),
         },
-        SystemInfoValue::SequentialTracer(_)
+        SystemInfoValue::OsType(_)
+        | SystemInfoValue::OsVersion(_)
+        | SystemInfoValue::SequentialTracer(_)
         | SystemInfoValue::SystemLogger(_)
         | SystemInfoValue::OpaqueTerm(_) => TermDescription::Other,
     }

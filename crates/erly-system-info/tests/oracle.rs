@@ -31,8 +31,8 @@
 
 use erly_etf::{Term, decode_with_prefix};
 use erly_system_info::{
-    BuildKind, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus, SequentialTracer,
-    StatisticsKey, SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode,
+    BuildKind, DynamicTrace, EmuFlavor, Endianness, MemoryType, MultiSchedulingStatus, OsFamily,
+    SequentialTracer, StatisticsKey, SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode,
     parse_memory_one_reply, parse_memory_reply, parse_nodes_reply, parse_statistics_reply,
     parse_system_info_reply,
 };
@@ -95,6 +95,10 @@ fn key_from_str(s: &str) -> SystemInfoKey {
         "emu_flavor" => SystemInfoKey::EmuFlavor,
         "build_type" => SystemInfoKey::BuildType,
         "compat_rel" => SystemInfoKey::CompatRel,
+        "os_type" => SystemInfoKey::OsType,
+        "os_version" => SystemInfoKey::OsVersion,
+        "endian" => SystemInfoKey::Endian,
+        "break_ignored" => SystemInfoKey::BreakIgnored,
         "logical_processors" => SystemInfoKey::LogicalProcessors,
         "time_offset" => SystemInfoKey::TimeOffset,
         "time_warp_mode" => SystemInfoKey::TimeWarpMode,
@@ -204,7 +208,8 @@ fn assert_system_info(entry: &Entry, reply: Term) {
         // Boolean branch: smp_support is true on modern BEAM builds.
         SystemInfoKey::SmpSupport
         | SystemInfoKey::EtsReallocMoves
-        | SystemInfoKey::EtsAlwaysCompress => {
+        | SystemInfoKey::EtsAlwaysCompress
+        | SystemInfoKey::BreakIgnored => {
             assert!(
                 matches!(val, SystemInfoValue::Boolean(_)),
                 "{}: expected SystemInfoValue::Boolean, got {val:?}",
@@ -237,6 +242,45 @@ fn assert_system_info(entry: &Entry, reply: Term) {
                     )
                 ),
                 "{}: unexpected sequential tracer: {val:?}",
+                entry.description
+            );
+        }
+
+        SystemInfoKey::OsType => match val {
+            SystemInfoValue::OsType(os_type) => {
+                assert!(
+                    matches!(os_type.family, OsFamily::Unix | OsFamily::Win32),
+                    "{}: unexpected OS family: {:?}",
+                    entry.description,
+                    os_type.family
+                );
+                assert!(
+                    !os_type.name.as_str().is_empty(),
+                    "{}: OS name must not be empty",
+                    entry.description
+                );
+            }
+            other => panic!(
+                "{}: expected SystemInfoValue::OsType, got {other:?}",
+                entry.description
+            ),
+        },
+
+        SystemInfoKey::OsVersion => match val {
+            SystemInfoValue::OsVersion(_) => {}
+            other => panic!(
+                "{}: expected SystemInfoValue::OsVersion, got {other:?}",
+                entry.description
+            ),
+        },
+
+        SystemInfoKey::Endian => {
+            assert!(
+                matches!(
+                    val,
+                    SystemInfoValue::Endianness(Endianness::Big | Endianness::Little)
+                ),
+                "{}: unexpected native endianness: {val:?}",
                 entry.description
             );
         }

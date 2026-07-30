@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, expected_otp_release};
 use erly_system_info_tokio::{
-    ConnectOptions, MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, StatisticsValue,
-    SystemFlag, SystemFlagPrevious, SystemInfoKey, SystemInfoTokioClient,
+    ConnectOptions, Endianness, MemoryType, NodeFilter, NodesInfoOptions, OsFamily, StatisticsKey,
+    StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfoKey, SystemInfoTokioClient,
     SystemInfoTokioClientError, SystemInfoValue,
 };
 
@@ -72,6 +72,10 @@ async fn system_info_tokio_methods_round_trip_against_real_otp() {
         .system_info_many(&[
             SystemInfoKey::SchedulersOnline,
             SystemInfoKey::CompatRel,
+            SystemInfoKey::OsType,
+            SystemInfoKey::OsVersion,
+            SystemInfoKey::Endian,
+            SystemInfoKey::BreakIgnored,
             SystemInfoKey::ProcessCount,
             SystemInfoKey::EtsReallocMoves,
             SystemInfoKey::EtsAlwaysCompress,
@@ -82,6 +86,18 @@ async fn system_info_tokio_methods_round_trip_against_real_otp() {
         .expect("system_info_many");
     assert!(aggregate.schedulers_online.is_some());
     assert!(aggregate.compat_rel.is_some_and(|release| release > 0));
+    assert!(
+        aggregate
+            .os_type
+            .as_ref()
+            .is_some_and(|os_type| matches!(os_type.family, OsFamily::Unix | OsFamily::Win32))
+    );
+    assert!(aggregate.os_version.is_some());
+    assert!(matches!(
+        aggregate.endianness,
+        Some(Endianness::Big | Endianness::Little)
+    ));
+    assert!(aggregate.break_ignored.is_some());
     assert!(aggregate.process_count.is_some());
     assert!(aggregate.ets_realloc_moves.is_some());
     assert!(aggregate.ets_always_compress.is_some());

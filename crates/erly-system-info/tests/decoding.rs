@@ -13,13 +13,13 @@ use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_symbols::{Pid, Port};
 
 use erly_system_info::{
-    BuildKind, CpuTopologyVariant, DynamicTrace, EmuFlavor, MaxHeapSize, MaxHeapSizeOptions,
-    MaxHeapSizeSettings, MemoryType, MultiSchedulingStatus, NodeFilter, NodesInfoOptions,
-    SequentialTracer, Snif, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfo,
-    SystemInfoError, SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode,
-    apply_system_info_value, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,
-    parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
-    parse_system_info_reply,
+    BuildKind, CpuTopologyVariant, DynamicTrace, EmuFlavor, Endianness, MaxHeapSize,
+    MaxHeapSizeOptions, MaxHeapSizeSettings, MemoryType, MultiSchedulingStatus, NodeFilter,
+    NodesInfoOptions, OsFamily, OsType, OsVersion, SequentialTracer, Snif, StatisticsKey,
+    SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoError, SystemInfoKey, SystemInfoValue,
+    TimeOffset, TimeWarpMode, apply_system_info_value, parse_memory_one_reply, parse_memory_reply,
+    parse_nodes_reply, parse_nodes_with_info_reply, parse_statistics_reply,
+    parse_system_flag_reply, parse_system_info_reply,
 };
 
 const SYSTEM_INFO: &str = "erlang:system_info";
@@ -191,6 +191,35 @@ fn apply_system_info_value_stores_new_keys() {
         SystemInfoKey::CompatRel,
         SystemInfoValue::UnsignedInteger(29),
     );
+    let os_type = OsType {
+        family: OsFamily::Unix,
+        name: atom("linux"),
+    };
+    let os_version = OsVersion {
+        major: 6,
+        minor: 8,
+        release: 0,
+    };
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::OsType,
+        SystemInfoValue::OsType(os_type.clone()),
+    );
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::OsVersion,
+        SystemInfoValue::OsVersion(os_version),
+    );
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::Endian,
+        SystemInfoValue::Endianness(Endianness::Little),
+    );
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::BreakIgnored,
+        SystemInfoValue::Boolean(false),
+    );
     apply_system_info_value(
         &mut info,
         SystemInfoKey::EtsReallocMoves,
@@ -212,6 +241,10 @@ fn apply_system_info_value_stores_new_keys() {
         SystemInfoValue::SequentialTracer(SequentialTracer::Disabled),
     );
     assert_eq!(info.compat_rel, Some(29));
+    assert_eq!(info.os_type, Some(os_type));
+    assert_eq!(info.os_version, Some(os_version));
+    assert_eq!(info.endianness, Some(Endianness::Little));
+    assert_eq!(info.break_ignored, Some(false));
     assert_eq!(info.ets_realloc_moves, Some(true));
     assert_eq!(info.ets_always_compress, Some(false));
     assert_eq!(info.snifs, Some(snifs));
@@ -271,6 +304,104 @@ fn system_info_process_count_malformed() {
 }
 
 // ---------------------------------------------------------------------------
+// system_info: operating system and native byte order
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_os_type_decodes_unix() {
+    let reply = Term::Tuple(vec![atom_term("unix"), atom_term("linux")]);
+    let value = parse_system_info_reply(reply, SystemInfoKey::OsType, SYSTEM_INFO).unwrap();
+    assert_eq!(
+        value,
+        SystemInfoValue::OsType(OsType {
+            family: OsFamily::Unix,
+            name: atom("linux"),
+        })
+    );
+}
+
+#[test]
+fn system_info_os_type_decodes_win32() {
+    let reply = Term::Tuple(vec![atom_term("win32"), atom_term("nt")]);
+    let value = parse_system_info_reply(reply, SystemInfoKey::OsType, SYSTEM_INFO).unwrap();
+    assert_eq!(
+        value,
+        SystemInfoValue::OsType(OsType {
+            family: OsFamily::Win32,
+            name: atom("nt"),
+        })
+    );
+}
+
+#[test]
+fn system_info_os_type_rejects_unknown_family() {
+    let reply = Term::Tuple(vec![atom_term("plan9"), atom_term("plan9")]);
+    let error = parse_system_info_reply(reply, SystemInfoKey::OsType, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(error, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_info_os_type_rejects_non_atom_name() {
+    let reply = Term::Tuple(vec![atom_term("unix"), Term::Binary(b"linux".to_vec())]);
+    let error = parse_system_info_reply(reply, SystemInfoKey::OsType, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(error, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_info_os_type_rejects_wrong_tuple_arity() {
+    let reply = Term::Tuple(vec![atom_term("unix")]);
+    let error = parse_system_info_reply(reply, SystemInfoKey::OsType, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(error, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_info_os_version_decodes_three_components() {
+    let reply = Term::Tuple(vec![uint(6), uint(8), uint(12)]);
+    let value = parse_system_info_reply(reply, SystemInfoKey::OsVersion, SYSTEM_INFO).unwrap();
+    assert_eq!(
+        value,
+        SystemInfoValue::OsVersion(OsVersion {
+            major: 6,
+            minor: 8,
+            release: 12,
+        })
+    );
+}
+
+#[test]
+fn system_info_os_version_rejects_negative_component() {
+    let reply = Term::Tuple(vec![uint(6), Term::Integer(-1), uint(12)]);
+    let error = parse_system_info_reply(reply, SystemInfoKey::OsVersion, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(error, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_info_os_version_rejects_wrong_tuple_arity() {
+    let reply = Term::Tuple(vec![uint(6), uint(8)]);
+    let error = parse_system_info_reply(reply, SystemInfoKey::OsVersion, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(error, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_info_endian_decodes_both_atoms() {
+    assert_eq!(
+        parse_system_info_reply(atom_term("big"), SystemInfoKey::Endian, SYSTEM_INFO).unwrap(),
+        SystemInfoValue::Endianness(Endianness::Big)
+    );
+    assert_eq!(
+        parse_system_info_reply(atom_term("little"), SystemInfoKey::Endian, SYSTEM_INFO).unwrap(),
+        SystemInfoValue::Endianness(Endianness::Little)
+    );
+}
+
+#[test]
+fn system_info_endian_rejects_unknown_atom() {
+    let error = parse_system_info_reply(atom_term("middle"), SystemInfoKey::Endian, SYSTEM_INFO)
+        .unwrap_err();
+    assert!(matches!(error, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
 // system_info: boolean keys
 // ---------------------------------------------------------------------------
 
@@ -298,6 +429,21 @@ fn system_info_smp_support_false() {
 fn system_info_bool_malformed() {
     let err = parse_system_info_reply(uint(1), SystemInfoKey::SmpSupport, SYSTEM_INFO).unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_info_break_ignored_decodes_boolean() {
+    let value =
+        parse_system_info_reply(atom_term("false"), SystemInfoKey::BreakIgnored, SYSTEM_INFO)
+            .unwrap();
+    assert_eq!(value, SystemInfoValue::Boolean(false));
+}
+
+#[test]
+fn system_info_break_ignored_rejects_non_boolean() {
+    let error =
+        parse_system_info_reply(uint(0), SystemInfoKey::BreakIgnored, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(error, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------

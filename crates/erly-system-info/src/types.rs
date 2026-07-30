@@ -7,7 +7,7 @@ use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Port};
 
 // ---------------------------------------------------------------------------
-// EmuFlavor / BuildKind / TimeOffset / TimeWarpMode
+// EmuFlavor / BuildKind / OS details / TimeOffset / TimeWarpMode
 // ---------------------------------------------------------------------------
 
 /// The VM execution flavor (`emu_flavor` key).
@@ -42,6 +42,46 @@ pub enum BuildKind {
     Lcnt,
     /// Frame-pointer build (`frmptr`).
     Frmptr,
+}
+
+/// The operating-system family in the `os_type` tuple.
+///
+/// ERTS defines this atom as `unix` on Unix ports and `win32` on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsFamily {
+    /// A Unix-family operating system.
+    Unix,
+    /// A Windows operating system.
+    Win32,
+}
+
+/// The operating-system classification returned for `os_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsType {
+    /// The broad ERTS operating-system family.
+    pub family: OsFamily,
+    /// The platform name, such as `linux`, `darwin`, or `nt`.
+    pub name: Atom,
+}
+
+/// The numeric operating-system version returned for `os_version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OsVersion {
+    /// Major version component.
+    pub major: u64,
+    /// Minor version component.
+    pub minor: u64,
+    /// Build or release component.
+    pub release: u64,
+}
+
+/// The native byte order returned for `endian`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endianness {
+    /// Most-significant byte first (`big`).
+    Big,
+    /// Least-significant byte first (`little`).
+    Little,
 }
 
 /// The time-offset state (`time_offset` key).
@@ -89,6 +129,12 @@ pub enum SystemInfoValue {
     EmuFlavor(EmuFlavor),
     /// The VM build kind (`emu_type` or `build_type`).
     BuildKind(BuildKind),
+    /// The operating-system classification (`os_type`).
+    OsType(OsType),
+    /// The numeric operating-system version (`os_version`).
+    OsVersion(OsVersion),
+    /// The native byte order (`endian`).
+    Endianness(Endianness),
     /// Logical processor count -- `None` when the BIF returns `unknown`.
     LogicalProcessors(Option<u32>),
     /// The current time-offset state (`time_offset`).
@@ -224,6 +270,14 @@ pub struct SystemInfo {
     pub build_type: Option<BuildKind>,
     /// `compat_rel`.
     pub compat_rel: Option<u64>,
+    /// `os_type`.
+    pub os_type: Option<OsType>,
+    /// `os_version`.
+    pub os_version: Option<OsVersion>,
+    /// `endian`.
+    pub endianness: Option<Endianness>,
+    /// `break_ignored`.
+    pub break_ignored: Option<bool>,
 
     /// `process_count`.
     pub process_count: Option<u64>,

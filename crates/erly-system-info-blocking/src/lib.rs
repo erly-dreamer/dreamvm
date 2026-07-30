@@ -104,12 +104,13 @@ pub use error::SystemInfoClientError;
 // stability commitment: the surface matches the pre-split
 // `erly-system-info`.
 pub use erly_system_info::{
-    BuildKind, EmuFlavor, ErrorKey, MaxHeapSize, MaxHeapSizeOptions, MaxHeapSizeSettings,
-    MemorySnapshot, MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState,
-    MultiSchedulingState, NodeFilter, NodeInfo, NodeTypeInfo, NodesInfoOptions, RpcEnvelope,
-    SchedulerWallTime, SequentialTracer, Snif, StatisticsKey, StatisticsValue, SystemFlag,
-    SystemFlagPrevious, SystemInfo, SystemInfoError, SystemInfoKey, SystemInfoValue,
-    TermDescription, TimeOffset, TimeWarpMode,
+    BuildKind, EmuFlavor, Endianness, ErrorKey, MaxHeapSize, MaxHeapSizeOptions,
+    MaxHeapSizeSettings, MemorySnapshot, MemoryType, MicrostateAccountingAction,
+    MultiSchedulingBlockState, MultiSchedulingState, NodeFilter, NodeInfo, NodeTypeInfo,
+    NodesInfoOptions, OsFamily, OsType, OsVersion, RpcEnvelope, SchedulerWallTime,
+    SequentialTracer, Snif, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious,
+    SystemInfo, SystemInfoError, SystemInfoKey, SystemInfoValue, TermDescription, TimeOffset,
+    TimeWarpMode,
 };
 
 // Re-export upstream dist / connection types callers compose with.
