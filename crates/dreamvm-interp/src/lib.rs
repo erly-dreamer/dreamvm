@@ -5319,7 +5319,7 @@ fn dispatch_file_consult<P: SchedulingPolicy>(
         }
     };
 
-    let bytes = match read_result {
+    let bytes = match read_result.as_ref() {
         None => {
             // prim_file:read_file not registered -- fall back to {error, enoent}.
             return Ok(Term::tuple(vec![atom("error"), atom("enoent")]));
@@ -5330,7 +5330,7 @@ fn dispatch_file_consult<P: SchedulingPolicy>(
                     ReprView::Atom(a) if a.atom().as_str() == "ok" => {
                         // {ok, Binary} -- extract the binary bytes.
                         match elems[1].view() {
-                            ReprView::Binary(b) => b.to_vec(),
+                            ReprView::Binary(b) => b,
                             _ => {
                                 return Ok(Term::tuple(vec![atom("error"), atom("badarg")]));
                             }
@@ -5355,7 +5355,7 @@ fn dispatch_file_consult<P: SchedulingPolicy>(
     // This covers the `file:consult/1` surface: atoms, integers, floats,
     // strings, char literals, tuples, lists, maps, binaries. Variables and
     // expressions are rejected with a parse error.
-    let etf_terms = match erly_erl_term::parse_terms(&bytes) {
+    let etf_terms = match erly_erl_term::parse_terms(bytes) {
         Ok(terms) => terms,
         Err(e) => {
             // {error, {parse_error, Reason}} -- mirrors file.erl's
@@ -32625,6 +32625,38 @@ mod tests {
 
         drop(binary);
         assert_eq!(detached.as_binary(), Some(shared));
+    }
+
+    #[test]
+    fn file_consult_parses_borrowed_embedded_bytes() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+
+        let result = dispatch_file_consult(
+            &Term::nil(),
+            &bif_table,
+            &atom_table,
+            EmbeddedConsultBytes::File(b"{answer, 42}.\n".to_vec()),
+            &mut process,
+        )
+        .expect("embedded consult");
+
+        let ReprView::Tuple(result) = result.view() else {
+            panic!("consult result must be a tuple");
+        };
+        assert!(matches!(result[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
+        let ReprView::Cons(term, tail) = result[1].view() else {
+            panic!("consult result must contain one term");
+        };
+        assert!(matches!(tail.view(), ReprView::Nil));
+        let ReprView::Tuple(fields) = term.view() else {
+            panic!("consulted term must be a tuple");
+        };
+        assert!(
+            matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "answer")
+        );
+        assert!(matches!(fields[1].view(), ReprView::Int(42)));
     }
 
     // -----------------------------------------------------------------------
