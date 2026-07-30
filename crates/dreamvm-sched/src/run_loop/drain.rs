@@ -6860,6 +6860,7 @@ impl Scheduler {
             Desire::SleepMs(ms) => {
                 let deadline_ms = now.saturating_add(ms);
                 let _ = self.kernel.table.arm_fiber_wake(pid, deadline_ms);
+                self.schedule_timer_wake(ms);
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
                     proc.set_fiber_park(FiberPark::Sleep { deadline_ms });
                 }
@@ -6868,6 +6869,9 @@ impl Scheduler {
                 let deadline = deadline_ms.map(|ms| now.saturating_add(ms));
                 if let Some(deadline) = deadline {
                     let _ = self.kernel.table.arm_fiber_wake(pid, deadline);
+                }
+                if let Some(ms) = deadline_ms {
+                    self.schedule_timer_wake(ms);
                 }
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
                     proc.trap_wants_mailbox = true;
@@ -6883,6 +6887,9 @@ impl Scheduler {
                 let deadline = super::absolute_deadline(now, deadline_ms);
                 let timeout_ref =
                     deadline.and_then(|d| self.kernel.table.arm_await_timeout(pid, d));
+                if let Some(ms) = deadline_ms {
+                    self.schedule_timer_wake(ms);
+                }
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
                     let removals_snapshot = proc.inbox.removals();
                     proc.mailbox_await = Some(Box::new(MailboxAwaitState {
@@ -6945,6 +6952,7 @@ impl Scheduler {
             } => {
                 let deadline_ms = now.saturating_add(deadline_ms);
                 let _ = self.kernel.table.arm_fiber_wake(pid, deadline_ms);
+                self.schedule_timer_wake(deadline_ms.saturating_sub(now));
                 if let Some(process) = self.kernel.table.get_mut(pid) {
                     process.set_fiber_park(FiberPark::EvalPending {
                         runner: None,
@@ -7063,6 +7071,7 @@ impl Scheduler {
                             .table
                             .arm_native_timer_with_ref(ref_, &dest, delay_ms, msg, wrapped)
                             .expect("normalized fiber timer destination is local");
+                        self.schedule_timer_wake(delay_ms);
                         FiberDeliver::EffectDone
                     }
                     Err(_) => FiberDeliver::EffectRemoteUnsupported,
@@ -7374,6 +7383,9 @@ impl Scheduler {
         let now = dreamvm_timer::now_ms();
         let deadline = super::absolute_deadline(now, deadline_ms);
         let timeout_ref = deadline.and_then(|d| self.kernel.table.arm_await_timeout(pid, d));
+        if let Some(ms) = deadline_ms {
+            self.schedule_timer_wake(ms);
+        }
         if let Some(proc) = self.kernel.table.get_mut(pid) {
             let removals_snapshot = proc.inbox.removals();
             proc.mailbox_await = Some(Box::new(MailboxAwaitState {
@@ -7441,6 +7453,7 @@ impl Scheduler {
             && let Some(deadline) = deadline_abs
         {
             let _ = self.kernel.table.arm_fiber_wake(pid, deadline);
+            self.schedule_timer_wake(deadline.saturating_sub(dreamvm_timer::now_ms()));
         }
         if let Some(proc) = self.kernel.table.get_mut(pid) {
             proc.set_fiber_park(FiberPark::MultiCall {

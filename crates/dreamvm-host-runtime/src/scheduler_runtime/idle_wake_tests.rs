@@ -175,3 +175,54 @@ fn fiber_reply_continuation_does_not_wait_for_the_idle_backstop() {
     drop(vm);
     drop(runtime);
 }
+
+#[test]
+#[cfg(feature = "beam")]
+fn fiber_receive_timeout_does_not_wait_for_the_idle_backstop() {
+    const IDLE_BACKSTOP: Duration = Duration::from_secs(5);
+    const RECEIVE_TIMEOUT: Duration = Duration::from_millis(25);
+    const WAKE_DEADLINE: Duration = Duration::from_millis(500);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds");
+    #[cfg(feature = "beam")]
+    let scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let scheduler = Scheduler::new();
+    let (park_tx, park_rx) = std::sync::mpsc::channel();
+    let vm = SchedulerRuntime::spawn_inner_with_idle_park(
+        scheduler,
+        runtime.handle().clone(),
+        None,
+        crate::process_tier::DEFAULT_THREAD_CEILING,
+        IDLE_BACKSTOP.as_millis() as u64,
+        Some(park_tx),
+    );
+    park_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("scheduler reaches its initial idle park");
+
+    let (timed_out_tx, timed_out_rx) = std::sync::mpsc::sync_channel(1);
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            assert!(
+                fiber.recv_timeout::<Ping>(RECEIVE_TIMEOUT).is_err(),
+                "an empty mailbox reaches its receive deadline"
+            );
+            timed_out_tx
+                .send(())
+                .expect("test observes the receive timeout");
+            Ok(())
+        }))
+        .expect("fiber starts");
+
+    timed_out_rx
+        .recv_timeout(WAKE_DEADLINE)
+        .expect("the fiber deadline must wake the scheduler before its idle backstop");
+
+    drop(vm);
+    drop(runtime);
+}

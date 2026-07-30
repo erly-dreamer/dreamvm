@@ -3476,7 +3476,7 @@ impl Scheduler {
                     // deadline lets the daemon re-run `run_one` (and `expire_timers`)
                     // on time. Only when a tokio runtime is active (daemon /
                     // acceptance); bare-unit schedulers have no idle select to wake.
-                    self.schedule_receive_timer_wake(timeout_ms);
+                    self.schedule_timer_wake(timeout_ms);
                     // Same delivery-arrived-while-running race as the
                     // `WaitingForMessage` arm. The armed receive timer stays live:
                     // `RemoveMessage` cancels it on a match, or it fires normally
@@ -4242,7 +4242,7 @@ impl Scheduler {
     }
 
     /// Arm a Tokio task that fires the scheduler's idle-wake `Notify` after
-    /// `timeout_ms`, so a parked `receive ... after T` is re-driven on time.
+    /// `timeout_ms`, so scheduler-owned timer work is re-driven on time.
     ///
     /// Some runtime owners park an idle scheduler on a flat backstop timeout
     /// instead of consulting `next_timer_deadline`. Their idle select also wakes
@@ -4257,11 +4257,11 @@ impl Scheduler {
     /// process; `Notify` coalesces (a stored permit), so overlapping wakes are
     /// harmless. Cancellation is unnecessary -- a spurious wake just costs one
     /// idle `run_one` trip that finds nothing due and re-parks.
-    fn schedule_receive_timer_wake(&self, timeout_ms: u64) {
+    pub(crate) fn schedule_timer_wake(&self, timeout_ms: u64) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let notify = Arc::clone(&self.io.dist_inbox_notify);
+        let notify = Arc::clone(&self.io.sched_inbox_notify);
         handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
             notify.notify_one();
