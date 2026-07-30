@@ -131,7 +131,7 @@ fn compile_elixir_blocking(node: &Node, source: &str) -> Result<(), Error> {
     let _: OwnedTerm = node.eval_blocking(
         "Elixir.Code",
         "compile_string",
-        &[source.to_owned()],
+        &[source],
         COMPILE_TIMEOUT,
     )?;
     Ok(())
@@ -142,7 +142,7 @@ async fn compile_elixir(node: &Node, source: &str) -> Result<(), Error> {
         .eval(
             "Elixir.Code",
             "compile_string",
-            &[source.to_owned()],
+            &[source],
             COMPILE_TIMEOUT,
         )
         .await?;
