@@ -8177,7 +8177,7 @@ fn inline_load_module(
 fn term_to_string(term: &Term) -> Option<String> {
     match term.view() {
         ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
-        ReprView::Binary(b) => String::from_utf8(b.to_vec()).ok(),
+        ReprView::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
         ReprView::Nil => Some(String::new()),
         ReprView::Cons(_, _) => {
             // charlist -> String
@@ -32501,6 +32501,15 @@ mod tests {
             Some(path)
         );
         assert!(term_to_path_string(&Term::binary(vec![0xff])).is_none());
+    }
+
+    #[test]
+    fn term_to_string_validates_binary_before_allocating_output() {
+        assert_eq!(
+            term_to_string(&Term::binary(b"dream".to_vec())).as_deref(),
+            Some("dream")
+        );
+        assert!(term_to_string(&Term::binary(vec![0xff])).is_none());
     }
 
     // -----------------------------------------------------------------------
