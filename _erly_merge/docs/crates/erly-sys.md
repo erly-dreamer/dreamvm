@@ -635,7 +635,8 @@ adversarial-input expectations.
   BIF round-trip dominates total cost. `get_status` on a busy
   process with a large `Misc` payload returns a deeper term;
   decoding cost stays linear in the wire size and we do not
-  walk the opaque sub-trees.
+  walk or clone the opaque `PDict`, `Debug`, and `Misc` sub-trees.
+  The decoder moves those terms from its owned reply allocation.
   `log(get)` likewise moves opaque events from the owned event list.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is

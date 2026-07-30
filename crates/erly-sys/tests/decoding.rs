@@ -338,6 +338,66 @@ fn get_status_pdict_debug_misc_passed_through_opaque() {
     assert_eq!(status.misc, misc);
 }
 
+#[test]
+fn get_status_moves_opaque_term_storage_from_owned_reply() {
+    let pdict_bytes = vec![1, 2, 3];
+    let debug_bytes = vec![4, 5, 6];
+    let misc_bytes = vec![7, 8, 9];
+    let pdict_ptr = pdict_bytes.as_ptr();
+    let debug_ptr = debug_bytes.as_ptr();
+    let misc_ptr = misc_bytes.as_ptr();
+    let pdict = proper_list(vec![Term::Tuple(vec![
+        atom_term("key"),
+        Term::Binary(pdict_bytes),
+    ])]);
+    let debug = proper_list(vec![Term::Binary(debug_bytes)]);
+    let items = proper_list(vec![
+        pdict,
+        atom_term("running"),
+        pid_term(),
+        debug,
+        Term::Binary(misc_bytes),
+    ]);
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        pid_term(),
+        module_pair("m"),
+        items,
+    ]);
+
+    let status = parse_get_status_reply(reply, GET_STATUS).expect("get_status");
+
+    let Term::List {
+        elements: pdict, ..
+    } = &status.pdict
+    else {
+        panic!("expected process dictionary list");
+    };
+    let Term::Tuple(entry) = &pdict[0] else {
+        panic!("expected process dictionary entry");
+    };
+    let Term::Binary(bytes) = &entry[1] else {
+        panic!("expected process dictionary binary value");
+    };
+    assert_eq!(bytes.as_ptr(), pdict_ptr);
+
+    let Term::List {
+        elements: debug, ..
+    } = &status.debug
+    else {
+        panic!("expected debug list");
+    };
+    let Term::Binary(bytes) = &debug[0] else {
+        panic!("expected debug binary value");
+    };
+    assert_eq!(bytes.as_ptr(), debug_ptr);
+
+    let Term::Binary(bytes) = &status.misc else {
+        panic!("expected binary misc value");
+    };
+    assert_eq!(bytes.as_ptr(), misc_ptr);
+}
+
 // ===========================================================================
 // get_state
 // ===========================================================================

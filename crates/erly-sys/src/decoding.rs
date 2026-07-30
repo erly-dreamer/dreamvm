@@ -47,7 +47,7 @@ use crate::types::{DateTime, LogReply, Statistics, StatisticsReply, SysState, Sy
 /// the pid fields are not pids.
 ///
 /// Reference: `lib/stdlib/src/sys.erl::get_status/5` lines 1005-1016.
-pub fn parse_get_status_reply(term: Term, call: &'static str) -> Result<SysStatus, SysError> {
+pub fn parse_get_status_reply(mut term: Term, call: &'static str) -> Result<SysStatus, SysError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(SysError::BadRpc {
             call,
@@ -126,7 +126,6 @@ pub fn parse_get_status_reply(term: Term, call: &'static str) -> Result<SysStatu
             got: describe_term(&outer[3]),
         });
     }
-    let pdict = items[0].clone();
     let sys_state = decode_sys_state(&items[1], call)?;
     let parent = match &items[2] {
         Term::Pid(p) => p.clone(),
@@ -137,8 +136,21 @@ pub fn parse_get_status_reply(term: Term, call: &'static str) -> Result<SysStatu
             });
         }
     };
-    let debug = items[3].clone();
-    let misc = items[4].clone();
+
+    // The input term is owned, so move the potentially deep opaque fields
+    // out of the status list instead of cloning their complete term trees.
+    let mut items = match &mut term {
+        Term::Tuple(outer) => match &mut outer[3] {
+            Term::List { elements, .. } => std::mem::take(elements).into_iter(),
+            _ => unreachable!("status items shape was validated"),
+        },
+        _ => unreachable!("status outer shape was validated"),
+    };
+    let pdict = items.next().expect("validated five status items");
+    let _sys_state = items.next().expect("validated five status items");
+    let _parent = items.next().expect("validated five status items");
+    let debug = items.next().expect("validated five status items");
+    let misc = items.next().expect("validated five status items");
 
     Ok(SysStatus {
         pid,
