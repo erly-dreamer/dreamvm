@@ -85,6 +85,11 @@ Atoms carry an index into the process-wide immutable atom registry; their
 canonical names are recovered when a projection needs an `AtomIndex`.
 Cons cells and the remaining values use tagged pointers.
 
+The atom registry hashes name lookups across cache-line-separated shards.
+Distinct names can be interned concurrently while an atomic cursor preserves
+one monotonic 24-bit index space. Index resolution remains lock-free through
+the append-only segmented entry store.
+
 Small maps use `SortedMap`, a flat vector in strict BEAM key order.
 `SortedMap::new` stable-sorts unsorted pairs and deduplicates them in place,
 retaining the input vector's backing allocation. A later duplicate value wins,

@@ -14,12 +14,15 @@
 //! - Identity still belongs to `erly_symbols::Atom`; [`AtomIndex`] is its
 //!   compact in-VM handle.
 //!
-//! Reads by index are lock-free. Interning uses a lock for the name lookup and
-//! publishes a new entry into an append-only segmented store. The registry has
-//! a 24-bit hard ceiling. Higher-level atom-table policy applies a smaller OTP
-//! limit to dynamically created atoms.
+//! Reads by index are lock-free. Interning hashes each name to an independent
+//! lookup shard and reserves its monotonic index atomically before publishing
+//! into an append-only segmented store. The registry has a 24-bit hard ceiling.
+//! Higher-level atom-table policy applies a smaller OTP limit to dynamically
+//! created atoms.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use erly_symbols::{Atom, AtomError};
@@ -32,6 +35,15 @@ use crate::AtomIndex;
 /// [`AtomRegistryError::CapacityExceeded`] on the fallible path.
 const INDEX_CEILING: usize = (1 << 24) - 1;
 const INDEX_CAPACITY: usize = INDEX_CEILING + 1;
+
+/// Name lookup shards. A power of two keeps selection to a mask while giving
+/// scheduler-heavy hosts enough independent lock words.
+const INTERN_SHARD_COUNT: usize = 64;
+
+const _: () = assert!(
+    INTERN_SHARD_COUNT.is_power_of_two(),
+    "atom registry shard count must be a power of two"
+);
 
 /// Why a dynamic atom could not be added to an [`AtomRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,9 +194,9 @@ impl Segments {
         slots.get(offset)?.get().copied()
     }
 
-    /// Publish `entry` at `index`. The caller assigns `index` monotonically under
-    /// the registry's write lock, so this is single-writer and each slot is
-    /// written exactly once.
+    /// Publish `entry` at `index`. The registry reserves each monotonic index
+    /// exactly once, so each slot still has one writer even when different name
+    /// shards publish concurrently.
     fn publish(&self, index: u32, entry: &'static AtomEntry) {
         let (segment, offset) = locate(index as usize);
         let slots = self.segments[segment]
@@ -195,8 +207,8 @@ impl Segments {
     }
 }
 
-/// Name -> canonical index, plus the append cursor. Guards only the rare intern
-/// (write) path; `resolve` never touches it.
+/// One cache-line-separated name -> canonical-index shard.
+#[repr(align(64))]
 struct Interns {
     /// Name -> canonical monotonic index. The key is an owned `Box<str>` so the
     /// map does not borrow a leaked entry's `Arc<str>` and interning does not
@@ -208,9 +220,14 @@ struct Interns {
 pub struct AtomRegistry {
     /// Lock-free index -> immortal entry (the hot `resolve` path).
     entries: Segments,
-    /// The intern (write) path: name -> index assignment. Read-locked for an
-    /// already-present name, write-locked to mint a new one.
-    interns: RwLock<Interns>,
+    /// The intern path: a name touches only its selected lookup shard.
+    interns: [RwLock<Interns>; INTERN_SHARD_COUNT],
+    /// Process-local randomized shard selection, shared by every lookup.
+    shard_hasher: RandomState,
+    /// Monotonic index reservation.
+    next_index: AtomicUsize,
+    /// Entries fully published into both the index store and a name shard.
+    entry_count: AtomicUsize,
     /// Maximum number of entries. The process singleton uses the full 24-bit
     /// immediate-atom space; tests use smaller registries to cover exhaustion.
     capacity: usize,
@@ -275,11 +292,21 @@ impl AtomRegistry {
         assert!(capacity <= INDEX_CAPACITY, "registry capacity fits 24 bits");
         Self {
             entries: Segments::new(),
-            interns: RwLock::new(Interns {
-                by_name: HashMap::new(),
+            interns: std::array::from_fn(|_| {
+                RwLock::new(Interns {
+                    by_name: HashMap::new(),
+                })
             }),
+            shard_hasher: RandomState::new(),
+            next_index: AtomicUsize::new(0),
+            entry_count: AtomicUsize::new(0),
             capacity,
         }
+    }
+
+    #[inline]
+    fn shard_index(&self, name: &str) -> usize {
+        self.shard_hasher.hash_one(name) as usize & (INTERN_SHARD_COUNT - 1)
     }
 
     /// Intern `name`, returning its canonical [`AtomIndex`] (interning if absent).
@@ -321,11 +348,12 @@ impl AtomRegistry {
     /// Intern a dynamic canonical atom without panicking on exhaustion.
     pub fn try_intern_atom(&self, atom: &Atom) -> Result<AtomIndex, AtomRegistryError> {
         let name = atom.as_str();
+        let shard = &self.interns[self.shard_index(name)];
 
-        // Fast path: read lock, atom already present. The index -> entry read is
-        // lock-free, so only the name -> index map needs the (shared) read lock.
+        // Fast path: only this name's shard is read-locked. The index -> entry
+        // read remains lock-free.
         {
-            let interns = self.interns.read().expect("atom registry lock poisoned");
+            let interns = shard.read().expect("atom registry shard lock poisoned");
             if let Some(&index) = interns.by_name.get(name) {
                 drop(interns);
                 return Ok(self
@@ -337,9 +365,9 @@ impl AtomRegistry {
             }
         }
 
-        // Slow path: write lock, insert if still absent (another writer may have
-        // beaten us between the read and the write).
-        let mut interns = self.interns.write().expect("atom registry lock poisoned");
+        // Slow path: write-lock only the selected shard, then insert if another
+        // writer did not beat us between locks.
+        let mut interns = shard.write().expect("atom registry shard lock poisoned");
         if let Some(&index) = interns.by_name.get(name) {
             return Ok(self
                 .entries
@@ -349,12 +377,14 @@ impl AtomRegistry {
                 .clone());
         }
 
-        let index_usize = interns.by_name.len();
-        if index_usize >= self.capacity {
-            return Err(AtomRegistryError::CapacityExceeded {
+        let index_usize = self
+            .next_index
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+                (next < self.capacity).then_some(next + 1)
+            })
+            .map_err(|_| AtomRegistryError::CapacityExceeded {
                 capacity: self.capacity,
-            });
-        }
+            })?;
         let index = index_usize as u32;
 
         let entry: &'static AtomEntry = Box::leak(Box::new(AtomEntry {
@@ -367,6 +397,7 @@ impl AtomRegistry {
         // exist until this returns) resolves a fully-built entry.
         self.entries.publish(index, entry);
         interns.by_name.insert(Box::from(name), index);
+        self.entry_count.fetch_add(1, Ordering::Release);
 
         Ok(entry.atom_index().clone())
     }
@@ -387,11 +418,7 @@ impl AtomRegistry {
 
     /// The number of distinct atoms interned so far.
     pub fn len(&self) -> usize {
-        self.interns
-            .read()
-            .expect("atom registry lock poisoned")
-            .by_name
-            .len()
+        self.entry_count.load(Ordering::Acquire)
     }
 
     /// Whether the registry is empty.
@@ -639,6 +666,75 @@ mod tests {
         }
         // Exactly 64 distinct atoms were interned, no duplicates minted.
         assert_eq!(reg.len(), 64);
+    }
+
+    #[test]
+    fn disjoint_existing_names_do_not_share_an_intern_lock() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let reg = Arc::new(AtomRegistry::new());
+        let first = "locked_shard";
+        let first_shard = reg.shard_index(first);
+        let second = (0..10_000)
+            .map(|i| format!("other_shard_{i}"))
+            .find(|name| reg.shard_index(name) != first_shard)
+            .expect("randomized registry has another shard");
+        reg.intern(first);
+        let second_index = reg.intern(&second);
+
+        let held = reg.interns[first_shard].write().expect("first shard lock");
+        let (tx, rx) = mpsc::channel();
+        let worker_registry = Arc::clone(&reg);
+        let worker_name = second.clone();
+        let worker = thread::spawn(move || {
+            tx.send(worker_registry.intern(&worker_name).index())
+                .expect("receiver remains live");
+        });
+
+        let observed = rx.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        worker.join().expect("lookup worker");
+        assert_eq!(
+            observed.expect("another shard must not wait for the held lock"),
+            second_index.index()
+        );
+    }
+
+    #[test]
+    fn concurrent_unique_interns_respect_the_exact_capacity() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use std::thread;
+
+        const CAPACITY: usize = 32;
+        let reg = Arc::new(AtomRegistry::with_capacity(CAPACITY));
+        let workers: Vec<_> = (0..8)
+            .map(|worker| {
+                let reg = Arc::clone(&reg);
+                thread::spawn(move || {
+                    (0..16)
+                        .filter_map(|item| {
+                            reg.try_intern(&format!("capacity_{worker}_{item}"))
+                                .ok()
+                                .map(|atom| atom.index())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let indices: Vec<_> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("capacity worker"))
+            .collect();
+        let unique: HashSet<_> = indices.iter().copied().collect();
+        assert_eq!(indices.len(), CAPACITY);
+        assert_eq!(unique.len(), CAPACITY);
+        assert_eq!(reg.len(), CAPACITY);
+        assert_eq!(unique, (0..CAPACITY as u32).collect());
     }
 
     #[test]
