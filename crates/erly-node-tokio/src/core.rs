@@ -57,8 +57,9 @@ pub(crate) struct PeerSender {
     pub(crate) tx: tokio::sync::mpsc::Sender<DistMessage>,
     pub(crate) live: Arc<AtomicBool>,
     pub(crate) task_abort: Option<tokio::task::AbortHandle>,
-    /// Negotiated capability flags. Retained for Mode B/C when we need to
-    /// inspect dflags for conditional protocol message encoding.
+    /// Negotiated capability flags. Inspected on outbound sends / exits to
+    /// select the dflag-aware opcode (`SendSender`, `PayloadExit`,
+    /// `PayloadExit2`, etc.).
     pub(crate) dflags: DFlags,
     pub(crate) peer_info: PeerInfo,
     pub(crate) direction: PeerDirection,
@@ -136,8 +137,9 @@ fn wire_node_down_reason(reason: &NodeDownCause) -> NodeDownReason {
 /// before awaiting the adapter's `poll()`.
 pub(crate) struct NodeCore {
     pub(crate) name: NodeName,
-    /// Creation counter. Retained for Mode B/C outbound message encoding.
-    #[allow(dead_code)]
+    /// Creation counter, compared against a pid's creation in `is_local_pid`
+    /// to reject stale-incarnation pids (OTP `dec_is_this_node`,
+    /// external.c:3107).
     pub(crate) creation: u32,
     pub(crate) process_registry: ProcessRegistry,
     pub(crate) named_processes: NamedProcessRegistry,

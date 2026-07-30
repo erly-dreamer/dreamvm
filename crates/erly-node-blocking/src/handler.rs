@@ -5,11 +5,9 @@ use std::panic::{UnwindSafe, catch_unwind};
 use crate::events::{HandlerContext, HandlerKind};
 
 /// Payload from a handler panic, normalised to a `String`.
-#[allow(dead_code)]
 pub(crate) type HandlerPanicPayload = String;
 
 /// Invoke a caller-supplied handler closure, catching any panic.
-#[allow(dead_code)]
 ///
 /// Returns `(result, None)` on success. On panic, returns `(default, Some(payload))`
 /// where `payload` is the panic message normalised to a `String`.
