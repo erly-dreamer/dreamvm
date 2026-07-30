@@ -63,6 +63,10 @@ boundary. The first
 [generated AOT baseline](runs/aot-generated-2026-07-30.md) retains the clean
 artifact and counter evidence and keeps the product boundary internal. Its wall
 rows are explicitly contended-host smoke, not performance claims. The
+[matched generated AOT control](runs/aot-generated-fallback-2026-07-30.md)
+attributes a `2.496944` instruction ratio and exact 26,216-byte executable
+delta to retained AOT for one recursive fixture. Its wall and RSS rows remain
+loaded-host smoke. The
 [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
 retains the earlier offline-inspection method. AOT remains internal and
 unavailable as a supported user workflow.
