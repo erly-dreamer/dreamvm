@@ -6157,6 +6157,23 @@ mod tests {
     }
 
     #[test]
+    fn generated_static_catalog_invokes_captured_fun_through_typed_bytecode() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "fun_call_test",
+            retained_function: "make_fun_env",
+            run_function: "make_fun_env",
+            args: &[StaticExecutionArgument::Integer(41)],
+            expected_result: "42",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallback,
+        });
+    }
+
+    #[test]
     fn generated_static_catalog_preserves_reraised_stacktrace_through_typed_bytecode() {
         generated_static_catalog_executes_case(StaticExecutionCase {
             fixture: "raise_reraise_test",

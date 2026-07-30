@@ -279,9 +279,12 @@ product-decision gate is complete.
   descends through native mutual calls, and reaches a non-numeric arithmetic
   guard miss. It observes no native completion and preserves the pinned C BEAM
   `error:badarith` class and reason through whole-group bytecode replay. A
-  generated release records the exact `fun_call_test:apply_badarity/0` entry as
-  rejected, observes no retained execution, and preserves the pinned
-  `badarity_caught` result while typed bytecode constructs and applies the fun.
+  generated release links a retained catalog definition for
+  `fun_call_test:make_fun_env/1`, while callable dispatch records no native
+  attempt or completion and preserves successful captured-environment fun
+  construction and invocation through typed bytecode against pinned C BEAM.
+  The same release records `apply_badarity/0` as rejected, observes no retained
+  execution, and preserves `badarity_caught`.
   A generated release retains native arithmetic in `trace_events` while
   recording the exact `recv_one/0` entry as rejected, observes no retained
   execution for that entry, and preserves the pinned `no_message` immediate
@@ -363,9 +366,11 @@ publication group until epoch reset. Focused and generated-release
 old-generation coverage rejects retained text and runs through exact bytecode.
 Generated-release recursive error replay enters retained text, exits on a deep
 arithmetic guard miss, and preserves the pinned C BEAM exception class and
-reason through bytecode. A generated release keeps the rejected
-`fun_call_test:apply_badarity/0` entry entirely on typed bytecode and preserves
-the pinned fun construction, application, and badarity handling result.
+reason through bytecode. A generated release links retained
+`fun_call_test:make_fun_env/1`, but callable dispatch makes no native attempt
+or completion and preserves successful captured-fun construction and
+invocation through typed bytecode. It keeps rejected `apply_badarity/0`
+entirely on typed bytecode and preserves the pinned badarity result.
 The mixed `trace_events` generated module retains supported arithmetic while
 keeping `recv_one/0` on typed bytecode and preserving the pinned immediate
 receive-timeout result.
@@ -472,9 +477,12 @@ certified typed fallback. Generated-release recursive error replay preserves
 `error:badarith` after a deep native guard miss. Focused deopt-backstop coverage
 retires complete recursive and fused publication groups until epoch reset.
 Focused and generated-release old-generation coverage rejects retained text
-before exact bytecode execution. Generated-release fun coverage records the
-exact `apply_badarity/0` entry as rejected, observes no native execution, and
-preserves pinned fun construction and badarity handling through typed bytecode.
+before exact bytecode execution. Generated-release fun coverage proves
+`make_fun_env/1` has a retained catalog definition while callable dispatch
+makes no native attempt or completion, then preserves pinned successful
+captured-environment fun construction and invocation through typed bytecode.
+Rejected `apply_badarity/0` performs no native execution and preserves
+badarity handling through typed bytecode.
 Generated-release receive coverage keeps the exact `recv_one/0` entry rejected
 beside retained native arithmetic and preserves the pinned immediate timeout
 result through typed bytecode.
