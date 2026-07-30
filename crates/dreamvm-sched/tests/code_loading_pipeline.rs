@@ -175,6 +175,46 @@ fn code_path_mutations_validate_directories_off_thread() {
 }
 
 #[test]
+fn erlang_loaded_returns_unique_sorted_module_atoms() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("erlang-loaded");
+    compile(
+        &erlc,
+        &dir,
+        "erlang_loaded_caller",
+        "-module(erlang_loaded_caller).\n\
+         -export([run/0]).\n\
+         run() -> erlang:loaded().\n",
+    );
+
+    let result = drive_caller(&dir, "erlang_loaded_caller");
+    let mut names = Vec::new();
+    let mut cursor = result;
+    loop {
+        match cursor.into_repr_owned() {
+            dreamvm_term::ReprOwned::Nil => break,
+            dreamvm_term::ReprOwned::Cons(head, tail) => {
+                let ReprView::Atom(module) = head.view() else {
+                    panic!("erlang:loaded/0 returned a non-atom module");
+                };
+                names.push(module.atom().as_str().to_owned());
+                cursor = tail;
+            }
+            other => panic!("erlang:loaded/0 returned an improper list: {other:?}"),
+        }
+    }
+
+    assert!(names.iter().any(|name| name == "erlang"));
+    assert!(names.iter().any(|name| name == "erlang_loaded_caller"));
+    assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");

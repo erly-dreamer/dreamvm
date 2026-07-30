@@ -233,34 +233,32 @@ pub(crate) fn dispatch_code_loading_bif(
         // order); we de-duplicate and emit a stable list.
         ("loaded", 0) => {
             use std::collections::BTreeSet;
-            // Collect module name strings so the union de-duplicates across the
-            // sources regardless of AtomIndex vs Atom identity.
-            let mut names: BTreeSet<String> = BTreeSet::new();
+            // Atom equality is content-based across the indexed dispatch table
+            // and code-server registry, so the union can retain the existing
+            // cheap Arc-backed identities directly.
+            let mut names: BTreeSet<erly_symbols::Atom> = BTreeSet::new();
             // Preloaded modules are dispatched natively via the BIF surface and
             // never land in `module_table` / the code server, yet OTP reports
             // them in `erlang:loaded/0`. Mirror `erlang:pre_loaded/0`.
             for pre in ["erl_prim_loader", "init", "erts_internal", "erlang"] {
-                names.insert(pre.to_string());
+                names.insert(erly_symbols::Atom::known(pre));
             }
             if let Some(mt) = ctx.module_table.as_ref() {
                 for key in mt.keys() {
-                    names.insert(key.atom().as_str().to_string());
+                    names.insert(key.atom().clone());
                 }
             }
             if let Some(server) = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap()) {
                 for (name, entry) in server.iter() {
                     if entry.curr.is_some() {
-                        names.insert(name.as_str().to_string());
+                        names.insert(name.clone());
                     }
                 }
             }
             let mut acc = Term::nil();
             // BTreeSet iterates ascending; reverse-cons yields ascending order.
             for name in names.into_iter().rev() {
-                let m = Term::atom(
-                    erly_symbols::Atom::from_utf8(name.as_bytes()).expect("module atom"),
-                );
-                acc = Term::cons(m, acc);
+                acc = Term::cons(Term::atom(name), acc);
             }
             Some(Ok(acc))
         }
