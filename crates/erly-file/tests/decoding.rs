@@ -409,13 +409,17 @@ fn list_dir_error_enotdir() {
 #[test]
 fn list_dir_error_no_translation_routes_to_typed_variant() {
     let bad_bytes = vec![0xC3u8, 0x28, 0x41, 0x42];
+    let bad_bytes_ptr = bad_bytes.as_ptr();
     let reply = error_reply(Term::Tuple(vec![
         atom_term("no_translation"),
-        Term::Binary(bad_bytes.clone()),
+        Term::Binary(bad_bytes),
     ]));
     let err = parse_list_dir_reply(reply).unwrap_err();
     match err {
-        FileError::NoTranslation { filename, .. } => assert_eq!(filename, bad_bytes),
+        FileError::NoTranslation { filename, .. } => {
+            assert_eq!(filename, [0xC3, 0x28, 0x41, 0x42]);
+            assert_eq!(filename.as_ptr(), bad_bytes_ptr);
+        }
         other => panic!("expected NoTranslation, got {other:?}"),
     }
 }

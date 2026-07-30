@@ -263,35 +263,39 @@ fn split_ok_error_tuple(mut term: Term, call: &'static str) -> Result<(ReplyTag,
 ///   with the raw `TermDescription` for diagnosis.
 ///
 /// The function always returns `Err`; the caller propagates with `?`.
-fn decode_error_reason(reason: Term, call: &'static str) -> FileError {
-    match &reason {
-        Term::Atom(a) => match a.as_str() {
+fn decode_error_reason(mut reason: Term, call: &'static str) -> FileError {
+    if let Term::Atom(atom) = &reason {
+        return match atom.as_str() {
             "badarg" => FileError::BadArg { call },
             "terminated" => FileError::Terminated { call },
             "system_limit" => FileError::SystemLimit { call },
             _ => FileError::Posix {
                 call,
-                reason: PosixError::from_atom_str(a.as_str()),
+                reason: PosixError::from_atom_str(atom.as_str()),
             },
-        },
-        Term::Tuple(fields) if fields.len() == 2 => {
-            if let (Term::Atom(tag), Term::Binary(bytes)) = (&fields[0], &fields[1])
-                && tag.as_str() == "no_translation"
-            {
-                return FileError::NoTranslation {
-                    call,
-                    filename: bytes.clone(),
-                };
-            }
-            FileError::UnexpectedErrorReason {
-                call,
-                got: describe_term(&reason),
-            }
-        }
-        other => FileError::UnexpectedErrorReason {
+        };
+    }
+    if matches!(
+        &reason,
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(tag) if tag.as_str() == "no_translation")
+                && matches!(&fields[1], Term::Binary(_))
+    ) {
+        let Term::Tuple(fields) = &mut reason else {
+            unreachable!("validated no_translation tuple");
+        };
+        let Term::Binary(filename) = &mut fields[1] else {
+            unreachable!("validated no_translation binary filename");
+        };
+        return FileError::NoTranslation {
             call,
-            got: describe_term(other),
-        },
+            filename: std::mem::take(filename),
+        };
+    }
+    FileError::UnexpectedErrorReason {
+        call,
+        got: describe_term(&reason),
     }
 }
 
