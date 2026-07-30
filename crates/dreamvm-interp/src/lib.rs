@@ -15408,10 +15408,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 None
             } else {
                 let module = f.return_module.as_ref().unwrap_or(&self.cur_module);
-                module
-                    .function_at_ip(f.return_ip)
-                    .map(|fi| (module.name.atom().as_str().to_string(), fi))
-                    .map(|(m, fi)| (m, fi.name.atom().as_str().to_string(), fi.arity))
+                module.function_at_ip(f.return_ip).map(|fi| {
+                    (
+                        module.name.atom().as_str(),
+                        fi.name.atom().as_str(),
+                        fi.arity,
+                    )
+                })
             }
         });
         let Some((mod_name, f, a)) = target else {
@@ -15433,7 +15436,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if silent {
             return;
         }
-        emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, &mod_name, &f, a);
+        emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, mod_name, f, a);
     }
 
     /// OTP `return_to` collapse gate for a stacked chain of locally-traced tail
@@ -15687,10 +15690,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         let (f, a) = self
                             .cur_module
                             .function_at_ip(self.process.ip)
-                            .map(|fi| (fi.name.atom().as_str().to_string(), fi.arity))
-                            .unwrap_or_else(|| ("unknown".to_string(), 0));
-                        let mod_name = self.cur_module.name.atom().as_str().to_string();
-                        emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, &mod_name, &f, a);
+                            .map(|fi| (fi.name.atom().as_str(), fi.arity))
+                            .unwrap_or(("unknown", 0));
+                        let mod_name = self.cur_module.name.atom().as_str();
+                        emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, mod_name, f, a);
                     }
                 }
             }
