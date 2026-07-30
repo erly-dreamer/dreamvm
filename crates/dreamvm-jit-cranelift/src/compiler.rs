@@ -17219,9 +17219,13 @@ mod s3d_spike {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{FileTimes, OpenOptions};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::Arc;
     #[cfg(feature = "unsafe-jit")]
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{AtomLowerer, lower};
@@ -17622,6 +17626,205 @@ mod tests {
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed fixture must parse");
         lower(&repr, &TableLowerer(&atoms), bif_table).expect("committed fixture must lower")
+    }
+
+    const AOT_DETERMINISM_CHILD_OUTPUT: &str = "DREAM_AOT_DETERMINISM_CHILD_OUTPUT";
+    const AOT_DETERMINISM_FIXTURE: &str = "DREAM_AOT_DETERMINISM_FIXTURE";
+    const AOT_DETERMINISM_REVERSE_ROOTS: &str = "DREAM_AOT_DETERMINISM_REVERSE_ROOTS";
+    const AOT_DETERMINISM_JIT_NAMESPACES: &str = "DREAM_AOT_DETERMINISM_JIT_NAMESPACES";
+    const AOT_DETERMINISM_ALLOCATIONS: &str = "DREAM_AOT_DETERMINISM_ALLOCATIONS";
+    const AOT_DETERMINISM_RUNTIME_PROFILE: &str = "DREAM_AOT_DETERMINISM_RUNTIME_PROFILE";
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DeterminismProduct {
+        object: Vec<u8>,
+        manifest: Vec<u8>,
+    }
+
+    fn read_determinism_product(directory: &Path) -> DeterminismProduct {
+        DeterminismProduct {
+            object: std::fs::read(directory.join("module.o")).expect("child object"),
+            manifest: std::fs::read(directory.join("module.manifest")).expect("child manifest"),
+        }
+    }
+
+    fn run_determinism_child(
+        fixture: &Path,
+        output: &Path,
+        cwd: &Path,
+        reverse_roots: bool,
+        jit_namespaces: usize,
+        allocations: usize,
+        runtime_profile: &str,
+    ) -> DeterminismProduct {
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .arg("--exact")
+            .arg("compiler::tests::aot_determinism_child")
+            .arg("--nocapture")
+            .current_dir(cwd)
+            .env(AOT_DETERMINISM_CHILD_OUTPUT, output)
+            .env(AOT_DETERMINISM_FIXTURE, fixture)
+            .env(
+                AOT_DETERMINISM_REVERSE_ROOTS,
+                if reverse_roots { "1" } else { "0" },
+            )
+            .env(AOT_DETERMINISM_JIT_NAMESPACES, jit_namespaces.to_string())
+            .env(AOT_DETERMINISM_ALLOCATIONS, allocations.to_string())
+            .env(AOT_DETERMINISM_RUNTIME_PROFILE, runtime_profile)
+            .status()
+            .expect("determinism child must start");
+        assert!(status.success(), "determinism child failed: {status}");
+        read_determinism_product(output)
+    }
+
+    #[test]
+    fn aot_determinism_child() {
+        let Some(output) = std::env::var_os(AOT_DETERMINISM_CHILD_OUTPUT) else {
+            return;
+        };
+        let fixture =
+            PathBuf::from(std::env::var_os(AOT_DETERMINISM_FIXTURE).expect("child fixture path"));
+        let reverse_roots =
+            std::env::var(AOT_DETERMINISM_REVERSE_ROOTS).expect("child root-order setting") == "1";
+        let jit_namespaces = std::env::var(AOT_DETERMINISM_JIT_NAMESPACES)
+            .expect("child JIT namespace count")
+            .parse::<usize>()
+            .expect("JIT namespace count");
+        let allocations = std::env::var(AOT_DETERMINISM_ALLOCATIONS)
+            .expect("child allocation count")
+            .parse::<usize>()
+            .expect("allocation count");
+        let runtime_profile =
+            std::env::var(AOT_DETERMINISM_RUNTIME_PROFILE).expect("child runtime profile");
+
+        let retained_allocations = (0..allocations)
+            .map(|index| {
+                vec![u8::try_from(index % 251).expect("bounded allocation byte"); 17 + index % 4093]
+                    .into_boxed_slice()
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..jit_namespaces {
+            std::hint::black_box(
+                JitSymbolNamespace::fresh()
+                    .function_name(NativeFunctionIdentity::new(2, NativeFunctionRole::Entry)),
+            );
+        }
+        std::hint::black_box(&retained_allocations);
+
+        let bytes = std::fs::read(fixture).expect("child fixture bytes");
+        let atoms = AtomTable::default();
+        let repr = parse_beam(&bytes).expect("copied committed fixture must parse");
+        let bif_table = BifTable::new();
+        let mut module =
+            lower(&repr, &TableLowerer(&atoms), &bif_table).expect("fixture must lower");
+        if reverse_roots {
+            module.functions.reverse();
+        }
+        let mut runtime = persistent_test_key(module.metadata.source_identity)
+            .dimensions()
+            .runtime
+            .clone();
+        runtime.runtime_profile = runtime_profile;
+        let key = static_artifact_key(module.metadata.source_identity, runtime)
+            .expect("real fixture must admit a production key");
+        let product = emit_static_module_artifact(&module, &key, &bif_table)
+            .expect("production emission")
+            .expect("fixture must contain admitted definitions");
+        product
+            .manifest()
+            .validate_object(product.object())
+            .expect("child product must validate");
+
+        let output = PathBuf::from(output);
+        std::fs::create_dir_all(&output).expect("child output directory");
+        std::fs::write(output.join("module.o"), product.object()).expect("child object output");
+        std::fs::write(
+            output.join("module.manifest"),
+            product.manifest().canonical_bytes(),
+        )
+        .expect("child manifest output");
+    }
+
+    #[test]
+    fn production_artifact_is_cross_process_environment_independent_and_key_sensitive() {
+        let temp = tempfile::tempdir().expect("determinism temp directory");
+        let first_root = temp.path().join("short");
+        let second_root = temp
+            .path()
+            .join("a-deliberately-different-and-deeper")
+            .join("fixture-root");
+        std::fs::create_dir_all(&first_root).expect("first fixture root");
+        std::fs::create_dir_all(&second_root).expect("second fixture root");
+        let first_fixture = first_root.join("first-name.beam");
+        let second_fixture = second_root.join("unrelated-name.bin");
+        let fixture_bytes = dreamvm_test_fixtures::fixture_bytes("bin_match");
+        std::fs::write(&first_fixture, fixture_bytes).expect("first fixture copy");
+        std::fs::write(&second_fixture, fixture_bytes).expect("second fixture copy");
+        OpenOptions::new()
+            .write(true)
+            .open(&first_fixture)
+            .expect("first fixture file")
+            .set_times(
+                FileTimes::new()
+                    .set_accessed(UNIX_EPOCH + Duration::from_secs(11))
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(13)),
+            )
+            .expect("first fixture timestamps");
+        OpenOptions::new()
+            .write(true)
+            .open(&second_fixture)
+            .expect("second fixture file")
+            .set_times(
+                FileTimes::new()
+                    .set_accessed(UNIX_EPOCH + Duration::from_secs(1_700_000_011))
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_013)),
+            )
+            .expect("second fixture timestamps");
+
+        let first_output = temp.path().join("first-output");
+        let second_output = temp.path().join("second-output");
+        let first = run_determinism_child(
+            &first_fixture,
+            &first_output,
+            &first_root,
+            false,
+            0,
+            0,
+            "determinism",
+        );
+        let second = run_determinism_child(
+            &second_fixture,
+            &second_output,
+            &second_root,
+            true,
+            4096,
+            4096,
+            "determinism",
+        );
+        assert_eq!(
+            first, second,
+            "paths, timestamps, root traversal, allocation pointers, JIT namespaces, \
+             and fresh-process state must not affect the production product"
+        );
+
+        let changed_key_output = temp.path().join("changed-key-output");
+        let changed_key = run_determinism_child(
+            &second_fixture,
+            &changed_key_output,
+            &second_root,
+            true,
+            8192,
+            8192,
+            "determinism-changed",
+        );
+        assert_ne!(
+            first.object, changed_key.object,
+            "the exact persistent key must affect object identity"
+        );
+        assert_ne!(
+            first.manifest, changed_key.manifest,
+            "the exact persistent key must affect the canonical manifest"
+        );
     }
 
     fn emit_test_artifact_graph(
@@ -18442,9 +18645,15 @@ mod tests {
     fn artifact_module_object_rejects_an_unaccepted_target_before_codegen() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("arith", &bif_table);
+        let accepted_key = persistent_test_key(module.metadata.source_identity);
         let mut target = TargetSpec::baseline_x86_64_linux();
         target.triple = "aarch64-unknown-linux-gnu".to_owned();
         let key = persistent_test_key_for_target(module.metadata.source_identity, target);
+        assert_ne!(
+            accepted_key.digest(),
+            key.digest(),
+            "the exact target must be part of persistent artifact identity"
+        );
         let graph =
             ArtifactModulePlan::new(&module, &key, &bif_table).expect("arith must plan exactly");
         let plan =
@@ -18455,6 +18664,14 @@ mod tests {
                 UnsupportedTarget::Triple(triple)
             )) if triple == "aarch64-unknown-linux-gnu"
         ));
+        let error = emit_static_module_artifact(&module, &key, &bif_table)
+            .expect_err("the public production seam must reject an unaccepted target");
+        assert!(
+            error
+                .to_string()
+                .contains("AOT target triple `aarch64-unknown-linux-gnu` is not supported"),
+            "public error must preserve the exact target rejection: {error}"
+        );
     }
 
     #[test]

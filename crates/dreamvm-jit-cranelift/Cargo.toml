@@ -47,6 +47,7 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 erly-symbols = { workspace = true }
 criterion = { workspace = true }
+tempfile = { workspace = true }
 
 [[bench]]
 name = "arith_jit"

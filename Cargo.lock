@@ -2046,6 +2046,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "stacker",
+ "tempfile",
  "thiserror",
 ]
 
