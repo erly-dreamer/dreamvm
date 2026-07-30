@@ -17243,8 +17243,8 @@ mod tests {
     use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
     use dreamvm_native_code::{
         ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactMaterialKind,
-        ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint, RuntimeIdentity,
-        TargetSpec,
+        ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, CpuProfile, Endianness,
+        Fingerprint, ObjectFormat, RuntimeIdentity, TargetSpec,
     };
 
     #[test]
@@ -18682,36 +18682,74 @@ mod tests {
     }
 
     #[test]
-    fn artifact_module_object_rejects_an_unaccepted_target_before_codegen() {
+    fn artifact_module_object_rejects_every_unaccepted_target_dimension_before_codegen() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("arith", &bif_table);
         let accepted_key = persistent_test_key(module.metadata.source_identity);
-        let mut target = TargetSpec::baseline_x86_64_linux();
-        target.triple = "aarch64-unknown-linux-gnu".to_owned();
-        let key = persistent_test_key_for_target(module.metadata.source_identity, target);
-        assert_ne!(
-            accepted_key.digest(),
-            key.digest(),
-            "the exact target must be part of persistent artifact identity"
-        );
-        let graph =
-            ArtifactModulePlan::new(&module, &key, &bif_table).expect("arith must plan exactly");
-        let plan =
-            ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
-        assert!(matches!(
-            emit_artifact_module_product(&plan, &module, &bif_table),
-            Err(ArtifactObjectError::UnsupportedTarget(
-                UnsupportedTarget::Triple(triple)
-            )) if triple == "aarch64-unknown-linux-gnu"
-        ));
-        let error = emit_static_module_artifact(&module, &key, &bif_table)
-            .expect_err("the public production seam must reject an unaccepted target");
-        assert!(
-            error
-                .to_string()
-                .contains("AOT target triple `aarch64-unknown-linux-gnu` is not supported"),
-            "public error must preserve the exact target rejection: {error}"
-        );
+        let changed_targets = [
+            {
+                let mut target = TargetSpec::baseline_x86_64_linux();
+                target.triple = "aarch64-unknown-linux-gnu".to_owned();
+                (
+                    target,
+                    UnsupportedTarget::Triple("aarch64-unknown-linux-gnu".to_owned()),
+                )
+            },
+            {
+                let mut target = TargetSpec::baseline_x86_64_linux();
+                target.object_format = ObjectFormat::MachO;
+                (target, UnsupportedTarget::ObjectFormat(ObjectFormat::MachO))
+            },
+            {
+                let mut target = TargetSpec::baseline_x86_64_linux();
+                target.endianness = Endianness::Big;
+                (target, UnsupportedTarget::Endianness(Endianness::Big))
+            },
+            {
+                let mut target = TargetSpec::baseline_x86_64_linux();
+                target.pointer_width = 32;
+                (target, UnsupportedTarget::PointerWidth(32))
+            },
+            {
+                let mut target = TargetSpec::baseline_x86_64_linux();
+                let profile = CpuProfile::Native {
+                    cpu_name: "test-cpu".to_owned(),
+                };
+                target.cpu_profile = profile.clone();
+                (target, UnsupportedTarget::CpuProfile(profile))
+            },
+            {
+                let mut target = TargetSpec::baseline_x86_64_linux();
+                let flags = BTreeMap::from([("has_sse3".to_owned(), "true".to_owned())]);
+                target.isa_flags = flags.clone();
+                (target, UnsupportedTarget::IsaFlags(flags))
+            },
+        ];
+        let mut digests = BTreeSet::from([accepted_key.digest()]);
+
+        for (target, expected) in changed_targets {
+            let key = persistent_test_key_for_target(module.metadata.source_identity, target);
+            assert!(
+                digests.insert(key.digest()),
+                "each exact target dimension must produce a distinct persistent identity"
+            );
+            let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+                .expect("arith must plan exactly");
+            let plan =
+                ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
+            match emit_artifact_module_product(&plan, &module, &bif_table) {
+                Err(ArtifactObjectError::UnsupportedTarget(actual)) => {
+                    assert_eq!(actual, expected);
+                }
+                result => panic!("object adapter must reject {expected}: {result:?}"),
+            }
+            let error = emit_static_module_artifact(&module, &key, &bif_table)
+                .expect_err("the public production seam must reject an unaccepted target");
+            assert!(
+                error.to_string().contains(&expected.to_string()),
+                "public error must preserve target rejection {expected}: {error}"
+            );
+        }
     }
 
     #[test]
