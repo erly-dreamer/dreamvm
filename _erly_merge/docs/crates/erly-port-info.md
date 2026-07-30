@@ -250,7 +250,7 @@ caller whose performance profile makes the codec a bottleneck.
 and label for all three encoders. Each `Item` variant wire atom is
 tested. Pure-function; no `Adapter`, no `PortInfoClient`.
 
-**`tests/decoding.rs`** (50 tests). Verify happy paths and typed-
+**`tests/decoding.rs`** (53 tests). Verify happy paths and typed-
 error paths for all three parse functions. Covers:
 - `ports/0`: empty, non-empty, non-list, non-port element.
 - `port_info/1`: `undefined`, bare nil (rejected as `UnexpectedReply` --

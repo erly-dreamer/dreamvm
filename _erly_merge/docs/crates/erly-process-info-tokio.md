@@ -85,11 +85,11 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     pub async fn close(self);
 
     pub async fn info(
-        &self, pid: &Pid,
+        &self, pid: Pid,
     ) -> Result<Option<ProcessInfo>, ProcessInfoTokioClientError>;
 
     pub async fn info_items(
-        &self, pid: &Pid, items: &[Item],
+        &self, pid: Pid, items: &[Item],
     ) -> Result<Option<ProcessInfo>, ProcessInfoTokioClientError>;
 
     pub async fn list_processes(
@@ -97,7 +97,7 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     ) -> Result<Vec<Pid>, ProcessInfoTokioClientError>;
 
     pub async fn process_flag_save_calls(
-        &self, pid: &Pid, n: u16,
+        &self, pid: Pid, n: u16,
     ) -> Result<u16, ProcessInfoTokioClientError>;
 }
 ```

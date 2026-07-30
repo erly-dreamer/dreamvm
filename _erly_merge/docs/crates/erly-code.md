@@ -511,11 +511,11 @@ caller whose performance profile makes the codec a bottleneck.
 
 ## Test strategy
 
-**Unit tests in `tests/encoding.rs` (53 tests).** Verify module, function,
+**Unit tests in `tests/encoding.rs` (62 tests).** Verify module, function,
 args, and label for every encoder. Pure-function; no `Adapter`, no
 `CodeClient`.
 
-**Unit tests in `tests/decoding.rs` (94 tests).** Verify happy paths and
+**Unit tests in `tests/decoding.rs` (104 tests).** Verify happy paths and
 typed-error paths for every parse function. Covers:
 - `all_loaded/0`: empty, `File`, `Preloaded`, `CoverCompiled`, multiple
   entries, non-list, non-tuple element, wrong module type, unknown loaded

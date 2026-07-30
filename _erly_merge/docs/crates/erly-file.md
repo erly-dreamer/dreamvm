@@ -400,11 +400,11 @@ surfaced a workload where the codec is the bottleneck).
 
 ## Test strategy
 
-**Encoder unit tests** (`tests/encoding.rs`, 18 tests): verify module,
+**Encoder unit tests** (`tests/encoding.rs`, 24 tests): verify module,
 function, args (charlist round-trip), and label for all three encoders.
 Includes Unicode path and empty path cases.
 
-**Decoder unit tests** (`tests/decoding.rs`, 58 tests): happy paths and
+**Decoder unit tests** (`tests/decoding.rs`, 72 tests): happy paths and
 typed-error paths for all three parse functions. Covers:
 - `read_file`: ok with bytes, empty binary, `max_bytes` cap cases
   (at-cap OK, over-cap errors), posix atom coverage sweep, unknown

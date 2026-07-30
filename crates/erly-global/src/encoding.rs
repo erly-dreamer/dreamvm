@@ -174,7 +174,7 @@ pub fn encode_set_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelo
 
 /// Encode a `global:set_lock(Id, Nodes, Retries)` envelope.
 ///
-/// [`LockRetries::Finite(0)`] performs one immediate acquisition attempt and
+/// `LockRetries::Finite(0)` performs one immediate acquisition attempt and
 /// returns `false` if another requester holds the resource. Positive finite
 /// values permit that many retries after the initial attempt;
 /// [`LockRetries::Infinity`] waits until acquisition. The operation is

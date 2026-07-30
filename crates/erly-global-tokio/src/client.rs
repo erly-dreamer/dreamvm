@@ -228,7 +228,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
 
     /// Call `global:set_lock(Id, Nodes, Retries)`.
     ///
-    /// [`LockRetries::Finite(0)`] makes one immediate attempt and can return
+    /// `LockRetries::Finite(0)` makes one immediate attempt and can return
     /// `Ok(false)` when the resource is contested. Positive finite values
     /// permit bounded retries; [`LockRetries::Infinity`] can await until the
     /// configured RPC timeout when the lock remains contested.

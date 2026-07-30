@@ -231,7 +231,7 @@ added value is the drive loop and typed client surface.
 invariant for sequential calls, drop-does-not-send, codec-error recovery,
 adapter failure, peer accessor, NodeDown routing.
 
-**`tests/reply_unwrapping.rs` (44 tests)** (MockAdapter). Happy-path
+**`tests/reply_unwrapping.rs` (50 tests)** (MockAdapter). Happy-path
 drive-loop sanity tests for every BIF method, including the explicit-cache
 arities (`add_path_cache`, `set_path_cache`). Includes the critical
 `soft_purge false -> BlockedByProcess` test: a `false` wire reply must
@@ -239,7 +239,7 @@ produce `Ok(SoftPurgeResult::BlockedByProcess)`, not an error; and the
 matching non-error-outcome checks for `add_path`/`add_patha`, `del_path`,
 `replace_path`/`replace_path_cache`, `load_file`, and `delete`.
 
-**`tests/realotp.rs` (3 tests)** (real BEAM). Self-skipping when the pinned
+**`tests/realotp.rs` (5 tests)** (real BEAM). Self-skipping when the pinned
 OTP toolchain is absent. Coverage:
 - `all_loaded()` returns a non-empty list containing `kernel`.
 - `which(kernel)` returns `Some(_)`.

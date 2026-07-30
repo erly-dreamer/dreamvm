@@ -3456,8 +3456,8 @@ fn cmd_check_deferrals() -> Result<(), String> {
 //   Walks every `src/decoding.rs` and checks every `pub fn` whose name
 //   matches the decoder naming conventions: `parse_*`, `decode_*`,
 //   `check_*_reply`, `expect_*`, `unwrap_*`, `extract_*_reply`.  Each
-//   such function body must reach `is_badrpc(` / `check_badrpc(` directly
-//   or via a same-file helper (transitive).
+//   such function body must reach `is_badrpc(`, `check_badrpc(`, or
+//   `take_badrpc_reason(` directly or via a same-file helper (transitive).
 //
 // Pass 2 (all src/*.rs inline RPC matchers):
 //   -live crates have no `src/decoding.rs`; their reply handling lives in
@@ -3465,8 +3465,8 @@ fn cmd_check_deferrals() -> Result<(), String> {
 //   For every function (pub or private) in those files that:
 //     a) issues an RPC (`run_rpc(` / `drive_pending(`), AND
 //     b) does its own term matching in the same body (`match ` keyword),
-//   the function must reach `is_badrpc(` / `check_badrpc(` (direct or via
-//   same-file helper).
+//   the function must reach `is_badrpc(`, `check_badrpc(`, or
+//   `take_badrpc_reason(` (direct or via same-file helper).
 //
 // Pass 3 = Pass 1 with broadened name patterns (already captured above).
 //
@@ -3645,13 +3645,13 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
                 match body_invokes_badrpc_transitively(&body, &all_bodies, &mut Vec::new()) {
                     BadrpcCheck::Present => {}
                     BadrpcCheck::Missing => violations.push(format!(
-                        "  {crate_name}::decoding::{fn_name} -- no is_badrpc / check_badrpc \
+                        "  {crate_name}::decoding::{fn_name} -- no badrpc guard \
                          call reachable from body (direct or via local helper); remote crashes \
                          will surface as UnexpectedReply instead of BadRpc"
                     )),
                     BadrpcCheck::OrderingViolation => violations.push(format!(
                         "  {crate_name}::decoding::{fn_name} -- ordering violation: \
-                         is_badrpc / check_badrpc call appears after the first `match` in the \
+                         badrpc guard appears after the first `match` in the \
                          body; the badrpc guard must precede the success-shape match"
                     )),
                 }
@@ -3688,12 +3688,12 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
                     BadrpcCheck::Present => {}
                     BadrpcCheck::Missing => violations.push(format!(
                         "  {crate_name}::{file_stem}::{fn_name} -- issues RPC and does inline \
-                         match but no is_badrpc / check_badrpc reachable; remote crashes will \
+                         match but no badrpc guard is reachable; remote crashes will \
                          surface as UnexpectedReply instead of BadRpc"
                     )),
                     BadrpcCheck::OrderingViolation => violations.push(format!(
                         "  {crate_name}::{file_stem}::{fn_name} -- ordering violation: \
-                         is_badrpc / check_badrpc call appears after the first `match` in the \
+                         badrpc guard appears after the first `match` in the \
                          body; the badrpc guard must precede the success-shape match"
                     )),
                 }
@@ -3718,7 +3718,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
         }
         Err(format!(
             "{} badrpc-discipline violation(s) -- every reply decoder / inline RPC matcher must \
-             call is_badrpc() / check_badrpc() before pattern-matching the success shape; see \
+             guard badrpc replies before pattern-matching the success shape; see \
              AGENTS.md \"Skipping `is_badrpc` detection in a new live-node BIF codec crate\"",
             violations.len()
         ))
@@ -4063,25 +4063,28 @@ fn all_fn_bodies(src: &str) -> std::collections::HashMap<String, String> {
 /// Outcome of the badrpc discipline check on a function body.
 #[derive(Debug, PartialEq)]
 enum BadrpcCheck {
-    /// An `is_badrpc(` / `check_badrpc(` call is reachable and appears before
-    /// any `match ` in the body that directly contains it.
+    /// A recognized badrpc guard is reachable and appears before any `match `
+    /// in the body that directly contains it.
     Present,
-    /// No `is_badrpc(` / `check_badrpc(` call is reachable from this body.
+    /// No recognized badrpc guard is reachable from this body.
     Missing,
-    /// An `is_badrpc(` / `check_badrpc(` call is present in a directly-reached
-    /// body, but it appears AFTER the first `match ` in that body.  The check
-    /// must guard the match, not follow it.
+    /// A recognized badrpc guard is present in a directly-reached body, but it
+    /// appears after the first `match ` in that body.
     OrderingViolation,
 }
 
-/// Return `true` if the first `is_badrpc(` / `check_badrpc(` occurrence in
-/// `body` appears strictly before the first `match ` occurrence, or if there
-/// is no `match ` at all.  Returns `false` when the badrpc call is present but
-/// follows the match (ordering violation).
+fn badrpc_guard_position(body: &str) -> Option<usize> {
+    ["is_badrpc(", "check_badrpc(", "take_badrpc_reason("]
+        .into_iter()
+        .filter_map(|guard| body.find(guard))
+        .min()
+}
+
+/// Return `true` if the first recognized badrpc guard in `body` appears
+/// strictly before the first `match ` occurrence, or if there is no `match `
+/// at all. Returns `false` when the guard follows the match.
 fn badrpc_precedes_match(body: &str) -> bool {
-    let badrpc_pos = body
-        .find("is_badrpc(")
-        .or_else(|| body.find("check_badrpc("));
+    let badrpc_pos = badrpc_guard_position(body);
     match (badrpc_pos, body.find("match ")) {
         (Some(badrpc), Some(first_match)) => badrpc < first_match,
         // No match keyword -- ordering is vacuously satisfied.
@@ -4091,8 +4094,8 @@ fn badrpc_precedes_match(body: &str) -> bool {
     }
 }
 
-/// Does `body` reach an `is_badrpc(` / `check_badrpc(` call either
-/// directly or via a same-file helper call?
+/// Does `body` reach a recognized badrpc guard either directly or via a
+/// same-file helper call?
 ///
 /// Also enforces ordering: when the badrpc call is in the body that directly
 /// contains it, it must appear before any `match ` in that body.
@@ -4103,7 +4106,7 @@ fn body_invokes_badrpc_transitively(
     all_bodies: &std::collections::HashMap<String, String>,
     seen: &mut Vec<String>,
 ) -> BadrpcCheck {
-    if body.contains("is_badrpc(") || body.contains("check_badrpc(") {
+    if badrpc_guard_position(body).is_some() {
         if badrpc_precedes_match(body) {
             return BadrpcCheck::Present;
         } else {
@@ -4636,6 +4639,12 @@ pub fn which_applications(&mut self) -> Result<Vec<App>, E> {
     #[test]
     fn badrpc_precedes_match_accepts_badrpc_before_match() {
         let body = "{ if let Some(r) = is_badrpc(&t) { return Err(r); } match t { _ => Ok(()) } }";
+        assert!(badrpc_precedes_match(body));
+    }
+
+    #[test]
+    fn badrpc_precedes_match_accepts_taken_reason_before_match() {
+        let body = "{ if let Some(r) = take_badrpc_reason(&mut t) { return Err(r); } match t { _ => Ok(()) } }";
         assert!(badrpc_precedes_match(body));
     }
 

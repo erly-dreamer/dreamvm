@@ -371,7 +371,7 @@ panics. No DoS hardening, no adversarial-input expectations.
 
 ## Test strategy
 
-- **Unit tests of decoders** (`tests/decoding.rs`, 37 tests):
+- **Unit tests of decoders** (`tests/decoding.rs`, 41 tests):
   construct reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
   Sans-io; no `Adapter`, no `PgClient`.

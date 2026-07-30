@@ -206,7 +206,7 @@ method. Happy paths, enoent routing through `Codec(Posix(Enoent))`,
 `FileTooLarge` routing through `Codec(FileTooLarge)`, malformed reply,
 adapter send failure, `NodeDown` display.
 
-**Real-OTP integration tests** (`tests/realotp.rs`, 1 test):
+**Real-OTP integration tests** (`tests/realotp.rs`, 2 tests):
 self-skipping via `OtpFixture::start` returning `None`. Against a real
 OTP node: `read_file(/etc/hostname)`, `read_file(/nonexistent)`,
 `list_dir(/)`, `read_file_info(/etc/hostname)`. Verifies the complete
