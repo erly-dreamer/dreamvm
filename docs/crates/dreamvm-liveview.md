@@ -68,3 +68,6 @@ names borrows from flat and HAMT-sized maps without adding per-key
 allocations.
 `tests/view_ctx_message_allocations.rs` checks that server-push messages
 encode directly into a process term without an intermediate detached owner.
+`tests/bif_string_allocations.rs` invokes the generated `template/1` shim and
+pins its allocation count so view-key decoding remains a borrowed `&str`
+instead of adding an owned buffer on every dispatch.

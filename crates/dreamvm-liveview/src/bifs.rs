@@ -36,8 +36,8 @@ fn adapter_beam() -> Bytes {
 /// `{Statics :: [binary()], Fingerprint :: integer(), Root :: boolean()}`.
 /// stability: experimental
 #[bif(module = "dreamvm_liveview", name = "template", arity = 1, cost = 10)]
-fn template(view_key: String) -> Result<(Vec<String>, i64, bool), Exception> {
-    let registration = view(&view_key)?;
+fn template(view_key: &str) -> Result<(Vec<String>, i64, bool), Exception> {
+    let registration = view(view_key)?;
     let (statics, fingerprint, root) = (registration.vtable.template)();
     Ok((
         statics.iter().map(|text| (*text).to_owned()).collect(),
@@ -57,11 +57,11 @@ fn template(view_key: String) -> Result<(Vec<String>, i64, bool), Exception> {
 )]
 fn mount(
     env: &mut dyn EnvOps,
-    view_key: String,
+    view_key: &str,
     params: Term,
     session: Term,
 ) -> Result<OwnedTerm, Exception> {
-    let registration = view(&view_key)?;
+    let registration = view(view_key)?;
     (registration.vtable.mount)(env, &params, &session)
         .map_err(crate::view::ViewError::into_exception)
 }
@@ -77,11 +77,11 @@ fn mount(
     cost = 100
 )]
 fn render_dynamics(
-    view_key: String,
+    view_key: &str,
     assigns: Term,
     track_changes: bool,
 ) -> Result<crate::template::Dynamics, Exception> {
-    let registration = view(&view_key)?;
+    let registration = view(view_key)?;
     (registration.vtable.render_dynamics)(&assigns, track_changes)
         .map_err(crate::view::ViewError::into_exception)
 }
@@ -99,13 +99,13 @@ fn render_dynamics(
 )]
 fn handle_event(
     env: &mut dyn EnvOps,
-    view_key: String,
-    event: String,
+    view_key: &str,
+    event: &str,
     payload: Term,
     assigns: Term,
 ) -> Result<(Option<OwnedTerm>, OwnedTerm), Exception> {
-    let registration = view(&view_key)?;
-    (registration.vtable.handle_event)(env, &event, &payload, &assigns)
+    let registration = view(view_key)?;
+    (registration.vtable.handle_event)(env, event, &payload, &assigns)
         .map_err(crate::view::ViewError::into_exception)
 }
 
@@ -122,11 +122,11 @@ fn handle_event(
 )]
 fn handle_info(
     env: &mut dyn EnvOps,
-    view_key: String,
+    view_key: &str,
     msg: Term,
     assigns: Term,
 ) -> Result<OwnedTerm, Exception> {
-    let registration = view(&view_key)?;
+    let registration = view(view_key)?;
     (registration.vtable.handle_info)(env, &msg, &assigns)
         .map_err(crate::view::ViewError::into_exception)
 }
