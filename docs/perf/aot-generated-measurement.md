@@ -13,8 +13,10 @@ call compiler internals or construct a test-only link probe.
 
 Use the worktree's on-disk Cargo target. The default command builds the release
 CLI outside the measured region, performs one clean generated build and one
-locked no-change rebuild, then retains the generated crate and raw counter
-files under `<Cargo target>/perf-aot-generated/`.
+locked no-change rebuild, then builds a matched generated fallback control with
+an empty static catalog and link plan. It retains both executables, the
+generated crate, and raw counter files under
+`<Cargo target>/perf-aot-generated/`.
 
 ```console
 just perf-aot-generated
@@ -43,19 +45,30 @@ The report contains:
 - cold and locked warm `dreamvm build --eject` elapsed time;
 - the sum and inventory of generated AOT object bytes;
 - generated manifest, application archive, and executable byte sizes;
-- process spawn to the generated executable's `READY=1` systemd notification;
+- the matched fallback executable size and exact AOT size delta;
+- process spawn to each executable's `READY=1` systemd notification in
+  alternating AOT/fallback order;
 - per-process minor faults, major faults, resident RSS, and peak RSS sampled
   from Linux procfs at the readiness handoff;
 - `instructions:u` for generated boot and `rec_mutual:mf(40)`, with the boot
-  count subtracted; and
+  count subtracted for both retained-AOT and fallback executables; and
 - the same workload and boot subtraction on the repository's pinned OTP with
   `+S 1:1 +sbwt none`.
 
-The fixture result must be `102334155` on both VMs before counter rows run. The
-generated executable uses DREAM's default scheduler policy because that is the
-shipping generated subject. The OTP scheduler pin follows the existing
-counter convention and prevents idle scheduler work from dominating its
-baseline.
+The fixture result must be `102334155` on retained-AOT DREAM, fallback DREAM,
+and OTP before counter rows run. The two generated executables use DREAM's
+default scheduler policy. The OTP scheduler pin follows the existing counter
+convention and prevents idle scheduler work from dominating its baseline.
+
+The fallback control is built from the exact ejected project after temporarily
+replacing only its generated static catalog and link plan with valid empty
+forms. The harness restores both generated inputs even if the control build
+fails. Application and runtime archives, dependencies, features, profile, main
+program, and workload are unchanged. This disables retained static artifacts;
+it does not force the interpreter or disable the generated runtime's ordinary
+dynamic JIT policy. The control therefore attributes the retained-AOT boundary
+against normal generated fallback behavior. The control build duration is an
+attribution setup diagnostic, not a generated product build-time row.
 
 ## Interpretation
 
@@ -71,13 +84,13 @@ and one warm sample because each cold sample recompiles a full generated
 release; repeat the whole command on a quiet host when absolute build latency
 will influence the product decision.
 
-Faults and RSS are Linux process observations. Each readiness sample boots the
-OTP-profile generated executable and reads `/proc/<pid>/stat` and
-`/proc/<pid>/status` immediately after its real service-manager readiness
-signal. The harness then sends `SIGTERM` and waits for clean shutdown. The
-resource values cover startup to readiness without the shutdown path. They are
-not portable memory limits, first-access measurements, or evidence from dropped
-OS caches.
+Faults and RSS are Linux process observations. Each readiness pair alternates
+AOT/fallback order, boots the OTP-profile generated executable, and reads
+`/proc/<pid>/stat` and `/proc/<pid>/status` immediately after its real
+service-manager readiness signal. The harness then sends `SIGTERM` and waits
+for clean shutdown. The resource values cover startup to readiness without the
+shutdown path. They are not portable memory limits, first-access measurements,
+or evidence from dropped OS caches.
 
 The harness explicitly removes every BootImage selector, OTP root, and embedded
 archive override from every generated correctness, readiness, and counter

@@ -101,6 +101,85 @@ class PerfAotGeneratedTest(unittest.TestCase):
             ["/generated", "run"], env=generated_env, capture=True
         )
 
+    def test_empty_static_inputs_restore_after_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            artifact_root = pathlib.Path(directory) / ".dreamvm/aot"
+            artifact_root.mkdir(parents=True)
+            link_plan = artifact_root / "link-plan.txt"
+            catalog = artifact_root / "catalog.rs"
+            original_plan = (
+                HARNESS.EMPTY_LINK_PLAN + "object\tobjects/deadbeef.o\n"
+            )
+            original_catalog = (
+                "static DREAM_AOT_LINKED_ARTIFACTS: &[u8] = &[1];\n"
+            )
+            link_plan.write_text(original_plan, encoding="ascii")
+            catalog.write_text(original_catalog, encoding="ascii")
+
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                with HARNESS.empty_static_artifact_inputs(
+                    pathlib.Path(directory)
+                ):
+                    self.assertEqual(
+                        link_plan.read_text(encoding="ascii"),
+                        HARNESS.EMPTY_LINK_PLAN,
+                    )
+                    self.assertEqual(
+                        catalog.read_text(encoding="ascii"),
+                        HARNESS.EMPTY_CATALOG,
+                    )
+                    raise RuntimeError("stop")
+
+            self.assertEqual(
+                link_plan.read_text(encoding="ascii"), original_plan
+            )
+            self.assertEqual(
+                catalog.read_text(encoding="ascii"), original_catalog
+            )
+
+    def test_empty_static_inputs_require_retained_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            artifact_root = pathlib.Path(directory) / ".dreamvm/aot"
+            artifact_root.mkdir(parents=True)
+            (artifact_root / "link-plan.txt").write_text(
+                HARNESS.EMPTY_LINK_PLAN, encoding="ascii"
+            )
+            (artifact_root / "catalog.rs").write_text(
+                HARNESS.EMPTY_CATALOG, encoding="ascii"
+            )
+
+            with self.assertRaisesRegex(ValueError, "no retained object"):
+                with HARNESS.empty_static_artifact_inputs(
+                    pathlib.Path(directory)
+                ):
+                    self.fail("empty generated inputs must be rejected")
+
+    def test_resource_summary_keeps_each_boundary(self) -> None:
+        rows = [
+            {
+                "ready_ms": 10.0,
+                "minor_faults": 20,
+                "major_faults": 0,
+                "rss_at_ready_kb": 30,
+                "max_rss_at_ready_kb": 40,
+            },
+            {
+                "ready_ms": 12.0,
+                "minor_faults": 24,
+                "major_faults": 2,
+                "rss_at_ready_kb": 34,
+                "max_rss_at_ready_kb": 44,
+            },
+        ]
+
+        summary = HARNESS.resource_summary(rows)
+
+        self.assertEqual(summary["ready_ms"]["median"], 11.0)
+        self.assertEqual(summary["minor_faults"]["median"], 22.0)
+        self.assertEqual(summary["major_faults"]["maximum"], 2)
+        self.assertEqual(summary["rss_at_ready_kb"]["median"], 32.0)
+        self.assertEqual(summary["max_rss_at_ready_kb"]["median"], 42.0)
+
     def test_perf_forwards_generated_environment(self) -> None:
         generated_env = {"PATH": "/bin"}
         completed = mock.Mock(returncode=0)

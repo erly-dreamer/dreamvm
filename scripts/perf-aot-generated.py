@@ -10,6 +10,7 @@ artifact, startup, resource, and instruction evidence as JSON.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import json
@@ -23,7 +24,7 @@ import statistics
 import subprocess
 import sys
 import time
-from typing import Any, Mapping, NoReturn, Sequence
+from typing import Any, Iterator, Mapping, NoReturn, Sequence
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -34,6 +35,17 @@ WORKLOAD_ANSWER = "102334155"
 BOOT_ARG = "0"
 BOOT_ANSWER = "0"
 PERF_EVENT = "instructions:u"
+BASELINE_TARGET = "x86_64-unknown-linux-gnu"
+EMPTY_LINK_PLAN = "DREAM_AOT_LINK_PLAN_V1\n"
+EMPTY_CATALOG = """// Generated measurement control: no retained static artifacts.
+use dreamvm_native_code::StaticArtifactRegistration;
+
+pub(crate) fn linked_artifacts() ->
+    &'static [&'static StaticArtifactRegistration]
+{
+    &[]
+}
+"""
 GENERATED_RUNTIME_ENV_VARS = (
     "DREAM_OTP_ROOT",
     "DREAM_EMBED_OTP_ROOT",
@@ -162,6 +174,61 @@ def timed_build(
     return elapsed_ms
 
 
+@contextlib.contextmanager
+def empty_static_artifact_inputs(eject: pathlib.Path) -> Iterator[None]:
+    artifact_root = eject / ".dreamvm/aot"
+    link_plan = artifact_root / "link-plan.txt"
+    catalog = artifact_root / "catalog.rs"
+    original_plan = link_plan.read_bytes()
+    original_catalog = catalog.read_bytes()
+    if not original_plan.startswith(EMPTY_LINK_PLAN.encode("ascii")):
+        raise ValueError(f"{link_plan} has an unexpected header")
+    if b"\nobject\t" not in original_plan:
+        raise ValueError(f"{link_plan} has no retained object")
+    if b"DREAM_AOT_LINKED_ARTIFACTS" not in original_catalog:
+        raise ValueError(f"{catalog} has no retained catalog")
+    link_plan.write_text(EMPTY_LINK_PLAN, encoding="ascii")
+    catalog.write_text(EMPTY_CATALOG, encoding="ascii")
+    try:
+        yield
+    finally:
+        link_plan.write_bytes(original_plan)
+        catalog.write_bytes(original_catalog)
+
+
+def build_fallback_control(
+    eject: pathlib.Path, executable: pathlib.Path, log_path: pathlib.Path
+) -> float:
+    started = time.monotonic_ns()
+    try:
+        with empty_static_artifact_inputs(eject), log_path.open("wb") as log:
+            completed = subprocess.run(
+                [
+                    "cargo",
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--target",
+                    BASELINE_TARGET,
+                ],
+                cwd=eject,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            if completed.returncode != 0:
+                fail(
+                    "generated fallback control build exited "
+                    f"{completed.returncode}; inspect {log_path}"
+                )
+            built = eject / f"target/{BASELINE_TARGET}/release/dreamvm"
+            if not os.access(built, os.X_OK):
+                fail(f"generated fallback executable is missing: {built}")
+            shutil.copy2(built, executable)
+    except ValueError as error:
+        fail(str(error))
+    return (time.monotonic_ns() - started) / 1_000_000
+
+
 def checked_answer(
     command: Sequence[os.PathLike[str] | str],
     *,
@@ -253,7 +320,7 @@ def proc_startup_resources(pid: int) -> dict[str, int]:
 def boot_to_ready(
     executable: pathlib.Path,
     socket_dir: pathlib.Path,
-    sample: int,
+    sample: str,
     timeout: float,
     generated_env: Mapping[str, str],
 ) -> dict[str, float | int]:
@@ -425,6 +492,29 @@ def artifact_inventory(eject: pathlib.Path, executable: pathlib.Path) -> dict[st
     }
 
 
+def executable_inventory(executable: pathlib.Path) -> dict[str, Any]:
+    if not executable.is_file():
+        fail(f"generated executable is missing: {executable}")
+    return {
+        "bytes": executable.stat().st_size,
+        "sha256": sha256_file(executable),
+    }
+
+
+def resource_summary(rows: Sequence[dict[str, float | int]]) -> dict[str, Any]:
+    return {
+        "ready_ms": summarize([row["ready_ms"] for row in rows]),
+        "minor_faults": summarize([row["minor_faults"] for row in rows]),
+        "major_faults": summarize([row["major_faults"] for row in rows]),
+        "rss_at_ready_kb": summarize(
+            [row["rss_at_ready_kb"] for row in rows]
+        ),
+        "max_rss_at_ready_kb": summarize(
+            [row["max_rss_at_ready_kb"] for row in rows]
+        ),
+    }
+
+
 def positive_integer(value: str) -> int:
     parsed = int(value)
     if parsed <= 0:
@@ -521,9 +611,11 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     manifest, fixture = prepare_fixture(work_root)
     eject = work_root / "generated"
     executable = work_root / "generated-dreamvm"
+    fallback_executable = work_root / "generated-fallback-dreamvm"
     build_evidence: dict[str, Any] = {
         "cold_build_ms": None,
         "warm_build_ms": None,
+        "fallback_control_build_ms": None,
         "timing_samples": 0,
     }
     if not args.reuse_generated:
@@ -545,14 +637,28 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                 work_root / "warm-build.log",
                 locked=True,
             ),
+            "fallback_control_build_ms": build_fallback_control(
+                eject,
+                fallback_executable,
+                work_root / "fallback-control-build.log",
+            ),
             "timing_samples": 1,
         }
-    elif not os.access(executable, os.X_OK):
-        fail(f"--reuse-generated requires {executable}")
+    elif not os.access(executable, os.X_OK) or not os.access(
+        fallback_executable, os.X_OK
+    ):
+        fail(
+            "--reuse-generated requires both "
+            f"{executable} and {fallback_executable}"
+        )
 
     generated_env = detached_runtime_env()
     generated_answer = checked_answer(
         generated_run_command(executable, fixture, WORKLOAD_ARG),
+        env=generated_env,
+    )
+    fallback_answer = checked_answer(
+        generated_run_command(fallback_executable, fixture, WORKLOAD_ARG),
         env=generated_env,
     )
     otp_root = pathlib.Path(command_output(["mise", "where", "erlang"]))
@@ -562,10 +668,15 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     otp_answer = checked_answer(
         otp_run_command(erl, fixture.parent, WORKLOAD_ARG)
     )
-    if generated_answer != WORKLOAD_ANSWER or otp_answer != WORKLOAD_ANSWER:
+    if (
+        generated_answer != WORKLOAD_ANSWER
+        or fallback_answer != WORKLOAD_ANSWER
+        or otp_answer != WORKLOAD_ANSWER
+    ):
         fail(
             "mutual-recursion correctness mismatch: "
-            f"generated={generated_answer!r}, otp={otp_answer!r}, "
+            f"generated={generated_answer!r}, "
+            f"fallback={fallback_answer!r}, otp={otp_answer!r}, "
             f"expected={WORKLOAD_ANSWER!r}"
         )
     boot_answer = checked_answer(
@@ -574,6 +685,12 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     )
     if boot_answer != BOOT_ANSWER:
         fail(f"generated boot baseline returned {boot_answer!r}")
+    fallback_boot_answer = checked_answer(
+        generated_run_command(fallback_executable, fixture, BOOT_ARG),
+        env=generated_env,
+    )
+    if fallback_boot_answer != BOOT_ANSWER:
+        fail(f"generated fallback boot returned {fallback_boot_answer!r}")
 
     print(
         f"perf-aot-generated: measuring {args.repetitions} boot-to-ready starts",
@@ -581,16 +698,25 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     )
     socket_dir = work_root / "notify"
     socket_dir.mkdir(exist_ok=True)
-    ready_rows = [
-        boot_to_ready(
-            executable,
-            socket_dir,
-            sample,
-            args.ready_timeout,
-            generated_env,
-        )
-        for sample in range(args.repetitions)
-    ]
+    ready_rows: dict[str, list[dict[str, float | int]]] = {
+        "aot": [],
+        "fallback": [],
+    }
+    ready_order = []
+    subjects = {"aot": executable, "fallback": fallback_executable}
+    for sample in range(args.repetitions):
+        order = ("aot", "fallback") if sample % 2 == 0 else ("fallback", "aot")
+        ready_order.append(list(order))
+        for subject in order:
+            ready_rows[subject].append(
+                boot_to_ready(
+                    subjects[subject],
+                    socket_dir,
+                    f"{sample}-{subject}",
+                    args.ready_timeout,
+                    generated_env,
+                )
+            )
 
     print(
         "perf-aot-generated: recording boot-subtracted instruction counts",
@@ -606,6 +732,18 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         generated_run_command(executable, fixture, WORKLOAD_ARG),
         args.perf_repetitions,
         work_root / "generated-workload-perf.csv",
+        env=generated_env,
+    )
+    fallback_boot = perf_instructions(
+        generated_run_command(fallback_executable, fixture, BOOT_ARG),
+        args.perf_repetitions,
+        work_root / "fallback-boot-perf.csv",
+        env=generated_env,
+    )
+    fallback_workload = perf_instructions(
+        generated_run_command(fallback_executable, fixture, WORKLOAD_ARG),
+        args.perf_repetitions,
+        work_root / "fallback-workload-perf.csv",
         env=generated_env,
     )
     otp_boot = perf_instructions(
@@ -628,18 +766,38 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         work_root / "otp-workload-perf.csv",
     )
     generated_net = generated_workload["count"] - generated_boot["count"]
+    fallback_net = fallback_workload["count"] - fallback_boot["count"]
     otp_net = otp_workload["count"] - otp_boot["count"]
-    if generated_net <= 0 or otp_net <= 0:
+    if generated_net <= 0 or fallback_net <= 0 or otp_net <= 0:
         fail("workload is too small for positive boot-subtracted instructions")
 
     load_after = os.getloadavg()
+    artifacts = artifact_inventory(eject, executable)
+    fallback_artifact = executable_inventory(fallback_executable)
+    artifacts["fallback_executable"] = fallback_artifact
+    artifacts["aot_executable_delta_bytes"] = (
+        artifacts["executable_bytes"] - fallback_artifact["bytes"]
+    )
     report: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "subject": "private-generated-executable-aot",
         "generated_at_utc": time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
         ),
         "source": git_metadata(),
+        "fallback_control": {
+            "static_catalog": "empty",
+            "static_link_plan": "empty",
+            "runtime_policy": "ordinary generated runtime, including dynamic JIT",
+            "matched_inputs": [
+                "application archive",
+                "runtime archives",
+                "Cargo dependencies and features",
+                "release profile",
+                "generated main",
+                "workload",
+            ],
+        },
         "toolchain": {
             "rustc": command_output(["rustc", "--version"]),
             "cargo": command_output(["cargo", "--version"]),
@@ -672,36 +830,35 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             "expected_answer": WORKLOAD_ANSWER,
             "otp_answer": otp_answer,
             "generated_answer": generated_answer,
+            "fallback_answer": fallback_answer,
         },
         "build": build_evidence,
-        "artifacts": artifact_inventory(eject, executable),
+        "artifacts": artifacts,
         "boot_to_ready": {
             "boundary": "process spawn to READY=1, followed by immediate SIGTERM",
             "repetitions": args.repetitions,
-            "ready_ms": summarize([row["ready_ms"] for row in ready_rows]),
-            "minor_faults": summarize(
-                [row["minor_faults"] for row in ready_rows]
-            ),
-            "major_faults": summarize(
-                [row["major_faults"] for row in ready_rows]
-            ),
-            "rss_at_ready_kb": summarize(
-                [row["rss_at_ready_kb"] for row in ready_rows]
-            ),
-            "max_rss_at_ready_kb": summarize(
-                [row["max_rss_at_ready_kb"] for row in ready_rows]
-            ),
+            "paired_order": ready_order,
+            "aot": resource_summary(ready_rows["aot"]),
+            "fallback": resource_summary(ready_rows["fallback"]),
         },
         "instructions": {
             "event": PERF_EVENT,
             "repetitions": args.perf_repetitions,
-            "generated": {
+            "generated_aot": {
                 "boot": generated_boot,
                 "workload": generated_workload,
                 "net": generated_net,
                 "boot_share_percent": 100
                 * generated_boot["count"]
                 / generated_workload["count"],
+            },
+            "generated_fallback": {
+                "boot": fallback_boot,
+                "workload": fallback_workload,
+                "net": fallback_net,
+                "boot_share_percent": 100
+                * fallback_boot["count"]
+                / fallback_workload["count"],
             },
             "otp": {
                 "scheduler_flags": "+S 1:1 +sbwt none",
@@ -712,12 +869,14 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                 * otp_boot["count"]
                 / otp_workload["count"],
             },
+            "aot_to_fallback_net_ratio": generated_net / fallback_net,
             "generated_to_otp_net_ratio": generated_net / otp_net,
         },
         "limitations": [
             "AOT remains an internal generated-build implementation detail.",
             "Build and boot wall time require a quiet host for a performance claim.",
             "The build rows contain one cold and one warm sample by design.",
+            "The fallback control build is a generated-project attribution step, not a product build-time row.",
             "RSS and faults are sampled from Linux procfs at READY=1.",
             "Instruction counts report physical work, not elapsed speed.",
             "The generated workload uses the default DREAM scheduler policy; OTP is pinned to one scheduler.",
@@ -734,9 +893,19 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                 "report": os.fspath(report_path),
                 "object_bytes": report["artifacts"]["object_bytes"],
                 "executable_bytes": report["artifacts"]["executable_bytes"],
-                "ready_ms_median": report["boot_to_ready"]["ready_ms"]["median"],
+                "fallback_executable_bytes": fallback_artifact["bytes"],
+                "aot_executable_delta_bytes": artifacts[
+                    "aot_executable_delta_bytes"
+                ],
+                "ready_ms_median": report["boot_to_ready"]["aot"]["ready_ms"][
+                    "median"
+                ],
                 "generated_net_instructions": generated_net,
+                "fallback_net_instructions": fallback_net,
                 "otp_net_instructions": otp_net,
+                "aot_to_fallback_net_ratio": report["instructions"][
+                    "aot_to_fallback_net_ratio"
+                ],
                 "generated_to_otp_net_ratio": report["instructions"][
                     "generated_to_otp_net_ratio"
                 ],
