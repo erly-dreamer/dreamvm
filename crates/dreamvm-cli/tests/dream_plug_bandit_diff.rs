@@ -192,7 +192,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     };
     let provision = |dir: &Path| {
         for args in [["deps.get"].as_slice(), ["compile"].as_slice()] {
-            let run = mix(dir, args, Duration::from_secs(180));
+            let run = mix(dir, args, Duration::from_secs(120));
             assert!(
                 !run.timed_out && run.code == 0,
                 "offline `mix {}` failed (code {}, timed_out {}):\nstdout:\n{}\nstderr:\n{}\n\
@@ -225,7 +225,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "dev");
-    let oracle = run_bounded(oracle_cmd, Duration::from_secs(180));
+    let oracle = run_bounded(oracle_cmd, Duration::from_secs(60));
     assert!(
         !oracle.timed_out,
         "oracle mix run timed out after {:?}; stderr:\n{}",
@@ -258,7 +258,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "dev")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(240));
+    let dream = run_bounded(dream_cmd, Duration::from_secs(120));
     assert!(
         !dream.timed_out,
         "dreamvm mix run timed out after {:?}; stderr:\n{}\nstdout:\n{}",

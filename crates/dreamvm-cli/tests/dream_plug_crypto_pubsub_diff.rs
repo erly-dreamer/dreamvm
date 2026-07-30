@@ -141,7 +141,7 @@ fn run_otp(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &str)
         .env("PATH", oracle_path(otp, elixir))
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("CRYPTO_EBINS", ebins);
-    run_bounded(cmd, Duration::from_secs(90))
+    run_bounded(cmd, Duration::from_secs(60))
 }
 
 /// Run the oracle `.exs` on DREAM consuming the same pinned Elixir ebins.
@@ -155,7 +155,7 @@ fn run_dream(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &st
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("CRYPTO_EBINS", ebins)
         .env("RUST_LOG", "off");
-    run_bounded(cmd, Duration::from_secs(240))
+    run_bounded(cmd, Duration::from_secs(120))
 }
 
 /// The oracle: a self-contained `.exs` exercising the full crypto-web surface.

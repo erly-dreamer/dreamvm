@@ -32,7 +32,7 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # passes in isolation. Keep ordinary unit tests fully parallel while bounding
 # this process-heavy lane.
 [test-groups.cli-subprocesses]
-max-threads = 4
+max-threads = 8
 
 # Generated static-catalog tests each compile and link a standalone Cargo
 # workspace. Parallel instances contend on Cargo's package cache and saturate
@@ -106,99 +106,3 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 [[profile.default.overrides]]
 filter = 'test(dream_built_plt_matches_otp_analysis)'
 slow-timeout = { period = "60s", terminate-after = 12 }
-
-# dream_plug_bandit_http_cycle_matches_oracle provisions + `mix compile`s
-# Plug+Bandit under BOTH VMs and boots the server twice. Well inside the
-# default 180s cap on a wide dev box, but the DREAM-side `mix compile` is
-# the slowest known macro row (~8x the C-BEAM oracle), so a narrow 2-core
-# CI runner can push the total past 180s. The test self-bounds every mix
-# step with its own 180s wall cap, so nextest only needs to stay out of
-# the way: 60s x 10 = 600s.
-[[profile.default.overrides]]
-filter = 'test(dream_plug_bandit_http_cycle_matches_oracle)'
-slow-timeout = { period = "60s", terminate-after = 10 }
-
-# dream_sftp_matches_otp_end_to_end boots a full sshd + sftp server and drives
-# a real SFTP session end-to-end (ssh_sftp:start_channel + file ops) over
-# loopback, all as OTP bytecode on DREAM's interpreter: ~24s wall-clock in
-# isolation, observed past the default 180s cap under full-workspace parallel
-# load (the SSH handshake + crypto + file-IO contention compounds under host
-# CPU pressure). 60s x 5 = 300s gives ~12x headroom over the isolation time,
-# matching the parallel-contention slowdown factor observed on the heavier
-# socket-oracle tests (diameter: ~31x). The test is parallel-safe (no port or
-# EPMD collision -- it uses OS-assigned ports), just legitimately slow.
-[[profile.default.overrides]]
-filter = 'test(dream_sftp_matches_otp_end_to_end)'
-slow-timeout = { period = "60s", terminate-after = 5 }
-
-# code_reload_matches_otp drives an eval-heavy reload scenario as a dream
-# elixir subprocess (~19s total in isolation; the erl_eval double-interp tax
-# makes the DREAM half dominate). Under full-workspace parallel load it slowed
-# 3x+ and deterministically blew its old 40s internal subprocess cap (2/2
-# sweeps, 2026-07-11) while passing alone every time. The test now self-bounds
-# at 60s (OTP ref) + 150s (DREAM); 60s x 5 = 300s keeps nextest's hard cap
-# above that sum so the harness only backstops a genuine hang.
-[[profile.default.overrides]]
-filter = 'test(code_reload_matches_otp)'
-slow-timeout = { period = "60s", terminate-after = 5 }
-
-# time_calendar_os_diff: same class as code_reload above (subprocess
-# differential, ~10s isolated, 3-4x under parallel sweep load; its old 30s
-# internal caps tripped at 32s on the 2026-07-11 sweep). Self-bounds at
-# 60s (OTP) + 120s (DREAM); 60s x 4 = 240s keeps the harness cap above.
-[[profile.default.overrides]]
-filter = 'test(time_calendar_os_diff_matches_otp)'
-slow-timeout = { period = "60s", terminate-after = 4 }
-
-# plug_crypto_pubsub: third member of the subprocess-differential cap class
-# (2026-07-11: ~41s isolated, 63s+ under full-sweep contention blew the old
-# 30/60s internal caps). Self-bounds at 90s + 240s; 60s x 6 = 360s keeps the
-# harness cap above the sum. The class audit is a filed backlog item.
-[[profile.default.overrides]]
-filter = 'test(plug_crypto_pubsub_battery_matches_otp)'
-slow-timeout = { period = "60s", terminate-after = 6 }
-
-# Protocol consolidation runs a Mix compile under both OTP and DREAM. It takes
-# roughly 30 seconds alone but can exceed three minutes when the subprocess lane
-# is busy. Each child has its own bound (120 seconds for OTP and 300 for DREAM),
-# while this 480-second cap remains the final watchdog for the whole test.
-[[profile.default.overrides]]
-filter = 'test(dream_protocol_consolidation_matches_otp)'
-slow-timeout = { period = "60s", terminate-after = 8 }
-
-# mnesia_deep: fifth member of the cap class (2026-07-12 C6 sweep: 16.1s
-# isolated, >11x under full-sweep contention landed it right at the 180s
-# hard cap). It carries NO internal wall bounds, so nextest is its only
-# watchdog: 60s x 6 = 360s (~22x isolation headroom, the class posture).
-[[profile.default.overrides]]
-filter = 'test(dream_mnesia_deep_matches_otp)'
-slow-timeout = { period = "60s", terminate-after = 6 }
-
-# elixir_concurrency + elixir_metaprogramming: the two heaviest Elixir escript
-# batteries (measured 2026-07-12 by the env-fragile class audit: 32.0s / 28.2s
-# isolated, ~103s / ~95s under a saturated full-workspace sweep). Their internal
-# DREAM wall caps were right-sized 120s -> 300s (~10x isolation; the old 120s
-# left only ~1.2x contended headroom and near-tripped). The internal caps stay
-# the real watchdog; 60s x 6 = 360s keeps the harness cap above the OTP+DREAM
-# internal-bound sum (30s+300s / 20s+300s).
-[[profile.default.overrides]]
-filter = 'test(elixir_concurrency_battery_matches_otp) | test(elixir_metaprogramming_battery_matches_otp)'
-slow-timeout = { period = "60s", terminate-after = 6 }
-
-# rebar3_compile_and_eunit: NEW member (2026-07-12 audit sweep: TIMED OUT at the
-# 180s HARD cap). Isolated it is only 6.8s, but it shells rebar3 -> escript ->
-# erlc as nested DREAM subprocess boots, so a saturated box inflates it ~26x --
-# past 180s. Its internal self-bounds (120s OTP + 300s DREAM, twice) never
-# tripped; the harness default fired first (the protocol_consolidation
-# signature). 60s x 8 = 480s (~70x isolation) is the effective whole-test
-# watchdog; the generous per-subprocess internal caps still bound one wedged
-# child.
-[[profile.default.overrides]]
-filter = 'test(dream_rebar3_compile_and_eunit_matches_otp)'
-slow-timeout = { period = "60s", terminate-after = 8 }
-
-# The otp_zoo Mix project carries a 240-second DREAM child bound and a
-# 120-second oracle bound. Keep nextest's final watchdog above their sum.
-[[profile.default.overrides]]
-filter = 'test(dream_mix_test_otp_zoo_matches_oracle)'
-slow-timeout = { period = "60s", terminate-after = 8 }

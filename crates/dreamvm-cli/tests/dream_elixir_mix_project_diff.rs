@@ -154,7 +154,7 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         )
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("MIX_ENV", "test");
-    let oracle = run_bounded(oracle_cmd, Duration::from_secs(120));
+    let oracle = run_bounded(oracle_cmd, Duration::from_secs(60));
     assert!(
         !oracle.timed_out,
         "oracle mix test timed out after {:?}; stderr:\n{}",
@@ -181,7 +181,7 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("MIX_ENV", "test")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(180));
+    let dream = run_bounded(dream_cmd, Duration::from_secs(120));
 
     assert!(
         !dream.timed_out,
@@ -427,7 +427,7 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "test");
-    let oracle = run_bounded(oracle_cmd, Duration::from_secs(120));
+    let oracle = run_bounded(oracle_cmd, Duration::from_secs(60));
     assert!(
         !oracle.timed_out,
         "oracle {fixture_name} mix test timed out after {:?}; stderr:\n{}",
@@ -463,7 +463,7 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "test")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(240));
+    let dream = run_bounded(dream_cmd, Duration::from_secs(120));
 
     assert!(
         !dream.timed_out,

@@ -400,11 +400,7 @@ fn elixir_metaprogramming_battery_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    // 28s isolated, ~95s under a saturated full-workspace sweep -- the old 120s
-    // cap left only ~1.3x contended headroom (~4.3x isolation). Sized to ~10x
-    // isolation per the env-fragile cap class; the scoped nextest override keeps
-    // the harness cap above this bound. See .config/nextest.toml.
-    let actual = run_bounded(dream, Duration::from_secs(300));
+    let actual = run_bounded(dream, Duration::from_secs(120));
 
     assert!(
         !actual.timed_out,

@@ -212,7 +212,7 @@ fn dream_protocol_consolidation_matches_otp() {
         .current_dir(&oracle_dir)
         .env("PATH", &oracle_path)
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oracle = run_bounded(o_run, Duration::from_secs(120));
+    let oracle = run_bounded(o_run, Duration::from_secs(60));
     assert!(
         !oracle.timed_out,
         "oracle mix run timed out; stderr:\n{}",
@@ -237,7 +237,7 @@ fn dream_protocol_consolidation_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(d_run, Duration::from_secs(300));
+    let dream = run_bounded(d_run, Duration::from_secs(120));
     assert!(
         !dream.timed_out,
         "dreamvm mix run timed out; stderr:\n{}\nstdout:\n{}",
