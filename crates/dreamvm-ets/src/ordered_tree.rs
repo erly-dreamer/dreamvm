@@ -61,6 +61,66 @@ struct TraversalCursor {
     mutation_epoch: u64,
 }
 
+pub(crate) struct OrderedRange<'a> {
+    stack: Vec<&'a Node>,
+    upper: Bound<&'a Term>,
+}
+
+impl<'a> OrderedRange<'a> {
+    fn new(tree: &'a OrderedTree, bounds: (Bound<&'a Term>, Bound<&'a Term>)) -> Self {
+        let mut range = Self {
+            stack: Vec::with_capacity(height(&tree.root) as usize),
+            upper: bounds.1,
+        };
+        let mut cursor = tree.root.as_deref();
+        match bounds.0 {
+            Bound::Unbounded => range.push_left(cursor),
+            Bound::Included(lower) | Bound::Excluded(lower) => {
+                let inclusive = matches!(bounds.0, Bound::Included(_));
+                while let Some(node) = cursor {
+                    match cmp_ordered_keys(node.key.as_term(), lower) {
+                        Ordering::Less => cursor = node.right.as_deref(),
+                        Ordering::Greater => {
+                            range.stack.push(node);
+                            cursor = node.left.as_deref();
+                        }
+                        Ordering::Equal if inclusive => {
+                            range.stack.push(node);
+                            break;
+                        }
+                        Ordering::Equal => {
+                            range.push_left(node.right.as_deref());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        range
+    }
+
+    fn push_left(&mut self, mut cursor: Option<&'a Node>) {
+        while let Some(node) = cursor {
+            self.stack.push(node);
+            cursor = node.left.as_deref();
+        }
+    }
+}
+
+impl<'a> Iterator for OrderedRange<'a> {
+    type Item = (&'a OrderedKey, &'a Vec<Stored>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let node = self.stack.pop()?;
+        if !within_upper(&node.key, &self.upper) {
+            self.stack.clear();
+            return None;
+        }
+        self.push_left(node.right.as_deref());
+        Some((&node.key, &node.value))
+    }
+}
+
 impl OrderedTree {
     pub(crate) fn new() -> Self {
         Self {
@@ -72,10 +132,6 @@ impl OrderedTree {
 
     pub(crate) fn len(&self) -> usize {
         size(&self.root)
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.root.is_none()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -258,26 +314,11 @@ impl OrderedTree {
         self.iter().map(|(key, _)| key)
     }
 
-    pub(crate) fn range(
-        &self,
-        bounds: (Bound<&Term>, Bound<&Term>),
-    ) -> std::vec::IntoIter<(&OrderedKey, &Vec<Stored>)> {
-        let start = match &bounds.0 {
-            Bound::Included(key) => self.search_lower_bound(key, true),
-            Bound::Excluded(key) => self.search_lower_bound(key, false),
-            Bound::Unbounded => (!self.is_empty()).then_some(0),
-        };
-        let mut entries = Vec::new();
-        if let Some(mut index) = start {
-            while let Some((key, value)) = self.nth_entry_with_value(index) {
-                if !within_upper(key, &bounds.1) {
-                    break;
-                }
-                entries.push((key, value));
-                index += 1;
-            }
-        }
-        entries.into_iter()
+    pub(crate) fn range<'a>(
+        &'a self,
+        bounds: (Bound<&'a Term>, Bound<&'a Term>),
+    ) -> OrderedRange<'a> {
+        OrderedRange::new(self, bounds)
     }
 
     pub(crate) fn nth_value(&self, index: usize) -> Option<&Vec<Stored>> {
@@ -379,28 +420,6 @@ impl OrderedTree {
             }
         }
         None
-    }
-
-    fn search_lower_bound(&self, key: &Term, inclusive: bool) -> Option<usize> {
-        let mut cursor = self.root.as_deref();
-        let mut base = 0;
-        let mut candidate = None;
-        while let Some(node) = cursor {
-            let index = base + size(&node.left);
-            match cmp_ordered_keys(key, node.key.as_term()) {
-                Ordering::Less => {
-                    candidate = Some(index);
-                    cursor = node.left.as_deref();
-                }
-                Ordering::Greater => {
-                    base = index + 1;
-                    cursor = node.right.as_deref();
-                }
-                Ordering::Equal if inclusive => return Some(index),
-                Ordering::Equal => return (index + 1 < self.len()).then_some(index + 1),
-            }
-        }
-        candidate
     }
 
     fn search_next_entry(&self, key: &Term) -> Option<(&OrderedKey, &Vec<Stored>, usize)> {
@@ -753,6 +772,68 @@ mod tests {
         assert_eq!(
             remaining,
             (0..257).filter(|value| value % 3 == 2).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn range_streams_exact_bound_shapes_in_physical_order() {
+        let mut tree = OrderedTree::new();
+        for value in [5, 2, 8, 1, 3, 7, 9, 0, 4, 6] {
+            tree.insert(key(value), stored(value));
+        }
+
+        let all: Vec<_> = tree
+            .range((Bound::Unbounded, Bound::Unbounded))
+            .map(|(key, _)| int_key(key))
+            .collect();
+        assert_eq!(all, (0..10).collect::<Vec<_>>());
+
+        let lower = Term::int(3);
+        let upper = Term::int(7);
+        let included_excluded: Vec<_> = tree
+            .range((Bound::Included(&lower), Bound::Excluded(&upper)))
+            .map(|(key, _)| int_key(key))
+            .collect();
+        assert_eq!(included_excluded, vec![3, 4, 5, 6]);
+
+        let excluded_included: Vec<_> = tree
+            .range((Bound::Excluded(&lower), Bound::Included(&upper)))
+            .map(|(key, _)| int_key(key))
+            .collect();
+        assert_eq!(excluded_included, vec![4, 5, 6, 7]);
+
+        let above = Term::int(20);
+        assert_eq!(
+            tree.range((Bound::Included(&above), Bound::Unbounded))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn large_range_keeps_only_a_height_bounded_traversal_stack() {
+        let mut tree = OrderedTree::new();
+        for step in 0..4096i64 {
+            let value = (step * 2053) % 4096;
+            tree.insert(key(value), stored(value));
+        }
+        tree.assert_shape_invariants();
+
+        let lower = Term::int(513);
+        let upper = Term::int(3582);
+        let mut range = tree.range((Bound::Included(&lower), Bound::Included(&upper)));
+        let height = height(&tree.root) as usize;
+        let mut maximum_stack = range.stack.len();
+        let mut keys = Vec::new();
+        while let Some((key, _)) = range.next() {
+            keys.push(int_key(key));
+            maximum_stack = maximum_stack.max(range.stack.len());
+        }
+
+        assert_eq!(keys, (513..=3582).collect::<Vec<_>>());
+        assert!(
+            maximum_stack <= height,
+            "range stack {maximum_stack} exceeded AVL height {height}"
         );
     }
 }

@@ -1820,36 +1820,38 @@ impl Table {
         lower: Bound<Term>,
         upper: Bound<Term>,
     ) -> Option<Vec<Term>> {
-        if self.storage.is_hash() {
-            return None;
-        }
         let lo = lower.as_ref();
         let hi = upper.as_ref();
         let mut arena = Arena::current();
-        // Collect the in-range slice from every map (one for BTree, every shard
-        // for ShardedBTree), then merge into ascending key order. Each map's
-        // `range` is already key-sorted; sort the concatenated slice by
-        // `OrderedKey` to get the GLOBAL order. The result is OTP-faithful
-        // ascending key order -- the concatenate-then-sort is a purely internal
-        // detail of the hash-partitioned sharded backend, NOT a behavioural
-        // divergence. (The remaining note is a perf tradeoff, not correctness: a
-        // streaming k-way merge is O(N log K) vs this O(N log N); range_objects
-        // feeds `select`/`select_reverse`, which already snapshot into a Vec, so
-        // the sort is a marginal addition over the existing collect. Revisit with
-        // a heap merge if a large-range select shows hot.)
-        let objs = self.storage.with_all_btree_read(|view| {
-            let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
-                view.maps().iter().flat_map(|m| m.range((lo, hi))).collect();
-            entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
-            let mut out = Vec::new();
-            for (_, v) in entries {
-                for o in v {
-                    out.push(o.copy_into(&mut arena));
+        match &self.storage {
+            TableBackend::Hash(_) | TableBackend::ShardedHash(_) => None,
+            TableBackend::BTree(lock) => {
+                let map = lock.read().unwrap();
+                let mut out = Vec::new();
+                for (_, objects) in map.range((lo, hi)) {
+                    for object in objects {
+                        out.push(object.copy_into(&mut arena));
+                    }
                 }
+                Some(out)
             }
-            out
-        });
-        Some(objs)
+            TableBackend::ShardedBTree(_) => Some(self.storage.with_all_btree_read(|view| {
+                // A visible pid, port, or reference identity can change while
+                // the physical AVL topology remains fixed. Collect and sort the
+                // sharded slice under the current comparator rather than
+                // assuming each physical traversal is still globally ordered.
+                let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
+                    view.maps().iter().flat_map(|m| m.range((lo, hi))).collect();
+                entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
+                let mut out = Vec::new();
+                for (_, objects) in entries {
+                    for object in objects {
+                        out.push(object.copy_into(&mut arena));
+                    }
+                }
+                out
+            })),
+        }
     }
 
     // -----------------------------------------------------------------------

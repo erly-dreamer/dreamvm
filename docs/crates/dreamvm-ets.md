@@ -95,6 +95,14 @@ relation. Lookup, membership, next/previous traversal, range bounds, and
 mutation searches therefore do not allocate or copy a temporary off-heap key.
 Only a key that becomes table-owned is detached at insertion.
 
+Ordered range traversal locates its lower bound once and then advances through
+the physical AVL topology with a height-bounded stack. A single-tree
+`ordered_set` streams matching objects directly into the caller's result, so a
+range of `K` keys takes `O(log N + K)` tree steps without an intermediate
+`K`-entry reference vector. The sharded read-concurrency backend retains a
+final collected sort because lifecycle-mutable identities can make a shard's
+physical topology differ from the current global term order.
+
 The OTP 25 combined iteration family (`first_lookup`, `last_lookup`,
 `next_lookup`, and `prev_lookup`) selects the key and copies its object vector
 while holding the same storage read guard. It does not reacquire the backend
