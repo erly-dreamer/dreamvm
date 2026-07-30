@@ -119,35 +119,34 @@ fn is_unicode_scalar(val: u32) -> bool {
 // Lexer internals
 // ---------------------------------------------------------------------------
 
-struct Lexer {
-    pos: usize,
+struct Lexer<'a> {
+    rest: &'a str,
     line: u32,
     col: u32,
-    char_vec: Vec<char>,
 }
 
-impl Lexer {
-    fn new(text: &str) -> Self {
-        let char_vec: Vec<char> = text.chars().collect();
+impl<'a> Lexer<'a> {
+    fn new(text: &'a str) -> Self {
         Lexer {
-            pos: 0,
+            rest: text,
             line: 1,
             col: 1,
-            char_vec,
         }
     }
 
     fn peek(&self) -> Option<char> {
-        self.char_vec.get(self.pos).copied()
+        self.rest.chars().next()
     }
 
     fn peek2(&self) -> Option<char> {
-        self.char_vec.get(self.pos + 1).copied()
+        let mut chars = self.rest.chars();
+        chars.next()?;
+        chars.next()
     }
 
     fn advance(&mut self) -> Option<char> {
-        let c = self.char_vec.get(self.pos).copied()?;
-        self.pos += 1;
+        let c = self.peek()?;
+        self.rest = &self.rest[c.len_utf8()..];
         if c == '\n' {
             self.line += 1;
             self.col = 1;
@@ -156,8 +155,8 @@ impl Lexer {
             self.line += 1;
             self.col = 1;
             // consume the \n of \r\n if present
-            if self.char_vec.get(self.pos) == Some(&'\n') {
-                self.pos += 1;
+            if self.rest.starts_with('\n') {
+                self.rest = &self.rest[1..];
             }
         } else {
             self.col += 1;
