@@ -413,59 +413,49 @@ impl Scanner<'_> {
     /// The cursor on entry points at the byte the C `p` reads as
     /// `after = *p++`; we mirror that by reading `after` via `bump`.
     fn plist(&mut self, mut size: i32, acc: &mut ListAcc) -> ScanResult {
-        let after = self.bump();
-        if after == b']' {
-            self.back();
-        }
-        self.skip_space();
-        let dispatch = self.bump();
-        match dispatch {
-            b']' => {
-                if after == b',' {
-                    Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList))
-                } else {
+        loop {
+            let after = self.bump();
+            if after == b']' {
+                self.back();
+            }
+            self.skip_space();
+            let dispatch = self.bump();
+            match dispatch {
+                b']' => {
+                    if after == b',' {
+                        return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList));
+                    }
                     // C appends the empty-list terminator only when
                     // `after != '|'`.
                     if after != b'|' {
                         acc.emitted_nil = true;
                     }
-                    Ok(size)
+                    return Ok(size);
                 }
-            }
-            b'|' => {
-                if after == b'|' || after == b',' {
-                    Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList))
-                } else {
-                    self.plist(size, acc)
+                b'|' | b',' => {
+                    if after == b'|' || after == b',' {
+                        return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList));
+                    }
                 }
-            }
-            b',' => {
-                if after == b'|' || after == b',' {
-                    Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList))
-                } else {
-                    self.plist(size, acc)
-                }
-            }
-            _ => {
-                self.back();
-                let elem = self.eiformat()?;
-                size += 1;
-                if after == b'|' {
-                    // Improper tail (eager `|`): require the next
-                    // non-space byte to be `]`. `eiformat` returned 0
-                    // for the element (ei_x_encode_* returns 0 on
-                    // success), so `res` becomes 0 and the header is
-                    // skipped. The element is the improper tail.
-                    self.skip_space();
-                    if self.cur() != b']' {
-                        Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList))
+                _ => {
+                    self.back();
+                    let elem = self.eiformat()?;
+                    size += 1;
+                    if after == b'|' {
+                        // Improper tail (eager `|`): require the next
+                        // non-space byte to be `]`. `eiformat` returned 0
+                        // for the element (ei_x_encode_* returns 0 on
+                        // success), so `res` becomes 0 and the header is
+                        // skipped. The element is the improper tail.
+                        self.skip_space();
+                        if self.cur() != b']' {
+                            return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList));
+                        }
+                        acc.elements.push(elem);
+                        return Ok(0);
                     } else {
                         acc.elements.push(elem);
-                        Ok(0)
                     }
-                } else {
-                    acc.elements.push(elem);
-                    self.plist(size, acc)
                 }
             }
         }
@@ -486,33 +476,32 @@ impl Scanner<'_> {
     }
 
     /// Port of `ptuple`. Returns the arity (C `res`).
-    fn ptuple(&mut self, size: i32, elements: &mut Vec<Term>) -> ScanResult {
-        let after = self.bump();
-        if after == b'}' {
-            return Ok(size);
-        }
-        self.skip_space();
-        let dispatch = self.bump();
-        match dispatch {
-            b'}' => {
-                if after == b',' {
-                    Err(ParseError::new(self.err_pos(), ParseErrorKind::BadTuple))
-                } else {
-                    Ok(size)
-                }
+    fn ptuple(&mut self, mut size: i32, elements: &mut Vec<Term>) -> ScanResult {
+        loop {
+            let after = self.bump();
+            if after == b'}' {
+                return Ok(size);
             }
-            b',' => {
-                if after == b',' || after == b'{' {
-                    Err(ParseError::new(self.err_pos(), ParseErrorKind::BadTuple))
-                } else {
-                    self.ptuple(size, elements)
+            self.skip_space();
+            let dispatch = self.bump();
+            match dispatch {
+                b'}' => {
+                    if after == b',' {
+                        return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadTuple));
+                    }
+                    return Ok(size);
                 }
-            }
-            _ => {
-                self.back();
-                let elem = self.eiformat()?;
-                elements.push(elem);
-                self.ptuple(size + 1, elements)
+                b',' => {
+                    if after == b',' || after == b'{' {
+                        return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadTuple));
+                    }
+                }
+                _ => {
+                    self.back();
+                    let elem = self.eiformat()?;
+                    elements.push(elem);
+                    size += 1;
+                }
             }
         }
     }

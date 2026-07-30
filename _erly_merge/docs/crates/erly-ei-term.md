@@ -325,8 +325,9 @@ preceding length/match guard.
 ## Performance budget
 
 - Workload: per-invocation. An `erl_call -a` argument is a
-  handful to a few hundred bytes. Single linear scan;
-  recursive-descent depth bounded by nesting.
+  handful to a few hundred bytes. Single linear scan; flat list
+  and tuple elements iterate without growing the call stack, while
+  recursive-descent depth remains bounded by actual term nesting.
 - Budget: "don't be embarrassing" for a CLI-argument parse --
   well under a millisecond on any realistic input. The crate is
   never in a hot loop (one parse per `erl_call` invocation).

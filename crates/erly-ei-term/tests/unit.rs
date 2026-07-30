@@ -348,6 +348,33 @@ fn tuple() {
 }
 
 #[test]
+fn wide_flat_lists_and_tuples_fit_on_a_small_stack() {
+    const ELEMENTS: usize = 10_000;
+
+    let body = std::iter::repeat_n("1", ELEMENTS)
+        .collect::<Vec<_>>()
+        .join(",");
+    let list = format!("[{body}]");
+    let tuple = format!("{{{body}}}");
+
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            assert!(matches!(
+                term(&list),
+                Term::List { ref elements, .. } if elements.len() == ELEMENTS
+            ));
+            assert!(matches!(
+                term(&tuple),
+                Term::Tuple(ref elements) if elements.len() == ELEMENTS
+            ));
+        })
+        .expect("spawn small-stack parser")
+        .join()
+        .expect("small-stack parser completes");
+}
+
+#[test]
 fn map() {
     assert_eq!(term("#{}"), Term::Map(vec![]));
     assert_eq!(
