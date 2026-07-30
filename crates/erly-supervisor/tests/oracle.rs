@@ -26,7 +26,7 @@ use erly_supervisor::{
     ChildModules, ChildState, ChildType, StartChildResult, SupervisorError,
     parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
     parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,
-    parse_terminate_child_reply, parse_which_children_reply,
+    parse_terminate_child_reply, parse_which_child_reply, parse_which_children_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/supervisor_oracle.toml");
@@ -124,6 +124,7 @@ fn supervisor_decoders_match_otp() {
         let reply = decode_reply(entry);
         match entry.bif.as_str() {
             "which_children" => assert_which_children(entry, reply),
+            "which_child" => assert_which_child(entry, reply),
             "count_children" => assert_count_children(entry, reply),
             "get_childspec" => assert_get_childspec(entry, reply),
             "get_callback_module" => assert_get_callback_module(entry, reply),
@@ -217,6 +218,27 @@ fn assert_which_children(entry: &Entry, reply: Term) {
             name
         );
     }
+}
+
+fn assert_which_child(entry: &Entry, reply: Term) {
+    let result = parse_which_child_reply(reply, "supervisor:which_child/2")
+        .unwrap_or_else(|error| panic!("{}: which_child failed: {error:?}", entry.description));
+    if entry.call_args == "no_such_child" {
+        assert!(
+            result.is_none(),
+            "{}: missing child must decode as None",
+            entry.description
+        );
+        return;
+    }
+    let child = result.unwrap_or_else(|| panic!("{}: child must be present", entry.description));
+    assert!(
+        matches!(&child.id, Term::Atom(atom) if atom.as_str() == entry.call_args),
+        "{}: child id must match the requested id",
+        entry.description
+    );
+    assert_eq!(child.child_type, ChildType::Worker);
+    assert!(matches!(child.child, ChildState::Pid(_)));
 }
 
 fn assert_count_children(entry: &Entry, reply: Term) {

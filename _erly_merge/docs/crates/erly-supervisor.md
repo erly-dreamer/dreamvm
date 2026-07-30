@@ -3,10 +3,8 @@
 Status: ready
 Release: v0.1
 Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
-Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
-the `supervisor` module has been part of stdlib since the earliest
-supported BEAM, so no version asymmetry within our range for the
-eight v0.1 BIFs; see Deferred for `which_child/2`)
+Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default).
+`which_child/2` requires OTP 28+; older peers surface `BadRpc`.
 
 ## What this crate is
 
@@ -15,6 +13,8 @@ module covered at v0.1:
 
 - `supervisor:which_children/1` -- list of all child specs and their
   current process state for a given supervisor.
+- `supervisor:which_child/2` -- retrieve one child's current state by
+  identifier on OTP 28+.
 - `supervisor:count_children/1` -- four-counter summary (`specs`,
   `active`, `supervisors`, `workers`) of a supervisor's child
   population.
@@ -49,7 +49,7 @@ References:
   - `which_children/1` spec lines 777-784; handler lines 1162-1191
   - `count_children/1` spec lines 822-830; handler lines 1213-1235
   - `get_childspec/2` spec lines 752-758; handler lines 1154-1161
-  - `which_child/2` spec lines 795-808 (OTP-28+ only; deferred)
+  - `which_child/2` spec lines 795-804 (OTP-28+)
   - `child_spec()` type definition lines 410-421
   - `sup_ref()` type definition lines 401-409
   - `child_id()` type alias line 343
@@ -62,6 +62,7 @@ References:
 ```text
 // Encoders -- one per BIF, plus typed start_child and sup_ref helpers.
 pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope;
+pub fn encode_which_child_call(sup_ref: Term, id: Term) -> RpcEnvelope;
 pub fn encode_count_children_call(sup_ref: Term) -> RpcEnvelope;
 pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope;
 pub fn encode_get_callback_module_call(pid: Pid) -> RpcEnvelope;
@@ -157,6 +158,10 @@ pub fn parse_which_children_reply(
     term: Term, call: &'static str,
 ) -> Result<Vec<ChildInfo>, SupervisorError>;
 
+pub fn parse_which_child_reply(
+    term: Term, call: &'static str,
+) -> Result<Option<ChildInfo>, SupervisorError>;
+
 pub fn parse_count_children_reply(
     term: Term, call: &'static str,
 ) -> Result<ChildCounts, SupervisorError>;
@@ -199,9 +204,12 @@ five variants for no benefit at v0.1.
 `child_id() :: term()` per supervisor.erl line 343. Encoders take `Term`
 directly. No helper -- the id is always caller-supplied.
 
-### `which_children` reply shape
+### Child query reply shapes
 
 OTP returns a list of `{Id, Child, Type, Modules}` 4-tuples.
+On OTP 28+, `which_child/2` wraps one identical tuple in `{ok, Tuple}`
+or returns `{error, not_found}`. Its decoder returns
+`Option<ChildInfo>`.
 
 - **Id**: preserved verbatim as the raw `Term`. The `undefined`
   atom appears for `simple_one_for_one` supervisors (where all
@@ -389,20 +397,6 @@ cannot fail.
 
 ### Deferred (with engineering reason)
 
-- **`supervisor:which_child/2` (OTP-28+ only).** Returns `{ok, {Id,
-  Child, Type, Modules}}` for a single child by pid or id.
-  `which_child/2` does not exist on OTP-26 or OTP-27 peers; our
-  supported peer range starts at OTP-26 (`docs/stewardship/
-  peer-otp-range.md`). *Engineering reason:* calling a BIF absent on
-  the peer raises a server-side error that OTP's `rpc:call/4` wraps
-  into `{badrpc, _}`; the codec already catches that via
-  `erly_rpc::is_badrpc` in `crates/erly-supervisor/src/decoding.rs`
-  and surfaces it as `SupervisorError::BadRpc { call, reason }`,
-  but the exact reason-payload shape is not pinned by a test against
-  an OTP-26 peer. Shipping the verb without the multi-OTP CI lane to
-  pin that shape is wrong (see the matching Open Q). Earns its place
-  when our peer-OTP floor moves to OTP-28 OR when the multi-OTP
-  fixture CI lane graduates to mandatory for this pair.
 - **Legacy 6-tuple ChildSpec encoding via `ChildSpec::legacy(...)`.** The
   v0.1 typed builder emits map-form only (canonical since OTP-18; the
   same form `get_childspec/2` returns; `supervisor.erl` lines 2136-2154).

@@ -44,6 +44,18 @@ fn single_worker_reply(pid: Pid) -> Term {
     proper_list(vec![entry])
 }
 
+fn single_worker_lookup_reply(pid: Pid) -> Term {
+    Term::Tuple(vec![
+        atom_term("ok"),
+        Term::Tuple(vec![
+            atom_term("my_worker"),
+            Term::Pid(pid),
+            atom_term("worker"),
+            proper_list(vec![atom_term("my_mod")]),
+        ]),
+    ])
+}
+
 /// Build a valid `count_children` reply.
 fn counts_reply(specs: u8, active: u8, supervisors: u8, workers: u8) -> Term {
     proper_list(vec![
@@ -84,6 +96,26 @@ fn which_children_single_worker_decodes_correctly() {
     assert_eq!(children[0].child_type, ChildType::Worker);
     assert_eq!(children[0].child, ChildState::Pid(pid));
     assert_eq!(children[0].id, atom_term("my_worker"));
+}
+
+#[test]
+fn which_child_found_and_not_found_decode() {
+    let pid = make_pid();
+    let mut live = build_live(vec![
+        single_worker_lookup_reply(pid.clone()),
+        Term::Tuple(vec![atom_term("error"), atom_term("not_found")]),
+    ]);
+    let found = live
+        .which_child(atom_term("sup"), atom_term("my_worker"))
+        .expect("which_child found")
+        .expect("child present");
+    assert_eq!(found.id, atom_term("my_worker"));
+    assert_eq!(found.child, ChildState::Pid(pid));
+    assert!(
+        live.which_child(atom_term("sup"), atom_term("missing"))
+            .expect("which_child missing")
+            .is_none()
+    );
 }
 
 /// `count_children` returns the correct counts.

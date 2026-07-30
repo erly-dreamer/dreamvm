@@ -16,11 +16,11 @@ connection-driving client.
 
 A tool builder calls `SupervisorClient::connect(...).await` and gets typed
 supervisor information back without hand-assembling RPC envelopes or
-per-reply term decoding. Eight methods cover all eight BIFs also present
-in `erly-supervisor-blocking`:
+per-reply term decoding. Its methods mirror the blocking sibling:
 
 Read-only:
 - `which_children(sup_ref)`: list all children with current process state.
+- `which_child(sup_ref, id)`: retrieve one child on OTP 28+.
 - `count_children(sup_ref)`: four-counter summary (`specs`, `active`,
   `supervisors`, `workers`).
 - `get_childspec(sup_ref, id)`: retrieve a single child spec by id, or
@@ -97,6 +97,7 @@ decodes the reply via the codec's decoder. Return types mirror the blocking
 sibling:
 
 - `which_children(&self, sup_ref: Term) -> Result<Vec<ChildInfo>, SupervisorClientError>`
+- `which_child(&self, sup_ref: Term, id: Term) -> Result<Option<ChildInfo>, SupervisorClientError>`
 - `count_children(&self, sup_ref: Term) -> Result<ChildCounts, SupervisorClientError>`
 - `get_childspec(&self, sup_ref: Term, id: Term) -> Result<Option<Term>, SupervisorClientError>`
 - `get_callback_module(&self, pid: Pid) -> Result<Atom, SupervisorClientError>`

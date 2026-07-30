@@ -13,7 +13,8 @@ use erly_supervisor::{
     ChildSpec, ChildSpecType, ChildStart, Modules, Restart, RpcEnvelope, Shutdown,
     encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
     encode_get_childspec_call, encode_restart_child_call, encode_start_child_call_typed,
-    encode_terminate_child_call, encode_which_children_call, sup_local, sup_pid,
+    encode_terminate_child_call, encode_which_child_call, encode_which_children_call, sup_local,
+    sup_pid,
 };
 use erly_symbols::{Atom, Pid};
 
@@ -59,6 +60,17 @@ fn which_children_passes_sup_ref_through() {
 fn which_children_label() {
     let env = encode_which_children_call(atom_term("s"));
     assert_eq!(env.label, "supervisor:which_children");
+}
+
+#[test]
+fn which_child_encodes_two_arguments() {
+    let sup_ref = atom_term("my_sup");
+    let id = Term::Integer(42);
+    let env = encode_which_child_call(sup_ref.clone(), id.clone());
+    assert_eq!(env.module.as_str(), "supervisor");
+    assert_eq!(env.function.as_str(), "which_child");
+    assert_eq!(env.label, "supervisor:which_child");
+    assert_eq!(extract_list_elements(&env.args), &[sup_ref, id]);
 }
 
 // ---------------------------------------------------------------------------

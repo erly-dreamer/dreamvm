@@ -3,6 +3,7 @@
 //! One entry point per public `SupervisorClient` method:
 //!
 //! - [`encode_which_children_call`] -- `supervisor:which_children(SupRef)`
+//! - [`encode_which_child_call`] -- `supervisor:which_child(SupRef, Id)`
 //! - [`encode_count_children_call`] -- `supervisor:count_children(SupRef)`
 //! - [`encode_get_childspec_call`] -- `supervisor:get_childspec(SupRef, Id)`
 //! - [`encode_get_callback_module_call`] -- `supervisor:get_callback_module(Pid)`
@@ -43,6 +44,21 @@ pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope {
         function: Atom::known("which_children"),
         args: list1(sup_ref),
         label: "supervisor:which_children",
+    }
+}
+
+/// Encode a `supervisor:which_child(SupRef, Id)` envelope.
+///
+/// Returns `{ok, {Id, Child, Type, Modules}}` when found or
+/// `{error, not_found}` when no child has the requested identifier.
+///
+/// This query is available on OTP 28 and later.
+pub fn encode_which_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("supervisor"),
+        function: Atom::known("which_child"),
+        args: list2(sup_ref, id),
+        label: "supervisor:which_child",
     }
 }
 

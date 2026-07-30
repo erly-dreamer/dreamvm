@@ -2,6 +2,7 @@
 //!
 //! Entry points:
 //! - [`parse_which_children_reply`]: decodes `which_children/1` list of 4-tuples.
+//! - [`parse_which_child_reply`]: decodes `which_child/2` ok/not-found reply.
 //! - [`parse_count_children_reply`]: decodes `count_children/1` proplist.
 //! - [`parse_get_childspec_reply`]: decodes `get_childspec/2` ok/error.
 //!
@@ -74,6 +75,44 @@ pub fn parse_which_children_reply(
         .into_iter()
         .map(|elem| decode_child_tuple(elem, call))
         .collect()
+}
+
+/// Parse the reply from `supervisor:which_child(SupRef, Id)`.
+///
+/// Maps `{ok, {Id, Child, Type, Modules}}` to `Some(ChildInfo)` and
+/// `{error, not_found}` to `None`. The child tuple uses the same typed
+/// representation as [`parse_which_children_reply`].
+///
+/// This query is available on OTP 28 and later.
+pub fn parse_which_child_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<Option<ChildInfo>, SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "ok") =>
+        {
+            decode_child_tuple(fields[1].clone(), call).map(Some)
+        }
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error")
+                && matches!(&fields[1], Term::Atom(atom) if atom.as_str() == "not_found") =>
+        {
+            Ok(None)
+        }
+        _ => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
 }
 
 /// Decode one `{Id, Child, Type, Modules}` tuple from `which_children`.

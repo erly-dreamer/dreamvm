@@ -29,7 +29,8 @@ layer 4); this crate owns the connection-driving wrapper:
   `(SupervisorClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
 - One typed method per BIF: the read-only queries `which_children`,
-  `count_children`, `get_childspec`, and `get_callback_module` (the last
+  `which_child`, `count_children`, `get_childspec`, and
+  `get_callback_module` (the last
   takes a `pid()`, not a `sup_ref`), plus the destructive verbs
   `restart_child`, `terminate_child`, `delete_child`, and `start_child`.
   Each encodes its arguments via the sans-io sibling's encoder, drives the
@@ -129,6 +130,7 @@ impl<A: Adapter> SupervisorClient<A> {
 
     // Read-only queries.
     pub fn which_children(&mut self, sup_ref: Term) -> Result<Vec<ChildInfo>, SupervisorClientError>;
+    pub fn which_child(&mut self, sup_ref: Term, id: Term) -> Result<Option<ChildInfo>, SupervisorClientError>;
     pub fn count_children(&mut self, sup_ref: Term) -> Result<ChildCounts, SupervisorClientError>;
     pub fn get_childspec(&mut self, sup_ref: Term, id: Term) -> Result<Option<Term>, SupervisorClientError>;
     pub fn get_callback_module(&mut self, pid: Pid) -> Result<Atom, SupervisorClientError>;

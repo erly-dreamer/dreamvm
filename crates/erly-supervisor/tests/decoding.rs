@@ -21,11 +21,13 @@ use erly_supervisor::{
     ChildCounts, ChildModules, ChildMutationReason, ChildState, ChildType, StartChildResult,
     SupervisorError, parse_count_children_reply, parse_delete_child_reply,
     parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
-    parse_start_child_reply, parse_terminate_child_reply, parse_which_children_reply,
+    parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
+    parse_which_children_reply,
 };
 use erly_symbols::Pid;
 
 const WHICH_CHILDREN: &str = "supervisor:which_children";
+const WHICH_CHILD: &str = "supervisor:which_child";
 const COUNT_CHILDREN: &str = "supervisor:count_children";
 const GET_CHILDSPEC: &str = "supervisor:get_childspec";
 const RESTART_CHILD: &str = "supervisor:restart_child";
@@ -75,6 +77,66 @@ fn which_children_empty_list() {
     let reply = Term::Nil;
     let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
     assert!(result.is_empty());
+}
+
+#[test]
+fn which_child_found_decodes_child_info() {
+    let pid = make_pid();
+    let reply = Term::Tuple(vec![
+        atom_term("ok"),
+        child_tuple(
+            atom_term("my_worker"),
+            Term::Pid(pid.clone()),
+            "worker",
+            proper_list(vec![atom_term("my_mod")]),
+        ),
+    ]);
+    let child = parse_which_child_reply(reply, WHICH_CHILD)
+        .expect("which_child")
+        .expect("found");
+    assert_eq!(child.id, atom_term("my_worker"));
+    assert_eq!(child.child, ChildState::Pid(pid));
+    assert_eq!(child.child_type, ChildType::Worker);
+    assert_eq!(child.modules, ChildModules::Static(vec![atom("my_mod")]));
+}
+
+#[test]
+fn which_child_not_found_returns_none() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("not_found")]);
+    assert_eq!(
+        parse_which_child_reply(reply, WHICH_CHILD).expect("which_child"),
+        None
+    );
+}
+
+#[test]
+fn which_child_malformed_child_is_decode_child() {
+    let reply = Term::Tuple(vec![
+        atom_term("ok"),
+        Term::Tuple(vec![atom_term("too_short")]),
+    ]);
+    assert!(matches!(
+        parse_which_child_reply(reply, WHICH_CHILD),
+        Err(SupervisorError::DecodeChild { .. })
+    ));
+}
+
+#[test]
+fn which_child_unexpected_error_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("noproc")]);
+    assert!(matches!(
+        parse_which_child_reply(reply, WHICH_CHILD),
+        Err(SupervisorError::UnexpectedReply { .. })
+    ));
+}
+
+#[test]
+fn which_child_badrpc_is_detected_before_shape_decode() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    assert!(matches!(
+        parse_which_child_reply(reply, WHICH_CHILD),
+        Err(SupervisorError::BadRpc { .. })
+    ));
 }
 
 #[test]

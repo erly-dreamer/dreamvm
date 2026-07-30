@@ -36,12 +36,12 @@
 %%                 terminate_child:ID  -- terminate_child(SupRef, list_to_atom(ID))
 %%                 delete_child:ID     -- delete_child(SupRef, list_to_atom(ID))
 %%               Empty string means no setup.
-%%   bif       : which_children | count_children | get_childspec |
+%%   bif       : which_children | which_child | count_children | get_childspec |
 %%               get_callback_module |
 %%               start_child | restart_child | terminate_child | delete_child
 %%   call_args : bif-specific:
 %%               which_children / count_children / get_callback_module: "-"
-%%               get_childspec: child_id atom string
+%%               which_child / get_childspec: child_id atom string
 %%               start_child (soo): "-" (probe passes [])
 %%               restart_child: child_id atom string
 %%               terminate_child: child_id atom string
@@ -240,6 +240,9 @@ apply_one_op(Peer, SupRef, Op) ->
 %% the raw rpc:call reply, including any exception wrapping.
 invoke_bif(PeerNode, SupRef, "which_children", _) ->
     rpc:call(PeerNode, supervisor, which_children, [SupRef]);
+invoke_bif(PeerNode, SupRef, "which_child", IdStr) ->
+    Id = list_to_atom(IdStr),
+    rpc:call(PeerNode, supervisor, which_child, [SupRef, Id]);
 invoke_bif(PeerNode, SupRef, "count_children", _) ->
     rpc:call(PeerNode, supervisor, count_children, [SupRef]);
 invoke_bif(PeerNode, SupRef, "get_childspec", IdStr) ->

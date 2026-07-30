@@ -10,10 +10,11 @@ use erly_supervisor::{
     ChildCounts, ChildInfo, ChildSpec, RestartChildOk, StartChildResult,
     encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
     encode_get_childspec_call, encode_restart_child_call, encode_start_child_call,
-    encode_start_child_call_typed, encode_terminate_child_call, encode_which_children_call,
-    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
-    parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,
-    parse_terminate_child_reply, parse_which_children_reply,
+    encode_start_child_call_typed, encode_terminate_child_call, encode_which_child_call,
+    encode_which_children_call, parse_count_children_reply, parse_delete_child_reply,
+    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
+    parse_start_child_reply, parse_terminate_child_reply, parse_which_child_reply,
+    parse_which_children_reply,
 };
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -124,6 +125,18 @@ impl<A: AsyncAdapter + Send + 'static> SupervisorClient<A> {
     ) -> Result<Vec<ChildInfo>, SupervisorClientError> {
         let reply = self.0.run_rpc(encode_which_children_call(sup_ref)).await?;
         parse_which_children_reply(reply, "supervisor:which_children").map_err(Into::into)
+    }
+
+    /// Query `supervisor:which_child(SupRef, Id)` on OTP 28 or later.
+    ///
+    /// Returns `None` when the child identifier is not present.
+    pub async fn which_child(
+        &self,
+        sup_ref: Term,
+        id: Term,
+    ) -> Result<Option<ChildInfo>, SupervisorClientError> {
+        let reply = self.0.run_rpc(encode_which_child_call(sup_ref, id)).await?;
+        parse_which_child_reply(reply, "supervisor:which_child").map_err(Into::into)
     }
 
     // ----- count_children -----

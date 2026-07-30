@@ -15,7 +15,7 @@
 #                   terminate_child:ID -- terminate_child(SupRef, ID)
 #                   delete_child:ID    -- delete_child(SupRef, ID)
 #                   Empty string means no setup.
-#   bif          -- which_children | count_children | get_childspec |
+#   bif          -- which_children | which_child | count_children | get_childspec |
 #                   get_callback_module |
 #                   start_child | restart_child | terminate_child | delete_child
 #   call_args    -- bif-specific arg (child id atom, or "-" when unused)
@@ -55,6 +55,26 @@ children    = "sup_child:supervisor"
 setup_ops   = ""
 bif         = "which_children"
 call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# which_child scenarios (OTP 28+)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "which_child found"
+strategy    = "one_for_one"
+children    = "lookup_child:worker"
+setup_ops   = ""
+bif         = "which_child"
+call_args   = "lookup_child"
+
+[[input]]
+description = "which_child not_found"
+strategy    = "one_for_one"
+children    = "lookup_child:worker"
+setup_ops   = ""
+bif         = "which_child"
+call_args   = "no_such_child"
 
 # ---------------------------------------------------------------------------
 # count_children scenarios
