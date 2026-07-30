@@ -345,15 +345,13 @@ pub(crate) fn dispatch_code_loading_bif(
                 });
 
             if let Some(module_arc) = module_arc {
-                if is_preloaded {
-                    // Reproduce OTP's stripped preloaded image: blank attributes
-                    // + compile, keep the real module / exports / md5.
-                    let mut stripped = (*module_arc).clone();
-                    stripped.metadata.attributes = None;
-                    stripped.metadata.compile = None;
-                    return Some(module_info_answer(&m_atom, &stripped, arity, args.get(1)));
-                }
-                return Some(module_info_answer(&m_atom, &module_arc, arity, args.get(1)));
+                return Some(module_info_answer(
+                    &m_atom,
+                    &module_arc,
+                    is_preloaded,
+                    arity,
+                    args.get(1),
+                ));
             }
 
             Some(Err(Exception::badarg_no_interner()))

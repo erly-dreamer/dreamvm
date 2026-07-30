@@ -42,6 +42,7 @@ use dreamvm_term::{ReprView, Term};
 pub(crate) fn module_info_answer(
     module_atom: &erly_symbols::Atom,
     module: &DreamModule,
+    stripped: bool,
     arity: u32,
     key_arg: Option<&Term>,
 ) -> Result<Term, Exception> {
@@ -84,6 +85,7 @@ pub(crate) fn module_info_answer(
             "module" => Some(Term::atom(module_atom.clone())),
             "exports" => Some(exports_list()),
             "functions" => Some(functions_list()),
+            "attributes" if stripped => Some(Term::nil()),
             "attributes" => Some(
                 module
                     .metadata
@@ -92,6 +94,7 @@ pub(crate) fn module_info_answer(
                     .map(|term| term.as_term().clone())
                     .unwrap_or_else(Term::nil),
             ),
+            "compile" if stripped => Some(Term::nil()),
             "compile" => Some(
                 module
                     .metadata

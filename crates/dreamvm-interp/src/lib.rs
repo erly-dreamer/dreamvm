@@ -37292,9 +37292,14 @@ mod tests {
         let atom_table = make_atom_table();
         let (module, module_atom) = make_module_for_info(&atom_table);
 
-        let result =
-            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 1, None)
-                .unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(
+            &module_atom,
+            &module,
+            false,
+            1,
+            None,
+        )
+        .unwrap();
         // /1 returns a proper list; flatten and check each pair's key.
         let mut keys: Vec<String> = Vec::new();
         let mut cur = &result;
@@ -37326,9 +37331,14 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"exports").unwrap());
-        let result =
-            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
-                .unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(
+            &module_atom,
+            &module,
+            false,
+            2,
+            Some(&key),
+        )
+        .unwrap();
         // Expect a single {public_fun, 0} pair.
         let ReprView::Cons(cell_h, cell_t) = result.view() else {
             panic!("exports must be a non-empty list, got {result:?}");
@@ -37352,9 +37362,14 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"functions").unwrap());
-        let result =
-            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
-                .unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(
+            &module_atom,
+            &module,
+            false,
+            2,
+            Some(&key),
+        )
+        .unwrap();
         // Both public_fun and private_fun must appear.
         let mut names: Vec<String> = Vec::new();
         let mut cur = &result;
@@ -37375,9 +37390,14 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"md5").unwrap());
-        let result =
-            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
-                .unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(
+            &module_atom,
+            &module,
+            false,
+            2,
+            Some(&key),
+        )
+        .unwrap();
         assert_eq!(result, Term::binary(vec![0xAB; 16]));
     }
 
@@ -37387,11 +37407,35 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"attributes").unwrap());
-        let result =
-            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
-                .unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(
+            &module_atom,
+            &module,
+            false,
+            2,
+            Some(&key),
+        )
+        .unwrap();
         // The lowered attributes term: [{vsn, [1]}].
         assert!(matches!(result.view(), ReprView::Cons(_, _)));
+    }
+
+    #[test]
+    fn module_info_stripped_image_hides_attributes_without_cloning_module() {
+        let atom_table = make_atom_table();
+        let (module, module_atom) = make_module_for_info(&atom_table);
+        let key = Term::atom(erly_symbols::Atom::from_utf8(b"attributes").unwrap());
+
+        let result = dispatch::runtime_module_info::module_info_answer(
+            &module_atom,
+            &module,
+            true,
+            2,
+            Some(&key),
+        )
+        .unwrap();
+
+        assert!(matches!(result.view(), ReprView::Nil));
+        assert!(module.metadata.attributes.is_some());
     }
 
     #[test]
@@ -37400,9 +37444,14 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"made_up_key").unwrap());
-        let err =
-            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
-                .unwrap_err();
+        let err = dispatch::runtime_module_info::module_info_answer(
+            &module_atom,
+            &module,
+            false,
+            2,
+            Some(&key),
+        )
+        .unwrap_err();
         assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
@@ -37412,9 +37461,14 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::from(42i64);
-        let err =
-            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
-                .unwrap_err();
+        let err = dispatch::runtime_module_info::module_info_answer(
+            &module_atom,
+            &module,
+            false,
+            2,
+            Some(&key),
+        )
+        .unwrap_err();
         assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
