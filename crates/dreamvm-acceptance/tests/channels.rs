@@ -73,12 +73,6 @@ fn channel_join_and_ping_roundtrip() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        // Settle: give the Phoenix supervision tree time to finish starting.
-        // The no-dist daemon boots faster than the dist-enabled variant
-        // (no net_kernel / EPMD registration), but Phoenix.PubSub + the
-        // endpoint supervisor still need a beat.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // Connect to `/socket/websocket?vsn=2.0.0`.
         // Phoenix V2 protocol: messages are JSON arrays
         // `[join_ref, ref, topic, event, payload]`.

@@ -149,8 +149,6 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let resp = harness::tls_client::https_get(port, "/tokenboard", &ca_pem, &cert, &key)
             .await
             .unwrap_or_else(|e| panic!("gen_call: dead-render GET /tokenboard failed: {e}"));
@@ -297,8 +295,6 @@ fn a_timed_out_await_inside_a_gen_server_process_must_resolve_timeout_not_badarg
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let resp = harness::tls_client::https_get(port, "/tokenboard", &ca_pem, &cert, &key)
             .await
             .unwrap_or_else(|e| panic!("gen_call: dead-render GET /tokenboard failed: {e}"));

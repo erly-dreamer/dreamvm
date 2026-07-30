@@ -807,6 +807,20 @@ impl ClusterLab {
         }
     }
 
+    /// Poll until both nodes report the other in their live connection set.
+    pub fn await_peer_mesh(&self, first: &str, second: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.peer_connected(first, second) && self.peer_connected(second, first) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// `app-status` of `app` on `node` via the fixed `cluster app-status` verb:
     /// `running` / `loaded` / `absent`, or `None` on a failed dial.
     pub fn app_status(&self, app: &str, node: &str) -> Option<String> {

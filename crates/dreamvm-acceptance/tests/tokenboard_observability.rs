@@ -129,9 +129,6 @@ fn the_observability_panel_reports_live_native_state() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        // The Phoenix supervision tree needs a beat after the daemon boots.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // The initial render calls `native_info/0,1`,
         // `resource_info/0`, `build_info/0` and `blocking_pool_info/0` all ran
         // inside a LiveView process. A raise in any of them produces a 500.

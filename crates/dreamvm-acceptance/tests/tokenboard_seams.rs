@@ -131,9 +131,6 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        // The Phoenix supervision tree needs a beat after the daemon boots.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // ------------------------------------------------------------------
         // Dead render: GET /tokenboard and scrape the LiveView tokens.
         //

@@ -121,11 +121,6 @@ fn serving_saturation_steal_on_no_stall_and_migrates() {
     };
 
     rt.block_on(async {
-        // Settle: let the Phoenix supervision tree (endpoint + PubSub + the
-        // ThousandIsland acceptors) finish starting before the burst. Matches the
-        // dist-less-daemon settle used by `channels.rs`.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // --- Round 1 ---
         let r1 = run_saturation(mk_cfg(), PIPELINE).await;
         assert_eq!(

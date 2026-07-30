@@ -194,8 +194,6 @@ fn liveview_phx_leave_acknowledged() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let conn = Conn {
             port,
             ca_pem: &ca_pem,
@@ -266,8 +264,6 @@ fn liveview_push_event_in_reply_diff_e_key() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let conn = Conn {
             port,
             ca_pem: &ca_pem,
@@ -356,8 +352,6 @@ fn liveview_push_event_server_push_diff_frame() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let conn = Conn {
             port,
             ca_pem: &ca_pem,
@@ -442,8 +436,6 @@ fn liveview_push_event_and_diff_in_single_reply() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let conn = Conn {
             port,
             ca_pem: &ca_pem,
@@ -533,8 +525,6 @@ fn liveview_phx_error_on_crash() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let conn = Conn {
             port,
             ca_pem: &ca_pem,
@@ -611,8 +601,6 @@ fn liveview_heartbeat_acknowledged() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // Open the LV socket and send heartbeat WITHOUT joining an LV topic first.
         // OTP accepts heartbeats at any time after the WS upgrade.
         let mut ws = ws_connect(port, "/live/websocket", "vsn=2.0.0", &ca_pem, &cert, &key)
@@ -679,8 +667,6 @@ fn channel_phx_leave_acknowledged() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let mut ws = ws_connect(port, "/socket/websocket", "vsn=2.0.0", &ca_pem, &cert, &key)
             .await
             .unwrap_or_else(|e| panic!("WS upgrade to /socket/websocket failed: {e}"));
@@ -764,8 +750,6 @@ fn liveview_rendered_diff_structure() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let conn = Conn {
             port,
             ca_pem: &ca_pem,
@@ -861,8 +845,6 @@ fn liveview_presence_diff_triggers_rerender() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // First connection: join and settle.
         let conn = Conn {
             port,

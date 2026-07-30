@@ -93,9 +93,6 @@ fn rust_counter_liveview_mounts_diffs_and_server_pushes() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        // The Phoenix supervision tree needs a beat after the daemon boots.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // ------------------------------------------------------------------
         // Step 0: dead render. A 200 with the Rust template's markup proves
         // the adapter module loaded from the BIF at application start

@@ -157,9 +157,6 @@ fn a_rust_armed_send_after_and_an_erly_core_receive_timeout_both_fire_on_one_whe
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        // The Phoenix supervision tree needs a beat after the daemon boots.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let resp = harness::tls_client::https_get(port, "/tokenboard", &ca_pem, &cert, &key)
             .await
             .unwrap_or_else(|e| panic!("timers: dead-render GET /tokenboard failed: {e}"));

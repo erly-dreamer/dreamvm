@@ -167,9 +167,6 @@ fn rust_gen_server_supervised_from_elixir_answers_plain_gen_server_calls_and_res
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        // The Phoenix supervision tree needs a beat after the daemon boots.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // ------------------------------------------------------------------
         // Dead render. Reaching 200 already proves a great deal: TokenboardLive's
         // `mount/3` issues `GenServer.call(:pool_manager, :stats)`, so a 200 means

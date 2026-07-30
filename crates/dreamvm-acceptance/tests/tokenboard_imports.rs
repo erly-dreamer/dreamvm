@@ -145,8 +145,6 @@ fn a_native_hot_path_calls_live_elixir_policy_and_rejects_inline_suspension() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let resp = harness::tls_client::https_get(port, "/tokenboard", &ca_pem, &cert, &key)
             .await
             .unwrap_or_else(|e| panic!("imports: dead-render GET /tokenboard failed: {e}"));

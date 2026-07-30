@@ -165,9 +165,6 @@ fn rust_fiber_supervised_from_elixir_answers_gen_server_calls_and_keeps_being_re
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        // The Phoenix supervision tree needs a beat after the daemon boots.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // ------------------------------------------------------------------
         // During the disconnected render, a 200 means `mount/3`'s
         // `GenServer.call(:doc_watcher, :stats)` was ANSWERED, which means the

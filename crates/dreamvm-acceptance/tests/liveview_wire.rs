@@ -119,10 +119,6 @@ fn liveview_socket_join_render_and_event_diff() {
         .expect("no-dist daemon allocates an endpoint port");
 
     rt.block_on(async {
-        // Settle: the Phoenix supervision tree (endpoint, PubSub, Presence)
-        // needs a beat after the no-dist daemon boots.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         // ------------------------------------------------------------------
         // Step 0: dead render -- GET / and scrape the LiveView tokens.
         // ------------------------------------------------------------------

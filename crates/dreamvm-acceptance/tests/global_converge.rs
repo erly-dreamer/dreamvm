@@ -77,8 +77,7 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
         return;
     };
 
-    // Let both daemons boot the kernel app + form the cluster.
-    std::thread::sleep(Duration::from_secs(6));
+    let _ = lab.await_peer_mesh(n1, n2, Duration::from_secs(6));
 
     if !lab.is_alive(n1) || !lab.is_alive(n2) {
         // A daemon died during plain boot (no churn yet). On a sandboxed box
@@ -260,7 +259,7 @@ fn global_cluster_survives_concurrent_dist_churn() {
         return;
     };
 
-    std::thread::sleep(Duration::from_secs(6));
+    let _ = lab.await_peer_mesh(n1, n2, Duration::from_secs(6));
 
     if !lab.is_alive(n1) || !lab.is_alive(n2) {
         eprintln!(
@@ -449,8 +448,7 @@ fn global_locker_round_trip_completes_under_tight_rpc_budget() {
         return;
     };
 
-    // Let both daemons boot the kernel app + form the cluster.
-    std::thread::sleep(Duration::from_secs(6));
+    let _ = lab.await_peer_mesh(n1, n2, Duration::from_secs(6));
 
     // One register/sync/whereis round with a 2s per-RPC budget. The lock
     // round-trip must complete promptly; a per-hop idle stall would diverge.

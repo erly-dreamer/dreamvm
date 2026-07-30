@@ -672,6 +672,20 @@ impl SingleDaemon {
     }
 }
 
+fn require_endpoint(single: SingleDaemon) -> Option<SingleDaemon> {
+    let port = single
+        .daemon
+        .endpoint_port
+        .expect("serving daemon has an endpoint port");
+    if tcp_connectable(port, Duration::from_secs(60)) {
+        return Some(single);
+    }
+    unavailable(format!(
+        "DREAM daemon never bound its reserved HTTPS endpoint port {port}"
+    ));
+    None
+}
+
 /// Spawn a single dist-less daemon serving the Phoenix acceptance app.
 ///
 /// Returns `None` when the prerequisite ebins are not built
@@ -765,7 +779,7 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
         .spawn();
     let child = require(child.ok(), "could not start the single DREAM daemon")?;
 
-    Some(SingleDaemon {
+    require_endpoint(SingleDaemon {
         daemon: DaemonGuard {
             node: SINGLE_NODE_NAME.to_string(),
             dist_port: 0,
@@ -947,7 +961,7 @@ fn start_no_dist_acceptance_daemon(
         .spawn();
     let child = require(child.ok(), "could not start the dist-less DREAM daemon")?;
 
-    Some(SingleDaemon {
+    require_endpoint(SingleDaemon {
         daemon: DaemonGuard {
             node: NO_DIST_LABEL.to_string(),
             dist_port: 0,
@@ -1085,21 +1099,19 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         .spawn();
     let child = require(child.ok(), "could not start the captured DREAM daemon")?;
 
-    Some(CapturedDaemon {
-        single: SingleDaemon {
-            daemon: DaemonGuard {
-                node: NO_DIST_LABEL.to_string(),
-                dist_port: 0,
-                endpoint_port: Some(https_port),
-                child: Some(child),
-                launch: None,
-            },
-            pki,
-            _dir: dir,
-            _epmd: None,
+    let single = require_endpoint(SingleDaemon {
+        daemon: DaemonGuard {
+            node: NO_DIST_LABEL.to_string(),
+            dist_port: 0,
+            endpoint_port: Some(https_port),
+            child: Some(child),
+            launch: None,
         },
-        log_path,
-    })
+        pki,
+        _dir: dir,
+        _epmd: None,
+    })?;
+    Some(CapturedDaemon { single, log_path })
 }
 
 /// Write a dist-less single-node `dream.toml`: no `node = "..."` line,

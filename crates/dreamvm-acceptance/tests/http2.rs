@@ -39,7 +39,6 @@
 #![cfg(acceptance)]
 
 use std::process::Command;
-use std::time::Duration;
 
 mod harness;
 
@@ -80,9 +79,6 @@ fn http2_alpn_negotiate_and_get() {
     // h2. This is the direct proof of DREAM's server-side ALPN.
     // ------------------------------------------------------------------
     rt.block_on(async {
-        // Settle: let the Phoenix supervision tree finish starting.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-
         let alpn = harness::tls_client::negotiated_alpn(
             port,
             &[b"h2", b"http/1.1"],
