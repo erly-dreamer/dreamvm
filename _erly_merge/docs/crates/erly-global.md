@@ -205,7 +205,7 @@ variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
 reply carries a `{badrpc, Reason}` envelope. OTP's `rpc:call/4`
 wraps remote crashes and nodedown failures in this shape at
 `rpc.erl::rpcify_exception/1` lines 540-563. The `reason` field
-preserves the full reason term so callers can distinguish
+preserves the owned reason term verbatim so callers can distinguish
 `nodedown` from `{'EXIT', system_limit}` and other crash shapes.
 
 `SyncFailed` preserves the `Reason` from `{error, Reason}` returned

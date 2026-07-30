@@ -520,6 +520,26 @@ fn registered_names_badrpc_exit_preserves_reason() {
 }
 
 #[test]
+fn registered_names_badrpc_moves_reason_from_owned_reply() {
+    let payload = vec![1, 2, 3, 4];
+    let payload_ptr = payload.as_ptr();
+    let reason = Term::Tuple(vec![atom_term("EXIT"), Term::Binary(payload)]);
+
+    let err = parse_registered_names_reply(badrpc(reason), REGISTERED_NAMES).unwrap_err();
+    let GlobalError::BadRpc { reason, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    let Term::Tuple(fields) = reason.as_ref() else {
+        panic!("expected EXIT tuple");
+    };
+    let Term::Binary(payload) = &fields[1] else {
+        panic!("expected binary reason payload");
+    };
+
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
+#[test]
 fn whereis_name_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
     let err = parse_whereis_name_reply(reply, WHEREIS_NAME).unwrap_err();

@@ -18,17 +18,17 @@
 //! error.
 
 use erly_etf::Term;
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 use erly_symbols::{NodeName, Pid};
 
 use crate::error::GlobalError;
 
 /// Parse `global:sync/0,1`.
 pub fn parse_sync_reply(mut term: Term, call: &'static str) -> Result<(), GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut term {
@@ -55,10 +55,10 @@ pub fn parse_disconnect_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Vec<NodeName>, GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     let elements = match &mut term {
@@ -98,11 +98,11 @@ pub fn parse_disconnect_reply(
 /// OTP marks this call undocumented and returns its private `#state{}`
 /// record. The codec only strips `{badrpc, Reason}` and otherwise preserves
 /// the term so OTP can evolve that record without a false stable Rust type.
-pub fn parse_info_reply(term: Term, call: &'static str) -> Result<Term, GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_info_reply(mut term: Term, call: &'static str) -> Result<Term, GlobalError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     Ok(term)
@@ -127,10 +127,10 @@ pub fn parse_registered_names_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Vec<Term>, GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut term {
@@ -159,13 +159,13 @@ pub fn parse_registered_names_reply(
 /// Reference: `lib/kernel/src/global.erl::whereis_name/1` spec,
 /// lines 380-383.
 pub fn parse_whereis_name_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Option<Pid>, GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -194,11 +194,11 @@ pub fn parse_whereis_name_reply(
 ///
 /// Reference: `lib/kernel/src/global.erl::register_name/2` spec,
 /// lines 399-402.
-pub fn parse_register_name_reply(term: Term, call: &'static str) -> Result<bool, GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_register_name_reply(mut term: Term, call: &'static str) -> Result<bool, GlobalError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {
@@ -222,11 +222,11 @@ pub fn parse_register_name_reply(term: Term, call: &'static str) -> Result<bool,
 ///
 /// Reference: `lib/kernel/src/global.erl::unregister_name/1` spec,
 /// lines 485-486.
-pub fn parse_unregister_name_reply(term: Term, call: &'static str) -> Result<(), GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_unregister_name_reply(mut term: Term, call: &'static str) -> Result<(), GlobalError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {
@@ -250,11 +250,11 @@ pub fn parse_unregister_name_reply(term: Term, call: &'static str) -> Result<(),
 ///
 /// Reference: `lib/kernel/src/global.erl::re_register_name/2` spec,
 /// lines 503-506.
-pub fn parse_re_register_name_reply(term: Term, call: &'static str) -> Result<(), GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_re_register_name_reply(mut term: Term, call: &'static str) -> Result<(), GlobalError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {
@@ -280,11 +280,11 @@ pub fn parse_re_register_name_reply(term: Term, call: &'static str) -> Result<()
 /// Reference: `lib/kernel/src/global.erl::set_lock/1` spec, lines 580-582;
 /// `set_lock/2` spec, lines 588-591; `set_lock/3` spec and implementation,
 /// lines 626-648.
-pub fn parse_set_lock_reply(term: Term, call: &'static str) -> Result<bool, GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_set_lock_reply(mut term: Term, call: &'static str) -> Result<bool, GlobalError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {
@@ -308,11 +308,11 @@ pub fn parse_set_lock_reply(term: Term, call: &'static str) -> Result<bool, Glob
 ///
 /// Reference: `lib/kernel/src/global.erl::del_lock/1` spec, lines 652-653;
 /// `del_lock/2` spec, lines 658-660.
-pub fn parse_del_lock_reply(term: Term, call: &'static str) -> Result<(), GlobalError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_del_lock_reply(mut term: Term, call: &'static str) -> Result<(), GlobalError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(GlobalError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match term {

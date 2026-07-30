@@ -106,6 +106,7 @@
 //! peer's RPC layer returned a `{badrpc, Reason}` envelope),
 //! `SyncFailed` (`global:sync/0,1` returned `{error, Reason}`), and
 //! `UnexpectedReply` (the reply did not match the expected shape).
+//! `BadRpc` retains the peer's reason term verbatim.
 //!
 //! **Types**: [`LockId`] models the `{ResourceId, LockRequesterId}`
 //! 2-tuple used by `set_lock` / `del_lock`; [`LockRetries`] models the
