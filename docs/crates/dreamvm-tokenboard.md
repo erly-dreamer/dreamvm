@@ -50,6 +50,8 @@ before invoking policy when either bound is exceeded.
 ## Validation
 
 Unit tests cover the native rule and service behavior. The Tokenboard
-acceptance tests provide the load-bearing evidence by assembling the crate into
-an application executable and driving it through HTTPS, LiveView, OTP calls,
-supervision, and distribution.
+tokenizer tests also require each returned token to own only its exact final
+byte capacity, preventing per-token geometric buffer growth. Acceptance tests
+provide the load-bearing evidence by assembling the crate into an application
+executable and driving it through HTTPS, LiveView, OTP calls, supervision, and
+distribution.

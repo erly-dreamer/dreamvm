@@ -146,7 +146,7 @@ static CANCELLED_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// value goes nowhere.
 fn split_tokens(doc: &[u8], token: &CancelToken) -> Option<Vec<Vec<u8>>> {
     let mut tokens = Vec::new();
-    let mut current = Vec::new();
+    let mut token_start = None;
     let mut since_check = 0usize;
 
     for (index, &byte) in doc.iter().enumerate() {
@@ -160,19 +160,21 @@ fn split_tokens(doc: &[u8], token: &CancelToken) -> Option<Vec<Vec<u8>>> {
         }
 
         if byte.is_ascii_whitespace() {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
+            if let Some(start) = token_start.take() {
+                tokens.push(doc[start..index].to_vec());
+            }
+        } else if let Some(start) = token_start {
+            if camel_case_boundary(doc, index) {
+                tokens.push(doc[start..index].to_vec());
+                token_start = Some(index);
             }
         } else {
-            if !current.is_empty() && camel_case_boundary(doc, index) {
-                tokens.push(std::mem::take(&mut current));
-            }
-            current.push(byte);
+            token_start = Some(index);
         }
     }
 
-    if !current.is_empty() {
-        tokens.push(current);
+    if let Some(start) = token_start {
+        tokens.push(doc[start..].to_vec());
     }
     Some(tokens)
 }
@@ -379,6 +381,17 @@ mod tests {
         let token = CancelToken::never();
         let tokens = split_tokens(b"  a   b  ", &token).expect("not cancelled");
         assert_eq!(tokens, vec![b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
+    fn token_buffers_are_allocated_at_their_exact_final_size() {
+        let token = CancelToken::never();
+        let tokens =
+            split_tokens(b"a medium considerably-longer token", &token).expect("not cancelled");
+        assert!(
+            tokens.iter().all(|word| word.capacity() == word.len()),
+            "token buffers must not retain geometric growth capacity"
+        );
     }
 
     #[test]
