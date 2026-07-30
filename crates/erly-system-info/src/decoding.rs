@@ -1193,15 +1193,15 @@ pub fn parse_nodes_with_info_reply(
         _ => unreachable!(),
     };
     let mut result = Vec::with_capacity(elements.len());
-    for e in &elements {
-        let tup = match e {
-            Term::Tuple(t) if t.len() == 2 => t,
-            other => {
-                return Err(SystemInfoError::UnexpectedReply {
-                    call,
-                    term: Box::new(other.clone()),
-                });
-            }
+    for e in elements {
+        if !matches!(&e, Term::Tuple(t) if t.len() == 2) {
+            return Err(SystemInfoError::UnexpectedReply {
+                call,
+                term: Box::new(e),
+            });
+        }
+        let Term::Tuple(tup) = &e else {
+            unreachable!("validated nodes-with-info tuple");
         };
         let node_atom = match &tup[0] {
             Term::Atom(a) => a.as_str(),

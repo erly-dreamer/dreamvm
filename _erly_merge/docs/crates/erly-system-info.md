@@ -219,6 +219,8 @@ pub enum ErrorKey {
 }
 ```
 
+`UnexpectedReply` retains the malformed owned reply term verbatim.
+
 The blocking wrapping (`erly-system-info-blocking::SystemInfoClientError`)
 re-surfaces these five variants and adds the five blocking-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`). The former

@@ -1224,6 +1224,29 @@ fn nodes_with_info_both_keys_populated() {
     );
 }
 
+#[test]
+fn nodes_with_info_moves_malformed_entry_into_error() {
+    let payload = vec![1, 2, 3, 4];
+    let payload_ptr = payload.as_ptr();
+    let reply = proper_list(vec![Term::Binary(payload)]);
+
+    let err = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions::default(),
+        NODES,
+    )
+    .expect_err("non-tuple entry");
+    let SystemInfoError::UnexpectedReply { term, .. } = err else {
+        panic!("expected UnexpectedReply");
+    };
+    let Term::Binary(payload) = term.as_ref() else {
+        panic!("expected binary malformed entry");
+    };
+
+    assert_eq!(payload.as_ptr(), payload_ptr);
+}
+
 // ---------------------------------------------------------------------------
 // system_flag: previous value decoding
 // ---------------------------------------------------------------------------
