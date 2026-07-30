@@ -51,7 +51,7 @@ static LINKED_STATIC_ARTIFACTS: OnceLock<LinkedStaticArtifacts> = OnceLock::new(
 pub fn install_linked_static_artifacts(
     registrations: LinkedStaticArtifacts,
 ) -> Result<(), StaticCatalogInstallError> {
-    StaticArtifactCatalog::reconcile(registrations, &BifTable::new())?;
+    StaticArtifactCatalog::reconcile(registrations)?;
     if let Some(installed) = LINKED_STATIC_ARTIFACTS.get() {
         if std::ptr::eq(*installed, registrations) {
             return Ok(());
@@ -148,9 +148,6 @@ pub enum StaticCatalogInstallError {
         /// Duplicate raw BEAM digest.
         beam: dreamvm_loader::RawBeamSha256,
     },
-    /// The live dense BIF table is structurally invalid.
-    #[error(transparent)]
-    BifInventory(#[from] StaticBifInventoryError),
     /// A different generated inventory was already installed.
     #[error("a different linked static artifact inventory is already installed")]
     AlreadyInstalled,
@@ -161,7 +158,6 @@ struct ReconciledArtifact {
     registration: &'static StaticArtifactRegistration,
     #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
     manifest: dreamvm_native_code::ArtifactManifest,
-    bif_abi: Result<(), StaticEntryFallback>,
 }
 
 /// Validated retained artifacts indexed by exact raw BEAM identity.
@@ -172,9 +168,7 @@ pub(crate) struct StaticArtifactCatalog {
 impl StaticArtifactCatalog {
     pub(crate) fn reconcile(
         registrations: LinkedStaticArtifacts,
-        bif_table: &BifTable,
     ) -> Result<Self, StaticCatalogInstallError> {
-        let live_bif = static_bif_abi_fingerprint(bif_table)?;
         let mut artifacts = HashMap::with_capacity(registrations.len());
         for registration in registrations {
             let validated = registration.validate().map_err(|source| {
@@ -184,19 +178,9 @@ impl StaticArtifactCatalog {
                 }
             })?;
             let beam = validated.manifest().key().beam();
-            let expected_bif = validated.manifest().key().dimensions().runtime.bif_abi;
-            let bif_abi = if expected_bif == live_bif {
-                Ok(())
-            } else {
-                Err(StaticEntryFallback::BifInventory {
-                    expected: expected_bif,
-                    actual: live_bif,
-                })
-            };
             let artifact = ReconciledArtifact {
                 registration,
                 manifest: validated.manifest().clone(),
-                bif_abi,
             };
             if artifacts.insert(beam, artifact).is_some() {
                 return Err(StaticCatalogInstallError::DuplicateBeam { beam });
@@ -211,6 +195,7 @@ impl StaticArtifactCatalog {
         module: &DreamModule,
         function: &AtomIndex,
         arity: u32,
+        bif_table: &BifTable,
         epoch: Arc<dreamvm_interp::CodeLoadEpoch>,
     ) -> StaticEntryAdmission {
         let beam = match module.metadata.source_identity {
@@ -220,8 +205,20 @@ impl StaticArtifactCatalog {
         let Some(artifact) = self.artifacts.get(&beam) else {
             return StaticEntryAdmission::Absent;
         };
-        if let Err(reason) = artifact.bif_abi {
-            return StaticEntryAdmission::NonNative(reason);
+        let live_bif = match static_bif_abi_fingerprint(bif_table) {
+            Ok(fingerprint) => fingerprint,
+            Err(StaticBifInventoryError::MissingDenseEntry { index }) => {
+                return StaticEntryAdmission::NonNative(StaticEntryFallback::InvalidBifInventory {
+                    missing_index: index,
+                });
+            }
+        };
+        let expected_bif = artifact.manifest.key().dimensions().runtime.bif_abi;
+        if expected_bif != live_bif {
+            return StaticEntryAdmission::NonNative(StaticEntryFallback::BifInventory {
+                expected: expected_bif,
+                actual: live_bif,
+            });
         }
         let Some(function) = module
             .functions
@@ -288,6 +285,11 @@ impl StaticArtifactCatalog {
 /// Typed reason an exact retained artifact stays on bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticEntryFallback {
+    /// The running process's nominally dense BIF inventory has a hole.
+    InvalidBifInventory {
+        /// First missing dense BIF index.
+        missing_index: usize,
+    },
     /// The linked executable's BIF inventory differs from lowering time.
     BifInventory {
         /// Fingerprint carried by the artifact key.
@@ -550,32 +552,17 @@ mod tests {
     }
 
     #[test]
-    fn catalog_reconciles_exact_bif_inventory_and_keeps_mismatch_typed() {
+    fn catalog_installation_validates_structure_without_an_ambient_bif_table() {
         let live = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
         let (_, exact, _, _) = artifact(live);
-        let exact_catalog =
-            StaticArtifactCatalog::reconcile(Box::leak(Box::new([exact])), &BifTable::new())
-                .expect("exact catalog validates");
-        assert!(
-            exact_catalog
-                .artifacts
-                .values()
-                .all(|artifact| artifact.bif_abi.is_ok())
-        );
+        let exact_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([exact])))
+            .expect("exact catalog validates");
+        assert_eq!(exact_catalog.artifacts.len(), 1);
 
         let (_, stale, _, _) = artifact(Fingerprint::new([0x7f; 32]));
-        let stale_catalog =
-            StaticArtifactCatalog::reconcile(Box::leak(Box::new([stale])), &BifTable::new())
-                .expect("BIF mismatch is a non-native artifact, not structural corruption");
-        assert!(matches!(
-            stale_catalog
-                .artifacts
-                .values()
-                .next()
-                .expect("one artifact")
-                .bif_abi,
-            Err(StaticEntryFallback::BifInventory { .. })
-        ));
+        let stale_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([stale])))
+            .expect("BIF reconciliation is deferred to the process table");
+        assert_eq!(stale_catalog.artifacts.len(), 1);
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -583,12 +570,12 @@ mod tests {
     fn exact_entry_binds_and_dispatch_reset_retires_publication() {
         let bif = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
         let (module, registration, function, arity) = artifact(bif);
-        let catalog =
-            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &BifTable::new())
-                .expect("catalog validates");
+        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("catalog validates");
+        let bif_table = BifTable::new();
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
         let StaticEntryAdmission::Bound(entry) =
-            catalog.bind_entry(&module, &function, arity, Arc::clone(&epoch))
+            catalog.bind_entry(&module, &function, arity, &bif_table, Arc::clone(&epoch))
         else {
             panic!("exact ordinary entry must bind")
         };
@@ -608,14 +595,15 @@ mod tests {
     #[test]
     fn bif_mismatch_and_unrepresented_generation_stay_non_native() {
         let (module, registration, function, arity) = artifact(Fingerprint::new([0x55; 32]));
-        let catalog =
-            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &BifTable::new())
-                .expect("catalog validates");
+        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("catalog validates");
+        let bif_table = BifTable::new();
         assert!(matches!(
             catalog.bind_entry(
                 &module,
                 &function,
                 arity,
+                &bif_table,
                 Arc::new(dreamvm_interp::CodeLoadEpoch::default()),
             ),
             StaticEntryAdmission::NonNative(StaticEntryFallback::BifInventory { .. })
@@ -632,6 +620,7 @@ mod tests {
                 &other,
                 &other.functions[0].name,
                 other.functions[0].arity,
+                &bif_table,
                 Arc::new(dreamvm_interp::CodeLoadEpoch::default()),
             ),
             StaticEntryAdmission::Absent

@@ -696,6 +696,9 @@ Tests are grouped by the boundary they protect:
 - CLI integration tests cover help, output streams, exit status, compatibility
   entry behavior, generated native projects, builds, and real `.beam`
   execution;
+- generated-project AOT tests release-link the committed
+  `trace_events` fixture and prove its retained current-generation entry
+  completes natively with the pinned C BEAM result;
 - differential tests compare language tools and runtime behavior with the
   pinned OTP and Elixir versions;
 - daemon and acceptance tests exercise PTYs, signals, EPMD, distribution,

@@ -484,8 +484,12 @@ through the existing per-MFA dispatch slot, whose epoch reset retires it on
 reload. A BIF mismatch, rejected entry, unsupported role, local-context graph,
 staged candidate, old generation, or absent artifact does not run retained
 text. Exact-artifact incompatibilities are typed bytecode fallback; an absent
-artifact leaves the ordinary JIT policy unchanged. Recursive and fused
-binding, complete local-context graphs, and certification remain open.
+artifact leaves the ordinary JIT policy unchanged. A generated release probe
+now executes the committed `trace_events` fixture through a retained
+current-generation entry and compares its result with the pinned C BEAM
+installation. Focused generation-identity tests separately prove staged and
+replacement generations cannot bind retained text. Recursive and fused
+binding, complete local-context graphs, and broader certification remain open.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples
@@ -532,7 +536,11 @@ The crate exposes three groups of maintainer-facing API:
 
 The exported activation counters and external-target views exist to prove that
 tests reached the intended native lowering. They are diagnostics, not an
-application telemetry contract.
+application telemetry contract. The doc-hidden
+`static_entry_native_attempts` and `static_entry_native_completions` counters
+distinguish retained-pointer invocation from completion without native deopt,
+so generated-executable tests cannot mistake successful bytecode replay for
+static execution.
 
 ## Current boundaries
 

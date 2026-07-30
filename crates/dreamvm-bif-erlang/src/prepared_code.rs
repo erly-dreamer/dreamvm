@@ -66,10 +66,11 @@ impl PreparedCodeRegistry {
             .entries
             .lock()
             .expect("prepared-code registry is not poisoned");
-        let unique = handles.iter().collect::<std::collections::HashSet<_>>();
-        if unique.len() != handles.len()
-            || handles.iter().any(|handle| !entries.contains_key(handle))
-        {
+        let has_duplicates = handles
+            .iter()
+            .enumerate()
+            .any(|(index, handle)| handles[..index].contains(handle));
+        if has_duplicates || handles.iter().any(|handle| !entries.contains_key(handle)) {
             return None;
         }
         Some(

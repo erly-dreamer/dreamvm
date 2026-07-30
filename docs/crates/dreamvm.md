@@ -76,10 +76,12 @@ modules, code path, logging state, and optional environment.
 `build_bif_table` begins with inventory registrations, then explicitly extends
 the table with linked BIF families. Explicit extension protects the runtime
 from linker dead stripping while insert-or-skip behavior avoids duplicate
-registrations. The historical five-tuple extension remains conservative
-explicit/descriptor/normal metadata; families with meaningful cold metadata,
-currently `persistent_term`, use the structured extension path so it survives
-aggregation.
+registrations. The canonical table also includes the scheduler-owned fiber
+bootstrap BIF before lowering, so build-time native artifact identity and the
+scheduled process table have the same dense ABI inventory. The historical
+five-tuple extension remains conservative explicit/descriptor/normal metadata;
+families with meaningful cold metadata, currently `persistent_term`, use the
+structured extension path so it survives aggregation.
 
 The composition root also owns the production embedded BIF-cost overlay. It is
 currently empty: no measured value has passed scheduler-semantics review. The

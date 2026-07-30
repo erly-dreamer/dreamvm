@@ -320,6 +320,13 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
         )
     }));
 
+    // The scheduler installs the synthetic `dreamvm_fiber:boot/1` module, but
+    // lowering and AOT identity are fixed before scheduler construction. Keep
+    // its bootstrap BIF in the canonical composition table so both phases see
+    // the same dense ABI inventory. Scheduler construction repeats this
+    // idempotent registration for direct low-level users.
+    dreamvm_sched::fiber::register_fiber_bif(&mut table);
+
     // Populate the resolver-only index so that BifTable::resolve_bif
     // (called at IR-lowering time) returns Some(BifRef) for every
     // PROCESS_BIF_REGISTRY MFA.
@@ -1766,9 +1773,9 @@ mod tests {
     // Merged BIF table resolution
     //
     // build_bif_table() merges erlang:*, lists:*, maps:*, crypto:*,
-    // persistent_term:*, asn1rt_nif:*, and gen_tcp:*/inet:* into a single
-    // BifTable. Each test here verifies that a representative MFA from each
-    // wired crate resolves via the merged table.
+    // persistent_term:*, asn1rt_nif:*, gen_tcp:*/inet:*, and the scheduler
+    // fiber bootstrap into a single BifTable. Each test here verifies that a
+    // representative MFA from each wired crate resolves via the merged table.
     //
     // ETS BIFs (ets:*) are NOT in the pure BifTable; they route through
     // EtsBifTable in the interpreter's ProcessBifCtx fallback chain.
@@ -1782,6 +1789,21 @@ mod tests {
         assert!(
             table.lookup("erlang", "+", 2).is_some(),
             "erlang:+/2 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_scheduler_fiber_bootstrap() {
+        let table = build_bif_table();
+        assert!(
+            table
+                .lookup(
+                    dreamvm_sched::fiber::FIBER_MODULE,
+                    dreamvm_sched::fiber::FIBER_BOOT_TRAP_FN,
+                    1,
+                )
+                .is_some(),
+            "lowering and scheduler construction must share the fiber BIF ABI"
         );
     }
 

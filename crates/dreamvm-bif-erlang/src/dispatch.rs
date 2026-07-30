@@ -192,9 +192,9 @@ pub type BifEntry = dreamvm_error::BifRegistration;
 /// every `inventory::submit!{ BifRegistration { ... } }` emitted by
 /// `#[bif]`-annotated functions across all linked crates.
 ///
-/// The ordering is determined by link order; tests that care about MFA
-/// membership (not index) are stable. Tests that depended on a specific
-/// index-to-BIF mapping must use `BifTable::lookup` instead.
+/// The view preserves linker inventory order. `BifTable` sorts the same
+/// registrations by descriptor identity before assigning `BifRef` values, so
+/// separately linked executables with the same inventory share one index map.
 ///
 /// Primarily kept for backward compatibility with test helpers that iterate
 /// over all registered BIFs in the linked binary. Production code should use
@@ -236,7 +236,7 @@ struct RustlerDirtySideState {
 /// entries registered at runtime via [`BifTable::extend_entries`].
 ///
 /// `BifRef` indices 0..N are assigned to inventory-collected entries in
-/// iteration order; indices N..M are assigned to extension entries.
+/// canonical descriptor order; indices N..M are assigned to extension entries.
 /// The combined length is `self.entries.len() + self.ext.len()`.
 ///
 /// Maps `(module, function, arity)` MFA triples to [`BifRef`] handles;
@@ -322,8 +322,9 @@ impl BifTable {
     /// `inventory::iter::<dreamvm_error::BifRegistration>()`.
     ///
     /// Collects every `inventory::submit!{ BifRegistration { ... } }` emitted
-    /// by `#[bif]`-annotated functions in all linked crates, assigns each a
-    /// sequential `BifRef` index, and inserts it into the MFA lookup map.
+    /// by `#[bif]`-annotated functions in all linked crates, sorts descriptors
+    /// by stable identity, assigns each a sequential `BifRef` index, and
+    /// inserts it into the MFA lookup map.
     ///
     /// Panics (always-on, not debug-only) if the same MFA appears twice in the
     /// inventory: a duplicate registration is a build-time invariant violation.
@@ -374,7 +375,17 @@ impl BifTable {
         // only `by_mfa` -- the name->ref resolution that lowering and
         // `function_exported/3` consult -- so a tagged-but-not-enabled BIF is
         // unresolvable (absent) without shifting any other BIF's index.
-        let raw: Vec<&'static BifRegistration> = inventory::iter::<BifRegistration>().collect();
+        let mut raw: Vec<&'static BifRegistration> = inventory::iter::<BifRegistration>().collect();
+        raw.sort_unstable_by_key(|registration| {
+            (
+                registration.module,
+                registration.function,
+                registration.arity,
+                registration.capability,
+                registration.native_impl,
+                registration.origin,
+            )
+        });
         let mut by_mfa = HashMap::default();
         by_mfa.reserve(raw.len());
         let enabled_capabilities: Vec<String> =
@@ -1365,6 +1376,31 @@ mod tests {
         assert!(
             table.lookup("erlang", "+", 2).is_some(),
             "erlang:+/2 must resolve in a fresh BifTable"
+        );
+    }
+
+    #[test]
+    fn inventory_indices_follow_canonical_descriptor_order() {
+        let table = BifTable::new();
+        let descriptors: Vec<_> = (0..table.inventory_len())
+            .map(|index| {
+                let entry = table
+                    .entry_view(BifRef::new(index as u32))
+                    .expect("inventory index is dense");
+                (
+                    entry.module,
+                    entry.function,
+                    entry.arity,
+                    entry.capability,
+                    entry.native_impl,
+                    entry.origin,
+                )
+            })
+            .collect();
+
+        assert!(
+            descriptors.windows(2).all(|pair| pair[0] <= pair[1]),
+            "BifRef assignment must not depend on linker inventory order"
         );
     }
 

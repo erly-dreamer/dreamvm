@@ -283,9 +283,9 @@ fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &dreamvm_term::Pid) -> (Term, u32) {
 
     (
         Term::map_from_pairs(vec![
-            (atom("type"), atom(&ty)),
-            (atom("home"), atom(native_home(&ty))),
-            (atom("crate"), native_crate(&ty)),
+            (atom("type"), atom(ty)),
+            (atom("home"), atom(native_home(ty))),
+            (atom("crate"), native_crate(ty)),
             // DREAM does not attribute system-heap memory to individual processes.
             (atom("rust_memory"), atom("unknown")),
             (atom("pending"), atom(pending)),

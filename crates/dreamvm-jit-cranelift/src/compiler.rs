@@ -586,6 +586,29 @@ pub fn static_bif_callext_lowerings() -> u64 {
     STATIC_BIF_CALLEXT_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Count of retained static entries that completed natively without deopting.
+///
+/// This diagnostic is monotonic and process-global. A completion rules out a
+/// bytecode replay after a native guard miss, which lets generated-executable
+/// tests prove that a linked entry actually ran.
+static STATIC_ENTRY_NATIVE_COMPLETIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Return how many retained static entries have been invoked in this process.
+#[doc(hidden)]
+pub fn static_entry_native_attempts() -> u64 {
+    STATIC_ENTRY_NATIVE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Return how many retained static entries completed natively in this process.
+#[doc(hidden)]
+pub fn static_entry_native_completions() -> u64 {
+    STATIC_ENTRY_NATIVE_COMPLETIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static STATIC_ENTRY_NATIVE_ATTEMPTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Monotonic counter of recursion-SCC batch compiles (self-recursion, mutual
 /// non-tail recursion, and tail-call cycles). Incremented once per
 /// [`compile_scc`] call; read by activation tests to prove a bench workload
@@ -15635,8 +15658,7 @@ impl CraneliftLeafJit {
     /// Build this thread's hook. `None` if Cranelift cannot initialise.
     fn new() -> Option<Self> {
         let bif_table = Arc::new(BifTable::new());
-        let static_catalog =
-            StaticArtifactCatalog::reconcile(linked_static_artifacts(), bif_table.as_ref()).ok()?;
+        let static_catalog = StaticArtifactCatalog::reconcile(linked_static_artifacts()).ok()?;
         let compiler = JitCompiler::new(bif_table).ok()?;
         Some(Self {
             cache: std::cell::RefCell::new(JitCache::new()),
@@ -15768,10 +15790,13 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             && !self.static_fallbacks.borrow().contains_key(&key)
             && static_module_is_current(module, fast_resume_ctx)
         {
-            match self
-                .static_catalog
-                .bind_entry(module, func, arity, Arc::clone(code_load_epoch))
-            {
+            match self.static_catalog.bind_entry(
+                module,
+                func,
+                arity,
+                bif_table,
+                Arc::clone(code_load_epoch),
+            ) {
                 StaticEntryAdmission::Absent => {}
                 StaticEntryAdmission::NonNative(reason) => {
                     self.static_fallbacks
@@ -15803,6 +15828,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 code_ptr: entry.code_ptr(),
                 code_ctx: entry.code_ctx(),
             });
+        let runs_static_code = static_code.is_some();
         let (
             code,
             recursive,
@@ -15969,6 +15995,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // above already read the pre-increment depth, so a body-recursive call-out
         // that re-enters here deeper than the cap defers to the interpreter.
         let _bounce = NativeBounceGuard::enter();
+        if runs_static_code {
+            STATIC_ENTRY_NATIVE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
 
         // RECURSION MODE (Shape-1): run the native recursion on a bounded
         // reduction BURST so the machine-stack depth stays bounded (each self-call
@@ -16162,7 +16191,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // (try_call returns `InterpreterOnly` early for a demoted key, so this is
         // stable -- no recompile/re-demote thrash.) Sound: the interpreter is
         // always a correct executor of the leaf.
-        if LAST_RUN_DEOPTED.with(|d| d.get()) {
+        let deopted = LAST_RUN_DEOPTED.with(|d| d.get());
+        if deopted {
             let key = cache_key(module, func, arity);
             let demote = {
                 let mut counts = self.deopt_counts.borrow_mut();
@@ -16175,6 +16205,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 cache.retire_key(&key);
                 cache.mark_interpreter_only(module, func, arity);
             }
+        }
+        if runs_static_code && !deopted && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
+            STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         outcome
     }

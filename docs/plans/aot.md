@@ -137,7 +137,7 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
   entry inventory and order, dense entry ordinals, and every material identity.
   A release-link test inspects the final ELF after section garbage collection
   and proves manifest and material bytes survive.
-- [ ] Register the retained catalog without publishing stale artifacts and bind
+- [x] Register the retained catalog without publishing stale artifacts and bind
   only the exact committed current module generation through existing dispatch
   slots. Generated startup now discovers the descriptor slice, and each
   scheduler-local hook reconciles its dense BIF fingerprint before admission.
@@ -145,8 +145,11 @@ implies that DREAM can statically link, retain, bind, or execute an AOT object.
   staged `on_load` candidates and old generations cannot enter this path. The
   initial ordinary independent entry subset owns decoded materials and a
   generation-specific context, and ext-call-safe entries publish through the
-  existing epoch-reset MFA slot. Completing recursive, fused, and
-  multi-definition local-context binding remains open.
+  existing epoch-reset MFA slot. A generated release executable now proves a
+  retained entry from the committed `trace_events` fixture completes natively
+  with the pinned C BEAM result. Focused generation-identity coverage proves
+  staged and replacement generations cannot bind retained text. Completing
+  recursive, fused, and multi-definition local-context binding remains open.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset coverage and typed fallback are in
   place for the initial ordinary subset; complete retained-entry coverage and

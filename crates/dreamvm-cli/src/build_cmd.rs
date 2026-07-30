@@ -4529,6 +4529,269 @@ mod tests {
         );
     }
 
+    fn otp_static_fixture_output(fixture: &Path) -> Vec<u8> {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("discover the repository's pinned OTP installation");
+        let erl = otp
+            .executable("erl")
+            .expect("the pinned OTP installation supplies erl");
+        let output = std::process::Command::new(erl)
+            .args([
+                "-noshell",
+                "-eval",
+                "{ok, Bytes} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
+                 {module, trace_events} = \
+                 code:load_binary(trace_events, \"fixture\", Bytes), \
+                 io:format(\"~p~n\", [trace_events:call_add(20, 2)]), halt().",
+            ])
+            .env("DREAM_AOT_FIXTURE", fixture)
+            .output()
+            .expect("run pinned C BEAM fixture oracle");
+        assert!(
+            output.status.success(),
+            "C BEAM fixture oracle failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    #[test]
+    fn generated_static_catalog_executes_exact_fixture() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let application_root = dir.path().join("probe");
+        let generated = dir.path().join("generated");
+        let manifest = static_artifact_test_manifest(
+            &application_root,
+            dreamvm_test_fixtures::fixture_bytes("trace_events"),
+        );
+        let bundle = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+        materialize_static_application_artifacts(
+            &generated,
+            &bundle.applications,
+            ManifestRuntimeProfile::Minimal,
+            &MaterializedRuntimeArchives::default(),
+            STATIC_ARTIFACT_TARGET,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(generated.join("src")).unwrap();
+        std::fs::write(generated.join("build.rs"), generate_static_build_rs()).unwrap();
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let dreamvm = workspace_root.join("crates/dreamvm");
+        let cli = workspace_root.join("crates/dreamvm-cli");
+        let interp = workspace_root.join("crates/dreamvm-interp");
+        let jit = workspace_root.join("crates/dreamvm-jit-cranelift");
+        let native_code = workspace_root.join("crates/dreamvm-native-code");
+        let fixture_dir = generated.join(".dreamvm/aot-test");
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+        let current_fixture = dreamvm_test_fixtures::fixture_path("trace_events");
+        std::fs::copy(&current_fixture, fixture_dir.join("current.beam")).unwrap();
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
+            .unwrap();
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        for atom in &repr.atoms {
+            atoms.intern(atom.as_str()).unwrap();
+        }
+        let bif_table = crate::build_bif_table();
+        let lowered = dreamvm_ir::lower(&repr, &crate::IrAtomLowerer(&atoms), &bif_table).unwrap();
+        let add = lowered
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "add" && function.arity == 2)
+            .expect("trace fixture exports add/2");
+        let artifact_root = generated.join(".dreamvm/aot");
+        let manifest_path = std::fs::read_dir(artifact_root.join("manifests"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let artifact_manifest = dreamvm_native_code::ArtifactManifest::decode(
+            &std::fs::read(&manifest_path).unwrap(),
+            dreamvm_native_code::ArtifactManifestDecodeLimits::default(),
+        )
+        .unwrap();
+        let bindable: Vec<_> = artifact_manifest
+            .definitions()
+            .iter()
+            .filter(|definition| {
+                definition.identity().entry_label() == add.entry.0
+                    && definition.entry_ordinal().is_some()
+                    && definition.identity().role()
+                        == dreamvm_native_code::NativeFunctionRole::Entry
+                    && definition.local_contexts().is_empty()
+            })
+            .collect();
+        assert_eq!(
+            bindable.len(),
+            1,
+            "trace_events:add/2 must have one bindable retained entry"
+        );
+        std::fs::write(
+            generated.join("Cargo.toml"),
+            format!(
+                "[workspace]\n\n\
+                 [package]\n\
+                 name = \"aot-link-probe\"\n\
+                 version = \"0.0.0\"\n\
+                 edition = \"2024\"\n\
+                 build = \"build.rs\"\n\n\
+                 [[bin]]\n\
+                 name = \"dreamvm\"\n\
+                 path = \"src/main.rs\"\n\n\
+                 [dependencies]\n\
+                 dreamvm = {{ path = {} }}\n\
+                 dreamvm-cli = {{ path = {}, default-features = false, features = [\"unsafe-arena\", \"unsafe-jit\"] }}\n\
+                 dreamvm-interp = {{ path = {}, features = [\"unsafe-jit\"] }}\n\
+                 dreamvm-jit-cranelift = {{ path = {}, features = [\"unsafe-jit\"] }}\n\
+                 dreamvm-native-code = {{ path = {} }}\n\n\
+                 [profile.release]\n\
+                 panic = \"unwind\"\n",
+                toml_string(dreamvm.to_str().unwrap()),
+                toml_string(cli.to_str().unwrap()),
+                toml_string(interp.to_str().unwrap()),
+                toml_string(jit.to_str().unwrap()),
+                toml_string(native_code.to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            generated.join("src/main.rs"),
+            "mod aot {\n\
+             \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
+             }\n\
+             fn main() {\n\
+             \x20   for artifact in aot::linked_artifacts() {\n\
+             \x20       artifact.validate().unwrap();\n\
+             \x20   }\n\
+             \x20   let manifest = aot::linked_artifacts()[0].validate().unwrap();\n\
+             \x20   let expected_bif = manifest.manifest().key().dimensions().runtime.bif_abi;\n\
+             \x20   let live_bif = dreamvm_jit_cranelift::static_bif_abi_fingerprint(\n\
+             \x20       &dreamvm_cli::build_bif_table(),\n\
+             \x20   ).unwrap();\n\
+             \x20   assert_eq!(expected_bif, live_bif, \"artifact BIF inventory mismatch\");\n\
+             \x20   dreamvm_cli::register_static_artifacts(\n\
+             \x20       aot::linked_artifacts(),\n\
+             \x20   ).unwrap();\n\
+             \x20   dreamvm_interp::register_leaf_jit_factory(\n\
+             \x20       dreamvm_jit_cranelift::leaf_jit_factory,\n\
+             \x20   );\n\
+             \x20   let mut vm = dreamvm::Vm::new();\n\
+             \x20   vm.load_bytes(include_bytes!(concat!(\n\
+             \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
+             \x20       \"/.dreamvm/aot-test/current.beam\",\n\
+             \x20   ))).unwrap();\n\
+             \x20   let attempts_before =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+             \x20   let before =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+             \x20   let current = vm.run_scheduled(\n\
+             \x20       \"trace_events\", \"call_add\", &[\n\
+             \x20           dreamvm::Term::from(20i64),\n\
+             \x20           dreamvm::Term::from(2i64),\n\
+             \x20       ],\n\
+             \x20   ).unwrap();\n\
+             \x20   let rendered = current.to_string();\n\
+             \x20   assert_eq!(rendered, \"42\");\n\
+             \x20   let attempts_after =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+             \x20   let after =\n\
+             \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+             \x20   assert!(attempts_after > attempts_before,\n\
+             \x20       \"retained entry was not invoked\");\n\
+             \x20   assert!(after > before,\n\
+             \x20       \"retained entry invoked but deoptimized\");\n\
+             \x20   let current = rendered;\n\
+             \x20   println!(\"{current}\");\n\
+             }\n",
+        )
+        .unwrap();
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&generated)
+            .output()
+            .expect("probe lockfile generation starts");
+        assert!(
+            lock.status.success(),
+            "probe lockfile generation failed:\n{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        let executable =
+            run_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true).expect("probe links");
+        let executable_bytes = std::fs::read(&executable).unwrap();
+        let executable_object = object::File::parse(executable_bytes.as_slice()).unwrap();
+        let defined_symbols: std::collections::BTreeSet<_> = executable_object
+            .symbols()
+            .filter(|symbol| symbol.is_definition())
+            .filter_map(|symbol| symbol.name().ok().map(str::to_owned))
+            .collect();
+
+        let registration =
+            dreamvm_native_code::StaticArtifactRegistrationPlan::from_manifest(&artifact_manifest);
+        assert!(defined_symbols.contains(&registration.catalog_linker_name()));
+        for entry in registration.entries() {
+            assert!(
+                defined_symbols.contains(&entry.symbol().linker_name()),
+                "{} was stripped from {}",
+                entry.symbol().linker_name(),
+                executable.display()
+            );
+        }
+        let manifest_bytes = artifact_manifest.canonical_bytes();
+        assert!(
+            executable_bytes
+                .windows(manifest_bytes.len())
+                .any(|window| window == manifest_bytes),
+            "canonical manifest bytes are not embedded in {}",
+            executable.display()
+        );
+        for material in registration.materials() {
+            let name = material.linker_name(registration.artifact());
+            let symbol = executable_object
+                .symbol_by_name(&name)
+                .unwrap_or_else(|| panic!("{name} was stripped from {}", executable.display()));
+            assert!(symbol.is_definition());
+            let section = executable_object
+                .section_by_index(symbol.section_index().expect("material section"))
+                .expect("material section exists");
+            let offset =
+                usize::try_from(symbol.address() - section.address()).expect("material offset");
+            let size = usize::try_from(symbol.size()).expect("material size");
+            let bytes = &section.data().expect("material section bytes")[offset..offset + size];
+            material
+                .identity()
+                .validate_bytes(bytes)
+                .expect("linked material retains exact manifest identity");
+        }
+        let provenance = std::fs::read(artifact_root.join("provenance.bin")).unwrap();
+        assert!(
+            executable_bytes
+                .windows(provenance.len())
+                .any(|window| window == provenance),
+            "canonical artifact provenance is not embedded in {}",
+            executable.display()
+        );
+        let output = std::process::Command::new(&executable)
+            .output()
+            .expect("run release validation probe");
+        assert!(
+            output.status.success(),
+            "generated static execution probe failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let oracle = otp_static_fixture_output(&current_fixture);
+        assert_eq!(
+            output.stdout, oracle,
+            "generated static result diverged from C BEAM"
+        );
+    }
+
     #[test]
     fn generated_static_catalog_survives_release_dead_stripping() {
         use object::{Object as _, ObjectSection as _, ObjectSymbol as _};

@@ -220,8 +220,8 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
         .collect();
     assert_eq!(
         extensions.len(),
-        24,
-        "only seven persistent-term and seventeen file fallbacks should survive inventory precedence",
+        25,
+        "the canonical manual set is persistent-term, file, and fiber bootstrap",
     );
     assert_eq!(
         extensions
@@ -236,6 +236,13 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
             .filter(|entry| entry.origin == "dreamvm_bif_file::dispatch::BIF_REGISTRY")
             .count(),
         17,
+    );
+    assert_eq!(
+        extensions
+            .iter()
+            .filter(|entry| entry.origin == "dreamvm_sched::fiber")
+            .count(),
+        1,
     );
     assert!(extensions.iter().all(|entry| {
         !entry.native_impl.is_empty()

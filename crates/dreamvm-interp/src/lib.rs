@@ -49453,7 +49453,7 @@ mod tests {
             panic!("missing path must return an error tuple, got {result:?}");
         };
         let fields = error.as_tuple().expect("missing path error tuple");
-        assert!(matches!(fields.as_ref(), [tag, reason]
+        assert!(matches!(fields, [tag, reason]
                 if matches!(tag.view(), ReprView::Atom(value) if value.atom().as_str() == "error")
                     && matches!(reason.view(), ReprView::Atom(value)
                         if value.atom().as_str() == "bad_directory")));

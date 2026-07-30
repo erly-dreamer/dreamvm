@@ -28,9 +28,11 @@ The `#[dreamvm_bif_macro::bif]` macro is the normal authoring surface. It
 generates the registry shim and complete inventory descriptor for one
 module/function/arity. Each descriptor carries an executable `BifCostModel`:
 either a flat `Constant` or a `NativeCallback` for an argument-dependent cost.
-`BifTable::new` collects linked registrations, rejects duplicate MFAs, and
-assigns VM-local `BifRef` indices. Indices are an internal dispatch detail and
-are resolved again for each VM.
+`BifTable::new` collects linked registrations, sorts them by stable descriptor
+identity, rejects duplicate MFAs, and assigns VM-local `BifRef` indices.
+Canonical assignment lets separately linked executables with the same BIF
+inventory share AOT artifacts without depending on linker inventory order.
+Indices remain an internal dispatch detail and are resolved again for each VM.
 
 Executable composition may add complete `BifRegistration` descriptors through
 `BifTable::extend_entries`. Inventory and extension rows expose the same body,
