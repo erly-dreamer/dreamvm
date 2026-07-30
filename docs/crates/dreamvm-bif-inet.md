@@ -122,6 +122,9 @@ TCP framing supports raw packets; 1-, 2-, and 4-byte length prefixes; line
 mode; HTTP and HTTP header parsing; ASN.1; CDR; FCGI; TPKT; and Sun RPC. Binary
 and list delivery, header splitting, custom line delimiters, passive buffering,
 active budgets, and `packet_size` limits share the same framing implementation.
+Known HTTP header names are matched case-insensitively against their borrowed
+wire bytes. Canonical owned name bytes are allocated only for unknown headers,
+where the returned `{http_header, 0, Name, ...}` value requires them.
 An oversized framed TCP packet returns `{error, emsgsize}` in passive mode or
 delivers `tcp_error` followed by `tcp_closed` in active mode, then closes the
 read side. DREAM checks a non-zero limit from the framing header before it

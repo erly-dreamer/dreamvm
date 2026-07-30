@@ -98,17 +98,37 @@ pub(crate) const HTTP_METH_STRINGS: &[&str] =
 /// the known-header table (returned as the original bytes with `FieldNum = 0`).
 const HTTP_MAX_NAME_LEN: usize = 50;
 
-/// Look up a header field name (case-insensitively, OTP-canonicalised) in the
-/// known-header table, returning its 1-based `FieldNum` and the canonical atom
-/// name. OTP's hash is just an accelerator over a case-canonical compare; the
-/// canonicalisation is "first letter and each letter after `-` uppercase, all
-/// others lowercase". We canonicalise both sides and compare, which is
-/// observationally identical.
-fn lookup_header(canonical: &str) -> Option<(usize, &'static str)> {
+/// Look up a raw header field name case-insensitively in the known-header
+/// table, returning its 1-based `FieldNum` and canonical atom name.
+///
+/// OTP's hash is only an accelerator over a case-insensitive comparison.
+/// Comparing the borrowed input bytes directly avoids building a canonical
+/// name for the common known-header path.
+fn lookup_header(name: &[u8]) -> Option<(usize, &'static str)> {
     HTTP_HDR_STRINGS
         .iter()
-        .position(|h| h.eq_ignore_ascii_case(canonical))
+        .position(|header| header.as_bytes().eq_ignore_ascii_case(name))
         .map(|i| (i + 1, HTTP_HDR_STRINGS[i]))
+}
+
+fn canonical_header_name(name: &[u8]) -> Vec<u8> {
+    let mut canonical = Vec::with_capacity(name.len());
+    let mut up = true;
+    for &c in name {
+        let cc = if up {
+            up = false;
+            c.to_ascii_uppercase()
+        } else if c.is_ascii_uppercase() {
+            c.to_ascii_lowercase()
+        } else if c == b'-' {
+            up = true;
+            c
+        } else {
+            c
+        };
+        canonical.push(cc);
+    }
+    canonical
 }
 
 /// Look up a method name in the known-method table. Methods are matched
@@ -325,32 +345,12 @@ fn parse_request_line(buf: &[u8]) -> Option<HttpParsed> {
 /// Parse a header line. `buf` is non-empty and CRLF-stripped. `None` =>
 /// malformed (no `:` after the name).
 fn parse_header(buf: &[u8]) -> Option<HttpParsed> {
-    // Walk the name, OTP-canonicalising (first char + each char after '-'
-    // uppercase, others lowercase) up to HTTP_MAX_NAME_LEN. OTP stops the walk
-    // at the first tspecial; the name must then be terminated by ':'.
-    let mut canonical = String::new();
-    let mut up = true;
-    let mut name_len = 0usize;
-    let mut idx = 0usize;
-    while idx < buf.len() && !is_tspecial(buf[idx]) {
-        let c = buf[idx];
-        if name_len < HTTP_MAX_NAME_LEN {
-            let cc = if up {
-                up = false;
-                c.to_ascii_uppercase()
-            } else if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase()
-            } else if c == b'-' {
-                up = true;
-                c
-            } else {
-                c
-            };
-            canonical.push(cc as char);
-        }
-        name_len += 1;
-        idx += 1;
-    }
+    // OTP stops the name at the first tspecial; the name must then be
+    // terminated by ':'.
+    let idx = buf
+        .iter()
+        .position(|byte| is_tspecial(*byte))
+        .unwrap_or(buf.len());
     // The separator after the name must be ':'. (OTP: `if (*ptr != ':')` after
     // exiting the name loop; running off the end is also `-1` because the loop
     // body returns -1 when `--n == 0`.)
@@ -361,10 +361,10 @@ fn parse_header(buf: &[u8]) -> Option<HttpParsed> {
 
     // A name longer than HTTP_MAX_NAME_LEN is never matched and is returned as
     // the original bytes (FieldNum 0), per OTP's `name_ptr = buf` branch.
-    let field = if name_len <= HTTP_MAX_NAME_LEN {
-        match lookup_header(&canonical) {
+    let field = if oname.len() <= HTTP_MAX_NAME_LEN {
+        match lookup_header(oname) {
             Some((num, atom)) => Ok((num, atom)),
-            None => Err(canonical.into_bytes()),
+            None => Err(canonical_header_name(oname)),
         }
     } else {
         Err(oname.to_vec())
@@ -504,15 +504,15 @@ mod tests {
     /// capture (Host=14, User-Agent=24, Server=30, Content-Length=38).
     #[test]
     fn known_header_field_nums_match_otp() {
-        assert_eq!(lookup_header("Host"), Some((14, "Host")));
-        assert_eq!(lookup_header("User-Agent"), Some((24, "User-Agent")));
-        assert_eq!(lookup_header("Server"), Some((30, "Server")));
+        assert_eq!(lookup_header(b"Host"), Some((14, "Host")));
+        assert_eq!(lookup_header(b"User-Agent"), Some((24, "User-Agent")));
+        assert_eq!(lookup_header(b"Server"), Some((30, "Server")));
         assert_eq!(
-            lookup_header("Content-Length"),
+            lookup_header(b"Content-Length"),
             Some((38, "Content-Length"))
         );
         // Case-insensitive: lowercase still matches the canonical atom.
-        assert_eq!(lookup_header("host"), Some((14, "Host")));
+        assert_eq!(lookup_header(b"host"), Some((14, "Host")));
     }
 
     #[test]
@@ -695,12 +695,12 @@ mod tests {
 
     #[test]
     fn header_unknown_is_string_with_field_num_zero() {
-        let (parsed, _) = parse_line(b"X-Custom-Thing: hi there\r\n", HttpState::Header);
+        let (parsed, _) = parse_line(b"x-CUSTOM-thing: hi there\r\n", HttpState::Header);
         assert_eq!(
             parsed,
             HttpParsed::Header {
                 field: Err(b"X-Custom-Thing".to_vec()),
-                reserved: b"X-Custom-Thing".to_vec(),
+                reserved: b"x-CUSTOM-thing".to_vec(),
                 value: b"hi there".to_vec(),
             }
         );
