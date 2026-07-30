@@ -118,10 +118,11 @@ last-write-wins behavior. Parsing that object is sliced, but this final map
 construction is one operation with `O(m log m)` sorting work for `m` members.
 Likewise, scanning a numeric token is sliced, while converting its completed
 digits to a bignum or float is one `O(d)` operation for `d` digits. With
-`dedupe_keys`, hashing and copying one completed key is one `O(k)` operation for
-`k` key bytes. Removing these remaining indivisible steps requires resumable
-numeric and map builders, plus incremental key hashing, rather than a second
-JSON value tree here.
+`dedupe_keys`, each completed key is hashed from its borrowed binary bytes and
+only its first occurrence is copied into the seen-key set. That first insertion
+is one `O(k)` operation for `k` key bytes. Removing these remaining indivisible
+steps requires resumable numeric and map builders, plus incremental key
+hashing, rather than a second JSON value tree here.
 
 The one known value-level formatting difference is finite floats: DREAM uses
 `serde_json`'s ryu formatter, while jiffy uses its own variant. Some equivalent

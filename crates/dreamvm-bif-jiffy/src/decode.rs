@@ -7,7 +7,7 @@
 //! prefix again. Object order and duplicate keys are preserved until the
 //! selected jiffy object option is applied.
 
-use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::str::FromStr;
 
 use dreamvm_error::{
@@ -15,6 +15,7 @@ use dreamvm_error::{
     extra_reductions::charge_extra_reductions,
 };
 use dreamvm_term::{ReprView, Term};
+use hashbrown::HashSet;
 use num_bigint::BigInt as NumBigInt;
 
 use crate::jiffy_error;
@@ -284,7 +285,7 @@ enum Active {
     BuildObject {
         pairs: Vec<(Term, Term)>,
         tail: Term,
-        seen: Option<HashSet<Vec<u8>>>,
+        seen: Option<SeenKeys>,
     },
     BuildMap {
         pairs: Vec<(Term, Term)>,
@@ -294,6 +295,8 @@ enum Active {
         bytes: Vec<u8>,
     },
 }
+
+type SeenKeys = HashSet<Vec<u8>, RandomState>;
 
 #[derive(Clone, Copy)]
 enum StringRole {
@@ -714,10 +717,12 @@ impl Parser {
                     let keep = match &mut seen {
                         Some(seen) => {
                             let bytes = match key.view() {
-                                ReprView::Binary(bytes) => bytes.to_vec(),
+                                ReprView::Binary(bytes) => bytes,
                                 _ => unreachable!("JSON object keys are binaries"),
                             };
-                            seen.insert(bytes)
+                            let prior_len = seen.len();
+                            seen.get_or_insert_with(bytes, <[u8]>::to_vec);
+                            seen.len() != prior_len
                         }
                         None => true,
                     };
@@ -1092,7 +1097,9 @@ impl Parser {
             Active::BuildObject {
                 pairs,
                 tail: Term::nil(),
-                seen: opts.dedupe_keys.then(HashSet::new),
+                seen: opts
+                    .dedupe_keys
+                    .then(|| HashSet::with_hasher(RandomState::new())),
             }
         });
         Ok(())

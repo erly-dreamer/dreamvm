@@ -12,6 +12,7 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
+hashbrown = { workspace = true }
 inventory = { workspace = true }
 itoa = "1"
 num-bigint = { workspace = true }

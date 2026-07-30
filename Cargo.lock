@@ -1432,6 +1432,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "hashbrown 0.17.1",
  "inventory",
  "itoa",
  "num-bigint",
