@@ -196,6 +196,13 @@ the crate's default features. The generated dependency keeps that selection
 alongside the registry, Git, or path source; the build manifest digest records
 the exact configuration.
 
+Until DREAM's public Rust packages are published, generated projects resolve
+an external path-native crate's `dreamvm-native` dependency from the source
+bundle carried by the CLI. When that crate directly depends on the public
+`dreamvm-liveview` companion, the generator resolves it from the same bundle.
+This source substitution is limited to those public authoring packages; it
+does not make internal runtime crates available to applications.
+
 See [Building a mixed Rust and BEAM application](../rust-interop/07-assembly.md)
 for the supported manifest and deployment workflow.
 

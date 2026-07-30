@@ -506,6 +506,13 @@ the public `dreamvm-native` facade. The
 [native call-context guide](03-env-and-suspend.md) shows the one-dependency BIF
 surface and its scheduler rules.
 
+While DREAM's Rust packages remain unpublished, an external path-native crate
+resolves its exact `dreamvm-native` version from the source bundle carried by
+the distribution CLI. A crate that directly depends on the public
+`dreamvm-liveview` companion resolves that exact package from the same bundle.
+The generator does not patch other DREAM crates; application code must not use
+this mechanism to reach runtime internals.
+
 ## Start bundled applications
 
 Assembly puts application modules, `.app` metadata, and `priv` resources on the

@@ -695,6 +695,46 @@ fn native_facade_patch() -> String {
     )
 }
 
+fn native_liveview_patch() -> String {
+    format!(
+        "dreamvm-liveview = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-liveview\" }}\n",
+        cli_version()
+    )
+}
+
+fn external_path_native_depends_on(entry: &CrateEntry, manifest_dir: &Path, package: &str) -> bool {
+    let Some(path) = &entry.path else {
+        return false;
+    };
+    let path = if path.is_absolute() {
+        path.clone()
+    } else {
+        manifest_dir.join(path)
+    };
+    if dream_workspace_relative(&path).is_some() {
+        return false;
+    }
+
+    let Ok(manifest) = std::fs::read_to_string(path.join("Cargo.toml")) else {
+        return false;
+    };
+    let Ok(manifest) = toml::from_str::<toml::Value>(&manifest) else {
+        return false;
+    };
+    manifest
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|dependencies| {
+            dependencies.iter().any(|(name, dependency)| {
+                name == package
+                    || dependency
+                        .get("package")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|declared| declared == package)
+            })
+        })
+}
+
 /// The `[patch.crates-io]` line that redirects `rustler` to DREAM's drop-in
 /// shim, injected when a native crate sets `rustler_shim = true`.
 ///
@@ -1013,9 +1053,17 @@ pub fn generate_cargo_toml(
         .crates
         .iter()
         .any(|entry| entry.rustler_shim);
+    let needs_liveview_patch = manifest
+        .native
+        .crates
+        .iter()
+        .any(|entry| external_path_native_depends_on(entry, manifest_dir, "dreamvm-liveview"));
     let mut patch_body = String::new();
     if needs_facade_patch {
         patch_body.push_str(&native_facade_patch());
+    }
+    if needs_liveview_patch {
+        patch_body.push_str(&native_liveview_patch());
     }
     if needs_rustler_patch {
         patch_body.push_str(&rustler_shim_patch());
@@ -1025,7 +1073,7 @@ pub fn generate_cargo_toml(
     } else {
         format!(
             "# Until DREAM's crates are published, external native crates resolve\n\
-             # the public facade (and the `rustler` shim) from the same\n\
+             # public SDK packages (and the `rustler` shim) from the same\n\
              # compilation bundle as the CLI.\n\
              [patch.crates-io]\n\
              {patch_body}"
@@ -3729,6 +3777,55 @@ mod tests {
     }
 
     #[test]
+    fn external_path_liveview_consumer_uses_the_bundled_public_companion() {
+        let app = tempfile::tempdir().expect("application directory");
+        let native = app.path().join("native/counter");
+        std::fs::create_dir_all(&native).expect("native crate directory");
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"counter\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [dependencies]\nview = { package = \"dreamvm-liveview\", version = \"=0.8.0-dev\" }\n\
+             dreamvm-native = \"=0.8.0-dev\"\n",
+        )
+        .expect("native manifest");
+        let manifest = BuildManifest::parse(
+            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"counter\", path = \"native/counter\" }]\n",
+        )
+        .expect("build manifest");
+
+        let toml = generate_cargo_toml(&manifest, app.path(), &app.path().join("build/assembled"));
+
+        assert!(toml.contains(
+            "dreamvm-native = { version = \"=0.8.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }"
+        ));
+        assert!(toml.contains(
+            "dreamvm-liveview = { version = \"=0.8.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-liveview\" }"
+        ));
+    }
+
+    #[test]
+    fn unrelated_external_path_native_does_not_patch_liveview() {
+        let app = tempfile::tempdir().expect("application directory");
+        let native = app.path().join("native/worker");
+        std::fs::create_dir_all(&native).expect("native crate directory");
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [dependencies]\ndreamvm-native = \"=0.8.0-dev\"\n",
+        )
+        .expect("native manifest");
+        let manifest = BuildManifest::parse(
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"worker\", path = \"native/worker\" }]\n",
+        )
+        .expect("build manifest");
+
+        let toml = generate_cargo_toml(&manifest, app.path(), &app.path().join("build/assembled"));
+
+        assert!(toml.contains("dreamvm-native = {"));
+        assert!(!toml.contains("dreamvm-liveview = {"));
+    }
+
+    #[test]
     fn rustler_shim_crate_injects_the_shim_patch_and_not_the_facade() {
         let manifest = BuildManifest::parse(
             "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"ported-nif-rustler\", path = \"native/rustler\", rustler_shim = true }]\n",
@@ -3804,6 +3901,29 @@ mod tests {
         assert!(
             !toml.contains("[patch.crates-io]"),
             "an internal-only assembly does not need the external facade patch"
+        );
+    }
+
+    #[test]
+    fn workspace_liveview_native_does_not_add_an_external_patch() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = BuildManifest::parse(
+            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"dreamvm-tokenboard-liveview\", path = \"../crates/dreamvm-tokenboard-liveview\" }]\n",
+        )
+        .expect("workspace native manifest");
+
+        let toml = generate_cargo_toml(
+            &manifest,
+            &workspace.join("acceptance"),
+            &workspace.join("target/assembled"),
+        );
+
+        assert!(toml.contains(
+            "dreamvm-tokenboard-liveview = { path = \".dreamvm/source/dreamvm/crates/dreamvm-tokenboard-liveview\" }"
+        ));
+        assert!(
+            !toml.contains("[patch.crates-io]"),
+            "a bundled workspace crate resolves its own path dependencies"
         );
     }
 
