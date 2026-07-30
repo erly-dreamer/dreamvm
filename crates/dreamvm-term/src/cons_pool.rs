@@ -629,37 +629,60 @@ fn free_remote(slot: *mut Slot) {
 /// backing storage and owning pool's `Shared`, so a cross-thread free can find
 /// the owner AND keep the slab storage alive after the allocating thread exits
 /// (C4 section 9). Slabs are registered on creation and removed only when fully
-/// drained after their pool is gone. Consulted only on the cold cross-thread-
-/// free / reclaim path, never on alloc or same-thread free.
+/// drained after their pool is gone. Readers binary-search an immutable,
+/// address-sorted snapshot without taking the publication mutex. Consulted only
+/// on the cold cross-thread-free / reclaim path, never on alloc or same-thread
+/// free.
 mod registry {
-    use std::sync::{Arc, OnceLock, RwLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use super::{Shared, SlabStore, Slot};
+    use arc_swap::ArcSwap;
 
-    /// `(slab_start_addr, slab_end_addr, store, owner_shared)`. A cell's owning
-    /// slab is the entry whose `[start, end)` range contains the cell address.
-    /// Holding the `Arc<SlabStore>` here keeps the slab storage alive after the
-    /// allocating thread's `Pool` drops.
+    /// `(slab_start_addr, slab_end_addr, store, owner_shared)`, sorted by start
+    /// address. A cell's owning slab is the entry whose `[start, end)` range
+    /// contains the cell address. Holding the `Arc<SlabStore>` here keeps the
+    /// slab storage alive after the allocating thread's `Pool` drops.
     type Entry = (usize, usize, Arc<SlabStore>, Arc<Shared>);
 
-    fn table() -> &'static RwLock<Vec<Entry>> {
-        static TABLE: OnceLock<RwLock<Vec<Entry>>> = OnceLock::new();
-        TABLE.get_or_init(|| RwLock::new(Vec::new()))
+    struct Registry {
+        /// Immutable read snapshot. Old snapshots retain slab storage until
+        /// every concurrent owner lookup has finished cloning its result.
+        entries: ArcSwap<Vec<Entry>>,
+        /// Serializes rare registration and reclamation publications.
+        writer: Mutex<()>,
+    }
+
+    fn registry() -> &'static Registry {
+        static REGISTRY: OnceLock<Registry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Registry {
+            entries: ArcSwap::from_pointee(Vec::new()),
+            writer: Mutex::new(()),
+        })
     }
 
     /// Register a slab's storage + owning pool's `Shared`.
     pub(super) fn register(store: Arc<SlabStore>, shared: Arc<Shared>) {
         let entry = (store.start, store.end, store, shared);
-        table().write().expect("registry write").push(entry);
+        let registry = registry();
+        let _writer = registry.writer.lock().expect("registry writer");
+        let mut entries = registry.entries.load_full().as_ref().clone();
+        let position = entries
+            .binary_search_by_key(&entry.0, |candidate| candidate.0)
+            .expect_err("one live cons slab cannot be registered twice");
+        entries.insert(position, entry);
+        registry.entries.store(Arc::new(entries));
     }
 
     /// Find the owning `(SlabStore, Shared)` for a slot address, if registered.
     pub(super) fn owner_of(slot: *mut Slot) -> Option<(Arc<SlabStore>, Arc<Shared>)> {
         let addr = slot as usize;
-        let t = table().read().expect("registry read");
-        t.iter()
-            .find(|(start, end, _, _)| addr >= *start && addr < *end)
-            .map(|(_, _, store, shared)| (Arc::clone(store), Arc::clone(shared)))
+        let entries = registry().entries.load();
+        let candidate = entries
+            .partition_point(|(start, _, _, _)| *start <= addr)
+            .checked_sub(1)?;
+        let (_, end, store, shared) = &entries[candidate];
+        (addr < *end).then(|| (Arc::clone(store), Arc::clone(shared)))
     }
 
     /// Drop the registry's `Arc<SlabStore>` for the slab starting at `start`,
@@ -667,13 +690,52 @@ mod registry {
     /// the owning pool has also dropped its `Slab`). Idempotent: a slab already
     /// removed is a no-op.
     pub(super) fn reclaim(start: usize) {
-        let mut t = table().write().expect("registry write");
-        if let Some(pos) = t.iter().position(|(s, _, _, _)| *s == start) {
+        let registry = registry();
+        let _writer = registry.writer.lock().expect("registry writer");
+        let mut entries = registry.entries.load_full().as_ref().clone();
+        if let Ok(position) = entries.binary_search_by_key(&start, |entry| entry.0) {
             // Removing the entry drops its `Arc<SlabStore>`. When the owning
             // pool has also gone (the only caller context), this is the last
             // strong ref and the `Box<[Slot; N]>` is freed here -- on whichever
             // thread ran the last free, NOT the dead allocating thread.
-            let _ = t.swap_remove(pos);
+            entries.remove(position);
+            registry.entries.store(Arc::new(entries));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[test]
+        fn registrations_publish_a_sorted_searchable_snapshot() {
+            let first = SlabStore::new();
+            let second = SlabStore::new();
+            let shared = Arc::new(Shared {
+                has_remote: AtomicBool::new(false),
+                remote_free: Mutex::new(Vec::new()),
+            });
+            let mut stores = [first, second];
+            stores.sort_by_key(|store| store.start);
+
+            register(Arc::clone(&stores[1]), Arc::clone(&shared));
+            register(Arc::clone(&stores[0]), shared);
+
+            let entries = registry().entries.load_full();
+            assert!(entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            for store in &stores {
+                // SAFETY: zero is inside this live test slab.
+                let slot = unsafe { store.slot_ptr(0) };
+                let (owner, _) = owner_of(slot).expect("registered slab has an owner");
+                assert!(Arc::ptr_eq(&owner, store));
+            }
+
+            for store in &stores {
+                reclaim(store.start);
+                assert!(owner_of(store.base).is_none());
+                assert!(store.pool_alive.load(Ordering::Acquire));
+            }
         }
     }
 }

@@ -303,6 +303,12 @@ amortizes cons allocation while retaining RAII; the arena feature changes cons
 ownership to the process GC. ADR 0009 governs their measurement and equivalent
 behavior requirements. ADR 0013 governs the always-present tagged-word kernel.
 
+Cross-thread slab frees find their owner through an immutable, address-sorted
+registry snapshot. Reads use `ArcSwap` and binary search without a shared lock;
+the rare slab registration and final reclamation paths serialize publication
+of a new snapshot. A reader holding an older snapshot also retains that slab's
+storage, preserving the allocating-thread-dies-first lifetime guarantee.
+
 ## Checked boundaries
 
 The interpreter often validates operands before calling this crate, but the
@@ -438,7 +444,12 @@ cargo test -p dreamvm-term --doc
 The ordering differential lives in `tests/term_ordering_differential.rs`; the
 representation oracle lives in `tests/golden_vectors.rs`; property tests cover
 ordering, maps, and bit matching. Criterion benches under `benches/` measure
-allocation, copying, maps, bit fields, and closure construction.
+allocation, copying, maps, bit fields, closure construction, and cons-slab
+owner lookup. The `cons_registry` lasting A/B compares the immutable snapshot
+with the former read-locked linear scan. On the loaded development host, the
+sixteen-reader snapshot arm measured `318.73 us` versus `7.2396 ms` for the
+legacy arm. Treat those wall values as directional and host-load-qualified;
+rerun the benchmark when evaluating a target machine.
 
 All DREAM reference sources currently share one process-wide 64-bit atomic
 sequence. Allocation is lock-free on the ordinary path and fails loudly after

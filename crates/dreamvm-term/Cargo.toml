@@ -76,6 +76,12 @@ harness = false
 name = "bigint_float"
 harness = false
 
+# Cross-thread cons-free owner lookup: immutable sorted snapshot versus the
+# former process-global read lock and linear address scan.
+[[bench]]
+name = "cons_registry"
+harness = false
+
 # The crate keeps `unsafe` denied except in its audited representation and
 # allocation kernels, the lifetime-bound `Arena::for_region` constructor, and
 # the owner-token-checked scheduler arena entry seam.
