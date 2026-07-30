@@ -81,22 +81,25 @@ impl<'a, A: erly_erldist::Adapter + Send + 'static> FleetSession<'a, A> {
     pub fn nodes_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>>;
     pub fn nodes_connected_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>>;
     pub fn registered_locally(&mut self, timeout: Duration)
-        -> FleetResult<Vec<erly_cluster::RegisteredEntry>>;
+        -> FleetResult<Vec<erly_cluster::process::RegisteredEntry>>;
     pub fn whereis_locally(&mut self, name: Atom, timeout: Duration)
-        -> FleetResult<Option<erly_cluster::WhereisTarget>>;
+        -> FleetResult<Option<erly_cluster::process::WhereisTarget>>;
     pub fn applications(&mut self, timeout: Duration)
-        -> FleetResult<Vec<erly_cluster::ApplicationEntry>>;
-    pub fn system_info(&mut self, key: erly_cluster::SystemInfoKey, timeout: Duration)
-        -> FleetResult<erly_cluster::SystemInfoValue>;
+        -> FleetResult<Vec<erly_cluster::app::ApplicationEntry>>;
+    pub fn system_info(
+        &mut self,
+        key: erly_cluster::system::SystemInfoKey,
+        timeout: Duration,
+    ) -> FleetResult<erly_cluster::system::SystemInfoValue>;
     pub fn memory(&mut self, timeout: Duration)
-        -> FleetResult<erly_cluster::MemorySnapshot>;
+        -> FleetResult<erly_cluster::system::MemorySnapshot>;
     pub fn ets_tables(&mut self, timeout: Duration)
-        -> FleetResult<Vec<erly_cluster::EtsTableId>>;
+        -> FleetResult<Vec<erly_cluster::ets::EtsTableId>>;
 
     // -- Aggregation helpers built on fan_out --
 
     pub fn whereis_anywhere(&mut self, name: Atom, timeout: Duration)
-        -> Result<Option<(NodeName, erly_cluster::WhereisTarget)>, FleetError>;
+        -> Result<Option<(NodeName, erly_cluster::process::WhereisTarget)>, FleetError>;
     pub fn cluster_topology(&mut self, timeout: Duration)
         -> FleetResult<Vec<NodeName>>;
     pub fn health_fingerprints(&mut self, timeout: Duration)
