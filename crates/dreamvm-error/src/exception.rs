@@ -349,7 +349,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"nocatch").expect("valid ASCII atom"))
             .clone();
         let tag = Term::atom(atom);
-        let value = Term::tuple(vec![tag, v]);
+        let value = Term::tuple2(tag, v);
         // No pre-built code index; nocatch is a runtime promotion, not a
         // static BEAM exception code.
         let flags = ExceptionFlags::new()
@@ -384,7 +384,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badrecord").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term::tuple(vec![tag, v]);
+        let value = Term::tuple2(tag, v);
         Self::error_with_code(value, 20)
     }
 
@@ -399,7 +399,7 @@ impl Exception {
         let atom = BADFIELD_ATOM
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badfield").expect("valid ASCII atom"))
             .clone();
-        let value = Term::tuple(vec![dreamvm_term::Term::atom(atom), fvalue]);
+        let value = Term::tuple2(dreamvm_term::Term::atom(atom), fvalue);
         Self::error_with_code(value, 21)
     }
 
@@ -414,7 +414,7 @@ impl Exception {
         let atom = NOVALUE_ATOM
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"novalue").expect("valid ASCII atom"))
             .clone();
-        let value = Term::tuple(vec![dreamvm_term::Term::atom(atom), fvalue]);
+        let value = Term::tuple2(dreamvm_term::Term::atom(atom), fvalue);
         Self::error_with_code(value, 22)
     }
 
@@ -664,7 +664,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badmatch").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term::tuple(vec![tag, v]);
+        let value = Term::tuple2(tag, v);
         Self::error_with_code(value, 5)
     }
 
@@ -682,7 +682,7 @@ impl Exception {
             })
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term::tuple(vec![tag, v]);
+        let value = Term::tuple2(tag, v);
         Self::error_with_code(value, 7)
     }
 
@@ -702,7 +702,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"try_clause").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term::tuple(vec![tag, v]);
+        let value = Term::tuple2(tag, v);
         Self::error_with_code(value, 16)
     }
 
@@ -733,7 +733,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badfun").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term::tuple(vec![tag, v]);
+        let value = Term::tuple2(tag, v);
         Self::error_with_code(value, 10)
     }
 
@@ -747,8 +747,8 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badarity").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let inner = Term::tuple(vec![fun, args]);
-        let value = Term::tuple(vec![tag, inner]);
+        let inner = Term::tuple2(fun, args);
+        let value = Term::tuple2(tag, inner);
         Self::error_with_code(value, 11)
     }
 
@@ -766,7 +766,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badkey").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term::tuple(vec![tag, key]);
+        let value = Term::tuple2(tag, key);
         Self::error_with_code(value, 19)
     }
 
@@ -784,7 +784,7 @@ impl Exception {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"badmap").expect("valid ASCII atom"))
             .clone();
         let tag = dreamvm_term::Term::atom(atom);
-        let value = Term::tuple(vec![tag, val]);
+        let value = Term::tuple2(tag, val);
         Self::error_with_code(value, 18)
     }
 
