@@ -154,7 +154,7 @@ fn call_your_own_module(node: &Node) -> Result<Total, Error> {
 fn call_from_every_process_home(node: &Node, expected: Total) -> Result<(), Error> {
     println!("3. the same import from three process homes");
 
-    // An ordinary OS thread -- this one -- uses the `_blocking` wrapper.
+    // This ordinary OS thread uses the `_blocking` wrapper.
     let from_thread = orders::total_blocking(node, 1_000, 150, CALL_TIMEOUT)?;
     println!("   host thread      = {from_thread:?}");
 
