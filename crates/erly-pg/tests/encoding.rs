@@ -167,7 +167,7 @@ fn members_and_local_members_differ_only_in_function() {
 
 #[test]
 fn join_module_and_function() {
-    let env = encode_join_call(atom("pg"), atom_term("g"), vec![make_pid(1)]);
+    let env = encode_join_call(atom("pg"), atom_term("g"), std::iter::once(make_pid(1)));
     assert_eq!(env.module.as_str(), "pg");
     assert_eq!(env.function.as_str(), "join");
 }
@@ -176,7 +176,7 @@ fn join_module_and_function() {
 fn join_args_scope_group_and_pid_list() {
     let group = atom_term("workers");
     let pid = make_pid(7);
-    let env = encode_join_call(atom("pg"), group.clone(), vec![pid.clone()]);
+    let env = encode_join_call(atom("pg"), group.clone(), std::iter::once(pid.clone()));
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 3, "join/3 takes 3 args (scope, group, pids)");
     assert_eq!(elems[0], atom_term("pg"));
@@ -194,7 +194,7 @@ fn join_multiple_pids_preserved_in_order() {
     let env = encode_join_call(
         atom("pg"),
         atom_term("g"),
-        vec![make_pid(1), make_pid(2), make_pid(3)],
+        [make_pid(1), make_pid(2), make_pid(3)],
     );
     let elems = extract_list_elements(&env.args);
     let pids = extract_list_elements(&elems[2]);
@@ -205,7 +205,7 @@ fn join_multiple_pids_preserved_in_order() {
 
 #[test]
 fn join_empty_pid_list_encodes_as_nil() {
-    let env = encode_join_call(atom("pg"), atom_term("g"), vec![]);
+    let env = encode_join_call(atom("pg"), atom_term("g"), std::iter::empty());
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems[2], Term::Nil, "empty pids list encodes as Nil");
 }
@@ -222,7 +222,7 @@ fn join_label() {
 
 #[test]
 fn leave_module_and_function() {
-    let env = encode_leave_call(atom("pg"), atom_term("g"), vec![make_pid(1)]);
+    let env = encode_leave_call(atom("pg"), atom_term("g"), std::iter::once(make_pid(1)));
     assert_eq!(env.module.as_str(), "pg");
     assert_eq!(env.function.as_str(), "leave");
 }
@@ -231,7 +231,7 @@ fn leave_module_and_function() {
 fn leave_args_scope_group_and_pid_list() {
     let group = atom_term("workers");
     let pid = make_pid(9);
-    let env = encode_leave_call(atom("pg"), group.clone(), vec![pid.clone()]);
+    let env = encode_leave_call(atom("pg"), group.clone(), std::iter::once(pid.clone()));
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 3, "leave/3 takes 3 args (scope, group, pids)");
     assert_eq!(elems[0], atom_term("pg"));

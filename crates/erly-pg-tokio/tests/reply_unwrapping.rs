@@ -127,9 +127,13 @@ async fn get_local_members_pid_list_reply_returns_pids() {
 #[tokio::test]
 async fn join_ok_reply_returns_unit() {
     let live = build_live(vec![atom_term("ok")]);
-    live.join(atom("pg"), atom_term("workers"), vec![make_pid()])
-        .await
-        .expect("join");
+    live.join(
+        atom("pg"),
+        atom_term("workers"),
+        std::iter::once(make_pid()),
+    )
+    .await
+    .expect("join");
 }
 
 /// `leave` of a member decodes `ok` to `LeaveOutcome::Left`.
@@ -137,7 +141,7 @@ async fn join_ok_reply_returns_unit() {
 async fn leave_ok_reply_returns_left() {
     let live = build_live(vec![atom_term("ok")]);
     let outcome = live
-        .leave(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .leave(atom("pg"), atom_term("workers"), [make_pid()])
         .await
         .expect("leave");
     assert_eq!(outcome, LeaveOutcome::Left);
@@ -148,7 +152,11 @@ async fn leave_ok_reply_returns_left() {
 async fn leave_not_joined_reply_returns_not_joined() {
     let live = build_live(vec![atom_term("not_joined")]);
     let outcome = live
-        .leave(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .leave(
+            atom("pg"),
+            atom_term("workers"),
+            std::iter::once(make_pid()),
+        )
         .await
         .expect("leave");
     assert_eq!(outcome, LeaveOutcome::NotJoined);

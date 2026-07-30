@@ -81,8 +81,11 @@ sibling:
 - `which_groups(&self, scope: Atom) -> Result<Vec<Term>, PgClientError>`
 - `get_members(&self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError>`
 - `get_local_members(&self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError>`
-- `join(&self, scope: Atom, group: Term, pids: Vec<Pid>) -> Result<(), PgClientError>`
-- `leave(&self, scope: Atom, group: Term, pids: Vec<Pid>) -> Result<LeaveOutcome, PgClientError>`
+- `join(&self, scope: Atom, group: Term,
+  pids: impl IntoIterator<Item = Pid>) -> Result<(), PgClientError>`
+- `leave(&self, scope: Atom, group: Term,
+  pids: impl IntoIterator<Item = Pid>) ->
+  Result<LeaveOutcome, PgClientError>`
 
 The `which_groups` vs `get_members`/`get_local_members` unknown-scope
 asymmetry is in OTP (`pg.erl`), not in this client:

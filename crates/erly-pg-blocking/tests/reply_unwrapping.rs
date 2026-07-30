@@ -105,8 +105,12 @@ fn get_local_members_pid_list_reply_returns_pids() {
 #[test]
 fn join_ok_reply_returns_unit() {
     let mut live = build_live(vec![atom_term("ok")]);
-    live.join(atom("pg"), atom_term("workers"), vec![make_pid()])
-        .expect("join");
+    live.join(
+        atom("pg"),
+        atom_term("workers"),
+        std::iter::once(make_pid()),
+    )
+    .expect("join");
 }
 
 /// `leave` of a member decodes `ok` to `LeaveOutcome::Left`.
@@ -114,7 +118,7 @@ fn join_ok_reply_returns_unit() {
 fn leave_ok_reply_returns_left() {
     let mut live = build_live(vec![atom_term("ok")]);
     let outcome = live
-        .leave(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .leave(atom("pg"), atom_term("workers"), [make_pid()])
         .expect("leave");
     assert_eq!(outcome, LeaveOutcome::Left);
 }
@@ -124,7 +128,11 @@ fn leave_ok_reply_returns_left() {
 fn leave_not_joined_reply_returns_not_joined() {
     let mut live = build_live(vec![atom_term("not_joined")]);
     let outcome = live
-        .leave(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .leave(
+            atom("pg"),
+            atom_term("workers"),
+            std::iter::once(make_pid()),
+        )
         .expect("leave");
     assert_eq!(outcome, LeaveOutcome::NotJoined);
 }

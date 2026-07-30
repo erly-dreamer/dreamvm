@@ -157,7 +157,8 @@ impl<A: Adapter> PgClient<A> {
     /// Call `pg:join(Scope, Group, Pids)`.
     ///
     /// Adds each pid in `pids` to the group. Returns `Ok(())` on the `ok`
-    /// reply. A single pid is passed as `vec![pid]`.
+    /// reply. The iterator consumes owned pids directly into the request; a
+    /// single pid can use `std::iter::once(pid)`.
     ///
     /// **The pids must be local to the peer node** (OTP's `ensure_local`);
     /// a non-local pid surfaces as [`PgClientError::BadRpc`] carrying a
@@ -165,7 +166,10 @@ impl<A: Adapter> PgClient<A> {
     /// peer itself (e.g. from [`get_members`](Self::get_members)).
     ///
     /// Reference: `lib/kernel/src/pg.erl::join/3` spec, lines 235-238.
-    pub fn join(&mut self, scope: Atom, group: Term, pids: Vec<Pid>) -> Result<(), PgClientError> {
+    pub fn join<I>(&mut self, scope: Atom, group: Term, pids: I) -> Result<(), PgClientError>
+    where
+        I: IntoIterator<Item = Pid>,
+    {
         let reply = self.0.run_rpc(encode_join_call(scope, group, pids))?;
         parse_join_reply(reply, "pg:join/3").map_err(Into::into)
     }
@@ -177,18 +181,21 @@ impl<A: Adapter> PgClient<A> {
     /// Removes each pid in `pids` from the group. Returns
     /// [`LeaveOutcome::Left`] when at least one pid was a member, or
     /// [`LeaveOutcome::NotJoined`] when none of them were. Both are success
-    /// outcomes. A single pid is passed as `vec![pid]`.
+    /// outcomes. The iterator consumes owned pids directly into the request.
     ///
     /// **The pids must be local to the peer node** (OTP's `ensure_local`),
     /// same as [`join`](Self::join).
     ///
     /// Reference: `lib/kernel/src/pg.erl::leave/3` spec, lines 258-267.
-    pub fn leave(
+    pub fn leave<I>(
         &mut self,
         scope: Atom,
         group: Term,
-        pids: Vec<Pid>,
-    ) -> Result<LeaveOutcome, PgClientError> {
+        pids: I,
+    ) -> Result<LeaveOutcome, PgClientError>
+    where
+        I: IntoIterator<Item = Pid>,
+    {
         let reply = self.0.run_rpc(encode_leave_call(scope, group, pids))?;
         parse_leave_reply(reply, "pg:leave/3").map_err(Into::into)
     }

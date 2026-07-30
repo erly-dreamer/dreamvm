@@ -82,8 +82,16 @@ References:
 pub fn encode_which_groups_call(scope: Atom) -> RpcEnvelope;
 pub fn encode_get_members_call(scope: Atom, group: Term) -> RpcEnvelope;
 pub fn encode_get_local_members_call(scope: Atom, group: Term) -> RpcEnvelope;
-pub fn encode_join_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope;
-pub fn encode_leave_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope;
+pub fn encode_join_call(
+    scope: Atom,
+    group: Term,
+    pids: impl IntoIterator<Item = Pid>,
+) -> RpcEnvelope;
+pub fn encode_leave_call(
+    scope: Atom,
+    group: Term,
+    pids: impl IntoIterator<Item = Pid>,
+) -> RpcEnvelope;
 
 pub struct RpcEnvelope {
     pub module: Atom,
@@ -149,8 +157,10 @@ decoder maps `leave`'s two outcomes to `LeaveOutcome::{Left,
 NotJoined}` -- both are success, not errors.
 
 Both take `pid() | [pid()]`; this codec always encodes a proper
-**list** of pids (a single pid is `vec![pid]`, which OTP treats
-identically via its internal `to_list`).
+**list** of pids. The iterator consumes owned pids directly into
+the ETF list, and a single pid can use `std::iter::once(pid)`
+without an intermediate vector. OTP treats the resulting one-item
+list identically via its internal `to_list`.
 
 **The pids must be local to the node running the scope.** OTP's
 `ensure_local` (`pg.erl` lines 657-669) raises `error({nolocal,

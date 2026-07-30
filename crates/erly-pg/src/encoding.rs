@@ -97,9 +97,11 @@ pub fn encode_get_local_members_call(scope: Atom, group: Term) -> RpcEnvelope {
 /// process may join a group multiple times and must then leave the same
 /// number of times.
 ///
-/// The pids are always encoded as a proper list; a single pid is `vec![pid]`.
-/// `pg:join/3` accepts `pid() | [pid()]` and a one-element list is
-/// semantically identical to a bare pid.
+/// The pids are always encoded as a proper list. The iterator consumes owned
+/// pids directly into that ETF list, so a single pid can use
+/// `std::iter::once(pid)` without an intermediate vector. `pg:join/3` accepts
+/// `pid() | [pid()]` and a one-element list is semantically identical to a
+/// bare pid.
 ///
 /// **The pids must be local to the node running the `pg` scope.** OTP's
 /// `ensure_local` (`pg.erl` lines 657-669) raises `error({nolocal, Pid})`
@@ -114,7 +116,11 @@ pub fn encode_get_local_members_call(scope: Atom, group: Term) -> RpcEnvelope {
 /// (`group() :: term()`).
 ///
 /// Reference: `lib/kernel/src/pg.erl::join/3` spec, lines 235-238.
-pub fn encode_join_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope {
+pub fn encode_join_call(
+    scope: Atom,
+    group: Term,
+    pids: impl IntoIterator<Item = Pid>,
+) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("pg"),
         function: Atom::known("join"),
@@ -129,7 +135,8 @@ pub fn encode_join_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope
 /// least one pid was a member (and was removed), or `not_joined` when none of
 /// them were members; the decoder maps this to [`crate::LeaveOutcome`].
 ///
-/// The pids are always encoded as a proper list; a single pid is `vec![pid]`.
+/// The pids are always encoded as a proper list. The iterator consumes owned
+/// pids directly into that ETF list without an intermediate pid vector.
 ///
 /// **The pids must be local to the node running the `pg` scope**, same as
 /// [`encode_join_call`] -- OTP's `ensure_local` (`pg.erl` lines 657-669)
@@ -139,7 +146,11 @@ pub fn encode_join_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope
 /// `Group` is an arbitrary `term()` per the OTP type definition.
 ///
 /// Reference: `lib/kernel/src/pg.erl::leave/3` spec, lines 258-267.
-pub fn encode_leave_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope {
+pub fn encode_leave_call(
+    scope: Atom,
+    group: Term,
+    pids: impl IntoIterator<Item = Pid>,
+) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("pg"),
         function: Atom::known("leave"),
@@ -176,13 +187,14 @@ fn list3(a: Term, b: Term, c: Term) -> Term {
     }
 }
 
-/// Build a proper list of `Term::Pid` from a `Vec<Pid>`.
-fn pid_list(pids: Vec<Pid>) -> Term {
-    if pids.is_empty() {
+/// Build a proper list of `Term::Pid` from owned pids.
+fn pid_list(pids: impl IntoIterator<Item = Pid>) -> Term {
+    let elements: Vec<_> = pids.into_iter().map(Term::Pid).collect();
+    if elements.is_empty() {
         return Term::Nil;
     }
     Term::List {
-        elements: pids.into_iter().map(Term::Pid).collect(),
+        elements,
         tail: Box::new(Term::Nil),
     }
 }
