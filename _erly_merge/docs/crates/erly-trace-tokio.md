@@ -164,7 +164,9 @@ pub enum TraceTokioClientError {
 `From<DriveError<E>>` is implemented so `AsyncClient<A, TraceTokioClientError>`
 can propagate async driver errors. The `NodeDown` variant carries a typed
 `ClosedReason` from `erly-rpc-tokio` (the drive loop captures the close
-reason).
+reason). A connection without negotiated spawn capability surfaces as
+`SpawnNotNegotiated`; `DriverGone` remains reserved for an async driver task
+that ended unexpectedly.
 
 Re-exports from `erly-trace-blocking`: `Recipe`, `Limits`, `Pattern`,
 `PatternScope`, `PatternAction`, `ProcessSelector`, `ProcessFlags`.

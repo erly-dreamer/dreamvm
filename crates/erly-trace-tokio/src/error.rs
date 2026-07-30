@@ -138,7 +138,7 @@ where
             },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
-            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
+            DriveError::SpawnNotNegotiated { .. } => Self::SpawnNotNegotiated(SpawnNotNegotiated),
         }
     }
 }
@@ -216,6 +216,20 @@ mod tests {
     fn spawn_not_negotiated_from_impl() {
         let err = TraceTokioClientError::from(SpawnNotNegotiated);
         assert!(matches!(err, TraceTokioClientError::SpawnNotNegotiated(_)));
+    }
+
+    #[test]
+    fn drive_spawn_not_negotiated_preserves_error_kind() {
+        let drive_error = DriveError::<MockAsyncError>::SpawnNotNegotiated {
+            label: "dbg:trace_port",
+        };
+
+        let error = TraceTokioClientError::from(drive_error);
+
+        assert!(matches!(
+            error,
+            TraceTokioClientError::SpawnNotNegotiated(_)
+        ));
     }
 
     #[test]
