@@ -1131,8 +1131,8 @@ fn map_iterator_decode_count(map: Term) -> Result<usize, Exception> {
     }
 }
 
-fn map_pair_list(pairs: Vec<MapPair>) -> Term {
-    pairs.into_iter().rev().fold(Term::nil(), |tail, pair| {
+fn map_pair_list(pairs: impl DoubleEndedIterator<Item = MapPair>) -> Term {
+    pairs.rev().fold(Term::nil(), |tail, pair| {
         Term::cons(Term::tuple(vec![pair.0, pair.1]), tail)
     })
 }
@@ -1156,8 +1156,8 @@ fn tagged_map_pair_list(pairs: Vec<TaggedMapPair>) -> Term {
 #[bif]
 fn map_iterator_paths(map: Term) -> Result<Term, Exception> {
     let pairs = snapshot_map_pairs(&map).ok_or_else(Exception::badarg)?;
-    let forward = pairs.clone();
-    let reverse = pairs.iter().rev().cloned().collect();
+    let forward = map_pair_list(pairs.iter().cloned());
+    let reverse = map_pair_list(pairs.iter().rev().cloned());
     let mut iterator = VecDeque::from(pairs);
     let mut mixed = Vec::new();
     loop {
@@ -1173,8 +1173,8 @@ fn map_iterator_paths(map: Term) -> Result<Term, Exception> {
     }
     let exhausted = iterator.pop_front().is_none() && iterator.pop_back().is_none();
     Ok(Term::tuple(vec![
-        map_pair_list(forward),
-        map_pair_list(reverse),
+        forward,
+        reverse,
         tagged_map_pair_list(mixed),
         Term::atom(atom(if exhausted { "true" } else { "false" })),
     ]))
