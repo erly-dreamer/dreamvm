@@ -150,7 +150,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     /// Attach a liveness probe run on every freshly-connected adapter
     /// before the pool declares the peer `Up`.
-    pub fn with_liveness_probe<P>(self, probe: P) -> Self
+    pub fn with_liveness_probe<P>(mut self, probe: P) -> Self
     where P: Fn(&mut A) -> Result<(), ConnectError> + Send + Sync + 'static;
 
     // Peer lifecycle.
