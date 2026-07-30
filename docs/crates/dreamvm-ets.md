@@ -113,9 +113,15 @@ behavior rather than silently rebuilding the table.
 ETS storage is independent of every process heap. Objects are copied into an
 off-heap arena on insert and copied into the caller's current arena on every
 object-returning read. The rule applies to lookup, traversal, matching, slots,
-folds, and updates—not just `ets:lookup/2`. Borrowing an input key while a table
-lock is held does not retain that process-owned term; an object returned from
-the table is still copied out in full.
+folds, and updates, not just `ets:lookup/2`. Borrowing an input key while a
+table lock is held does not retain that process-owned term; an object returned
+from the table is still copied out in full.
+
+`match_spec_compile/1` returns a magic reference whose payload owns the
+validated off-heap source graph. The graph is reclaimed with the final
+payload-bearing reference. A weak same-VM index permits ETF-round-tripped
+references to reattach only while that payload remains live, and removes its
+entry immediately when the payload is dropped.
 
 The `Stored` wrapper makes the copy-in boundary explicit. It can only be built
 or mutated through helpers that detach terms into table-owned storage. Read

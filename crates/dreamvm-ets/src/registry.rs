@@ -14,11 +14,11 @@
 //! take only the relevant storage lock after resolving the table.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_term::{
-    Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain, next_ref_counter,
-    ref_counter_words,
+    MagicPayload, Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain,
+    magic_ref_counter_words, next_ref_counter, ref_counter_words,
 };
 
 use dreamvm_bif_traits::BifProcess;
@@ -149,6 +149,25 @@ fn mint_local_ref(domain: &VmIdentityDomain) -> DreamRef {
         .expect("mint_local_ref: valid ref inputs")
 }
 
+type CompiledMatchSpecIndex = Mutex<HashMap<DreamRef, Weak<CompiledMatchSpec>>>;
+
+struct CompiledMatchSpec {
+    source: dreamvm_term::OffHeapTerm,
+    reference: DreamRef,
+    index: Weak<CompiledMatchSpecIndex>,
+}
+
+impl Drop for CompiledMatchSpec {
+    fn drop(&mut self) {
+        if let Some(index) = self.index.upgrade() {
+            index
+                .lock()
+                .expect("compiled match-spec index poisoned")
+                .remove(&self.reference);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // EtsRegistry
 // ---------------------------------------------------------------------------
@@ -181,11 +200,12 @@ pub struct EtsRegistry {
     /// integer-tid form (`TableId::to_term`) remains accepted as an internal
     /// round-trip shim for in-VM controllers that hold a `TableId` directly.
     ref_to_id: HashMap<DreamRef, TableId>,
-    /// Compiled match-spec store: a minted reference
-    /// (`ets:match_spec_compile/1`) -> the source spec it was compiled from.
-    /// The reference is opaque and `is_reference`-true like OTP's magic ref;
-    /// `match_spec_run/2` and `is_compiled_ms/1` resolve it here.
-    compiled_ms: HashMap<DreamRef, dreamvm_term::OffHeapTerm>,
+    /// Weak same-VM reattachment index for compiled match-spec magic refs.
+    ///
+    /// A live magic ref owns its validated source in the term payload. This
+    /// index lets an ETF-round-tripped ordinary ref recover that source without
+    /// retaining it after the final payload-bearing term is dropped.
+    compiled_ms: Arc<CompiledMatchSpecIndex>,
     /// Sparse reverse index for logical `safe_fixtable/2` holders.
     ///
     /// The per-table [`crate::table::Fixation`] remains authoritative for
@@ -216,7 +236,7 @@ impl EtsRegistry {
             named: HashMap::new(),
             tid_refs: HashMap::new(),
             ref_to_id: HashMap::new(),
-            compiled_ms: HashMap::new(),
+            compiled_ms: Arc::new(Mutex::new(HashMap::new())),
             fixed_tables_by_pid: Mutex::new(HashMap::new()),
             next_id: 1,
             max_tables: Self::DEFAULT_MAX_TABLES,
@@ -2298,11 +2318,13 @@ impl EtsRegistry {
     /// Compile a match specification into a compiled form that can be passed
     /// to `match_spec_run/2`.
     ///
-    /// Returns an opaque Erlang reference (`is_reference/1` is `true`, matching
-    /// OTP's magic ref) that resolves to the source spec via the registry's
-    /// `compiled_ms` side table.  `match_spec_run/2` looks the source up and
-    /// recompiles for each call -- correct because `MatchSpec` is a Rust IR,
-    /// not `Term`-encodable, so DREAM re-compiles on demand.
+    /// Returns an opaque Erlang magic reference (`is_reference/1` is `true`)
+    /// carrying a validated off-heap source graph. The graph is released with
+    /// the final payload-bearing term. A weak registry entry permits
+    /// same-session ETF round trips to reattach while the source remains live.
+    /// `MatchSpec` contains scheduler-local `Term` values, so `match_spec_run/2`
+    /// rebuilds that IR on the executing scheduler rather than putting it in
+    /// the cross-scheduler magic payload.
     ///
     /// N5 (ADR 0013 section 3): the handle is now an opaque reference rather
     /// than the structurally-inspectable `{'$dream_ms', Spec}` wrapper, so a
@@ -2312,18 +2334,28 @@ impl EtsRegistry {
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::match_spec_compile/1` (line 1185);
     /// the actual compilation is in `erts/emulator/beam/erl_db_util.c::db_match_compile`.
-    /// DREAM's round-trip-via-source approach is valid because
-    /// `match_spec_compile` is only a performance optimisation -- the spec is
-    /// intended to be compiled once and reused across many calls.  OTP itself
-    /// states "the compiled form is only valid in the current session" (docs).
+    /// OTP itself states "the compiled form is only valid in the current
+    /// session" (docs).
     pub fn match_spec_compile(&mut self, spec_term: &Term) -> Result<Term, EtsError> {
-        // Validate: attempt to compile; reject malformed specs with badarg.
-        compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
-        // Mint an opaque reference handle and remember its source spec.
-        let er = mint_local_ref(&self.identity_domain);
+        let source = dreamvm_term::OffHeapTerm::detach(spec_term);
+        compile_match_spec(source.as_term()).map_err(|_| EtsError::BadArg)?;
+        let reference = self
+            .identity_domain
+            .mint_magic_ref(magic_ref_counter_words(next_ref_counter()))
+            .expect("match-spec magic reference inputs are valid");
+        let compiled = Arc::new(CompiledMatchSpec {
+            source,
+            reference: reference.clone(),
+            index: Arc::downgrade(&self.compiled_ms),
+        });
         self.compiled_ms
-            .insert(er.clone(), dreamvm_term::OffHeapTerm::detach(spec_term));
-        Ok(Term::reference(er))
+            .lock()
+            .expect("compiled match-spec index poisoned")
+            .insert(reference.clone(), Arc::downgrade(&compiled));
+        Ok(Term::magic_reference(
+            reference,
+            MagicPayload::new(compiled),
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -2342,26 +2374,34 @@ impl EtsRegistry {
     /// forge a magic ref, so in C BEAM the embedded program is always valid by
     /// construction.
     ///
-    /// DREAM's compiled MS is now an opaque reference (N5) backed by the
-    /// registry's `compiled_ms` side table -- a user cannot forge it, exactly
-    /// like OTP's magic ref.  The recognizer returns `true` iff `term` is a
-    /// reference present in that table (a genuine `match_spec_compile/1`
-    /// result); any other term, including a raw match-spec list or a fabricated
-    /// reference, returns `false`.
+    /// DREAM's compiled MS is an opaque magic reference carrying a typed
+    /// program. A payload-less reference is recognized only when its identity
+    /// still resolves through the weak same-VM reattachment index.
     pub fn is_compiled_ms(&self, term: &Term) -> bool {
-        self.compiled_ms_source(term).is_some()
+        self.compiled_ms_program(term).is_some()
     }
 
-    /// Resolve a compiled-MS handle to its source spec.
+    /// Resolve a compiled-MS handle to its retained source.
     ///
-    /// Returns the stored source for a genuine `match_spec_compile/1`
-    /// reference, or `None` for anything else.
-    fn compiled_ms_source(&self, term: &Term) -> Option<&Term> {
+    /// Live magic refs use their in-term payload directly. A payload-less
+    /// reference produced by an ETF round trip can reattach only while another
+    /// live magic ref retains the program.
+    fn compiled_ms_program(&self, term: &Term) -> Option<Arc<CompiledMatchSpec>> {
+        if let Some(program) = term
+            .magic_payload()
+            .and_then(|payload| payload.downcast_arc::<CompiledMatchSpec>())
+        {
+            return Some(program);
+        }
         let ReprView::Ref(r) = term.view() else {
             return None;
         };
         r.local_parts(&self.identity_domain)?;
-        self.compiled_ms.get(r).map(|term| term.as_term())
+        self.compiled_ms
+            .lock()
+            .expect("compiled match-spec index poisoned")
+            .get(r)?
+            .upgrade()
     }
 
     // -----------------------------------------------------------------------
@@ -2374,10 +2414,10 @@ impl EtsRegistry {
         caller: &DreamPid,
         compiled_ms: &Term,
     ) -> Result<Vec<Term>, EtsError> {
-        let spec_source = self
-            .compiled_ms_source(compiled_ms)
+        let ms = self
+            .compiled_ms_program(compiled_ms)
             .ok_or(EtsError::BadArg)?;
-        let ms = compile_match_spec(spec_source).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec(ms.source.as_term()).map_err(|_| EtsError::BadArg)?;
         let items = term_to_list(list_term).ok_or(EtsError::BadArg)?;
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         Ok(items
@@ -6529,8 +6569,8 @@ mod tests {
     //     delegates to ets_match_spec_run_r_3 BIF
     //     (erts/emulator/beam/erl_db_util.c::ets_match_spec_run_r_3).
     //
-    // DREAM: match_spec_compile returns {'$dream_ms', OriginalSpec}; run
-    // re-derives the compiled form from the tag's payload.
+    // DREAM: match_spec_compile returns a payload-bearing magic reference and
+    // match_spec_run executes the retained typed program directly.
     // -----------------------------------------------------------------------
 
     /// `match_spec_compile/1` accepts a valid spec and returns an opaque
@@ -6553,6 +6593,62 @@ mod tests {
         assert!(
             reg.is_compiled_ms(&compiled),
             "the minted reference must be recognised as a compiled ms"
+        );
+        assert!(
+            compiled.magic_payload().is_some(),
+            "the reference must retain its validated source"
+        );
+    }
+
+    #[test]
+    fn compiled_match_spec_lifetime_follows_its_magic_reference() {
+        let mut reg = new_registry();
+        let spec = list_term(vec![tuple(vec![
+            atom("$1"),
+            Term::nil(),
+            list_term(vec![atom("$1")]),
+        ])]);
+        let compiled = reg.match_spec_compile(&spec).unwrap();
+        let ReprView::Ref(reference) = compiled.view() else {
+            panic!("compiled match spec must be reference-shaped");
+        };
+        let rehydrated = Term::reference(reference.clone());
+
+        assert!(
+            reg.is_compiled_ms(&rehydrated),
+            "a payload-less same-session ref reattaches while the source lives"
+        );
+        let caller = make_pid(1);
+        let input = list_term(vec![atom("value")]);
+        assert_eq!(
+            reg.match_spec_run(&input, &caller, &rehydrated).unwrap(),
+            input,
+            "the reattached source remains executable"
+        );
+        assert_eq!(
+            reg.compiled_ms
+                .lock()
+                .expect("compiled match-spec index poisoned")
+                .len(),
+            1
+        );
+
+        drop(compiled);
+
+        assert!(
+            !reg.is_compiled_ms(&rehydrated),
+            "the rehydrated ref expires with the final payload-bearing term"
+        );
+        assert_eq!(
+            reg.match_spec_run(&input, &caller, &rehydrated),
+            Err(EtsError::BadArg)
+        );
+        assert!(
+            reg.compiled_ms
+                .lock()
+                .expect("compiled match-spec index poisoned")
+                .is_empty(),
+            "dropping the source removes its weak reattachment entry"
         );
     }
 
