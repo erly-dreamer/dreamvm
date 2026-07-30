@@ -4863,12 +4863,19 @@ mod tests {
                     }
             })
             .collect();
+        let matching_label: Vec<_> = artifact_manifest
+            .definitions()
+            .iter()
+            .filter(|definition| definition.identity().entry_label() == retained.entry.0)
+            .collect();
         assert_eq!(
             bindable.len(),
             1,
-            "{}:{}/2 must have one bindable retained entry",
+            "{}:{}/2 must have one bindable retained entry; label={}, matching={matching_label:?}, rejected={:?}",
             case.fixture,
-            case.retained_function
+            case.retained_function,
+            retained.entry.0,
+            artifact_manifest.rejected_entries(),
         );
         if let Some(local_context_role) = case.local_context_role {
             assert_eq!(
@@ -5149,6 +5156,20 @@ mod tests {
             args: [20, 22],
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::Deoptimized,
+        });
+    }
+
+    #[test]
+    fn generated_recursive_static_catalog_deoptimizes_to_typed_bytecode() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "rec_mutual",
+            retained_function: "deopt_ev",
+            run_function: "deopt_call_ev",
+            args: [12, 42],
+            entry_role: dreamvm_native_code::NativeFunctionRole::FusedEntry,
+            local_context_role: Some(dreamvm_native_code::NativeFunctionRole::FusedBody),
             exact_source_fallback: false,
             execution: StaticExecutionExpectation::Deoptimized,
         });

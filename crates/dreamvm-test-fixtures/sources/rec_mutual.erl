@@ -19,12 +19,16 @@
 %%                      the optimiser cannot specialise a member away.
 %%   hev/hod         -- 2-function SCC holding a HEAP term in a Y slot across
 %%                      every cross-call (GC-survival gate). hev(N,T)=T.
+%%   deopt_ev/deopt_od
+%%                   -- 2-function SCC whose base multiplication overflows the
+%%                      native i64 specialization after mutual-call descent.
 %%   rev/rod         -- 2-function SCC that RAISES badarith at the base
 %%                      (`Bad + 1`, Bad not a number); the reconstructed
 %%                      stacktrace must interleave rev/rod exactly as the
 %%                      interpreter produces.
 -module(rec_mutual).
--export([ev/1, od/1, ta/1, mf/1, hev/2, traced_hev/2, rev/2]).
+-export([ev/1, od/1, ta/1, mf/1, hev/2, traced_hev/2]).
+-export([deopt_ev/2, deopt_call_ev/2, rev/2]).
 
 %% --- 2-function pure-cross SCC. ev(N) = od(N) = N (each step adds 1). ---
 ev(0) -> 0;
@@ -72,6 +76,21 @@ hod(N, T) when is_integer(N), N > 0 ->
 traced_hev(N, T) ->
     1 = erlang:trace(self(), true, [call]),
     hev(N, T).
+
+%% --- Mid-chain specialization miss. The wrapper supplies a large fixnum that
+%% native recursion carries to the base, where `T * T` overflows i64. The whole
+%% fused group must unwind and replay in bytecode, which produces the bignum.
+deopt_ev(0, T) -> T * T;
+deopt_ev(N, T) when is_integer(N), N > 0 ->
+    deopt_od(N - 1, T) + 1.
+
+deopt_od(0, T) -> T * T;
+deopt_od(N, T) when is_integer(N), N > 0 ->
+    deopt_ev(N - 1, T) + 1.
+
+deopt_call_ev(N, T) ->
+    _ = deopt_ev(N, 1099511627776),
+    T.
 
 %% --- Deep mutual RAISE. Descends N non-tail cross-calls holding Bad in Y; at
 %% the base `Bad + 1` raises badarith (Bad is not a number). The JIT must unwind

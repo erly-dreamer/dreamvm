@@ -27,11 +27,12 @@ natively in the generated release proof. Scheduler-local reload, delete, and
 purge retirement is certified for both recursive and fused publication.
 Required process call tracing has generated-release proof that it keeps
 ordinary and recursive retained text inactive and runs through typed bytecode
-fallback. A separate generated release proves an ordinary retained entry exits
-on a specialization miss and replays through typed bytecode. The retained
-recursive and fused deopt backstop retires complete publication groups until
-epoch reset. The remaining runtime-semantic certification is still open. AOT
-remains unavailable to users until the product-decision gate is complete.
+fallback. Separate generated releases prove specialization-miss replay for an
+ordinary retained entry and for a recursive group after native mutual-call
+descent. The retained recursive and fused deopt backstop retires complete
+publication groups until epoch reset. The remaining runtime-semantic
+certification is still open. AOT remains unavailable to users until the
+product-decision gate is complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -103,11 +104,12 @@ remains unavailable to users until the product-decision gate is complete.
 > local-call artifact. Reload, delete, and purge retirement are certified for
 > recursive and fused publication. Generated releases prove process call
 > tracing keeps otherwise retained ordinary and recursive entries on typed
-> bytecode fallback. An ordinary retained entry also has generated-release
-> proof of specialization-miss deoptimization to bytecode. Persistent recursive
-> or fused deoptimization retires the complete retained publication group until
-> epoch reset. Old-code execution, differential recursive deopt equivalence, and
-> broader semantic modes are the next runtime boundaries.
+> bytecode fallback. Generated releases prove specialization-miss replay for
+> both an ordinary retained entry and a recursive group after native mutual-call
+> descent. Persistent recursive or fused deoptimization retires the complete
+> retained publication group until epoch reset. Focused old-generation coverage
+> rejects retained text and executes the exact bytecode. Generated-release old
+> code and broader semantic modes are the next runtime boundaries.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -182,12 +184,16 @@ remains unavailable to users until the product-decision gate is complete.
   execution attempt or completion, and preserve the pinned C BEAM results
   through bytecode. A generated release also enters an ordinary retained entry
   with non-fixnum operands, observes no native completion after the guard miss,
-  and preserves the pinned C BEAM result through bytecode replay. Focused
-  retained-runtime coverage proves the deopt backstop retires complete recursive
-  and fused publication groups, records typed bytecode fallback for every
-  member, and permits fresh binding only after epoch reset. Old-code execution,
-  differential recursive deopt equivalence, and broader semantic-mode coverage
-  remain open.
+  and preserves the pinned C BEAM result through bytecode replay. A recursive
+  retained group receives only fixnum entry operands and descends through native
+  mutual calls before a base multiplication overflows the i64 specialization;
+  the generated release observes no native completion and preserves the pinned
+  C BEAM result through whole-group bytecode replay. Focused retained-runtime
+  coverage proves the deopt backstop retires complete recursive and fused
+  publication groups, records typed bytecode fallback for every member, and
+  permits fresh binding only after epoch reset. Focused old-generation coverage
+  rejects retained text and executes the exact old bytecode. Generated-release
+  old-code and broader semantic-mode coverage remain open.
 
 ### A4 — certification and product decision
 
@@ -227,12 +233,13 @@ closure in one generation-owned group before publication. A generated release
 executes a retained fused wrapper and body with exact linked material identity
 and the pinned C BEAM result. Process call tracing keeps otherwise retained
 ordinary and recursive entries on typed bytecode fallback in generated
-releases. An ordinary retained entry also exits on a specialization miss and
-replays through typed bytecode with the pinned C BEAM result. Persistent
-recursive or fused deoptimization retires the complete retained publication
-group until epoch reset. Unsupported roles and nonrecursive multi-definition
-roots stay on typed bytecode fallback, with a real local-call artifact
-certifying the latter policy.
+releases. Generated releases prove specialization-miss replay for an ordinary
+retained entry and for a recursive group after native mutual-call descent.
+Persistent recursive or fused deoptimization retires the complete retained
+publication group until epoch reset. Focused old-generation coverage rejects
+retained text and runs through exact bytecode. Unsupported roles and
+nonrecursive multi-definition roots stay on typed bytecode fallback, with a
+real local-call artifact certifying the latter policy.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the
@@ -312,11 +319,13 @@ generation-owned material store and `CodeCtx`, dispatch binding, and execution
 are complete for ordinary, recursive SCC, and fused-wrapper catalog entries.
 Reload, delete, and purge retirement are certified for those entries.
 Generated-release certification covers ordinary and recursive native execution
-and traced ordinary and recursive bytecode fallback. Ordinary retained
-specialization-miss replay is also certified. Nonrecursive multi-definition
-roots are certified typed fallback. Focused deopt-backstop coverage retires
-complete recursive and fused publication groups until epoch reset. Differential
-recursive deopt equivalence and broader runtime-semantic certification remain
+and traced ordinary and recursive bytecode fallback. Ordinary and recursive
+specialization-miss replay are also certified, with the recursive case
+descending through native mutual calls. Nonrecursive multi-definition roots are
+certified typed fallback. Focused deopt-backstop coverage retires complete
+recursive and fused publication groups until epoch reset, and focused
+old-generation coverage rejects retained text before exact bytecode execution.
+Generated-release old-code and broader runtime-semantic certification remain
 open.
 
 If object emission later widens to material-bearing plans, the
