@@ -25,8 +25,9 @@
 //!
 //! ## Non-Linux / fallback
 //!
-//! Portable read/write loop with 128 KB chunks (2x OTP's 64 KB) using
-//! `rustix::io::{read, write}`.
+//! Portable read/write loop with chunks up to 128 KB (2x OTP's 64 KB) using
+//! `rustix::io::{read, write}`. Finite limits below one chunk bound the
+//! userspace buffer to that limit.
 //!
 //! ## Worker dispatch
 //!
@@ -279,23 +280,27 @@ fn transfer_copy_file_range(
 /// identical semantics to OTP's `file:copy_opened_int/4` which calls
 /// `file:read/2` + `file:write/2` on the live handles.
 ///
-/// Chunk size: 128 KB, 2x OTP's 64 KB, matching the chunk size used in
-/// `sendfile.rs` for consistency.
+/// Maximum chunk size: 128 KB, 2x OTP's 64 KB, matching the chunk size used in
+/// `sendfile.rs` for consistency. A smaller finite limit bounds the initial
+/// allocation to the most bytes this call can copy.
 ///
 /// OTP reference: `file:copy_opened_int/4`.
 fn transfer_readwrite(src: &File, dst: &File, limit: u64) -> Result<u64, PosixError> {
     use rustix::io::{read, write};
     use std::os::unix::io::AsFd;
 
-    const CHUNK: usize = 128 * 1024;
-    let mut buf = vec![0u8; CHUNK];
+    let buffer_len = readwrite_buffer_len(limit);
+    if buffer_len == 0 {
+        return Ok(0);
+    }
+    let mut buf = vec![0u8; buffer_len];
     let mut copied_total: u64 = 0;
 
     loop {
         let want = if limit == u64::MAX {
-            CHUNK
+            buffer_len
         } else {
-            std::cmp::min(limit - copied_total, CHUNK as u64) as usize
+            std::cmp::min(limit - copied_total, buffer_len as u64) as usize
         };
         if want == 0 {
             break;
@@ -313,6 +318,16 @@ fn transfer_readwrite(src: &File, dst: &File, limit: u64) -> Result<u64, PosixEr
         copied_total += n_read as u64;
     }
     Ok(copied_total)
+}
+
+const READWRITE_CHUNK: usize = 128 * 1024;
+
+fn readwrite_buffer_len(limit: u64) -> usize {
+    if limit == u64::MAX {
+        READWRITE_CHUNK
+    } else {
+        std::cmp::min(limit, READWRITE_CHUNK as u64) as usize
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +400,39 @@ mod tests {
 
     fn path_term(path: &std::path::Path) -> Term {
         Term::binary(path.as_os_str().as_encoded_bytes().to_vec())
+    }
+
+    #[test]
+    fn readwrite_buffer_is_bounded_by_the_copy_limit() {
+        assert_eq!(readwrite_buffer_len(0), 0);
+        assert_eq!(readwrite_buffer_len(64), 64);
+        assert_eq!(
+            readwrite_buffer_len(READWRITE_CHUNK as u64),
+            READWRITE_CHUNK
+        );
+        assert_eq!(
+            readwrite_buffer_len(READWRITE_CHUNK as u64 + 1),
+            READWRITE_CHUNK
+        );
+        assert_eq!(readwrite_buffer_len(u64::MAX), READWRITE_CHUNK);
+    }
+
+    #[test]
+    fn readwrite_fallback_copies_a_small_finite_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("source");
+        let dst_path = dir.path().join("destination");
+        let content: Vec<u8> = (0..=255).collect();
+        std::fs::write(&src_path, &content).expect("write source");
+        let src = File::open(src_path).expect("open source");
+        let dst = File::create(&dst_path).expect("create destination");
+
+        assert_eq!(transfer_readwrite(&src, &dst, 64), Ok(64));
+        drop(dst);
+        assert_eq!(
+            std::fs::read(dst_path).expect("read destination"),
+            content[..64]
+        );
     }
 
     /// A scheduler-attributed path copy must return before the filesystem work

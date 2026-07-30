@@ -1471,7 +1471,7 @@ pub fn bif_prim_file_altname_1(_path: Term) -> Result<Term, Exception> {
 ///
 /// On Linux: tries `copy_file_range(2)` first (zero-copy kernel path); falls
 /// back to a read/write loop on `ENOSYS` / `EXDEV`. On non-Linux: read/write
-/// loop with 128 KB chunks.
+/// loop with chunks up to 128 KB, bounded by a smaller finite copy length.
 ///
 /// OTP references: `prim_file:copy/3` and `file:copy_opened_int/4`.
 pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> NativeOutcome {

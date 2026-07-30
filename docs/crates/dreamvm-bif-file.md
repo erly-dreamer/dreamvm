@@ -166,6 +166,9 @@ The portable `copy` and `sendfile` write loops retry short writes but require
 each successful write to consume at least one byte. A non-empty zero-progress
 write follows erly's ordinary `WriteZero` to `enospc` mapping, releasing the
 worker with a typed error instead of spinning indefinitely.
+The portable `copy` fallback allocates at most its 128 KiB transfer chunk and
+bounds that buffer by a smaller finite byte limit. A zero-byte copy allocates no
+transfer buffer.
 
 The `dirty_offload` benchmark measures the handoff cost and the point at which
 offloading becomes worthwhile:
