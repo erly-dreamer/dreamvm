@@ -98,7 +98,7 @@
 
 use core::cmp::Ordering;
 
-use crate::term::{BigInt, Export, NativeRecord, NewFun, Sign, Term};
+use crate::term::{BigInt, Export, Sign, Term};
 
 /// Compare two [`Term`]s in Erlang standard term order.
 ///
@@ -173,62 +173,204 @@ fn type_rank(t: &Term) -> u8 {
     }
 }
 
-/// The full recursive comparator. `exact` selects OTP's exact number
-/// ordering (used for map keys); see the module docs.
+/// The full comparator. `exact` selects OTP's exact number ordering
+/// (used for map keys); see the module docs.
 fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
-    let ra = type_rank(a);
-    let rb = type_rank(b);
-    if ra != rb {
-        return ra.cmp(&rb);
-    }
+    let mut frames = vec![CompareFrame::Terms { a, b, exact }];
+    let mut maps = Vec::new();
+    let mut result = Ordering::Equal;
 
-    match (a, b) {
-        // Numbers (rank 0): any pair of integer/float variants.
-        _ if ra == 0 => cmp_numbers(a, b, exact),
+    while let Some(frame) = frames.pop() {
+        match frame {
+            CompareFrame::Terms { a, b, exact } => {
+                let rank = type_rank(a);
+                let other_rank = type_rank(b);
+                if rank != other_rank {
+                    result = rank.cmp(&other_rank);
+                    continue;
+                }
 
-        (Term::Atom(x), Term::Atom(y)) => x.cmp(y),
-
-        (Term::Reference(x), Term::Reference(y)) => x
-            .node()
-            .cmp(y.node())
-            .then_with(|| x.creation().cmp(&y.creation()))
-            .then_with(|| x.ids().cmp(y.ids())),
-
-        // Funs (rank 3): Export and/or NewFun.
-        _ if ra == 3 => cmp_fun(a, b, exact),
-
-        (Term::Port(x), Term::Port(y)) => x.cmp(y),
-        (Term::Pid(x), Term::Pid(y)) => x.cmp(y),
-
-        (Term::Tuple(x), Term::Tuple(y)) => {
-            x.len().cmp(&y.len()).then_with(|| cmp_elems(x, y, exact))
+                match (a, b) {
+                    _ if rank == 0 => result = cmp_numbers(a, b, exact),
+                    (Term::Atom(x), Term::Atom(y)) => result = x.cmp(y),
+                    (Term::Reference(x), Term::Reference(y)) => {
+                        result = x
+                            .node()
+                            .cmp(y.node())
+                            .then_with(|| x.creation().cmp(&y.creation()))
+                            .then_with(|| x.ids().cmp(y.ids()));
+                    }
+                    (Term::Export(x), Term::Export(y)) => result = cmp_export(x, y),
+                    (Term::NewFun(x), Term::NewFun(y)) => {
+                        result = x
+                            .module
+                            .cmp(&y.module)
+                            .then_with(|| x.index.cmp(&y.index))
+                            .then_with(|| x.old_uniq.cmp(&y.old_uniq))
+                            .then_with(|| x.free_vars.len().cmp(&y.free_vars.len()));
+                        if result == Ordering::Equal {
+                            frames.push(CompareFrame::Sequence {
+                                a: &x.free_vars,
+                                b: &y.free_vars,
+                                index: 0,
+                                exact,
+                            });
+                        }
+                    }
+                    (Term::Export(_), Term::NewFun(_)) => result = Ordering::Greater,
+                    (Term::NewFun(_), Term::Export(_)) => result = Ordering::Less,
+                    (Term::Port(x), Term::Port(y)) => result = x.cmp(y),
+                    (Term::Pid(x), Term::Pid(y)) => result = x.cmp(y),
+                    (Term::Tuple(x), Term::Tuple(y)) => {
+                        result = x.len().cmp(&y.len());
+                        if result == Ordering::Equal {
+                            frames.push(CompareFrame::Sequence {
+                                a: x,
+                                b: y,
+                                index: 0,
+                                exact,
+                            });
+                        }
+                    }
+                    (Term::NativeRecord(x), Term::NativeRecord(y)) => {
+                        result = x
+                            .module
+                            .cmp(&y.module)
+                            .then_with(|| x.name.cmp(&y.name))
+                            .then_with(|| x.is_exported.cmp(&y.is_exported))
+                            .then_with(|| x.fields.len().cmp(&y.fields.len()));
+                        if result == Ordering::Equal {
+                            for (left, right) in x.fields.iter().zip(&y.fields) {
+                                result = left.0.cmp(&right.0);
+                                if result != Ordering::Equal {
+                                    break;
+                                }
+                            }
+                        }
+                        if result == Ordering::Equal {
+                            frames.push(CompareFrame::RecordValues {
+                                a: &x.fields,
+                                b: &y.fields,
+                                index: 0,
+                                exact,
+                            });
+                        }
+                    }
+                    (Term::Map(x), Term::Map(y)) => {
+                        result = x.len().cmp(&y.len());
+                        if result == Ordering::Equal && !x.is_empty() {
+                            let map = maps.len();
+                            maps.push(MapCompare::new(x, y, exact));
+                            frames.push(CompareFrame::Map(map));
+                        }
+                    }
+                    (Term::Nil, Term::Nil) => result = Ordering::Equal,
+                    (Term::List { .. }, Term::List { .. }) => {
+                        result = Ordering::Equal;
+                        frames.push(CompareFrame::List {
+                            a: ListCursor::new(a),
+                            b: ListCursor::new(b),
+                            exact,
+                        });
+                    }
+                    _ if rank == 11 => result = cmp_bitstring(a, b),
+                    _ => unreachable!("same-rank terms not covered: {rank}"),
+                }
+            }
+            CompareFrame::Sequence { a, b, index, exact } => {
+                if result == Ordering::Equal && index < a.len() {
+                    frames.push(CompareFrame::Sequence {
+                        a,
+                        b,
+                        index: index + 1,
+                        exact,
+                    });
+                    frames.push(CompareFrame::Terms {
+                        a: &a[index],
+                        b: &b[index],
+                        exact,
+                    });
+                }
+            }
+            CompareFrame::RecordValues { a, b, index, exact } => {
+                if result == Ordering::Equal && index < a.len() {
+                    frames.push(CompareFrame::RecordValues {
+                        a,
+                        b,
+                        index: index + 1,
+                        exact,
+                    });
+                    frames.push(CompareFrame::Terms {
+                        a: &a[index].1,
+                        b: &b[index].1,
+                        exact,
+                    });
+                }
+            }
+            CompareFrame::List {
+                mut a,
+                mut b,
+                exact,
+            } => {
+                if result != Ordering::Equal {
+                    continue;
+                }
+                a.normalize();
+                b.normalize();
+                match (a.head(), b.head()) {
+                    (Some(a_head), Some(b_head)) => {
+                        a.advance();
+                        b.advance();
+                        frames.push(CompareFrame::List { a, b, exact });
+                        frames.push(CompareFrame::Terms {
+                            a: a_head,
+                            b: b_head,
+                            exact,
+                        });
+                    }
+                    (None, None) => frames.push(CompareFrame::Terms {
+                        a: a.tail,
+                        b: b.tail,
+                        exact,
+                    }),
+                    (None, Some(_)) => result = type_rank(a.tail).cmp(&10),
+                    (Some(_), None) => result = 10.cmp(&type_rank(b.tail)),
+                }
+            }
+            CompareFrame::Map(map) => {
+                drive_map_comparison(map, &mut maps, &mut frames, &mut result);
+            }
         }
-
-        (Term::NativeRecord(x), Term::NativeRecord(y)) => cmp_record(x, y, exact),
-
-        (Term::Map(x), Term::Map(y)) => cmp_map(x, y, exact),
-
-        (Term::Nil, Term::Nil) => Ordering::Equal,
-
-        (Term::List { .. }, Term::List { .. }) => cmp_list(a, b, exact),
-
-        // Bitstrings (rank 11): Binary and/or BitBinary.
-        _ if ra == 11 => cmp_bitstring(a, b),
-
-        // Every same-rank case is enumerated above.
-        _ => unreachable!("same-rank terms not covered: {ra}"),
     }
+
+    debug_assert!(maps.is_empty());
+    result
 }
 
-/// Element-by-element comparison of two slices, then by length.
-fn cmp_elems(a: &[Term], b: &[Term], exact: bool) -> Ordering {
-    for (x, y) in a.iter().zip(b) {
-        let c = cmp(x, y, exact);
-        if c != Ordering::Equal {
-            return c;
-        }
-    }
-    a.len().cmp(&b.len())
+enum CompareFrame<'a> {
+    Terms {
+        a: &'a Term,
+        b: &'a Term,
+        exact: bool,
+    },
+    Sequence {
+        a: &'a [Term],
+        b: &'a [Term],
+        index: usize,
+        exact: bool,
+    },
+    RecordValues {
+        a: &'a [(erly_symbols::Atom, Term)],
+        b: &'a [(erly_symbols::Atom, Term)],
+        index: usize,
+        exact: bool,
+    },
+    List {
+        a: ListCursor<'a>,
+        b: ListCursor<'a>,
+        exact: bool,
+    },
+    Map(usize),
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +590,7 @@ fn shifted_magnitude_byte(mag: &[u8], shift: u32, index: usize) -> u8 {
 // Lists
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct ListCursor<'a> {
     elements: &'a [Term],
     index: usize,
@@ -489,94 +632,356 @@ impl<'a> ListCursor<'a> {
     }
 }
 
-fn cmp_list(a: &Term, b: &Term, exact: bool) -> Ordering {
-    let mut a = ListCursor::new(a);
-    let mut b = ListCursor::new(b);
-    loop {
-        a.normalize();
-        b.normalize();
-        match (a.head(), b.head()) {
-            (Some(a_head), Some(b_head)) => {
-                let c = cmp(a_head, b_head, exact);
-                if c != Ordering::Equal {
-                    return c;
-                }
-                a.advance();
-                b.advance();
-            }
-            (None, None) => return cmp(a.tail, b.tail, exact),
-            // `normalize` consumed every list-valued tail, so the exhausted
-            // side is a non-list tail while the other side remains a cons.
-            // Their cross-type rank decides the order without reconstructing
-            // and deep-cloning the remaining list suffix.
-            (None, Some(_)) => return type_rank(a.tail).cmp(&10),
-            (Some(_), None) => return 10.cmp(&type_rank(b.tail)),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Maps
 // ---------------------------------------------------------------------------
 
 const FLATMAP_LIMIT: usize = 32;
 
-fn cmp_map(a: &[(Term, Term)], b: &[(Term, Term)], exact: bool) -> Ordering {
-    match a.len().cmp(&b.len()) {
-        Ordering::Equal => {}
-        other => return other,
-    }
-    if a.is_empty() {
-        return Ordering::Equal;
-    }
-
-    if a.len() <= FLATMAP_LIMIT {
-        let mut ai = [0; FLATMAP_LIMIT];
-        let mut bi = [0; FLATMAP_LIMIT];
-        for (index, slot) in ai[..a.len()].iter_mut().enumerate() {
-            *slot = index;
-        }
-        for (index, slot) in bi[..b.len()].iter_mut().enumerate() {
-            *slot = index;
-        }
-        return cmp_map_in_key_order(a, b, &mut ai[..a.len()], &mut bi[..b.len()], exact);
-    }
-
-    let mut indices = Vec::with_capacity(a.len().saturating_mul(2));
-    indices.extend(0..a.len());
-    indices.extend(0..b.len());
-    let (ai, bi) = indices.split_at_mut(a.len());
-    cmp_map_in_key_order(a, b, ai, bi, exact)
+#[cfg(test)]
+thread_local! {
+    static MAP_SORT_COMPARISONS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
 }
 
-fn cmp_map_in_key_order(
-    a: &[(Term, Term)],
-    b: &[(Term, Term)],
-    ai: &mut [usize],
-    bi: &mut [usize],
-    exact: bool,
-) -> Ordering {
-    // Keys are compared in exact order; sort each map's pairs by key
-    // into that order first. Map keys are unique (the decoder rejects
-    // duplicates), so the sort is unambiguous.
-    ai.sort_unstable_by(|&p, &q| cmp(&a[p].0, &a[q].0, true));
-    bi.sort_unstable_by(|&p, &q| cmp(&b[p].0, &b[q].0, true));
+#[cfg(test)]
+fn note_map_sort_comparison() {
+    MAP_SORT_COMPARISONS.with(|count| count.set(count.get() + 1));
+}
 
-    // Keys first (exact), then values (ambient mode) -- matching OTP's
-    // two-phase flatmap comparison.
-    for (&pa, &pb) in ai.iter().zip(bi.iter()) {
-        let c = cmp(&a[pa].0, &b[pb].0, true);
-        if c != Ordering::Equal {
-            return c;
+#[cfg(test)]
+fn reset_map_sort_comparisons() {
+    MAP_SORT_COMPARISONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn map_sort_comparisons() -> usize {
+    MAP_SORT_COMPARISONS.with(std::cell::Cell::get)
+}
+
+struct MapCompare<'a> {
+    a: &'a [(Term, Term)],
+    b: &'a [(Term, Term)],
+    indices: MapIndices,
+    phase: MapPhase,
+    exact: bool,
+}
+
+impl<'a> MapCompare<'a> {
+    fn new(a: &'a [(Term, Term)], b: &'a [(Term, Term)], exact: bool) -> Self {
+        let len = a.len();
+        let mut indices = MapIndices {
+            flat: [0; FLATMAP_LIMIT * 4],
+            heap: Vec::new(),
+        };
+        if len <= FLATMAP_LIMIT {
+            for index in 0..len {
+                indices.flat[index] = index;
+                indices.flat[FLATMAP_LIMIT + index] = index;
+            }
+        } else {
+            indices.heap.reserve(len.saturating_mul(4));
+            indices.heap.extend(0..len);
+            indices.heap.extend(0..len);
+            indices.heap.resize(len.saturating_mul(4), 0);
+        }
+        Self {
+            a,
+            b,
+            indices,
+            phase: MapPhase::Merge {
+                side: MapSide::A,
+                width: 1,
+                start: 0,
+                left: 0,
+                right: 1,
+                out: 0,
+            },
+            exact,
         }
     }
-    for (&pa, &pb) in ai.iter().zip(bi.iter()) {
-        let c = cmp(&a[pa].1, &b[pb].1, exact);
-        if c != Ordering::Equal {
-            return c;
+
+    fn index(&self, side: MapSide, position: usize) -> usize {
+        self.buffer_index(side, MapBuffer::Order, position)
+    }
+
+    fn buffer_index(&self, side: MapSide, buffer: MapBuffer, position: usize) -> usize {
+        let len = self.a.len();
+        if self.a.len() <= FLATMAP_LIMIT {
+            let offset = match (buffer, side) {
+                (MapBuffer::Order, MapSide::A) => 0,
+                (MapBuffer::Order, MapSide::B) => FLATMAP_LIMIT,
+                (MapBuffer::Scratch, MapSide::A) => FLATMAP_LIMIT * 2,
+                (MapBuffer::Scratch, MapSide::B) => FLATMAP_LIMIT * 3,
+            };
+            self.indices.flat[offset + position]
+        } else {
+            let offset = match (buffer, side) {
+                (MapBuffer::Order, MapSide::A) => 0,
+                (MapBuffer::Order, MapSide::B) => len,
+                (MapBuffer::Scratch, MapSide::A) => len * 2,
+                (MapBuffer::Scratch, MapSide::B) => len * 3,
+            };
+            self.indices.heap[offset + position]
         }
     }
-    Ordering::Equal
+
+    fn set_scratch(&mut self, side: MapSide, position: usize, value: usize) {
+        let len = self.a.len();
+        if len <= FLATMAP_LIMIT {
+            let offset = match side {
+                MapSide::A => FLATMAP_LIMIT * 2,
+                MapSide::B => FLATMAP_LIMIT * 3,
+            };
+            self.indices.flat[offset + position] = value;
+        } else {
+            let offset = match side {
+                MapSide::A => len * 2,
+                MapSide::B => len * 3,
+            };
+            self.indices.heap[offset + position] = value;
+        }
+    }
+
+    fn finish_merge_pass(&mut self, side: MapSide) {
+        let len = self.a.len();
+        for position in 0..len {
+            let value = self.buffer_index(side, MapBuffer::Scratch, position);
+            if len <= FLATMAP_LIMIT {
+                let offset = match side {
+                    MapSide::A => 0,
+                    MapSide::B => FLATMAP_LIMIT,
+                };
+                self.indices.flat[offset + position] = value;
+            } else {
+                let offset = match side {
+                    MapSide::A => 0,
+                    MapSide::B => len,
+                };
+                self.indices.heap[offset + position] = value;
+            }
+        }
+    }
+}
+
+struct MapIndices {
+    flat: [usize; FLATMAP_LIMIT * 4],
+    heap: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum MapBuffer {
+    Order,
+    Scratch,
+}
+
+#[derive(Clone, Copy)]
+enum MapSide {
+    A,
+    B,
+}
+
+#[derive(Clone, Copy)]
+enum MapPhase {
+    Merge {
+        side: MapSide,
+        width: usize,
+        start: usize,
+        left: usize,
+        right: usize,
+        out: usize,
+    },
+    MergeCompared {
+        side: MapSide,
+        width: usize,
+        start: usize,
+        left: usize,
+        right: usize,
+        out: usize,
+    },
+    Keys(usize),
+    Values(usize),
+}
+
+fn drive_map_comparison<'a>(
+    map: usize,
+    maps: &mut Vec<MapCompare<'a>>,
+    frames: &mut Vec<CompareFrame<'a>>,
+    result: &mut Ordering,
+) {
+    let phase = maps[map].phase;
+    let len = maps[map].a.len();
+    match phase {
+        MapPhase::Merge {
+            side, width, start, ..
+        } if start >= len => {
+            maps[map].finish_merge_pass(side);
+            maps[map].phase = if width.saturating_mul(2) >= len {
+                match side {
+                    MapSide::A => MapPhase::Merge {
+                        side: MapSide::B,
+                        width: 1,
+                        start: 0,
+                        left: 0,
+                        right: 1,
+                        out: 0,
+                    },
+                    MapSide::B => MapPhase::Keys(0),
+                }
+            } else {
+                let width = width.saturating_mul(2);
+                MapPhase::Merge {
+                    side,
+                    width,
+                    start: 0,
+                    left: 0,
+                    right: width,
+                    out: 0,
+                }
+            };
+            frames.push(CompareFrame::Map(map));
+        }
+        MapPhase::Merge {
+            side,
+            width,
+            start,
+            mut left,
+            mut right,
+            mut out,
+        } => {
+            let middle = start.saturating_add(width).min(len);
+            let end = start.saturating_add(width.saturating_mul(2)).min(len);
+            if left >= middle || right >= end {
+                while left < middle {
+                    let value = maps[map].buffer_index(side, MapBuffer::Order, left);
+                    maps[map].set_scratch(side, out, value);
+                    left += 1;
+                    out += 1;
+                }
+                while right < end {
+                    let value = maps[map].buffer_index(side, MapBuffer::Order, right);
+                    maps[map].set_scratch(side, out, value);
+                    right += 1;
+                    out += 1;
+                }
+                let start = start.saturating_add(width.saturating_mul(2));
+                maps[map].phase = MapPhase::Merge {
+                    side,
+                    width,
+                    start,
+                    left: start,
+                    right: start.saturating_add(width),
+                    out: start,
+                };
+                frames.push(CompareFrame::Map(map));
+                return;
+            }
+
+            let (left_term, right_term) = {
+                let state = &maps[map];
+                let left = state.buffer_index(side, MapBuffer::Order, left);
+                let right = state.buffer_index(side, MapBuffer::Order, right);
+                let pairs = match side {
+                    MapSide::A => state.a,
+                    MapSide::B => state.b,
+                };
+                (&pairs[left].0, &pairs[right].0)
+            };
+            maps[map].phase = MapPhase::MergeCompared {
+                side,
+                width,
+                start,
+                left,
+                right,
+                out,
+            };
+            #[cfg(test)]
+            note_map_sort_comparison();
+            *result = Ordering::Equal;
+            frames.push(CompareFrame::Map(map));
+            frames.push(CompareFrame::Terms {
+                a: left_term,
+                b: right_term,
+                exact: true,
+            });
+        }
+        MapPhase::MergeCompared {
+            side,
+            width,
+            start,
+            mut left,
+            mut right,
+            out,
+        } => {
+            let selected = if *result == Ordering::Greater {
+                let selected = maps[map].buffer_index(side, MapBuffer::Order, right);
+                right += 1;
+                selected
+            } else {
+                let selected = maps[map].buffer_index(side, MapBuffer::Order, left);
+                left += 1;
+                selected
+            };
+            maps[map].set_scratch(side, out, selected);
+            maps[map].phase = MapPhase::Merge {
+                side,
+                width,
+                start,
+                left,
+                right,
+                out: out + 1,
+            };
+            *result = Ordering::Equal;
+            frames.push(CompareFrame::Map(map));
+        }
+        MapPhase::Keys(_) if *result != Ordering::Equal => {
+            debug_assert_eq!(map + 1, maps.len());
+            maps.pop();
+        }
+        MapPhase::Keys(index) if index == len => {
+            maps[map].phase = MapPhase::Values(0);
+            frames.push(CompareFrame::Map(map));
+        }
+        MapPhase::Keys(index) => {
+            let (left, right) = {
+                let state = &maps[map];
+                let left = state.index(MapSide::A, index);
+                let right = state.index(MapSide::B, index);
+                (&state.a[left].0, &state.b[right].0)
+            };
+            maps[map].phase = MapPhase::Keys(index + 1);
+            frames.push(CompareFrame::Map(map));
+            frames.push(CompareFrame::Terms {
+                a: left,
+                b: right,
+                exact: true,
+            });
+        }
+        MapPhase::Values(_) if *result != Ordering::Equal => {
+            debug_assert_eq!(map + 1, maps.len());
+            maps.pop();
+        }
+        MapPhase::Values(index) if index == len => {
+            debug_assert_eq!(map + 1, maps.len());
+            maps.pop();
+        }
+        MapPhase::Values(index) => {
+            let (left, right, exact) = {
+                let state = &maps[map];
+                let left = state.index(MapSide::A, index);
+                let right = state.index(MapSide::B, index);
+                (&state.a[left].1, &state.b[right].1, state.exact)
+            };
+            maps[map].phase = MapPhase::Values(index + 1);
+            frames.push(CompareFrame::Map(map));
+            frames.push(CompareFrame::Terms {
+                a: left,
+                b: right,
+                exact,
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -637,58 +1042,14 @@ fn cmp_bitstring(a: &Term, b: &Term) -> Ordering {
 }
 
 // ---------------------------------------------------------------------------
-// Funs and native records (structural; not oracle-verified)
+// Funs
 // ---------------------------------------------------------------------------
-
-fn cmp_fun(a: &Term, b: &Term, exact: bool) -> Ordering {
-    match (a, b) {
-        (Term::Export(x), Term::Export(y)) => cmp_export(x, y),
-        (Term::NewFun(x), Term::NewFun(y)) => cmp_newfun(x, y, exact),
-        // External funs (Export) compare greater than local ones (NewFun).
-        (Term::Export(_), Term::NewFun(_)) => Ordering::Greater,
-        (Term::NewFun(_), Term::Export(_)) => Ordering::Less,
-        _ => unreachable!("cmp_fun on non-fun terms"),
-    }
-}
 
 fn cmp_export(x: &Export, y: &Export) -> Ordering {
     x.module
         .cmp(&y.module)
         .then_with(|| x.function.cmp(&y.function))
         .then_with(|| x.arity.cmp(&y.arity))
-}
-
-fn cmp_newfun(x: &NewFun, y: &NewFun, exact: bool) -> Ordering {
-    x.module
-        .cmp(&y.module)
-        .then_with(|| x.index.cmp(&y.index))
-        .then_with(|| x.old_uniq.cmp(&y.old_uniq))
-        .then_with(|| x.free_vars.len().cmp(&y.free_vars.len()))
-        .then_with(|| cmp_elems(&x.free_vars, &y.free_vars, exact))
-}
-
-fn cmp_record(x: &NativeRecord, y: &NativeRecord, exact: bool) -> Ordering {
-    x.module
-        .cmp(&y.module)
-        .then_with(|| x.name.cmp(&y.name))
-        .then_with(|| x.is_exported.cmp(&y.is_exported))
-        .then_with(|| x.fields.len().cmp(&y.fields.len()))
-        .then_with(|| {
-            // Field keys (atoms) first, then field values.
-            for (fa, fb) in x.fields.iter().zip(&y.fields) {
-                let c = fa.0.cmp(&fb.0);
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            for (fa, fb) in x.fields.iter().zip(&y.fields) {
-                let c = cmp(&fa.1, &fb.1, exact);
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            Ordering::Equal
-        })
 }
 
 #[cfg(test)]
@@ -912,6 +1273,29 @@ mod tests {
     }
 
     #[test]
+    fn wide_map_key_sorting_stays_n_log_n() {
+        const LEN: usize = 1_024;
+
+        let ascending: Vec<_> = (0..LEN)
+            .map(|key| (Term::Integer(key as i32), atom("value")))
+            .collect();
+        let descending: Vec<_> = (0..LEN)
+            .rev()
+            .map(|key| (Term::Integer(key as i32), atom("value")))
+            .collect();
+
+        reset_map_sort_comparisons();
+        eq(&Term::Map(ascending), &Term::Map(descending));
+
+        let comparisons = map_sort_comparisons();
+        let bound = 4 * LEN * LEN.ilog2() as usize;
+        assert!(
+            comparisons <= bound,
+            "map sorting used {comparisons} key comparisons, expected at most {bound}"
+        );
+    }
+
+    #[test]
     fn map_keys_use_exact_order() {
         // In exact key mode an integer key sorts before a float key of
         // equal value, so #{1 => a} and #{1.0 => a} are distinct maps
@@ -939,5 +1323,89 @@ mod tests {
     fn reflexive_equal() {
         let t = Term::Tuple(vec![atom("ok"), Term::SmallInteger(42), float(1.5)]);
         eq(&t, &t.clone());
+    }
+
+    #[test]
+    fn deeply_nested_compounds_compare_on_a_small_stack() {
+        fn nested_tuple(mut term: Term, depth: usize) -> Term {
+            for _ in 0..depth {
+                term = Term::Tuple(vec![term]);
+            }
+            term
+        }
+
+        fn nested_list(mut term: Term, depth: usize) -> Term {
+            for _ in 0..depth {
+                term = Term::List {
+                    elements: vec![term],
+                    tail: Box::new(Term::Nil),
+                };
+            }
+            term
+        }
+
+        fn nested_map(mut term: Term, depth: usize) -> Term {
+            for _ in 0..depth {
+                term = Term::Map(vec![(Term::SmallInteger(0), term)]);
+            }
+            term
+        }
+
+        let tuple_equal_a = nested_tuple(Term::SmallInteger(1), 20_000);
+        let tuple_equal_b = nested_tuple(Term::SmallInteger(1), 20_000);
+        let tuple_late_mismatch = nested_tuple(Term::SmallInteger(2), 20_000);
+        let tuple_non_exact = nested_tuple(float(1.0), 20_000);
+
+        let list_equal_a = nested_list(Term::SmallInteger(1), 10_000);
+        let list_equal_b = nested_list(Term::SmallInteger(1), 10_000);
+        let list_late_mismatch = nested_list(Term::SmallInteger(2), 10_000);
+
+        let map_equal_a = nested_map(Term::SmallInteger(1), 5_000);
+        let map_equal_b = nested_map(Term::SmallInteger(1), 5_000);
+        let map_late_mismatch = nested_map(Term::SmallInteger(2), 5_000);
+        let map_non_exact = nested_map(float(1.0), 5_000);
+
+        let exact_integer_key = Term::Map(vec![(
+            nested_tuple(Term::SmallInteger(1), 10_000),
+            atom("value"),
+        )]);
+        let exact_float_key = Term::Map(vec![(nested_tuple(float(1.0), 10_000), atom("value"))]);
+
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                assert_eq!(
+                    compare_terms(&tuple_equal_a, &tuple_equal_b),
+                    Ordering::Equal
+                );
+                assert_eq!(
+                    compare_terms(&tuple_equal_a, &tuple_late_mismatch),
+                    Ordering::Less
+                );
+                assert_eq!(
+                    compare_terms(&tuple_equal_a, &tuple_non_exact),
+                    Ordering::Equal
+                );
+
+                assert_eq!(compare_terms(&list_equal_a, &list_equal_b), Ordering::Equal);
+                assert_eq!(
+                    compare_terms(&list_equal_a, &list_late_mismatch),
+                    Ordering::Less
+                );
+
+                assert_eq!(compare_terms(&map_equal_a, &map_equal_b), Ordering::Equal);
+                assert_eq!(
+                    compare_terms(&map_equal_a, &map_late_mismatch),
+                    Ordering::Less
+                );
+                assert_eq!(compare_terms(&map_equal_a, &map_non_exact), Ordering::Equal);
+                assert_eq!(
+                    compare_terms(&exact_integer_key, &exact_float_key),
+                    Ordering::Less
+                );
+            })
+            .expect("spawn small-stack comparator")
+            .join()
+            .expect("small-stack comparator completes");
     }
 }

@@ -443,15 +443,19 @@ sites `.map_err` to their own error type. Helpers:
     without temporary strings. Encoder and decoder continuation frames remain
     inline for common nesting depths and spill to the heap only for deeper
     terms. List ordering walks compact segments and list-valued tails with
-    borrowed cursors rather than cloning suffixes. Map ordering sorts indices
-    in fixed storage through OTP's flatmap limit; larger maps share one heap
-    index buffer between both operands. Atoms reuse
+    borrowed cursors rather than cloning suffixes. Map ordering uses iterative
+    bottom-up merge continuations, retaining `O(n log n)` key sorting. Indices
+    and merge scratch use fixed storage through OTP's flatmap limit; larger
+    maps share one heap allocation. Atoms reuse
     `Arc<str>` from `erly-symbols`, and legacy atom transcoding validates and
     emits Latin-1 in one character pass with header backpatching. String
     extraction validates borrowed binary bytes before allocating its owned
     `String`, so malformed UTF-8 has no discarded payload allocation. Rare
     native-record and compiled-fun payloads are boxed so their fields do not
     inflate every `Term`; the 64-bit layout is pinned at 56 bytes.
+  - Deep compound ordering uses an explicit heap worklist, including
+    map-key sorting continuations, so native stack use does not grow
+    with term depth.
 - Benchmarks: Criterion target in `crates/erly-etf/benches/etf.rs`,
   three input sizes (small term, 1 KB, 1 MB) for both decode and
   encode, a maximum-size 64 KB `STRING_EXT` decode workload, plus an
