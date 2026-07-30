@@ -8,18 +8,25 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use dreamvm_bif_erlang::BifTable;
+#[cfg(any(feature = "unsafe-jit", test))]
 use dreamvm_ir::DreamModule;
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_native_code::NativeFunctionRole;
 use dreamvm_native_code::{
-    ArtifactKeyDigest, Fingerprint, NativeFunctionIdentity, NativeFunctionRole,
-    StaticArtifactRegistration, StaticArtifactValidationError,
+    ArtifactKeyDigest, Fingerprint, NativeFunctionIdentity, StaticArtifactRegistration,
+    StaticArtifactValidationError,
 };
-use dreamvm_term::{AtomIndex, BifRef};
+#[cfg(any(feature = "unsafe-jit", test))]
+use dreamvm_term::AtomIndex;
+use dreamvm_term::BifRef;
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_ir::BeamSourceIdentity;
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeTarget};
+#[cfg(feature = "unsafe-jit")]
+use std::collections::BTreeSet;
 #[cfg(feature = "unsafe-jit")]
 use std::sync::Arc;
 
@@ -162,6 +169,7 @@ struct ReconciledArtifact {
 
 /// Validated retained artifacts indexed by exact raw BEAM identity.
 pub(crate) struct StaticArtifactCatalog {
+    #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
     artifacts: HashMap<dreamvm_loader::RawBeamSha256, ReconciledArtifact>,
 }
 
@@ -193,6 +201,7 @@ impl StaticArtifactCatalog {
     pub(crate) fn bind_entry(
         &self,
         module: &DreamModule,
+        current: Option<&DreamModule>,
         function: &AtomIndex,
         arity: u32,
         bif_table: &BifTable,
@@ -205,6 +214,16 @@ impl StaticArtifactCatalog {
         let Some(artifact) = self.artifacts.get(&beam) else {
             return StaticEntryAdmission::Absent;
         };
+        let current = current.and_then(|module| match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(beam) => Some(beam),
+            BeamSourceIdentity::Synthetic => None,
+        });
+        if current != Some(beam) {
+            return StaticEntryAdmission::NonNative(StaticEntryFallback::Generation {
+                artifact: beam,
+                current,
+            });
+        }
         let live_bif = match static_bif_abi_fingerprint(bif_table) {
             Ok(fingerprint) => fingerprint,
             Err(StaticBifInventoryError::MissingDenseEntry { index }) => {
@@ -237,54 +256,269 @@ impl StaticArtifactCatalog {
         if definitions.next().is_some() {
             return StaticEntryAdmission::NonNative(StaticEntryFallback::AmbiguousCatalogEntry);
         }
-        if definition.identity().role() != NativeFunctionRole::Entry {
-            return StaticEntryAdmission::NonNative(StaticEntryFallback::UnsupportedRole {
-                definition: definition.identity(),
-            });
+        let mut published = match definition.identity().role() {
+            NativeFunctionRole::Entry => vec![definition.identity()],
+            NativeFunctionRole::FusedEntry => {
+                let [body] = definition.local_contexts() else {
+                    return StaticEntryAdmission::NonNative(
+                        StaticEntryFallback::LocalContextGraph {
+                            definition: definition.identity(),
+                        },
+                    );
+                };
+                if body.role() != NativeFunctionRole::FusedBody {
+                    return StaticEntryAdmission::NonNative(
+                        StaticEntryFallback::InvalidLocalContext {
+                            definition: definition.identity(),
+                            target: *body,
+                        },
+                    );
+                }
+                artifact
+                    .manifest
+                    .definitions()
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.identity().role() == NativeFunctionRole::FusedEntry
+                            && candidate.local_contexts() == [*body]
+                            && candidate.entry_ordinal().is_some()
+                    })
+                    .map(|candidate| candidate.identity())
+                    .collect()
+            }
+            _ => {
+                return StaticEntryAdmission::NonNative(StaticEntryFallback::UnsupportedRole {
+                    definition: definition.identity(),
+                });
+            }
+        };
+        if let Some(root) = published
+            .iter()
+            .position(|identity| *identity == definition.identity())
+        {
+            published.swap(0, root);
         }
-        if !definition.local_contexts().is_empty() {
+        let closure = match definition_closure(artifact, published.iter().copied()) {
+            Ok(closure) => closure,
+            Err(reason) => return StaticEntryAdmission::NonNative(reason),
+        };
+        let recursive = match definition.identity().role() {
+            NativeFunctionRole::Entry => {
+                let members = recursive_members(artifact, definition.identity(), &closure);
+                let recursive = members.len() > 1
+                    || definition.local_contexts().contains(&definition.identity());
+                if recursive {
+                    published = members;
+                    if let Some(root) = published
+                        .iter()
+                        .position(|identity| *identity == definition.identity())
+                    {
+                        published.swap(0, root);
+                    }
+                }
+                recursive
+            }
+            NativeFunctionRole::FusedEntry => published.len() > 1,
+            _ => unreachable!("unsupported roles returned before graph construction"),
+        };
+        if !definition.local_contexts().is_empty() && !recursive {
             return StaticEntryAdmission::NonNative(StaticEntryFallback::LocalContextGraph {
                 definition: definition.identity(),
             });
         }
-        let ordinal = definition
-            .entry_ordinal()
-            .expect("catalog definition has an ordinal")
-            .get() as usize;
-        let descriptor = artifact
-            .registration
-            .entries()
-            .get(ordinal)
-            .expect("validated registration has every catalog ordinal");
-        let materials = match materialize_definition(artifact, definition.identity()) {
-            Ok(materials) => materials,
-            Err(reason) => return StaticEntryAdmission::NonNative(reason),
-        };
-        let binding = CodeBinding::batch(vec![CodeBindingSpec {
-            epoch_owner: Some(epoch),
-            slot_owners: Vec::new(),
-            materials,
-            local_contexts: Vec::<LocalContextBinding>::new(),
-        }])
-        .pop()
-        .expect("one static definition has one code binding");
-        let target = Arc::new(PublishedNativeTarget::new(
-            NativeTarget {
-                entry: descriptor.entry(),
-                code_ctx: binding.code_ctx().cast::<CodeCtx>(),
-            },
-            binding,
-        ));
-        StaticEntryAdmission::Bound(StaticBoundEntry {
-            target,
-            ext_callable: crate::compiler::static_entry_ext_callable(module, function),
-        })
+        if recursive
+            && let Some(unsupported) = published.iter().find(|identity| {
+                identity.role() != definition.identity().role()
+                    || artifact_definition(artifact, **identity)
+                        .is_none_or(|definition| definition.entry_ordinal().is_none())
+            })
+        {
+            return StaticEntryAdmission::NonNative(StaticEntryFallback::UnsupportedRole {
+                definition: *unsupported,
+            });
+        }
+
+        let indexes: HashMap<_, _> = closure
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, identity)| (identity, index))
+            .collect();
+        let mut specs = Vec::with_capacity(closure.len());
+        for identity in &closure {
+            let definition = artifact_definition(artifact, *identity)
+                .expect("the validated closure contains only manifest definitions");
+            let materials = match materialize_definition(artifact, *identity) {
+                Ok(materials) => materials,
+                Err(reason) => return StaticEntryAdmission::NonNative(reason),
+            };
+            let local_contexts = definition
+                .local_contexts()
+                .iter()
+                .map(|target| {
+                    LocalContextBinding::Group(
+                        *indexes
+                            .get(target)
+                            .expect("the complete closure contains every local context"),
+                    )
+                })
+                .collect();
+            specs.push(CodeBindingSpec {
+                epoch_owner: Some(Arc::clone(&epoch)),
+                slot_owners: Vec::new(),
+                materials,
+                local_contexts,
+            });
+        }
+        let bindings = CodeBinding::batch(specs);
+
+        let mut scc_group = Vec::with_capacity(published.len());
+        for identity in &published {
+            let Some(function) = module
+                .functions
+                .iter()
+                .find(|function| function.entry.0 == identity.entry_label())
+            else {
+                return StaticEntryAdmission::NonNative(
+                    StaticEntryFallback::MissingDefinitionFunction {
+                        definition: *identity,
+                    },
+                );
+            };
+            scc_group.push((function.name.clone(), function.arity));
+        }
+
+        let mut entries = Vec::with_capacity(published.len());
+        for (identity, (function, arity)) in published.into_iter().zip(scc_group.iter()) {
+            let function_ir = module
+                .functions
+                .iter()
+                .find(|candidate| candidate.name == *function && candidate.arity == *arity)
+                .expect("published SCC members were resolved from this module");
+            let Some(descriptor) = artifact
+                .registration
+                .entries()
+                .iter()
+                .find(|descriptor| descriptor.definition() == identity)
+            else {
+                return StaticEntryAdmission::NonNative(
+                    StaticEntryFallback::MissingEntryDescriptor {
+                        definition: identity,
+                    },
+                );
+            };
+            let binding = Arc::clone(
+                bindings
+                    .get(indexes[&identity])
+                    .expect("every published definition has a binding"),
+            );
+            let target = Arc::new(PublishedNativeTarget::new(
+                NativeTarget {
+                    entry: descriptor.entry(),
+                    code_ctx: binding.code_ctx().cast::<CodeCtx>(),
+                },
+                binding,
+            ));
+            entries.push(StaticBoundEntry {
+                function: function.clone(),
+                arity: *arity,
+                target,
+                recursive,
+                scc_group: if recursive {
+                    scc_group.clone()
+                } else {
+                    Vec::new()
+                },
+                ext_callable: !recursive
+                    && crate::compiler::static_entry_ext_callable(module, function_ir),
+            });
+        }
+        StaticEntryAdmission::Bound(StaticBoundGraph { entries })
     }
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn artifact_definition(
+    artifact: &ReconciledArtifact,
+    identity: NativeFunctionIdentity,
+) -> Option<&dreamvm_native_code::ArtifactDefinition> {
+    artifact
+        .manifest
+        .definitions()
+        .iter()
+        .find(|definition| definition.identity() == identity)
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn definition_closure(
+    artifact: &ReconciledArtifact,
+    roots: impl IntoIterator<Item = NativeFunctionIdentity>,
+) -> Result<Vec<NativeFunctionIdentity>, StaticEntryFallback> {
+    let mut closure = BTreeSet::new();
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    while let Some(identity) = pending.pop() {
+        if !closure.insert(identity) {
+            continue;
+        }
+        let Some(definition) = artifact_definition(artifact, identity) else {
+            return Err(StaticEntryFallback::MissingDefinition {
+                definition: identity,
+            });
+        };
+        for &target in definition.local_contexts() {
+            if artifact_definition(artifact, target).is_none() {
+                return Err(StaticEntryFallback::InvalidLocalContext {
+                    definition: identity,
+                    target,
+                });
+            }
+            pending.push(target);
+        }
+    }
+    Ok(closure.into_iter().collect())
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn recursive_members(
+    artifact: &ReconciledArtifact,
+    root: NativeFunctionIdentity,
+    closure: &[NativeFunctionIdentity],
+) -> Vec<NativeFunctionIdentity> {
+    closure
+        .iter()
+        .copied()
+        .filter(|identity| {
+            if *identity == root {
+                return true;
+            }
+            let mut seen = BTreeSet::new();
+            let mut pending = vec![*identity];
+            while let Some(candidate) = pending.pop() {
+                if !seen.insert(candidate) {
+                    continue;
+                }
+                let definition = artifact_definition(artifact, candidate)
+                    .expect("the complete closure contains only manifest definitions");
+                if definition.local_contexts().contains(&root) {
+                    return true;
+                }
+                pending.extend(definition.local_contexts().iter().copied());
+            }
+            false
+        })
+        .collect()
 }
 
 /// Typed reason an exact retained artifact stays on bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticEntryFallback {
+    /// The artifact's exact raw source is not the committed current generation.
+    Generation {
+        /// Raw BEAM generation named by the retained artifact.
+        artifact: dreamvm_loader::RawBeamSha256,
+        /// Committed current raw generation, or `None` for staged/synthetic code.
+        current: Option<dreamvm_loader::RawBeamSha256>,
+    },
     /// The running process's nominally dense BIF inventory has a hole.
     InvalidBifInventory {
         /// First missing dense BIF index.
@@ -313,6 +547,28 @@ pub enum StaticEntryFallback {
         /// Definition kept on bytecode.
         definition: NativeFunctionIdentity,
     },
+    /// A manifest context edge does not resolve inside the retained artifact.
+    InvalidLocalContext {
+        /// Definition carrying the invalid edge.
+        definition: NativeFunctionIdentity,
+        /// Missing context target.
+        target: NativeFunctionIdentity,
+    },
+    /// A required definition is absent from the retained manifest.
+    MissingDefinition {
+        /// Missing definition identity.
+        definition: NativeFunctionIdentity,
+    },
+    /// A published recursive member is absent from the exact lowered module.
+    MissingDefinitionFunction {
+        /// Definition with no matching BEAM function.
+        definition: NativeFunctionIdentity,
+    },
+    /// A catalog definition has no retained function descriptor.
+    MissingEntryDescriptor {
+        /// Definition missing its linked descriptor.
+        definition: NativeFunctionIdentity,
+    },
     /// One canonical material cannot be decoded or projected.
     Material {
         /// Definition owning the material.
@@ -337,17 +593,41 @@ pub enum StaticMaterialFallback {
 pub(crate) enum StaticEntryAdmission {
     Absent,
     NonNative(StaticEntryFallback),
-    Bound(StaticBoundEntry),
+    Bound(StaticBoundGraph),
+}
+
+#[cfg(feature = "unsafe-jit")]
+pub(crate) struct StaticBoundGraph {
+    entries: Vec<StaticBoundEntry>,
+}
+
+#[cfg(feature = "unsafe-jit")]
+impl StaticBoundGraph {
+    pub(crate) fn into_entries(self) -> Vec<StaticBoundEntry> {
+        self.entries
+    }
 }
 
 #[cfg(feature = "unsafe-jit")]
 pub(crate) struct StaticBoundEntry {
+    function: AtomIndex,
+    arity: u32,
     target: Arc<PublishedNativeTarget>,
+    recursive: bool,
+    scc_group: Vec<(AtomIndex, u32)>,
     ext_callable: bool,
 }
 
 #[cfg(feature = "unsafe-jit")]
 impl StaticBoundEntry {
+    pub(crate) fn function(&self) -> &AtomIndex {
+        &self.function
+    }
+
+    pub(crate) const fn arity(&self) -> u32 {
+        self.arity
+    }
+
     pub(crate) fn code_ptr(&self) -> *const u8 {
         self.target.target.entry as *const () as *const u8
     }
@@ -358,6 +638,14 @@ impl StaticBoundEntry {
 
     pub(crate) const fn ext_callable(&self) -> bool {
         self.ext_callable
+    }
+
+    pub(crate) const fn recursive(&self) -> bool {
+        self.recursive
+    }
+
+    pub(crate) fn scc_group(&self) -> &[(AtomIndex, u32)] {
+        &self.scc_group
     }
 
     pub(crate) fn target(&self) -> Arc<PublishedNativeTarget> {
@@ -477,8 +765,11 @@ mod tests {
         }
     }
 
-    fn artifact(
+    fn fixture_artifact(
         bif_abi: Fingerprint,
+        fixture: &str,
+        function_name: &str,
+        arity: u32,
     ) -> (
         DreamModule,
         &'static StaticArtifactRegistration,
@@ -487,17 +778,18 @@ mod tests {
     ) {
         let bif_table = BifTable::new();
         let atoms = AtomTable::default();
-        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
-            .expect("arith fixture parses");
-        let module = lower(&repr, &TableLowerer(&atoms), &bif_table).expect("arith fixture lowers");
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .unwrap_or_else(|error| panic!("{fixture} fixture parses: {error}"));
+        let module = lower(&repr, &TableLowerer(&atoms), &bif_table)
+            .unwrap_or_else(|error| panic!("{fixture} fixture lowers: {error}"));
         let key: PersistentArtifactKey = crate::compiler::static_artifact_key(
             module.metadata.source_identity,
             runtime_identity(bif_abi),
         )
         .expect("raw fixture has a persistent key");
         let product = crate::compiler::emit_static_module_artifact(&module, &key, &bif_table)
-            .expect("arith artifact emission succeeds")
-            .expect("arith has native definitions");
+            .unwrap_or_else(|error| panic!("{fixture} artifact emission succeeds: {error}"))
+            .unwrap_or_else(|| panic!("{fixture} has native definitions"));
         assert!(
             product
                 .manifest()
@@ -506,6 +798,13 @@ mod tests {
                 .all(|definition| definition.materials().is_empty()),
             "catalog unit fixture must not need linked material symbols"
         );
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.name.atom().as_str() == function_name && function.arity == arity
+            })
+            .unwrap_or_else(|| panic!("{fixture} contains {function_name}/{arity}"));
         let plan = StaticArtifactRegistrationPlan::from_manifest(product.manifest());
         let entries: &'static [StaticEntryDescriptor] = Box::leak(
             plan.entries()
@@ -533,22 +832,28 @@ mod tests {
             .definitions()
             .iter()
             .find(|definition| {
-                definition.entry_ordinal().is_some()
-                    && definition.identity().role() == NativeFunctionRole::Entry
-                    && definition.local_contexts().is_empty()
+                definition.identity().entry_label() == function.entry.0
+                    && definition.entry_ordinal().is_some()
             })
-            .expect("arith has an ordinary independent catalog entry");
-        let function = module
-            .functions
-            .iter()
-            .find(|function| function.entry.0 == definition.identity().entry_label())
-            .expect("manifest entry maps back to one BEAM function");
+            .unwrap_or_else(|| panic!("{fixture} has a catalog definition for {function_name}"));
+        assert_eq!(definition.identity().entry_label(), function.entry.0);
         (
             module.clone(),
             registration,
             function.name.clone(),
             function.arity,
         )
+    }
+
+    fn artifact(
+        bif_abi: Fingerprint,
+    ) -> (
+        DreamModule,
+        &'static StaticArtifactRegistration,
+        AtomIndex,
+        u32,
+    ) {
+        fixture_artifact(bif_abi, "arith", "add", 2)
     }
 
     #[test]
@@ -574,11 +879,19 @@ mod tests {
             .expect("catalog validates");
         let bif_table = BifTable::new();
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
-        let StaticEntryAdmission::Bound(entry) =
-            catalog.bind_entry(&module, &function, arity, &bif_table, Arc::clone(&epoch))
-        else {
+        let StaticEntryAdmission::Bound(graph) = catalog.bind_entry(
+            &module,
+            Some(&module),
+            &function,
+            arity,
+            &bif_table,
+            Arc::clone(&epoch),
+        ) else {
             panic!("exact ordinary entry must bind")
         };
+        let mut entries = graph.into_entries();
+        assert_eq!(entries.len(), 1);
+        let entry = entries.pop().unwrap();
 
         let key = (module.name.clone(), function, arity);
         let mut dispatch = crate::dispatch::DispatchTable::default();
@@ -601,6 +914,7 @@ mod tests {
         assert!(matches!(
             catalog.bind_entry(
                 &module,
+                Some(&module),
                 &function,
                 arity,
                 &bif_table,
@@ -618,12 +932,148 @@ mod tests {
         assert!(matches!(
             catalog.bind_entry(
                 &other,
+                Some(&other),
                 &other.functions[0].name,
                 other.functions[0].arity,
                 &bif_table,
                 Arc::new(dreamvm_interp::CodeLoadEpoch::default()),
             ),
             StaticEntryAdmission::Absent
+        ));
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn recursive_fixture_binds_the_complete_scc_context_group() {
+        let bif_table = BifTable::new();
+        let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
+        let (module, registration, function, arity) = fixture_artifact(bif, "rec_mutual", "ta", 1);
+        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("recursive catalog validates");
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
+
+        let graph = match catalog.bind_entry(
+            &module,
+            Some(&module),
+            &function,
+            arity,
+            &bif_table,
+            Arc::clone(&epoch),
+        ) {
+            StaticEntryAdmission::Bound(graph) => graph,
+            StaticEntryAdmission::NonNative(reason) => {
+                panic!("exact recursive entry must bind, got {reason:?}")
+            }
+            StaticEntryAdmission::Absent => panic!("recursive artifact must be present"),
+        };
+        let entries = graph.into_entries();
+        assert_eq!(entries.len(), 3, "ta/tb/tc form one retained SCC");
+        assert!(
+            entries.iter().all(StaticBoundEntry::recursive),
+            "every published member must use recursion execution"
+        );
+        let names: BTreeSet<_> = entries
+            .iter()
+            .map(|entry| entry.function().atom().as_str())
+            .collect();
+        assert_eq!(names, BTreeSet::from(["ta", "tb", "tc"]));
+
+        let context_addresses: BTreeSet<_> = entries
+            .iter()
+            .map(|entry| entry.code_ctx() as usize)
+            .collect();
+        let mut shared_body_context = None;
+        for entry in &entries {
+            assert_eq!(
+                entry
+                    .scc_group()
+                    .iter()
+                    .map(|(name, _)| name.atom().as_str())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["ta", "tb", "tc"])
+            );
+            let code = unsafe { &*entry.code_ctx() };
+            let locals =
+                unsafe { std::slice::from_raw_parts(code.local_contexts, code.local_contexts_len) };
+            assert_eq!(locals.len(), 1, "each SCC wrapper binds the shared body");
+            assert_eq!(
+                shared_body_context.get_or_insert(locals[0]),
+                &locals[0],
+                "every recursive entry must bind the same generation-local body"
+            );
+            assert!(
+                !context_addresses.contains(&locals[0]),
+                "the shared internal body must have its own code context"
+            );
+        }
+        let body = unsafe {
+            &*(shared_body_context.expect("shared body context")
+                as *const crate::context::JitCodeCtx)
+        };
+        assert_eq!(body.local_contexts_len, 0);
+        assert!(
+            Arc::strong_count(&epoch) > 1,
+            "the bound graph must retain its exact generation epoch"
+        );
+        drop(entries);
+        assert_eq!(
+            Arc::strong_count(&epoch),
+            1,
+            "dropping an epoch publication must release the complete context group"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_generation_rejects_staging_and_replacement_as_typed_fallback() {
+        let bif_table = BifTable::new();
+        let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
+        let (module, registration, function, arity) = fixture_artifact(bif, "rec_mutual", "mf", 1);
+        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
+            .expect("reload catalog validates");
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
+
+        assert!(matches!(
+            catalog.bind_entry(
+                &module,
+                None,
+                &function,
+                arity,
+                &bif_table,
+                Arc::clone(&epoch),
+            ),
+            StaticEntryAdmission::NonNative(StaticEntryFallback::Generation { current: None, .. })
+        ));
+
+        let atoms = AtomTable::default();
+        let replacement_source = lower(
+            &parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "delete_reload_target_v2",
+            ))
+            .expect("replacement fixture parses"),
+            &TableLowerer(&atoms),
+            &bif_table,
+        )
+        .expect("replacement fixture lowers");
+        let mut replacement = module.clone();
+        replacement.metadata.source_identity = replacement_source.metadata.source_identity;
+        assert!(matches!(
+            catalog.bind_entry(
+                &module,
+                Some(&replacement),
+                &function,
+                arity,
+                &bif_table,
+                epoch,
+            ),
+            StaticEntryAdmission::NonNative(StaticEntryFallback::Generation {
+                current: Some(current),
+                ..
+            }) if current
+                == match replacement.metadata.source_identity {
+                    BeamSourceIdentity::RawBeam(beam) => beam,
+                    BeamSourceIdentity::Synthetic => unreachable!(),
+                }
         ));
     }
 }

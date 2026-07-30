@@ -499,7 +499,7 @@ fn static_module_matches_current(module: &DreamModule, current: Option<&DreamMod
     })
 }
 
-#[cfg(feature = "unsafe-jit")]
+#[cfg(all(feature = "unsafe-jit", test))]
 fn static_module_is_current(
     module: &DreamModule,
     ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
@@ -15788,10 +15788,14 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         let key = cache_key(module, func, arity);
         if !self.static_entries.borrow().contains_key(&key)
             && !self.static_fallbacks.borrow().contains_key(&key)
-            && static_module_is_current(module, fast_resume_ctx)
         {
+            let current = fast_resume_ctx
+                .and_then(|ctx| ctx.module_table.as_ref())
+                .and_then(|module_table| module_table.get(&module.name))
+                .map(Arc::as_ref);
             match self.static_catalog.bind_entry(
                 module,
+                current,
                 func,
                 arity,
                 bif_table,
@@ -15807,27 +15811,32 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         .mark_interpreter_only(module, func, arity);
                     return LeafJitOutcome::InterpreterOnly;
                 }
-                StaticEntryAdmission::Bound(entry) => {
+                StaticEntryAdmission::Bound(graph) => {
                     let generation = code_load_epoch.load();
-                    if entry.ext_callable() {
-                        self.cache.borrow_mut().dispatch.install_target(
-                            &key.mfa(),
-                            entry.target(),
-                            generation,
-                        );
+                    for entry in graph.into_entries() {
+                        let entry_key = cache_key(module, entry.function(), entry.arity());
+                        if entry.ext_callable() {
+                            self.cache.borrow_mut().dispatch.install_target(
+                                &entry_key.mfa(),
+                                entry.target(),
+                                generation,
+                            );
+                        }
+                        self.static_entries.borrow_mut().insert(entry_key, entry);
                     }
-                    self.static_entries.borrow_mut().insert(key.clone(), entry);
                 }
             }
         }
-        let static_code = self
-            .static_entries
-            .borrow()
-            .get(&key)
-            .map(|entry| NativeCodeHandle {
-                code_ptr: entry.code_ptr(),
-                code_ctx: entry.code_ctx(),
-            });
+        let static_code = self.static_entries.borrow().get(&key).map(|entry| {
+            (
+                NativeCodeHandle {
+                    code_ptr: entry.code_ptr(),
+                    code_ctx: entry.code_ctx(),
+                },
+                entry.recursive(),
+                entry.scc_group().to_vec(),
+            )
+        });
         let runs_static_code = static_code.is_some();
         let (
             code,
@@ -15836,8 +15845,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             has_ext_calls,
             native_resume_code,
             mut native_recursion_sites,
-        ) = if let Some(code) = static_code {
-            (code, false, Vec::new(), false, None, None)
+        ) = if let Some((code, recursive, scc_group)) = static_code {
+            (code, recursive, scc_group, false, None, None)
         } else {
             let mut cache = self.cache.borrow_mut();
             match cache.lookup(&key) {
