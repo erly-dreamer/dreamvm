@@ -708,10 +708,9 @@ fn fixture_byte_mismatch(committed: &[u8], generated: &[u8]) -> Option<(String, 
 ///
 /// ## What it checks
 ///
-/// For each `otp/<mod>` fixture: resolve the pinned OTP's copy via
-/// `mise exec -- erl -noshell -eval "io:put_chars(code:which(<mod>))"`, read
-/// both files, and compare bytes. Any mismatch (or a module the pinned OTP
-/// cannot locate) is an error.
+/// Resolve every `otp/<mod>` fixture through one pinned `erl -noshell`
+/// invocation, then read and compare both copies. Any mismatch (or a module
+/// the pinned OTP cannot locate) is an error.
 ///
 /// Requires the pinned OTP toolchain (mise); errors with a clear message if
 /// mise is unavailable.
@@ -759,41 +758,24 @@ pub fn cmd_verify_otp_fixtures() -> Result<(), String> {
         return Err(format!("no .beam files found in {}", otp_dir.display()));
     }
 
+    let locations = resolve_otp_module_locations(&workspace_root, &modules)?;
+
     let mut mismatches: Vec<String> = Vec::new();
     let mut ok_count = 0usize;
-
-    for module in &modules {
+    for (module, location) in modules.iter().zip(locations) {
         let committed_path = otp_dir.join(format!("{module}.beam"));
+        let which = match location {
+            OtpModuleLocation::Path(path) => path,
+            OtpModuleLocation::Unavailable(value) => {
+                mismatches.push(format!(
+                    "{module}: not found in pinned OTP {otp_version} \
+                     (code:which returned {value:?})"
+                ));
+                continue;
+            }
+        };
 
-        // Resolve the pinned OTP's copy via code:which/1.
-        let eval = format!("io:put_chars(code:which({module})), halt().");
-        let out = Command::new("mise")
-            .args(["exec", "--", "erl", "-noshell", "-eval", &eval])
-            .current_dir(&workspace_root)
-            .output()
-            .map_err(|e| format!("spawning erl for code:which({module}): {e}"))?;
-
-        if !out.status.success() {
-            mismatches.push(format!(
-                "{module}: erl code:which/1 exited {}: {}",
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-            continue;
-        }
-
-        let which = String::from_utf8_lossy(&out.stdout);
-        let which = which.trim();
-        // code:which returns the atom `non_existing` when the module is not on
-        // the pinned OTP's path.
-        if which.is_empty() || which == "non_existing" {
-            mismatches.push(format!(
-                "{module}: not found in pinned OTP {otp_version} (code:which returned {which:?})"
-            ));
-            continue;
-        }
-
-        let pinned_bytes = match std::fs::read(which) {
+        let pinned_bytes = match std::fs::read(&which) {
             Ok(b) => b,
             Err(e) => {
                 mismatches.push(format!("{module}: reading pinned {which}: {e}"));
@@ -833,6 +815,100 @@ pub fn cmd_verify_otp_fixtures() -> Result<(), String> {
             mismatches.len()
         ))
     }
+}
+
+const OTP_MODULE_LOCATIONS_EVAL: &str = concat!(
+    "lists:foreach(fun(Name) -> ",
+    "Module = list_to_atom(Name), ",
+    "case code:which(Module) of ",
+    "Path when is_list(Path) -> io:put_chars([Name, 0, \"path\", 0, Path, 0]); ",
+    "Other -> io:put_chars([Name, 0, \"other\", 0, ",
+    "io_lib:format(\"~tp\", [Other]), 0]) ",
+    "end end, init:get_plain_arguments()), halt()."
+);
+
+#[derive(Debug, Eq, PartialEq)]
+enum OtpModuleLocation {
+    Path(String),
+    Unavailable(String),
+}
+
+fn resolve_otp_module_locations(
+    workspace_root: &Path,
+    modules: &[String],
+) -> Result<Vec<OtpModuleLocation>, String> {
+    let mut command = Command::new("mise");
+    command
+        .args([
+            "exec",
+            "--",
+            "erl",
+            "-noshell",
+            "-eval",
+            OTP_MODULE_LOCATIONS_EVAL,
+            "-extra",
+        ])
+        .args(modules)
+        .current_dir(workspace_root);
+
+    let out = command
+        .output()
+        .map_err(|e| format!("spawning erl for batched code:which/1 lookup: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "batched erl code:which/1 lookup exited {}: {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    parse_otp_module_locations(modules, &out.stdout)
+}
+
+fn parse_otp_module_locations(
+    modules: &[String],
+    transcript: &[u8],
+) -> Result<Vec<OtpModuleLocation>, String> {
+    let payload = transcript
+        .strip_suffix(&[0])
+        .ok_or_else(|| "batched code:which/1 transcript is not NUL-terminated".to_string())?;
+    let fields: Vec<&[u8]> = payload.split(|byte| *byte == 0).collect();
+    let expected_fields = modules.len() * 3;
+    if fields.len() != expected_fields {
+        return Err(format!(
+            "batched code:which/1 transcript has {} fields; expected {expected_fields}",
+            fields.len()
+        ));
+    }
+
+    let mut locations = Vec::with_capacity(modules.len());
+    for (module, fields) in modules.iter().zip(fields.chunks_exact(3)) {
+        let returned_module = std::str::from_utf8(fields[0])
+            .map_err(|e| format!("code:which/1 returned a non-UTF-8 module name: {e}"))?;
+        if returned_module != module {
+            return Err(format!(
+                "batched code:which/1 transcript returned module {returned_module:?}; \
+                 expected {module:?}"
+            ));
+        }
+
+        let kind = std::str::from_utf8(fields[1])
+            .map_err(|e| format!("code:which/1 returned a non-UTF-8 result kind: {e}"))?;
+        let value = std::str::from_utf8(fields[2])
+            .map_err(|e| format!("code:which/1 returned a non-UTF-8 value for {module}: {e}"))?
+            .to_string();
+        locations.push(match kind {
+            "path" => OtpModuleLocation::Path(value),
+            "other" => OtpModuleLocation::Unavailable(value),
+            other => {
+                return Err(format!(
+                    "batched code:which/1 transcript returned unknown kind {other:?} \
+                     for {module}"
+                ));
+            }
+        });
+    }
+    Ok(locations)
 }
 
 /// The erlc options applied to EVERY fixture compilation, in order. Single
@@ -1761,6 +1837,34 @@ fn read_pinned_otp_version_best_effort(workspace_root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_otp_module_locations_parse_paths_and_missing_modules() {
+        let modules = vec!["lists".to_string(), "missing".to_string()];
+        let transcript =
+            b"lists\0path\0/opt/otp/lib/stdlib/ebin/lists.beam\0missing\0other\0non_existing\0";
+
+        assert_eq!(
+            parse_otp_module_locations(&modules, transcript).unwrap(),
+            vec![
+                OtpModuleLocation::Path("/opt/otp/lib/stdlib/ebin/lists.beam".to_string()),
+                OtpModuleLocation::Unavailable("non_existing".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn batched_otp_module_locations_reject_misaligned_transcripts() {
+        let modules = vec!["lists".to_string()];
+
+        let wrong_module =
+            parse_otp_module_locations(&modules, b"maps\0path\0/otp/maps.beam\0").unwrap_err();
+        assert!(wrong_module.contains("expected \"lists\""));
+
+        let truncated =
+            parse_otp_module_locations(&modules, b"lists\0path\0/otp/lists.beam").unwrap_err();
+        assert!(truncated.contains("not NUL-terminated"));
+    }
 
     /// Known-content sha256 test: empty bytes.
     ///
