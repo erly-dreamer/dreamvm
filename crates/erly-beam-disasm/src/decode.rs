@@ -258,7 +258,7 @@ fn decode_stream(
     types: &[types::BeamType],
 ) -> Result<Vec<RawInstruction>, DisasmError> {
     let mut cursor = Cursor::new(stream, atoms, literals, types);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(stream.len() / 4);
     while !cursor.is_empty() {
         let (num, offset) = cursor.read_opcode()?;
         let op = opcodes::lookup(num).ok_or(DisasmError::UnknownOpcode { num, offset })?;

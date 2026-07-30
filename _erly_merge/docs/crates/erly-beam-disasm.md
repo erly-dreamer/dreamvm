@@ -306,7 +306,8 @@ file names are each allocated once as `Arc<str>` and shared by all
 resolved locations. Compact multi-byte integers borrow the opcode
 stream and decode directly into scalar values; only integers outside
 `i64` allocate `BigInt` digits. Per-function instruction vectors reserve
-their exact partition length before the single distribution pass.
+their exact partition length before the single distribution pass, and
+flat stream decoding uses a conservative byte-length capacity hint.
 `benches/disassemble.rs` measures a committed
 line-bearing real BEAM module; no release-wide benchmark gate is
 required at v0.1.
