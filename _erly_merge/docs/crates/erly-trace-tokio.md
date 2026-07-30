@@ -74,6 +74,8 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
     pub fn peer(&self) -> &PeerInfo;
+    /// Side-effect-free `erlang:node/0` control-plane check.
+    pub async fn probe(&mut self) -> Result<Atom, TraceTokioClientError>;
     pub async fn close(self);
 
     pub async fn trace(
@@ -209,7 +211,7 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
 
 ## Definition of done for v0.1
 
-- `TraceTokioClient::connect`, `trace`, `peer`, `close`,
+- `TraceTokioClient::connect`, `trace`, `probe`, `peer`, `close`,
   `rpc_timeout`, `set_rpc_timeout` implemented as documented.
 - `TraceTokioSession::next_event` and `stop` implemented. One persistent
   blocking reader drives the buffered `TcpStream` and feeds a bounded

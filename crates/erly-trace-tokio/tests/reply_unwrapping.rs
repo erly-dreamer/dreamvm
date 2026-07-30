@@ -51,6 +51,46 @@ fn build_failing_live() -> TraceTokioClient<MockAsyncAdapter> {
     TraceTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
+#[tokio::test]
+async fn probe_returns_remote_node_atom() {
+    let expected = Atom::known("peer@127.0.0.1");
+    let mut live = build_live(vec![Term::Atom(expected.clone())]);
+
+    let actual = live.probe().await.expect("probe should succeed");
+
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn probe_surfaces_badrpc() {
+    let mut live = build_live(vec![badrpc(atom_term("nodedown"))]);
+
+    let error = live.probe().await.unwrap_err();
+
+    assert!(matches!(
+        error,
+        TraceTokioClientError::BadRpc {
+            call: "erlang:node",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn probe_rejects_non_atom_reply() {
+    let mut live = build_live(vec![Term::SmallInteger(7)]);
+
+    let error = live.probe().await.unwrap_err();
+
+    assert!(matches!(
+        error,
+        TraceTokioClientError::UnexpectedReply {
+            call: "erlang:node",
+            ..
+        }
+    ));
+}
+
 // Utility: run trace() and extract the error, panicking with a message if Ok.
 // We can't use .unwrap_err() because TraceTokioSession doesn't implement Debug.
 async fn trace_err(

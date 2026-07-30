@@ -80,6 +80,8 @@
 //! - [`TraceTokioClient`] - the async client handle. Construct via
 //!   [`TraceTokioClient::connect`] (standalone TCP) or
 //!   [`TraceTokioClient::with_adapter`] (pre-existing transport).
+//! - [`TraceTokioClient::probe`] - verifies control-plane reachability
+//!   without starting a trace.
 //! - [`TraceTokioClient::trace`] - installs the recipe on the remote
 //!   node and returns a live [`TraceTokioSession`].
 //! - [`TraceTokioSession::next_event`] - async pull of the next typed

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, is_badrpc};
+use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use erly_trace_blocking::{_recipe_internals as recipe, Recipe, TraceClientError};
@@ -178,6 +178,35 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
         &self.peer_info
+    }
+
+    /// Verify peer reachability with a side-effect-free `erlang:node/0` RPC.
+    ///
+    /// Returns the node atom reported by the connected peer. This exercises
+    /// the distribution control plane without starting a trace session.
+    pub async fn probe(&mut self) -> Result<Atom, TraceTokioClientError> {
+        let term = self
+            .inner
+            .run_rpc(RpcEnvelope {
+                module: Atom::known("erlang"),
+                function: Atom::known("node"),
+                args: Term::Nil,
+                label: "erlang:node",
+            })
+            .await?;
+        if let Some(reason) = is_badrpc(&term) {
+            return Err(TraceTokioClientError::BadRpc {
+                call: "erlang:node",
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match &term {
+            Term::Atom(atom) => Ok(atom.clone()),
+            _ => Err(TraceTokioClientError::UnexpectedReply {
+                call: "erlang:node",
+                term: Box::new(term),
+            }),
+        }
     }
 
     /// Graceful shutdown of the async driver task.
