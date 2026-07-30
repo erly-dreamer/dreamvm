@@ -1,7 +1,7 @@
 //! ETF / `Term` parser for `instrument:allocations/0,1` and
 //! `instrument:carriers/0,1` outputs.
 
-use erly_etf::{Term, term_to_u64};
+use erly_etf::{Term, describe_term, expect_atom, expect_bool, expect_nonneg_integer};
 use erly_symbols::Atom;
 
 use crate::error::InstrumentError;
@@ -35,7 +35,7 @@ pub(crate) fn parse_allocations_inner(term: Term) -> Result<Allocations, Instrum
         Term::Map(pairs) => std::mem::take(pairs),
         other => {
             return Err(InstrumentError::InvalidShape {
-                detail: format!("origins is not a map: {other:?}"),
+                detail: format!("origins is not a map: {}", describe_term(other)),
             });
         }
     };
@@ -47,7 +47,7 @@ pub(crate) fn parse_allocations_inner(term: Term) -> Result<Allocations, Instrum
             Term::Map(pairs) => std::mem::take(pairs),
             other => {
                 return Err(InstrumentError::InvalidShape {
-                    detail: format!("origin types value is not a map: {other:?}"),
+                    detail: format!("origin types value is not a map: {}", describe_term(other)),
                 });
             }
         };
@@ -118,7 +118,7 @@ fn unwrap_ok_envelope(mut term: Term) -> Result<Term, InstrumentError> {
                         Err(InstrumentError::NotEnabled)
                     }
                     other => Err(InstrumentError::InvalidShape {
-                        detail: format!("unrecognised error reason: {other:?}"),
+                        detail: format!("unrecognised error reason: {}", describe_term(other)),
                     }),
                 },
                 other => Err(InstrumentError::InvalidShape {
@@ -127,7 +127,10 @@ fn unwrap_ok_envelope(mut term: Term) -> Result<Term, InstrumentError> {
             }
         }
         other => Err(InstrumentError::InvalidShape {
-            detail: format!("top-level term is not a 2-tuple envelope: {other:?}"),
+            detail: format!(
+                "top-level term is not a 2-tuple envelope: {}",
+                describe_term(other)
+            ),
         }),
     }
 }
@@ -141,7 +144,7 @@ fn unwrap_2_tuple(mut term: Term, what: &'static str) -> Result<(Term, Term), In
             Ok((a, b))
         }
         other => Err(InstrumentError::InvalidShape {
-            detail: format!("expected {what}, got {other:?}"),
+            detail: format!("expected {what}, got {}", describe_term(other)),
         }),
     }
 }
@@ -159,7 +162,7 @@ fn unwrap_3_tuple(
             Ok((a, b, c))
         }
         other => Err(InstrumentError::InvalidShape {
-            detail: format!("expected {what}, got {other:?}"),
+            detail: format!("expected {what}, got {}", describe_term(other)),
         }),
     }
 }
@@ -176,7 +179,7 @@ fn list_elements(mut term: Term, what: &'static str) -> Result<Vec<Term>, Instru
             Ok(std::mem::take(elements))
         }
         other => Err(InstrumentError::InvalidShape {
-            detail: format!("{what} is not a list: {other:?}"),
+            detail: format!("{what} is not a list: {}", describe_term(other)),
         }),
     }
 }
@@ -200,7 +203,7 @@ fn decode_origin(mut term: Term) -> Result<AllocationOrigin, InstrumentError> {
             })
         }
         other => Err(InstrumentError::InvalidOrigin {
-            detail: format!("not atom / pid / port / 3-tuple: {other:?}"),
+            detail: format!("not atom / pid / port / 3-tuple: {}", describe_term(other)),
         }),
     }
 }
@@ -210,7 +213,7 @@ fn decode_carrier(mut term: Term) -> Result<CarrierEntry, InstrumentError> {
         Term::Tuple(elems) if elems.len() == 6 => std::mem::take(elems),
         other => {
             return Err(InstrumentError::InvalidShape {
-                detail: format!("carrier is not a 6-tuple: {other:?}"),
+                detail: format!("carrier is not a 6-tuple: {}", describe_term(other)),
             });
         }
     };
@@ -241,7 +244,10 @@ fn decode_carrier_allocations(term: Term) -> Result<Vec<CarrierAllocation>, Inst
             Term::Tuple(elems) if elems.len() == 3 => std::mem::take(elems),
             other => {
                 return Err(InstrumentError::InvalidShape {
-                    detail: format!("carrier allocation is not a 3-tuple: {other:?}"),
+                    detail: format!(
+                        "carrier allocation is not a 3-tuple: {}",
+                        describe_term(other)
+                    ),
                 });
             }
         };
@@ -266,7 +272,7 @@ fn decode_histogram_tuple(
         Term::Tuple(elems) => std::mem::take(elems),
         other => {
             return Err(InstrumentError::InvalidShape {
-                detail: format!("{field} is not a tuple: {other:?}"),
+                detail: format!("{field} is not a tuple: {}", describe_term(other)),
             });
         }
     };
@@ -287,9 +293,9 @@ fn decode_histogram_tuple(
 
     let mut buckets = Vec::with_capacity(elems.len());
     for (i, e) in elems.into_iter().enumerate() {
-        let n = term_to_u64(&e).ok_or_else(|| InstrumentError::InvalidInteger {
+        let n = expect_nonneg_integer(&e).map_err(|got| InstrumentError::InvalidInteger {
             field,
-            detail: format!("bucket {i} is not a non-negative integer: {e:?}"),
+            detail: format!("bucket {i} is not a non-negative integer: {got}"),
         })?;
         buckets.push(n);
     }
@@ -297,33 +303,21 @@ fn decode_histogram_tuple(
 }
 
 fn decode_bool(term: Term, field: &'static str) -> Result<bool, InstrumentError> {
-    match &term {
-        Term::Atom(a) => match a.as_str() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            other => Err(InstrumentError::InvalidShape {
-                detail: format!("{field} is not a boolean atom: {other}"),
-            }),
-        },
-        other => Err(InstrumentError::InvalidShape {
-            detail: format!("{field} is not an atom: {other:?}"),
-        }),
-    }
+    expect_bool(&term).map_err(|got| InstrumentError::InvalidShape {
+        detail: format!("{field} is not a boolean atom: {got}"),
+    })
 }
 
 fn atom_or_err(term: Term, field: &str) -> Result<Atom, InstrumentError> {
-    match &term {
-        Term::Atom(a) => Ok(a.clone()),
-        other => Err(InstrumentError::InvalidShape {
-            detail: format!("{field} is not an atom: {other:?}"),
-        }),
-    }
+    expect_atom(&term).map_err(|got| InstrumentError::InvalidShape {
+        detail: format!("{field} is not an atom: {got}"),
+    })
 }
 
 fn decode_u32(term: &Term, field: &'static str) -> Result<u32, InstrumentError> {
-    let n = term_to_u64(term).ok_or_else(|| InstrumentError::InvalidInteger {
+    let n = expect_nonneg_integer(term).map_err(|got| InstrumentError::InvalidInteger {
         field,
-        detail: format!("not a non-negative integer: {term:?}"),
+        detail: format!("not a non-negative integer: {got}"),
     })?;
     u32::try_from(n).map_err(|_| InstrumentError::InvalidInteger {
         field,
@@ -332,8 +326,8 @@ fn decode_u32(term: &Term, field: &'static str) -> Result<u32, InstrumentError> 
 }
 
 fn decode_u64(term: &Term, field: &'static str) -> Result<u64, InstrumentError> {
-    term_to_u64(term).ok_or_else(|| InstrumentError::InvalidInteger {
+    expect_nonneg_integer(term).map_err(|got| InstrumentError::InvalidInteger {
         field,
-        detail: format!("not a non-negative integer: {term:?}"),
+        detail: format!("not a non-negative integer: {got}"),
     })
 }

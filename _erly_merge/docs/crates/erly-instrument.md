@@ -480,3 +480,16 @@ Std-only at the public surface plus `erly-etf`,
   `+Mim` / `system_flag(allocator_types_enabled, _)` and
   retries). Folding it into `InvalidShape` would force the
   caller to string-match the detail field.
+- **`detail` strings describe the offending term, not dump it.**
+  Every shape-mismatch `detail` renders the unexpected term via
+  `erly_etf::describe_term`, so a mismatch reports `map(3)` or
+  `tuple/6` rather than the `Debug` rendering of a subtree that,
+  on a real `instrument:carriers/1` reply, can run to megabytes.
+  Shape checks likewise delegate to the canonical `erly-etf`
+  helpers (`expect_atom`, `expect_bool`,
+  `expect_nonneg_integer`) rather than re-implementing the match
+  ladders. The ownership-taking helpers (`unwrap_2_tuple`,
+  `unwrap_3_tuple`, `list_elements`) stay local: they
+  `std::mem::take` the elements out of the term, which the
+  borrowing `expect_tuple_ref` / `expect_list_ref` cannot do
+  without a deep copy.
