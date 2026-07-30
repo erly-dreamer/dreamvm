@@ -508,6 +508,9 @@ caps work at the remaining-bytes count. ETF decode inherits
   - Index sidecars allocate the per-file counter vector once
     from the complete counter count implied by the versioned
     header and input length.
+  - Batch halt-log encoding reserves the fixed file header and
+    the frame headers guaranteed by the input iterator's lower
+    item-count bound without buffering payloads.
 - "Don't be embarrassing" target: traversal of a 100MB
   internal-format halt-log completes in well under 30
   seconds on a modern host. Cold path; benchmarks deferred.

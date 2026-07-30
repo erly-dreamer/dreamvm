@@ -55,6 +55,8 @@ const BIGMAGICHEAD: [u8; 4] = [98, 87, 76, 65];
 /// `?MIN_MD5_TERM = 65528` (`disk_log.hrl`). Items whose payload is at
 /// or above this size carry the `md5(<<Size:32>>)` digest.
 const MIN_MD5_TERM: usize = 65_528;
+const FILE_HEADER_LEN: usize = LOGMAGIC.len() + CLOSED.len();
+const ITEM_FRAME_HEADER_LEN: usize = size_of::<u32>() + BIGMAGICHEAD.len();
 
 /// Append one item frame for `payload` to `out`, mirroring OTP's `logl/3`.
 ///
@@ -86,7 +88,7 @@ pub struct HaltLogEncoder {
 impl HaltLogEncoder {
     /// Start a halt log with its cleanly closed file header.
     pub fn new() -> Self {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(FILE_HEADER_LEN);
         out.extend_from_slice(&LOGMAGIC);
         out.extend_from_slice(&CLOSED);
         Self { out }
@@ -124,7 +126,12 @@ where
     I: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
 {
+    let items = items.into_iter();
     let mut encoder = HaltLogEncoder::new();
+    let frame_headers = items.size_hint().0.saturating_mul(ITEM_FRAME_HEADER_LEN);
+    // Payload lengths are not available without buffering the iterator.
+    // Reserve the guaranteed frame bytes and let payload appends grow as needed.
+    let _ = encoder.out.try_reserve(frame_headers);
     for item in items {
         encoder.append_item(item.as_ref());
     }
