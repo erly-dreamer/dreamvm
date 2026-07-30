@@ -76,8 +76,8 @@
 //!
 //! - [`Pool`] - the pool handle. Construct via [`Pool::with_connector`];
 //!   optionally attach a health check via [`Pool::with_liveness_probe`].
-//! - [`Pool::add_peer`] / [`Pool::remove_peer`] - register and tear down a
-//!   peer by node name.
+//! - [`Pool::add_peer`] / [`Pool::add_peer_with_policy`] /
+//!   [`Pool::remove_peer`] - register and tear down a peer by node name.
 //! - [`Pool::with_peer`] - run a closure on one peer's adapter and `Rpc`.
 //! - [`Pool::fan_out`] - run a closure on every `Up` peer in parallel and
 //!   collect the results.

@@ -155,6 +155,11 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     // Peer lifecycle.
     pub fn add_peer(&mut self, node: NodeName);
+    pub fn add_peer_with_policy(
+        &mut self,
+        node: NodeName,
+        reconnect: ReconnectPolicy,
+    );
     pub fn remove_peer(&mut self, node: &NodeName);
 
     // Observability. Note: `peers()` and `healthy_count()` take
@@ -376,8 +381,8 @@ All items verified:
 - [x] `just preflight` passes.
 - [x] Every public-API item declared in this scope doc exists in the
   implementation: `with_connector`, `with_liveness_probe`, `add_peer`,
-  `remove_peer`, `with_peer`, `fan_out`, `poll_events`, `shutdown`,
-  `peers`, `healthy_count`, `peer_count`.
+  `add_peer_with_policy`, `remove_peer`, `with_peer`, `fan_out`,
+  `poll_events`, `shutdown`, `peers`, `healthy_count`, `peer_count`.
 - [x] Pool-level audit findings closed: connector-blocks-tick
   (connector runs on the worker thread), serial-per-peer-poll
   (per-peer polls run in parallel on per-peer threads),

@@ -16,7 +16,7 @@ use crate::error::ConnectError;
 ///
 /// `None` means no reconnect: on the first error the peer transitions to
 /// `Failed` and stays there until the caller re-arms it via
-/// `Pool::add_peer`.
+/// `Pool::add_peer` or `Pool::add_peer_with_policy`.
 ///
 /// `FixedDelay` fires reconnects at a fixed cadence without jitter.
 /// Callers wanting jittered fixed delays use `ExponentialBackoff {

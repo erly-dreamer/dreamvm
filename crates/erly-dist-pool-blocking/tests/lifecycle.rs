@@ -210,6 +210,84 @@ fn reconnecting_to_up_after_one_failure() {
     );
 }
 
+/// A peer-specific retry policy overrides a pool default of no retries.
+#[test]
+fn add_peer_with_policy_enables_retry_for_one_peer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_for_connector = Arc::clone(&attempts);
+    let local = mock_local_caller();
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let mut pool = Pool::with_connector(config, local, move |_node| {
+        if attempts_for_connector.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(ConnectError::message("first failure"))
+        } else {
+            Ok(healthy_adapter())
+        }
+    });
+    let n = node("policy_retry@127.0.0.1");
+
+    pool.add_peer_with_policy(
+        n.clone(),
+        ReconnectPolicy::FixedDelay {
+            delay: Duration::ZERO,
+            max_attempts: Some(2),
+        },
+    );
+
+    let events = wait_for_event(&mut pool, is_peer_up, BUDGET);
+    assert!(
+        events.iter().any(is_reconnect_failed),
+        "expected the initial failure; got {events:?}"
+    );
+    assert!(
+        events.iter().any(is_peer_up),
+        "expected the override to reconnect; got {events:?}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+/// A peer-specific no-retry policy suppresses the pool's retry default.
+#[test]
+fn add_peer_with_policy_disables_retry_for_one_peer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_for_connector = Arc::clone(&attempts);
+    let local = mock_local_caller();
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::FixedDelay {
+            delay: Duration::ZERO,
+            max_attempts: None,
+        },
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let mut pool = Pool::with_connector(config, local, move |_node| {
+        attempts_for_connector.fetch_add(1, Ordering::SeqCst);
+        Err::<MockAdapter, _>(ConnectError::message("permanent failure"))
+    });
+    let n = node("policy_none@127.0.0.1");
+
+    pool.add_peer_with_policy(n, ReconnectPolicy::None);
+
+    let events = wait_for_event(&mut pool, is_gave_up, BUDGET);
+    assert!(
+        events.iter().any(is_gave_up),
+        "expected the override to stop retries; got {events:?}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
 /// `ReconnectPolicy::FixedDelay { max_attempts: Some(2) }` gives up after 2 failures.
 #[test]
 fn gave_up_after_max_attempts() {

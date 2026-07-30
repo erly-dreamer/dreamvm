@@ -172,6 +172,7 @@ struct PeerHandle<A: Adapter + Send + 'static> {
     /// connection so reconnection never leaves the coordinator with a stale
     /// socket's wake handle.
     waker: WakerSlot<A::Waker>,
+    reconnect: ReconnectPolicy,
     snapshot: PeerSnapshot,
 }
 
@@ -592,6 +593,17 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// state. Re-arms a peer that is in `Failed` state by stopping the old
     /// worker and spawning a new one.
     pub fn add_peer(&mut self, node: NodeName) {
+        let reconnect = self.config.reconnect.clone();
+        self.add_peer_with_policy(node, reconnect);
+    }
+
+    /// Register a peer with a per-peer reconnect policy override.
+    ///
+    /// Like [`Pool::add_peer`], this is idempotent for active peers and
+    /// re-arms a peer in `Failed` state. The override applies to the new
+    /// worker's initial connection and all subsequent reconnects, including
+    /// replacement after a worker panic.
+    pub fn add_peer_with_policy(&mut self, node: NodeName, reconnect: ReconnectPolicy) {
         if let Some(handle) = self.peers.get(&node) {
             match handle.snapshot.state {
                 PeerState::Failed { .. } => {
@@ -604,7 +616,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 }
             }
         }
-        self.spawn_peer_worker(node);
+        self.spawn_peer_worker(node, reconnect);
     }
 
     /// Remove a peer from the pool.
@@ -631,7 +643,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         self.peer_order.retain(|n| n != node);
     }
 
-    fn spawn_peer_worker(&mut self, node: NodeName) {
+    fn spawn_peer_worker(&mut self, node: NodeName, reconnect: ReconnectPolicy) {
         let (cmd_tx, cmd_rx) = bounded::<PeerCmd<A>>(64);
         let waker = WakerSlot::new();
         let worker_waker = waker.clone();
@@ -640,7 +652,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         let liveness_probe = self.liveness_probe.clone();
         let local_caller = self.local_caller.clone();
         let event_tx = self.event_tx.clone();
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        config.reconnect = reconnect.clone();
         let node_for_thread = node.clone();
 
         let worker =
@@ -767,6 +780,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 cmd_tx,
                 worker: Some(worker),
                 waker,
+                reconnect,
                 snapshot,
             },
         );
@@ -1159,17 +1173,22 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 // spawn a fresh worker so the reconnect policy takes effect
                 // (same path as add_peer on a Failed entry). The old channel
                 // is already disconnected; join is a no-op.
-                if let Some(mut handle) = self.peers.remove(&node) {
+                let reconnect = if let Some(mut handle) = self.peers.remove(&node) {
                     handle.snapshot.failure_count = handle.snapshot.failure_count.saturating_add(1);
                     if let Some(worker) = handle.worker.take() {
                         // The thread panicked, so join() returns Err -- discard.
                         let _ = worker.join();
                     }
-                }
+                    Some(handle.reconnect)
+                } else {
+                    None
+                };
                 // Spawn a new worker; it will handle the reconnect policy
                 // internally on its first connect attempt.
-                if self.peer_order.contains(&node) {
-                    self.spawn_peer_worker(node);
+                if self.peer_order.contains(&node)
+                    && let Some(reconnect) = reconnect
+                {
+                    self.spawn_peer_worker(node, reconnect);
                 }
             }
             WorkerEvent::SnapshotUpdate { node, snapshot } => {
