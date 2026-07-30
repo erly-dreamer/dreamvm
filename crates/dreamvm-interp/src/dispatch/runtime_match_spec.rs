@@ -64,12 +64,12 @@ pub(crate) fn dispatch_match_spec_test(args: &[Term]) -> Option<Result<Term, Exc
     let object = &args[0];
     let spec = &args[1];
     let type_atom = match args[2].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        ReprView::Atom(a) => a.atom().as_str(),
         // Non-atom Type -> badarg (OTP).
         _ => return Some(Err(Exception::badarg_no_interner())),
     };
 
-    match type_atom.as_str() {
+    match type_atom {
         "table" => Some(Ok(run_table(object, spec))),
         "trace" => Some(Ok(run_trace(object, spec))),
         // Unknown Type -> badarg (OTP `db_match_spec_test` rejects it).
