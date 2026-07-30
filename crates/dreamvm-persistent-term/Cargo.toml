@@ -13,6 +13,7 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+smallvec = { version = "1", features = ["union"] }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

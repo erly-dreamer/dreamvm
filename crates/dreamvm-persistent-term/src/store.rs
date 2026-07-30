@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dreamvm_term::{Arena, OffHeapTerm, ReprView, Term};
+use smallvec::SmallVec;
 
 // ---------------------------------------------------------------------------
 // Term heap-word estimator
@@ -39,7 +40,8 @@ use dreamvm_term::{Arena, OffHeapTerm, ReprView, Term};
 fn term_heap_words(term: &Term) -> usize {
     // Use an explicit stack to avoid recursion-depth issues on deep terms
     // (same motivation as the iterative Drop impl for Repr::Cons in dreamvm-term).
-    let mut stack: Vec<&Term> = vec![term];
+    let mut stack: SmallVec<[&Term; 16]> = SmallVec::new();
+    stack.push(term);
     let mut words: usize = 0;
 
     while let Some(t) = stack.pop() {

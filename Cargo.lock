@@ -2270,6 +2270,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "serde",
+ "smallvec",
  "stats_alloc",
  "toml 0.8.23",
 ]

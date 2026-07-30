@@ -1863,6 +1863,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "smallvec",
 ]
 
 [[package]]

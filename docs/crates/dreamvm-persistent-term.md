@@ -44,6 +44,10 @@ re-enter the atom registry or update an `erly_symbols::Atom` reference count.
 storage. Its per-entry allocations are the tuple box and result-list cons, with
 no temporary element vector.
 
+`info/0` walks term structure with a bounded inline worklist. Immediate and
+shallow keys and values require no traversal allocation; deep or wide terms
+spill to heap storage while preserving iterative, stack-safe accounting.
+
 `get/0` and `info/0` report one raw reduction for each entry they inspect. The
 interpreter applies the active scheduling multiplier. Point operations report
 no extra work beyond ordinary BIF dispatch.
@@ -84,6 +88,8 @@ isolation and the existing observable behavior.
   fallbacks, per-table isolation, and operation-reported reductions.
 - `tests/get_all_allocations.rs` pins `get/0` to its snapshot vector, tuple box,
   and result-list cons allocations.
+- `tests/info_allocations.rs` pins immediate-term memory accounting to zero
+  traversal allocations.
 - `tests/oracles/persistent_term_oracle.toml` carries the pinned-OTP value and
   exception oracle. Run `cargo xtask gen-persistent-term-oracle` after an OTP
   bump and review the diff.
