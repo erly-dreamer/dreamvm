@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
@@ -74,6 +74,18 @@ fn recv_messages(rx: std::sync::mpsc::Receiver<Vec<OwnedTerm>>, count: usize) ->
         .expect("receiver returns retained messages");
     assert_eq!(messages.len(), count);
     messages
+}
+
+fn wait_for_drop(counter: &AtomicUsize, expected: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while counter.load(Ordering::SeqCst) != expected {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what} drop count {expected}, observed {}",
+            counter.load(Ordering::SeqCst)
+        );
+        std::thread::yield_now();
+    }
 }
 
 struct RetainedBytes {
@@ -277,6 +289,7 @@ fn same_vm_send_retains_resource_binary_owner_and_magic_payload() {
 
     drop(received_resource);
     messages.clear();
+    wait_for_drop(&magic_drops, 1, "scheduler-retained magic payload");
     assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
     assert_eq!(binary_drops.load(Ordering::SeqCst), 1);
     assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
