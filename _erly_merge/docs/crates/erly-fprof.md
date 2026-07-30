@@ -325,8 +325,13 @@ pub enum FprofError {
     FrameShape { frame_index: usize, detail: String },
 
     /// A field within a recognised event tag had an
-    /// unexpected shape (e.g. a `Pid` slot held a non-pid
-    /// term).
+    /// unexpected shape (e.g. a `call.cp` slot held a term
+    /// that was neither `{cp, MFA}` nor `{cp, undefined}`).
+    /// A non-pid tracee in slot 1 of a `trace_ts` tuple is
+    /// not a `FieldShape` error: it is routed to
+    /// `FprofEvent::Unknown` as a forward-compat hatch for
+    /// port-related and other unmodelled trace event types
+    /// that share the `trace_ts` outer tag.
     #[error("frame {frame_index} field `{field}` has invalid shape: {detail}")]
     FieldShape {
         frame_index: usize,
