@@ -360,8 +360,10 @@ tuples, length for lists, atom name for atoms, `binary(Nb)` for
 binaries) so error messages do not embed an entire decoded term.
 
 - `ExpectedTuple { got: TermDescription }` / `ExpectedAtom` /
-  `ExpectedInteger` / `ExpectedList` / `ExpectedString` --
-  shape mismatch at a specific term position.
+  `ExpectedInteger` / `ExpectedFloat` / `ExpectedList` /
+  `ExpectedString` -- shape mismatch at a specific term position.
+- `ExpectedNonEmptyList { form: &'static str }` -- expected a
+  non-empty list at this position; got `[]`.
 - `WrongArity { expected: usize, got: usize, form: &'static str }`
   -- a tuple of the wrong size for the form it claims to be.
 - `UnknownFormTag { tag: Atom }` -- a tagged tuple whose tag is
@@ -373,9 +375,14 @@ binaries) so error messages do not embed an entire decoded term.
   to decode (negative line, malformed property list).
 - `BadAtomInForm { source: erly_symbols::AtomError }` --
   embedded atom term failed `Atom::from_utf8` validation.
-- `BadIntegerWidth { source: TryFromIntError, context: &'static
-  str }` -- a value claiming to fit a narrower width didn't
-  (arity overflow, line number out of range).
+- `BadIntegerWidth { context: &'static str }` -- a value claiming
+  to fit a narrower width didn't (arity overflow, line number out
+  of range). The `context` string names where the conversion was
+  attempted. The underlying `TryFromIntError` / `checked_*` `None`
+  is not carried: some overflow paths originate from
+  `checked_shl` / `checked_add` (no `TryFromIntError` exists to
+  hold), and `std::num::TryFromIntError` has no public constructor
+  for synthesising one on those paths.
 - `IntegerOverflow { context: &'static str }` -- an integer
   computation in a type expression could not be represented: negating
   `i64::MIN`, or a `div`/`rem` by zero in a compile-time binary
