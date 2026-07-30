@@ -251,11 +251,20 @@ impl<'a> Parser<'a> {
             TokenKind::Atom(s) | TokenKind::QuotedAtom(s) => s.as_str(),
             _ => unreachable!(),
         };
+        // Reached by the unquoted-atom path: `lex_atom` does not apply the
+        // 255-character cap (only `lex_quoted_atom` does), so an over-long
+        // bare atom arrives here and `Atom::from_utf8` rejects it. The cap is
+        // on Unicode characters, not bytes (MAX_ATOM_CHARACTERS,
+        // erts/emulator/beam/atom.h); the detail matches `lex_quoted_atom`'s
+        // so the two spellings of the same error read alike.
         let atom = Atom::from_utf8(name.as_bytes()).map_err(|_| ParseError {
             line: t.line,
             col: t.col,
             kind: ParseErrorKind::AtomTooLong {
-                detail: format!("atom '{name}' exceeds 255 bytes"),
+                detail: format!(
+                    "atom '{name}' is {} characters, max 255",
+                    name.chars().count()
+                ),
             },
         })?;
         Ok(Term::Atom(atom))

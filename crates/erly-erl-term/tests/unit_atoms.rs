@@ -160,6 +160,38 @@ fn atom_256_single_byte_chars_rejected() {
 }
 
 #[test]
+fn unquoted_atom_too_long_rejected() {
+    // `lex_atom` (unquoted) does not apply the 255-character cap -- only
+    // `lex_quoted_atom` does -- so the cap is enforced one layer up, by
+    // `Atom::from_utf8` in `parse_atom_term`. Both spellings report the same
+    // ParseErrorKind with the same detail shape.
+    let name: String = "a".repeat(256);
+    let src = format!("{name}.");
+    let err = parse_term(src.as_bytes()).unwrap_err();
+    let ParseErrorKind::AtomTooLong { detail } = &err.kind else {
+        panic!("expected AtomTooLong, got {err:?}");
+    };
+    assert!(
+        detail.ends_with("is 256 characters, max 255"),
+        "detail was {detail:?}"
+    );
+}
+
+#[test]
+fn unquoted_atom_over_255_bytes_under_255_chars_accepted() {
+    // The cap is on characters, not bytes. A bare atom must start with an
+    // ASCII lowercase letter, but `lex_atom` accepts any Unicode alphanumeric
+    // after that, so `a` plus 200 two-byte characters is 201 characters in
+    // 401 bytes -- well over a byte cap, well under the character cap.
+    let name: String = format!("a{}", "\u{00E9}".repeat(200));
+    assert!(name.len() == 401, "sanity: 401 bytes");
+    assert!(name.chars().count() == 201, "sanity: 201 chars");
+    let src = format!("{name}.");
+    let result = parse_term(src.as_bytes());
+    assert!(result.is_ok(), "expected accept, got {result:?}");
+}
+
+#[test]
 fn unterminated_quoted_atom() {
     let err = parse_term(b"'hello.").unwrap_err();
     assert!(matches!(err.kind, ParseErrorKind::UnterminatedAtom));
