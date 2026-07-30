@@ -946,21 +946,7 @@ pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
 /// Resolve the Elixir installation root: `DREAM_ELIXIR_ROOT` first, else the
 /// `elixir` on `PATH`.
 fn resolve_elixir_root() -> Option<PathBuf> {
-    if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
-        let root = PathBuf::from(root);
-        if root.join("lib/elixir/ebin").is_dir() {
-            return Some(root);
-        }
-    }
-    // `:code.lib_dir(:elixir)` is `<root>/lib/elixir`.
-    let out = std::process::Command::new("elixir")
-        .args(["-e", "IO.puts(:code.lib_dir(:elixir))"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let app_dir = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-    let root = app_dir.parent()?.parent()?.to_path_buf();
-    root.join("lib/elixir/ebin").is_dir().then_some(root)
+    dreamvm_test_toolchain::ElixirInstallation::discover()
+        .ok()
+        .map(|installation| installation.root().to_path_buf())
 }

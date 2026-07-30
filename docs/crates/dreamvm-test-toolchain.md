@@ -11,10 +11,11 @@ executable, list application `ebin` directories, or find one named
 application. Failures retain the configured root or failed PATH query and tell
 the contributor how to provide the pinned toolchain.
 
-`ElixirInstallation::discover` follows the same shape: it checks
-`DREAM_ELIXIR_ROOT`, then asks the `elixir` on `PATH` for its application
-directory. Tests can list the installation's application `ebin` directories
-without assuming a mise layout or contributor home directory.
+`ElixirInstallation::discover` checks `DREAM_ELIXIR_ROOT`, then resolves the
+real `elixir` executable on `PATH` and walks from `<root>/bin/elixir` to the
+installation root. Tests can list the installation's application `ebin`
+directories without starting the Elixir runtime or assuming a mise layout or
+contributor home directory.
 
 The crate does not select an OTP version. `mise.toml` remains the reference
 version, fixture and oracle provenance record that version, and release

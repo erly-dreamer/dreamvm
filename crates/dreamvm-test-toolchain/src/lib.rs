@@ -27,9 +27,9 @@
 //! manager or a contributor's home directory: [`OtpInstallation::discover`]
 //! checks `DREAM_OTP_ROOT`, then asks the `erl` on `PATH` for
 //! `code:root_dir()`; [`ElixirInstallation::discover`] checks
-//! `DREAM_ELIXIR_ROOT`, then asks the `elixir` on `PATH`. It does not select
-//! or verify the version. An explicit `DREAM_OTP_ROOT` is still useful for
-//! targeted compatibility work against a non-default installation.
+//! `DREAM_ELIXIR_ROOT`, then resolves the `elixir` executable on `PATH`. It does
+//! not select or verify the version. An explicit `DREAM_OTP_ROOT` is still
+//! useful for targeted compatibility work against a non-default installation.
 //!
 //! # Main entry points
 //!
@@ -49,10 +49,10 @@
 //!
 //! # Runtime stance
 //!
-//! Synchronous. `discover()` shells out to `erl` or `elixir` as a subprocess
-//! when the environment variable is unset; `from_root()` and the inspectors
-//! are pure filesystem reads. The crate creates no async runtime. There are
-//! no Cargo feature flags.
+//! Synchronous. OTP discovery shells out to `erl` when the environment
+//! variable is unset; Elixir discovery and the explicit-root inspectors use
+//! filesystem reads. The crate creates no async runtime. There are no Cargo
+//! feature flags.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,9 +73,9 @@ impl ElixirInstallation {
     /// Find an Elixir installation from `DREAM_ELIXIR_ROOT` or `elixir` on
     /// `PATH`.
     ///
-    /// The PATH probe asks Elixir for its own application directory, then
-    /// derives the installation root from that answer. An invalid environment
-    /// root does not hide a usable `elixir` executable.
+    /// The PATH probe resolves the real `elixir` executable and derives the
+    /// installation root from its `<root>/bin/elixir` location. An invalid
+    /// environment root does not hide a usable executable.
     ///
     /// # Errors
     ///
@@ -84,7 +84,7 @@ impl ElixirInstallation {
     pub fn discover() -> Result<Self, ElixirToolchainError> {
         let environment_root = std::env::var_os("DREAM_ELIXIR_ROOT").map(PathBuf::from);
         if let Some(root) = environment_root.as_deref()
-            && root.is_dir()
+            && is_elixir_root(root)
         {
             return Ok(Self {
                 root: root.to_path_buf(),
@@ -398,33 +398,31 @@ fn query_erl_root() -> Result<PathBuf, String> {
 }
 
 fn query_elixir_root() -> Result<PathBuf, String> {
-    let output = Command::new("elixir")
-        .args(["-e", "IO.write(:code.lib_dir(:elixir))"])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("exit status {}: {}", output.status, stderr.trim()));
+    let path = std::env::var_os("PATH").ok_or_else(|| "PATH is unset".to_owned())?;
+    query_elixir_root_from_path(&path)
+}
+
+fn query_elixir_root_from_path(path: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    for directory in std::env::split_paths(path) {
+        let executable = directory.join(format!("elixir{}", std::env::consts::EXE_SUFFIX));
+        if !executable.is_file() {
+            continue;
+        }
+        let Ok(executable) = executable.canonicalize() else {
+            continue;
+        };
+        let Some(root) = executable.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if is_elixir_root(root) {
+            return Ok(root.to_path_buf());
+        }
     }
-    let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
-    let app_dir = PathBuf::from(stdout.trim());
-    let root = app_dir
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| {
-            format!(
-                "reported application directory {} has no root",
-                app_dir.display()
-            )
-        })?
-        .to_path_buf();
-    if !root.is_dir() {
-        return Err(format!(
-            "reported root {} is not a directory",
-            root.display()
-        ));
-    }
-    Ok(root)
+    Err("no `elixir` executable on PATH belongs to an Elixir installation".to_owned())
+}
+
+fn is_elixir_root(root: &Path) -> bool {
+    root.join("lib/elixir/ebin").is_dir()
 }
 
 fn collect_ebin_dirs(root: &Path) -> Result<Vec<PathBuf>, CodePathError> {
@@ -515,6 +513,26 @@ mod tests {
         assert!(
             error.contains(&temp.path().display().to_string()),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn resolves_elixir_root_from_path_without_starting_the_runtime() {
+        let temp = tempfile::tempdir().expect("temporary Elixir root");
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin directory");
+        std::fs::create_dir_all(temp.path().join("lib/elixir/ebin"))
+            .expect("Elixir code directory");
+        std::fs::write(
+            bin.join(format!("elixir{}", std::env::consts::EXE_SUFFIX)),
+            [],
+        )
+        .expect("elixir placeholder");
+        let path = std::env::join_paths([bin]).expect("search path");
+
+        assert_eq!(
+            query_elixir_root_from_path(&path).unwrap(),
+            temp.path().canonicalize().unwrap()
         );
     }
 }
