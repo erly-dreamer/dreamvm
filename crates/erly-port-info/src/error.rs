@@ -1,8 +1,8 @@
 //! Error type for the sans-io `port_info` codec.
 //!
 //! The sans-io error captures codec-side failure modes only.
-//! Blocking-drive-loop failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
-//! `PortDead`) live in `erly_port_info_blocking::PortInfoClientError`.
+//! Transport and drive-loop failures live in the blocking and Tokio
+//! client siblings.
 
 use erly_etf::Term;
 
@@ -17,8 +17,8 @@ pub(crate) use erly_etf::describe_term;
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), decoder shape mismatches, and malformed
-/// property lists. Blocking-drive-loop failures live in
-/// `erly_port_info_blocking::PortInfoClientError`.
+/// property lists. Transport failures live in the runtime client
+/// siblings.
 #[derive(Debug, thiserror::Error)]
 pub enum PortInfoError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

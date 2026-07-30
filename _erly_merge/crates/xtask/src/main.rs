@@ -2765,6 +2765,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-code-tokio", 5),
         ("erly-port-info", 4),
         ("erly-port-info-blocking", 5),
+        ("erly-port-info-tokio", 5),
         ("erly-file", 4),
         ("erly-file-blocking", 5),
         ("erly-file-tokio", 5),

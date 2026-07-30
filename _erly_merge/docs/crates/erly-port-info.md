@@ -10,8 +10,8 @@ Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 
 ## What this crate is
 
-The sans-io codec half of the ADR-0017 pair for OTP's port inspection
-BIFs. Covers three BIFs:
+The sans-io codec in the ADR-0029 capability triplet for OTP's port
+inspection BIFs. Covers three BIFs:
 
 - `erlang:ports/0` -- list all live port identifiers on a node.
 - `erlang:port_info/1` -- full property list for a single port
@@ -21,9 +21,9 @@ BIFs. Covers three BIFs:
   queue_size to the port_info/1 set).
 
 No static-analysis counterpart. The wire shapes are simple enough that
-this crate is at once the codec and the "offline" representation. The
-blocking caller `erly-port-info-blocking` wraps this crate to drive the RPC
-round trips.
+this crate is at once the codec and the "offline" representation.
+`erly-port-info-blocking` and `erly-port-info-tokio` drive its calls
+through their runtime adapters.
 
 Caller profile: tool builders writing operator dashboards, port leak
 detectors, OS-process correlation tools, or any Rust service that needs
@@ -44,9 +44,8 @@ reply types, and one error type. All functions are pure: `Term` in,
 `Result<T, PortInfoError>` out. No I/O, no `Adapter`, no connection
 management.
 
-The blocking caller `erly-port-info-blocking` calls these encoders, drives
-the round trip through an `Adapter`, and feeds replies to these
-decoders.
+The blocking and tokio callers call these encoders, drive the round trip
+through their runtime's adapter, and feed replies to these decoders.
 
 ### Encoders
 
@@ -270,7 +269,8 @@ via erly-etf, runs it through the matching `parse_*_reply` decoder, and
 asserts the typed result against the scenario's declared shape. The
 committed bytes run by default; no live OTP at test time.
 
-Real-OTP integration test lives in `erly-port-info-blocking`.
+Real-OTP integration tests live in `erly-port-info-blocking` and
+`erly-port-info-tokio`.
 
 ## Runtime stance
 

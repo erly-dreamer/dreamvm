@@ -8,9 +8,9 @@ Peer-OTP: 26.0+ (inherits from `erly-port-info`)
 
 ## What this crate is
 
-The blocking client half of the ADR-0017 pair for OTP's port inspection
-BIFs. Pairs with `erly-port-info` (the sans-io codec, layer 4); this
-crate owns the connection-driving wrapper:
+The blocking client in the ADR-0029 triplet for OTP's port inspection
+BIFs. It pairs with `erly-port-info` (the sans-io codec, layer 4) and
+owns the synchronous connection-driving wrapper:
 
 - `PortInfoClient<A: Adapter>` -- a connection-owning client generic over
   the `erly-erldist::Adapter` trait (re-exported via
@@ -37,11 +37,10 @@ Per ADR 0017, the sans-io codec is `erly-port-info`. Tool builders
 that want only the encoders / decoders without the I/O stack compose
 against that crate directly.
 
-This crate is the blocking client half of the `erly-port-info` capability
-triplet (ADR 0029). The sans-io codec is `erly-port-info`; the tokio sibling
-`erly-port-info-tokio` is queued (no scope doc yet). The blocking and
-sans-io halves share their wire shape and method names with the future
-tokio sibling.
+This crate is the blocking client in the `erly-port-info` capability
+triplet (ADR 0029). The sans-io codec is `erly-port-info`; the async
+sibling is `erly-port-info-tokio`. Both clients share wire shapes and
+method names.
 
 See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
 conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
@@ -109,11 +108,9 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 
 ### Out of domain
 
-- **Async / tokio.** Out of scope for this crate; the tokio
-  sibling `erly-port-info-tokio` is queued (no scope doc yet)
-  per ADR 0028 / ADR 0029. The blocking `Adapter` trait covers
-  this crate; the `AsyncAdapter` sibling (ADR 0028) backs the
-  tokio variant.
+- **Async / tokio.** Lives in `erly-port-info-tokio`. The blocking
+  `Adapter` trait covers this crate; `AsyncAdapter` backs the tokio
+  sibling.
 - **Salsa.** ADR 0003.
 - **Multi-node fan-out.** One `PortInfoClient` per peer. Use
   `erly-cluster` for membership; instantiate one client per node.

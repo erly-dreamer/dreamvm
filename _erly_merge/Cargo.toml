@@ -141,6 +141,7 @@ members = [
     "crates/erly-code-tokio",
     "crates/erly-port-info",
     "crates/erly-port-info-blocking",
+    "crates/erly-port-info-tokio",
     "crates/erly-file",
     "crates/erly-file-blocking",
     "crates/erly-file-tokio",

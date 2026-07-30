@@ -2236,6 +2236,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-port-info-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-port-info",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "erly-process-info"
 version = "0.1.0"
 dependencies = [
