@@ -234,8 +234,8 @@ tens to low hundreds per query cycle.
 allocation-proportional to the proplist length and the charlist string
 for `name`. Proplist keys are borrowed without temporary `String`
 allocations, and known-length lists use `Vec::with_capacity`. Extracting
-a `Port` retains one shared-backing clone because `Term`'s stack-safe
-`Drop` prevents moving variant fields in safe Rust.
+a `Port` or `Pid` retains one shared-backing clone because `Term`'s
+stack-safe `Drop` prevents moving variant fields in safe Rust.
 
 **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a second
 caller whose performance profile makes the codec a bottleneck.

@@ -400,6 +400,8 @@ fn require_pid_list(
     };
     let mut pids = Vec::with_capacity(elements.len());
     for elem in elements {
+        // Term's custom Drop makes deeply nested ETF destruction stack-safe,
+        // so Rust does not permit moving a variant field out of it.
         match elem {
             Term::Pid(p) => pids.push(p.clone()),
             other => {
@@ -436,6 +438,7 @@ fn require_monitor_list(
     };
     let mut pids = Vec::with_capacity(elements.len());
     for elem in elements {
+        // The enclosing Term's custom Drop requires cloning identity fields.
         match elem {
             Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
                 (Term::Atom(a), Term::Pid(p)) if a.as_str() == "process" => {

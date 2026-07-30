@@ -308,15 +308,16 @@ fn port_info_item_links_empty_happy_path() {
 
 #[test]
 fn port_info_item_links_with_pids() {
-    let pid = make_pid();
+    let first = make_pid();
+    let second = Pid::new(atom("peer@example"), 42, 7, 3);
     let reply = tuple2(
         atom_term("links"),
-        proper_list(vec![Term::Pid(pid.clone())]),
+        proper_list(vec![Term::Pid(first.clone()), Term::Pid(second.clone())]),
     );
     let item = parse_port_info_item_reply(reply, &Item::Links, "erlang:port_info/2")
         .unwrap()
         .unwrap();
-    assert_eq!(item, PortInfoItem::Links(vec![pid]));
+    assert_eq!(item, PortInfoItem::Links(vec![first, second]));
 }
 
 #[test]
@@ -382,13 +383,19 @@ fn port_info_item_monitors_empty() {
 
 #[test]
 fn port_info_item_monitors_with_process_pid() {
-    let pid = make_pid();
-    let monitor_entry = Term::Tuple(vec![atom_term("process"), Term::Pid(pid.clone())]);
-    let reply = tuple2(atom_term("monitors"), proper_list(vec![monitor_entry]));
+    let first = make_pid();
+    let second = Pid::new(atom("peer@example"), 42, 7, 3);
+    let reply = tuple2(
+        atom_term("monitors"),
+        proper_list(vec![
+            Term::Tuple(vec![atom_term("process"), Term::Pid(first.clone())]),
+            Term::Tuple(vec![atom_term("process"), Term::Pid(second.clone())]),
+        ]),
+    );
     let item = parse_port_info_item_reply(reply, &Item::Monitors, "erlang:port_info/2")
         .unwrap()
         .unwrap();
-    assert_eq!(item, PortInfoItem::Monitors(vec![pid]));
+    assert_eq!(item, PortInfoItem::Monitors(vec![first, second]));
 }
 
 #[test]
@@ -530,15 +537,16 @@ fn port_info_item_non_pid_in_links_list() {
 
 #[test]
 fn port_info_item_monitored_by_with_pids() {
-    let pid = make_pid();
+    let first = make_pid();
+    let second = Pid::new(atom("peer@example"), 42, 7, 3);
     let reply = tuple2(
         atom_term("monitored_by"),
-        proper_list(vec![Term::Pid(pid.clone())]),
+        proper_list(vec![Term::Pid(first.clone()), Term::Pid(second.clone())]),
     );
     let item = parse_port_info_item_reply(reply, &Item::MonitoredBy, "erlang:port_info/2")
         .unwrap()
         .unwrap();
-    assert_eq!(item, PortInfoItem::MonitoredBy(vec![pid]));
+    assert_eq!(item, PortInfoItem::MonitoredBy(vec![first, second]));
 }
 
 #[test]
