@@ -1383,10 +1383,10 @@ pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, String> {
 fn compile_pattern(t: &Term) -> Result<Pattern, String> {
     match t.view() {
         ReprView::Atom(a) => {
-            let name = a.atom().as_str().to_owned();
+            let name = a.atom().as_str();
             if name == "_" {
                 Ok(Pattern::Wildcard)
-            } else if let Some(n) = parse_dollar_var(&name) {
+            } else if let Some(n) = parse_dollar_var(name) {
                 Ok(Pattern::Variable(n))
             } else {
                 Ok(Pattern::Literal(t.clone()))
@@ -1430,7 +1430,7 @@ fn compile_map_pattern(entries: impl Iterator<Item = (Term, Term)>) -> Result<Pa
             if name == "_" {
                 return Err("Underscore found in map key.".to_string());
             }
-            if parse_dollar_var(&name).is_some() {
+            if parse_dollar_var(name).is_some() {
                 return Err("Variable found in map key.".to_string());
             }
         }
@@ -1451,9 +1451,9 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
         return Err("guard tuple is empty".to_string());
     }
     let op = atom_name(&elems[0]).ok_or_else(|| "guard operator must be an atom".to_string())?;
-    match op.as_str() {
+    match op {
         "==" | "=:=" => {
-            check_arity(elems, 3, &op)?;
+            check_arity(elems, 3, op)?;
             let a = compile_expr(&elems[1])?;
             let b = compile_expr(&elems[2])?;
             if op == "==" {
@@ -1463,7 +1463,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             }
         }
         "/=" | "=/=" => {
-            check_arity(elems, 3, &op)?;
+            check_arity(elems, 3, op)?;
             let a = compile_expr(&elems[1])?;
             let b = compile_expr(&elems[2])?;
             if op == "/=" {
@@ -1473,28 +1473,28 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             }
         }
         "<" => {
-            check_arity(elems, 3, &op)?;
+            check_arity(elems, 3, op)?;
             Ok(Guard::Lt(
                 compile_expr(&elems[1])?,
                 compile_expr(&elems[2])?,
             ))
         }
         ">" => {
-            check_arity(elems, 3, &op)?;
+            check_arity(elems, 3, op)?;
             Ok(Guard::Gt(
                 compile_expr(&elems[1])?,
                 compile_expr(&elems[2])?,
             ))
         }
         "=<" => {
-            check_arity(elems, 3, &op)?;
+            check_arity(elems, 3, op)?;
             Ok(Guard::Le(
                 compile_expr(&elems[1])?,
                 compile_expr(&elems[2])?,
             ))
         }
         ">=" => {
-            check_arity(elems, 3, &op)?;
+            check_arity(elems, 3, op)?;
             Ok(Guard::Ge(
                 compile_expr(&elems[1])?,
                 compile_expr(&elems[2])?,
@@ -1514,44 +1514,44 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             )),
         },
         "is_atom" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsAtom(compile_expr(&elems[1])?))
         }
         "is_bitstring" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsBitstring(compile_expr(&elems[1])?))
         }
         "is_float" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsFloat(compile_expr(&elems[1])?))
         }
         "is_list" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsList(compile_expr(&elems[1])?))
         }
         "is_tuple" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsTuple(compile_expr(&elems[1])?))
         }
         "is_binary" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsBinary(compile_expr(&elems[1])?))
         }
         "is_pid" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsPid(compile_expr(&elems[1])?))
         }
         "is_number" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsNumber(compile_expr(&elems[1])?))
         }
         // Type tests added to guard_tab[] -- OTP erl_db_util.c line 572.
         "is_reference" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsReference(compile_expr(&elems[1])?))
         }
         "is_port" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsPort(compile_expr(&elems[1])?))
         }
         "is_function" => match elems.len() {
@@ -1573,7 +1573,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             // erlang:is_record/2 exists. All three arguments are runtime
             // expressions (a variable Tag or computed Size is legal).
             // Verified live against OTP 29.0.1.
-            check_arity(elems, 4, &op)?;
+            check_arity(elems, 4, op)?;
             Ok(Guard::IsRecord(
                 compile_expr(&elems[1])?,
                 compile_expr(&elems[2])?,
@@ -1581,21 +1581,21 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             ))
         }
         "is_map" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsMap(compile_expr(&elems[1])?))
         }
         "is_map_key" => {
             // {is_map_key, Key, MapExpr} -- true iff MapExpr is a map
             // containing Key.
             // OTP: guard_tab[] am_is_map_key / is_map_key_2.
-            check_arity(elems, 3, &op)?;
+            check_arity(elems, 3, op)?;
             Ok(Guard::IsMapKey(
                 compile_expr(&elems[1])?,
                 compile_expr(&elems[2])?,
             ))
         }
         "is_boolean" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::IsBoolean(compile_expr(&elems[1])?))
         }
         // Logical operators take EXPRESSION operands (a bare `'$1'` or a
@@ -1604,7 +1604,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
         // operand; not/xor are guard_tab[] BIFs (not_1/xor_2, lines 946-957)
         // whose args go through the generic dmc_fun expression path.
         "not" => {
-            check_arity(elems, 2, &op)?;
+            check_arity(elems, 2, op)?;
             Ok(Guard::Not(Box::new(compile_expr(&elems[1])?)))
         }
         // Variadic: 1+ operands. Zero operands is a compile error (OTP:
@@ -1627,7 +1627,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
         // xor: OTP guard_tab[] am_xor / xor_2 -- a plain arity-2 BIF, so
         // exactly two operands (probed: {'xor',true,false,false} is badarg).
         "xor" => {
-            check_arity(elems, 3, &op)?;
+            check_arity(elems, 3, op)?;
             Ok(Guard::Xor(
                 Box::new(compile_expr(&elems[1])?),
                 Box::new(compile_expr(&elems[2])?),
@@ -1651,12 +1651,12 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
 fn compile_expr(t: &Term) -> Result<Expr, String> {
     match t.view() {
         ReprView::Atom(a) => {
-            let name = a.atom().as_str().to_owned();
+            let name = a.atom().as_str();
             if name == "$_" {
                 Ok(Expr::MatchedObject)
             } else if name == "$$" {
                 Ok(Expr::AllVars)
-            } else if let Some(n) = parse_dollar_var(&name) {
+            } else if let Some(n) = parse_dollar_var(name) {
                 Ok(Expr::Var(n))
             } else {
                 Ok(Expr::Literal(t.clone()))
@@ -1700,8 +1700,8 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
                 && let Some(op) = atom_name(&elems[0])
             {
                 // Guard that the first element is not a $N variable.
-                if parse_dollar_var(&op).is_none() {
-                    return compile_expr_call(&op, &elems[1..], t);
+                if parse_dollar_var(op).is_none() {
+                    return compile_expr_call(op, &elems[1..], t);
                 }
             }
             Err(format!(
@@ -3808,9 +3808,9 @@ fn parse_dollar_var(name: &str) -> Option<u32> {
 }
 
 /// Extract the atom name from a `Term::Atom`, or `None`.
-fn atom_name(t: &Term) -> Option<String> {
+fn atom_name(t: &Term) -> Option<&str> {
     if let ReprView::Atom(a) = t.view() {
-        Some(a.atom().as_str().to_owned())
+        Some(a.atom().as_str())
     } else {
         None
     }
@@ -3876,6 +3876,19 @@ mod tests {
             0,
             0,
         ))
+    }
+
+    #[test]
+    fn atom_name_borrows_the_term_atom() {
+        let value = atom("borrowed_name");
+        let ReprView::Atom(atom) = value.view() else {
+            panic!("expected atom");
+        };
+
+        assert!(std::ptr::eq(
+            atom_name(&value).expect("atom name"),
+            atom.atom().as_str(),
+        ));
     }
 
     fn tuple(elems: Vec<Term>) -> Term {

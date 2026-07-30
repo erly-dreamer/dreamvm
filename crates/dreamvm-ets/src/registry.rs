@@ -299,7 +299,7 @@ impl EtsRegistry {
         // Check for named_table conflict.
         if opts.named_table {
             let name_str = atom_name_str(&name).ok_or(EtsError::BadArg)?;
-            if self.named.contains_key(&name_str) {
+            if self.named.contains_key(name_str) {
                 return Err(EtsError::AlreadyExists);
             }
         }
@@ -326,7 +326,7 @@ impl EtsRegistry {
 
         if opts.named_table {
             let name_str = atom_name_str(&name).unwrap();
-            self.named.insert(name_str, id);
+            self.named.insert(name_str.to_owned(), id);
         }
         self.tables.insert(id, arc);
 
@@ -409,7 +409,7 @@ impl EtsRegistry {
         }
         // Finally a named table lookup via atom.
         if let Some(name) = atom_name_str(tid_term) {
-            return self.get_by_name(&name).ok_or(EtsError::NoSuchTable);
+            return self.get_by_name(name).ok_or(EtsError::NoSuchTable);
         }
         Err(EtsError::NoSuchTable)
     }
@@ -461,7 +461,7 @@ impl EtsRegistry {
             && let Some(name) = &*table.name.read().unwrap()
             && let Some(s) = atom_name_str(name.as_term())
         {
-            self.named.remove(&s);
+            self.named.remove(s);
         }
         // Drop the tid ref both ways so a stale ref no longer resolves.
         if let Some(tid_term) = self.tid_refs.remove(&id)
@@ -1235,7 +1235,7 @@ impl EtsRegistry {
     ///
     /// OTP source: `erl_db.c::ets_select_1` (the `select/1` continuation BIF).
     pub fn select_continue(&self, cont: &Term) -> Result<Term, EtsError> {
-        if atom_name_str(cont).as_deref() == Some("$end_of_table") {
+        if atom_name_str(cont) == Some("$end_of_table") {
             return Ok(atom_term("$end_of_table"));
         }
         let (remaining, limit) = decode_continuation(cont).ok_or(EtsError::BadArg)?;
@@ -1911,7 +1911,7 @@ impl EtsRegistry {
             .iter()
             .filter(|obj| {
                 ms.run_with_env(obj, &env)
-                    .map(|r| atom_name_str(&r).as_deref() == Some("true"))
+                    .map(|r| atom_name_str(&r) == Some("true"))
                     .unwrap_or(false)
             })
             .count();
@@ -2024,13 +2024,13 @@ impl EtsRegistry {
                 .read()
                 .unwrap()
                 .as_ref()
-                .and_then(|name| atom_name_str(name.as_term()));
+                .and_then(|name| atom_name_str(name.as_term()).map(str::to_owned));
             (named, old)
         };
 
         if is_named {
             // New name must not already be claimed by a different table.
-            if let Some(existing_id) = self.named.get(&new_name_str).copied() {
+            if let Some(existing_id) = self.named.get(new_name_str).copied() {
                 // Allow rename to the same name (idempotent).
                 let self_id = TableId(arc.id);
                 if existing_id != self_id {
@@ -2044,7 +2044,7 @@ impl EtsRegistry {
             }
             // Insert new name entry.
             let self_id = TableId(arc.id);
-            self.named.insert(new_name_str, self_id);
+            self.named.insert(new_name_str.to_owned(), self_id);
 
             // Update the stored name term in the table.
             *arc.name.write().unwrap() = Some(dreamvm_term::OffHeapTerm::detach(&new_name));
@@ -2105,7 +2105,7 @@ impl EtsRegistry {
         t.check_read(&caller)?;
 
         // Validate: Fix must be true or false.
-        let do_fix = match atom_name_str(fix).as_deref() {
+        let do_fix = match atom_name_str(fix) {
             Some("true") => true,
             Some("false") => false,
             _ => return Err(EtsError::BadArg),
@@ -2210,7 +2210,7 @@ impl EtsRegistry {
             match opt.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 => {
                     let key = atom_name_str(&elems[0]).ok_or(EtsError::BadArg)?;
-                    match key.as_str() {
+                    match key {
                         "heir" => {
                             // {heir, none} or {heir, Pid}
                             match elems[1].view() {
@@ -2236,7 +2236,7 @@ impl EtsRegistry {
                             }
                         }
                         "protection" => {
-                            let mode = match atom_name_str(&elems[1]).as_deref() {
+                            let mode = match atom_name_str(&elems[1]) {
                                 Some("public") => AccessMode::Public,
                                 Some("protected") => AccessMode::Protected,
                                 Some("private") => AccessMode::Private,
@@ -2477,7 +2477,7 @@ impl EtsRegistry {
         }
 
         // '$end_of_table' is a valid exhausted continuation; pass through.
-        if atom_name_str(cont).as_deref() == Some("$end_of_table") {
+        if atom_name_str(cont) == Some("$end_of_table") {
             return Ok(cont.clone());
         }
 
@@ -2668,9 +2668,9 @@ fn bool_term(s: &'static str) -> Term {
     atom_term(s)
 }
 
-fn atom_name_str(t: &Term) -> Option<String> {
+fn atom_name_str(t: &Term) -> Option<&str> {
     if let ReprView::Atom(a) = t.view() {
-        Some(a.atom().as_str().to_owned())
+        Some(a.atom().as_str())
     } else {
         None
     }
@@ -2751,7 +2751,7 @@ fn decode_continuation(cont: &Term) -> Option<(Vec<Term>, usize)> {
     let ReprView::Tuple(elems) = cont.view() else {
         return None;
     };
-    if elems.len() != 3 || atom_name_str(&elems[0])?.as_str() != SELECT_CONT_TAG {
+    if elems.len() != 3 || atom_name_str(&elems[0])? != SELECT_CONT_TAG {
         return None;
     }
     let remaining = term_to_list(&elems[1])?;
@@ -2806,7 +2806,7 @@ fn clause_keeps_key(match_head: &Term, body: &Term, keypos: usize) -> bool {
     };
 
     // `'$_'` body returns the matched object verbatim -> key kept.
-    if atom_name_str(single).as_deref() == Some("$_") {
+    if atom_name_str(single) == Some("$_") {
         return true;
     }
 
@@ -2816,14 +2816,13 @@ fn clause_keeps_key(match_head: &Term, body: &Term, keypos: usize) -> bool {
     let ReprView::Tuple(tpl) = single.view() else {
         return false;
     };
-    let (body_subterm, const_mode) =
-        if tpl.len() == 2 && atom_name_str(&tpl[0]).as_deref() == Some("const") {
-            (&tpl[1], true)
-        } else if tpl.len() == 1 {
-            (&tpl[0], false)
-        } else {
-            return false; // function call or invalid tuple syntax
-        };
+    let (body_subterm, const_mode) = if tpl.len() == 2 && atom_name_str(&tpl[0]) == Some("const") {
+        (&tpl[1], true)
+    } else if tpl.len() == 1 {
+        (&tpl[0], false)
+    } else {
+        return false; // function call or invalid tuple syntax
+    };
 
     // Extract the key element from the head pattern and from the body subterm.
     let Some(match_key) = tuple_key_at(match_head, keypos) else {
@@ -2844,9 +2843,9 @@ fn clause_keeps_key(match_head: &Term, body: &Term, keypos: usize) -> bool {
     // original object's key, so the key is preserved.
     if let ReprView::Tuple(bt) = body_key.view()
         && bt.len() == 3
-        && atom_name_str(&bt[0]).as_deref() == Some("element")
+        && atom_name_str(&bt[0]) == Some("element")
         && matches!(bt[1].view(), ReprView::Int(n) if n == keypos as i64)
-        && atom_name_str(&bt[2]).as_deref() == Some("$_")
+        && atom_name_str(&bt[2]) == Some("$_")
     {
         return true;
     }
@@ -2882,7 +2881,7 @@ fn match_eq_body(a: &Term, b: &Term, const_mode: bool) -> bool {
                     } else {
                         return false;
                     }
-                } else if bp.len() == 2 && atom_name_str(&bp[0]).as_deref() == Some("const") {
+                } else if bp.len() == 2 && atom_name_str(&bp[0]) == Some("const") {
                     return match_eq_body(a, &bp[1], true); // `{const, T}`
                 } else {
                     return false; // function call / invalid tuple syntax
@@ -2922,7 +2921,7 @@ fn match_eq_body(a: &Term, b: &Term, const_mode: bool) -> bool {
                 if name == "_" || name == "$$" || name == "$_" {
                     return false;
                 }
-                if const_mode && is_dollar_var(&name) {
+                if const_mode && is_dollar_var(name) {
                     return false;
                 }
             }
@@ -3140,28 +3139,25 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
 
     for opt in opts_list {
         match opt.view() {
-            ReprView::Atom(a) => {
-                let name = a.atom().as_str().to_owned();
-                match name.as_str() {
-                    "set" => opts.table_type = TableType::Set,
-                    "bag" => opts.table_type = TableType::Bag,
-                    "duplicate_bag" => opts.table_type = TableType::DuplicateBag,
-                    "ordered_set" => opts.table_type = TableType::OrderedSet,
-                    "public" => opts.access = AccessMode::Public,
-                    "protected" => opts.access = AccessMode::Protected,
-                    "private" => opts.access = AccessMode::Private,
-                    "named_table" => opts.named_table = true,
-                    "compressed" => opts.compressed = true,
-                    _ => return Err(EtsError::BadArg),
-                }
-            }
+            ReprView::Atom(a) => match a.atom().as_str() {
+                "set" => opts.table_type = TableType::Set,
+                "bag" => opts.table_type = TableType::Bag,
+                "duplicate_bag" => opts.table_type = TableType::DuplicateBag,
+                "ordered_set" => opts.table_type = TableType::OrderedSet,
+                "public" => opts.access = AccessMode::Public,
+                "protected" => opts.access = AccessMode::Protected,
+                "private" => opts.access = AccessMode::Private,
+                "named_table" => opts.named_table = true,
+                "compressed" => opts.compressed = true,
+                _ => return Err(EtsError::BadArg),
+            },
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 let key_name = if let ReprView::Atom(a) = elems[0].view() {
-                    a.atom().as_str().to_owned()
+                    a.atom().as_str()
                 } else {
                     return Err(EtsError::BadArg);
                 };
-                match key_name.as_str() {
+                match key_name {
                     "keypos" => {
                         if let ReprView::Int(n) = elems[1].view() {
                             if n < 1 {
@@ -3208,7 +3204,7 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
             }
             ReprView::Tuple(elems) if elems.len() == 3 => {
                 let key_name = if let ReprView::Atom(a) = elems[0].view() {
-                    a.atom().as_str().to_owned()
+                    a.atom().as_str()
                 } else {
                     return Err(EtsError::BadArg);
                 };
@@ -3350,6 +3346,19 @@ mod tests {
     fn atom(s: &str) -> Term {
         let a = erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid ascii atom");
         Term::atom(a)
+    }
+
+    #[test]
+    fn atom_name_str_borrows_the_term_atom() {
+        let value = atom("borrowed_name");
+        let ReprView::Atom(atom) = value.view() else {
+            panic!("expected atom");
+        };
+
+        assert!(std::ptr::eq(
+            atom_name_str(&value).expect("atom name"),
+            atom.atom().as_str(),
+        ));
     }
 
     fn int(n: i64) -> Term {

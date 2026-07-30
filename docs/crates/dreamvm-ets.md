@@ -32,6 +32,10 @@ Both dispatch tables index their static function names by arity. Runtime
 resolution probes those static names through a borrowed `&str`; it does not
 allocate an owned function name for each interpreter dispatch.
 
+Registry and match-spec atom inspection also borrows names from the term.
+Owned strings are created only when the named-table index must retain a name
+independently of the source term.
+
 ## Runtime ownership
 
 Each VM owns one `EtsRegistry`. The scheduler environment shares that registry
