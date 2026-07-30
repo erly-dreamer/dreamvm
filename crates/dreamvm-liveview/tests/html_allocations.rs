@@ -1,12 +1,14 @@
 //! Allocation regression for escaped dynamic template slots.
 
 use std::alloc::System;
+use std::sync::Mutex;
 
 use dreamvm_liveview::html::render_slot;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static ALLOC_LOCK: Mutex<()> = Mutex::new(());
 
 fn render_allocations(value: &str) -> (String, usize, usize) {
     let region = Region::new(GLOBAL);
@@ -17,6 +19,8 @@ fn render_allocations(value: &str) -> (String, usize, usize) {
 
 #[test]
 fn escaped_text_slots_allocate_once_without_reallocation() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+
     // Initialize formatting and allocator state outside the measured regions.
     drop(render_slot("warm"));
 
@@ -33,4 +37,15 @@ fn escaped_text_slots_allocate_once_without_reallocation() {
     assert_eq!(rendered, expected);
     assert_eq!(allocations, 1);
     assert_eq!(reallocations, 0);
+}
+
+#[test]
+fn escaping_preserves_utf8_runs_between_ascii_sentinels() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+
+    let rendered = render_slot("Löwe < 東京 & \"κόσμος\" '🌍'");
+    assert_eq!(
+        rendered,
+        "Löwe &lt; 東京 &amp; &quot;κόσμος&quot; &#39;🌍&#39;"
+    );
 }

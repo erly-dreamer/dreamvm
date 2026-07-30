@@ -61,6 +61,7 @@ driven with the exact assigns-term shapes the adapter passes (including
 mounted view over the LiveView WebSocket against real Phoenix) belongs to
 the Tokenboard-style acceptance tier once the demo example lands.
 `tests/html_allocations.rs` holds plain and escape-heavy text slots to one
-allocation with no reallocations.
+allocation with no reallocations, and verifies that byte-scanned escaping
+preserves UTF-8 runs exactly.
 `tests/view_ctx_message_allocations.rs` checks that server-push messages
 encode directly into a process term without an intermediate detached owner.

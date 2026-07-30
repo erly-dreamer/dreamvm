@@ -19,26 +19,34 @@ pub trait ToHtml {
 /// Escape `text` into `out` using the five HTML significant characters,
 /// matching `Phoenix.HTML.Engine.html_escape/1` output for text content.
 pub fn escape_into(text: &str, out: &mut String) {
-    let escaped_len = text
-        .bytes()
-        .map(|byte| match byte {
-            b'&' | b'\'' => 5,
-            b'<' | b'>' => 4,
-            b'"' => 6,
-            _ => 1,
-        })
-        .sum();
+    let escaped_len = text.len()
+        + text
+            .bytes()
+            .filter_map(html_escape)
+            .map(|escaped| escaped.len() - 1)
+            .sum::<usize>();
     out.reserve(escaped_len);
 
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
+    let mut unescaped_start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        let Some(escaped) = html_escape(byte) else {
+            continue;
+        };
+        out.push_str(&text[unescaped_start..index]);
+        out.push_str(escaped);
+        unescaped_start = index + 1;
+    }
+    out.push_str(&text[unescaped_start..]);
+}
+
+fn html_escape(byte: u8) -> Option<&'static str> {
+    match byte {
+        b'&' => Some("&amp;"),
+        b'<' => Some("&lt;"),
+        b'>' => Some("&gt;"),
+        b'"' => Some("&quot;"),
+        b'\'' => Some("&#39;"),
+        _ => None,
     }
 }
 
