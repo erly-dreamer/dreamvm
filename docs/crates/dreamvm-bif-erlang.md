@@ -206,6 +206,14 @@ matched bit-work units per reduction, and trap after a stride crosses the
 40,000-unit scheduler budget. Resumption retains the exact binary index,
 position, and direction.
 
+`binary:join/2` keeps the input list cursor, separator, and partially copied
+binary as GC roots. It borrows each payload and copies directly into the final
+output buffer, without materializing per-element byte vectors. One reduction
+covers 256 copied bytes or 16 traversed list cells, and each activation is
+bounded to 4,000 reductions. Charging list cells separately prevents a proper
+list of empty binaries from bypassing the scheduler boundary. The empty-list
+and singleton clauses retain OTP's direct fast paths.
+
 ## VM-scoped state
 
 `VmRegistries` owns mutable state shared by scheduler threads in one VM. It
@@ -406,6 +414,10 @@ The most useful focused suites are:
 - `binary_to_list_continuation` for the exact OTP chunk, retained-root, charge,
   and result-order contract; `dreamvm/tests/bif_reduction_cost.rs` exercises
   the same continuation through real bytecode and scheduler resumption;
+- `binary_mod::tests` for binary join copy and empty-list traversal bounds,
+  retained roots, direct results, and argument validation; the real-bytecode
+  reduction-cost suite covers sibling progress, tail return, and late
+  `badarg`;
 - `checksum::tests` for CRC32 slice, root-rewrite, retained-binary,
   mixed-iodata, and late-error invariants; `dreamvm/tests/bif_reduction_cost.rs`
   runs the CRC32 observable projection unchanged on pinned C BEAM and DREAM;

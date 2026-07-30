@@ -49,6 +49,8 @@
          binary_to_list_interleave/1, binary_to_list_tail/1,
          binary_to_list_catch/1,
          common_prefix_interleave/1, common_suffix_tail/1,
+         binary_join_interleave/2, binary_join_tail/2,
+         binary_join_catch/2,
          crc32_interleave/1, crc32_tail/1, crc32_catch/1, crc32_oracle/0,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
          jiffy_encode_catch/1, jiffy_encode_spawn_catch/1,
@@ -196,6 +198,26 @@ common_prefix_interleave(Binaries) ->
 
 common_suffix_tail(Binaries) ->
     binary:longest_common_suffix(Binaries).
+
+binary_join_interleave(Binaries, Separator) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = binary:join(Binaries, Separator),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {Result, drain_markers(0)}.
+
+binary_join_tail(Binaries, Separator) ->
+    binary:join(Binaries, Separator).
+
+binary_join_catch(Binaries, Separator) ->
+    try binary:join(Binaries, Separator) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
+    end.
 
 %% DREAM's native suffix implementation reverses both owned list spines in
 %% bounded chunks and compares the reversed suffix as a prefix. These probes

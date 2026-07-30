@@ -92,6 +92,16 @@ fn repeated_list(
     })
 }
 
+fn term_list(values: impl IntoIterator<Item = dreamvm_term::Term>) -> dreamvm_term::Term {
+    let values: Vec<_> = values.into_iter().collect();
+    values
+        .into_iter()
+        .rev()
+        .fold(dreamvm_term::Term::nil(), |tail, value| {
+            dreamvm_term::Term::cons(value, tail)
+        })
+}
+
 fn proper_list_len(term: &dreamvm_term::Term) -> usize {
     let mut current = term;
     let mut count = 0usize;
@@ -282,6 +292,65 @@ fn yielding_longest_common_binary_interleaves_and_preserves_direction() {
         .run_scheduled("bif_reduction_cost", "common_suffix_tail", &[suffix_bins])
         .expect("multi-slice common suffix completes through tail position");
     assert_eq!(int(&result), 5_001);
+}
+
+#[test]
+fn yielding_binary_join_interleaves_and_reports_late_badarg() {
+    const JOIN_SLICE_BYTES: usize = 256 * 4_000;
+
+    let vm = build_vm();
+    let large = dreamvm_term::Term::binary(vec![b'a'; JOIN_SLICE_BYTES + 1]);
+    let parts = term_list([large.clone(), dreamvm_term::Term::binary(vec![b'b'])]);
+    let separator = dreamvm_term::Term::binary(vec![b',']);
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "binary_join_interleave",
+            &[parts, separator.clone()],
+        )
+        .expect("multi-slice binary join completes");
+    let values = tuple(&result);
+    let ReprView::Binary(bytes) = values[0].view() else {
+        panic!("expected joined binary");
+    };
+    assert_eq!(bytes.len(), JOIN_SLICE_BYTES + 3);
+    assert_eq!(bytes[JOIN_SLICE_BYTES], b'a');
+    assert_eq!(&bytes[JOIN_SLICE_BYTES + 1..], b",b");
+    assert!(
+        int(&values[1]) > 0,
+        "the installed join continuation must permit sibling progress"
+    );
+
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "binary_join_tail",
+            &[
+                term_list([
+                    dreamvm_term::Term::binary(vec![b'a']),
+                    dreamvm_term::Term::binary(vec![b'b']),
+                ]),
+                separator.clone(),
+            ],
+        )
+        .expect("tail-position binary join completes");
+    let ReprView::Binary(bytes) = result.view() else {
+        panic!("expected joined binary");
+    };
+    assert_eq!(bytes, b"a,b");
+
+    let improper = dreamvm_term::Term::cons(large, dreamvm_term::Term::int(9));
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "binary_join_catch",
+            &[improper, separator],
+        )
+        .expect("late binary join badarg re-enters catch");
+    let ReprView::Atom(atom) = result.view() else {
+        panic!("expected caught atom");
+    };
+    assert_eq!(atom.atom().as_str(), "caught");
 }
 
 /// The native suffix override reverses owned list spines in bounded chunks,

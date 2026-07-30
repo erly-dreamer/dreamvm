@@ -7,15 +7,15 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-30T09:15:46Z"
-git_commit       = "0b93a5a16641234932b6018eaceed41a8771ea54"
+generated_at     = "2026-07-30T09:35:07Z"
+git_commit       = "167c3d705b20d14cb4fb0728d6d37ff33ecd9399"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
 apply_intercept_dispatch_test = "145b49c3ac66a9a0d1241eb62d91405bc00d697da6f6d259cfd7bc33f2810509"
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
 base64_differential = "30a511ea2e14126b0df6176fc5010f473955d541d53fe50db2f557cb0387d2f8"
-bif_reduction_cost = "9d576a4f106a960d6eb2e36f23f857d25de9ade92f4aa8e1451a30f098683f68"
+bif_reduction_cost = "f1304d29463712714fdd7c97cf8bf6d15171049a504dba092da4950ac9a1eacc"
 bignum_arith = "920a229614cbbff71c93569badf31b84aad521913db6714e60a029f5be9b07e6"
 bignum_inline = "501051172dd357c6e90d7b8a87c7c59c2d8f1917e2e658be3509099483591f5b"
 bignum_literal = "79c50a79588ee073b762e3436b4f8366e998c6cae9fd9ada937b31dcc8f8fbfe"
