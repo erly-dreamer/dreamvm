@@ -361,11 +361,13 @@ fn module_status_list_happy_path_decodes_in_order() {
         tuple2(atom_term("othermod"), atom_term("removed")),
     ]);
     let result = parse_module_status_list_reply(reply, LIST_CALL).unwrap();
-    assert_eq!(result.len(), 2);
-    assert_eq!(result[0].0.as_str(), "mymod");
-    assert_eq!(result[0].1, ModuleStatus::Loaded);
-    assert_eq!(result[1].0.as_str(), "othermod");
-    assert_eq!(result[1].1, ModuleStatus::Removed);
+    assert_eq!(
+        result,
+        vec![
+            (Atom::known("mymod"), ModuleStatus::Loaded),
+            (Atom::known("othermod"), ModuleStatus::Removed),
+        ]
+    );
 }
 
 /// All four status atoms decode correctly.
@@ -580,12 +582,15 @@ fn module_status_all_mixed_statuses_decode_in_order() {
         tuple2(atom_term("gone"), atom_term("not_loaded")),
     ]);
     let result = parse_module_status_all_reply(entries).unwrap();
-    assert_eq!(result.len(), 4);
-    assert_eq!(result[0].0.as_str(), "kernel");
-    assert_eq!(result[0].1, ModuleStatus::Loaded);
-    assert_eq!(result[1].1, ModuleStatus::Modified);
-    assert_eq!(result[2].1, ModuleStatus::Removed);
-    assert_eq!(result[3].1, ModuleStatus::NotLoaded);
+    assert_eq!(
+        result,
+        vec![
+            (Atom::known("kernel"), ModuleStatus::Loaded),
+            (Atom::known("mymod"), ModuleStatus::Modified),
+            (Atom::known("oldmod"), ModuleStatus::Removed),
+            (Atom::known("gone"), ModuleStatus::NotLoaded),
+        ]
+    );
 }
 
 /// Non-list reply is `UnexpectedReply`.
