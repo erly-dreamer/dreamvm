@@ -23,9 +23,10 @@ module emission, strict import validation, deterministic objects and manifests,
 static archive retention, exact descriptor discovery, and ordinary retained
 execution in a generated release are landed. Recursive SCC and fused-wrapper
 catalog entries now bind their complete generation-local context group.
-Generated executable proof for that broader binding and the remaining
-runtime-semantic certification are still open. AOT remains unavailable to
-users until the product-decision gate is complete.
+Generated release execution now proves that broader binding through a retained
+fused wrapper and body. The remaining runtime-semantic certification is still
+open. AOT remains unavailable to users until the product-decision gate is
+complete.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -90,10 +91,10 @@ users until the product-decision gate is complete.
 > scheduler-local Cranelift hooks. Ordinary independent entries bind, publish,
 > and run only for the exact committed current raw-BEAM generation. Recursive
 > SCC and fused-wrapper entries bind their complete context closure as one
-> generation-owned group before any member is published. Unsupported roles and
-> nonrecursive multi-definition roots remain typed bytecode fallback.
-> Generated-release execution proof for recursive binding is the next
-> publication boundary.
+> generation-owned group before any member is published. A separate generated
+> release proves retained fused-wrapper and fused-body execution against pinned
+> C BEAM. Unsupported roles and nonrecursive multi-definition roots remain
+> typed bytecode fallback.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -153,8 +154,10 @@ users until the product-decision gate is complete.
   release executable proves a retained ordinary entry from the committed
   `trace_events` fixture completes natively with the pinned C BEAM result.
   Focused generation-identity coverage proves staged and replacement
-  generations cannot bind retained text. Recursive generated-release execution
-  and nonrecursive multi-definition policy remain open.
+  generations cannot bind retained text. A separate generated release proves
+  that the retained `rec_mutual` fused wrapper enters native code, retains its
+  complete fused-body context, completes without deoptimization, and returns
+  the pinned C BEAM result. Nonrecursive multi-definition policy remains open.
 - [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset coverage and typed fallback are in
   place for the initial ordinary subset; complete retained-entry coverage and
@@ -194,9 +197,10 @@ startup submits those descriptors to scheduler-local hooks. The exact
 committed current raw-BEAM generation can bind and run an ordinary independent
 entry with decoded materials through the existing dispatch ownership.
 Recursive SCC and fused-wrapper entries now bind the complete local-context
-closure in one generation-owned group before publication. Their
-generated-release execution proof is still open, while unsupported roles and
-nonrecursive multi-definition roots stay on typed bytecode fallback.
+closure in one generation-owned group before publication. A generated release
+executes a retained fused wrapper and body with exact linked material identity
+and the pinned C BEAM result. Unsupported roles and nonrecursive
+multi-definition roots stay on typed bytecode fallback.
 
 For baseline-target generated projects, assembly now derives backend policy
 through the Cranelift-owned key constructor and runtime provenance from the

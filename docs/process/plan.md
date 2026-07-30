@@ -63,10 +63,11 @@ Deterministic complete-module objects and manifests, static archive retention,
 exact descriptor discovery, generated-project registration, and ordinary
 retained execution are complete on the baseline target. Recursive SCC and
 fused-wrapper entries now bind their complete generation-local context group
-before publication. Generated-release execution for that broader graph,
-reload and tracing certification, differential coverage, measurements, and the
-product decision remain open. The capability stays internal and absent from
-user-facing claims. See the [AOT plan](../plans/aot.md) and ADR 0038.
+before publication, and a generated release executes that retained fused graph
+with the pinned C BEAM result. Reload and tracing certification, differential
+coverage, measurements, and the product decision remain open. The capability
+stays internal and absent from user-facing claims. See the
+[AOT plan](../plans/aot.md) and ADR 0038.
 
 ## Parallel obligations
 
