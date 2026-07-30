@@ -50,8 +50,9 @@
 //! - `unregister_name/1` removes a name (always `ok`).
 //! - `re_register_name/2` atomically re-associates a name with a
 //!   different pid (always `yes`).
-//! - `set_lock/1,2` and `del_lock/1,2` set/delete a cluster-wide lock
+//! - `set_lock/1,2,3` and `del_lock/1,2` set/delete a cluster-wide lock
 //!   identified by `{ResourceId, LockRequesterId}` (see [`LockId`]).
+//!   Arity 3 accepts [`LockRetries`] for immediate or bounded attempts.
 //! - `sync/0,1` synchronizes global state with every connected node or an
 //!   explicit node subset.
 //! - `disconnect/0` disconnects the peer from every node known to `global`.
@@ -77,8 +78,8 @@
 //! - [`encode_register_name_call`] registers a name.
 //! - [`encode_unregister_name_call`] removes a name.
 //! - [`encode_re_register_name_call`] re-associates a name.
-//! - [`encode_set_lock_call`] / [`encode_set_lock_nodes_call`] acquire a
-//!   lock.
+//! - [`encode_set_lock_call`] / [`encode_set_lock_nodes_call`] /
+//!   [`encode_set_lock_retries_call`] acquire a lock.
 //! - [`encode_del_lock_call`] / [`encode_del_lock_nodes_call`] release a
 //!   lock.
 //! - [`encode_sync_call`] / [`encode_sync_nodes_call`] synchronize global
@@ -107,7 +108,8 @@
 //! `UnexpectedReply` (the reply did not match the expected shape).
 //!
 //! **Types**: [`LockId`] models the `{ResourceId, LockRequesterId}`
-//! 2-tuple used by `set_lock` / `del_lock`.
+//! 2-tuple used by `set_lock` / `del_lock`; [`LockRetries`] models the
+//! finite-or-infinite retry policy accepted by `set_lock/3`.
 //!
 //! ## Related crates
 //!
@@ -122,7 +124,7 @@
 //! connection management, no threads, no logging. This crate covers the
 //! `global` query BIFs (`registered_names`, `whereis_name`) and the
 //! mutation BIFs (`register_name/2`, `unregister_name/1`,
-//! `re_register_name/2`, `set_lock/1,2`, `del_lock/1,2`, `sync/0,1`,
+//! `re_register_name/2`, `set_lock/1,2,3`, `del_lock/1,2`, `sync/0,1`,
 //! `disconnect/0`). The undocumented `info/0` diagnostic is preserved
 //! without interpreting OTP's private record.
 
@@ -143,8 +145,8 @@ pub use encoding::{
     RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
     encode_info_call, encode_re_register_name_call, encode_register_name_call,
     encode_registered_names_call, encode_set_lock_call, encode_set_lock_nodes_call,
-    encode_sync_call, encode_sync_nodes_call, encode_unregister_name_call,
-    encode_whereis_name_call,
+    encode_set_lock_retries_call, encode_sync_call, encode_sync_nodes_call,
+    encode_unregister_name_call, encode_whereis_name_call,
 };
 pub use error::GlobalError;
-pub use types::LockId;
+pub use types::{LockId, LockRetries};

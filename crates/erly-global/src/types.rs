@@ -1,13 +1,15 @@
 //! Typed argument shapes for the `global` mutation BIFs.
 //!
 //! - [`LockId`] -- the `{ResourceId, LockRequesterId}` 2-tuple identifying
-//!   a `global` lock, used by `set_lock/1,2` and `del_lock/1,2`.
+//!   a `global` lock, used by `set_lock/1,2,3` and `del_lock/1,2`.
+//! - [`LockRetries`] -- the finite retry count or `infinity` option accepted
+//!   by `set_lock/3`.
 //!
 //! No outcome enum is needed here (contrast `erly-pg`'s `LeaveOutcome`):
 //! `register_name/2` returns a plain `bool` (`yes` -> `true` / `no` ->
 //! `false`); `unregister_name/1` and `re_register_name/2` always return a
 //! single literal atom (`ok` / `yes` respectively) and decode to `()`;
-//! `set_lock/1,2` returns a plain `bool` (`boolean()` per the OTP spec);
+//! `set_lock/1,2,3` returns a plain `bool` (`boolean()` per the OTP spec);
 //! `del_lock/1,2` always returns the literal atom `true` and decodes to
 //! `()`. Only the lock identity itself earns a dedicated type.
 
@@ -51,6 +53,27 @@ impl LockId {
     }
 }
 
+// ---------------------------------------------------------------------------
+// LockRetries
+// ---------------------------------------------------------------------------
+
+/// Retry policy for `global:set_lock/3`.
+///
+/// [`Finite(0)`](Self::Finite) makes one immediate acquisition attempt and
+/// returns `false` when another requester holds the resource. A positive
+/// finite value permits that many retries after the first attempt.
+/// [`Infinity`](Self::Infinity) retries until the lock is acquired.
+///
+/// OTP accepts any non-negative Erlang integer. The finite Rust surface uses
+/// `u64`; values above `i32::MAX` encode losslessly as ETF bignums.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockRetries {
+    /// Retry at most this many times after the initial attempt.
+    Finite(u64),
+    /// Retry until the lock is acquired.
+    Infinity,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +101,13 @@ mod tests {
         let a = LockId::new(Term::Atom(Atom::known("r")), Term::Atom(Atom::known("me")));
         let b = a.clone();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn lock_retries_clone_copy_and_eq() {
+        let retries = LockRetries::Finite(3);
+        let copied = retries;
+        assert_eq!(retries, copied);
+        assert_ne!(retries, LockRetries::Infinity);
     }
 }

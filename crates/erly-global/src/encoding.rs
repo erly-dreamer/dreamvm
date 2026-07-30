@@ -9,6 +9,7 @@
 //! - [`encode_re_register_name_call`] (`global:re_register_name(Name, Pid)`)
 //! - [`encode_set_lock_call`] (`global:set_lock(Id)`)
 //! - [`encode_set_lock_nodes_call`] (`global:set_lock(Id, Nodes)`)
+//! - [`encode_set_lock_retries_call`] (`global:set_lock(Id, Nodes, Retries)`)
 //! - [`encode_del_lock_call`] (`global:del_lock(Id)`)
 //! - [`encode_del_lock_nodes_call`] (`global:del_lock(Id, Nodes)`)
 //!
@@ -26,10 +27,10 @@
 //! never crosses the RPC boundary, so `register_name/2` and
 //! `re_register_name/2` are legitimately callable over RPC.
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::{Atom, NodeName, Pid};
 
-use crate::types::LockId;
+use crate::types::{LockId, LockRetries};
 
 pub use erly_rpc::RpcEnvelope;
 
@@ -140,10 +141,9 @@ pub fn encode_re_register_name_call(name: Term, pid: Pid) -> RpcEnvelope {
 /// defaults `Retries` to `infinity`
 /// (`global.erl::set_lock/1` lines 580-582 delegates to
 /// `set_lock(Id, Nodes, infinity, 1)`), so in practice this call blocks
-/// until the lock is acquired or the peer node goes down -- `false` is
-/// only reachable through the explicit-`Retries` arity 3, which this codec
-/// does not expose. Size the client's RPC timeout accordingly, or expect a
-/// contested lock to surface as a timeout rather than `Ok(false)`.
+/// until the lock is acquired or the peer node goes down. Use
+/// [`encode_set_lock_retries_call`] with [`LockRetries::Finite`] when the
+/// caller needs a bounded or immediate attempt.
 ///
 /// Reference: `lib/kernel/src/global.erl::set_lock/1` spec, lines 580-582.
 pub fn encode_set_lock_call(id: LockId) -> RpcEnvelope {
@@ -169,6 +169,36 @@ pub fn encode_set_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelo
         function: Atom::known("set_lock"),
         args: list2(id.to_term(), node_list(nodes)),
         label: "global:set_lock/2",
+    }
+}
+
+/// Encode a `global:set_lock(Id, Nodes, Retries)` envelope.
+///
+/// [`LockRetries::Finite(0)`] performs one immediate acquisition attempt and
+/// returns `false` if another requester holds the resource. Positive finite
+/// values permit that many retries after the initial attempt;
+/// [`LockRetries::Infinity`] waits until acquisition. The operation is
+/// synchronous on the peer for every retry policy.
+///
+/// Reference: `lib/kernel/src/global.erl::set_lock/3` spec and
+/// implementation, lines 626-648.
+pub fn encode_set_lock_retries_call(
+    id: LockId,
+    nodes: Vec<NodeName>,
+    retries: LockRetries,
+) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("set_lock"),
+        args: list3(
+            id.to_term(),
+            node_list(nodes),
+            match retries {
+                LockRetries::Finite(count) => nonneg_u64_to_term(count),
+                LockRetries::Infinity => Term::Atom(Atom::known("infinity")),
+            },
+        ),
+        label: "global:set_lock/3",
     }
 }
 
@@ -260,6 +290,29 @@ fn list2(a: Term, b: Term) -> Term {
     Term::List {
         elements: vec![a, b],
         tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a three-element proper list.
+fn list3(a: Term, b: Term, c: Term) -> Term {
+    Term::List {
+        elements: vec![a, b, c],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn nonneg_u64_to_term(n: u64) -> Term {
+    if let Ok(value) = i32::try_from(n) {
+        Term::Integer(value)
+    } else {
+        let mut digits = n.to_le_bytes().to_vec();
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits,
+        })
     }
 }
 

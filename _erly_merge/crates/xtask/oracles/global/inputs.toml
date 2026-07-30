@@ -18,6 +18,7 @@
 #   unregister_name    -> ()    (ok atom)
 #   re_register_name   -> ()    (yes atom)
 #   set_lock           -> true  (uncontested lock)
+#   set_lock/3         -> false (contested lock with zero retries)
 #   del_lock           -> ()    (true atom)
 #
 # Fields:
@@ -98,6 +99,11 @@ call_arg    = "-"
 [[input]]
 description = "set_lock on an uncontested resource returns true"
 bif         = "set_lock"
+call_arg    = "-"
+
+[[input]]
+description = "set_lock with zero retries on a contested resource returns false"
+bif         = "set_lock_retries_zero"
 call_arg    = "-"
 
 [[input]]

@@ -7,13 +7,13 @@
 //! sans-io; no `Adapter`, no `GlobalClient`. Lifecycle and real-OTP integration
 //! tests live in `erly-global-blocking`.
 
-use erly_etf::Term;
+use erly_etf::{Sign, Term};
 use erly_global::{
-    LockId, RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
-    encode_info_call, encode_re_register_name_call, encode_register_name_call,
-    encode_registered_names_call, encode_set_lock_call, encode_set_lock_nodes_call,
-    encode_sync_call, encode_sync_nodes_call, encode_unregister_name_call,
-    encode_whereis_name_call,
+    LockId, LockRetries, RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call,
+    encode_disconnect_call, encode_info_call, encode_re_register_name_call,
+    encode_register_name_call, encode_registered_names_call, encode_set_lock_call,
+    encode_set_lock_nodes_call, encode_set_lock_retries_call, encode_sync_call,
+    encode_sync_nodes_call, encode_unregister_name_call, encode_whereis_name_call,
 };
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_symbols::{NodeName, Pid};
@@ -291,6 +291,66 @@ fn set_lock_nodes_empty_list_is_nil() {
 fn set_lock_nodes_label_is_arity_2() {
     let env = encode_set_lock_nodes_call(sample_lock_id(), vec![]);
     assert_eq!(env.label, "global:set_lock/2");
+}
+
+#[test]
+fn set_lock_retries_encodes_id_nodes_and_zero_retries() {
+    let id = sample_lock_id();
+    let nodes = vec![NodeName::parse("peer@127.0.0.1").expect("valid node name")];
+    let env = encode_set_lock_retries_call(id.clone(), nodes, LockRetries::Finite(0));
+
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "set_lock");
+    assert_eq!(env.label, "global:set_lock/3");
+
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 3, "set_lock/3 takes id, nodes, retries");
+    assert_eq!(
+        extract_tuple_elements(&elems[0]),
+        [id.resource_id, id.requester_id]
+    );
+    assert_eq!(
+        extract_list_elements(&elems[1]),
+        [atom_term("peer@127.0.0.1")]
+    );
+    assert_eq!(elems[2], Term::Integer(0));
+}
+
+#[test]
+fn set_lock_retries_encodes_infinity_atom_and_empty_nodes() {
+    let env = encode_set_lock_retries_call(sample_lock_id(), vec![], LockRetries::Infinity);
+    let elems = extract_list_elements(&env.args);
+
+    assert_eq!(elems[1], Term::Nil);
+    assert_eq!(elems[2], atom_term("infinity"));
+}
+
+#[test]
+fn set_lock_retries_encodes_finite_values_without_narrowing() {
+    for count in [1, i32::MAX as u64] {
+        let env =
+            encode_set_lock_retries_call(sample_lock_id(), vec![], LockRetries::Finite(count));
+        let elems = extract_list_elements(&env.args);
+        assert_eq!(elems[2], Term::Integer(count as i32));
+    }
+
+    for count in [i32::MAX as u64 + 1, u64::MAX] {
+        let env =
+            encode_set_lock_retries_call(sample_lock_id(), vec![], LockRetries::Finite(count));
+        let elems = extract_list_elements(&env.args);
+        let Term::BigInt(bigint) = &elems[2] else {
+            panic!(
+                "expected bignum for retry count {count}, got {:?}",
+                elems[2]
+            );
+        };
+        assert_eq!(bigint.sign, Sign::Positive);
+        let mut expected = count.to_le_bytes().to_vec();
+        while expected.last() == Some(&0) {
+            expected.pop();
+        }
+        assert_eq!(bigint.digits, expected);
+    }
 }
 
 #[test]

@@ -61,8 +61,9 @@
 //! - **Query methods** (all `async`): `registered_names`, `whereis_name`,
 //!   `info`.
 //! - **Mutation methods** (all `async`): `register_name`, `unregister_name`,
-//!   `re_register_name`, `set_lock` / `set_lock_nodes`, `del_lock` /
-//!   `del_lock_nodes`, `sync` / `sync_nodes`, `disconnect`.
+//!   `re_register_name`, `set_lock` / `set_lock_nodes` /
+//!   `set_lock_retries`, `del_lock` / `del_lock_nodes`, `sync` /
+//!   `sync_nodes`, `disconnect`.
 //! - `close` - async shutdown.
 //!
 //! ## Related crates
@@ -94,17 +95,18 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
 // Re-export the sans-io sibling's public surface so async-client callers
 // do not need a second dep just to name `GlobalError`, `RpcEnvelope`,
-// `LockId`, or the encode/decode functions. Per ADR 0017's API-stability
+// `LockId`, `LockRetries`, or the encode/decode functions. Per ADR 0017's
+// API-stability
 // commitment.
 pub use erly_global::{
-    GlobalError, LockId, RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call,
-    encode_disconnect_call, encode_info_call, encode_re_register_name_call,
-    encode_register_name_call, encode_registered_names_call, encode_set_lock_call,
-    encode_set_lock_nodes_call, encode_sync_call, encode_sync_nodes_call,
-    encode_unregister_name_call, encode_whereis_name_call, parse_del_lock_reply,
-    parse_disconnect_reply, parse_info_reply, parse_re_register_name_reply,
-    parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
-    parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
+    GlobalError, LockId, LockRetries, RpcEnvelope, encode_del_lock_call,
+    encode_del_lock_nodes_call, encode_disconnect_call, encode_info_call,
+    encode_re_register_name_call, encode_register_name_call, encode_registered_names_call,
+    encode_set_lock_call, encode_set_lock_nodes_call, encode_set_lock_retries_call,
+    encode_sync_call, encode_sync_nodes_call, encode_unregister_name_call,
+    encode_whereis_name_call, parse_del_lock_reply, parse_disconnect_reply, parse_info_reply,
+    parse_re_register_name_reply, parse_register_name_reply, parse_registered_names_reply,
+    parse_set_lock_reply, parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
 };
 
 // Re-export dist / connection types callers compose with, matching the

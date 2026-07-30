@@ -21,8 +21,9 @@ The sans-io codec for the query and mutation surface of the OTP
 - `global:unregister_name/1` -- removes a name (always `ok`).
 - `global:re_register_name/2` -- atomically re-associates a name
   with a (possibly different) pid (always `yes`).
-- `global:set_lock/1,2` -- acquires a cluster-wide lock identified
-  by `{ResourceId, LockRequesterId}` (`boolean()`).
+- `global:set_lock/1,2,3` -- acquires a cluster-wide lock identified
+  by `{ResourceId, LockRequesterId}` (`boolean()`). Arity 3 accepts
+  finite or infinite retries.
 - `global:del_lock/1,2` -- releases the lock (always `true`).
 - `global:sync/0,1` -- synchronizes global state with every connected
   node or an explicit node subset (`ok | {error, Reason}`).
@@ -70,8 +71,8 @@ References:
   - `re_register_name/2` spec lines 503-506; `re_register_name/3`
     spec lines 515-518 (out of domain, explicit `Resolve` fun)
   - `set_lock/1` spec lines 580-582; `set_lock/2` spec lines
-    588-591; `set_lock/3` (explicit `Retries`, not exposed here)
-    spec lines 626-630
+    588-591; `set_lock/3` explicit `Retries` spec and implementation
+    lines 626-648
   - `del_lock/1` spec lines 652-653; `del_lock/2` spec lines
     658-660
   - `sync/0` spec and implementation lines 327-344; undocumented
@@ -100,6 +101,11 @@ pub fn encode_unregister_name_call(name: Term) -> RpcEnvelope;
 pub fn encode_re_register_name_call(name: Term, pid: Pid) -> RpcEnvelope;
 pub fn encode_set_lock_call(id: LockId) -> RpcEnvelope;
 pub fn encode_set_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelope;
+pub fn encode_set_lock_retries_call(
+    id: LockId,
+    nodes: Vec<NodeName>,
+    retries: LockRetries,
+) -> RpcEnvelope;
 pub fn encode_del_lock_call(id: LockId) -> RpcEnvelope;
 pub fn encode_del_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelope;
 pub fn encode_sync_call() -> RpcEnvelope;
@@ -117,6 +123,11 @@ pub struct RpcEnvelope {
 pub struct LockId {
     pub resource_id: Term,
     pub requester_id: Term,
+}
+
+pub enum LockRetries {
+    Finite(u64),
+    Infinity,
 }
 
 // Decoders -- one per reply shape.
@@ -261,15 +272,14 @@ deletes. Dropped before ship.
    atoms (`ok`, `yes`, `true` respectively), not `boolean()` or a
    variant set -- the decoders reject any other atom as
    `UnexpectedReply` rather than silently accepting drift.
-7. **`set_lock/1,2` can block the RPC round trip indefinitely.**
+7. **Lock retry policy is explicit when bounded acquisition matters.**
    Both arities default `Retries` to `infinity`
-   (`global.erl::set_lock/1,2`), so `false` is not reachable
-   through them in practice; a contested lock blocks until
-   acquired or the peer node goes down. `parse_set_lock_reply`
-   still honours both wire values (`true`/`false`) per the OTP
-   `boolean()` type rather than assuming `false` is unreachable
-   -- only the two shipped *encoders* impose the `infinity`
-   default, not the decoder.
+   (`global.erl::set_lock/1,2`), so those convenience calls can block
+   until acquisition or peer failure. `set_lock/3` accepts
+   `LockRetries::Finite(0)` for one immediate attempt, a positive
+   finite retry bound, or `LockRetries::Infinity`. Finite values use
+   the full `u64` range and encode as ETF bignums above `i32::MAX`.
+   The decoder honours both `true` and `false`.
 
 ## Out of scope
 

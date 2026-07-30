@@ -15,7 +15,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_symbols::{NodeName, Pid};
 
-use erly_global_blocking::{GlobalClient, GlobalClientError, LockId};
+use erly_global_blocking::{GlobalClient, GlobalClientError, LockId, LockRetries};
 
 fn build_live(replies: Vec<Term>) -> GlobalClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -150,6 +150,28 @@ fn set_lock_nodes_false_reply_returns_false() {
     let id = LockId::new(atom_term("my_resource"), atom_term("me"));
     let result = live.set_lock_nodes(id, vec![]).expect("set_lock_nodes");
     assert!(!result);
+}
+
+/// `set_lock_retries` with zero retries can return `Ok(false)`.
+#[test]
+fn set_lock_retries_zero_returns_false_when_contested() {
+    let mut live = build_live(vec![atom_term("false")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    let result = live
+        .set_lock_retries(id, vec![], LockRetries::Finite(0))
+        .expect("set_lock_retries");
+    assert!(!result);
+}
+
+/// `set_lock_retries` accepts the explicit infinite policy.
+#[test]
+fn set_lock_retries_infinity_returns_true_when_acquired() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    let result = live
+        .set_lock_retries(id, vec![], LockRetries::Infinity)
+        .expect("set_lock_retries");
+    assert!(result);
 }
 
 /// `del_lock` with `true` decodes to `Ok(())`.
@@ -291,6 +313,41 @@ fn set_lock_bad_reply_is_unexpected_reply() {
         matches!(err, GlobalClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
+}
+
+/// The arity-3 method preserves its call label on malformed replies.
+#[test]
+fn set_lock_retries_bad_reply_uses_arity_three_call_label() {
+    let mut live = build_live(vec![atom_term("maybe")]);
+    let id = LockId::new(atom_term("r"), atom_term("me"));
+    let err = live
+        .set_lock_retries(id, vec![], LockRetries::Finite(2))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        GlobalClientError::UnexpectedReply {
+            call: "global:set_lock/3",
+            ..
+        }
+    ));
+}
+
+/// The arity-3 method lifts `{badrpc, Reason}`.
+#[test]
+fn set_lock_retries_badrpc_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let mut live = build_live(vec![reply]);
+    let id = LockId::new(atom_term("r"), atom_term("me"));
+    let err = live
+        .set_lock_retries(id, vec![], LockRetries::Finite(0))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        GlobalClientError::BadRpc {
+            call: "global:set_lock/3",
+            ..
+        }
+    ));
 }
 
 /// `del_lock` with a non-`true` atom surfaces as `UnexpectedReply`.

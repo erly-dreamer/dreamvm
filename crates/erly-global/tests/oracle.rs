@@ -16,7 +16,8 @@
 //!   42                  -- integer name -> Pid
 //!
 //! Mutation scenarios (`register_name`, `unregister_name`,
-//! `re_register_name`, `set_lock`, `del_lock`) each spawn a fresh
+//! `re_register_name`, `set_lock`, `set_lock_retries_zero`, `del_lock`) each
+//! spawn a fresh
 //! peer-local pid so they do not disturb the registrations above.
 //!
 //! Pid identity in `whereis_name` replies is run-specific. Assertions check
@@ -102,6 +103,7 @@ fn global_decoders_match_otp() {
             "unregister_name" => assert_unregister_name(entry, reply),
             "re_register_name" => assert_re_register_name(entry, reply),
             "set_lock" => assert_set_lock(entry, reply),
+            "set_lock_retries_zero" => assert_set_lock_retries_zero(entry, reply),
             "del_lock" => assert_del_lock(entry, reply),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
@@ -245,6 +247,17 @@ fn assert_set_lock(entry: &Entry, reply: Term) {
     assert!(
         result,
         "{}: set_lock on an uncontested resource must return true",
+        entry.description
+    );
+}
+
+fn assert_set_lock_retries_zero(entry: &Entry, reply: Term) {
+    let call = "global:set_lock/3";
+    let result = parse_set_lock_reply(reply, call)
+        .unwrap_or_else(|e| panic!("{}: parse_set_lock_reply failed: {e:?}", entry.description));
+    assert!(
+        !result,
+        "{}: a contested set_lock with zero retries must return false",
         entry.description
     );
 }

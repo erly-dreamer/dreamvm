@@ -13,7 +13,7 @@
 //! - `whereis_name(my_global_name)` -> returns `Some(pid)`.
 //! - `whereis_name(erly_no_such_global_name_xyz)` -> returns `None`.
 //! - Mutation round-trip: `register_name` (yes then no), `unregister_name`,
-//!   `re_register_name`, `set_lock`/`del_lock`.
+//!   `re_register_name`, `set_lock`/`set_lock_retries`/`del_lock`.
 //! - Cluster state: `sync/0`, `sync/1` with an empty node subset, and the
 //!   opaque `info/0` result.
 //!
@@ -29,7 +29,7 @@
 use std::time::Duration;
 
 use erly_etf::Term;
-use erly_global_blocking::{GlobalClient, GlobalClientError, LockId};
+use erly_global_blocking::{GlobalClient, GlobalClientError, LockId, LockRetries};
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use erly_symbols::Atom;
 
@@ -235,7 +235,7 @@ fn global_live_against_real_otp() {
     // (true) and released cleanly (always true -> Ok(())).
     let lock_id = LockId::new(
         Term::Atom(Atom::known("erly_global_realotp_lock")),
-        Term::Pid(live_pid),
+        Term::Pid(live_pid.clone()),
     );
     let acquired = live.set_lock(lock_id.clone()).expect("set_lock");
     assert!(
@@ -243,6 +243,25 @@ fn global_live_against_real_otp() {
         "set_lock on an uncontested resource should return true immediately"
     );
     live.del_lock(lock_id).expect("del_lock");
+
+    let peer_node = live.peer().name.clone();
+    let bounded_lock_id = LockId::new(
+        Term::Atom(Atom::known("erly_global_realotp_bounded_lock")),
+        Term::Pid(live_pid),
+    );
+    let acquired = live
+        .set_lock_retries(
+            bounded_lock_id.clone(),
+            vec![peer_node.clone()],
+            LockRetries::Finite(0),
+        )
+        .expect("set_lock_retries(Finite(0))");
+    assert!(
+        acquired,
+        "zero-retry acquisition should succeed for an uncontested resource"
+    );
+    live.del_lock_nodes(bounded_lock_id, vec![peer_node])
+        .expect("del_lock_nodes(bounded_lock_id)");
 
     live.close();
 }

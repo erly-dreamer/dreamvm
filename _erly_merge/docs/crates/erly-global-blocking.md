@@ -30,8 +30,9 @@ connection-driving wrapper:
   mailbox. See *Identity sources* below.
 - Typed methods for the codec's full RPC-capable surface (`registered_names`,
   `whereis_name`, `register_name`, `unregister_name`,
-  `re_register_name`, `set_lock`, `set_lock_nodes`, `del_lock`,
-  `del_lock_nodes`, `sync`, `sync_nodes`, `disconnect`, `info`),
+  `re_register_name`, `set_lock`, `set_lock_nodes`,
+  `set_lock_retries`, `del_lock`, `del_lock_nodes`, `sync`,
+  `sync_nodes`, `disconnect`, `info`),
   each of which encodes its arguments via the
   sans-io sibling's encoder, drives the RPC round trip, and
   decodes the reply via the sibling's decoder.
@@ -106,8 +107,8 @@ What this crate adds on top of the codec:
 - The blocking methods that drive each BIF round trip through
   an `Adapter`: `registered_names`, `whereis_name`,
   `register_name`, `unregister_name`, `re_register_name`,
-  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`,
-  `sync`, `sync_nodes`, `disconnect`, `info`.
+  `set_lock`, `set_lock_nodes`, `set_lock_retries`, `del_lock`,
+  `del_lock_nodes`, `sync`, `sync_nodes`, `disconnect`, `info`.
 - Five blocking-only `GlobalClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus
   `BadRpc`, `SyncFailed`, and `UnexpectedReply` lifted from the
@@ -117,7 +118,8 @@ What this crate adds on top of the codec:
   propagation.
 - Re-exports the codec's `LockId` type (the `{ResourceId,
   LockRequesterId}` lock identity used by `set_lock` /
-  `del_lock`) so callers do not need a direct `erly-global` dep.
+  `del_lock`) and `LockRetries` type so callers do not need a direct
+  `erly-global` dep.
 
 The blocking methods take their name arguments through the codec's
 wire shape: names are arbitrary `Term` per the OTP type
@@ -125,7 +127,9 @@ definition. `set_lock` and `del_lock` block the calling thread
 until the RPC round trip completes; per the codec's caveat,
 `set_lock` / `set_lock_nodes` can block indefinitely against a
 contested lock since both arities default `Retries` to `infinity`
--- size `set_rpc_timeout` accordingly.
+and can hit `set_rpc_timeout`. `set_lock_retries` accepts
+`LockRetries::Finite(0)` for one immediate attempt, a positive
+finite retry bound, or `LockRetries::Infinity`.
 
 ## Out of scope
 
@@ -163,8 +167,8 @@ ergonomics: the functional surface is complete without them.
 
 - All methods (`registered_names`, `whereis_name`,
   `register_name`, `unregister_name`, `re_register_name`,
-  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`,
-  `sync`, `sync_nodes`, `info`) work end-to-end against a real OTP
+  `set_lock`, `set_lock_nodes`, `set_lock_retries`, `del_lock`,
+  `del_lock_nodes`, `sync`, `sync_nodes`, `info`) work end-to-end against a real OTP
   node. `disconnect` is exercised through the mock adapter because
   its documented purpose is to tear down the live topology.
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,

@@ -7,13 +7,14 @@ use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_global::{
-    LockId, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
+    LockId, LockRetries, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
     encode_info_call, encode_re_register_name_call, encode_register_name_call,
     encode_registered_names_call, encode_set_lock_call, encode_set_lock_nodes_call,
-    encode_sync_call, encode_sync_nodes_call, encode_unregister_name_call,
-    encode_whereis_name_call, parse_del_lock_reply, parse_disconnect_reply, parse_info_reply,
-    parse_re_register_name_reply, parse_register_name_reply, parse_registered_names_reply,
-    parse_set_lock_reply, parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
+    encode_set_lock_retries_call, encode_sync_call, encode_sync_nodes_call,
+    encode_unregister_name_call, encode_whereis_name_call, parse_del_lock_reply,
+    parse_disconnect_reply, parse_info_reply, parse_re_register_name_reply,
+    parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
+    parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
 };
 use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
@@ -26,7 +27,7 @@ use crate::error::GlobalClientError;
 ///
 /// Wraps the query BIFs (`global:registered_names/0`,
 /// `global:whereis_name/1`) and the mutation BIFs (`register_name/2`,
-/// `unregister_name/1`, `re_register_name/2`, `set_lock/1,2`,
+/// `unregister_name/1`, `re_register_name/2`, `set_lock/1,2,3`,
 /// `del_lock/1,2`, `sync/0,1`, `disconnect/0`) via the BEAM
 /// distribution protocol. The undocumented `info/0` diagnostic is also
 /// available as an opaque [`Term`].
@@ -208,6 +209,27 @@ impl<A: Adapter> GlobalClient<A> {
     ) -> Result<bool, GlobalClientError> {
         let reply = self.0.run_rpc(encode_set_lock_nodes_call(id, nodes))?;
         parse_set_lock_reply(reply, "global:set_lock/2").map_err(Into::into)
+    }
+
+    /// Call `global:set_lock(Id, Nodes, Retries)`.
+    ///
+    /// [`LockRetries::Finite(0)`] makes one immediate attempt and can return
+    /// `Ok(false)` when the resource is contested. Positive finite values
+    /// permit bounded retries; [`LockRetries::Infinity`] can block until the
+    /// configured RPC timeout when the lock remains contested.
+    ///
+    /// Reference: `lib/kernel/src/global.erl::set_lock/3` spec and
+    /// implementation, lines 626-648.
+    pub fn set_lock_retries(
+        &mut self,
+        id: LockId,
+        nodes: Vec<NodeName>,
+        retries: LockRetries,
+    ) -> Result<bool, GlobalClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_set_lock_retries_call(id, nodes, retries))?;
+        parse_set_lock_reply(reply, "global:set_lock/3").map_err(Into::into)
     }
 
     // ----- del_lock -----

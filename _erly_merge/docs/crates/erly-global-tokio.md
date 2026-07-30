@@ -30,6 +30,8 @@ The client exposes the codec's RPC-capable BIF surface:
   always `Ok(())` (`yes`).
 - `set_lock(id)` / `set_lock_nodes(id, nodes)` -- acquires a
   cluster-wide lock identified by `LockId`; `Ok(bool)`.
+- `set_lock_retries(id, nodes, retries)` -- acquires with an immediate,
+  bounded, or infinite `LockRetries` policy; `Ok(bool)`.
 - `del_lock(id)` / `del_lock_nodes(id, nodes)` -- releases the lock;
   always `Ok(())` (`true`).
 - `sync()` / `sync_nodes(nodes)` -- synchronizes global state with
@@ -63,7 +65,8 @@ shape conventions (entry points, BadRpc lifting, test strategy).
 One struct (`GlobalClient<A: AsyncAdapter + Send + 'static>`), two
 entry-point constructors, async BIF-wrapper methods, two timeout
 accessors, one peer accessor, one graceful shutdown method, one
-re-exported type (`LockId`), and one error type (`GlobalClientError`).
+re-exported argument types (`LockId`, `LockRetries`), and one error type
+(`GlobalClientError`).
 
 ### Entry points
 
@@ -98,6 +101,7 @@ and decodes the reply via the codec's decoder:
 - `re_register_name(&self, name: Term, pid: Pid) -> Result<(), GlobalClientError>`
 - `set_lock(&self, id: LockId) -> Result<bool, GlobalClientError>`
 - `set_lock_nodes(&self, id: LockId, nodes: Vec<NodeName>) -> Result<bool, GlobalClientError>`
+- `set_lock_retries(&self, id: LockId, nodes: Vec<NodeName>, retries: LockRetries) -> Result<bool, GlobalClientError>`
 - `del_lock(&self, id: LockId) -> Result<(), GlobalClientError>`
 - `del_lock_nodes(&self, id: LockId, nodes: Vec<NodeName>) -> Result<(), GlobalClientError>`
 - `sync(&self) -> Result<(), GlobalClientError>`
@@ -107,7 +111,9 @@ and decodes the reply via the codec's decoder:
 
 `set_lock` / `set_lock_nodes` can await indefinitely against a
 contested lock: both arities default `Retries` to `infinity` on the
-OTP side. Size `set_rpc_timeout` accordingly.
+OTP side and can hit `set_rpc_timeout`. `set_lock_retries` accepts
+`LockRetries::Finite(0)` for one immediate attempt, a positive finite
+retry bound, or `LockRetries::Infinity`.
 
 ### Error type
 
@@ -193,8 +199,9 @@ client does not add verbs beyond the codec.
   `erly-erldist-tokio` per ADR 0022.
 - [x] All methods (`registered_names`, `whereis_name`,
   `register_name`, `unregister_name`, `re_register_name`,
-  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`,
-  `sync`, `sync_nodes`, `disconnect`, `info`) implemented and tested.
+  `set_lock`, `set_lock_nodes`, `set_lock_retries`, `del_lock`,
+  `del_lock_nodes`, `sync`, `sync_nodes`, `disconnect`, `info`)
+  implemented and tested.
 - [x] `GlobalClientError` implements `From<DriveError<A::Error>>` and
   `From<GlobalError>`; lifts `BadRpc`, `SyncFailed`, and
   `UnexpectedReply` top-level;

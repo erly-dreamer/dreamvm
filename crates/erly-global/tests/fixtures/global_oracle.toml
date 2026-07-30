@@ -21,31 +21,31 @@
 description = "registered_names non-empty returns list of terms"
 bif = "registered_names"
 call_arg = "-"
-reply_hex = "836c00000004612a770b6f7261636c655f62657461770c6f7261636c655f616c7068616802770c6f7261636c655f7475706c6561016a"
+reply_hex = "836c000000046802770c6f7261636c655f7475706c656101612a770b6f7261636c655f62657461770c6f7261636c655f616c7068616a"
 
 [[entry]]
 description = "whereis_name atom name oracle_alpha returns Some Pid"
 bif = "whereis_name_present"
 call_arg = "-"
-reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e3100000056000000006a5905f3"
+reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e3100000056000000006a6ae52a"
 
 [[entry]]
 description = "whereis_name atom name oracle_beta returns Some Pid"
 bif = "whereis_name_beta"
 call_arg = "-"
-reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e3100000059000000006a5905f3"
+reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e3100000059000000006a6ae52a"
 
 [[entry]]
 description = "whereis_name tuple name returns Some Pid"
 bif = "whereis_name_tuple"
 call_arg = "-"
-reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e310000005c000000006a5905f3"
+reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e310000005c000000006a6ae52a"
 
 [[entry]]
 description = "whereis_name integer name returns Some Pid"
 bif = "whereis_name_integer"
 call_arg = "-"
-reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e310000005f000000006a5905f3"
+reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e310000005f000000006a6ae52a"
 
 [[entry]]
 description = "whereis_name absent name returns undefined sentinel"
@@ -82,6 +82,12 @@ description = "set_lock on an uncontested resource returns true"
 bif = "set_lock"
 call_arg = "-"
 reply_hex = "83770474727565"
+
+[[entry]]
+description = "set_lock with zero retries on a contested resource returns false"
+bif = "set_lock_retries_zero"
+call_arg = "-"
+reply_hex = "83770566616c7365"
 
 [[entry]]
 description = "del_lock after set_lock returns true"

@@ -49,6 +49,8 @@
 %%                                 (fresh name/pid pair; returns `yes`)
 %%     set_lock                -- global:set_lock({mut_lock_resource, mut_lock_requester})
 %%                                 (uncontested; returns `true`)
+%%     set_lock_retries_zero   -- global:set_lock(Id, Nodes, 0)
+%%                                 (contested; returns `false`)
 %%     del_lock                -- global:del_lock({mut_del_lock_resource, mut_del_lock_requester})
 %%                                 (set then deleted; returns `true`)
 %%
@@ -64,9 +66,13 @@
 %% reference that exists on the peer.
 looper_src() ->
     "-module(oracle_looper).\n"
-    "-export([start/0, loop/0]).\n"
+    "-export([start/0, loop/0, hold_lock/3]).\n"
     "start() -> spawn(fun loop/0).\n"
-    "loop() -> receive stop -> ok; _ -> loop() end.\n".
+    "loop() -> receive stop -> ok; _ -> loop() end.\n"
+    "hold_lock(Parent, Id, Nodes) ->\n"
+    "    true = global:set_lock(Id, Nodes, infinity),\n"
+    "    Parent ! {lock_held, self()},\n"
+    "    receive release -> global:del_lock(Id, Nodes) end.\n".
 
 main(_) ->
     _ = os:cmd("epmd -daemon"),
@@ -160,6 +166,18 @@ invoke_bif(PeerNode, "re_register_name", _) ->
 invoke_bif(PeerNode, "set_lock", _) ->
     %% Uncontested lock acquires immediately -> true.
     rpc:call(PeerNode, global, set_lock, [{mut_lock_resource, mut_lock_requester}]);
+invoke_bif(PeerNode, "set_lock_retries_zero", _) ->
+    %% Keep the first requester's process alive while a second requester
+    %% makes one immediate attempt at the same resource.
+    Resource = mut_bounded_lock_resource,
+    HolderId = {Resource, mut_bounded_lock_holder},
+    ContenderId = {Resource, mut_bounded_lock_contender},
+    Holder = rpc:call(PeerNode, erlang, spawn,
+                      [oracle_looper, hold_lock, [self(), HolderId, [PeerNode]]]),
+    receive {lock_held, Holder} -> ok after 5000 -> error(lock_holder_timeout) end,
+    Reply = rpc:call(PeerNode, global, set_lock, [ContenderId, [PeerNode], 0]),
+    Holder ! release,
+    Reply;
 invoke_bif(PeerNode, "del_lock", _) ->
     %% Set the lock first (not itself the captured reply), then delete it
     %% -> true.

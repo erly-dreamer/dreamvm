@@ -9,7 +9,7 @@
 //!   always the literal atom `ok`.
 //! - [`parse_re_register_name_reply`]: decodes `re_register_name(Name, Pid)`;
 //!   always the literal atom `yes`.
-//! - [`parse_set_lock_reply`]: decodes `set_lock/1,2` `boolean()` reply.
+//! - [`parse_set_lock_reply`]: decodes `set_lock/1,2,3` `boolean()` reply.
 //! - [`parse_del_lock_reply`]: decodes `del_lock/1,2`; always the literal
 //!   atom `true`.
 //!
@@ -270,17 +270,16 @@ pub fn parse_re_register_name_reply(term: Term, call: &'static str) -> Result<()
 // set_lock
 // ---------------------------------------------------------------------------
 
-/// Parse the reply from `global:set_lock/1,2`.
+/// Parse the reply from `global:set_lock/1,2,3`.
 ///
 /// OTP's declared return type is `boolean()` (`global.erl` lines 580-582
 /// and 588-591), but both arities default `Retries` to `infinity`, so in
-/// practice the call blocks until the lock is acquired; `false` is only
-/// reachable through the explicit-`Retries` arity 3, which this codec does
-/// not expose. The decoder still honours both wire values per the OTP
-/// type rather than assuming `false` is unreachable.
+/// practice the call blocks until the lock is acquired. The `false` branch is
+/// reachable through `set_lock/3` with a finite retry policy.
 ///
 /// Reference: `lib/kernel/src/global.erl::set_lock/1` spec, lines 580-582;
-/// `set_lock/2` spec, lines 588-591.
+/// `set_lock/2` spec, lines 588-591; `set_lock/3` spec and implementation,
+/// lines 626-648.
 pub fn parse_set_lock_reply(term: Term, call: &'static str) -> Result<bool, GlobalError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(GlobalError::BadRpc {

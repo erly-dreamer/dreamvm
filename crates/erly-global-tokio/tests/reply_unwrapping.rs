@@ -15,7 +15,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{NodeName, Pid};
 
-use erly_global_tokio::{ClosedReason, GlobalClient, GlobalClientError, LockId};
+use erly_global_tokio::{ClosedReason, GlobalClient, GlobalClientError, LockId, LockRetries};
 
 fn atom(s: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
@@ -180,6 +180,30 @@ async fn set_lock_nodes_false_reply_returns_false() {
     assert!(!result);
 }
 
+/// `set_lock_retries` with zero retries can return `Ok(false)`.
+#[tokio::test]
+async fn set_lock_retries_zero_returns_false_when_contested() {
+    let live = build_live(vec![atom_term("false")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    let result = live
+        .set_lock_retries(id, vec![], LockRetries::Finite(0))
+        .await
+        .expect("set_lock_retries");
+    assert!(!result);
+}
+
+/// `set_lock_retries` accepts the explicit infinite policy.
+#[tokio::test]
+async fn set_lock_retries_infinity_returns_true_when_acquired() {
+    let live = build_live(vec![atom_term("true")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    let result = live
+        .set_lock_retries(id, vec![], LockRetries::Infinity)
+        .await
+        .expect("set_lock_retries");
+    assert!(result);
+}
+
 /// `del_lock` with `true` decodes to `Ok(())`.
 #[tokio::test]
 async fn del_lock_true_reply_returns_unit() {
@@ -322,6 +346,43 @@ async fn set_lock_bad_reply_is_unexpected_reply() {
         matches!(err, GlobalClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
+}
+
+/// The arity-3 method preserves its call label on malformed replies.
+#[tokio::test]
+async fn set_lock_retries_bad_reply_uses_arity_three_call_label() {
+    let live = build_live(vec![atom_term("maybe")]);
+    let id = LockId::new(atom_term("r"), atom_term("me"));
+    let err = live
+        .set_lock_retries(id, vec![], LockRetries::Finite(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        GlobalClientError::UnexpectedReply {
+            call: "global:set_lock/3",
+            ..
+        }
+    ));
+}
+
+/// The arity-3 method lifts `{badrpc, Reason}`.
+#[tokio::test]
+async fn set_lock_retries_badrpc_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let live = build_live(vec![reply]);
+    let id = LockId::new(atom_term("r"), atom_term("me"));
+    let err = live
+        .set_lock_retries(id, vec![], LockRetries::Finite(0))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        GlobalClientError::BadRpc {
+            call: "global:set_lock/3",
+            ..
+        }
+    ));
 }
 
 /// `del_lock` with a non-`true` atom surfaces as `UnexpectedReply`.
