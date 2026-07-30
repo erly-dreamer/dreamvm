@@ -1085,29 +1085,39 @@ fn cons_list(mut elements: Vec<Term>, mut tail: Term) -> Term {
 
 /// Parse a raw integer string (possibly with leading `-`) into a `Term`.
 ///
-/// OTP source integers are arbitrary precision: `erl_scan` calls
-/// `list_to_integer/1,2` and only ever fails on `system_limit`, never on a
-/// fixed-width overflow. The magnitude is therefore built into a
-/// [`num_bigint::BigInt`] (which carries any number of digits) before being
-/// narrowed to the smallest `Term` integer variant that holds it.
+/// OTP source integers are arbitrary precision: common values accumulate
+/// directly into `i128`, while validated overflow falls back to
+/// [`num_bigint::BigInt`].
 fn parse_integer_str(raw: &str, line: u32, col: u32) -> Result<Term, ParseError> {
-    let value = parse_integer_value_bigint(raw, line, col)?;
-    Ok(term_from_num_bigint(&value))
+    let parsed = split_integer_text(raw, line, col)?;
+    match parse_integer_i128(parsed) {
+        Ok(Some(value)) => Ok(term_from_i128(value)),
+        Ok(None) => {
+            let value = parse_integer_value_bigint_from_parts(raw, parsed, line, col)?;
+            Ok(term_from_num_bigint(&value))
+        }
+        Err(()) => Err(invalid_integer_digits(raw, parsed, line, col)),
+    }
 }
 
-/// Parse the full signed magnitude of a source integer into a [`NumBigInt`].
-///
-/// Handles both plain decimal text and the `BASE#DIGITS` based form. The
-/// caller's tokenizer has already stripped underscore digit separators, so
-/// the digit run handed here is contiguous.
-fn parse_integer_value_bigint(raw: &str, line: u32, col: u32) -> Result<NumBigInt, ParseError> {
+#[derive(Clone, Copy)]
+struct IntegerText<'a> {
+    negative: bool,
+    base: u32,
+    digits: &'a str,
+    based: bool,
+}
+
+fn split_integer_text<'a>(
+    raw: &'a str,
+    line: u32,
+    col: u32,
+) -> Result<IntegerText<'a>, ParseError> {
     let negative = raw.starts_with('-');
     let s = if negative { &raw[1..] } else { raw };
 
-    let magnitude: NumBigInt = if let Some(hash_pos) = s.find('#') {
-        // Base-prefixed integer: BASE#DIGITS
+    if let Some(hash_pos) = s.find('#') {
         let base_str = &s[..hash_pos];
-        let digits_str = &s[hash_pos + 1..];
         let base: u32 = base_str.parse().map_err(|_| ParseError {
             line,
             col,
@@ -1124,24 +1134,80 @@ fn parse_integer_value_bigint(raw: &str, line: u32, col: u32) -> Result<NumBigIn
                 },
             });
         }
-        NumBigInt::parse_bytes(digits_str.as_bytes(), base).ok_or_else(|| ParseError {
-            line,
-            col,
-            kind: ParseErrorKind::BadInteger {
-                detail: format!("cannot parse '{digits_str}' in base {base} from '{raw}'"),
-            },
-        })?
+        Ok(IntegerText {
+            negative,
+            base,
+            digits: &s[hash_pos + 1..],
+            based: true,
+        })
     } else {
-        NumBigInt::parse_bytes(s.as_bytes(), 10).ok_or_else(|| ParseError {
-            line,
-            col,
-            kind: ParseErrorKind::BadInteger {
-                detail: format!("cannot parse integer '{raw}'"),
-            },
-        })?
-    };
+        Ok(IntegerText {
+            negative,
+            base: 10,
+            digits: s,
+            based: false,
+        })
+    }
+}
 
-    Ok(if negative { -magnitude } else { magnitude })
+/// Return `None` only when every digit is valid but the signed value exceeds
+/// `i128`. Negative values accumulate by subtraction so `i128::MIN` remains
+/// representable without first constructing its positive magnitude.
+fn parse_integer_i128(parsed: IntegerText<'_>) -> Result<Option<i128>, ()> {
+    let mut value = 0_i128;
+    let mut overflowed = false;
+    for byte in parsed.digits.bytes() {
+        let digit = (byte as char).to_digit(parsed.base).ok_or(())? as i128;
+        if overflowed {
+            continue;
+        }
+        let next = value.checked_mul(parsed.base as i128).and_then(|value| {
+            if parsed.negative {
+                value.checked_sub(digit)
+            } else {
+                value.checked_add(digit)
+            }
+        });
+        match next {
+            Some(next) => value = next,
+            None => overflowed = true,
+        }
+    }
+    if parsed.digits.is_empty() {
+        return Err(());
+    }
+    Ok((!overflowed).then_some(value))
+}
+
+fn parse_integer_value_bigint_from_parts(
+    raw: &str,
+    parsed: IntegerText<'_>,
+    line: u32,
+    col: u32,
+) -> Result<NumBigInt, ParseError> {
+    let magnitude = NumBigInt::parse_bytes(parsed.digits.as_bytes(), parsed.base)
+        .ok_or_else(|| invalid_integer_digits(raw, parsed, line, col))?;
+    Ok(if parsed.negative {
+        -magnitude
+    } else {
+        magnitude
+    })
+}
+
+fn invalid_integer_digits(raw: &str, parsed: IntegerText<'_>, line: u32, col: u32) -> ParseError {
+    let detail = if parsed.based {
+        format!(
+            "cannot parse '{}' in base {} from '{raw}'",
+            parsed.digits, parsed.base
+        )
+    } else {
+        format!("cannot parse integer '{raw}'")
+    };
+    ParseError {
+        line,
+        col,
+        kind: ParseErrorKind::BadInteger { detail },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1710,14 +1776,16 @@ fn emit_string_segment(
 /// a genuinely out-of-range binary segment value and surfaces as
 /// `BadInteger`.
 fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, ParseError> {
-    let value = parse_integer_value_bigint(raw, line, col)?;
-    i128::try_from(&value).map_err(|_| ParseError {
-        line,
-        col,
-        kind: ParseErrorKind::BadInteger {
-            detail: format!("integer magnitude out of i128 range in '{raw}'"),
-        },
-    })
+    let parsed = split_integer_text(raw, line, col)?;
+    parse_integer_i128(parsed)
+        .map_err(|()| invalid_integer_digits(raw, parsed, line, col))?
+        .ok_or_else(|| ParseError {
+            line,
+            col,
+            kind: ParseErrorKind::BadInteger {
+                detail: format!("integer magnitude out of i128 range in '{raw}'"),
+            },
+        })
 }
 
 fn parse_integer_value_usize(raw: &str, line: u32, col: u32) -> Result<usize, ParseError> {
