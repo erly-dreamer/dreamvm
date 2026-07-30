@@ -386,7 +386,8 @@ hardening.
   prevents moving variant fields in safe Rust. Request encoders take
   owned target pids so process sweeps do not clone caller-held
   identities. MFA and stack-location decoders borrow item context and
-  clone it only when constructing a typed error.
+  clone it only when constructing a typed error. Bounded scalar integer
+  decoders use the same lazy error-context path.
 - **Budget.** "Don't be embarrassing." Per-item dispatch is a
   linear walk over the proplist.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger:

@@ -360,7 +360,7 @@ pub(crate) fn apply_proplist_entry(
             info.sequential_trace_token = Some(value);
         }
         "catchlevel" => {
-            info.catchlevel = Some(expect_nonneg_u32(&value, Item::Catchlevel, call)?);
+            info.catchlevel = Some(expect_nonneg_u32(&value, &Item::Catchlevel, call)?);
         }
         "backtrace" => match &mut value {
             Term::Binary(bytes) => info.backtrace = Some(std::mem::take(bytes)),
@@ -417,7 +417,7 @@ pub(crate) fn apply_proplist_entry(
             info.magic_ref = Some(take_list_elements(value, Item::MagicRef, call)?);
         }
         "fullsweep_after" => {
-            info.fullsweep_after = Some(expect_nonneg_u32(&value, Item::FullsweepAfter, call)?);
+            info.fullsweep_after = Some(expect_nonneg_u32(&value, &Item::FullsweepAfter, call)?);
         }
         "parent" => {
             info.parent = Some(decode_optional_pid(&value, Item::Parent, call)?);
@@ -976,10 +976,9 @@ pub(crate) fn expect_nonneg_integer(
 /// Expect a non-negative integer that fits in `u32`. Surfaces a typed
 /// decode error if the value exceeds `u32::MAX`, never silently truncates.
 ///
-/// Built on top of `expect_nonneg_integer` and `u32::try_from`.
-fn expect_nonneg_u32(t: &Term, item: Item, call: &'static str) -> Result<u32, ProcessInfoError> {
-    let v = expect_nonneg_integer(t, item.clone(), call)?;
-    u32::try_from(v).map_err(|_| decode_error(item, t, call))
+/// Borrows item context and materializes it only for a typed decode error.
+fn expect_nonneg_u32(t: &Term, item: &Item, call: &'static str) -> Result<u32, ProcessInfoError> {
+    BorrowedItemContext::new(item, call).nonneg_u32(t)
 }
 
 /// Expect a list and return a slice of its elements.

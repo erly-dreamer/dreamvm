@@ -1579,6 +1579,49 @@ fn fullsweep_after_decoded() {
     assert_eq!(info.fullsweep_after, Some(65535));
 }
 
+#[test]
+fn fullsweep_after_accepts_u32_max() {
+    use erly_etf::{BigInt, Sign};
+    let max = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![255, 255, 255, 255],
+    });
+    let reply = proplist_reply("fullsweep_after", max);
+    let info = query_one(Item::FullsweepAfter, reply).unwrap();
+    assert_eq!(info.fullsweep_after, Some(u32::MAX));
+}
+
+#[test]
+fn fullsweep_after_bad_type_reports_exact_item() {
+    let reply = proplist_reply("fullsweep_after", atom_term("not_an_integer"));
+    let err = query_one(Item::FullsweepAfter, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::FullsweepAfter,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fullsweep_after_exceeds_u32_reports_exact_item() {
+    use erly_etf::{BigInt, Sign};
+    let overflow = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0, 0, 0, 0, 1],
+    });
+    let reply = proplist_reply("fullsweep_after", overflow);
+    let err = query_one(Item::FullsweepAfter, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::FullsweepAfter,
+            ..
+        }
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // parent
 // ---------------------------------------------------------------------------
