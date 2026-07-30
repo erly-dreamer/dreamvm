@@ -4404,7 +4404,11 @@ mod tests {
         assert!(main.contains("application_bundle_sha256: Some(\"bundle-sha\".to_string())"));
     }
 
-    fn static_artifact_test_manifest(root: &Path, beam: &[u8]) -> BuildManifest {
+    fn static_artifact_test_application(
+        name: &str,
+        root: &Path,
+        beam: &[u8],
+    ) -> ApplicationSection {
         let module = dreamvm_loader::parse_beam(beam)
             .expect("static artifact fixture parses")
             .name
@@ -4412,20 +4416,24 @@ mod tests {
             .to_owned();
         std::fs::create_dir_all(root.join("ebin")).unwrap();
         std::fs::write(
-            root.join("ebin/probe.app"),
-            format!("{{application, probe, [{{vsn, \"1.0.0\"}}, {{modules, [{module}]}}]}}."),
+            root.join("ebin").join(format!("{name}.app")),
+            format!("{{application, {name}, [{{vsn, \"1.0.0\"}}, {{modules, [{module}]}}]}}."),
         )
         .unwrap();
         std::fs::write(root.join("ebin").join(format!("{module}.beam")), beam).unwrap();
+        ApplicationSection {
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            path: root.to_path_buf(),
+        }
+    }
+
+    fn static_artifact_test_manifest(root: &Path, beam: &[u8]) -> BuildManifest {
         BuildManifest {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
             },
-            applications: vec![ApplicationSection {
-                name: "probe".to_owned(),
-                version: "1.0.0".to_owned(),
-                path: root.to_path_buf(),
-            }],
+            applications: vec![static_artifact_test_application("probe", root, beam)],
             beam_projects: Vec::new(),
             native: NativeSection::default(),
         }
@@ -5102,6 +5110,230 @@ mod tests {
             .status()
             .expect("run release validation probe");
         assert!(status.success(), "embedded descriptor validation failed");
+    }
+
+    #[test]
+    fn generated_static_catalog_handles_duplicates_and_discovers_exact_descriptors() {
+        use object::{Object as _, ObjectSymbol as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let generated = dir.path().join("generated");
+        let duplicate_beam = dreamvm_test_fixtures::fixture_bytes("bignum_literal");
+        let manifest = BuildManifest {
+            runtime: RuntimeSection {
+                profile: ManifestRuntimeProfile::Minimal,
+            },
+            applications: vec![
+                static_artifact_test_application(
+                    "duplicate_z",
+                    &dir.path().join("duplicate-z"),
+                    duplicate_beam,
+                ),
+                static_artifact_test_application(
+                    "distinct",
+                    &dir.path().join("distinct"),
+                    dreamvm_test_fixtures::fixture_bytes("trace_events"),
+                ),
+                static_artifact_test_application(
+                    "duplicate_a",
+                    &dir.path().join("duplicate-a"),
+                    duplicate_beam,
+                ),
+            ],
+            beam_projects: Vec::new(),
+            native: NativeSection::default(),
+        };
+        let bundle = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+        materialize_static_application_artifacts(
+            &generated,
+            &bundle.applications,
+            ManifestRuntimeProfile::Minimal,
+            &MaterializedRuntimeArchives::default(),
+            STATIC_ARTIFACT_TARGET,
+        )
+        .unwrap();
+
+        let artifact_root = generated.join(".dreamvm/aot");
+        let mut artifact_manifests: Vec<_> = std::fs::read_dir(artifact_root.join("manifests"))
+            .unwrap()
+            .map(|entry| {
+                let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+                dreamvm_native_code::ArtifactManifest::decode(
+                    &bytes,
+                    dreamvm_native_code::ArtifactManifestDecodeLimits::default(),
+                )
+                .unwrap()
+            })
+            .collect();
+        artifact_manifests.sort_by_key(|manifest| manifest.artifact());
+        assert_eq!(
+            artifact_manifests.len(),
+            2,
+            "exact duplicate BEAM inputs must share one linked artifact"
+        );
+        let expected_artifacts: Vec<_> = artifact_manifests
+            .iter()
+            .map(|manifest| manifest.artifact().to_string())
+            .collect();
+        let expected_catalogs: std::collections::BTreeSet<_> = artifact_manifests
+            .iter()
+            .map(|manifest| {
+                dreamvm_native_code::StaticArtifactRegistrationPlan::from_manifest(manifest)
+                    .catalog_linker_name()
+            })
+            .collect();
+
+        let provenance = std::fs::read(artifact_root.join("provenance.bin")).unwrap();
+        let count_offset = STATIC_ARTIFACT_PROVENANCE_MAGIC.len();
+        let provenance_count = u32::from_le_bytes(
+            provenance[count_offset..count_offset + std::mem::size_of::<u32>()]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            provenance_count, 3,
+            "source provenance must retain both exact duplicate inputs"
+        );
+        let link_plan = std::fs::read_to_string(artifact_root.join("link-plan.txt")).unwrap();
+        assert_eq!(
+            link_plan
+                .lines()
+                .filter(|line| line.starts_with("object\t"))
+                .count(),
+            2,
+            "the generated link plan must deduplicate exact artifact symbols"
+        );
+
+        std::fs::create_dir_all(generated.join("src")).unwrap();
+        std::fs::write(generated.join("build.rs"), generate_static_build_rs()).unwrap();
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let native_code = workspace_root.join("crates/dreamvm-native-code");
+        std::fs::write(
+            generated.join("Cargo.toml"),
+            format!(
+                "[workspace]\n\n\
+                 [package]\n\
+                 name = \"aot-discovery-probe\"\n\
+                 version = \"0.0.0\"\n\
+                 edition = \"2024\"\n\
+                 build = \"build.rs\"\n\n\
+                 [[bin]]\n\
+                 name = \"dreamvm\"\n\
+                 path = \"src/main.rs\"\n\n\
+                 [dependencies]\n\
+                 dreamvm-native-code = {{ path = {} }}\n\n\
+                 [profile.release]\n\
+                 panic = \"unwind\"\n",
+                toml_string(native_code.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        let expected_output = expected_artifacts.join("\n");
+        std::fs::write(
+            generated.join("src/main.rs"),
+            format!(
+                "mod aot {{\n\
+                 \x20   include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/catalog.rs\"));\n\
+                 }}\n\
+                 fn main() {{\n\
+                 \x20   let artifacts = aot::linked_artifacts();\n\
+                 \x20   for artifact in artifacts {{\n\
+                 \x20       artifact.validate().unwrap();\n\
+                 \x20   }}\n\
+                 \x20   let actual: Vec<_> = artifacts.iter()\n\
+                 \x20       .map(|artifact| artifact.artifact().to_string())\n\
+                 \x20       .collect();\n\
+                 \x20   assert_eq!(actual.join(\"\\n\"), {expected_output:?});\n\
+                 \x20   println!(\"{{}}\", actual.join(\"\\n\"));\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&generated)
+            .output()
+            .expect("probe lockfile generation starts");
+        assert!(
+            lock.status.success(),
+            "probe lockfile generation failed:\n{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        let executable =
+            run_cargo_build(&generated, STATIC_ARTIFACT_TARGET, true).expect("probe links");
+        let executable_bytes = std::fs::read(&executable).unwrap();
+        let executable_object = object::File::parse(executable_bytes.as_slice()).unwrap();
+        let discovered_catalogs: std::collections::BTreeSet<_> = executable_object
+            .symbols()
+            .filter(|symbol| symbol.is_definition())
+            .filter_map(|symbol| symbol.name().ok())
+            .filter(|name| name.starts_with("dream_aot_c01_a"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            discovered_catalogs, expected_catalogs,
+            "the release ELF must expose exactly the manifest-derived descriptors"
+        );
+        let output = std::process::Command::new(&executable)
+            .output()
+            .expect("run exact descriptor probe");
+        assert!(
+            output.status.success(),
+            "exact descriptor probe failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, format!("{expected_output}\n").as_bytes());
+
+        let original_object = std::fs::read_dir(artifact_root.join("objects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "o"))
+            .expect("at least one generated object");
+        let duplicated_artifact = original_object.file_stem().unwrap().to_string_lossy();
+        let duplicated_manifest = artifact_manifests
+            .iter()
+            .find(|manifest| manifest.artifact().to_string() == duplicated_artifact)
+            .expect("copied object has its exact manifest");
+        let duplicate_object = artifact_root
+            .join("objects")
+            .join(format!("{}.o", "0".repeat(64)));
+        assert_ne!(original_object, duplicate_object);
+        std::fs::copy(&original_object, &duplicate_object).unwrap();
+        let mut duplicate_plan = link_plan;
+        duplicate_plan.push_str(&format!(
+            "object\tobjects/{}\n",
+            duplicate_object.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(artifact_root.join("link-plan.txt"), duplicate_plan).unwrap();
+        let duplicate = std::process::Command::new("cargo")
+            .args(cargo_build_args(STATIC_ARTIFACT_TARGET, true))
+            .current_dir(&generated)
+            .output()
+            .expect("duplicate-symbol release build starts");
+        assert!(
+            !duplicate.status.success(),
+            "linking the same artifact under two object paths must fail"
+        );
+        let diagnostics = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&duplicate.stdout),
+            String::from_utf8_lossy(&duplicate.stderr)
+        );
+        let duplicate_symbol =
+            dreamvm_native_code::StaticArtifactRegistrationPlan::from_manifest(duplicated_manifest)
+                .entries()[0]
+                .symbol()
+                .linker_name();
+        assert!(
+            (diagnostics.contains("duplicate symbol")
+                || diagnostics.contains("multiple definition"))
+                && diagnostics.contains(&duplicate_symbol),
+            "duplicate-symbol link failure did not name {duplicate_symbol}:\n{diagnostics}"
+        );
     }
 
     #[test]
