@@ -21,9 +21,10 @@ pub fn parse_processes<'a>(
     local_node: &Atom,
     warnings: &mut Vec<ParseWarning>,
 ) -> ProcessSummary<'a> {
-    let mut processes: Vec<ProcessEntry<'a>> = Vec::new();
+    let mut processes: Vec<ProcessEntry<'a>> = Vec::with_capacity(sections.len());
 
-    for section in sections.iter().filter(|s| s.tag == "proc") {
+    for section in sections {
+        debug_assert_eq!(section.tag, "proc");
         let Some(pid_str) = section.id else {
             continue;
         };

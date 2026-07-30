@@ -824,7 +824,8 @@ via `is_truncated()`.
   Allocation is one `Vec` per typed projection plus a
   `SectionIndex` of borrows. Verbatim process text, including
   program counters, spawning identities, and internal state,
-  borrows directly from the source.
+  borrows directly from the source. The process projection
+  reserves its result vector from the process-tag bucket length.
 - Budget: linear in file size, under 2 seconds per GB on a
   modern machine for the typed-projection pipeline. The
   section-index build is the hot path; per-line parsing of
