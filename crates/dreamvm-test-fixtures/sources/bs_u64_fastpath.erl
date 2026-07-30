@@ -1,6 +1,7 @@
-%% u64 bit-field fast-path fixture: bs_get_integer2 / bs_put_integer swept
-%% across the whole 1..64-bit width range, at aligned and byte-straddling
-%% offsets, signed and unsigned, big- and little-endian.
+%% Integer bit-field fixture: bs_get_integer2 / bs_put_integer swept across the
+%% whole 1..64-bit fast-path range plus representative arbitrary-precision
+%% widths, at aligned and byte-straddling offsets, signed and unsigned, big-
+%% and little-endian.
 %%
 %% DREAM's <=64-bit integer field extract/construct takes a u64-register fast
 %% path (dreamvm-term match_context.rs get_integer_u64 / binary_builder.rs
@@ -20,7 +21,7 @@
 %%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:1019 (bs_put_integer)
 -module(bs_u64_fastpath).
 
--export([extract/0, construct/0]).
+-export([extract/0, extract_wide/0, construct/0]).
 
 %% A fixed 16-byte (128-bit) subject with a mixed, sign-bit-exercising pattern.
 subject() ->
@@ -50,6 +51,24 @@ extract_one(W, Subj) ->
     <<_:3, SBe3:W/signed, _/bitstring>> = Subj,
     <<_:3, ULe3:W/little, _/bitstring>> = Subj,
     {W, UBe, SBe, ULe, SLe, UBe3, SBe3, ULe3}.
+
+%% Wide fields drive DREAM's packed arbitrary-precision extraction path.
+%% Repeating A5 supplies alternating sign bits and keeps every width available
+%% at both offsets without making the source fixture itself enormous.
+extract_wide() ->
+    Subj = binary:copy(<<16#A5>>, 132),
+    [extract_wide_one(W, Subj) || W <- [65, 72, 73, 256, 257, 1024]].
+
+extract_wide_one(W, Subj) ->
+    <<UBe:W, _/bitstring>> = Subj,
+    <<SBe:W/signed, _/bitstring>> = Subj,
+    <<ULe:W/little, _/bitstring>> = Subj,
+    <<SLe:W/signed-little, _/bitstring>> = Subj,
+    <<_:3, UBe3:W, _/bitstring>> = Subj,
+    <<_:3, SBe3:W/signed, _/bitstring>> = Subj,
+    <<_:3, ULe3:W/little, _/bitstring>> = Subj,
+    <<_:3, SLe3:W/signed-little, _/bitstring>> = Subj,
+    {W, UBe, SBe, ULe, SLe, UBe3, SBe3, ULe3, SLe3}.
 
 %% For each width, construct big/little/signed segments and prove them by
 %% re-extraction (unsigned, big-read-of-little-bytes to pin byte order, and

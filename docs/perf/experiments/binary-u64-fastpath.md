@@ -7,7 +7,7 @@
 - **Current state**: `dreamvm-term`
   - Extract: `match_context::BinaryMatchContext::get_integer` now dispatches on
     width -- `get_integer_u64` (the fast `u64` path) for `1..=64` bits,
-    `get_integer_bigint` (the retained arbitrary-precision reference) for wider
+    `get_integer_bigint` (the packed arbitrary-precision path) for wider
     fields. The `u64` path gathers the touched bytes big-endian into a `u128`
     then shifts+masks (`read_big_endian_u64`), or accumulates whole bytes
     little-endian (`read_little_endian_u64`); sign extension and the
@@ -21,8 +21,8 @@
   - Adjacent match readers now reuse the same `u64` kernel: `get_float` reads
     its 16/32/64-bit IEEE payload without BigInt, `match_eq` compares `<=64`-bit
     literals as `u64` magnitudes, and unaligned `match_bytes` compares 64-bit
-    chunks as `u64`. BigInt remains for integer fields wider than 64 bits and
-    as the differential reference.
+    chunks as `u64`. Wider integer fields pack canonical bytes and construct
+    one BigInt instead of shifting and combining one BigInt per source bit.
 - **Hypothesis**: `<<X:8/16/32/64>>`-shaped fields dominate protocol parsing,
   ETF, and distribution, and each formerly cost one heap allocation + one
   bignum op PER BIT. A `u64` register removes all of it for the common case.
@@ -34,10 +34,14 @@
   - S: exhaustive fast-vs-reference property tests (both crates). Done.
   - S: real `.beam` fixture `bs_u64_fastpath` (1..64 sweep) vs live OTP. Done.
   - S: `binary_bitfield` criterion bench (fast vs reference). Done.
+  - S: packed arbitrary-precision extraction and wide independent properties.
+    Done.
 - **Attribution target**: `dreamvm-term/benches/binary_bitfield.rs` --
   extract+construct at widths 8/16/32/64, aligned + unaligned, fast public
-  entry point vs the retained BigInt reference kernel. A microbench (not the
-  app-latency rig): the field-accumulation cost is the isolated variable.
+  entry point vs a benchmark-local reproduction of the former BigInt kernel.
+  Wide 72/256/1024-bit rows compare packed extraction with the same former
+  algorithm. A microbench (not the app-latency rig): field accumulation is the
+  isolated variable.
 - **Risks**: correctness only -- the result must be byte-identical to the
   BigInt path, which is the BEAM-compat-verified oracle. Covered by (1) an
   exhaustive in-crate property sweep asserting `fast == reference` over offset
@@ -49,12 +53,12 @@
   `bin_match` / `bin_construct` / `bin_match_bits` / `bs_float_match`
   differential oracle, unchanged and green.
 - **Dependencies / sequencing**: none. Independent of the JIT and scheduler
-  arcs. The retained reference kernels are what a future refc-binary or
-  `Term`-native ETF codec would still call for `>64`-bit fields.
+  arcs. Wider fields use the same canonical byte packing a future refc-binary
+  or `Term`-native ETF codec can supply directly.
 - **Safe/unsafe**: fully safe Rust. No `unsafe`, no feature gate, no ADR-0009
   trigger. The `u64` path is the default and only production path for
-  `<=64`-bit fields; the BigInt kernels remain for wider fields and as the
-  differential reference.
+  `<=64`-bit fields; wider fields use one safe packed byte buffer only when
+  their source is not already an aligned byte slice.
 - **Result** (2026-07-02, in-lane run on the shared box -- indicative, not a
   quiet-box gate; the orchestrator runs the final quiet A/B):
 
@@ -83,3 +87,14 @@
   fixed overhead paid by BOTH arms; a real multi-segment `<<A,B,C,...>>`
   amortises that envelope, so the accumulation win is a larger share there than
   this single-segment microbench shows.
+
+  A 2026-07-30 quick follow-up on the shared box compares packed wide
+  extraction with the benchmark-local former bitwise algorithm:
+
+  | width | aligned packed | aligned former | unaligned packed | unaligned former |
+  |------:|---------------:|---------------:|-----------------:|-----------------:|
+  |    72 |        43.9 ns |        1.32 us |          66.1 ns |          1.27 us |
+  |   256 |        39.7 ns |        4.55 us |         135.2 ns |          4.55 us |
+  |  1024 |        63.9 ns |       18.13 us |         422.7 ns |         18.06 us |
+
+  These are indicative kernel rows, not a quiet-host acceptance gate.

@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use dreamvm_term::{BinaryMatchContext, FieldFlags, Term};
+use num_bigint::BigInt;
 use proptest::prelude::*;
 
 /// Reference: read `num_bits` MSB-first big-endian as an unsigned u128.
@@ -21,6 +22,39 @@ fn ref_big_endian_unsigned(bytes: &[u8], start_bit: usize, num_bits: usize) -> u
         acc = (acc << 1) | (bit as u128);
     }
     acc
+}
+
+fn ref_bigint_magnitude(bytes: &[u8], start_bit: usize, num_bits: usize, little: bool) -> BigInt {
+    if little && num_bits >= 8 {
+        let full_bytes = num_bits / 8;
+        let rem_bits = num_bits % 8;
+        let mut offset = start_bit;
+        let mut magnitude = BigInt::from(0u8);
+        for byte_index in 0..full_bytes {
+            let mut byte = 0u8;
+            for _ in 0..8 {
+                byte = (byte << 1) | ((bytes[offset / 8] >> (7 - offset % 8)) & 1);
+                offset += 1;
+            }
+            magnitude += BigInt::from(byte) << (8 * byte_index);
+        }
+        if rem_bits != 0 {
+            let mut byte = 0u8;
+            for _ in 0..rem_bits {
+                byte = (byte << 1) | ((bytes[offset / 8] >> (7 - offset % 8)) & 1);
+                offset += 1;
+            }
+            magnitude += BigInt::from(byte) << (8 * full_bytes);
+        }
+        magnitude
+    } else {
+        let mut magnitude = BigInt::from(0u8);
+        for bit in start_bit..start_bit + num_bits {
+            let value = (bytes[bit / 8] >> (7 - bit % 8)) & 1;
+            magnitude = (magnitude << 1) | BigInt::from(value);
+        }
+        magnitude
+    }
 }
 
 proptest! {
@@ -111,5 +145,39 @@ proptest! {
         let result = ctx.get_integer(total + 1, FieldFlags::default());
         prop_assert!(result.is_err());
         prop_assert_eq!(ctx.bit_pos(), 0);
+    }
+
+    /// Wide extraction matches an independent incremental reference across
+    /// aligned and unaligned starts, partial bytes, signs, and byte order.
+    #[test]
+    fn wide_integer_extraction_matches_incremental_reference(
+        bytes in proptest::collection::vec(any::<u8>(), 10..80),
+        start_bit in 0usize..16,
+        requested_bits in 65usize..=512,
+        little in any::<bool>(),
+        signed in any::<bool>(),
+    ) {
+        let available = bytes.len() * 8 - start_bit;
+        prop_assume!(available >= 65);
+        let num_bits = requested_bits.min(available);
+        let flags = FieldFlags {
+            little,
+            signed,
+            native: false,
+        };
+        let magnitude = ref_bigint_magnitude(&bytes, start_bit, num_bits, little);
+        let top_set = ((&magnitude >> (num_bits - 1)) & BigInt::from(1u8))
+            == BigInt::from(1u8);
+        let expected = if signed && top_set {
+            magnitude - (BigInt::from(1u8) << num_bits)
+        } else {
+            magnitude
+        };
+
+        let mut ctx = BinaryMatchContext::from_bytes(Arc::from(bytes));
+        ctx.set_bit_pos(start_bit).unwrap();
+        let got = ctx.get_integer(num_bits, flags).unwrap();
+        prop_assert_eq!(got, Term::bigint_or_int(expected));
+        prop_assert_eq!(ctx.bit_pos(), start_bit + num_bits);
     }
 }

@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigInt as NumBigInt;
+use num_bigint::{BigInt as NumBigInt, Sign};
 
 use crate::Term;
 use crate::binary_storage::BinaryStorage;
@@ -331,11 +331,11 @@ impl BinaryMatchContext {
         }
     }
 
-    /// The arbitrary-precision integer-field path: the original per-bit
-    /// `BigInt` accumulation. Handles fields wider than 64 bits and doubles as
-    /// the differential reference for [`Self::get_integer_u64`] (the
-    /// `bit_field_extract_matches_reference` property test) and as the "before"
-    /// arm of the `binary_bitfield` criterion bench.
+    /// The arbitrary-precision integer-field path. It packs the field into
+    /// canonical bytes and constructs one `BigInt`, avoiding incremental
+    /// bignum shifts and additions. Handles fields wider than 64 bits and
+    /// doubles as the differential reference for [`Self::get_integer_u64`]
+    /// (the `bit_field_extract_matches_reference` property test).
     ///
     /// Does not advance `bit_pos`; the caller commits the position. Exposed
     /// (hidden) only for that in-workspace differential/benchmark use -- not
@@ -429,12 +429,24 @@ impl BinaryMatchContext {
 
     /// Read `num_bits` MSB-first as an unsigned big-endian magnitude.
     fn read_big_endian(&self, num_bits: usize) -> NumBigInt {
-        let mut acc = NumBigInt::from(0u8);
-        for i in 0..num_bits {
-            let bit = self.bit_at(self.bit_pos + i);
-            acc = (acc << 1) | NumBigInt::from(bit);
+        if self.bit_pos.is_multiple_of(8) && num_bits.is_multiple_of(8) {
+            let first = self.bit_pos / 8;
+            let end = first + num_bits / 8;
+            return NumBigInt::from_bytes_be(Sign::Plus, &self.base.as_slice()[first..end]);
         }
-        acc
+
+        let mut bytes = Vec::with_capacity(num_bits.div_ceil(8));
+        let mut offset = self.bit_pos;
+        let leading_bits = num_bits % 8;
+        if leading_bits != 0 {
+            bytes.push(self.read_stream_byte(offset, leading_bits));
+            offset += leading_bits;
+        }
+        while offset < self.bit_pos + num_bits {
+            bytes.push(self.read_stream_byte(offset, 8));
+            offset += 8;
+        }
+        NumBigInt::from_bytes_be(Sign::Plus, &bytes)
     }
 
     /// Read `num_bits` interpreting the field's *bytes* in little-endian
@@ -446,31 +458,34 @@ impl BinaryMatchContext {
     /// least-significant-byte first, with the trailing partial byte as the
     /// most significant.
     fn read_little_endian(&self, num_bits: usize) -> NumBigInt {
+        if self.bit_pos.is_multiple_of(8) && num_bits.is_multiple_of(8) {
+            let first = self.bit_pos / 8;
+            let end = first + num_bits / 8;
+            return NumBigInt::from_bytes_le(Sign::Plus, &self.base.as_slice()[first..end]);
+        }
+
         let full_bytes = num_bits / 8;
         let rem_bits = num_bits % 8;
-
         let mut off = self.bit_pos;
-        // Read whole bytes (MSB-first within each) in stream order; the first
-        // byte read is the least significant in the little-endian value.
-        let mut acc = NumBigInt::from(0u8);
-        for k in 0..full_bytes {
-            let mut b = 0u8;
-            for _ in 0..8 {
-                b = (b << 1) | (self.bit_at(off) as u8);
-                off += 1;
-            }
-            acc += NumBigInt::from(b) << (8 * k);
+        let mut bytes = Vec::with_capacity(num_bits.div_ceil(8));
+        for _ in 0..full_bytes {
+            bytes.push(self.read_stream_byte(off, 8));
+            off += 8;
         }
-        // Trailing partial byte is the most-significant byte of the LE value.
         if rem_bits > 0 {
-            let mut b = 0u8;
-            for _ in 0..rem_bits {
-                b = (b << 1) | (self.bit_at(off) as u8);
-                off += 1;
-            }
-            acc += NumBigInt::from(b) << (8 * full_bytes);
+            bytes.push(self.read_stream_byte(off, rem_bits));
         }
-        acc
+        NumBigInt::from_bytes_le(Sign::Plus, &bytes)
+    }
+
+    #[inline]
+    fn read_stream_byte(&self, offset: usize, num_bits: usize) -> u8 {
+        debug_assert!((1..=8).contains(&num_bits));
+        let mut byte = 0u8;
+        for bit in offset..offset + num_bits {
+            byte = (byte << 1) | self.bit_at(bit) as u8;
+        }
+        byte
     }
 
     /// Read `num_bits` (`1..=64`) MSB-first as an unsigned big-endian magnitude
