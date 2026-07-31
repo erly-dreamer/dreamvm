@@ -145,17 +145,6 @@ impl Ref {
     pub fn ids(&self) -> &[u32] {
         &self.ids[..self.len as usize]
     }
-
-    /// ID words that participate in Erlang value identity.
-    ///
-    /// OTP exact equality and term order ignore only zero words at the end
-    /// of a reference. The original encoded word count remains available
-    /// through [`Ref::ids`].
-    fn normalized_ids(&self) -> &[u32] {
-        let ids = self.ids();
-        let len = ids.iter().rposition(|&word| word != 0).map_or(0, |i| i + 1);
-        &ids[..len]
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -165,15 +154,20 @@ impl Ref {
 // (`utils.c`, `eq`'s `ref_common` and `erts_cmp_compound`'s `ref_common`).
 // The encoded word count must not participate in Rust value identity.
 //
+// Because `ids[len..]` is always zero (enforced by `Ref::new`), comparing
+// the full `[u32; REF_MAX_IDS]` arrays directly is equivalent to comparing
+// the trailing-zero-normalized words. Two refs that differ only in encoded
+// word count share the same internal array, so full-array eq, hash, and
+// reversed-array ord all agree with OTP's normalized comparison without an
+// explicit normalization pass.
+//
 // Clone is derived: `[u32; REF_MAX_IDS]` is `Copy` so the derived Clone is
 // identical to a field-by-field manual clone.
 // ---------------------------------------------------------------------------
 
 impl PartialEq for Ref {
     fn eq(&self, other: &Self) -> bool {
-        self.node == other.node
-            && self.creation == other.creation
-            && self.normalized_ids() == other.normalized_ids()
+        self.node == other.node && self.creation == other.creation && self.ids == other.ids
     }
 }
 
@@ -183,7 +177,7 @@ impl Hash for Ref {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.node.hash(state);
         self.creation.hash(state);
-        self.normalized_ids().hash(state);
+        self.ids.hash(state);
     }
 }
 
@@ -199,15 +193,12 @@ impl Ord for Ref {
             .cmp(&other.node)
             .then_with(|| self.creation.cmp(&other.creation))
             .then_with(|| {
-                let a = self.normalized_ids();
-                let b = other.normalized_ids();
-
-                // OTP compares reference words from the highest index down.
-                // A longer normalized slice has a non-zero word above every
-                // index present in the shorter slice, so it sorts later.
-                a.len()
-                    .cmp(&b.len())
-                    .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+                // OTP compares reference words from the highest index
+                // down (`utils.c`, `erts_cmp_compound`'s `ref_common`:
+                // `for (i = alen - 1; i >= 0; i--)`). Both arrays are
+                // `REF_MAX_IDS` long with an always-zero tail, so a
+                // reversed lexicographic compare is that same walk.
+                self.ids.iter().rev().cmp(other.ids.iter().rev())
             })
     }
 }

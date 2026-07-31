@@ -277,13 +277,16 @@ implemented or classified as out-of-domain above.
   `Pid::new` and `Port::new` return `Self` (total; ADR 0012 relaxed
   the creation==0 rejection). `Ref::new` still returns `Result`
   because `ids` length can fail. `Ref` preserves the input `ids`
-  length exactly; trailing zero words are NOT stripped. Equality and
-  hashing compare the trailing-zero-normalized words via manual
-  `PartialEq` and `Hash` impls. `PartialOrd` and `Ord` use the same
-  identity fields, comparing node then creation and reference words
-  from highest index to lowest as OTP does. Equal refs therefore
-  remain interchangeable as `HashMap` and `BTreeMap` keys even when
-  their encoded word counts differ.
+  length exactly; trailing zero words are NOT stripped. Equality,
+  hashing, and ordering compare the full fixed-size `ids` array
+  directly via manual `PartialEq`, `Hash`, and `Ord` impls. Because
+  `ids[len..]` is always zero, two refs that differ only in encoded
+  word count share the same internal array, so full-array comparison
+  is equivalent to OTP's trailing-zero normalization without an
+  explicit normalization pass. `PartialOrd` and `Ord` compare node
+  then creation, then reference words from highest index to lowest as
+  OTP does. Equal refs therefore remain interchangeable as `HashMap`
+  and `BTreeMap` keys even when their encoded word counts differ.
 - Layer 1 entry in `crates/xtask/src/main.rs::layer_map`. `cargo build`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo fmt --check --all`, and
@@ -548,10 +551,12 @@ alternatives are tempting:
   This preserves alias-pid-ref classification
   (`ERTS_PID_REF_NUMBERS = 5` on 64-bit), because
   `erts_pid_ref_lookup` rejects refs whose word count does not match.
-  Equality, hashing, and ordering separately normalize a trailing zero
-  suffix, matching OTP exact equality and term order. Consequently
-  `&[1, 2]` and `&[1, 2, 0, 0, 0]` re-encode differently but represent
-  the same Erlang value.
+  Equality, hashing, and ordering compare the full fixed-size `ids`
+  array directly. Because `ids[len..]` is always zero, this is
+  equivalent to comparing the trailing-zero-normalized words, matching
+  OTP exact equality and term order. Consequently `&[1, 2]` and
+  `&[1, 2, 0, 0, 0]` re-encode differently but represent the same
+  Erlang value.
 - **Canonical OTP-26 wide forms for `Pid` / `Port` / `Ref`.**
   Once an identity reaches this crate it is in canonical shape;
   callers never branch on encoding age.
