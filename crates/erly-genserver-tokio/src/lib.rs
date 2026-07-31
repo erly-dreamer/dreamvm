@@ -114,6 +114,15 @@
 
 mod drive;
 
+// The node vocabulary the drive loop takes and hands back, plus the
+// callback vocabulary of the `AsyncGenServer` trait: `init` and friends
+// take `Term`s and `handle_call` a `GenCallEnvelope`, and the spawned
+// server is named by `Pid` / `Atom`.
+pub use erly_etf::Term;
+pub use erly_node_substrate::GenCallEnvelope;
+pub use erly_node_tokio::{Node, NodeError, NodeEvent};
+pub use erly_symbols::{Atom, Pid};
+
 pub use drive::{AsyncGenServer, handle_node_event, spawn_genserver};
 pub use erly_genserver_core::{
     ApplyResult, CallReply, CastReply, ContinueApply, ContinueReply, Dispatch, GenServerError,

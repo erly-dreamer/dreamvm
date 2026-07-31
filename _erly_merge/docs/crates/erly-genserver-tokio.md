@@ -56,6 +56,22 @@ All other public items are re-exported from `erly-genserver-core`.
 
 ## Scope
 
+### Re-exports
+
+```text
+pub use erly_etf::Term;
+pub use erly_node_substrate::GenCallEnvelope;
+pub use erly_node_tokio::{Node, NodeError, NodeEvent};
+pub use erly_symbols::{Atom, Pid};
+```
+
+`spawn_genserver` takes a `Node` and hands back a `Pid`,
+`handle_node_event` a `NodeEvent`, the driver surfaces `NodeError`, and
+`Term` / `GenCallEnvelope` are the `AsyncGenServer` callback
+vocabulary. Alongside the `erly-genserver-core` group already
+re-exported, that means an implementor needs no direct dependency on
+the crates underneath.
+
 ### In scope
 
 - `AsyncGenServer` trait with `fn init`, `fn handle_call`, `fn handle_cast`,

@@ -294,7 +294,9 @@ v0.1 ships:
   `apply_outcome`, `classify`, `dispatch_event`, `dispatch_continue`,
   `continue_apply_from_reply`, `outcome_from_call_reply`,
   `outcome_from_cast_reply`, `outcome_from_info_reply`, `outcome_from_sys_reply`,
-  `spawn_genserver`.
+  `spawn_genserver`, plus `Term` and `GenCallEnvelope` -- the callback
+  vocabulary of the re-exported `GenServer` trait, which the re-export
+  gate does not see because it skips trait method signatures.
 - Re-exports of the driver's own arguments: `Node`, `Mailbox`, `NodeEvent`
   (from `erly-node-blocking`); `Pid` (from `erly-symbols`).
 - Integration tests in `tests/drive_loop.rs` against a real

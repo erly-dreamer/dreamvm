@@ -88,7 +88,3 @@ pub use erly_etf::{Term, TermDescription};
 pub use format::{format, format_with_printable_range};
 pub use write::{PrintableRange, write, write_limited};
 
-// The workspace vocabulary this crate's own public surface hands back,
-// re-exported so a caller does not need a second dependency to name
-// something it was given.
-pub use erly_etf::{Term, TermDescription};

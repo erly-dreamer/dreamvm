@@ -87,20 +87,6 @@ erly-fprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-fprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-fprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-fprof-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-genserver-core	erly_etf::Term	todo:pre-dates-the-gate
-erly-genserver-core	erly_node_substrate::GenCallEnvelope	todo:pre-dates-the-gate
-erly-genserver-core	erly_node_substrate::GenCallTag	todo:pre-dates-the-gate
-erly-genserver-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-genserver-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
-erly-genserver-core	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-genserver-core	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-genserver-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-genserver-tokio	erly_node_substrate::GenCallEnvelope	todo:pre-dates-the-gate
-erly-genserver-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
-erly-genserver-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
-erly-genserver-tokio	erly_node_tokio::NodeEvent	todo:pre-dates-the-gate
-erly-genserver-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-genserver-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-global-host-blocking	erly_global_host_core::GlobalHost	nameable at the root already: the crate's `pub type GlobalHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-instrument-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate

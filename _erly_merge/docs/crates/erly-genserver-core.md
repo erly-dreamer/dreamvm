@@ -167,8 +167,18 @@ fn apply_outcome<St, S: NodeSubstrate>(&mut S, Outcome<St>) -> ApplyResult<St>
 enum GenServerError<E> { Substrate(#[source] E), InitFailed { reason: Term } }
 
 // lib.rs (re-exports)
-pub use erly_node_substrate::SystemMessage;
+pub use erly_etf::Term;
+pub use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent, SystemMessage};
+pub use erly_symbols::{Atom, Pid};
 ```
+
+All of these appear on this crate's own surface: `init` /
+`handle_cast` / `handle_info` take `Term`s, `handle_call` a
+`GenCallEnvelope` (whose reply is keyed by `GenCallTag`),
+`dispatch_event` a `SubstrateEvent` over a `NodeSubstrate`, and the
+server is named by `Pid` / `Atom`. A caller implementing `GenServer`
+should not need direct dependencies on `erly-etf`, `erly-symbols` or
+`erly-node-substrate` to spell them.
 
 ## Out of scope
 

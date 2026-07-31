@@ -113,16 +113,21 @@
 
 mod drive;
 
-pub use drive::{handle_node_event, run_drive_loop};
-pub use erly_genserver_core::{
-    ApplyResult, CallReply, CastReply, ContinueApply, ContinueReply, Dispatch, GenServer,
-    GenServerError, InfoReply, Outcome, SysReply, SystemMessage, Timeout, TimeoutTimer,
-    TimerVerdict, apply_outcome, classify, continue_apply_from_reply, dispatch_continue,
-    dispatch_event, outcome_from_call_reply, outcome_from_cast_reply, outcome_from_info_reply,
-    outcome_from_sys_reply, spawn_genserver,
-};
-
-// The concrete substrate vocabulary the drive loop demands, re-exported so a
-// consumer needs no direct dependency on the crate that defines it.
+// The node vocabulary the drive loop takes and hands back.
 pub use erly_node_blocking::{Mailbox, Node, NodeEvent};
 pub use erly_symbols::Pid;
+
+pub use drive::{handle_node_event, run_drive_loop};
+// `GenCallEnvelope` and `Term` come through the core crate's own root
+// re-exports: they are the callback vocabulary of the `GenServer` trait
+// re-exported here (`init` and friends take `Term`s, `handle_call` a
+// `GenCallEnvelope`). The gate does not see that class -- it skips trait
+// method signatures -- but an implementor reaching the trait through
+// this crate still has to be able to name them.
+pub use erly_genserver_core::{
+    ApplyResult, CallReply, CastReply, ContinueApply, ContinueReply, Dispatch, GenCallEnvelope,
+    GenServer, GenServerError, InfoReply, Outcome, SysReply, SystemMessage, Term, Timeout,
+    TimeoutTimer, TimerVerdict, apply_outcome, classify, continue_apply_from_reply,
+    dispatch_continue, dispatch_event, outcome_from_call_reply, outcome_from_cast_reply,
+    outcome_from_info_reply, outcome_from_sys_reply, spawn_genserver,
+};

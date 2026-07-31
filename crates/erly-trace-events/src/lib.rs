@@ -343,8 +343,3 @@ impl<'a> Iterator for Events<'a> {
 /// `.zip()`, `Iterator::fuse` as a no-op) can do so soundly.
 impl std::iter::FusedIterator for Events<'_> {}
 
-// The workspace vocabulary this crate's own public surface hands back,
-// re-exported so a caller does not need a second dependency to name
-// something it was given.
-pub use erly_etf::{Term, TermDescription};
-pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};

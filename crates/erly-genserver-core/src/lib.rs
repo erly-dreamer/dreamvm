@@ -147,3 +147,12 @@ pub use timeout::{Timeout, TimeoutTimer, TimerVerdict};
 // can name the parameter type without taking a direct dep on
 // `erly-node-substrate`.
 pub use erly_node_substrate::SystemMessage;
+
+// The rest of the vocabulary the `GenServer` callbacks and the dispatch
+// surface take and hand back: `init` / `handle_cast` / `handle_info`
+// take `Term`s, `handle_call` a `GenCallEnvelope` (whose reply is keyed
+// by `GenCallTag`), `dispatch_event` a `SubstrateEvent` over a
+// `NodeSubstrate`, and the server is named by `Pid` / `Atom`.
+pub use erly_etf::Term;
+pub use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
+pub use erly_symbols::{Atom, Pid};
