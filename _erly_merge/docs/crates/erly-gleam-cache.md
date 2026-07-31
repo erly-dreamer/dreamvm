@@ -443,7 +443,11 @@ malformed framing, oversized input, and unmodelled fields. See
 - **Unit tests** (`tests/unit.rs`). Error paths, probe positives
   and negatives, and the two hand-written serde adaptors
   (`BigInt` decimal rendering and `i64` narrowing, `Version`
-  parsing, rendering, and ordering).
+  parsing, rendering, and ordering). Also the version boundary:
+  `gleam_1_15_capnp.cache.legacy` is a real Cap'n Proto cache from
+  Gleam 1.15.0, kept out of the corpus by its suffix, asserted to
+  fail both `probe` and `parse`. It cannot be regenerated once 1.15
+  is gone, which is the point of committing it.
 
 - **Property tests** (`tests/proptest_roundtrip.rs`). Arbitrary
   bytes, bit-flipped caches, and truncated caches through `parse`

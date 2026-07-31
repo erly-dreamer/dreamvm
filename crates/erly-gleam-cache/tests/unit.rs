@@ -78,6 +78,30 @@ fn a_flipped_byte_never_panics() {
     }
 }
 
+/// A Gleam 1.15 cache is Cap'n Proto packed, a different format
+/// entirely. The build-directory version stamp means a 1.15 cache can
+/// never sit next to a 1.16 compiler, so this is not a compatibility
+/// path -- but if one is handed to us anyway, it has to fail rather than
+/// decode into something.
+///
+/// The fixture carries a `.legacy` suffix so the regeneration xtask and
+/// the corpus loader both ignore it; it is a permanent artefact of a
+/// compiler this workspace no longer pins.
+#[test]
+fn a_gleam_1_15_capn_proto_cache_is_rejected() {
+    let bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/gleam_1_15_capnp.cache.legacy"
+    ))
+    .expect("reading the 1.15 fixture");
+
+    assert!(!probe(&bytes), "probe accepted a Cap'n Proto cache");
+    match parse(&bytes) {
+        Err(GleamCacheError::Decode { .. } | GleamCacheError::TrailingBytes { .. }) => {}
+        other => panic!("expected a decode failure, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // probe
 // ---------------------------------------------------------------------------
