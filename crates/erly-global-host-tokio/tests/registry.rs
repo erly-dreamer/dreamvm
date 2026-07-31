@@ -390,11 +390,13 @@ async fn holder_exit_deletes_the_registration() {
     );
 }
 
-/// `register_name` takes exactly one monitor per LOCAL registration and none
-/// for a remote pid (`global.erl:2227`); `unregister_name` releases it, as
-/// OTP's `delete_global_name2/4` does with `erlang:demonitor(Ref, [flush])`
-/// (`global.erl:2298-2312`). Read through the node's monitor registry, which
-/// the stub substrate in `erly-global-host-core` cannot model.
+/// `register_name` takes exactly one monitor per registration, remote pids
+/// included -- OTP's `insert_global_name/6` monitors unconditionally
+/// (`global.erl:2227`), and the node handles the cross-node half itself;
+/// `unregister_name` releases it, as OTP's `delete_global_name2/4` does with
+/// `erlang:demonitor(Ref, [flush])` (`global.erl:2298-2312`). Read through
+/// the node's monitor registry, which the stub substrate in
+/// `erly-global-host-core` cannot model.
 #[tokio::test]
 async fn monitors_are_taken_and_released_with_the_registration() {
     let node = test_node();
@@ -424,14 +426,14 @@ async fn monitors_are_taken_and_released_with_the_registration() {
         .expect("register a remote pid");
     assert_eq!(
         node._test_monitor_registry_len().await,
-        1,
-        "a remote registration takes no monitor"
+        2,
+        "a remote registration takes a monitor too"
     );
 
     global.unregister_name(&node, &name).await;
     assert_eq!(
         node._test_monitor_registry_len().await,
-        0,
-        "unregister_name demonitored the holder"
+        1,
+        "unregister_name demonitored the local holder, leaving the remote one"
     );
 }

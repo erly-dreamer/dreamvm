@@ -315,10 +315,19 @@ fn register_name_monitors_a_local_pid() {
     );
 }
 
-/// Remote pids stay unmonitored: their liveness is the owning node's concern,
-/// the same reason `whereis_name` returns them without a liveness check.
+/// Remote pids are monitored too. OTP's `insert_global_name/6` monitors
+/// unconditionally -- `Ref = erlang:monitor(process, Pid, [priority])` at
+/// `global.erl:2227`, with `save_node_resource_info(node(Pid), Ref)` on the
+/// next line specifically for the remote case. Cross-node monitoring is a
+/// substrate operation the host consumes through the same `MonitorDown`
+/// event, so there is nothing local-only about it.
+///
+/// It also matters: `is_process_alive` reports a remote pid as alive
+/// unconditionally, so without a monitor the duplicate gate would treat a
+/// remote registration as permanently held and only an explicit
+/// `unregister_name` could ever release it.
 #[test]
-fn register_name_does_not_monitor_a_remote_pid() {
+fn register_name_monitors_a_remote_pid() {
     let mut stub = StubSubstrate::new("global@stub");
     let mut global = host(&mut stub);
 
@@ -327,10 +336,68 @@ fn register_name_does_not_monitor_a_remote_pid() {
         .register_name(&mut stub, name("remote_svc"), remote.clone())
         .expect("register a remote pid");
 
-    assert!(
-        stub.monitor_ref(&remote).is_none(),
-        "a remote registration takes no monitor"
+    let ref_ = stub
+        .monitor_ref(&remote)
+        .expect("a remote registration takes a monitor, as OTP does");
+
+    // And the DOWN releases it -- the `noconnection` a substrate synthesises
+    // when the owning node disconnects reaches the same `del_name/2` path as
+    // an ordinary exit.
+    global.handle_event(SubstrateEvent::MonitorDown {
+        ref_,
+        target: MonitorDownTarget::Pid(remote),
+        reason: Term::Atom(Atom::known("noconnection")),
+    });
+    assert_eq!(
+        global.registered_count(),
+        0,
+        "a remote holder's DOWN frees its name, same as a local holder's"
     );
+}
+
+/// Registering an already-dead local pid leaves no stale row. A substrate
+/// answers `monitor` on a dead pid with an immediate `noproc` DOWN (OTP
+/// `bif.c`'s `monitor` BIF, whose `local_process:` label calls
+/// `erts_proc_sig_send_monitor_down(..., am_noproc)` when
+/// `erts_proc_sig_send_monitor` fails), so the entry is deleted on the
+/// driver's next turn rather than lingering in `registered_count` forever.
+///
+/// `StubSubstrate::monitor` does not model the immediate `noproc` itself, so
+/// the DOWN a real node would deliver is synthesised here from the ref the
+/// host allocated. What this pins is the host half: the registration is
+/// monitored (so a `noproc` has a ref to arrive on) and the DOWN frees it.
+#[test]
+fn registering_a_dead_local_pid_is_freed_by_the_noproc_down() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let mut global = host(&mut stub);
+
+    let pid = spawn_live(&mut stub);
+    stub.terminate_local(&pid);
+    assert!(!stub.is_process_alive(&pid), "sanity: the pid is dead");
+
+    global
+        .register_name(&mut stub, name("svc"), pid.clone())
+        .expect("registering a dead pid is not an error");
+    assert!(
+        global.whereis_name(&stub, &name("svc")).is_none(),
+        "the read path hides the entry before the DOWN is pumped"
+    );
+
+    let ref_ = stub
+        .monitor_ref(&pid)
+        .expect("a dead pid is monitored like any other; the noproc rides that ref");
+    global.handle_event(SubstrateEvent::MonitorDown {
+        ref_,
+        target: MonitorDownTarget::Pid(pid),
+        reason: Term::Atom(Atom::known("noproc")),
+    });
+
+    assert_eq!(
+        global.registered_count(),
+        0,
+        "the noproc DOWN frees the entry; no row survives the drive-loop turn"
+    );
+    assert!(global.registered_names().is_empty());
 }
 
 /// OTP's DOWN handler calls `del_name/2`, which deletes the registration

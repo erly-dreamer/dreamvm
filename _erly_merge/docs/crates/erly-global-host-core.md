@@ -12,10 +12,10 @@ send on OTP `global:where/1` liveness and routes a `send` by
 local/remote classification over any `NodeSubstrate`.
 
 `GlobalHost` maintains a local name-to-pid registry in the style of OTP's
-`global` module, and monitors the local processes it registers so a holder
-that exits without unregistering frees its name -- OTP's
-`insert_global_name/6` / `del_name/2` pairing. The host therefore owns a
-local pid and a mailbox -- allocated for it by `with_substrate`, or handed to
+`global` module, and monitors every process it registers -- local or remote,
+as OTP's `insert_global_name/6` monitors unconditionally -- so a holder that
+exits without unregistering frees its name: OTP's `insert_global_name/6` /
+`del_name/2` pairing. The host therefore owns a local pid and a mailbox -- allocated for it by `with_substrate`, or handed to
 it by `with_pid` when the caller already owns the process the registry runs
 as. The substrate is passed per operation that needs it (`register_name`,
 `unregister_name`, `whereis_name`, `send`); `handle_event` and the
@@ -117,15 +117,32 @@ to compile and no error is returned.
   if the name is taken by a *live* pid; a name whose registered LOCAL pid
   has died is treated as free and overwritten, mirroring OTP's
   `where(Name) =:= undefined` gate (`global.erl:454-456`,
-  `global.erl:2070-2082`). A **local** pid is monitored
-  (`global.erl:2226-2232`); a **remote** pid is not (its liveness is the
-  owning node's concern). The overwrite path releases the stale entry's
+  `global.erl:2070-2082`). Every registration is monitored, local pid or
+  remote, as OTP's `insert_global_name/6` monitors unconditionally
+  (`global.erl:2226-2232`). The overwrite path releases the stale entry's
   monitor, as OTP's `delete_global_name2/4` does
   (`global.erl:2298-2312`). Takes `&mut S` for the monitor and the liveness
   check. The duplicate-pid check is an O(1) reverse-index lookup, as OTP's
   `check_dupname/2` is an `ets:lookup` on `global_pid_names`
   (`global.erl:468-482`), and ignores stale entries for dead local pids.
   Returns `Substrate` if the `monitor` call fails.
+
+  Registering an already-dead local pid is legal and leaves no stale row: a
+  substrate answers a monitor on a dead pid with an immediate `noproc` DOWN
+  (OTP `bif.c`'s `monitor` BIF), so the entry is deleted on the driver's next
+  turn through `handle_event`. Until that turn the read path already hides it
+  (`whereis_name` -> `None`, `send` -> `NotRegistered`), so `registered_count`
+  / `registered_names` are the only surfaces that can see it.
+
+  Monitoring a **remote** pid is a substrate operation, not a host one: the
+  substrate sends `MONITOR_P` to the peer, turns the peer's `MONITOR_P_EXIT`
+  into a `MonitorDown` in this host's mailbox, and synthesises
+  `DOWN … noconnection` itself if the peer disconnects, so the host sees one
+  event shape either way (`NodeSubstrate::monitor` declares pid targets "local
+  or remote" for exactly this reason). Skipping it would strand the other half
+  of the API: `is_process_alive` reports a remote pid as alive unconditionally,
+  so the duplicate gate would read a remote registration as permanently held
+  and only an explicit `unregister_name` could ever release it.
 - `unregister_name<S: NodeSubstrate<Mailbox = M>>(substrate: &mut S, name: &Term)`
   -- remove a name and release its monitor. **Idempotent**: a no-op whether
   or not the name was registered, matching OTP `global:unregister_name/1`
@@ -195,26 +212,6 @@ to compile and no error is returned.
   above (conflict resolution is only meaningful with cluster-wide state).
 - **`global:trans/3,4`**: the `trans` global lock primitive. Requires the
   lock-set protocol above.
-- **Immediate `noproc` for a registration of an already-dead local pid**:
-  OTP's `erlang:monitor(process, DeadPid)` returns a ref and immediately
-  delivers `DOWN` with reason `noproc`, so such a registration is deleted on
-  the next drive-loop turn. Neither `erly-node-blocking` nor
-  `erly-node-tokio` fires that immediate `DOWN` for a `MonitorTarget::Pid`
-  (both do for the `MonitorTarget::Name` unresolved branch), so this host's
-  monitor never fires for a pid that was already dead when registered. The
-  read path still hides the entry (`whereis_name` -> `None`, `send` ->
-  `NotRegistered`) and a subsequent `register_name` overwrites it, so the
-  behaviour is correct but the raw entry lingers in
-  `registered_count` / `registered_names`. Closing it belongs in the node
-  crates' `monitor`, not here.
-- **Monitoring remote pids**: a registration whose pid lives on another node
-  takes no monitor. Cross-node process monitoring is a distribution-layer
-  operation whose `DOWN` depends on peer liveness the host does not track,
-  and the read path already declines to make liveness claims about remote
-  pids. Released by `unregister_name` or by being overwritten. This is not
-  a fidelity gap versus OTP's *local* slice: OTP's `global` registers a
-  remote pid only as part of the cluster-wide protocol, which is itself out
-  of scope above.
 
 ---
 
@@ -231,7 +228,7 @@ The state mirrors OTP's, one Rust map per ETS shape:
 
 | erly | OTP | purpose |
 | --- | --- | --- |
-| `registry: HashMap<Term, Registration>` | `global_names` row `{Name, Pid, Method, Ref}` (`global.erl:2229`) | the forward map; `Registration` carries the pid and the monitor `Ref` (`None` for a remote pid) |
+| `registry: HashMap<Term, Registration>` | `global_names` row `{Name, Pid, Method, Ref}` (`global.erl:2229`) | the forward map; `Registration` carries the pid and the monitor `Ref`, which every registration has |
 | `pid_to_names: HashMap<Pid, Vec<Term>>` | `global_pid_names` `{Pid, Name}` rows (`global.erl:2230`) | the duplicate-pid gate, an `ets:lookup` in OTP's `check_dupname/2` rather than a scan |
 | `ref_to_name: HashMap<Ref, Term>` | `global_pid_names` `{Ref, Name}` rows (`global.erl:2231`) | resolves a fired monitor to its registration, OTP's `del_name/2` |
 
@@ -286,10 +283,13 @@ will need version negotiation.
 ## Test strategy
 
 `tests/cross_substrate.rs` runs register / whereis / dead-pid-overwrite /
-remote-pid / send plus the monitor-cleanup path (monitor taken for a local
-pid and not for a remote one; `MonitorDown` deletes the registration and
-frees both reverse indexes; a stale or already-unregistered ref deletes
-nothing; the overwrite path re-points the monitor row) over the spike's
+remote-pid / send plus the monitor-cleanup path (a monitor taken for every
+registration, remote pids included; `MonitorDown` deletes the registration
+and frees both reverse indexes, whether its reason is an ordinary exit, the
+`noproc` a substrate answers a dead-pid monitor with, or the `noconnection`
+it synthesises on peer disconnect; a stale or already-unregistered ref
+deletes nothing; the overwrite path re-points the monitor row) over the
+spike's
 foreign `StubSubstrate` from `erly-node-substrate-conformance`. A
 `with_pid` section repeats the cleanup path on the caller-supplied
 construction path -- the host binds the pid it was handed and spawns
@@ -362,7 +362,7 @@ and `handle_event` is a synchronous, non-blocking state mutation.
   pid and mailbox) and `with_pid` (the caller supplies them), with identical
   monitor bookkeeping, `handle_event` behaviour, and reverse-index
   invariants -- nothing in the host assumes a substrate-minted pid.
-- Monitor-based cleanup: a monitor per local registration
+- Monitor-based cleanup: a monitor per registration, local or remote
   (`global.erl:2226-2232`), released on unregister / overwrite
   (`global.erl:2298-2312`), and a `handle_event` `MonitorDown` arm that
   deletes the registration (`global.erl:1652-1656`, `global.erl:2268-2279`).

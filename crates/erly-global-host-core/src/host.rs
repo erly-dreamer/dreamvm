@@ -16,13 +16,14 @@ type SubErr<S> = GlobalHostError<<S as NodeSubstrate>::Error>;
 ///
 /// Mirrors OTP's `global_names` ETS row `{Name, Pid, Method, Ref}`
 /// (`global.erl:2229`). `Method` is the cluster-wide conflict resolver, which
-/// this local-only crate has no analogue for; the monitor `Ref` is `None` for
-/// a remote pid, whose liveness the owning node -- not this host -- reports.
+/// this local-only crate has no analogue for.
 struct Registration {
     /// The registered pid.
     pid: Pid,
-    /// The monitor taken on `pid`, for local pids only.
-    monitor: Option<Ref>,
+    /// The monitor taken on `pid`. Every registration carries one, local or
+    /// remote, as OTP's `insert_global_name/6` monitors unconditionally
+    /// (`global.erl:2227`).
+    monitor: Ref,
 }
 
 /// A local `global` name registry, generic over the substrate.
@@ -38,20 +39,28 @@ struct Registration {
 ///
 /// The host owns a local pid and a mailbox -- either allocated for it by
 /// [`with_substrate`](Self::with_substrate) or handed to it by
-/// [`with_pid`](Self::with_pid) -- and monitors every **local** pid
-/// it registers, exactly as OTP's `insert_global_name/6` does
-/// (`global.erl:2226-2232`). The caller's drive loop feeds the resulting
-/// [`SubstrateEvent::MonitorDown`] back through
-/// [`handle_event`](Self::handle_event), which deletes the registration --
-/// OTP's `del_name/2` (`global.erl:1652-1656`, `global.erl:2268-2279`). A
-/// process that dies without calling `unregister_name` therefore frees its
-/// entry rather than leaving it in the table for the node's lifetime.
+/// [`with_pid`](Self::with_pid) -- and monitors **every** pid it registers,
+/// local or remote, exactly as OTP's `insert_global_name/6` does: its
+/// `erlang:monitor(process, Pid, [priority])` is unconditional
+/// (`global.erl:2227`), and the very next line records `node(Pid)` for the
+/// remote case (`save_node_resource_info/2`, `global.erl:2228`). The caller's
+/// drive loop feeds the resulting [`SubstrateEvent::MonitorDown`] back
+/// through [`handle_event`](Self::handle_event), which deletes the
+/// registration -- OTP's `del_name/2` (`global.erl:1652-1656`,
+/// `global.erl:2268-2279`). A process that dies without calling
+/// `unregister_name` therefore frees its entry rather than leaving it in the
+/// table for the node's lifetime.
 ///
-/// **Remote pids are not monitored.** Their liveness is the owning node's
-/// concern, matching the read-side gate in
-/// [`whereis_name`](Self::whereis_name), which returns a remote pid as-is
-/// without a liveness check. A remote registration is released by
-/// `unregister_name` or by being overwritten.
+/// Monitoring a remote pid is a substrate operation, not a host one: the
+/// substrate sends `MONITOR_P` to the peer, turns the peer's
+/// `MONITOR_P_EXIT` into a `MonitorDown` in this host's mailbox, and
+/// synthesises `DOWN … noconnection` itself if the peer disconnects. The
+/// host sees one event shape either way, and
+/// [`NodeSubstrate::monitor`](erly_node_substrate::NodeSubstrate::monitor)
+/// declares pid targets "local or remote" for exactly this reason. Without
+/// the remote monitor a remote registration could only ever be removed by an
+/// explicit `unregister_name`: the duplicate gate reads a remote pid as
+/// permanently alive, so nothing else would release it.
 ///
 /// A driver that never pumps the mailbox still gets OTP's lazy `where/1`
 /// semantics on the read path: a dead local pid reads as absent and its name
@@ -245,7 +254,7 @@ impl<M> GlobalHost<M> {
         &mut self.mailbox
     }
 
-    /// Register `name` -> `pid` in the local registry, monitoring a local pid.
+    /// Register `name` -> `pid` in the local registry, monitoring the pid.
     ///
     /// Returns `Err(AlreadyRegistered)` if the name is already taken by a
     /// *live* pid. Mirroring OTP `where/1` (`global.erl:2070-2082`), a name
@@ -262,12 +271,19 @@ impl<M> GlobalHost<M> {
     /// lookup, as OTP's `check_dupname/2` is an `ets:lookup` on
     /// `global_pid_names` rather than a table scan.
     ///
-    /// A **local** pid is monitored (`global.erl:2226-2232`), so its exit
-    /// removes the registration once the driver feeds the `DOWN` to
-    /// [`handle_event`](Self::handle_event). A **remote** pid is not
-    /// monitored: its liveness belongs to the owning node, the same reason
-    /// [`whereis_name`](Self::whereis_name) returns remote pids without a
-    /// liveness check.
+    /// The pid is monitored -- local or remote, as OTP's
+    /// `insert_global_name/6` monitors unconditionally (`global.erl:2227`) --
+    /// so its exit removes the registration once the driver feeds the `DOWN`
+    /// to [`handle_event`](Self::handle_event). For a remote pid the DOWN
+    /// also arrives when its node disconnects, carrying `noconnection`.
+    ///
+    /// Registering an already-dead local pid is not an error, and does not
+    /// leave a stale row: the substrate answers a monitor on a dead pid with
+    /// an immediate `noproc` DOWN (OTP `bif.c`'s `monitor` BIF), so the
+    /// registration is deleted on the driver's next turn through
+    /// [`handle_event`](Self::handle_event). Until that turn the read path
+    /// already hides it ([`whereis_name`](Self::whereis_name) -> `None`,
+    /// [`send`](Self::send) -> `NotRegistered`).
     ///
     /// OTP `global:register_name/2` performs a cluster-wide transaction; this
     /// implementation is local-only.
@@ -317,19 +333,20 @@ impl<M> GlobalHost<M> {
         }
 
         // Overwriting a stale entry releases its monitor first: OTP's
-        // `delete_global_name2/2` demonitors before the row goes
+        // `delete_global_name2/4` demonitors before the row goes
         // (`global.erl:2298-2312`).
         self.release(substrate, &name);
 
-        let monitor = if substrate.is_local_pid(&pid) {
-            let ref_ = substrate
-                .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
-                .map_err(GlobalHostError::Substrate)?;
-            self.ref_to_name.insert(ref_.clone(), name.clone());
-            Some(ref_)
-        } else {
-            None
-        };
+        // Monitor unconditionally, local pid or remote, as OTP's
+        // `insert_global_name/6` does (`global.erl:2227`). For a remote pid
+        // the substrate owns the cross-node half -- MONITOR_P out, the peer's
+        // MONITOR_P_EXIT (or a synthesised `noconnection` on disconnect) back
+        // in as a `MonitorDown` -- so `handle_event` sees one event shape
+        // either way.
+        let monitor = substrate
+            .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
+            .map_err(GlobalHostError::Substrate)?;
+        self.ref_to_name.insert(monitor.clone(), name.clone());
         self.pid_to_names
             .entry(pid.clone())
             .or_default()
@@ -378,11 +395,11 @@ impl<M> GlobalHost<M> {
     /// returned as-is -- liveness of remote pids is the responsibility of the
     /// owning node.
     ///
-    /// The gate remains even though local pids are monitored: a driver that
-    /// has not yet pumped the `DOWN` into
-    /// [`handle_event`](Self::handle_event), and a pid that was already dead
-    /// when it was registered, both leave a live-looking entry the read path
-    /// must still filter.
+    /// The gate remains even though every registration is monitored: the
+    /// `DOWN` -- an ordinary exit's, or the immediate `noproc` for a pid that
+    /// was already dead when it was registered -- only deletes the entry once
+    /// the driver pumps it into [`handle_event`](Self::handle_event). Until
+    /// that turn the entry looks live, and the read path must filter it.
     ///
     /// Local-vs-remote classification is creation-aware
     /// (`NodeSubstrate::is_local_pid` compares both the node name and the
@@ -494,11 +511,12 @@ impl<M> GlobalHost<M> {
 
     /// Return the number of locally-registered names.
     ///
-    /// Counts raw registry entries. A local holder's exit removes its entry
-    /// once the driver feeds the `DOWN` through
-    /// [`handle_event`](Self::handle_event); until then -- and always, for a
-    /// pid that was already dead when registered -- a since-dead entry is
-    /// still counted.
+    /// Counts raw registry entries. A holder's exit removes its entry once
+    /// the driver feeds the `DOWN` through
+    /// [`handle_event`](Self::handle_event); until then a since-dead entry is
+    /// still counted. That includes a pid that was already dead when
+    /// registered, whose `noproc` DOWN is queued at registration but not yet
+    /// pumped.
     pub fn registered_count(&self) -> usize {
         self.registry.len()
     }
@@ -521,10 +539,8 @@ impl<M> GlobalHost<M> {
     /// A no-op for an unregistered name. Best-effort `demonitor`: the target
     /// may already be gone, which is not an error the caller can act on.
     fn release<S: NodeSubstrate<Mailbox = M>>(&mut self, substrate: &mut S, name: &Term) {
-        if let Some(reg) = self.take_registration(name)
-            && let Some(ref_) = reg.monitor
-        {
-            let _ = substrate.demonitor(self.self_pid.clone(), ref_);
+        if let Some(reg) = self.take_registration(name) {
+            let _ = substrate.demonitor(self.self_pid.clone(), reg.monitor);
         }
     }
 
@@ -543,9 +559,7 @@ impl<M> GlobalHost<M> {
                 self.pid_to_names.remove(&reg.pid);
             }
         }
-        if let Some(ref_) = &reg.monitor {
-            self.ref_to_name.remove(ref_);
-        }
+        self.ref_to_name.remove(&reg.monitor);
         Some(reg)
     }
 
@@ -593,18 +607,13 @@ impl<M> GlobalHost<M> {
             return false;
         }
 
-        let monitored = self
-            .registry
-            .values()
-            .filter(|reg| reg.monitor.is_some())
-            .count();
-        if self.ref_to_name.len() != monitored {
+        if self.ref_to_name.len() != self.registry.len() {
             return false;
         }
         self.ref_to_name.iter().all(|(ref_, name)| {
             self.registry
                 .get(name)
-                .is_some_and(|reg| reg.monitor.as_ref() == Some(ref_))
+                .is_some_and(|reg| reg.monitor == *ref_)
         })
     }
 }

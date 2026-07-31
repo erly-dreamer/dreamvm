@@ -603,12 +603,14 @@ fn holder_exit_deletes_the_registration() {
     );
 }
 
-/// `register_name` takes exactly one monitor per LOCAL registration and none
-/// for a remote pid (`global.erl:2227` monitors the registered pid; remote
-/// liveness is the owning node's concern). Read through the node's monitor
-/// registry, which the stub substrate cannot model.
+/// `register_name` takes exactly one monitor per registration, remote pids
+/// included: OTP's `insert_global_name/6` monitors unconditionally
+/// (`global.erl:2227`), and the node handles the cross-node half itself
+/// (`MONITOR_P` out, the peer's `MONITOR_P_EXIT` or a synthesised
+/// `noconnection` back). Read through the node's monitor registry, which the
+/// stub substrate cannot model.
 #[test]
-fn only_local_registrations_take_a_monitor() {
+fn every_registration_takes_a_monitor() {
     let mut node = test_node();
     let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
     assert_eq!(
@@ -634,8 +636,8 @@ fn only_local_registrations_take_a_monitor() {
         .expect("register a remote pid");
     assert_eq!(
         node._test_monitor_registry_len(),
-        1,
-        "a remote registration takes no monitor"
+        2,
+        "a remote registration takes a monitor too"
     );
 }
 
@@ -668,6 +670,12 @@ fn unregister_name_releases_the_monitor() {
 
 /// Overwriting a name whose local holder died releases the stale monitor and
 /// takes a fresh one, rather than accumulating both.
+///
+/// The dead holder's monitor never reaches the registry at all: `Node::monitor`
+/// answers a dead local pid with an immediate `noproc` DOWN and records
+/// nothing (OTP `bif.c`'s `monitor` BIF). The registry-length assertions here
+/// pin both halves -- nothing stranded by the dead registration, exactly one
+/// entry after the live one.
 #[test]
 fn overwrite_releases_the_stale_monitor() {
     let mut node = test_node();
@@ -678,7 +686,11 @@ fn overwrite_releases_the_stale_monitor() {
     global
         .register_name(&mut node, name.clone(), dead)
         .expect("register the dead pid");
-    assert_eq!(node._test_monitor_registry_len(), 1);
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "a dead pid's monitor fires noproc immediately and strands no entry"
+    );
 
     let live = node.local_pid();
     let _mb = node.subscribe(live.clone()).expect("subscribe");
