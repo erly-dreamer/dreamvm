@@ -493,6 +493,10 @@ on malformed remote responses).
   `InstrumentClientError::Adapter` when
   `MockAdapter::failing()` is wired; exercises the
   `send_msg` error path.
+- **Zero-creation guard** (`tests/zero_creation.rs`):
+  `connect` with a `HandshakeIdentity` carrying `creation == 0`
+  returns `InstrumentClientError::ZeroCreation` (ADR-0022
+  early guard).
 - **Real-OTP integration** (`tests/realotp.rs`, 2 tests):
   happy-path `allocations` + `carriers` with default options
   against the mise-pinned OTP node. Uses
@@ -503,7 +507,7 @@ on malformed remote responses).
 - **Inline unit tests**: `src/error.rs` (11 tests,
   per-`InstrumentClientError` variant `Display` and `From`
   impl coverage); `src/client.rs` (5 tests, internal
-  state-machine guards); `src/options.rs` (16 tests,
+  state-machine guards); `src/options.rs` (18 tests,
   options-encoding helpers covering every `AllocationsOptions`
   and `CarriersOptions` field path).
 - **No fuzz target.** ETF wire-format fuzzing is owned by
@@ -585,8 +589,8 @@ logging. `Send` (the underlying adapters are `Send`); not
   flag-bag arguments.
 - **`InstrumentClientError::Decode` wraps `InstrumentError`.**
   The static parser already has a typed-error vocabulary
-  (`InvalidShape`, `InvalidCount`, `Etf`, `NotEnabled`,
-  ...). Rather than re-type those locally, we propagate the
+  (`InvalidShape`, `InvalidInteger`, `InvalidOrigin`, `Etf`,
+  `NotEnabled`, ...). Rather than re-type those locally, we propagate the
   upstream variant in `Decode { source }` so callers can
   match on the same set of errors regardless of whether
   the source was a saved file or a live snapshot.
