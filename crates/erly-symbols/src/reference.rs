@@ -311,12 +311,19 @@ impl FromStr for Ref {
             .strip_prefix('.')
             .filter(|ids| !ids.is_empty())
             .ok_or(RefParseError::Format)?;
-        let ids = ids_str
-            .split('.')
-            .map(|word| word.parse::<u32>().map_err(RefParseError::InvalidId))
-            .collect::<Result<Vec<_>, _>>()?;
+        // A `Ref` carries at most `REF_MAX_IDS` words, so the id list
+        // parses into the same fixed-size buffer `Ref::new` copies from.
+        let mut ids = [0u32; REF_MAX_IDS];
+        let mut len = 0;
+        for word in ids_str.split('.') {
+            if len == REF_MAX_IDS {
+                return Err(RefParseError::InvalidLen(ConstructionError::InvalidRefLen));
+            }
+            ids[len] = word.parse::<u32>().map_err(RefParseError::InvalidId)?;
+            len += 1;
+        }
 
         let node: Atom = node_str.parse().map_err(RefParseError::InvalidNode)?;
-        Ref::new(node, 0, &ids).map_err(RefParseError::InvalidLen)
+        Ref::new(node, 0, &ids[..len]).map_err(RefParseError::InvalidLen)
     }
 }

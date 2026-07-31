@@ -2,7 +2,7 @@
 
 use erly_symbols::{
     Atom, ConstructionError, FunctionRef, ModuleRef, MonitorTarget, NodeName, NodeNameError, Pid,
-    Port, REF_MAX_IDS, Ref, TypeRef,
+    Port, REF_MAX_IDS, Ref, RefParseError, TypeRef,
 };
 use proptest::prelude::*;
 
@@ -634,6 +634,37 @@ fn ref_display_fromstr_roundtrip_with_dotted_node() {
     let parsed: Ref = displayed.parse().expect("quoted node parses");
     assert_eq!(parsed.node(), &node);
     assert_eq!(parsed.ids(), &[42, 100]);
+}
+
+#[test]
+fn ref_fromstr_rejects_more_than_max_id_words() {
+    // Six id words exceed REF_MAX_IDS. The parser reads into a fixed-size
+    // buffer, so the rejection happens at the word that breaks the bound
+    // rather than after the whole list is collected.
+    let err = "#Ref<n@h.1.2.3.4.5.6>"
+        .parse::<Ref>()
+        .expect_err("six id words must not parse");
+    assert!(
+        matches!(err, RefParseError::InvalidLen(_)),
+        "expected InvalidLen, got {err:?}"
+    );
+}
+
+#[test]
+fn ref_fromstr_accepts_exactly_max_id_words() {
+    let parsed: Ref = "#Ref<n@h.1.2.3.4.5>".parse().expect("five id words parse");
+    assert_eq!(parsed.ids(), &[1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn ref_fromstr_rejects_non_numeric_id_word() {
+    let err = "#Ref<n@h.1.x>"
+        .parse::<Ref>()
+        .expect_err("non-numeric id word must not parse");
+    assert!(
+        matches!(err, RefParseError::InvalidId(_)),
+        "expected InvalidId, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
