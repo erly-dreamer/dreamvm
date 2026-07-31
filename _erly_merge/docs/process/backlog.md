@@ -650,6 +650,45 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   peer has no live sender; sync both node scope docs' `monitor` entries;
   test with a monitor taken before any peer connects.
 
+  Not to be confused with the *stale-creation self-pid* case -- a pid
+  carrying this node's own name with an older creation. That one is
+  fixed: both nodes' `monitor` now fires an immediate `noproc` for it,
+  mirroring `bif.c:802-816`.
+
+- **`erly-erldist-tls-tokio::should_send_tick` is missing OTP's
+  hidden-peer clause, and its `enqueue_tick` watermark is safe only
+  because of that.** OTP's `need_to_tick/4` has three true-clauses
+  (`dist_util.erl:1231-1238`): nothing-written-and-empty-queue (two
+  arities), and `need_to_tick(hidden, 0, _, _) -> true` at line 1235 --
+  a hidden peer with nothing read since the last tick ticks *even with
+  pending writes*, because a hidden node only ticks reactively and will
+  otherwise declare us dead mid-write. The plaintext sibling implements
+  all three (`erly-erldist-tokio/src/transport.rs`, `should_send_tick`
+  plus `peer_is_hidden`); the TLS one implements only the first:
+  `last_write_at.elapsed() >= tick_interval && write_buf.is_empty()`
+  (`erly-erldist-tls-tokio/src/connection.rs`).
+
+  **The coupling, which is the point of this entry.** TLS
+  `enqueue_tick` carries a `pending_bytes >= max_pending_writes_bytes`
+  watermark that the plaintext `enqueue_tick` does not have. It is
+  currently unreachable from the periodic path *precisely because*
+  `should_send_tick` requires an empty buffer -- the only caller that
+  can hit it is `health_check`, which ticks on demand. Add the hidden
+  clause on its own and the watermark becomes reachable from
+  `poll_inner`, where `self.state.enqueue_tick()?` propagates
+  `WriteBufferFull` out of `poll` and discards the inbound events
+  collected on that turn. That is exactly the failure the plaintext
+  sibling avoids by not gating ticks at all.
+
+  **Chunk shape:** in one commit -- add `peer_is_hidden` +
+  the hidden clause to TLS `should_send_tick`, and move the watermark
+  check out of `enqueue_tick` to the `health_check` call site (the only
+  caller for which refusing a tick is the right answer). Sync
+  `docs/crates/erly-erldist-tls-tokio.md`, and pin the hidden clause
+  with the plaintext sibling's
+  `should_send_tick_true_for_hidden_peer_with_no_read_even_with_pending_write`
+  test shape.
+
 ## Wave buildout (concurrency waves, remaining)
 
 - **`erly-dist-pool-tokio-local`** (Pattern G: per-core `LocalSet` /

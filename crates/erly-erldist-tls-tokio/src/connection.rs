@@ -308,12 +308,20 @@ impl TlsDistState {
     /// Whether a tick should be sent at this moment.
     ///
     /// Returns `true` only when the tick interval has elapsed AND there is no
-    /// pending data in the send queue. Mirrors OTP `dist_util.erl:1231-1238`
+    /// pending data in the send queue. That is OTP `dist_util.erl:1231-1238`
     /// `need_to_tick/4` clauses 1 and 2: when the send queue has bytes, the
     /// peer is already receiving data from us and a tick would be redundant.
-    /// (Clause 3, which covers the "nothing read from a hidden peer" case, is
-    /// a higher-layer read-counter concern; it does not apply at the adapter
-    /// level.)
+    ///
+    /// Clause 3 -- `need_to_tick(hidden, 0, _, _) -> true`
+    /// (`dist_util.erl:1235`), a hidden peer with nothing read since the last
+    /// tick, which fires even with pending writes -- is NOT implemented here.
+    /// It is not a higher-layer concern: the plaintext sibling implements it
+    /// at exactly this level (`erly_erldist_tokio`'s `should_send_tick` plus
+    /// `peer_is_hidden`). It is a known gap, queued in
+    /// `docs/process/backlog.md` and this crate's scope doc, and it is
+    /// coupled: adding it makes [`Self::enqueue_tick`]'s watermark reachable
+    /// from `poll`, so the watermark has to move to the `health_check` call
+    /// site in the same commit. See the `enqueue_tick` note below.
     pub(crate) fn should_send_tick(&self) -> bool {
         self.last_write_at.elapsed() >= self.tick_interval && self.write_buf.is_empty()
     }
@@ -342,6 +350,13 @@ impl TlsDistState {
     /// periodic path this check cannot fire at all; it exists for
     /// `health_check`, which ticks on demand regardless of queued data and
     /// has no OTP analogue.
+    ///
+    /// That unreachability is load-bearing, not incidental. `poll_inner`
+    /// calls `enqueue_tick()?`, so a `WriteBufferFull` here would leave
+    /// `poll` returning `Err` and discarding the inbound events collected on
+    /// that turn. Whoever adds [`Self::should_send_tick`]'s missing
+    /// hidden-peer clause (which ticks *with* pending writes) must move this
+    /// check to the `health_check` call site in the same commit.
     ///
     /// Unlike `enqueue_message` there is no atom-cache hazard in checking
     /// late -- `Connection::send_tick` returns a fixed four-byte frame and

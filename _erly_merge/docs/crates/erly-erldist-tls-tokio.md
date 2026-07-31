@@ -429,6 +429,33 @@ from a dedicated task.
   sibling-equivalence DoD), tracked as a dedicated task rather than a
   one-sided tokio addition.
 
+- **`should_send_tick` implements only the first of OTP's three
+  `need_to_tick/4` clauses -- and the `enqueue_tick` watermark is safe
+  only because of that.** OTP (`dist_util.erl:1231-1238`) ticks when
+  nothing was written and the send queue is empty (clauses 1-2), and
+  also when the peer is *hidden* and nothing has been read since the
+  last tick -- `need_to_tick(hidden, 0, _, _) -> true` at line 1235 --
+  which fires *even with pending writes*, because a hidden node only
+  ticks reactively and will otherwise declare us dead mid-write. This
+  crate implements clauses 1-2 only:
+  `last_write_at.elapsed() >= tick_interval && write_buf.is_empty()`.
+  The plaintext sibling `erly-erldist-tokio` implements all three
+  (`transport.rs`, `should_send_tick` + `peer_is_hidden`). Impact: a
+  hidden TLS peer under a sustained write backlog can time us out where
+  OTP and the plaintext sibling would have ticked.
+
+  **Coupled, and the coupling has to be respected.** `enqueue_tick`
+  here carries a pre-append
+  `pending_bytes >= max_pending_writes_bytes` watermark that the
+  plaintext `enqueue_tick` does not. It is currently unreachable from
+  the periodic path *because* `should_send_tick` requires an empty
+  buffer; the only caller that can hit it is `health_check`, which
+  ticks on demand. Adding the hidden clause on its own makes it
+  reachable from `poll`, where `enqueue_tick()?` propagates
+  `WriteBufferFull` out and discards the inbound events collected on
+  that turn. Whoever adds the clause must move the watermark to the
+  `health_check` call site in the same commit.
+
 ## Definition of done
 
 - [x] `just preflight` passes.
