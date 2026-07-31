@@ -2349,3 +2349,24 @@ fn seq_label_display() {
     let neg = SeqLabel(-1);
     assert_eq!(neg.to_string(), "-1");
 }
+
+// ---------------------------------------------------------------------------
+// Iterator contracts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn public_iterators_are_fused() {
+    // Every iterator this crate exposes is terminal once it returns
+    // None: the fail-fast pair latch a `done` flag (or park `pos` at
+    // end-of-input) on the first error, and the resync pair latch
+    // `done` when the scanner runs out of input. The halt tests above
+    // observe that behaviour; `FusedIterator` makes it a contract, so
+    // an adaptor that relies on fusing is sound against this crate.
+    fn assert_fused<I: std::iter::FusedIterator>(_it: I) {}
+
+    let bytes: &[u8] = &[];
+    assert_fused(erly_trace_events::frames(bytes));
+    assert_fused(erly_trace_events::events(bytes));
+    assert_fused(erly_trace_events::iter_frames(bytes));
+    assert_fused(erly_trace_events::event_stream(bytes));
+}

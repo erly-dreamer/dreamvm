@@ -328,3 +328,10 @@ impl<'a> Iterator for Events<'a> {
         }
     }
 }
+
+/// The fail-fast contract is that the first error is terminal: `done`
+/// latches, and the underlying [`Frames`] also parks at end-of-input on
+/// its own errors. `unit_tests.rs` pins the behaviour; this makes it
+/// part of the type, so adaptors that rely on fusing (`.flatten()`,
+/// `.zip()`, `Iterator::fuse` as a no-op) can do so soundly.
+impl std::iter::FusedIterator for Events<'_> {}

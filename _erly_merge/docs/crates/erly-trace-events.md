@@ -99,6 +99,7 @@ impl<'a> Iterator for Frames<'a> {
     type Item = Result<Frame<'a>, TraceError>;
     fn next(&mut self) -> Option<Self::Item>;
 }
+impl FusedIterator for Frames<'_> {}
 
 /// Streaming framing iterator with byte-level resync (ADR 0020).
 /// On framing error the scanner searches for the next candidate
@@ -114,6 +115,7 @@ impl<'a> Iterator for FrameStream<'a> {
     type Item = StreamItem<Frame<'a>>;
     fn next(&mut self) -> Option<Self::Item>;
 }
+impl FusedIterator for FrameStream<'_> {}
 
 /// Decode a single `erly_etf::Term` into a typed `TraceEvent`.
 /// Pure; never panics on user input.
@@ -145,6 +147,7 @@ impl<'a> Iterator for Events<'a> {
     type Item = Result<TraceEvent, TraceError>;
     fn next(&mut self) -> Option<Self::Item>;
 }
+impl FusedIterator for Events<'_> {}
 
 /// Streaming event iterator with byte-level resync (ADR 0020).
 /// Yields `StreamItem<TraceEvent>`:
@@ -163,7 +166,15 @@ impl<'a> Iterator for EventStream<'a> {
     type Item = StreamItem<TraceEvent>;
     fn next(&mut self) -> Option<Self::Item>;
 }
+impl FusedIterator for EventStream<'_> {}
 ```
+
+All four iterators are `FusedIterator`. The fail-fast pair stop
+permanently at the first error (`Events` latches a `done` flag;
+`Frames` parks its cursor at end-of-input on every error arm) and the
+resync pair latch `done` once the scanner runs out of input, so none
+of them ever resumes after returning `None`. The property was already
+pinned by the halt tests; the impls make it part of the contract.
 
 The `Frames` / `Events` iterators borrow from the input slice
 to keep the allocation profile flat. Per-frame ETF decoding

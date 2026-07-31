@@ -187,6 +187,12 @@ impl<'a> Iterator for FrameStream<'a> {
     }
 }
 
+/// `done` latches on every path that returns `None`, and the
+/// end-of-input path sets it before returning, so the scanner never
+/// resumes once exhausted. Stating it on the type lets adaptors that
+/// need fusing rely on it.
+impl std::iter::FusedIterator for FrameStream<'_> {}
+
 // ---------------------------------------------------------------------------
 // EventStream: full event-level streaming iterator
 // ---------------------------------------------------------------------------
@@ -246,6 +252,10 @@ impl<'a> Iterator for EventStream<'a> {
         }
     }
 }
+
+/// Inherited from the [`FrameStream`] it wraps: `next` short-circuits
+/// on the inner `None` and holds no state of its own.
+impl std::iter::FusedIterator for EventStream<'_> {}
 
 // ---------------------------------------------------------------------------
 // Resync scanner (ADR 0020)

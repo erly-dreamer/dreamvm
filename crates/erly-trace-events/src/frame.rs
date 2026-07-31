@@ -83,3 +83,9 @@ impl<'a> Iterator for Frames<'a> {
         }
     }
 }
+
+/// Every error arm parks `pos` at end-of-input, and `pos == len` yields
+/// `None` for good, so the iterator never resumes after returning
+/// `None`. Stating it on the type lets adaptors that need fusing rely
+/// on it.
+impl std::iter::FusedIterator for Frames<'_> {}
