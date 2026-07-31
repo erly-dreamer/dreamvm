@@ -673,22 +673,16 @@ fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, Epmd
 /// first successful connection. On total failure, surface the last error.
 /// This matters on dual-stack hosts where IPv6 is resolved first but
 /// unreachable; iterating lets us fall through to the IPv4 address.
+///
+/// `addrs` must be non-empty. Every caller (`port_please`, `names`,
+/// `kill`) runs `resolve` first, which returns the typed
+/// [`EpmdBlockingError::NoAddress`] for an empty filtered list, so an
+/// empty slice here is a framework-level invariant violation; the
+/// `expect` below fails fast and reads the contract back.
 fn connect_first(
     addrs: &[SocketAddr],
     options: &ConnectOptions,
 ) -> Result<TcpStream, EpmdBlockingError> {
-    debug_assert!(!addrs.is_empty(), "connect_first called with empty addrs");
-    if addrs.is_empty() {
-        // Defensive: resolve() already filters empties, but guard anyway.
-        return Err(EpmdBlockingError::Connect {
-            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
-            source: io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "no addresses to connect to",
-            ),
-        });
-    }
-
     let mut last_err = None;
     for &addr in addrs {
         match TcpStream::connect_timeout(&addr, options.connect_timeout) {
