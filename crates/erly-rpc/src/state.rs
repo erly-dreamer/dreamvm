@@ -203,7 +203,12 @@ pub struct ErpcOptions {
 #[derive(Debug)]
 enum PendingEntry {
     /// Legacy gen_server / rex path: awaiting alias-mref reply.
-    Awaiting,
+    ///
+    /// The alias is stored so [`Rpc::cancel`](Self::cancel) can drop the
+    /// `alias_index` entry in O(1) instead of scanning. Mirrors the spawn
+    /// path, which keeps `request_id` on `AwaitingSpawn` / `AwaitingExecute`
+    /// for the same reason.
+    Awaiting { alias: Ref },
     /// `rpc:server_call` path: awaiting a `{reply_wrapper, Node, Reply}`
     /// 3-tuple reply delivered as `Send { to: self_pid, .. }`.
     ServerCallAwaiting {
@@ -728,7 +733,12 @@ impl Rpc {
         let pending_id = PendingId(self.next_pending_id);
         self.next_pending_id += 1;
 
-        self.pending.insert(pending_id, PendingEntry::Awaiting);
+        self.pending.insert(
+            pending_id,
+            PendingEntry::Awaiting {
+                alias: alias.clone(),
+            },
+        );
         self.alias_index.insert(alias.clone(), pending_id);
 
         let alias_tag = Term::List {
@@ -889,9 +899,16 @@ impl Rpc {
     pub fn cancel(&mut self, id: PendingId) -> Status {
         match self.pending.remove(&id) {
             None => Status::Unknown,
-            Some(PendingEntry::Awaiting | PendingEntry::ServerCallAwaiting { .. }) => {
-                // alias_index maps alias_ref -> pending_id; scan and remove.
-                self.alias_index.retain(|_, v| *v != id);
+            Some(PendingEntry::Awaiting { alias }) => {
+                // alias_index maps alias_ref -> pending_id; the stored alias
+                // gives an O(1) removal, mirroring the spawn path's
+                // `spawn_index.remove(&request_id)`.
+                self.alias_index.remove(&alias);
+                Status::Pending
+            }
+            Some(PendingEntry::ServerCallAwaiting { .. }) => {
+                // server_call replies are matched via the reply_wrapper term,
+                // not an alias ref, so no alias_index entry exists to remove.
                 Status::Pending
             }
             Some(PendingEntry::AwaitingSpawn { request_id, .. }) => {
@@ -1135,7 +1152,7 @@ impl Rpc {
     pub fn poll(&mut self, id: PendingId) -> Status {
         match self.pending.remove(&id) {
             None => Status::Unknown,
-            Some(entry @ PendingEntry::Awaiting)
+            Some(entry @ PendingEntry::Awaiting { .. })
             | Some(entry @ PendingEntry::ServerCallAwaiting { .. })
             | Some(entry @ PendingEntry::AwaitingSpawn { .. })
             | Some(entry @ PendingEntry::AwaitingExecute { .. }) => {
@@ -1260,7 +1277,12 @@ impl Rpc {
         let pending_id = PendingId(self.next_pending_id);
         self.next_pending_id += 1;
 
-        self.pending.insert(pending_id, PendingEntry::Awaiting);
+        self.pending.insert(
+            pending_id,
+            PendingEntry::Awaiting {
+                alias: alias.clone(),
+            },
+        );
         self.alias_index.insert(alias.clone(), pending_id);
 
         let alias_tag = Term::List {
@@ -1306,7 +1328,12 @@ impl Rpc {
         let pending_id = PendingId(self.next_pending_id);
         self.next_pending_id += 1;
 
-        self.pending.insert(pending_id, PendingEntry::Awaiting);
+        self.pending.insert(
+            pending_id,
+            PendingEntry::Awaiting {
+                alias: alias.clone(),
+            },
+        );
         self.alias_index.insert(alias.clone(), pending_id);
 
         let alias_tag = Term::List {
@@ -1509,7 +1536,7 @@ impl Rpc {
     #[doc(hidden)]
     pub fn debug_pending_variant(&self, id: PendingId) -> Option<&'static str> {
         self.pending.get(&id).map(|entry| match entry {
-            PendingEntry::Awaiting => "Awaiting",
+            PendingEntry::Awaiting { .. } => "Awaiting",
             PendingEntry::ServerCallAwaiting { .. } => "ServerCallAwaiting",
             PendingEntry::AwaitingSpawn { .. } => "AwaitingSpawn",
             PendingEntry::AwaitingExecute { .. } => "AwaitingExecute",

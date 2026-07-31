@@ -583,8 +583,10 @@ Rpc {
 // validated O(1) from the entry.
 
 enum PendingEntry {
-    // Legacy gen_server / rex path.
-    Awaiting,
+    // Legacy gen_server / rex path. The alias is stored so cancel can
+    // drop the alias_index entry in O(1) (mirrors the spawn path's
+    // request_id storage).
+    Awaiting { alias: Reference },
     // rpc:server_call path: awaiting a {reply_wrapper, Node, Reply}
     // 3-tuple delivered as Send { to: self_pid, .. }. The stored
     // reply_wrapper is matched against message[0] to authenticate the reply.
