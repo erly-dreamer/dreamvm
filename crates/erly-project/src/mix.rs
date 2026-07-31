@@ -652,7 +652,7 @@ fn string_literal(s: &str) -> Option<String> {
 /// Split `s` on top-level commas, ignoring commas nested inside `[]` / `{}`
 /// pairs and string literals. `open` / `close` are the bracket pair the caller
 /// is already inside (so a nested same-kind pair increments depth correctly).
-fn split_top_level(s: &str, open: u8, close: u8) -> Vec<String> {
+fn split_top_level(s: &str, open: u8, close: u8) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut parts = Vec::new();
     let mut depth: usize = 0;
@@ -669,7 +669,7 @@ fn split_top_level(s: &str, open: u8, close: u8) -> Vec<String> {
         } else if c == close || c == b']' || c == b'}' {
             depth = depth.saturating_sub(1);
         } else if c == b',' && depth == 0 {
-            parts.push(s[start..i].to_string());
+            parts.push(&s[start..i]);
             start = i + 1;
         }
         i += 1;
@@ -677,7 +677,7 @@ fn split_top_level(s: &str, open: u8, close: u8) -> Vec<String> {
     if start <= s.len() {
         let tail = s[start..].trim();
         if !tail.is_empty() {
-            parts.push(s[start..].to_string());
+            parts.push(&s[start..]);
         }
     }
     parts

@@ -580,17 +580,33 @@ fn tokenize(content: &str) -> Vec<Token> {
                 }
             }
             _ => {
-                // Numbers, operators, `=>`, `|`, etc. -- consume one byte and
-                // emit an opaque token. Adjacent opaque bytes collapse into a
-                // single Other when separated only by more opaque bytes, but
-                // emitting one-per-byte is harmless: the term parser ignores
-                // Other tokens structurally.
+                // Numbers, operators, `=>`, `|`, etc. -- nothing here needs
+                // interpreting, but a run of such bytes is ONE opaque token,
+                // not one per byte. `parse_seq` pushes a `Term::Other` per
+                // token, so emitting per-byte turned `{a, 12}` into a
+                // three-element tuple and `{a, =>}` into a four-element one.
+                while i < bytes.len() && is_opaque_byte(bytes[i]) {
+                    i += 1;
+                }
                 tokens.push(Token::Other);
-                i += 1;
             }
         }
     }
     tokens
+}
+
+/// Whether `c` falls through every structural arm of [`tokenize`]'s
+/// dispatch and so belongs to an opaque run.
+///
+/// Kept next to `tokenize` because it has to agree with that `match`
+/// exactly: any byte listed here that also has its own arm would let a
+/// run swallow a delimiter.
+fn is_opaque_byte(c: u8) -> bool {
+    !matches!(
+        c,
+        b'%' | b'{' | b'}' | b'[' | b']' | b',' | b'.' | b'"' | b'\'' | b'_'
+    ) && !c.is_ascii_whitespace()
+        && !c.is_ascii_alphabetic()
 }
 
 /// Lex a double-quoted string starting just after the opening quote.
@@ -989,5 +1005,36 @@ mod tests {
         // A `%`-commented deps term must not be parsed.
         let deps = parse_deps("% {deps, [{cowboy, \"2.9.0\"}]}.\n{erl_opts, []}.\n");
         assert!(deps.is_empty());
+    }
+
+    #[test]
+    fn tokenize_coalesces_opaque_byte_runs() {
+        // A run of uninterpreted bytes is one `Token::Other`, not one per
+        // byte. `parse_seq` pushes a `Term::Other` per token, so per-byte
+        // tokens inflated the arity of any tuple or list holding a
+        // multi-digit number or a multi-character operator.
+        assert_eq!(
+            tokenize("{a, 123}."),
+            vec![
+                Token::LBrace,
+                Token::Atom("a".to_string()),
+                Token::Comma,
+                Token::Other,
+                Token::RBrace,
+                Token::Dot,
+            ]
+        );
+
+        // A run stops at every byte the dispatch handles itself.
+        assert_eq!(
+            tokenize("12 34,56"),
+            vec![Token::Other, Token::Other, Token::Comma, Token::Other]
+        );
+
+        // A digit-led run must not swallow the atom that follows it.
+        assert_eq!(
+            tokenize("1foo"),
+            vec![Token::Other, Token::Atom("foo".to_string())]
+        );
     }
 }
