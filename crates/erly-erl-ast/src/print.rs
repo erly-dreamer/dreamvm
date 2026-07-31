@@ -523,6 +523,15 @@ impl Printer {
             Term::Float(f) => erly_etf::push_float_literal(&mut self.buf, *f),
             Term::Atom(a) => print_atom(self, a),
             Term::Nil => self.push("[]"),
+            // ETF allows `LIST_EXT` with zero elements and a non-nil tail.
+            // Erlang syntax requires at least one element before `|`, so
+            // `[ | foo]` does not lex. Print the tail on its own instead:
+            // an empty list prepended to X is X, so the rendering is exact
+            // rather than a fallback.
+            Term::List { elements, tail } if elements.is_empty() => match tail.as_ref() {
+                Term::Nil => self.push("[]"),
+                other => self.print_term(other),
+            },
             Term::List { elements, tail } => {
                 self.push_char('[');
                 for (i, e) in elements.iter().enumerate() {

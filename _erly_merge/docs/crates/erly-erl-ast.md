@@ -734,7 +734,7 @@ or carry explicit engineering-bounded deferral:
   `{error, {_, erl_scan, {illegal, integer}}}`). The rule itself
   lives once, in `erly_etf::push_float_literal`; this crate calls
   it rather than carrying a local copy.
-- **Printer unit tests** (`tests/printer_unit.rs`, 99 tests):
+- **Printer unit tests** (`tests/printer_unit.rs`, 101 tests):
   per-form pretty-printer output assertions.
 - **Differential oracle (ADR 0008).** `tests/erl_ast_oracle.rs`.
   `mise exec -- cargo xtask gen-erl-ast-oracle` drives

@@ -348,20 +348,29 @@ fn push_term(out: &mut String, term: &Term) {
         Term::Float(f) => erly_etf::push_float_literal(out, *f),
         Term::Nil => out.push_str("[]"),
         Term::List { elements, tail } => {
-            out.push('[');
-            let mut first = true;
-            for elem in elements {
-                if !first {
-                    out.push_str(", ");
-                }
-                first = false;
-                push_term(out, elem);
-            }
-            if !matches!(tail.as_ref(), Term::Nil) {
-                out.push_str(" | ");
+            // ETF allows `LIST_EXT` with zero elements and a non-nil tail.
+            // Erlang syntax requires at least one element before `|`, so
+            // `[ | foo]` does not lex. Print the tail on its own instead:
+            // an empty list prepended to X is X, so the rendering is exact
+            // rather than a fallback.
+            if elements.is_empty() && !matches!(tail.as_ref(), Term::Nil) {
                 push_term(out, tail);
+            } else {
+                out.push('[');
+                let mut first = true;
+                for elem in elements {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    push_term(out, elem);
+                }
+                if !matches!(tail.as_ref(), Term::Nil) {
+                    out.push_str(" | ");
+                    push_term(out, tail);
+                }
+                out.push(']');
             }
-            out.push(']');
         }
         Term::Tuple(elems) => {
             out.push('{');

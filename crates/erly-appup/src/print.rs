@@ -630,34 +630,60 @@ fn push_term(out: &mut String, term: &Term) {
             if big.digits.len() > 16 {
                 out.push_str("@@bignum_overflow@@");
             } else {
-                if big.sign == Sign::Negative {
-                    out.push('-');
-                }
                 // Reconstruct decimal from little-endian base-256 digits.
                 let mut val: u128 = 0;
                 for (i, &b) in big.digits.iter().enumerate() {
                     val |= (b as u128) << (8 * i);
                 }
-                out.push_str(&val.to_string());
+                // A `BigInt` small enough to fit an `i32`, or carrying a
+                // non-canonical trailing zero digit, re-parses as
+                // `SmallInteger` / `Integer` or as a shorter digit vector --
+                // either way a different `Term` than the one printed. OTP's
+                // encoder never emits `SMALL_BIG_EXT` in that range, so such
+                // a term came from our own construction; emit the same kind
+                // of unparseable placeholder used for the overflow case
+                // rather than let the round trip silently narrow it.
+                let reparses_as_small_or_integer = match big.sign {
+                    Sign::Positive => val <= i32::MAX as u128,
+                    Sign::Negative => val <= (i32::MAX as u128) + 1,
+                };
+                let has_noncanonical_digits = big.digits.last().copied() == Some(0);
+                if reparses_as_small_or_integer || has_noncanonical_digits {
+                    out.push_str("@@bignum_narrow@@");
+                } else {
+                    if big.sign == Sign::Negative {
+                        out.push('-');
+                    }
+                    out.push_str(&val.to_string());
+                }
             }
         }
         Term::Float(f) => erly_etf::push_float_literal(out, *f),
         Term::Nil => out.push_str("[]"),
         Term::List { elements, tail } => {
-            out.push('[');
-            let mut first = true;
-            for elem in elements {
-                if !first {
-                    out.push_str(", ");
-                }
-                first = false;
-                push_term(out, elem);
-            }
-            if !matches!(tail.as_ref(), Term::Nil) {
-                out.push_str(" | ");
+            // ETF allows `LIST_EXT` with zero elements and a non-nil tail.
+            // Erlang syntax requires at least one element before `|`, so
+            // `[ | foo]` does not lex. Print the tail on its own instead:
+            // an empty list prepended to X is X, so the rendering is exact
+            // rather than a fallback. Mirrors `erly-relup`.
+            if elements.is_empty() && !matches!(tail.as_ref(), Term::Nil) {
                 push_term(out, tail);
+            } else {
+                out.push('[');
+                let mut first = true;
+                for elem in elements {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    push_term(out, elem);
+                }
+                if !matches!(tail.as_ref(), Term::Nil) {
+                    out.push_str(" | ");
+                    push_term(out, tail);
+                }
+                out.push(']');
             }
-            out.push(']');
         }
         Term::Tuple(elems) => {
             out.push('{');

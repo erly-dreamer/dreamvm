@@ -420,11 +420,11 @@ parsing their own appups.
 - **Error unit tests** (`tests/unit_errors.rs`, 26 tests):
   per-`AppupError`-variant negative paths.
 - **Printer regression tests**
-  (`tests/unit_printer_regressions.rs`, 2 tests): regression
-  coverage for the two deliberately-unlexable placeholders the
-  printer emits for terms it cannot render back to valid Erlang
-  source. Both begin with `@@`, which is not a valid Erlang token
-  start, so a re-parse fails loud rather than silently
+  (`tests/unit_printer_regressions.rs`, 6 tests): round-trip
+  safety for the generic `Term` printer. Terms the printer cannot
+  render back to valid Erlang source get a deliberately-unlexable
+  placeholder; each begins with `@@`, which is not a valid Erlang
+  token start, so a re-parse fails loud rather than silently
   materialising a different `Term`:
   - `@@non_printable_{type}@@` -- for term shapes that do not
     appear in real appups (`Pid`, `Port`, `Ref`, `Export`,
@@ -432,6 +432,20 @@ parsing their own appups.
     name (e.g. `@@non_printable_map@@`).
   - `@@bignum_overflow@@` -- for a `BigInt` whose magnitude
     exceeds the 16 base-256 digits a `u128` can reconstruct.
+  - `@@bignum_narrow@@` -- for a `BigInt` whose magnitude fits in
+    an `i32`, or which carries a non-canonical trailing zero
+    digit. Either re-parses as a different `Term` (`SmallInteger`
+    / `Integer`, or a shorter digit vector). OTP's encoder never
+    emits `SMALL_BIG_EXT` in that range, so the placeholder costs
+    nothing on real input.
+
+  Two shapes are rendered exactly rather than poisoned. Floats go
+  through `erly_etf::push_float_literal`, the workspace's single
+  float renderer, so an integer-valued float keeps its decimal
+  point and re-parses as a `Float` rather than an integer. An
+  improper list with zero elements prints its tail alone, since
+  `[ | Tail]` is not valid Erlang syntax and an empty list
+  prepended to X is X.
 - **Source-bytes end-to-end tests** (`tests/source_bytes.rs`,
   7 tests): `from_source_bytes` validation composing `from_term`
   + `erly-erl-term`.

@@ -128,3 +128,85 @@ fn render_float_round_trips_bit_exactly() {
         );
     }
 }
+
+#[test]
+fn render_narrow_bignum_does_not_silently_reparse_as_a_small_integer() {
+    // A `BigInt` whose magnitude fits in `i32` re-parses as
+    // `SmallInteger` / `Integer`, and one carrying a trailing zero digit
+    // re-parses with a shorter digit vector. Either way the round trip
+    // yields a different `Term` than the one printed. OTP's encoder never
+    // emits `SMALL_BIG_EXT` in that range, so the placeholder costs
+    // nothing on real input and makes the divergence loud.
+    for digits in [vec![1u8], vec![0xFF, 0xFF, 0xFF, 0x7F], vec![1, 0]] {
+        for sign in [Sign::Positive, Sign::Negative] {
+            let instr = Instruction::Apply {
+                module: sym("m"),
+                function: sym("f"),
+                args: vec![Term::BigInt(BigInt {
+                    sign,
+                    digits: digits.clone(),
+                })],
+            };
+            let rendered = print_instruction(&instr);
+            assert!(
+                rendered.contains("@@bignum_narrow@@"),
+                "narrow bignum {digits:?}/{sign:?} rendered without the placeholder:\n{rendered}"
+            );
+            assert!(
+                parse_term(rendered.as_bytes()).is_err()
+                    && parse_term(format!("{rendered}.").as_bytes()).is_err(),
+                "narrow bignum placeholder must not round-trip; got:\n{rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn render_wide_bignum_round_trips() {
+    // The complement of the test above: a magnitude past `i32` with a
+    // canonical digit vector renders as a plain decimal and must survive
+    // the round trip as a `BigInt`.
+    let big = BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x80],
+    };
+    let instr = Instruction::Apply {
+        module: sym("m"),
+        function: sym("f"),
+        args: vec![Term::BigInt(big)],
+    };
+    let rendered = print_instruction(&instr);
+    assert!(
+        rendered.contains("2147483648"),
+        "wide bignum should render as a decimal; got:\n{rendered}"
+    );
+    parse_term(format!("{rendered}.").as_bytes())
+        .unwrap_or_else(|e| panic!("wide bignum rendering does not re-parse: {e}\n{rendered}"));
+}
+
+#[test]
+fn render_improper_list_with_no_elements_emits_valid_syntax() {
+    // ETF allows `LIST_EXT` with zero elements and a non-nil tail. The
+    // naive rendering `[ | foo]` does not lex. Since an empty list
+    // prepended to X is X, printing the tail alone is exact.
+    let instr = Instruction::Apply {
+        module: sym("m"),
+        function: sym("f"),
+        args: vec![Term::List {
+            elements: vec![],
+            tail: Box::new(Term::Atom(sym("foo"))),
+        }],
+    };
+    let rendered = print_instruction(&instr);
+    assert!(
+        !rendered.contains("[ |"),
+        "empty improper list rendered as invalid syntax:\n{rendered}"
+    );
+    let reparsed = parse_term(format!("{rendered}.").as_bytes())
+        .unwrap_or_else(|e| panic!("improper-list rendering does not re-parse: {e}\n{rendered}"));
+    let rendered_atoms = format!("{reparsed:?}");
+    assert!(
+        rendered_atoms.contains("foo"),
+        "tail atom lost across the round trip: {reparsed:?}"
+    );
+}

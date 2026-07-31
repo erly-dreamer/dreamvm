@@ -501,6 +501,39 @@ fn float_round_trips_with_decimal_point() {
 }
 
 #[test]
+fn improper_list_with_no_elements_renders_valid_syntax() {
+    // ETF allows `LIST_EXT` with zero elements and a non-nil tail. The
+    // naive rendering `[ | foo]` does not lex, so a printed `.app` with
+    // such a value in `env` would not re-parse at all. An empty list
+    // prepended to X is X, so printing the tail alone is exact.
+    let env_list = Term::List {
+        elements: vec![tuple(vec![
+            atom("weird"),
+            Term::List {
+                elements: vec![],
+                tail: Box::new(atom("foo")),
+            },
+        ])],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("env", env_list)]);
+    let app = from_term(&term).expect("env with an improper list parses");
+
+    let rendered = render(&app);
+    assert!(
+        !rendered.contains("[ |"),
+        "empty improper list rendered as invalid syntax: {rendered}"
+    );
+
+    let reparsed = from_source_bytes(rendered.as_bytes()).expect("re-parse must succeed");
+    assert_eq!(
+        reparsed.env,
+        vec![(Atom::from_utf8(b"weird").unwrap(), atom("foo"))],
+        "tail term lost across the round trip"
+    );
+}
+
+#[test]
 fn happy_env_proplist() {
     let kv_entry = tuple(vec![atom("log_level"), atom("info")]);
     let env_list = Term::List {

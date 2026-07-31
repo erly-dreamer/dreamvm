@@ -630,6 +630,38 @@ fn print_wild_attribute() {
     assert_eq!(print_form(&form), "-vsn('1_0_0').\n");
 }
 
+/// ETF allows `LIST_EXT` with zero elements and a non-nil tail. The naive
+/// rendering `[ | foo]` does not lex, so a printed module carrying such a
+/// term in an attribute would not recompile. An empty list prepended to X
+/// is X, so printing the tail alone is exact.
+#[test]
+fn print_wild_attribute_improper_list_with_no_elements() {
+    let form = Form::WildAttribute {
+        name: a("meta"),
+        value: Term::List {
+            elements: vec![],
+            tail: Box::new(Term::Atom(a("foo"))),
+        },
+        anno: anno(),
+    };
+    assert_eq!(print_form(&form), "-meta(foo).\n");
+}
+
+/// The degenerate `List` with no elements and a nil tail is still the
+/// empty list, not the tail printed bare.
+#[test]
+fn print_wild_attribute_empty_list_with_nil_tail() {
+    let form = Form::WildAttribute {
+        name: a("meta"),
+        value: Term::List {
+            elements: vec![],
+            tail: Box::new(Term::Nil),
+        },
+        anno: anno(),
+    };
+    assert_eq!(print_form(&form), "-meta([]).\n");
+}
+
 // ---------------------------------------------------------------------------
 // Form: Eof
 // ---------------------------------------------------------------------------
