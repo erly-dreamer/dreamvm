@@ -109,8 +109,14 @@ impl SysConfig {
     /// has no clause for string elements and would crash with
     /// `function_clause`. The resolved config composes with
     /// `merged_env` for the full positional last-wins environment.
+    ///
+    /// Takes `self` by value: every `App` entry survives resolution
+    /// unchanged, and an entry carries arbitrary user `Term` values,
+    /// so borrowing would deep-copy each one into the result for
+    /// nothing. A caller that needs the unresolved config afterwards
+    /// clones it explicitly.
     pub fn resolved_with<F, E>(
-        &self,
+        self,
         resolver: F,
     ) -> Result<SysConfig, ResolveError<E>>
     where

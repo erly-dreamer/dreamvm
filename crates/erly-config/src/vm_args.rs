@@ -73,8 +73,11 @@ pub fn parse_vm_args(bytes: &[u8]) -> Result<VmArgs, VmArgsError> {
     let mut flags = Vec::new();
     for (idx, line) in split_logical_lines(text).into_iter().enumerate() {
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        let tokens = tokenize_line(line);
-        let Some((name, args)) = tokens.split_first() else {
+        // `tokenize_line` already allocated one `String` per token;
+        // consume them into the flag rather than cloning each one and
+        // dropping the originals at the end of the iteration.
+        let mut tokens = tokenize_line(line).into_iter();
+        let Some(name) = tokens.next() else {
             // Blank or comment-only line: elided, but it still
             // occupies a source line number.
             continue;
@@ -82,13 +85,13 @@ pub fn parse_vm_args(bytes: &[u8]) -> Result<VmArgs, VmArgsError> {
         if !name.starts_with('-') && !name.starts_with('+') {
             return Err(VmArgsError::MalformedFlag {
                 line: line_no,
-                token: name.clone(),
+                token: name,
             });
         }
         flags.push(VmFlag {
             line: line_no,
-            name: name.clone(),
-            args: args.to_vec(),
+            name,
+            args: tokens.collect(),
         });
     }
 

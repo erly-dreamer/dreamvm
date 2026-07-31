@@ -257,33 +257,41 @@ impl SysConfig {
     /// The returned config's `merged_env()` reproduces the full positional
     /// last-wins environment that OTP's `check_conf_sys/4` computes,
     /// including values contributed by included files.
-    pub fn resolved_with<F, E>(&self, mut resolver: F) -> Result<SysConfig, ResolveError<E>>
+    /// # Ownership
+    ///
+    /// Takes `self` by value. An `App` entry carries arbitrary user
+    /// `Term` values from `sys.config` -- nested tuples, maps, lists,
+    /// binaries -- and every one of them survives resolution unchanged,
+    /// so borrowing would mean deep-copying each entry into the result
+    /// for nothing. A caller that needs the unresolved config
+    /// afterwards clones it explicitly and pays for the copy where the
+    /// need is visible.
+    pub fn resolved_with<F, E>(self, mut resolver: F) -> Result<SysConfig, ResolveError<E>>
     where
         F: FnMut(&str) -> Result<Vec<u8>, E>,
     {
         let mut entries: Vec<SysConfigEntry> = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            match entry {
+        for entry in self.entries {
+            let path = match entry {
                 SysConfigEntry::App { .. } => {
-                    entries.push(entry.clone());
+                    entries.push(entry);
+                    continue;
                 }
-                SysConfigEntry::Include { path } => {
-                    let bytes = resolver(path).map_err(|source| ResolveError::Resolve {
-                        path: path.clone(),
-                        source,
-                    })?;
-                    let included =
-                        parse_sys_config(&bytes).map_err(|source| ResolveError::Parse {
-                            path: path.clone(),
-                            source: Box::new(source),
-                        })?;
-                    for inc_entry in included.entries {
-                        if matches!(inc_entry, SysConfigEntry::Include { .. }) {
-                            return Err(ResolveError::NestedInclude { path: path.clone() });
-                        }
-                        entries.push(inc_entry);
-                    }
+                SysConfigEntry::Include { path } => path,
+            };
+            let bytes = resolver(&path).map_err(|source| ResolveError::Resolve {
+                path: path.clone(),
+                source,
+            })?;
+            let included = parse_sys_config(&bytes).map_err(|source| ResolveError::Parse {
+                path: path.clone(),
+                source: Box::new(source),
+            })?;
+            for inc_entry in included.entries {
+                if matches!(inc_entry, SysConfigEntry::Include { .. }) {
+                    return Err(ResolveError::NestedInclude { path });
                 }
+                entries.push(inc_entry);
             }
         }
         Ok(SysConfig { entries })
@@ -379,9 +387,14 @@ pub fn parse_sys_config(bytes: &[u8]) -> Result<SysConfig, SysConfigError> {
     Ok(SysConfig { entries })
 }
 
-fn parse_entry(term: Term) -> Result<SysConfigEntry, SysConfigError> {
+fn parse_entry(mut term: Term) -> Result<SysConfigEntry, SysConfigError> {
     // 2-tuple shape: `{AppName, EnvList}`.
-    if let Term::Tuple(elems) = &term
+    //
+    // Matched through `&mut` so `parse_env_list` can move each env value
+    // out of the parsed term instead of deep-copying it. Values here are
+    // arbitrary user data from `sys.config` -- nested tuples, maps,
+    // lists, binaries -- so the copy was a real one, once per key.
+    if let Term::Tuple(elems) = &mut term
         && elems.len() == 2
     {
         let name = match &elems[0] {
@@ -392,7 +405,7 @@ fn parse_entry(term: Term) -> Result<SysConfigEntry, SysConfigError> {
                 });
             }
         };
-        let env = parse_env_list(&elems[1])?;
+        let env = parse_env_list(&mut elems[1])?;
         return Ok(SysConfigEntry::App { name, env });
     }
     // String / list shape: include directive.
@@ -404,8 +417,8 @@ fn parse_entry(term: Term) -> Result<SysConfigEntry, SysConfigError> {
     Err(SysConfigError::InvalidEntry { term })
 }
 
-fn parse_env_list(term: &Term) -> Result<Vec<(Atom, Term)>, SysConfigError> {
-    let elements = list_elements(term).ok_or(SysConfigError::EnvNotProplist)?;
+fn parse_env_list(term: &mut Term) -> Result<Vec<(Atom, Term)>, SysConfigError> {
+    let elements = list_elements_mut(term).ok_or(SysConfigError::EnvNotProplist)?;
     let mut env = Vec::with_capacity(elements.len());
     for element in elements {
         let Term::Tuple(pair) = element else {
@@ -422,7 +435,12 @@ fn parse_env_list(term: &Term) -> Result<Vec<(Atom, Term)>, SysConfigError> {
                 });
             }
         };
-        env.push((key, pair[1].clone()));
+        // `Term` implements `Drop`, so the value cannot be moved out of
+        // the tuple by pattern. Swapping in `Nil` moves it out with no
+        // copy; the tuple is discarded with the rest of the parsed term
+        // as soon as this function returns.
+        let value = std::mem::replace(&mut pair[1], Term::Nil);
+        env.push((key, value));
     }
     Ok(env)
 }
@@ -474,6 +492,16 @@ fn merge_app_env(env1: &[(Atom, Term)], env2: &[(Atom, Term)]) -> Vec<(Atom, Ter
 fn list_elements(term: &Term) -> Option<&[Term]> {
     match term {
         Term::Nil => Some(&[]),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => Some(elements),
+        _ => None,
+    }
+}
+
+/// [`list_elements`] through a mutable borrow, so a caller can move
+/// values out of the elements instead of cloning them.
+fn list_elements_mut(term: &mut Term) -> Option<&mut [Term]> {
+    match term {
+        Term::Nil => Some(&mut []),
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => Some(elements),
         _ => None,
     }
@@ -1009,12 +1037,16 @@ mod tests {
     fn resolved_with_no_includes_is_identity_and_resolver_not_called() {
         // A config with only App entries; resolver must not be invoked.
         let root = parse("[{kernel, [{k, 1}]}, {sasl, []}].").expect("parses root");
+        // `resolved_with` consumes the config, so keep a copy to compare
+        // against -- that is the caller-visible cost of the explicit
+        // clone the by-value signature asks for.
+        let before = root.entries.clone();
         let resolved = root
             .resolved_with(|_path| -> Result<Vec<u8>, std::convert::Infallible> {
                 panic!("resolver must not be called when there are no includes")
             })
             .expect("resolves");
         assert_eq!(resolved.entries.len(), 2);
-        assert_eq!(resolved.entries, root.entries);
+        assert_eq!(resolved.entries, before);
     }
 }
