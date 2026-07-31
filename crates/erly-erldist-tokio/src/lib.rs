@@ -148,7 +148,7 @@ pub use tokio::net::TcpStream;
 // Per-module public surface.
 pub use connection::DistConnection;
 pub use error::DistTokioError;
-pub use events::{DistConnectionEvent, DistConnectionStats};
+pub use events::{DistConnectionEvent, DistConnectionStats, TimeoutStage};
 pub use handshake::{accept_with_stream, connect, connect_at, connect_with_stream};
 pub use listener::{
     AcceptedDistHandshake, DistListener, DistListenerNoEpmd, bind, bind_without_epmd,

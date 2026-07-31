@@ -19,6 +19,7 @@ use erly_erldist_blocking::{
     SharedIfaceProvider, check_ip_for_peer_with_provider, system_iface_provider,
 };
 
+use crate::TimeoutStage;
 use crate::config::{
     ClientCertVerifier, DynamicNameAssigner, TlsServerConfig, TlsServerMode, build_server_config,
 };
@@ -249,11 +250,8 @@ impl TlsDistListener {
 
         let tls_stream = time::timeout(self.options.handshake_timeout, acceptor.accept(tcp))
             .await
-            .map_err(|_| {
-                TlsDistTokioError::TlsHandshakeIo(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "TLS handshake timed out",
-                ))
+            .map_err(|_| TlsDistTokioError::Timeout {
+                stage: TimeoutStage::AcceptHandshakeRead,
             })?
             .map_err(|e| {
                 if let Some(tls_err) = crate::verifier::try_extract_verify_error(&e) {
@@ -371,11 +369,8 @@ impl TlsDistListenerNoEpmd {
 
         let tls_stream = time::timeout(self.options.handshake_timeout, acceptor.accept(tcp))
             .await
-            .map_err(|_| {
-                TlsDistTokioError::TlsHandshakeIo(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "TLS handshake timed out",
-                ))
+            .map_err(|_| TlsDistTokioError::Timeout {
+                stage: TimeoutStage::AcceptHandshakeRead,
             })?
             .map_err(|e| {
                 if let Some(tls_err) = crate::verifier::try_extract_verify_error(&e) {

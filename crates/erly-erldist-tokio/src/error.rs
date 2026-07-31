@@ -5,6 +5,7 @@ use thiserror::Error;
 use erly_erldist::{AuthStage, CloseReason, DFlags, DistError};
 use erly_symbols::NodeName;
 
+use crate::events::TimeoutStage;
 use crate::options::AcceptDecision;
 use crate::options::DynamicNameAdmissionError;
 use crate::options::WaitPendingError;
@@ -83,6 +84,20 @@ pub enum DistTokioError {
     /// A socket read failed.
     #[error("socket read failed: {0}")]
     Read(#[source] std::io::Error),
+
+    /// A configured deadline elapsed at the given stage.
+    ///
+    /// Distinct from [`Self::Connect`] / [`Self::Read`] / [`Self::Write`],
+    /// which carry a real `io::Error` from the transport. A deadline that
+    /// elapses (via `tokio::time::timeout`) has no underlying I/O error; this
+    /// variant surfaces it as a typed value so callers can distinguish a
+    /// timeout from a broken pipe or connection reset. Mirrors
+    /// `erly_erldist_blocking::DistBlockingError::Timeout`.
+    #[error("distribution {stage} timed out")]
+    Timeout {
+        /// Which stage timed out.
+        stage: TimeoutStage,
+    },
 
     /// The connection was closed during the handshake.
     #[error("connection closed during handshake: {reason}")]

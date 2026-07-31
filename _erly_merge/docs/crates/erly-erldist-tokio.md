@@ -203,6 +203,13 @@ pub struct AcceptOptions {
 
 pub enum AcceptDecision { Accept, AllowSimultaneous, Refuse, NotAllowed, UpPending }
 
+pub enum TimeoutStage {
+    Connect, Write, Read,
+    HandshakeWrite, HandshakeRead,
+    AcceptHandshakeWrite, AcceptHandshakeRead,
+    HealthCheck,
+}
+
 pub async fn bind(
     local: &HandshakeIdentity,
     cookie: &str,
@@ -260,6 +267,7 @@ pub enum DistTokioError {
     Accept(io::Error),
     Write(io::Error),
     Read(io::Error),
+    Timeout { stage: TimeoutStage },
     ClosedDuringHandshake { reason: CloseReason },
     AuthFailed { stage: AuthStage },
     PeerVersionTooOld { peer_supports: Option<u16> },
@@ -286,6 +294,13 @@ pub enum DistTokioError {
     BadAliveReply { got: Vec<u8> },
 }
 ```
+
+`TimeoutStage` mirrors `erly_erldist_blocking::TimeoutStage`
+variant-for-variant: `Connect`, `Write`, `Read`, `HandshakeWrite`,
+`HandshakeRead`, `AcceptHandshakeWrite`, `AcceptHandshakeRead`,
+`HealthCheck`. The two enums live in separate crates
+(`erly-erldist-tokio` has no runtime dep on the blocking sibling),
+so the type is defined locally rather than re-exported.
 
 ### What's in v0.1
 

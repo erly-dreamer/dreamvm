@@ -147,7 +147,7 @@ pub use erly_erldist_blocking::{IfaceProvider, SharedIfaceProvider, system_iface
 // Re-export erly-erldist-tokio lifecycle types so callers do not need it as a
 // direct dependency; `TlsDistConnection::lifecycle_events` and `::stats` return
 // these types.
-pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
+pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats, TimeoutStage};
 // Re-export the default base stream + io traits so callers can name the
 // `TlsDistConnection<S>` bounds without adding tokio as a direct dep.
 pub use tokio::io::{AsyncRead, AsyncWrite};

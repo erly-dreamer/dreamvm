@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 
-use erly_epmd_tokio::{EpmdClient, PortResponse};
+use erly_epmd_tokio::{EpmdClient, EpmdTokioError, PortResponse, TimeoutStage as EpmdTimeoutStage};
 use erly_erldist::{
     CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
     PeerInfo,
@@ -30,6 +30,7 @@ use erly_symbols::NodeName;
 
 use crate::connection::DistConnection;
 use crate::error::DistTokioError;
+use crate::events::TimeoutStage;
 use crate::options::{AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions};
 use crate::transport::AsyncDistState;
 
@@ -92,9 +93,10 @@ pub async fn connect(
     let epmd = EpmdClient::new(options.epmd_address);
     let port_response = time::timeout(options.connect_timeout, epmd.port_please(peer.name()))
         .await
-        .map_err(|_| DistTokioError::Connect {
-            addr: options.epmd_address,
-            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "EPMD lookup timed out"),
+        .map_err(|_| {
+            DistTokioError::EpmdLookup(EpmdTokioError::Timeout {
+                stage: EpmdTimeoutStage::Read,
+            })
         })?
         .map_err(DistTokioError::EpmdLookup)?;
 
@@ -149,9 +151,8 @@ pub async fn connect(
 
     let stream = time::timeout(options.connect_timeout, TcpStream::connect(peer_addr))
         .await
-        .map_err(|_| DistTokioError::Connect {
-            addr: peer_addr,
-            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"),
+        .map_err(|_| DistTokioError::Timeout {
+            stage: TimeoutStage::Connect,
         })?
         .map_err(|e| DistTokioError::Connect {
             addr: peer_addr,
@@ -231,9 +232,8 @@ pub async fn connect_at(
 
     let stream = time::timeout(options.connect_timeout, TcpStream::connect(addr))
         .await
-        .map_err(|_| DistTokioError::Connect {
-            addr,
-            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"),
+        .map_err(|_| DistTokioError::Timeout {
+            stage: TimeoutStage::Connect,
         })?
         .map_err(|e| DistTokioError::Connect { addr, source: e })?;
 
@@ -269,11 +269,8 @@ where
     // Write the initial send_name frame.
     time::timeout(hs_timeout, stream.write_all(&initial_bytes))
         .await
-        .map_err(|_| {
-            DistTokioError::Write(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "handshake write timed out",
-            ))
+        .map_err(|_| DistTokioError::Timeout {
+            stage: TimeoutStage::HandshakeWrite,
         })?
         .map_err(DistTokioError::Write)?;
 
@@ -289,11 +286,8 @@ where
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
             .await
-            .map_err(|_| {
-                DistTokioError::Read(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "handshake read timed out",
-                ))
+            .map_err(|_| DistTokioError::Timeout {
+                stage: TimeoutStage::HandshakeRead,
             })?
             .map_err(DistTokioError::Read)?;
 
@@ -309,11 +303,8 @@ where
                 HandshakeEvent::WriteBytes(bytes) => {
                     time::timeout(hs_timeout, stream.write_all(&bytes))
                         .await
-                        .map_err(|_| {
-                            DistTokioError::Write(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "handshake write timed out",
-                            ))
+                        .map_err(|_| DistTokioError::Timeout {
+                            stage: TimeoutStage::HandshakeWrite,
                         })?
                         .map_err(DistTokioError::Write)?;
                 }
@@ -341,11 +332,8 @@ where
                             HandshakeEvent::WriteBytes(bytes) => {
                                 time::timeout(hs_timeout, stream.write_all(&bytes))
                                     .await
-                                    .map_err(|_| {
-                                        DistTokioError::Write(std::io::Error::new(
-                                            std::io::ErrorKind::TimedOut,
-                                            "handshake write timed out",
-                                        ))
+                                    .map_err(|_| DistTokioError::Timeout {
+                                        stage: TimeoutStage::HandshakeWrite,
                                     })?
                                     .map_err(DistTokioError::Write)?;
                             }
@@ -439,11 +427,8 @@ where
     let mut len_buf = [0u8; 2];
     time::timeout(hs_timeout, stream.read_exact(&mut len_buf))
         .await
-        .map_err(|_| {
-            DistTokioError::Read(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "acceptor handshake read timed out",
-            ))
+        .map_err(|_| DistTokioError::Timeout {
+            stage: TimeoutStage::AcceptHandshakeRead,
         })?
         .map_err(DistTokioError::Read)?;
 
@@ -451,11 +436,8 @@ where
     let mut frame_body = vec![0u8; frame_len];
     time::timeout(hs_timeout, stream.read_exact(&mut frame_body))
         .await
-        .map_err(|_| {
-            DistTokioError::Read(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "acceptor handshake read timed out",
-            ))
+        .map_err(|_| DistTokioError::Timeout {
+            stage: TimeoutStage::AcceptHandshakeRead,
         })?
         .map_err(DistTokioError::Read)?;
 
@@ -588,11 +570,8 @@ where
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
             .await
-            .map_err(|_| {
-                DistTokioError::Read(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "acceptor handshake read timed out",
-                ))
+            .map_err(|_| DistTokioError::Timeout {
+                stage: TimeoutStage::AcceptHandshakeRead,
             })?
             .map_err(DistTokioError::Read)?;
 
@@ -645,11 +624,8 @@ where
             HandshakeEvent::WriteBytes(bytes) => {
                 time::timeout(hs_timeout, stream.write_all(&bytes))
                     .await
-                    .map_err(|_| {
-                        DistTokioError::Write(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "acceptor handshake write timed out",
-                        ))
+                    .map_err(|_| DistTokioError::Timeout {
+                        stage: TimeoutStage::AcceptHandshakeWrite,
                     })?
                     .map_err(DistTokioError::Write)?;
             }

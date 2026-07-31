@@ -34,7 +34,7 @@ pub use erly_erldist::{
     Connection, DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole,
     LocalAsyncAdapter, MonitorTarget, PeerInfo,
 };
-pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
+pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats, TimeoutStage};
 pub use erly_erldist_blocking::{IfaceProvider, SharedIfaceProvider, system_iface_provider};
 
 pub struct TlsDistConnection<S = TcpStream>
@@ -250,6 +250,7 @@ pub enum TlsDistTokioError {
     Accept(#[source] io::Error),
     Write(#[source] io::Error),
     Read(#[source] io::Error),
+    Timeout { stage: TimeoutStage },
     TlsHandshakeIo(#[source] io::Error),
     InvalidSni { hostname: String },
     TlsCertVerification(#[source] VerifyError),
@@ -282,6 +283,11 @@ pub enum TlsDistTokioError {
     InternalInvariant { detail: &'static str },
 }
 ```
+
+`TimeoutStage` is re-exported from `erly_erldist_tokio` (the
+plaintext sibling defines it; see its scope doc for the variant
+list). The TLS adapter uses the same vocabulary so callers swapping
+transports pattern-match on identical stage names.
 
 ### What's in v0.1
 

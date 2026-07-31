@@ -7,6 +7,7 @@ use thiserror::Error;
 use erly_erldist::{AuthStage, CloseReason, DFlags, DistError};
 use erly_symbols::NodeName;
 
+use crate::TimeoutStage;
 use crate::config::{DynamicNameAdmissionError, VerifyError};
 
 // Re-export AuthStage and CloseReason so callers can pattern-match variants
@@ -85,6 +86,20 @@ pub enum TlsDistTokioError {
     /// A socket read failed.
     #[error("socket read failed: {0}")]
     Read(#[source] std::io::Error),
+
+    /// A configured deadline elapsed at the given stage.
+    ///
+    /// Distinct from [`Self::Connect`] / [`Self::Read`] / [`Self::Write`],
+    /// which carry a real `io::Error` from the transport. A deadline that
+    /// elapses (via `tokio::time::timeout`) has no underlying I/O error; this
+    /// variant surfaces it as a typed value so callers can distinguish a
+    /// timeout from a broken pipe or connection reset. Mirrors
+    /// `erly_erldist_tls_blocking::TlsDistBlockingError::Timeout`.
+    #[error("distribution {stage} timed out")]
+    Timeout {
+        /// Which stage timed out.
+        stage: TimeoutStage,
+    },
 
     /// A socket I/O error or TLS protocol error surfaced during the TLS handshake.
     #[error("TLS handshake I/O failed: {0}")]

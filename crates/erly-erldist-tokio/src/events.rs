@@ -1,5 +1,6 @@
 //! Lifecycle events and statistics for a tokio `DistConnection`.
 
+use std::fmt;
 use std::time::Instant;
 
 use erly_erldist::{AtomCacheStats, DFlags, NodeDownReason};
@@ -71,4 +72,47 @@ pub struct DistConnectionStats {
     pub negotiated_flags: DFlags,
     /// Atom cache statistics, if the connection uses atom caching.
     pub atom_cache: Option<AtomCacheStats>,
+}
+
+/// Stage at which a configured deadline elapsed on the distribution
+/// connection or handshake.
+///
+/// Mirrors `erly_erldist_blocking::TimeoutStage` so the blocking and tokio
+/// adapters report the same vocabulary. The two enums live in separate
+/// crates: `erly-erldist-tokio` has no runtime dep on `erly-erldist-blocking`
+/// (it is a sibling, not a wrapper), so the type is defined here and
+/// re-exported by the TLS tokio sibling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutStage {
+    /// Timeout during TCP connect.
+    Connect,
+    /// Timeout during a post-handshake socket write.
+    Write,
+    /// Timeout during a post-handshake socket read.
+    Read,
+    /// Timeout during an initiator-side handshake write.
+    HandshakeWrite,
+    /// Timeout during an initiator-side handshake read.
+    HandshakeRead,
+    /// Timeout during an acceptor-side handshake write.
+    AcceptHandshakeWrite,
+    /// Timeout during an acceptor-side handshake read.
+    AcceptHandshakeRead,
+    /// Timeout during a health-check RPC round trip.
+    HealthCheck,
+}
+
+impl fmt::Display for TimeoutStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect => write!(f, "connect"),
+            Self::Write => write!(f, "write"),
+            Self::Read => write!(f, "read"),
+            Self::HandshakeWrite => write!(f, "handshake_write"),
+            Self::HandshakeRead => write!(f, "handshake_read"),
+            Self::AcceptHandshakeWrite => write!(f, "accept_handshake_write"),
+            Self::AcceptHandshakeRead => write!(f, "accept_handshake_read"),
+            Self::HealthCheck => write!(f, "health_check"),
+        }
+    }
 }
