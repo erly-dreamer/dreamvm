@@ -169,6 +169,7 @@ pub enum ParseErrorKind {
     BadInteger { detail: String },
     BadFloat { detail: String },
     BadBinarySegment { detail: String },
+    BinarySegmentTooLarge { bits: usize, limit: usize },  // per-segment output bound
     BadMapKeyDuplicate { detail: String },  // strict for v0.1; see Deferred
     NestingTooDeep { limit: usize },         // recursive-descent stack bound
     AtomTooLong { detail: String },         // OTP's 255-character cap (per erts/emulator/beam/atom.h::MAX_ATOM_CHARACTERS; erlang:atom_length/1 returns the character length, not byte length)
@@ -190,6 +191,33 @@ boundary: records (`#name{}`), variables (`_X`, `Var`),
 expressions (`1 + 2`), function calls. These are
 syntactically valid Erlang but not term-source; a parser that
 silently accepts them would mask caller bugs.
+
+`BinarySegmentTooLarge` fires when one binary segment's effective
+bit length (`Size * Unit`) exceeds **one megabit** -- 128 KiB of
+output. `<<Value:Size/unit:Unit>>` names its own output size in
+source, so without a bound a short literal buys an arbitrarily large
+binary: `<<1:100000000>>` is eighteen bytes of source and 12.5 MB of
+output, and `<<1:99999999999999999>>` is twenty-three bytes and
+aborts the process on the allocation.
+
+The cap is a hard cap as a correctness bound, in the
+`docs/stewardship/resilience.md` sense -- not a security limit and
+not a performance target. It is deliberately stricter than OTP,
+which grows the binary until the VM runs out of heap; `erly-etf`'s
+32 MiB compressed-payload cap is the sibling divergence, made for
+the same reason. This crate's consumers (`erly-config`,
+`erly-appup`, `erly-app-resource`, `erly-project-lock`,
+`erly-relup`, `erly-release`) parse files that arrive alongside
+third-party code, so the parser sits on a supply-chain trust
+boundary. One megabit is far beyond any binary literal in a `.app`,
+`.appup`, `.rel`, `sys.config`, or `rebar.lock`; a payload that size
+is written as a string literal, whose output is bounded by the
+source length rather than by a number the source chose. Reaching it
+means something upstream has gone wrong.
+
+The bound is per segment, so a literal with many segments can still
+produce output proportional to its own source length -- which is the
+property the cap restores. Unbounded, the ratio was not finite.
 
 `BadMapKeyDuplicate` fires when a `#{...}` literal contains
 the same key twice. Per `erl_parse:parse_term/1`'s behaviour,
@@ -401,7 +429,13 @@ segments, are fully supported.
 Inputs are user-supplied source bytes. Format-crate trust
 model applies: caps fail clean on malformed input but are not
 tuned to defeat attackers. Same-access caveat applies: a user
-parsing their own `.appup` files. Source positions in errors
+parsing their own `.appup` files -- though the consuming crates
+also read `sys.config` and `rebar.lock`, which arrive alongside
+third-party code, so the parser's bounds carry more weight than
+the same-access framing alone suggests. Two bounds are load-
+bearing: term nesting at 128 levels (`NestingTooDeep`, the
+recursive-descent stack bound) and binary-segment output at one
+megabit (`BinarySegmentTooLarge`). Source positions in errors
 trust the byte stream is consistent with the line / col
 counter (no terminal escape sequences, no exotic UTF-8 BOMs
 that would shift offsets); both are validated at the parser

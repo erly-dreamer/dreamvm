@@ -583,3 +583,55 @@ fn binary_conflicting_specifiers_rejected() {
         );
     }
 }
+
+#[test]
+fn binary_segment_bit_size_is_capped() {
+    // `<<1:99999999999999999>>.` is twenty-three bytes of source that used
+    // to reach `emit_int_bits` and abort the process on the allocation:
+    // `Size * Unit` was only checked for arithmetic overflow, never for
+    // magnitude. The source names the output size, so without a bound the
+    // amplification is unlimited.
+    let err = parse_term(b"<<1:99999999999999999>>.").unwrap_err();
+    assert_eq!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: 99_999_999_999_999_999,
+            limit: 1 << 20,
+        }
+    );
+
+    // The same for a size that stays small but multiplies past the cap
+    // through `unit:`, and for the float path, which resolves its effective
+    // size the same way.
+    let err = parse_term(b"<<1:1000000/unit:8>>.").unwrap_err();
+    assert_eq!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: 8_000_000,
+            limit: 1 << 20,
+        }
+    );
+    let err = parse_term(b"<<1:100000000/float>>.").unwrap_err();
+    assert!(matches!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge { .. }
+    ));
+}
+
+#[test]
+fn binary_segment_at_the_cap_is_accepted() {
+    // The cap admits exactly one megabit -- 128 KiB of output -- and the
+    // next bit is rejected. Both sides are exercised so a future change to
+    // the constant cannot silently move only one of them.
+    let at_cap = parse_term(format!("<<1:{}>>.", 1u32 << 20).as_bytes()).expect("cap accepted");
+    assert!(matches!(at_cap, Term::Binary(ref b) if b.len() == 128 * 1024));
+
+    let err = parse_term(format!("<<1:{}>>.", (1u32 << 20) + 1).as_bytes()).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: (1 << 20) + 1,
+            limit: 1 << 20,
+        }
+    );
+}

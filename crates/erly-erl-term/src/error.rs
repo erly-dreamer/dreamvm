@@ -93,6 +93,19 @@ pub enum ParseErrorKind {
     #[error("bad binary segment: {detail}")]
     BadBinarySegment { detail: String },
 
+    /// A binary segment whose effective bit length exceeds the parser's
+    /// per-segment output bound.
+    ///
+    /// `<<Value:Size/unit:Unit>>` names its own output size in source, so a
+    /// short literal can request an arbitrarily large binary
+    /// (`<<1:100000000>>` is eighteen source bytes and 12.5 MB of output).
+    /// The bound is a correctness cap per
+    /// `docs/stewardship/resilience.md`: hitting it means something
+    /// upstream has gone wrong. `bits` is what the segment asked for,
+    /// `limit` is what the parser will build.
+    #[error("binary segment of {bits} bits exceeds the supported limit of {limit}")]
+    BinarySegmentTooLarge { bits: usize, limit: usize },
+
     /// A map literal with duplicate keys.
     #[error("duplicate map key: {detail}")]
     BadMapKeyDuplicate { detail: String },

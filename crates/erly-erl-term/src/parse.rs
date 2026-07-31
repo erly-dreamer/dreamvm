@@ -23,6 +23,31 @@ use crate::tokenize::{Token, TokenKind, tokenize};
 
 const MAX_NESTING_DEPTH: usize = 128;
 
+/// Maximum effective bit length of a single sized binary segment.
+///
+/// `<<Value:Size/unit:Unit>>` states its own output size in source, so a
+/// short literal can name an arbitrarily large binary. `<<1:100000000>>`
+/// is eighteen bytes of source and 12.5 MB of output; `<<1:99999999999999999>>`
+/// is twenty-three bytes and aborts the process on the allocation. The
+/// `Size * Unit` `checked_mul` catches arithmetic overflow but says nothing
+/// about magnitude, so it was not a bound.
+///
+/// One megabit -- 128 KiB of output -- is a hard cap as a correctness bound
+/// (`docs/stewardship/resilience.md`), not a security limit and not a
+/// performance target. It is far beyond any binary literal that appears in
+/// a `.app`, `.appup`, `.rel`, `sys.config`, or `rebar.lock`; a payload
+/// that size is written as a string literal, whose output is bounded by the
+/// source length rather than by a number the source chose. Reaching it
+/// means something upstream has gone wrong.
+///
+/// Deliberately stricter than OTP, which grows the binary until the VM runs
+/// out of heap. The same call `erly-etf` makes with its 32 MiB
+/// compressed-payload cap, and for the same reason: this crate's consumers
+/// (`erly-config`, `erly-appup`, `erly-app-resource`, `erly-project-lock`,
+/// `erly-relup`, `erly-release`) parse files that arrive alongside
+/// third-party code.
+const MAX_SEGMENT_BITS: usize = 1 << 20;
+
 /// Parse zero or more period-terminated Erlang terms from `bytes`.
 ///
 /// Returns a `Vec<Term>` in source order, or a typed `ParseError` on the
@@ -1425,6 +1450,30 @@ fn emit_segment(
     }
 }
 
+/// Resolve `Size * Unit` into the segment's effective bit length, bounded by
+/// [`MAX_SEGMENT_BITS`].
+///
+/// The multiplication is checked for arithmetic overflow, but overflow is not
+/// the interesting failure: `<<1:99999999999999999>>` multiplies cleanly and
+/// then asks for 12.5 petabytes. The magnitude bound is what stops the
+/// allocation, so it runs before any caller materialises bits.
+fn effective_bits(sz: usize, unit: usize, line: u32, col: u32) -> Result<usize, ParseError> {
+    let effective = sz
+        .checked_mul(unit)
+        .ok_or_else(|| bad_seg(line, col, "segment bit-size overflow".to_string()))?;
+    if effective > MAX_SEGMENT_BITS {
+        return Err(ParseError {
+            line,
+            col,
+            kind: ParseErrorKind::BinarySegmentTooLarge {
+                bits: effective,
+                limit: MAX_SEGMENT_BITS,
+            },
+        });
+    }
+    Ok(effective)
+}
+
 /// Emit an integer-valued segment (`<<300:16/little>>`, `<<5:3>>`,
 /// `<<$A/utf16>>`, `<<1/float>>`, ...).
 #[allow(clippy::too_many_arguments)]
@@ -1452,9 +1501,7 @@ fn emit_int_segment(
             }
             let sz = size.unwrap_or(8); // OTP default integer size: 8 bits.
             let unit = unit.unwrap_or(1); // OTP default integer unit: 1.
-            let effective = sz
-                .checked_mul(unit)
-                .ok_or_else(|| bad_seg(line, col, "segment bit-size overflow".to_string()))?;
+            let effective = effective_bits(sz, unit, line, col)?;
             emit_int_bits(buf, value, effective, resolve_little(endian), line, col)
         }
         SegType::Float => {
@@ -1467,9 +1514,7 @@ fn emit_int_segment(
             }
             let sz = size.unwrap_or(64); // OTP default float size: 64 bits.
             let unit = unit.unwrap_or(1);
-            let effective = sz
-                .checked_mul(unit)
-                .ok_or_else(|| bad_seg(line, col, "segment bit-size overflow".to_string()))?;
+            let effective = effective_bits(sz, unit, line, col)?;
             emit_float_bits(
                 buf,
                 value as f64,
