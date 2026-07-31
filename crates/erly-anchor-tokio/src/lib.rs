@@ -115,7 +115,9 @@ pub use erly_anchor::{
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+// `ConnectOptions` is what `connect` takes; `DistTokioError` is what
+// `AnchorTokioClientError::Connect` carries when it fails.
+pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
@@ -134,3 +136,8 @@ pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 // `AsyncAnchorClient::anchor_pid` returns `Option<&Pid>`; re-export the
 // identity type so callers need no direct `erly-symbols` dependency.
 pub use erly_symbols::{Atom, Pid};
+
+// `connect` takes the peer's `NodeName` and `install` the local one;
+// `with_adapter` takes a caller-built `Rpc`.
+pub use erly_rpc::Rpc;
+pub use erly_symbols::NodeName;

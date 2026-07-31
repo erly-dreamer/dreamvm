@@ -109,6 +109,13 @@ pub use erly_etf::Term;
 pub use erly_rpc::SpawnNotNegotiated;
 pub use erly_symbols::{Atom, Pid};
 
+// Every `Anchor` entry point is driven by a caller-owned `Rpc`, keyed on
+// the local `NodeName`, and reports an incomplete round-trip as
+// `AnchorError::Rpc(Status)`. All three are spelled by anyone using the
+// handle at all.
+pub use erly_rpc::{Rpc, Status};
+pub use erly_symbols::NodeName;
+
 /// Internal codec helpers re-exported for `erly-anchor-tokio`.
 ///
 /// Not part of the public API contract; prefixed with `_` per workspace

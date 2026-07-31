@@ -44,12 +44,6 @@
 # surface is still public surface, and measuring the default set made
 # coverage an accident of cargo's workspace feature unification.
 
-erly-anchor	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-anchor	erly_rpc::Status	todo:pre-dates-the-gate
-erly-anchor	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-anchor-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-anchor-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-anchor-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-app-resource	erly_etf::Term	todo:pre-dates-the-gate
 erly-app-resource	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-app-runtime	erly_etf::Term	todo:pre-dates-the-gate
