@@ -124,6 +124,10 @@ pub use battery::{
     stale_incarnation_classifies_not_local, terminate_local_marks_pid_dead,
     timer_ops_report_support_consistently, trap_exit_delivers_signal, unlink_stops_propagation,
 };
+/// The monitor-target identity type, re-exported so a caller matching on
+/// [`StubSubstrate::monitor_target`]'s answer can name it without adding
+/// `erly-symbols` as a direct dependency.
+pub use erly_symbols::MonitorTarget;
 pub use host::{EchoHost, EchoObservation};
 pub use observe::{DownTarget, Observed};
 pub use stub::{StubError, StubOpLog, StubSubstrate, StubSubstrateOp};

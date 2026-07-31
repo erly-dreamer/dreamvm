@@ -291,7 +291,10 @@ signal-tier table above.
   double and the `EchoHost` worked example.
 - `Observed`, `DownTarget`, `ConformanceSubject`, `StubSubstrate`,
   `StubError`, `StubOpLog`, `StubSubstrateOp`, and `EchoHost` are the
-  public surface, re-exported from the crate root. `DownTarget` is the
+  public surface, re-exported from the crate root, along with
+  `erly_symbols::MonitorTarget` (answered by
+  `StubSubstrate::monitor_target`, so a caller matching on it need not
+  add `erly-symbols` as a direct dependency). `DownTarget` is the
   enum carried by `Observed::Down { target: DownTarget }` to distinguish
   a monitored `Pid` from a monitored `Name`; callers matching
   `Observed::Down` need it to pattern-match on the target.
