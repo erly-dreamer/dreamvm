@@ -49,6 +49,28 @@ impl LocalCaller {
 /// Error returned by `TryFrom<&HandshakeIdentity> for LocalCaller` when the
 /// handshake's creation is zero (a valid wire value but not a valid
 /// distribution-tier caller identity).
+///
+/// # Re-exporting this
+///
+/// Every `-blocking` and `-tokio` client wrapper ends up carrying this
+/// in a variant of its own error enum -- the blocking side through
+/// [`BlockingError::from_zero_creation`], the tokio side by calling
+/// `LocalCaller::try_from` in its constructor -- so every one of them
+/// owes a root re-export:
+///
+/// ```ignore
+/// pub use erly_rpc::{Rpc, ZeroCreation};
+/// ```
+///
+/// [`Rpc`] rides along because the wrappers' `with_adapter` constructor
+/// takes it. Without the re-exports a consumer who matches the variant
+/// has to take `erly-rpc` as a direct dependency purely to spell a type
+/// the wrapper handed them, which `cargo xtask check-reexports` fails
+/// on. The obligation is structural, not per-crate, so it is recorded
+/// here rather than left for each wrapper to rediscover.
+///
+/// [`BlockingError::from_zero_creation`]:
+///     https://docs.rs/erly-rpc-blocking/latest/erly_rpc_blocking/trait.BlockingError.html
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZeroCreation;
 

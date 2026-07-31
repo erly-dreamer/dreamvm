@@ -25,6 +25,26 @@ use erly_rpc::ZeroCreation;
 ///     fn from_zero_creation(e: ZeroCreation) -> Self { Self::ZeroCreation(e) }
 /// }
 /// ```
+///
+/// # Re-exports the implementor owes
+///
+/// Implementing this trait puts two `erly-rpc` types into the wrapper's
+/// own public surface, so the wrapper has to make them nameable from its
+/// root:
+///
+/// ```ignore
+/// pub use erly_rpc::{Rpc, ZeroCreation};
+/// ```
+///
+/// [`ZeroCreation`] arrives through `from_zero_creation` and ends up in
+/// the error enum's own variant; [`Rpc`](erly_rpc::Rpc) arrives through
+/// the `with_adapter` constructor every wrapper offers. Without the
+/// re-exports a consumer who matches the variant, or calls
+/// `with_adapter`, has to take `erly-rpc` as a direct dependency purely
+/// to spell a type this crate handed them -- which
+/// `cargo xtask check-reexports` fails on. The obligation is structural
+/// rather than per-crate, which is why it is written here and not left
+/// to each wrapper to rediscover.
 pub trait BlockingError: Sized {
     /// Connect / dist-handshake failure during [`BlockingClient::connect`].
     ///

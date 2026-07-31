@@ -141,11 +141,26 @@ expensive mistakes.
   was always general; only the `TermDescription` instance of it was
   written down, which is why it kept coming back.
 
-  **The root is the root.** A `pub use` in `error.rs` does not clear
-  a gap, even though the module is public: the consumer writes
-  `erly_supervisor_tokio::TermDescription`, and a path they have to
-  go hunting for through a submodule is the same problem one step in.
-  Put the `pub use` in `lib.rs`. Beyond named types, the check counts
+  **The path your signature prints has to resolve.** A `pub use` in
+  `error.rs` does not clear a gap, even though the module is public:
+  the signature renders a bare `TermDescription`, the consumer meets
+  it on a type re-exported at the root, and a path they have to go
+  hunting for through a submodule is the same problem one step in.
+  Put that `pub use` in `lib.rs`.
+
+  The root is where that lands for almost everything, but it is a
+  consequence, not the rule. A crate organised into public domain
+  modules is judged against the module its own signatures spell:
+  `erly-cluster`'s root returns `Result<system::SystemInfo, _>`, and
+  `erly_cluster::system::SystemInfo` is a path the reader is already
+  looking at, so no root alias is owed -- adding one would give the
+  crate two names for one type. Likewise a function reachable only at
+  `erly_etf::portable_hash::phash2` may render a bare `HashError` that
+  `portable_hash` itself re-exports. When a type is reachable at
+  several paths, every one of them has to work, because the consumer
+  may have arrived by any.
+
+  Beyond named types, the check counts
   `dyn Trait` and `impl Trait` in signatures and the bounds on a
   public *type's* own generic parameters -- `pub struct
   FleetSession<'a, A: erly_erldist::Adapter>` cannot be written down

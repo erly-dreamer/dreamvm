@@ -2,7 +2,8 @@
 # `cargo xtask check-reexports`.
 #
 # Every line is a public-surface mention of a workspace type that the
-# mentioning crate does not make nameable from its own root. Format:
+# mentioning crate does not make nameable at the path its own signature
+# spells. Format:
 #
 #   <crate>  <defining_crate>::<Type>  <reason>
 #
@@ -25,9 +26,10 @@
 #
 # The gate fails on any gap missing from this file AND on any line here
 # that no longer describes a real gap, so the ledger only shrinks. Fix a
-# gap by adding the `pub use` in the crate's `lib.rs` -- root only, a
-# submodule re-export does not clear it -- syncing the scope doc's API
-# block in the same commit, and deleting the line.
+# gap by adding the `pub use` where the signature points -- the crate's
+# `lib.rs` when it renders a bare name, which is almost always; the
+# module it names when it renders `module::Type` -- syncing the scope
+# doc's API block in the same commit, and deleting the line.
 #
 # Regenerating over unmerged work: `--write-baseline` measures the tree
 # you are standing on, so a gap your own branch just introduced is
@@ -75,25 +77,6 @@ erly-boot-script	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-childspec	erly_core_erlang::Module	todo:pre-dates-the-gate
 erly-childspec	erly_etf::Term	todo:pre-dates-the-gate
 erly-childspec	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-cluster	erly_app_runtime::ApplicationEntry	domain-module type, nameable as erly_cluster::app::ApplicationEntry: app.rs re-exports it and the root's own signatures spell app::ApplicationEntry, so no caller needs an erly-app-runtime dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_code::ModuleEntry	domain-module type, nameable as erly_cluster::code::ModuleEntry: code.rs re-exports it and the root's own signatures spell code::ModuleEntry, so no caller needs an erly-code dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_code::ModuleSource	domain-module type, nameable as erly_cluster::code::ModuleSource: code.rs re-exports it and the root's own signatures spell code::ModuleSource, so no caller needs an erly-code dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_code::ModuleStatus	domain-module type, nameable as erly_cluster::code::ModuleStatus: code.rs re-exports it and the root's own signatures spell code::ModuleStatus, so no caller needs an erly-code dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_process_info::Item	domain-module type, nameable as erly_cluster::process::Item: process.rs re-exports it and the root's own signatures spell process::Item, so no caller needs an erly-process-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_process_info::ProcessInfo	domain-module type, nameable as erly_cluster::process::ProcessInfo: process.rs re-exports it and the root's own signatures spell process::ProcessInfo, so no caller needs an erly-process-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::MemorySnapshot	domain-module type, nameable as erly_cluster::system::MemorySnapshot: system.rs re-exports it and the root's own signatures spell system::MemorySnapshot, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::NodeFilter	domain-module type, nameable as erly_cluster::system::NodeFilter: system.rs re-exports it and the root's own signatures spell system::NodeFilter, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::StatisticsKey	domain-module type, nameable as erly_cluster::system::StatisticsKey: system.rs re-exports it and the root's own signatures spell system::StatisticsKey, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::StatisticsValue	domain-module type, nameable as erly_cluster::system::StatisticsValue: system.rs re-exports it and the root's own signatures spell system::StatisticsValue, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::SystemFlag	domain-module type, nameable as erly_cluster::system::SystemFlag: system.rs re-exports it and the root's own signatures spell system::SystemFlag, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::SystemFlagPrevious	domain-module type, nameable as erly_cluster::system::SystemFlagPrevious: system.rs re-exports it and the root's own signatures spell system::SystemFlagPrevious, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::SystemInfo	domain-module type, nameable as erly_cluster::system::SystemInfo: system.rs re-exports it and the root's own signatures spell system::SystemInfo, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::SystemInfoKey	domain-module type, nameable as erly_cluster::system::SystemInfoKey: system.rs re-exports it and the root's own signatures spell system::SystemInfoKey, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster	erly_system_info::SystemInfoValue	domain-module type, nameable as erly_cluster::system::SystemInfoValue: system.rs re-exports it and the root's own signatures spell system::SystemInfoValue, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster-mutate	erly_code::PurgeResult	domain-module type, nameable as erly_cluster_mutate::code::PurgeResult: code.rs re-exports it and the root's own signatures spell code::PurgeResult, so no caller needs an erly-code dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster-mutate	erly_code::SoftPurgeResult	domain-module type, nameable as erly_cluster_mutate::code::SoftPurgeResult: code.rs re-exports it and the root's own signatures spell code::SoftPurgeResult, so no caller needs an erly-code dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster-mutate	erly_supervisor::RestartChildOk	domain-module type, nameable as erly_cluster_mutate::supervisor::RestartChildOk: supervisor.rs re-exports it and the root's own signatures spell supervisor::RestartChildOk, so no caller needs an erly-supervisor dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster-mutate	erly_supervisor::StartChildResult	domain-module type, nameable as erly_cluster_mutate::supervisor::StartChildResult: supervisor.rs re-exports it and the root's own signatures spell supervisor::StartChildResult, so no caller needs an erly-supervisor dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-code-host-blocking	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
 erly-code-host-tokio	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
 erly-companion-beams	erly_symbols::Atom	todo:pre-dates-the-gate
@@ -192,8 +175,6 @@ erly-etf	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-etf	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-etf	erly_symbols::Port	todo:pre-dates-the-gate
 erly-etf	erly_symbols::Ref	todo:pre-dates-the-gate
-erly-etf	erly_term_hash::HashError	todo:pre-dates-the-gate
-erly-etf	erly_term_hash::HashOutcome	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_disk_log::DiskLogError	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_etf::DecodeError	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_etf::Term	todo:pre-dates-the-gate

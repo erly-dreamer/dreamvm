@@ -14,15 +14,31 @@
 //! every one of them says *at the crate root*; it kept recurring
 //! because nothing checked it.
 //!
-//! Root, precisely: an item counts as nameable when the crate's root
-//! module either lists it directly or carries a `use` whose target it
-//! is. A `pub use` sitting in `error.rs` does not clear the gap even
-//! though the module is public -- `erly_supervisor_tokio::error::Foo`
-//! is a path the consumer has to know to look for, and the pitfall
-//! entries have always asked for the root. That is also the only rule
-//! the failure message can honestly instruct: telling an author to add
-//! `pub use` at the root while accepting one anywhere is a gate that
-//! disagrees with its own advice.
+//! Precisely: an item counts as nameable when the module *the signature
+//! spells it through* either lists it directly or carries a `use` whose
+//! target it is. For the overwhelming majority of the workspace that
+//! module is the root, because the signature renders a bare `Term` or
+//! `TermDescription` and the root is the only place a bare name can
+//! come from. A `pub use` sitting in `error.rs` therefore does not
+//! clear such a gap: `erly_supervisor_tokio::error::Foo` is a path the
+//! consumer has to know to go looking for, which is the friction the
+//! pitfall entries describe.
+//!
+//! The one case that is not the root is a crate whose own signatures
+//! spell the module. `erly-cluster` is organised into five domain
+//! modules and its root returns `Result<system::SystemInfo, _>` and
+//! `Vec<code::ModuleEntry>`; `erly_cluster::system::SystemInfo` is the
+//! path the reader is already looking at, so nothing is being guessed
+//! at and no dependency is being forced. Requiring a second flat name
+//! at the root would give that crate two names for one type and
+//! contradict its own rendered API.
+//!
+//! So the rule is one rule -- *the path the signature prints has to
+//! resolve* -- and "at the root" is what it reduces to whenever the
+//! signature prints a bare name. That keeps the failure message honest,
+//! which was the original objection to accepting submodules: the
+//! message names the spelling the author's own code produced, and the
+//! fix it instructs is the one that makes that spelling work.
 //!
 //! Public surface, precisely, means the type appears in one of:
 //!
@@ -246,7 +262,8 @@ fn write_baseline_file(
          # `cargo xtask check-reexports`.\n\
          #\n\
          # Every line is a public-surface mention of a workspace type that the\n\
-         # mentioning crate does not make nameable from its own root. Format:\n\
+         # mentioning crate does not make nameable at the path its own signature\n\
+         # spells. Format:\n\
          #\n\
          #   <crate>  <defining_crate>::<Type>  <reason>\n\
          #\n\
@@ -269,9 +286,10 @@ fn write_baseline_file(
          #\n\
          # The gate fails on any gap missing from this file AND on any line here\n\
          # that no longer describes a real gap, so the ledger only shrinks. Fix a\n\
-         # gap by adding the `pub use` in the crate's `lib.rs` -- root only, a\n\
-         # submodule re-export does not clear it -- syncing the scope doc's API\n\
-         # block in the same commit, and deleting the line.\n\
+         # gap by adding the `pub use` where the signature points -- the crate's\n\
+         # `lib.rs` when it renders a bare name, which is almost always; the\n\
+         # module it names when it renders `module::Type` -- syncing the scope\n\
+         # doc's API block in the same commit, and deleting the line.\n\
          #\n\
          # Regenerating over unmerged work: `--write-baseline` measures the tree\n\
          # you are standing on, so a gap your own branch just introduced is\n\
@@ -342,9 +360,10 @@ fn report(
     if !unlisted.is_empty() {
         problems.push_str(
             "check-reexports: public surface mentions a workspace type the crate does not \
-             re-export from its own root.\n  Add `pub use <crate>::<Type>;` in the crate's \
-             `lib.rs` -- a `pub use` in a submodule does not count, because a consumer \
-             writes the root path -- and sync the scope doc's API block. Or, if the \
+             make nameable at the path its own signature spells.\n  Add \
+             `pub use <crate>::<Type>;` -- at the crate root when the signature renders a \
+             bare name, or in the module the signature names when it renders \
+             `module::Type` -- and sync the scope doc's API block. Or, if the \
              mention is genuinely not something a consumer has to name, add a line to\n  ",
         );
         problems.push_str(&baseline_path.display().to_string());
@@ -571,7 +590,15 @@ fn id_key(v: &Value) -> Option<String> {
     }
 }
 
-/// Collect every item id that appears in *type* position under `node`.
+/// Collect every item id that appears in *type* position under `node`,
+/// paired with the path the signature spells it by.
+///
+/// The spelling matters because the rule is about what a consumer has to
+/// write down, and that is the path rustdoc renders -- `system::SystemInfo`
+/// where the source wrote that, `Term` where the source wrote that. rustdoc
+/// preserves the source spelling in `path`, so the two can be told apart.
+/// An entry with no `path` (older format drift) carries the empty string
+/// and is judged against the root alone.
 ///
 /// Two encodings carry an id, and both have to be walked:
 ///
@@ -600,14 +627,19 @@ fn id_key(v: &Value) -> Option<String> {
 /// position. In a parameter list, a supertrait list or an associated
 /// type's bounds it is a bound the *implementor* has to spell, which is
 /// surface in the same sense.
-fn type_refs(node: &Value, out: &mut BTreeSet<String>) {
+fn type_refs(node: &Value, out: &mut BTreeSet<(String, String)>) {
     match node {
         Value::Object(map) => {
             for (k, v) in map {
                 if (k == "resolved_path" || k == "trait")
                     && let Some(id) = v.get("id").and_then(id_key)
                 {
-                    out.insert(id);
+                    let spelling = v
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    out.insert((id, spelling));
                 }
                 type_refs(v, out);
             }
@@ -619,6 +651,160 @@ fn type_refs(node: &Value, out: &mut BTreeSet<String>) {
         }
         _ => {}
     }
+}
+
+/// The item-id list of `module_id`, or `None` if it is not a module.
+fn module_items<'a>(
+    index: &'a serde_json::Map<String, Value>,
+    module_id: &str,
+) -> Option<&'a Vec<Value>> {
+    index
+        .get(module_id)
+        .and_then(|it| it.get("inner"))
+        .and_then(|i| i.get("module"))
+        .and_then(|m| m.get("items"))
+        .and_then(Value::as_array)
+}
+
+/// The crate's public module tree, in the two forms the check needs.
+struct ModuleTree {
+    /// What is nameable at each public module path, keyed by the path a
+    /// consumer writes after the crate name (`""` for the root). An item
+    /// is nameable in a module when that module lists it directly, or
+    /// carries a `use` whose target it is.
+    nameable: HashMap<String, HashSet<String>>,
+    /// Every public module path each item is reachable at. A type
+    /// defined in a private `error.rs` and `pub use`d at the root is
+    /// reachable at `""`; one in a public `system` module and not
+    /// re-exported is reachable at `"system"`; one that is both is
+    /// reachable at both.
+    reachable_at: HashMap<String, BTreeSet<String>>,
+}
+
+/// Walk the crate's public module tree.
+///
+/// Why the tree and not the root alone: the rule is that a consumer must
+/// never have to *guess* where a type lives, and where they would start
+/// guessing from is the path they reached the *mentioning item* by.
+/// `erly_cluster::system::system_info` is only reachable inside `system`,
+/// and its signature renders a bare `SystemInfoKey` that `system` itself
+/// re-exports -- nothing is guessed at and no dependency is forced. The
+/// root's `Session::system_info` spells `system::SystemInfoKey` in full
+/// for the same reason, and that path resolves too.
+///
+/// This is not "a `pub use` anywhere clears the gap". `SupervisorClientError`
+/// is re-exported at the root, so a consumer meets
+/// `UnexpectedReply { term: TermDescription }` at the root, where a bare
+/// `TermDescription` has to resolve -- a `pub use` in `error.rs` does not
+/// clear it. When an item is reachable at several paths the check is
+/// universal, not existential: every one of them has to work, because
+/// the consumer may have arrived by any.
+fn module_tree(index: &serde_json::Map<String, Value>, root_id: &str) -> ModuleTree {
+    let mut nameable: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut reachable_at: HashMap<String, BTreeSet<String>> = HashMap::new();
+    // (module path, module id). `seen` gates re-entry so a cyclic
+    // `pub use` of a module cannot loop.
+    let mut queue = vec![(String::new(), root_id.to_string())];
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some((path, id)) = queue.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(items) = module_items(index, &id) else {
+            continue;
+        };
+        let entry = nameable.entry(path.clone()).or_default();
+        let mut children: Vec<(String, String)> = Vec::new();
+        for item in items {
+            let Some(item_id) = id_key(item) else {
+                continue;
+            };
+            // A foreign item rustdoc inlined here is nameable as itself;
+            // anything else is nameable through its `use`.
+            let target = index
+                .get(&item_id)
+                .and_then(|it| it.get("inner"))
+                .and_then(|i| i.get("use"))
+                .and_then(|u| u.get("id"))
+                .and_then(id_key);
+            if let Some(target) = &target {
+                entry.insert(target.clone());
+                reachable_at
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(path.clone());
+            }
+            entry.insert(item_id.clone());
+            reachable_at
+                .entry(item_id.clone())
+                .or_default()
+                .insert(path.clone());
+            // Descend into submodules, following a `pub use` of a module
+            // under the name it is re-exported as.
+            let child_id = target.clone().unwrap_or_else(|| item_id.clone());
+            if module_items(index, &child_id).is_some()
+                && let Some(name) = index
+                    .get(&item_id)
+                    .and_then(|it| it.get("name"))
+                    .and_then(Value::as_str)
+            {
+                let child_path = if path.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{path}::{name}")
+                };
+                children.push((child_path, child_id));
+            }
+        }
+        queue.extend(children);
+    }
+    ModuleTree {
+        nameable,
+        reachable_at,
+    }
+}
+
+/// Whether `id`, spelled `spelling` in a signature the consumer reaches
+/// at every path in `anchors`, is nameable from all of them.
+///
+/// A bare name (`Term`) has to be nameable in the anchor module itself.
+/// A qualified one (`system::SystemInfo`) has to be in the module it
+/// names, tried both relative to the anchor and from the crate root --
+/// rustdoc prints the spelling the source wrote, and the source wrote it
+/// relative to wherever it was defined, which is not always where the
+/// item is reached. `crate::` and `self::` prefixes strip to the root.
+/// A `super::`-relative spelling cannot be resolved without knowing the
+/// defining module, so only the root candidate applies; there are none
+/// in the workspace today, and reporting a gap is the safe direction.
+fn nameable_as_spelled(
+    tree: &ModuleTree,
+    anchors: &BTreeSet<String>,
+    id: &str,
+    spelling: &str,
+) -> bool {
+    let has = |module: &str| {
+        tree.nameable
+            .get(module)
+            .is_some_and(|items| items.contains(id))
+    };
+    let prefix = match spelling.rsplit_once("::") {
+        None => None,
+        Some((prefix, _)) => {
+            let prefix = prefix
+                .strip_prefix("crate::")
+                .or_else(|| prefix.strip_prefix("self::"))
+                .unwrap_or(prefix);
+            Some(match prefix {
+                "crate" | "self" => "",
+                other => other,
+            })
+        }
+    };
+    anchors.iter().all(|anchor| match prefix {
+        None => has(anchor),
+        Some(prefix) if anchor.is_empty() || prefix.is_empty() => has(prefix),
+        Some(prefix) => has(prefix) || has(&format!("{anchor}::{prefix}")),
+    })
 }
 
 fn analyse_crate(
@@ -646,39 +832,80 @@ fn analyse_crate(
     // Parent of each field / variant id, for readable diagnostics.
     let mut owner: HashMap<String, String> = HashMap::new();
 
-    // Items nameable *from the crate root*: whatever the root module
-    // lists, plus the target of every `use` the root module lists. A
-    // `pub use` in a submodule is deliberately not enough -- see the
-    // module docs.
+    // The public module tree: what is nameable where, and where each
+    // item is reachable from. See [`module_tree`] for why the root is
+    // not the only entry.
     let root_id = doc
         .get("root")
         .and_then(id_key)
         .ok_or("rustdoc JSON has no `root` id")?;
-    let root_items = index
-        .get(&root_id)
-        .and_then(|it| it.get("inner"))
-        .and_then(|i| i.get("module"))
-        .and_then(|m| m.get("items"))
-        .and_then(Value::as_array)
-        .ok_or("rustdoc JSON `root` does not name a module item")?;
-    let mut nameable: HashSet<String> = HashSet::new();
-    for entry in root_items {
-        let Some(item_id) = id_key(entry) else {
-            continue;
-        };
-        // A foreign item rustdoc inlined at the root is nameable as
-        // itself; anything else is nameable through its `use`.
-        if let Some(target) = index
-            .get(&item_id)
-            .and_then(|it| it.get("inner"))
-            .and_then(|i| i.get("use"))
-            .and_then(|u| u.get("id"))
-            .and_then(id_key)
-        {
-            nameable.insert(target);
-        }
-        nameable.insert(item_id);
+    if module_items(index, &root_id).is_none() {
+        return Err("rustdoc JSON `root` does not name a module item".into());
     }
+    let tree = module_tree(index, &root_id);
+    // The type a mention belongs to, for items that are not themselves
+    // module entries: a field belongs to its struct or variant, an
+    // inherent method to the type it is implemented on. Those are the
+    // items a consumer actually reaches a path to.
+    let mut anchor_of: HashMap<String, String> = HashMap::new();
+    for (id, item) in index.iter() {
+        let inner = item.get("inner").unwrap_or(&Value::Null);
+        if let Some(imp) = inner.get("impl")
+            && imp.get("trait").unwrap_or(&Value::Null).is_null()
+            && let Some(for_id) = imp
+                .get("for")
+                .and_then(|f| f.get("resolved_path"))
+                .and_then(|p| p.get("id"))
+                .and_then(id_key)
+        {
+            for m in imp
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(k) = id_key(m) {
+                    anchor_of.insert(k, for_id.clone());
+                }
+            }
+        }
+        for key in ["struct", "variant", "enum", "union", "trait"] {
+            let Some(body) = inner.get(key) else { continue };
+            let children: Vec<String> = match key {
+                "struct" | "variant" => struct_field_ids(body.get("kind").unwrap_or(&Value::Null)),
+                "enum" => body
+                    .get("variants")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(id_key)
+                    .collect(),
+                _ => body
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(id_key)
+                    .collect(),
+            };
+            for child in children {
+                anchor_of.insert(child, id.clone());
+            }
+        }
+    }
+    // A variant's fields anchor on the enum, not the variant: the
+    // consumer names the enum and matches the variant through it.
+    let resolve_anchor = |mut id: String| -> String {
+        for _ in 0..8 {
+            match anchor_of.get(&id) {
+                Some(next) if *next != id => id = next.clone(),
+                _ => break,
+            }
+        }
+        id
+    };
+    let root_only: BTreeSet<String> = BTreeSet::from([String::new()]);
+    let nameable = tree.nameable.get("").cloned().unwrap_or_default();
 
     for item in index.values() {
         let inner = item.get("inner").unwrap_or(&Value::Null);
@@ -784,34 +1011,35 @@ fn analyse_crate(
     // are none today; if one appears, say so rather than silently drop
     // the second.
     let mut key_collisions: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut record = |ids: BTreeSet<String>, site: String, loc: String| {
-        for id in ids {
-            if nameable.contains(&id) {
-                continue;
-            }
-            let Some((key, full_path)) = foreign(&id) else {
-                continue;
-            };
-            match gaps.get(&key) {
-                Some(seen) if seen.full_path != full_path => {
-                    key_collisions.insert((seen.full_path.clone(), full_path));
+    let mut record =
+        |ids: BTreeSet<(String, String)>, anchors: &BTreeSet<String>, site: String, loc: String| {
+            for (id, spelling) in ids {
+                if nameable.contains(&id) || nameable_as_spelled(&tree, anchors, &id, &spelling) {
+                    continue;
                 }
-                Some(_) => {}
-                None => {
-                    gaps.insert(
-                        key.clone(),
-                        Gap {
-                            crate_name: crate_name.to_string(),
-                            key,
-                            full_path,
-                            site: site.clone(),
-                            loc: loc.clone(),
-                        },
-                    );
+                let Some((key, full_path)) = foreign(&id) else {
+                    continue;
+                };
+                match gaps.get(&key) {
+                    Some(seen) if seen.full_path != full_path => {
+                        key_collisions.insert((seen.full_path.clone(), full_path));
+                    }
+                    Some(_) => {}
+                    None => {
+                        gaps.insert(
+                            key.clone(),
+                            Gap {
+                                crate_name: crate_name.to_string(),
+                                key,
+                                full_path,
+                                site: site.clone(),
+                                loc: loc.clone(),
+                            },
+                        );
+                    }
                 }
             }
-        }
-    };
+        };
 
     for (id, item) in index {
         if item.get("crate_id").and_then(Value::as_u64) != Some(0) {
@@ -821,6 +1049,13 @@ fn analyse_crate(
         let name = item.get("name").and_then(Value::as_str).unwrap_or("_");
         let loc = span_of(item);
         let mut refs = BTreeSet::new();
+        // Where a consumer can reach this mention from. An item the
+        // module tree never lists is only reachable through something
+        // that is; falling back to the root is the strict reading.
+        let anchors = tree
+            .reachable_at
+            .get(&resolve_anchor(id.clone()))
+            .unwrap_or(&root_only);
 
         let site = if let Some(f) = inner.get("function") {
             if trait_impl_methods.contains(id) {
@@ -880,7 +1115,12 @@ fn analyse_crate(
             if let Some(supers) = supertraits {
                 let mut super_refs = BTreeSet::new();
                 type_refs(supers, &mut super_refs);
-                record(super_refs, format!("trait {name} supertraits"), loc.clone());
+                record(
+                    super_refs,
+                    anchors,
+                    format!("trait {name} supertraits"),
+                    loc.clone(),
+                );
             }
             type_refs(params, &mut refs);
             format!("{keyword} {name} generic parameters")
@@ -888,7 +1128,7 @@ fn analyse_crate(
             continue;
         };
 
-        record(refs, site, loc);
+        record(refs, anchors, site, loc);
     }
 
     if let Some((a, b)) = key_collisions.iter().next() {
@@ -1132,20 +1372,31 @@ mod tests {
         None,
         /// At the crate root -- what clears the gap.
         Root,
-        /// In a submodule (`error.rs`), which does not: the consumer
-        /// would have to write `erly_demo::error::TermDescription`.
+        /// In a public `error` module, while the signature still renders
+        /// a bare `TermDescription`. Does not clear it: the consumer
+        /// reading that signature has nothing pointing them at
+        /// `erly_demo::error::`.
         Submodule,
+        /// In a public `error` module, with the signature spelling
+        /// `error::TermDescription`. Clears it -- the path the consumer
+        /// is already reading is a path that resolves.
+        SubmoduleSpelled,
     }
 
     /// A crate that mentions a foreign type in an enum-variant field and
     /// does not re-export it is a gap; the same crate with the `pub use`
-    /// at its root is clean. The cases differ only by the `use` item and
-    /// where it sits, which is exactly the distinction the gate draws.
+    /// at its root is clean. The cases differ only by the `use` item,
+    /// where it sits, and how the field's type is spelled -- which is
+    /// exactly the distinction the gate draws.
     fn fixture(reexport: Reexport) -> Value {
-        let root_items = if reexport == Reexport::Root {
-            json!([1, 4])
-        } else {
-            json!([1])
+        let root_items = match reexport {
+            Reexport::Root => json!([1, 4]),
+            Reexport::Submodule | Reexport::SubmoduleSpelled => json!([1, 5]),
+            Reexport::None => json!([1]),
+        };
+        let spelling = match reexport {
+            Reexport::SubmoduleSpelled => "error::TermDescription",
+            _ => "TermDescription",
         };
         let mut index = json!({
             "0": {
@@ -1167,7 +1418,7 @@ mod tests {
             "3": {
                 "id": 3, "crate_id": 0, "name": "term",
                 "span": {"filename": "src/error.rs", "begin": [10, 8]},
-                "inner": {"struct_field": {"resolved_path": {"id": 9, "path": "TermDescription", "args": null}}}
+                "inner": {"struct_field": {"resolved_path": {"id": 9, "path": spelling, "args": null}}}
             }
         });
         if reexport != Reexport::None {
@@ -1178,6 +1429,17 @@ mod tests {
                     "span": null,
                     "inner": {"use": {"source": "erly_etf::TermDescription",
                                       "name": "TermDescription", "id": 9, "is_glob": false}}
+                }),
+            );
+        }
+        if matches!(reexport, Reexport::Submodule | Reexport::SubmoduleSpelled) {
+            index.as_object_mut().unwrap().insert(
+                "5".into(),
+                json!({
+                    "id": 5, "crate_id": 0, "name": "error",
+                    "span": {"filename": "src/error.rs", "begin": [1, 0]},
+                    "inner": {"module": {"is_crate": false, "items": [4],
+                                         "is_stripped": false}}
                 }),
             );
         }
@@ -1217,15 +1479,42 @@ mod tests {
         assert!(gaps.is_empty(), "expected no gaps, got {gaps:?}");
     }
 
-    /// The rule is root-only, and it has to be root-only: the failure
-    /// message tells the author to add the `pub use` at the crate root,
-    /// and `AGENTS.md` has said the same in three separate pitfall
-    /// entries. A gate that accepted a submodule re-export would be
-    /// instructing a fix stricter than it enforces -- and the path a
-    /// consumer actually writes is the root one.
+    /// A submodule `pub use` under a signature that renders the bare
+    /// name is still a gap. This is the `TermDescription`-in-`error.rs`
+    /// shape `AGENTS.md` carries in three separate pitfall entries: the
+    /// consumer reads `UnexpectedReply { term: TermDescription }` and
+    /// has nothing telling them to go looking in `error::`.
     #[test]
     fn a_submodule_pub_use_does_not_clear_the_gap() {
         let gaps = analyse_crate("erly-demo", &fixture(Reexport::Submodule), &libs()).unwrap();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].key, "erly_etf::TermDescription");
+    }
+
+    /// The same submodule `pub use`, under a signature that spells
+    /// `error::TermDescription`, does clear it. Nothing is guessed at
+    /// and no dependency is forced -- the path the consumer is reading
+    /// is a path that resolves. This is `erly-cluster`'s domain-module
+    /// layout, where the root's own signatures print `system::SystemInfo`
+    /// and `code::ModuleEntry`; demanding a flat root alias there would
+    /// give the crate two names for one type.
+    #[test]
+    fn a_submodule_pub_use_the_signature_spells_clears_the_gap() {
+        let gaps =
+            analyse_crate("erly-demo", &fixture(Reexport::SubmoduleSpelled), &libs()).unwrap();
+        assert!(gaps.is_empty(), "expected no gaps, got {gaps:?}");
+    }
+
+    /// Spelling a module that does not re-export the type does not
+    /// clear it either -- the check resolves the path rather than
+    /// accepting any qualification as proof of intent.
+    #[test]
+    fn a_spelled_module_that_does_not_export_it_is_still_a_gap() {
+        let mut doc = fixture(Reexport::SubmoduleSpelled);
+        // Empty the `error` module: the spelling still says
+        // `error::TermDescription`, but nothing lives there now.
+        doc["index"]["5"]["inner"]["module"]["items"] = json!([]);
+        let gaps = analyse_crate("erly-demo", &doc, &libs()).unwrap();
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].key, "erly_etf::TermDescription");
     }
