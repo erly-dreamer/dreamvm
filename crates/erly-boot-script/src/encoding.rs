@@ -93,17 +93,19 @@ pub(crate) fn encode_string(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
     }
-    let elements: Vec<Term> = s
-        .chars()
-        .map(|c| {
-            let cp = c as u32;
-            if cp <= 255 {
-                Term::SmallInteger(cp as u8)
-            } else {
-                Term::Integer(cp as i32)
-            }
-        })
-        .collect();
+    // `Chars::size_hint` reports a lower bound of `len / 4`, so `collect`
+    // reserves a quarter of what an ASCII path needs and grows from there.
+    // Sizing to the byte count is exact for ASCII (every boot-script string
+    // is a module name or a path) and an over-reserve otherwise.
+    let mut elements: Vec<Term> = Vec::with_capacity(s.len());
+    elements.extend(s.chars().map(|c| {
+        let cp = c as u32;
+        if cp <= 255 {
+            Term::SmallInteger(cp as u8)
+        } else {
+            Term::Integer(cp as i32)
+        }
+    }));
     Term::List {
         elements,
         tail: Box::new(Term::Nil),

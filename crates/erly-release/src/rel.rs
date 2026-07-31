@@ -245,12 +245,15 @@ pub(crate) fn as_tuple(term: &Term) -> Option<&[Term]> {
 
 /// Return the elements of a proper list (`Term::List` with `tail = Nil`, or
 /// `Term::Nil` for the empty list), or `None` for any other shape.
-pub(crate) fn as_proper_list(term: &Term) -> Option<Vec<&Term>> {
+///
+/// A `Term::List` already stores its elements contiguously, so the slice
+/// borrows them in place rather than collecting a `Vec` of references.
+pub(crate) fn as_proper_list(term: &Term) -> Option<&[Term]> {
     match term {
-        Term::Nil => Some(vec![]),
+        Term::Nil => Some(&[]),
         Term::List { elements, tail } => {
             if matches!(tail.as_ref(), Term::Nil) {
-                Some(elements.iter().collect())
+                Some(elements)
             } else {
                 None
             }
@@ -282,29 +285,35 @@ pub(crate) fn parse_string_term(term: &Term) -> Option<String> {
             if !matches!(tail.as_ref(), Term::Nil) {
                 return None;
             }
-            let chars: Option<String> = elements
-                .iter()
-                .map(|e| match e {
-                    Term::SmallInteger(b) => Some(char::from(*b)),
-                    Term::Integer(i) if *i >= 0 => char::from_u32(*i as u32),
+            // One codepoint per element, so the element count is the exact
+            // char count and at least the byte count. `collect()` cannot
+            // reserve here -- `FromIterator<Option<char>> for Option<String>`
+            // reports a lower size-hint bound of zero because it may stop
+            // early -- so the buffer is sized up front instead.
+            let mut out = String::with_capacity(elements.len());
+            for e in elements {
+                let c = match e {
+                    Term::SmallInteger(b) => char::from(*b),
+                    Term::Integer(i) if *i >= 0 => char::from_u32(*i as u32)?,
                     // ETF picks the integer variant by wire tag, not magnitude:
                     // a valid codepoint can arrive as SMALL_BIG_EXT / LARGE_BIG_EXT
                     // (`Term::BigInt`) in a programmatically-constructed charlist.
                     // Convert a non-negative bignum that fits a Unicode scalar;
-                    // negative or out-of-range bignums fall through to `None`,
-                    // surfacing as `RelMalformed` (no silent coercion).
-                    Term::BigInt(b) => bigint_codepoint(b).and_then(char::from_u32),
-                    _ => None,
-                })
-                .collect();
-            chars
+                    // negative or out-of-range bignums return `None`, surfacing
+                    // as `RelMalformed` (no silent coercion).
+                    Term::BigInt(b) => char::from_u32(bigint_codepoint(b)?)?,
+                    _ => return None,
+                };
+                out.push(c);
+            }
+            Some(out)
         }
         // Empty string.
         Term::Nil => Some(String::new()),
         // Binary-encoded string: valid when the bytes are UTF-8.
         // External ETF encoders and term-transforming callers may produce
         // BINARY_EXT (109) for ASCII fields like release names and versions.
-        // Mirrors the approach in `erly-appup::parse_version_string`.
+        // `erly_etf::decode_string` accepts the same shape.
         Term::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
         _ => None,
     }
@@ -350,7 +359,7 @@ fn try_parse_start_type(term: &Term) -> Option<ApplicationStartType> {
 /// Try to parse a term as a proper list of atom terms.
 fn try_parse_atom_list(term: &Term) -> Option<Vec<Atom>> {
     let items = as_proper_list(term)?;
-    items.into_iter().map(parse_atom).collect()
+    items.iter().map(parse_atom).collect()
 }
 
 /// Parse a term as an atom.

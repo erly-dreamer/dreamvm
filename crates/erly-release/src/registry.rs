@@ -319,17 +319,19 @@ fn string_to_charlist(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
     }
-    let elements = s
-        .chars()
-        .map(|c| {
-            let cp = c as u32;
-            match u8::try_from(cp) {
-                Ok(b) => Term::SmallInteger(b),
-                // chars above 255 fit i32 (max scalar 0x10FFFF < i32::MAX).
-                Err(_) => Term::Integer(cp as i32),
-            }
-        })
-        .collect();
+    // `Chars::size_hint` reports a lower bound of `len / 4`, so `collect`
+    // reserves a quarter of what an ASCII string needs and grows from there.
+    // Every field here is a release name, version, or library path, so the
+    // byte count is the exact element count in practice.
+    let mut elements: Vec<Term> = Vec::with_capacity(s.len());
+    elements.extend(s.chars().map(|c| {
+        let cp = c as u32;
+        match u8::try_from(cp) {
+            Ok(b) => Term::SmallInteger(b),
+            // chars above 255 fit i32 (max scalar 0x10FFFF < i32::MAX).
+            Err(_) => Term::Integer(cp as i32),
+        }
+    }));
     Term::List {
         elements,
         tail: Box::new(Term::Nil),

@@ -79,7 +79,7 @@ pub fn from_source_bytes(bytes: &[u8]) -> Result<App, AppResourceError> {
 // Property walker
 // ---------------------------------------------------------------------------
 
-fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceError> {
+fn parse_properties(name: Atom, props: &[Term]) -> Result<App, AppResourceError> {
     let mut description: Option<String> = None;
     let mut id: Option<String> = None;
     let mut vsn: Option<Vsn> = None;
@@ -281,7 +281,7 @@ fn parse_atom_list(val: &Term, property: &'static str) -> Result<Vec<Atom>, AppR
     })?;
 
     items
-        .into_iter()
+        .iter()
         .map(|item| match item {
             Term::Atom(a) => Ok(a.clone()),
             other => Err(AppResourceError::PropertyValueShape {
@@ -305,7 +305,7 @@ fn parse_proplist(
     })?;
 
     items
-        .into_iter()
+        .iter()
         .map(|item| {
             let kv = as_tuple(item).ok_or_else(|| AppResourceError::PropertyValueShape {
                 property,
@@ -397,7 +397,7 @@ fn parse_start_phases(val: &Term) -> Result<Option<Vec<StartPhase>>, AppResource
     })?;
 
     let phases = items
-        .into_iter()
+        .iter()
         .map(|item| {
             let kv = as_tuple(item).ok_or_else(|| AppResourceError::PropertyValueShape {
                 property: "start_phases",
@@ -466,7 +466,7 @@ fn parse_charlist_list(
     })?;
 
     items
-        .into_iter()
+        .iter()
         .map(|item| {
             parse_charlist(item).ok_or_else(|| AppResourceError::PropertyValueShape {
                 property,
@@ -481,16 +481,20 @@ fn parse_charlist_list(
 // Low-level helpers
 // ---------------------------------------------------------------------------
 
-/// Interpret a `Term` as a proper list and return references to its elements.
-/// Returns `None` for improper lists, non-list terms.
-pub(crate) fn as_proper_list(term: &Term) -> Option<Vec<&Term>> {
+/// Interpret a `Term` as a proper list and return its elements as a slice.
+/// Returns `None` for improper lists and non-list terms.
+///
+/// A `Term::List` already stores its elements contiguously, so the slice
+/// borrows them in place rather than collecting a `Vec` of references --
+/// this runs once per property list on every `.app` parse.
+pub(crate) fn as_proper_list(term: &Term) -> Option<&[Term]> {
     match term {
-        Term::Nil => Some(Vec::new()),
+        Term::Nil => Some(&[]),
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
                 return None;
             }
-            Some(elements.iter().collect())
+            Some(elements)
         }
         _ => None,
     }
@@ -507,26 +511,13 @@ pub(crate) fn as_tuple(term: &Term) -> Option<&[Term]> {
 /// Decode an Erlang charlist (proper list of integer codepoints) or an ETF
 /// binary into a Rust `String`. Returns `None` if the term is not a valid
 /// charlist or UTF-8 binary.
+///
+/// Delegates to `erly_etf::decode_string`, the workspace's charlist decoder.
+/// The typed `TermDescription` it carries is dropped here because every
+/// caller re-describes the offending term into its own
+/// `PropertyValueShape { property, got }`, which names the property too.
 pub(crate) fn parse_charlist(term: &Term) -> Option<String> {
-    match term {
-        Term::Nil => Some(String::new()),
-        Term::List { elements, tail } => {
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return None;
-            }
-            let chars: Option<String> = elements
-                .iter()
-                .map(|e| match e {
-                    Term::SmallInteger(b) => char::from_u32(u32::from(*b)),
-                    Term::Integer(i) if *i >= 0 => char::from_u32(*i as u32),
-                    _ => None,
-                })
-                .collect();
-            chars
-        }
-        Term::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_string),
-        _ => None,
-    }
+    erly_etf::decode_string(term).ok()
 }
 
 /// Human-readable name for a `Term` variant, for error messages.

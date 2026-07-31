@@ -788,7 +788,7 @@ fn extract_modules(term: &Term) -> Resolved<Modules> {
         Term::Atom(a) if a.as_str() == "dynamic" => Resolved::Known(Modules::Dynamic),
         Term::Nil => Resolved::Known(Modules::List(vec![])),
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-            let mut atoms = Vec::new();
+            let mut atoms = Vec::with_capacity(elements.len());
             for elem in elements {
                 match elem {
                     Term::Atom(a) => atoms.push(a.clone()),

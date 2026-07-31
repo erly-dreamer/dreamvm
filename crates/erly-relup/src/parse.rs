@@ -73,27 +73,14 @@ pub fn from_term(term: &Term) -> Result<Relup, RelupError> {
 /// feature. A `Term::Binary` here is rejected by the caller via
 /// `MalformedVersion`.
 fn parse_version_string(term: &Term) -> Option<Version> {
-    match term {
-        // Erlang charlist: proper list of SmallInteger / Integer values.
-        Term::List { elements, tail } => {
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return None;
-            }
-            let chars: Option<String> = elements
-                .iter()
-                .map(|e| match e {
-                    Term::SmallInteger(b) => char::from_u32(u32::from(*b)),
-                    Term::Integer(i) if *i >= 0 => char::from_u32(*i as u32),
-                    _ => None,
-                })
-                .collect();
-            chars.map(Version)
-        }
-        Term::Nil => Some(Version(String::new())),
-        // Binary is NOT valid for relup versions (unlike appup). Callers
-        // detect the binary case and produce MalformedVersion.
-        _ => None,
+    // `erly_etf::decode_string` is the workspace's charlist decoder. It also
+    // accepts `Term::Binary`, which is NOT valid for a relup version (unlike
+    // appup, where a binary is a version regex). Reject it explicitly before
+    // delegating; callers turn the `None` into `MalformedVersion`.
+    if matches!(term, Term::Binary(_)) {
+        return None;
     }
+    erly_etf::decode_string(term).ok().map(Version)
 }
 
 // ---------------------------------------------------------------------------

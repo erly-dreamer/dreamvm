@@ -360,23 +360,11 @@ pub(crate) fn as_proper_list(mut term: Term) -> Result<Vec<Term>, erly_etf::Term
 ///
 /// Codepoints that are not valid Unicode scalar values (> U+10FFFF or
 /// surrogate range U+D800..=U+DFFF) return `None`.
+///
+/// Delegates to `erly_etf::decode_string`, the workspace's charlist decoder,
+/// which implements exactly this contract. The typed `TermDescription` it
+/// carries is dropped here because every caller re-describes the offending
+/// term into its own `BadIdentifier { detail, got }` / `InstructionShape`.
 pub(crate) fn extract_string(term: &Term) -> Option<String> {
-    match term {
-        Term::Nil => Some(String::new()),
-        Term::List { elements, tail } => {
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return None;
-            }
-            elements
-                .iter()
-                .map(|e| match e {
-                    Term::SmallInteger(b) => char::from_u32(u32::from(*b)),
-                    Term::Integer(i) if *i >= 0 => char::from_u32(*i as u32),
-                    _ => None,
-                })
-                .collect()
-        }
-        Term::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
-        _ => None,
-    }
+    erly_etf::decode_string(term).ok()
 }
