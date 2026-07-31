@@ -63,8 +63,11 @@
 //!
 //! - `erly-epmd-blocking` - blocking EPMD client over `std::net` TCP.
 //! - `erly-epmd-tokio` - async EPMD client over tokio TCP.
-//! - `erly-epmd-host-core` / `erly-epmd-host-blocking` /
-//!   `erly-epmd-host-tokio` - server-side EPMD daemon implementation.
+//! - `erly-epmd-host-core` - the sans-io server-side EPMD daemon,
+//!   this crate's counterpart: it decodes the requests this crate
+//!   encodes and encodes the responses this crate decodes.
+//! - `erly-epmd-host-tokio` - tokio driver for that daemon: accepts
+//!   TCP connections, strips the length prefix, and drives it.
 //! - `erly-erldist` - the distribution protocol codec that consumes
 //!   the port and creation values this crate returns.
 //!
