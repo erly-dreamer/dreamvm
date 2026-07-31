@@ -174,7 +174,10 @@ pub enum TermDescription {
         /// Byte length.
         bytes: usize,
     },
-    /// Bit-binary with bytes plus trailing bits.
+    /// Bit-binary, described by its buffer length and the significant bits
+    /// in its trailing byte. Renders as the bit total: a nine-bit value is
+    /// `bitbinary(9b)`, where `bitbinary(2+1b)` reads naturally as two
+    /// bytes *plus* one bit and overstates it.
     BitBinary {
         /// Whole bytes in the binary.
         bytes: usize,
@@ -193,6 +196,15 @@ pub enum TermDescription {
     NewFun,
 }
 
+/// Total significant bits in a bitstring whose buffer is `bytes` long and
+/// whose final byte carries `bits_in_last_byte` significant bits.
+///
+/// The empty bitstring (`bytes == 0`, `bits_in_last_byte == 0`) is zero bits.
+/// Mirrors the same helper behind `erly_etf::TermDescription`'s rendering.
+fn bit_total(bytes: usize, bits_in_last_byte: u8) -> usize {
+    bytes.saturating_sub(1) * 8 + bits_in_last_byte as usize
+}
+
 impl fmt::Display for TermDescription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -208,7 +220,7 @@ impl fmt::Display for TermDescription {
             TermDescription::BitBinary {
                 bytes,
                 bits_in_last_byte,
-            } => write!(f, "bitbinary({bytes}+{bits_in_last_byte}b)"),
+            } => write!(f, "bitbinary({}b)", bit_total(*bytes, *bits_in_last_byte)),
             TermDescription::Pid => f.write_str("pid"),
             TermDescription::Port => f.write_str("port"),
             TermDescription::Reference => f.write_str("reference"),

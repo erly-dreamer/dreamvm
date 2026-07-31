@@ -289,7 +289,7 @@ fn term_description_bitbinary_display() {
         bytes: 3,
         bits_in_last_byte: 5,
     };
-    assert_eq!(desc.to_string(), "bitbinary(3+5b)");
+    assert_eq!(desc.to_string(), "bitbinary(21b)");
 }
 
 #[test]

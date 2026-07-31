@@ -244,7 +244,10 @@ introduced silent divergence (some local copies mis-described
   which actively lies in error messages), and `BitBinary` to its own
   variant rather than to `Binary` (a bare byte count would hide the
   bit alignment: a nine-bit value occupies two bytes, so `binary(2)`
-  would suggest a sixteen-bit payload).
+  would suggest a sixteen-bit payload). `BitBinary` renders its bit
+  total -- a nine-bit value is `bitbinary(9b)` -- for the same
+  reason: `bitbinary(2+1b)` reads naturally as two bytes *plus* one
+  bit, which overstates it exactly the way `binary(2)` did.
 - `term_to_u64(&Term) -> Option<u64>` -- non-negative integer
   extraction across all three integer wire shapes:
   `SmallInteger(u8)` (always non-negative), `Integer(i32)` (rejects

@@ -63,9 +63,12 @@ pub enum TermDescription {
     /// Distinct from [`TermDescription::Binary`]: a bitstring is a different
     /// wire type, and a bare byte count would hide the bit alignment (a
     /// nine-bit value occupies two bytes, so `binary(2)` would suggest a
-    /// sixteen-bit payload). Field shape and rendering match the local
+    /// sixteen-bit payload). Renders the bit total for the same reason: a
+    /// nine-bit value is `bitbinary(9b)`, where `bitbinary(2+1b)` reads
+    /// naturally as two bytes *plus* one bit and overstates it exactly the
+    /// way `binary(2)` did. Field shape and rendering match the local
     /// `TermDescription::BitBinary` in `erly-erl-ast`.
-    #[error("bitbinary({bytes}+{bits_in_last_byte}b)")]
+    #[error("bitbinary({}b)", bit_total(*bytes, *bits_in_last_byte))]
     BitBinary {
         /// Length of the byte buffer, including the partially-filled final byte.
         bytes: usize,
@@ -80,6 +83,14 @@ pub enum TermDescription {
     /// `OtherShape` is the correct diagnostic here.
     #[error("other term shape")]
     OtherShape,
+}
+
+/// Total significant bits in a bitstring whose buffer is `bytes` long and
+/// whose final byte carries `bits_in_last_byte` significant bits.
+///
+/// The empty bitstring (`bytes == 0`, `bits_in_last_byte == 0`) is zero bits.
+fn bit_total(bytes: usize, bits_in_last_byte: u8) -> usize {
+    bytes.saturating_sub(1) * 8 + bits_in_last_byte as usize
 }
 
 /// Produce a [`TermDescription`] from any `Term`.
@@ -556,7 +567,7 @@ mod tests {
                 bits_in_last_byte: 1,
             }
             .to_string(),
-            "bitbinary(2+1b)"
+            "bitbinary(9b)"
         );
         assert_eq!(TermDescription::Pid.to_string(), "pid");
         assert_eq!(TermDescription::Port.to_string(), "port");
