@@ -260,3 +260,57 @@ fn atomic_write_over_existing_replaces_content() {
     assert!(!dir.path().join("RELEASES.backup").exists());
     assert!(!dir.path().join("RELEASES.change").exists());
 }
+
+#[test]
+fn atomic_write_overwrites_a_stale_change_file() {
+    // The local primitive does not pre-copy RELEASES into RELEASES.change the
+    // way OTP's multi-master write_releases_m/3 does. That elision is only
+    // sound because the staging write is create-or-truncate: whatever a
+    // previous crashed run left in .change must not survive into the commit.
+    let dir = ScratchDir::new("atomic-stale-change");
+    write_releases_atomic(dir.path(), &expected_entries()).expect("first atomic write");
+
+    std::fs::write(
+        dir.path().join("RELEASES.change"),
+        b"%% leftover from a crashed run\ngarbage.\n",
+    )
+    .expect("plant a stale .change");
+
+    let collapsed = vec![expected_entries().remove(0)];
+    write_releases_atomic(dir.path(), &collapsed).expect("second atomic write");
+
+    assert_eq!(
+        read_releases(&dir.path().join("RELEASES")).unwrap(),
+        collapsed,
+        "stale .change bytes must not survive the commit"
+    );
+    assert!(!dir.path().join("RELEASES.backup").exists());
+    assert!(!dir.path().join("RELEASES.change").exists());
+}
+
+#[test]
+fn atomic_write_staging_failure_leaves_releases_intact() {
+    // Force the staging write to fail by making RELEASES.change a directory.
+    // The original RELEASES is never truncated in place, so it must survive
+    // unchanged, and the backup must be cleaned up.
+    let dir = ScratchDir::new("atomic-staging-fail");
+    let entries = expected_entries();
+    write_releases_atomic(dir.path(), &entries).expect("first atomic write");
+
+    std::fs::create_dir(dir.path().join("RELEASES.change")).expect("block the staging path");
+
+    let collapsed = vec![expected_entries().remove(0)];
+    write_releases_atomic(dir.path(), &collapsed).expect_err("staging must fail");
+
+    assert_eq!(
+        read_releases(&dir.path().join("RELEASES")).unwrap(),
+        entries,
+        "a failed staging write must leave RELEASES untouched"
+    );
+    assert!(
+        !dir.path().join("RELEASES.backup").exists(),
+        "backup must be cleaned up after a staging failure"
+    );
+
+    std::fs::remove_dir(dir.path().join("RELEASES.change")).expect("unblock");
+}
