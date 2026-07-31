@@ -2219,9 +2219,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-erpc-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-symbols",
+]
+
+[[package]]
 name = "erly-erpc-host-tokio"
 version = "0.1.0"
 dependencies = [
+ "erly-erpc-host-core",
  "erly-etf",
  "erly-node-substrate",
  "erly-node-tokio",
