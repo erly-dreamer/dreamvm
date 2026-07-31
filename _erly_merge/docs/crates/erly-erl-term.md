@@ -169,7 +169,7 @@ pub enum ParseErrorKind {
     BadInteger { detail: String },
     BadFloat { detail: String },
     BadBinarySegment { detail: String },
-    BinarySegmentTooLarge { bits: usize, limit: usize },  // per-segment output bound
+    BinarySegmentTooLarge { bits: u128, limit: usize },  // per-segment output bound
     BadMapKeyDuplicate { detail: String },  // strict for v0.1; see Deferred
     AtomTooLong { detail: String },         // OTP's 255-character cap (per erts/emulator/beam/atom.h::MAX_ATOM_CHARACTERS; erlang:atom_length/1 returns the character length, not byte length)
     UnsupportedSyntax { shape: &'static str },  // records, variables, expressions
@@ -197,7 +197,10 @@ output. `<<Value:Size/unit:Unit>>` names its own output size in
 source, so without a bound a short literal buys an arbitrarily large
 binary: `<<1:100000000>>` is eighteen bytes of source and 12.5 MB of
 output, and `<<1:99999999999999999>>` is twenty-three bytes and
-aborts the process on the allocation.
+aborts the process on the allocation. `bits` is a `u128` so that a
+request large enough to overflow a `usize` product still reports the
+figure the source asked for; it is the same failure, not a different
+one, and used to arrive as the vaguer `BadBinarySegment`.
 
 The cap is a hard cap as a correctness bound, in the
 `docs/stewardship/resilience.md` sense -- not a security limit and
@@ -435,7 +438,21 @@ the same-access framing alone suggests. The allocation bound that
 matters is binary-segment output, capped at one megabit
 (`BinarySegmentTooLarge`): it is the one place where the source
 names its own output size rather than paying for it in input
-length. Source positions in errors
+length. The cap leaves a bounded residual amplification, which is
+the property it exists to establish, not to eliminate: the shortest
+source for a maximum-size segment is `1:1048576,` -- ten bytes for
+131072 bytes of output, about 13,000x. `BitBuf` bounds no
+whole-literal total, so a one-megabyte source of those segments
+still yields roughly 13 GB. Finite and bounded by input length,
+which unbounded amplification was not.
+
+Nesting depth is deliberately **not** a bound here. OTP's
+`erl_parse` is a yecc parser whose stack lives on the process heap
+and accepts nesting to the limit of memory, so a fixed nesting limit
+would reject term text OTP produces -- `docs/stewardship/resilience.md`,
+"Input depth uses heap worklists too -- never a depth cap". The
+parser holds open compound terms on its own heap frame stack for
+exactly that reason. Source positions in errors
 trust the byte stream is consistent with the line / col
 counter (no terminal escape sequences, no exotic UTF-8 BOMs
 that would shift offsets); both are validated at the parser

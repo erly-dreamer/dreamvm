@@ -103,8 +103,14 @@ pub enum ParseErrorKind {
     /// `docs/stewardship/resilience.md`: hitting it means something
     /// upstream has gone wrong. `bits` is what the segment asked for,
     /// `limit` is what the parser will build.
+    ///
+    /// `bits` is a `u128` because it is `Size * Unit` read from source and
+    /// both factors are `usize`: the product of two `usize` values does not
+    /// fit a `usize`, and reporting a saturated or truncated figure would
+    /// misstate what the source asked for. `limit` stays `usize` because it
+    /// is a fixed constant well inside the range.
     #[error("binary segment of {bits} bits exceeds the supported limit of {limit}")]
-    BinarySegmentTooLarge { bits: usize, limit: usize },
+    BinarySegmentTooLarge { bits: u128, limit: usize },
 
     /// A map literal with duplicate keys.
     #[error("duplicate map key: {detail}")]

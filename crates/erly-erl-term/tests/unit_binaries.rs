@@ -619,6 +619,24 @@ fn binary_segment_bit_size_is_capped() {
 }
 
 #[test]
+fn a_segment_size_past_usize_reports_the_same_cap_error() {
+    // `Size * Unit` beyond `usize` used to fail the `checked_mul` and surface
+    // as the vaguer `BadBinarySegment`, so the *largest* requests were the
+    // ones a caller matching `BinarySegmentTooLarge` missed. The product is
+    // taken in `u128` now, and the reported figure is what the source asked
+    // for rather than a saturated stand-in.
+    let source = format!("<<1:{}/unit:256>>.", usize::MAX);
+    let err = parse_term(source.as_bytes()).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: usize::MAX as u128 * 256,
+            limit: 1 << 20,
+        }
+    );
+}
+
+#[test]
 fn binary_segment_at_the_cap_is_accepted() {
     // The cap admits exactly one megabit -- 128 KiB of output -- and the
     // next bit is rejected. Both sides are exercised so a future change to

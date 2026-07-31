@@ -1597,15 +1597,20 @@ fn emit_segment(
 /// Resolve `Size * Unit` into the segment's effective bit length, bounded by
 /// [`MAX_SEGMENT_BITS`].
 ///
-/// The multiplication is checked for arithmetic overflow, but overflow is not
-/// the interesting failure: `<<1:99999999999999999>>` multiplies cleanly and
-/// then asks for 12.5 petabytes. The magnitude bound is what stops the
-/// allocation, so it runs before any caller materialises bits.
+/// The product is taken in `u128`, where two `usize` factors always fit
+/// exactly, so there is no arithmetic-overflow case to report separately.
+/// That matters for the error's shape as much as for the arithmetic: a
+/// request large enough to overflow `usize` is a *bigger* version of the
+/// failure `BinarySegmentTooLarge` names, and used to surface as the vaguer
+/// `BadBinarySegment`, so a caller separating "your source is wrong" from
+/// "this exceeds our resource policy" missed exactly the largest requests.
+///
+/// Magnitude, not overflow, is the failure that matters:
+/// `<<1:99999999999999999>>` multiplies cleanly and then asks for 12.5
+/// petabytes. The bound runs before any caller materialises bits.
 fn effective_bits(sz: usize, unit: usize, line: u32, col: u32) -> Result<usize, ParseError> {
-    let effective = sz
-        .checked_mul(unit)
-        .ok_or_else(|| bad_seg(line, col, "segment bit-size overflow".to_string()))?;
-    if effective > MAX_SEGMENT_BITS {
+    let effective = sz as u128 * unit as u128;
+    if effective > MAX_SEGMENT_BITS as u128 {
         return Err(ParseError {
             line,
             col,
@@ -1615,7 +1620,8 @@ fn effective_bits(sz: usize, unit: usize, line: u32, col: u32) -> Result<usize, 
             },
         });
     }
-    Ok(effective)
+    // Bounded by MAX_SEGMENT_BITS above, so the narrowing is exact.
+    Ok(effective as usize)
 }
 
 /// Emit an integer-valued segment (`<<300:16/little>>`, `<<5:3>>`,
