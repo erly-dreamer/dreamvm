@@ -1023,6 +1023,13 @@ pub struct OtpFixture {
     pub(crate) cookie: String,
     pub(crate) peer_node_name: NodeName,
     pub(crate) otp_version: Option<String>,
+    /// `true` when the peer booted with `-proto_dist inet_tls`, i.e. it
+    /// rejects every plaintext dist handshake. The harness library links
+    /// only the plaintext dist client (`erly-erldist-tls-blocking` is a
+    /// dev-dependency), so the readiness helpers use this to fail fast
+    /// with a diagnostic instead of retrying a handshake that cannot
+    /// succeed. Surfaced publicly via [`OtpFixture::is_tls`].
+    pub(crate) tls: bool,
     pub(crate) _companion_tempdir: Option<tempfile::TempDir>,
     /// Tempdir holding the per-fixture `ssl_dist.conf`. `None` when
     /// TLS is not enabled. Declared last so it outlives `_node`.
@@ -1331,6 +1338,7 @@ impl OtpFixture {
             cookie: spec.cookie.clone(),
             peer_node_name,
             otp_version: spec.otp_version.clone(),
+            tls: spec.tls.is_some(),
             _companion_tempdir: companion_tempdir,
             _tls_conf_tempdir: tls_conf_tempdir,
         };
@@ -1399,6 +1407,40 @@ impl OtpFixture {
         self.otp_version.as_deref()
     }
 
+    /// Guard for the readiness helpers that poll over a plaintext dist
+    /// connection. Returns `true` (meaning "do not proceed") when the
+    /// peer is TLS-only, printing the reason once per call so a test
+    /// that hits this sees why the helper reported not-ready instead of
+    /// watching it silently burn its whole budget on handshakes the peer
+    /// answers with a TLS alert.
+    fn reject_plaintext_poll(&self, helper: &str) -> bool {
+        if !self.tls {
+            return false;
+        }
+        eprintln!(
+            "erly-otp-harness: node `{}` booted with -proto_dist inet_tls; \
+             `{helper}` polls over a plaintext dist connection and cannot \
+             reach it. Returning false without retrying. Drive \
+             erly-erldist-tls-blocking directly to poll a TLS peer.",
+            self.node_name,
+        );
+        true
+    }
+
+    /// Whether the peer booted with `-proto_dist inet_tls`.
+    ///
+    /// A TLS-only node rejects every plaintext dist handshake with a TLS
+    /// alert, so the helpers that poll over a plaintext connection --
+    /// [`OtpFixture::wait_for_applications`] and
+    /// [`OtpFixture::wait_for_registered_name`] -- cannot work against
+    /// one. Both check this flag and return `false` immediately rather
+    /// than retrying until the budget expires. Tests that need to poll a
+    /// TLS peer must drive `erly-erldist-tls-blocking` themselves; the
+    /// harness library links only the plaintext client.
+    pub fn is_tls(&self) -> bool {
+        self.tls
+    }
+
     /// Default `ConnectOptions` pointing at this fixture's EPMD /
     /// dist pair, with 5-second connect / read / write timeouts.
     pub fn connect_options(&self) -> ConnectOptions {
@@ -1465,6 +1507,9 @@ impl OtpFixture {
     /// but `kernel` and `stdlib` are added to the running set slightly later
     /// in the OTP boot sequence.
     pub fn wait_for_applications(&self, required: &[&str], budget: Duration) -> bool {
+        if self.reject_plaintext_poll("wait_for_applications") {
+            return false;
+        }
         let local = self.local_identity("harness_appwait");
         let peer = self.peer_node_name();
         let deadline = Instant::now() + budget;
@@ -1543,6 +1588,9 @@ impl OtpFixture {
     ///
     /// [`wait_for_applications`]: OtpFixture::wait_for_applications
     pub fn wait_for_registered_name(&self, name: &str, budget: Duration) -> bool {
+        if self.reject_plaintext_poll("wait_for_registered_name") {
+            return false;
+        }
         let deadline = Instant::now() + budget;
         let mut opts = self.connect_options();
         opts.connect_timeout = Duration::from_secs(1);

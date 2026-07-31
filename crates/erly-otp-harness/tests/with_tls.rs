@@ -83,6 +83,30 @@ fn with_tls_boots_node_and_rpc_returns_node_name() {
         None => return, // toolchain unavailable; skip gracefully.
     };
 
+    assert!(
+        fixture.is_tls(),
+        "a fixture booted from a with_tls spec must report is_tls()"
+    );
+
+    // The plaintext-polling readiness helpers must decline immediately
+    // rather than retry a handshake the peer answers with a TLS alert.
+    // A generous budget makes the difference obvious: without the guard
+    // these spin for the full duration before returning false.
+    let started = Instant::now();
+    assert!(
+        !fixture.wait_for_applications(&["kernel"], Duration::from_secs(5)),
+        "wait_for_applications cannot reach a TLS-only peer"
+    );
+    assert!(
+        !fixture.wait_for_registered_name("nonexistent", Duration::from_secs(5)),
+        "wait_for_registered_name cannot reach a TLS-only peer"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "both helpers must decline immediately on a TLS peer, took {:?}",
+        started.elapsed()
+    );
+
     let node_name = fixture.node_name().to_owned();
     let peer = fixture.peer_node_name();
     let epmd_port = fixture.epmd_port();

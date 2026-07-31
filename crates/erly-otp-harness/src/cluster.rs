@@ -269,6 +269,10 @@ pub(crate) fn cluster_fixture_from_parts(
         cookie,
         peer_node_name,
         otp_version,
+        // The cluster path boots every node in plaintext; TLS cluster
+        // members are not supported (`_tls_conf_tempdir` is likewise
+        // always `None` here).
+        tls: false,
         _companion_tempdir: None,
         _tls_conf_tempdir: None,
     })

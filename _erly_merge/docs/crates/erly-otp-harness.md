@@ -276,6 +276,18 @@ impl OtpFixture {
     pub fn cookie(&self) -> &str;
     pub fn otp_version(&self) -> Option<&str>;
 
+    /// Whether the peer booted with `-proto_dist inet_tls`.
+    /// `true` for a fixture started from a `with_tls` spec.
+    /// A TLS-only node rejects every plaintext dist handshake,
+    /// so `wait_for_applications` and
+    /// `wait_for_registered_name` -- both of which poll over a
+    /// plaintext connection -- return `false` immediately when
+    /// this is set, printing the reason. Tests that need to
+    /// poll a TLS peer drive `erly-erldist-tls-blocking`
+    /// themselves; the harness library links only the
+    /// plaintext client (the TLS client is a dev-dependency).
+    pub fn is_tls(&self) -> bool;
+
     /// Default `ConnectOptions` pointing at this fixture's
     /// EPMD / dist pair, with 5-second connect / read /
     /// write timeouts.
@@ -295,7 +307,8 @@ impl OtpFixture {
     /// `budget` elapses. Polls `erlang:whereis(Name)` via a
     /// fresh dist connection on each attempt. Returns `true`
     /// once `whereis` returns a Pid; `false` on budget
-    /// exhaustion.
+    /// exhaustion, and immediately (with a diagnostic on
+    /// stderr) when `is_tls()`.
     ///
     /// Companion to `wait_for_applications`: that one waits for
     /// OTP applications; this waits for arbitrary registered
@@ -314,7 +327,8 @@ impl OtpFixture {
 
     /// Wait until all `required` OTP application names are running on
     /// the peer (via `application:which_applications/0`), or `budget`
-    /// elapses. Returns `true` once all are present; `false` on timeout.
+    /// elapses. Returns `true` once all are present; `false` on timeout,
+    /// and immediately (with a diagnostic on stderr) when `is_tls()`.
     pub fn wait_for_applications(&self, required: &[&str], budget: Duration) -> bool;
 
     /// Compile Erlang `source` via the fixture-selected `erlc`
