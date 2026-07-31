@@ -210,25 +210,28 @@ pub enum Vsn {
 ### Error type
 
 ```text
+pub use erly_etf::TermDescription;
+
 pub enum AppResourceError {
     /// The top-level term is not the canonical 3-tuple
     /// `{application, Name, Properties}`.
-    NotApplicationTuple,
+    NotApplicationTuple { got: TermDescription },
 
     /// The application name slot is not an atom.
-    NameNotAtom,
+    NameNotAtom { got: TermDescription },
 
     /// The properties slot is not a proper list.
-    PropertiesNotList,
+    PropertiesNotList { got: TermDescription },
 
     /// A property entry is not a `{Key, Value}` 2-tuple.
-    PropertyNotKeyValue,
+    PropertyNotKeyValue { got: TermDescription },
 
     /// A typed property's value has the wrong shape (e.g.
     /// `modules` is not a list of atoms, `vsn` is not a string).
     PropertyValueShape {
         property: &'static str,
-        detail: String,
+        detail: &'static str,
+        got: TermDescription,
     },
 
     /// Source-level parse error from `erly-erl-term`.

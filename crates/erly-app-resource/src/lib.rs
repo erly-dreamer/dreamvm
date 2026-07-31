@@ -84,7 +84,7 @@ mod types;
 
 pub mod error;
 
-pub use error::AppResourceError;
+pub use error::{AppResourceError, TermDescription};
 pub use print::render;
 pub use types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 

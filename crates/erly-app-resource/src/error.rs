@@ -7,34 +7,51 @@
 
 use thiserror::Error;
 
+pub use erly_etf::TermDescription;
+
 /// Error returned by [`crate::from_term`] and [`crate::from_source_bytes`]
 /// when the input does not conform to the `.app` resource grammar.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AppResourceError {
     /// The top-level term is not the canonical 3-tuple
     /// `{application, Name, Properties}`.
-    #[error("top-level term is not the canonical {{application, Name, Properties}} 3-tuple")]
-    NotApplicationTuple,
+    #[error("top-level term is not the canonical {{application, Name, Properties}} 3-tuple: {got}")]
+    NotApplicationTuple {
+        /// Description of what was found instead.
+        got: TermDescription,
+    },
 
     /// The application name slot is not an atom.
-    #[error("application name is not an atom")]
-    NameNotAtom,
+    #[error("application name is not an atom: {got}")]
+    NameNotAtom {
+        /// Description of what was found instead.
+        got: TermDescription,
+    },
 
     /// The properties slot is not a proper list.
-    #[error("properties slot is not a proper list")]
-    PropertiesNotList,
+    #[error("properties slot is not a proper list: {got}")]
+    PropertiesNotList {
+        /// Description of what was found instead.
+        got: TermDescription,
+    },
 
-    /// A property entry is not a `{{Key, Value}}` 2-tuple.
-    #[error("property entry is not a {{Key, Value}} 2-tuple")]
-    PropertyNotKeyValue,
+    /// A property entry is not a `{Key, Value}` 2-tuple.
+    #[error("property entry is not a {{Key, Value}} 2-tuple: {got}")]
+    PropertyNotKeyValue {
+        /// Description of what was found instead.
+        got: TermDescription,
+    },
 
     /// A typed property's value has the wrong shape.
-    #[error("property {property} has wrong value shape: {detail}")]
+    #[error("property {property} has wrong value shape: {detail} (got {got})")]
     PropertyValueShape {
         /// The property key whose value was rejected (e.g. `"modules"`).
         property: &'static str,
-        /// Human-readable description of what was wrong with the value.
-        detail: String,
+        /// Human-readable description of what the property's value should
+        /// have been. The offending shape lives in `got`.
+        detail: &'static str,
+        /// Description of the offending term's shape.
+        got: TermDescription,
     },
 
     /// Source-level parse error from `erly-erl-term`.

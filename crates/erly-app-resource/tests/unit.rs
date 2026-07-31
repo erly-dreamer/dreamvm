@@ -73,26 +73,38 @@ fn kv(key: &str, val: Term) -> Term {
 #[test]
 fn err_not_application_tuple_bare_atom() {
     let term = atom("whatever");
-    assert_eq!(from_term(&term), Err(AppResourceError::NotApplicationTuple));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::NotApplicationTuple { .. })
+    ));
 }
 
 #[test]
 fn err_not_application_tuple_wrong_arity() {
     let term = tuple(vec![atom("application"), atom("foo")]);
-    assert_eq!(from_term(&term), Err(AppResourceError::NotApplicationTuple));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::NotApplicationTuple { .. })
+    ));
 }
 
 #[test]
 fn err_not_application_tuple_wrong_tag() {
     // First element is not the atom `application`.
     let term = tuple(vec![atom("release"), atom("foo"), nil()]);
-    assert_eq!(from_term(&term), Err(AppResourceError::NotApplicationTuple));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::NotApplicationTuple { .. })
+    ));
 }
 
 #[test]
 fn err_not_application_tuple_integer_tag() {
     let term = tuple(vec![Term::SmallInteger(1), atom("foo"), nil()]);
-    assert_eq!(from_term(&term), Err(AppResourceError::NotApplicationTuple));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::NotApplicationTuple { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -102,13 +114,19 @@ fn err_not_application_tuple_integer_tag() {
 #[test]
 fn err_name_not_atom_string() {
     let term = tuple(vec![atom("application"), charlist("foo"), nil()]);
-    assert_eq!(from_term(&term), Err(AppResourceError::NameNotAtom));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::NameNotAtom { .. })
+    ));
 }
 
 #[test]
 fn err_name_not_atom_integer() {
     let term = tuple(vec![atom("application"), Term::SmallInteger(42), nil()]);
-    assert_eq!(from_term(&term), Err(AppResourceError::NameNotAtom));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::NameNotAtom { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -118,7 +136,10 @@ fn err_name_not_atom_integer() {
 #[test]
 fn err_properties_not_list_atom() {
     let term = tuple(vec![atom("application"), atom("foo"), atom("bad")]);
-    assert_eq!(from_term(&term), Err(AppResourceError::PropertiesNotList));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::PropertiesNotList { .. })
+    ));
 }
 
 #[test]
@@ -131,7 +152,10 @@ fn err_properties_not_list_improper() {
             tail: Box::new(atom("improper_tail")),
         },
     ]);
-    assert_eq!(from_term(&term), Err(AppResourceError::PropertiesNotList));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::PropertiesNotList { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -141,7 +165,10 @@ fn err_properties_not_list_improper() {
 #[test]
 fn err_property_not_key_value_bare_atom() {
     let term = app_tuple("foo", vec![atom("not_a_kv")]);
-    assert_eq!(from_term(&term), Err(AppResourceError::PropertyNotKeyValue));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::PropertyNotKeyValue { .. })
+    ));
 }
 
 #[test]
@@ -150,14 +177,20 @@ fn err_property_not_key_value_triple() {
         "foo",
         vec![tuple(vec![atom("k"), atom("v"), atom("extra")])],
     );
-    assert_eq!(from_term(&term), Err(AppResourceError::PropertyNotKeyValue));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::PropertyNotKeyValue { .. })
+    ));
 }
 
 #[test]
 fn err_property_not_key_value_key_not_atom() {
     // Key is an integer, not an atom.
     let term = app_tuple("foo", vec![tuple(vec![Term::SmallInteger(1), nil()])]);
-    assert_eq!(from_term(&term), Err(AppResourceError::PropertyNotKeyValue));
+    assert!(matches!(
+        from_term(&term),
+        Err(AppResourceError::PropertyNotKeyValue { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------
