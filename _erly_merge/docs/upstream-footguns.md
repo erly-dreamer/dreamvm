@@ -1565,6 +1565,40 @@ maintainer action, never an agent one.
   placement and measures the spawned shape before concluding anything about the
   scheduler.
 
+### `bitvec` 1.0.1 panics instead of erroring on a malformed `BitSeq`, and Gleam 1.16.0 pins that version
+
+- **Audit:** are you deserializing a hand-built, fuzzed, or otherwise
+  untrusted `BitSeq` / `BitSlice` / `BitVec` through a `bitvec` that
+  resolves to 1.0.x? Which lockfile decides that -- yours, or the
+  pinned Gleam compiler's?
+- **What bit us:** `BitSeqVisitor::assemble` in `bitvec` 1.0.1
+  (`src/serdes/slice.rs:210-218`) ends with
+
+  ```rust
+  (self.func)(data, head, bits as usize).map_err(|_| todo!())
+  ```
+
+  `func` returns `Result<Out, BitSpanError<T>>`, and every way that
+  can fail is reachable from the wire: a `head` index past the
+  element width, a `bits` count that overruns the deserialized
+  data, a region longer than `BitSlice`'s maximum. The `todo!()`
+  turns each of them into a panic on the deserialization path
+  rather than a `serde` error the caller can handle -- the same
+  shape as the `expect` in `erly-ei-term`'s `strtod_value` above,
+  in someone else's crate.
+- **Real upstream bug?** Yes, and already fixed: 1.1.1 replaced the
+  `todo!()` with `E::custom(format_args!("invalid BitSeq: {e:?}"))`
+  (`src/serdes/slice.rs:213-225`). Nothing to file.
+- **Mitigation:** N/A for erly's own code -- no erly crate depends on
+  `bitvec`. It arrives only under `erly-gleam-cache`'s `gleam-core`
+  dev-dependency (directly, and again through `sourcemap`), and the
+  erly workspace lockfile unifies on 1.1.1, which has the fix. The
+  entry is here because Gleam 1.16.0's own `Cargo.lock` pins 1.0.1,
+  so the *pinned compiler binary* still aborts where it should
+  return an error, and because a future `bitvec` pin in this
+  workspace would silently reintroduce it. Check the resolved
+  version, not the requirement, before feeding it untrusted bytes.
+
 ## Gleam codegen and module names
 
 ### Gleam applies its atom escaper to remote calls but not to the `-module` attribute
