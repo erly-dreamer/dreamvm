@@ -127,10 +127,12 @@ impl Pid {
 impl fmt::Display for Pid {
     /// Display as `<node.id.serial>` -- an erly-specific debug-friendly format
     /// showing the node atom, id, and serial. This is **not** byte-equal to OTP
-    /// shell output: OTP prints `<creation.id.serial>` for local pids (no node
-    /// atom, creation value in the first position). The erly format is chosen
-    /// for human-readability in tool output and log messages where the originating
-    /// node name is more useful than the creation counter.
+    /// shell output: OTP prints `<channel.number.serial>` where `channel` is the
+    /// atom-table index of the originating node name (0 for the local node; see
+    /// erts/emulator/beam/erl_node_container_utils.h `dist_entry_channel_no`),
+    /// with no node atom shown. The erly format is chosen for human-readability
+    /// in tool output and log messages where the originating node name is more
+    /// useful than an opaque numeric index.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<{}.{}.{}>", self.node, self.id, self.serial)
     }

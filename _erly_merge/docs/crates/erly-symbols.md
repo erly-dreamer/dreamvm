@@ -323,9 +323,15 @@ implemented or classified as out-of-domain above.
   A 3-element all-zero slice similarly returns `&[0, 0, 0]`. The two refs
   preserve different encoded lengths but compare equal under OTP value
   identity.
-- `Pid::Display` documented honestly as a erly-specific debug-friendly
-  format (not OTP shell output). `NodeName::parse` permissive-validation
-  rationale documented in the struct-level doc comment.
+- `Pid`, `Port`, and `Ref` `Display` documented honestly as
+  erly-specific debug-friendly formats (not OTP shell output):
+  each places the node atom where OTP places the numeric node
+  channel number (the atom-table index of the node name, 0 for
+  the local node). `Ref::Display` additionally prints its id
+  words in encoded (`Ref::ids`) order where OTP's printer walks
+  them from the highest index down. `NodeName::parse`
+  permissive-validation rationale documented in the struct-level
+  doc comment.
 - `Atom::from_latin1` doc comment records the no-inverse design decision:
   the wire-format re-encoding inverse is `erly-etf`'s responsibility.
 

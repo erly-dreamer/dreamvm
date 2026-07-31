@@ -74,10 +74,11 @@ impl Port {
 impl fmt::Display for Port {
     /// Display as `#Port<node.id>` -- an erly-specific debug-friendly format
     /// showing the node atom and id. This is **not** byte-equal to OTP shell
-    /// output: OTP prints `#Port<creation.id>` with the numeric creation value
-    /// in the first position. The erly format is chosen for human-readability
-    /// in tool output and log messages where the originating node name is more
-    /// useful than the creation counter.
+    /// output: OTP prints `#Port<channel.id>` where `channel` is the
+    /// atom-table index of the originating node name (0 for the local node),
+    /// with no node atom shown. The erly format is chosen for human-
+    /// readability in tool output and log messages where the originating node
+    /// name is more useful than an opaque numeric index.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "#Port<{}.{}>", self.node, self.id)
     }

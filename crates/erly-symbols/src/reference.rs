@@ -223,7 +223,27 @@ impl fmt::Debug for Ref {
 }
 
 impl fmt::Display for Ref {
-    /// Display as `#Ref<node.id0.id1...>` -- analogous to the Erlang shell format.
+    /// Display as `#Ref<node.id0.id1...>` -- an erly-specific debug-friendly
+    /// format showing the node atom followed by the id words in [`Ref::ids`]
+    /// (encoded) order. This is **not** byte-equal to OTP shell output, which
+    /// diverges on both fields:
+    ///
+    /// - OTP leads with the node *channel number*, not the node atom: the
+    ///   atom-table index of the originating node name, or 0 for the local
+    ///   node (`erts/emulator/beam/erl_node_container_utils.h`
+    ///   `dist_entry_channel_no`). The node name itself is never shown.
+    /// - OTP prints the id words from the highest index down to zero
+    ///   (`erts/emulator/beam/erl_printf_term.c`, the `REF_DEF` arm loops
+    ///   `for (i = ref_no_numbers(wobj)-1; i >= 0; i--)`); erly prints them
+    ///   in encoded order so `Display` agrees with [`Ref::ids`], [`Debug`],
+    ///   and the wire layout. `erlang:ref_to_list/1` and `io_lib:write/1`
+    ///   both route through that same printer.
+    ///
+    /// [`FromStr`] parses this erly form, not OTP's. The format is chosen
+    /// for human-readability in tool output and log messages, where the
+    /// originating node name is more useful than an opaque numeric index.
+    ///
+    /// [`Debug`]: fmt::Debug
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("#Ref<")?;
         write_atom_name(f, self.node.as_str())?;
