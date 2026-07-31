@@ -237,10 +237,24 @@ fn report(
         }
     }
     if !stale.is_empty() {
+        if !problems.is_empty() {
+            problems.push('\n');
+        }
         problems.push_str(&format!(
-            "\ncheck-reexports: {} baseline entries no longer describe a real gap. \
-             The ledger only shrinks -- delete these lines from {}:\n",
+            "check-reexports: {} baseline {} no longer {} a real gap. \
+             The ledger only shrinks -- delete {} from {}:\n",
             stale.len(),
+            if stale.len() == 1 { "entry" } else { "entries" },
+            if stale.len() == 1 {
+                "describes"
+            } else {
+                "describe"
+            },
+            if stale.len() == 1 {
+                "this line"
+            } else {
+                "these lines"
+            },
             baseline_path.display()
         ));
         for (crate_name, key) in stale {
@@ -887,7 +901,8 @@ mod tests {
             "todo".to_string(),
         )]);
         let err = report(&[], &baseline, Path::new("baseline.txt")).unwrap_err();
-        assert!(err.contains("no longer describe a real gap"), "{err}");
+        assert!(err.contains("no longer describes a real gap"), "{err}");
+        assert!(err.contains("erly_etf::Term"), "{err}");
     }
 
     #[test]
