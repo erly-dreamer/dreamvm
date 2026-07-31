@@ -106,18 +106,10 @@ erly-cluster	erly_system_info::SystemFlagPrevious	domain-module type, nameable a
 erly-cluster	erly_system_info::SystemInfo	domain-module type, nameable as erly_cluster::system::SystemInfo: system.rs re-exports it and the root's own signatures spell system::SystemInfo, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-cluster	erly_system_info::SystemInfoKey	domain-module type, nameable as erly_cluster::system::SystemInfoKey: system.rs re-exports it and the root's own signatures spell system::SystemInfoKey, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-cluster	erly_system_info::SystemInfoValue	domain-module type, nameable as erly_cluster::system::SystemInfoValue: system.rs re-exports it and the root's own signatures spell system::SystemInfoValue, so no caller needs an erly-system-info dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster-mutate	erly_code::CodeError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_code::PurgeResult	domain-module type, nameable as erly_cluster_mutate::code::PurgeResult: code.rs re-exports it and the root's own signatures spell code::PurgeResult, so no caller needs an erly-code dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-cluster-mutate	erly_code::SoftPurgeResult	domain-module type, nameable as erly_cluster_mutate::code::SoftPurgeResult: code.rs re-exports it and the root's own signatures spell code::SoftPurgeResult, so no caller needs an erly-code dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster-mutate	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
-erly-cluster-mutate	erly_etf::Term	todo:pre-dates-the-gate
-erly-cluster-mutate	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_supervisor::RestartChildOk	domain-module type, nameable as erly_cluster_mutate::supervisor::RestartChildOk: supervisor.rs re-exports it and the root's own signatures spell supervisor::RestartChildOk, so no caller needs an erly-supervisor dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-cluster-mutate	erly_supervisor::StartChildResult	domain-module type, nameable as erly_cluster_mutate::supervisor::StartChildResult: supervisor.rs re-exports it and the root's own signatures spell supervisor::StartChildResult, so no caller needs an erly-supervisor dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-cluster-mutate	erly_supervisor::SupervisorError	todo:pre-dates-the-gate
-erly-cluster-mutate	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-cluster-mutate	erly_symbols::AtomError	todo:pre-dates-the-gate
-erly-cluster-mutate	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-code	erly_etf::Term	todo:pre-dates-the-gate
 erly-code	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-code-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate

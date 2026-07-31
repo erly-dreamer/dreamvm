@@ -215,8 +215,26 @@ the toolkit crate.
 
 ## Scope
 
-Submodule structure mirrors `erly-cluster`. Each verb follows
-the same pattern as the read-only sibling:
+Submodule structure mirrors `erly-cluster`, and so does the re-export
+split: a type the root itself spells is re-exported at the root; a type
+that belongs to one domain is re-exported by that domain's module and
+named `module::Type` by the signatures that return it.
+
+```rust
+// Crate-wide -- root.
+pub use erly_code::CodeError;
+pub use erly_erldist::{Adapter, DistEvent, DistMessage, NodeDownReason};
+pub use erly_etf::Term;
+pub use erly_rpc::{PendingId, Rpc, SpawnNotNegotiated, Status};
+pub use erly_supervisor::SupervisorError;
+pub use erly_symbols::{Atom, AtomError, Pid};
+
+// Domain-owned -- the module that deals in them.
+// code::{PurgeResult, SoftPurgeResult},
+// supervisor::{RestartChildOk, StartChildResult}
+```
+
+Each verb follows the same pattern as the read-only sibling:
 
 ```text
 pub fn <verb>(

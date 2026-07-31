@@ -104,6 +104,25 @@ pub use error::{MutateError, ReplyParseError, SessionError, TermDescription};
 pub use erly_erldist::{DistEvent, DistMessage};
 pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
 
+// Crate-wide vocabulary, spelled by the root itself rather than by one
+// of the six domain modules. (`code::PurgeResult`,
+// `supervisor::StartChildResult` and their siblings are domain-owned and
+// stay re-exported by the module that deals in them, which is how the
+// root's own signatures name them.)
+//
+// `Rpc` is the first argument of every verb and of `MutateSession::new`;
+// `Term` is what `ReplyParser::parse` consumes and what
+// `process::exit` takes as the exit reason; `Atom` and `Pid` are the
+// identity types the verbs take. `NodeDownReason` is carried by
+// `SessionError::NodeDown`, and `AtomError`, `CodeError` and
+// `SupervisorError` are the typed sources on `MutateError::BadName` and
+// `ReplyParseError::{CodeCodec, SupervisorCodec}`.
+pub use erly_code::CodeError;
+pub use erly_erldist::NodeDownReason;
+pub use erly_etf::Term;
+pub use erly_supervisor::SupervisorError;
+pub use erly_symbols::{Atom, AtomError, Pid};
+
 // ---------------------------------------------------------------------------
 // ReplyParser<T>
 // ---------------------------------------------------------------------------
@@ -157,8 +176,7 @@ pub use erly_erldist::Adapter;
 
 use std::time::{Duration, Instant};
 
-use erly_erldist::NodeDownReason;
-use erly_rpc::Rpc;
+pub use erly_rpc::Rpc;
 
 /// Ergonomics layer that collapses the (build, send, poll, parse) dance
 /// into a single method call.
