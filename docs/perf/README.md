@@ -59,14 +59,15 @@ confirms the ordinary selector-free Stored archive and detached-image
 configuration without repeating the completed A/B.
 The [generated AOT measurement](aot-generated-measurement.md) runbook records
 the private generated-executable build, size, startup, resource, and counter
-boundary. The first
-[generated AOT baseline](runs/aot-generated-2026-07-30.md) retains the clean
-artifact and counter evidence and keeps the product boundary internal. Its wall
-rows are explicitly contended-host smoke, not performance claims. The
-[matched generated AOT control](runs/aot-generated-fallback-2026-07-30.md)
-attributes a `2.496944` instruction ratio and exact 26,216-byte executable
-delta to retained AOT for one recursive fixture. Its wall and RSS rows remain
-loaded-host smoke. The
+boundary. The initial
+[generated AOT baseline](runs/aot-generated-2026-07-30.md) and
+[matched control](runs/aot-generated-fallback-2026-07-30.md) preserve the
+pre-resume regression evidence. The current
+[quiet-host workload matrix](runs/aot-generated-matrix-2026-07-31.md) records
+the resume-fixed retained workload at `0.927594` times fallback instructions,
+a neutral typed-bytecode control, the exact 40,160-byte executable delta, and
+the complete build, readiness, fault, and RSS inventory. It finds no meaningful
+readiness or RSS advantage and keeps the product boundary internal. The
 [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
 retains the earlier offline-inspection method. AOT remains internal and
 unavailable as a supported user workflow.
@@ -75,6 +76,9 @@ The
 maps compatibility-only work to its normal, dirty, resource, load, and ETF
 paths and names the existing component measurements without claiming a
 universal Rustler/native speed ratio.
+The [CLI nextest concurrency check](runs/nextest-cli-concurrency-2026-07-31.md)
+records why process-heavy CLI integration tests retain an eight-binary cap
+while nextest slow reports remain distinct from termination.
 
 ## Record an experiment
 

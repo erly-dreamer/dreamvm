@@ -22,13 +22,13 @@ The current portfolio is:
 - [Boot performance](boot-performance.md): preserve the adopted measured Stored
   archive default and production image-detached path; dormant BootImage cleanup
   and the historical `<100 ms` idea remain paused.
-- [Build-time AOT](aot.md): paused after canonical recipes, the private object
-  consumer, strict import validation, and the ordinary-leaf object proof, before
-  complete module emission and executable integration.
+- [Build-time AOT](aot.md): active at private semantic certification after
+  complete module emission, generated executable integration, retained runtime
+  binding, three-tier differential proof, and quiet-host measurement.
 
-The active sequence prioritizes critical and high correctness findings plus
-remaining OTP parity. AOT and further NIF-cost automation remain paused;
-finishing another arc does not implicitly resume either program.
+The active AOT sequence is independent of delegated correctness finding work.
+Further NIF-cost automation remains paused. AOT stays private until its
+semantic matrix and product-decision gates close.
 
 The four plans are intentionally not release diaries. Completed implementation
 belongs in crate scopes and public documentation, durable decisions in ADRs,

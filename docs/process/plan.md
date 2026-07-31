@@ -63,10 +63,13 @@ Deterministic complete-module objects and manifests, static archive retention,
 exact descriptor discovery, generated-project registration, and ordinary
 retained execution are complete on the baseline target. Recursive SCC and
 fused-wrapper entries now bind their complete generation-local context group
-before publication, and a generated release executes that retained fused graph
-with the pinned C BEAM result. Reload and tracing certification, differential
-coverage, measurements, and the product decision remain open. The capability
-stays internal and absent from user-facing claims. See the
+before publication. Reload, old-code, tracing, deoptimization, retained
+resume, and typed fallback have generated and focused certification. One
+ordinary generated workload proves retained AOT, cold typed bytecode, and hot
+dynamic JIT produce the pinned OTP result with exact tier evidence. The
+quiet-host build, size, readiness, fault, RSS, and instruction inventory is
+complete. Broader semantic-matrix coverage and the product decision remain
+open. The capability stays internal and absent from user-facing claims. See the
 [AOT plan](../plans/aot.md) and ADR 0038.
 
 ## Parallel obligations

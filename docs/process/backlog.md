@@ -748,11 +748,12 @@ flake means the isolation is incomplete.
   redesign it only behind new evidence, as sequenced in the
   [boot performance plan](../plans/boot-performance.md). ADR 0039 and the crate
   scopes remain the artifact and admission authorities.
-- **Build-time AOT.** The symbol graph and canonical definition recipes are
-  complete, and work has resumed at the minimum object-consumer/import
-  validation boundary. The [build-time AOT plan](../plans/aot.md) retains the
-  open object, assembly, registration, equivalence, and measurement phases; ADR
-  0038 and the native/JIT crate scopes remain the contract authorities.
+- **Build-time AOT.** Deterministic objects, manifests, generated static
+  linking, exact registration, recursive retained resume, and the quiet-host
+  measurement inventory are complete on the baseline target. The
+  [build-time AOT plan](../plans/aot.md) retains the open semantic matrix and
+  product decision; ADR 0038 and the native/JIT crate scopes remain the
+  contract authorities. Keep the capability private until those gates close.
 - **Deployment targets.** Design WASM, embedded, and unikernel targets when the
   beyond-BEAM program starts. They are parked, not declined.
 - **Distribution serve loop.** Extract the duplicated daemon

@@ -31,9 +31,12 @@ fallback. Separate generated releases prove specialization-miss replay for an
 ordinary retained entry and for a recursive group after native mutual-call
 descent. The retained recursive and fused deopt backstop retires complete
 publication groups until epoch reset. The remaining runtime-semantic
-certification is still open. A generated release now proves a retained
-self-tail loop crosses a scheduler slot with the same exact reduction charge as
-typed bytecode fallback. Typed-hot retained fused recursion now parks its
+certification is still open. One ordinary generated workload now proves
+retained AOT, cold typed bytecode, and hot dynamic JIT produce the pinned OTP
+result while tier-specific counters prove which path executed. A generated
+release also proves a retained self-tail loop crosses a scheduler slot with the
+same exact reduction charge as typed bytecode fallback. Typed-hot retained
+fused recursion now parks its
 native continuation and resumes through the exact retained wrapper instead of
 reconstructing interpreter frames at every scheduler slot. Focused `mf/1` and
 `mg/1` coverage proves exact results and reductions across multiple slots,
@@ -127,9 +130,10 @@ product-decision gate is complete.
 > old-generation coverage rejects retained text and executes the exact bytecode.
 > A generated release also enters a recursive retained group before a deep
 > arithmetic guard miss, then preserves the pinned `error:badarith` class and
-> reason through typed replay. A generated release rejects a fun-building entry
-> from retention and preserves pinned fun badarity handling through typed
-> bytecode. A mixed retained and rejected generated module also preserves the
+> reason through typed replay. A generated release retains a captured-fun
+> catalog definition while callable dispatch stays typed, and a rejected
+> badarity entry preserves pinned handling through typed bytecode. A mixed
+> retained and rejected generated module also preserves the
 > pinned immediate receive-timeout result through typed bytecode.
 > A module with no admitted definitions emits no artifact, and its empty-catalog
 > generated release preserves pinned reference-tagged self-send and matched
@@ -332,7 +336,7 @@ ownership and publication invariants that C BEAM does not expose.
   use, and process state. Release tests exercise real static archives, linker
   roots, section garbage collection, exact catalog discovery, deduplication by
   artifact identity, and named collision rejection.
-- [ ] Measure build time, object and executable size, boot-to-ready, faults,
+- [x] Measure build time, object and executable size, boot-to-ready, faults,
   RSS, instruction counts, and representative workloads before widening
   targets or combining AOT with BootImage/application packaging. The focused
   generated `rec_mutual:mf/1 40` comparison exposed retained full-unwind work:
@@ -342,12 +346,17 @@ ownership and publication invariants that C BEAM does not expose.
   `15,699,642,508` (`0.929202x`), with workload relative standard deviations
   of `0.00%` and `0.06%`. Its certified typed-bytecode float control records
   `19,349,535,777` versus `19,348,384,359` (`1.000060x`), with `0.00%`
-  variability for both rows. This closes stable representative-workload
-  instruction attribution and records exact object and executable sizes. Host
-  load rose from 5.31 to 15.15 during concurrent gates, so the captured build,
-  boot-to-ready, fault, and RSS rows remain diagnostic. Rerun those wall and
-  procfs boundaries on a quiet host before closing the broader measurement
-  gate or making a comparative claim.
+  variability for both rows. The quiet-host rerun records
+  `14,588,081,664` retained instructions versus `15,726,787,810` fallback
+  (`0.927594x`), while its typed control remains neutral at `1.000070x`.
+  It also records a 75.859-second cold generated build, a 0.554-second locked
+  warm build, and ten alternating readiness samples. AOT and fallback median
+  readiness were 43.367 ms and 43.493 ms. Median RSS was 268,772 KiB and
+  265,140 KiB, with the difference inside the AOT row's median absolute
+  deviation. The measurement inventory is complete, but it provides no stable
+  startup or RSS advantage. The product decision remains blocked on semantic
+  certification rather than a missing build, wall, fault, or RSS row. See the
+  [quiet-host matrix](../perf/runs/aot-generated-matrix-2026-07-31.md).
 - [ ] Decide whether the evidence justifies a supported public AOT workflow;
   until then keep all user-facing capability claims absent.
 
