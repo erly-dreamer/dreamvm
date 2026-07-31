@@ -2,7 +2,7 @@
 
 Status: ready
 Release: v0.1
-Layer: 4 (depends on `erly-symbols`, `erly-erl-ast`)
+Layer: 4 (depends on `erly-symbols`, `erly-erl-ast`, `erly-etf`)
 
 ## What this crate is
 
@@ -384,7 +384,7 @@ Same-access caveat per the project default.
 
 `Send + Sync + 'static`; sans-io per ADR 0002. Pure data
 + pure walkers. Std-only at the public surface plus
-`erly-symbols` and `erly-erl-ast`. No async, no salsa,
+`erly-symbols`, `erly-erl-ast`, and `erly-etf`. No async, no salsa,
 no logging.
 
 ## Open questions
