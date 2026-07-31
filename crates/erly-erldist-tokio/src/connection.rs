@@ -13,8 +13,8 @@ use tokio::net::TcpStream;
 use tokio::time;
 
 use erly_erldist::{
-    AsyncAdapter, AtomCacheStats, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo,
-    TrafficObserver,
+    AsyncAdapter, AtomCacheStats, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason,
+    PeerInfo, TrafficObserver,
 };
 use erly_symbols::NodeName;
 
@@ -463,6 +463,29 @@ where
         // Flush to the socket.
         let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;
         flush_write_buf(stream, &mut self.state).await
+    }
+
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<DistTokioError>> {
+        // The watermark is checked here, before the message is handed over,
+        // so a refusal can hand it back. `DistConnection::enqueue` applies the
+        // identical predicate, so its own `WriteBufferFull` is unreachable
+        // once this one has passed.
+        let pending_bytes = self.state.write_buf_len();
+        if pending_bytes >= self.state.max_pending_writes_bytes {
+            return Err(EnqueueError::BufferFull {
+                msg: Box::new(msg),
+                pending_bytes,
+            });
+        }
+        DistConnection::enqueue(self, msg).map_err(EnqueueError::Fatal)
+    }
+
+    fn try_flush(&mut self) -> Result<usize, DistTokioError> {
+        DistConnection::try_flush(self)
+    }
+
+    fn pending_write_bytes(&self) -> usize {
+        DistConnection::pending_write_bytes(self)
     }
 
     /// Drive the connection loop for up to one tick interval and return

@@ -147,6 +147,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DistConnection<S> {
     /// Non-blocking partial flush; returns bytes drained from the write buffer.
     pub fn try_flush(&mut self) -> Result<usize, DistTokioError>;
 
+    // The `AsyncAdapter` impl routes `enqueue` / `try_flush` /
+    // `pending_write_bytes` to these, mapping `WriteBufferFull` to
+    // `erly_erldist::EnqueueError::BufferFull` (which hands the message
+    // back) and every other error to `EnqueueError::Fatal`.
+
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> DistConnectionStats;
     pub async fn health_check(&mut self) -> Result<(), DistTokioError>;
@@ -274,7 +279,7 @@ pub enum DistTokioError {
     MissingMandatoryFlags { missing: DFlags },
     EncodeOnSend(DistError),
     DecodeAfterHandshake(DistError),
-    WriteBufferFull { pending_bytes: usize },
+    WriteBufferFull { pending_bytes: usize },  // queued >= max_pending_writes_bytes
     PeerNotResponding,
     InvalidConfig { reason: &'static str },
     TooManyPendingHandshakes { limit: u32 },

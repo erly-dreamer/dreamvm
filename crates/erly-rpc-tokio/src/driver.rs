@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use erly_erldist::{AsyncAdapter, DistEvent, DistMessage};
+use erly_erldist::{AsyncAdapter, DistEvent, DistMessage, EnqueueError};
 use erly_etf::Term;
 use erly_rpc::{ErpcOptions, PendingId, Rpc, SpawnNotNegotiated, Status};
 use erly_symbols::Atom;
@@ -224,6 +224,20 @@ pub struct AsyncRpcDriver<A: AsyncAdapter> {
     wakers: HashMap<PendingId, oneshot::Sender<CallOutcome>>,
     config: DriverConfig,
     step_count: usize,
+    /// Messages the adapter's outbound buffer had no room for, in the order
+    /// they were produced.
+    ///
+    /// `Rpc::take_outbound` and `Rpc::call` hand a message over with no way
+    /// to put it back, so a refused message is held here and retried at the
+    /// top of the next [`step`](AsyncRpcDriver::step). Once this is non-empty
+    /// every subsequent message joins it, because distribution is a single
+    /// ordered byte stream and a message that jumped the queue would arrive
+    /// out of order.
+    ///
+    /// Bounded in practice by the adapter's own watermark plus the number of
+    /// concurrent callers: each caller holds one in-flight request and parks
+    /// on its reply oneshot until its own timeout fires.
+    deferred_outbound: std::collections::VecDeque<DistMessage>,
 }
 
 impl<A: AsyncAdapter> AsyncRpcDriver<A> {
@@ -241,6 +255,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             wakers: HashMap::new(),
             config,
             step_count: 0,
+            deferred_outbound: std::collections::VecDeque::new(),
         }
     }
 
@@ -252,26 +267,99 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         self.rpc.cancel(pending_id);
     }
 
-    /// Issue an `rpc:call`, register the waker, and put the request on the
-    /// wire **before** returning.
+    /// Queue one outbound message and push whatever the socket will take.
+    ///
+    /// The driver's single outbound seam. Never awaits: `enqueue` appends to
+    /// the adapter's write buffer and `try_flush` moves what it can, leaving
+    /// any residual queued. Awaiting a full flush here would park the whole
+    /// driver task -- no inbound replies, no ticks, no `Closed` detection --
+    /// for as long as the peer declines to read, which wedges the connection
+    /// for every other caller sharing it.
+    ///
+    /// A message the adapter's buffer refuses is held in
+    /// [`deferred_outbound`](Self::deferred_outbound) and retried next step,
+    /// so backpressure delays a call rather than failing it. That is OTP's
+    /// behaviour: crossing the `+zdbbl` distribution-buffer busy limit
+    /// (`erts_dist_buf_busy_limit`, `erts/emulator/beam/dist.c`) suspends the
+    /// sending process rather than returning an error to it, and the caller's
+    /// own `gen:call` deadline is what eventually gives up. Here the caller is
+    /// parked on its reply oneshot and its per-call timeout plays that part.
+    ///
+    /// Only a fatal adapter error is an `Err`.
+    fn write_out(&mut self, msg: DistMessage) -> Result<(), A::Error> {
+        if !self.deferred_outbound.is_empty() {
+            // Ordering: something is already waiting, so this message must
+            // not overtake it on a single ordered byte stream.
+            self.deferred_outbound.push_back(msg);
+        } else {
+            match self.adapter.enqueue(msg) {
+                Ok(()) => {}
+                Err(EnqueueError::BufferFull { msg, .. }) => {
+                    self.deferred_outbound.push_back(*msg);
+                }
+                Err(EnqueueError::Fatal(e)) => return Err(e),
+            }
+        }
+        self.adapter.try_flush()?;
+        Ok(())
+    }
+
+    /// Re-offer deferred messages to the adapter, oldest first, stopping at
+    /// the first one the buffer still will not take.
+    fn flush_deferred(&mut self) -> Result<(), A::Error> {
+        while let Some(msg) = self.deferred_outbound.pop_front() {
+            match self.adapter.enqueue(msg) {
+                Ok(()) => {}
+                Err(EnqueueError::BufferFull { msg, .. }) => {
+                    self.deferred_outbound.push_front(*msg);
+                    break;
+                }
+                Err(EnqueueError::Fatal(e)) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes the adapter still has queued for the peer, plus the messages the
+    /// driver is holding because the adapter would not take them.
+    ///
+    /// A number that keeps climbing is a peer that has stopped reading. The
+    /// driver keeps polling inbound throughout, so the connection stays
+    /// diagnosable; individual calls resolve through their own timeouts.
+    pub fn pending_outbound(&self) -> (usize, usize) {
+        (
+            self.adapter.pending_write_bytes(),
+            self.deferred_outbound.len(),
+        )
+    }
+
+    /// Issue an `rpc:call`, register the waker, and queue the request
+    /// **before** returning.
     ///
     /// Returns the allocated [`PendingId`] so the caller can later issue a
-    /// [`cancel`](Self::cancel) if the call times out. The request is sent
-    /// through the adapter here rather than enqueued for a later
-    /// [`step`](Self::step): the caller's per-call timeout starts the
-    /// instant this returns, so the message must already be on the wire
-    /// (OTP starts the `gen:call` deadline only after the request is sent).
-    /// Deferring the send behind the bounded-outbound budget could let the
-    /// timer expire while the request is still queued locally, a false
-    /// timeout.
+    /// [`cancel`](Self::cancel) if the call times out. The request is queued
+    /// here rather than deferred to a later [`step`](Self::step): the
+    /// caller's per-call timeout starts the instant this returns, so the
+    /// message has to be in the adapter's outbound queue before then.
+    ///
+    /// Queued, not drained. OTP's deadline starts at the same point:
+    /// `gen:call/4` (`do_call/4` in `lib/stdlib/src/gen.erl`) calls
+    /// `erlang:send(Process, Msg, [noconnect])` and only then enters its
+    /// `receive ... after Timeout`, and for a remote destination that send
+    /// goes through `erts_dsig_send` (`erts/emulator/beam/dist.c`), which
+    /// appends to the distribution buffer and returns without waiting for the
+    /// bytes to reach the socket.
     ///
     /// The allocated [`PendingId`] is always returned so the loop can hand
     /// it to the caller and let the registered waker carry the outcome. On
-    /// a send failure the second tuple element is `Err`: the loop resolves
-    /// the connection as node-down, which drains this call's waker with
-    /// [`CallOutcome::Closed`]. Surfacing a failed send as node-down avoids
-    /// leaving an orphaned pending entry that a late reply could
-    /// resurrect.
+    /// a fatal adapter failure the second tuple element is `Err`: the loop
+    /// resolves the connection as node-down, which drains this call's waker
+    /// with [`CallOutcome::Closed`]. Surfacing a failed send as node-down
+    /// avoids leaving an orphaned pending entry that a late reply could
+    /// resurrect. Backpressure is not a failure: if the outbound buffer is at
+    /// its watermark the pending is cancelled and the waker fires with
+    /// [`CallOutcome::WriteBufferFull`], and the second element stays `Ok`
+    /// so the connection keeps running.
     pub async fn issue_call(
         &mut self,
         module: Atom,
@@ -281,15 +369,16 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     ) -> (PendingId, Result<(), A::Error>) {
         let (pending_id, msg) = self.rpc.call(module, function, args);
         self.wakers.insert(pending_id, reply_tx);
-        let send_result = self.adapter.send(msg).await;
+        let send_result = self.write_out(msg);
         (pending_id, send_result)
     }
 
-    /// Issue a legacy `rpc:cast` by putting its rex request on the wire.
+    /// Issue a legacy `rpc:cast` by queueing its rex request.
     ///
     /// No [`PendingId`] or reply waker is allocated. This is the
     /// runtime-owned send half of
     /// [`AsyncClient::try_rpc_cast`](crate::AsyncClient::try_rpc_cast).
+    ///
     pub async fn issue_cast(
         &mut self,
         module: Atom,
@@ -297,7 +386,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         args: Term,
     ) -> Result<(), A::Error> {
         let msg = self.rpc.cast(module, function, args);
-        self.adapter.send(msg).await
+        self.write_out(msg)
     }
 
     /// Issue an `erpc:call` via the modern `spawn_request` path, register the
@@ -340,7 +429,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             }
         };
         self.wakers.insert(pending_id, reply_tx);
-        let send_result = self.adapter.send(msg).await;
+        let send_result = self.write_out(msg);
         Ok((pending_id, send_result))
     }
 
@@ -364,7 +453,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         args: Vec<Term>,
     ) -> Result<Result<(), A::Error>, SpawnNotNegotiated> {
         let msg: DistMessage = self.rpc.erpc_cast(module, function, args)?;
-        Ok(self.adapter.send(msg).await)
+        Ok(self.write_out(msg))
     }
 
     /// Run one inbound-event cycle plus bounded outbound sends, then yield.
@@ -440,16 +529,43 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         // `self_pid`). Caller `rpc:call` requests are NOT queued here -- they
         // go straight to the wire in `issue_call` so the caller's timeout
         // starts only after the request is sent (see `issue_call`).
+        // Re-offer anything a full buffer refused earlier, before taking
+        // anything new: the deferred queue is FIFO over a single ordered
+        // byte stream.
+        if let Err(e) = self.flush_deferred() {
+            self.close_and_drain_wakers();
+            return StepResult::AdapterError(Box::new(e));
+        }
+
         let mut sent = 0;
-        while sent < self.config.max_outbound_per_step {
+        while sent < self.config.max_outbound_per_step && self.deferred_outbound.is_empty() {
             let Some(msg) = self.rpc.take_outbound() else {
                 break;
             };
-            if let Err(e) = self.adapter.send(msg).await {
-                self.close_and_drain_wakers();
-                return StepResult::AdapterError(Box::new(e));
+            match self.adapter.enqueue(msg) {
+                Ok(()) => {}
+                // Held, not dropped: `take_outbound` hands the message over
+                // with no way to put it back, and an auto-reply (a `noproc`
+                // MONITOR_P_EXIT answering a peer's monitor) is a signal the
+                // peer is waiting on. Stop draining; the loop condition sees
+                // the non-empty deferral and the next step retries.
+                Err(EnqueueError::BufferFull { msg, .. }) => {
+                    self.deferred_outbound.push_back(*msg);
+                }
+                Err(EnqueueError::Fatal(e)) => {
+                    self.close_and_drain_wakers();
+                    return StepResult::AdapterError(Box::new(e));
+                }
             }
             sent += 1;
+        }
+
+        // Flush every step, not only when something was enqueued above: a
+        // residual left by an earlier partial flush has to drain as the peer
+        // catches up, and nothing else drives it.
+        if let Err(e) = self.adapter.try_flush() {
+            self.close_and_drain_wakers();
+            return StepResult::AdapterError(Box::new(e));
         }
 
         StepResult::Continue

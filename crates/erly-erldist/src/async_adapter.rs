@@ -19,7 +19,66 @@
 //!    free. Allocation cost is trivial; callers never touch `poll()`
 //!    directly (they go through typed client methods).
 
+use std::fmt;
+
 use crate::{DFlags, DistEvent, DistMessage};
+
+/// Why [`LocalAsyncAdapter::enqueue`] could not take a message.
+///
+/// The two cases need opposite handling, which is why `enqueue` does not
+/// reuse the adapter's own error type the way
+/// [`send`](LocalAsyncAdapter::send) does: `send` errors are uniformly fatal,
+/// `enqueue` errors are not.
+#[derive(Debug)]
+pub enum EnqueueError<E> {
+    /// The adapter's outbound buffer is at its configured watermark. **Not
+    /// fatal**: the connection is healthy, the peer is merely behind. This
+    /// one message was not queued; everything already queued is still on its
+    /// way out. Surface the condition to the caller whose message did not fit
+    /// and keep driving the connection.
+    BufferFull {
+        /// The message that was not queued, handed back so the caller can
+        /// hold it and retry. An adapter decides the watermark **before**
+        /// touching the message precisely so it can return it: feeding it to
+        /// the codec and then dropping the encoded bytes would advance the
+        /// connection's atom cache without the peer ever seeing the frame.
+        ///
+        /// Boxed to keep the enum small; the allocation only happens on the
+        /// refusal path.
+        msg: Box<DistMessage>,
+        /// Bytes already queued in the adapter's outbound buffer. An adapter
+        /// whose outbound seam is a message queue rather than a byte buffer
+        /// (a route into another task, say) reports its queue depth here; the
+        /// number is a backpressure magnitude either way, not a wire length.
+        pending_bytes: usize,
+    },
+    /// The adapter failed for any other reason (encode failure, closed
+    /// connection). Fatal, exactly like a [`send`](LocalAsyncAdapter::send)
+    /// error: the distribution transport is a single ordered byte stream, so
+    /// a message that could not be encoded or queued leaves a hole in it.
+    Fatal(E),
+}
+
+impl<E: fmt::Display> fmt::Display for EnqueueError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BufferFull { pending_bytes, .. } => write!(
+                f,
+                "outbound buffer at its watermark with {pending_bytes} bytes queued"
+            ),
+            Self::Fatal(e) => write!(f, "enqueue failed: {e}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for EnqueueError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BufferFull { .. } => None,
+            Self::Fatal(e) => Some(e),
+        }
+    }
+}
 
 /// Async I/O adapter for the distribution state machine, non-`Send` variant.
 ///
@@ -61,6 +120,66 @@ pub trait LocalAsyncAdapter {
     /// surface an error once the connection is genuinely lost. Surfacing a
     /// transient send failure would tear down a healthy connection.
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+
+    /// Encode a distribution message and append it to the outbound buffer
+    /// **without touching the socket**.
+    ///
+    /// The accumulating half of [`send`](Self::send): where `send` encodes and
+    /// then awaits a full flush, this returns as soon as the bytes are queued.
+    /// Deliberately a plain `fn`, not an `async fn` -- a driver that
+    /// multiplexes command intake with inbound polling on one task must be
+    /// structurally incapable of parking on the outbound path, or a peer that
+    /// stops reading wedges the whole connection for every other caller
+    /// sharing it.
+    ///
+    /// Pair with [`try_flush`](Self::try_flush) to move whatever the socket
+    /// will take; the residual stays queued.
+    ///
+    /// # OTP semantics
+    ///
+    /// This is the model OTP uses. `gen:call/4` (`lib/stdlib/src/gen.erl`,
+    /// `do_call/4`) sends with `erlang:send(Process, Msg, [noconnect])` and
+    /// only then enters its `receive ... after Timeout`, so the deadline
+    /// starts when the send *returns*. For a remote destination that send
+    /// goes through `erts_dsig_send` (`erts/emulator/beam/dist.c`), which
+    /// appends to the distribution buffer and returns without waiting for the
+    /// bytes to reach the socket. A sender only waits once the queue crosses
+    /// the `+zdbbl` busy limit (`erts_dist_buf_busy_limit`).
+    ///
+    /// # Error contract
+    ///
+    /// Differs from [`send`](Self::send)'s, which is uniformly fatal.
+    /// [`EnqueueError::BufferFull`] is backpressure, not a dead connection:
+    /// it hands the message back so the caller can hold it and retry, and the
+    /// connection keeps running. [`EnqueueError::Fatal`] is fatal on `send`'s
+    /// terms.
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>>;
+
+    /// Push as many queued bytes to the socket as it will take right now,
+    /// returning the number flushed.
+    ///
+    /// Never parks: a socket that is not writable yields `Ok(0)` and leaves
+    /// the residual queued for the next call. Drive this every cycle, not
+    /// only after an [`enqueue`](Self::enqueue), so a buffer that accumulated
+    /// against a slow peer drains as the peer catches up.
+    ///
+    /// # Error contract
+    ///
+    /// Same as [`send`](Self::send): an error is fatal. A merely-not-writable
+    /// socket is `Ok(0)`, not an error.
+    fn try_flush(&mut self) -> Result<usize, Self::Error>;
+
+    /// Bytes currently queued in the outbound buffer.
+    ///
+    /// Zero means everything handed to [`enqueue`](Self::enqueue) or
+    /// [`send`](Self::send) has reached the socket. A number that keeps
+    /// climbing across [`try_flush`](Self::try_flush) calls is a peer that is
+    /// not reading; it is the quantity a caller watches to apply its own
+    /// backpressure before [`EnqueueError::BufferFull`] fires.
+    ///
+    /// Same unit caveat as [`EnqueueError::BufferFull`]: an adapter whose
+    /// outbound seam is a message queue reports queue depth, not bytes.
+    fn pending_write_bytes(&self) -> usize;
 
     /// Receive available events, waiting until at least one event arrives or
     /// the transport closes. Returns a batch (possibly empty on a clean

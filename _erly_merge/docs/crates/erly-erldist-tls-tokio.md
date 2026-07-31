@@ -160,6 +160,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsDistConnection<S> {
     /// Non-blocking partial flush over TLS; returns plaintext bytes drained.
     pub fn try_flush(&mut self) -> Result<usize, TlsDistTokioError>;
 
+    // The `AsyncAdapter` impl routes `enqueue` / `try_flush` /
+    // `pending_write_bytes` to these, mapping `WriteBufferFull` to
+    // `erly_erldist::EnqueueError::BufferFull` (which hands the message
+    // back) and every other error to `EnqueueError::Fatal`.
+
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> TlsDistConnectionStats;
     pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>);
@@ -261,7 +266,7 @@ pub enum TlsDistTokioError {
     MissingMandatoryFlags { missing: DFlags },
     EncodeOnSend(#[source] DistError),
     DecodeAfterHandshake(#[source] DistError),
-    WriteBufferFull { pending_bytes: usize },
+    WriteBufferFull { pending_bytes: usize },  // queued >= max_pending_writes_bytes
     InvalidConfig { reason: &'static str },
     Closed,
     HealthCheckMismatch,

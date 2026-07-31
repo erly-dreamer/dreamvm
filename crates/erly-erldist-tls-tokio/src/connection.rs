@@ -28,7 +28,7 @@ use tokio_rustls::TlsStream;
 
 use erly_erldist::{
     AsyncAdapter, AtomCacheStats, Connection, DFlags, DistError, DistEvent, DistMessage,
-    NodeDownReason, PeerInfo, TrafficObserver,
+    EnqueueError, NodeDownReason, PeerInfo, TrafficObserver,
 };
 use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
 use erly_symbols::NodeName;
@@ -217,17 +217,22 @@ impl TlsDistState {
         if self.closed_signaled {
             return Err(TlsDistTokioError::Closed);
         }
-        let conn = self.connection.as_mut().ok_or(TlsDistTokioError::Closed)?;
-
-        let encoded = conn.send(msg).map_err(TlsDistTokioError::EncodeOnSend)?;
-
-        let new_len = self.write_buf.len() + encoded.len();
-        if new_len > self.max_pending_writes_bytes {
-            return Err(TlsDistTokioError::WriteBufferFull {
-                pending_bytes: new_len,
-            });
+        // Decide the watermark BEFORE handing the message to the codec.
+        // `Connection::send` advances the outbound atom cache as it encodes,
+        // so refusing after that point would leave our cache claiming the
+        // peer has seen atoms whose frame we then dropped -- a divergence the
+        // peer can never recover from. Comparing the already-queued length
+        // against the limit (rather than the post-append length) also mirrors
+        // OTP, whose `+zdbbl` check is `qsize >= erts_dist_buf_busy_limit`
+        // in `erts/emulator/beam/dist.c`; the buffer may overshoot by at most
+        // one message.
+        let pending_bytes = self.write_buf.len();
+        if pending_bytes >= self.max_pending_writes_bytes {
+            return Err(TlsDistTokioError::WriteBufferFull { pending_bytes });
         }
 
+        let conn = self.connection.as_mut().ok_or(TlsDistTokioError::Closed)?;
+        let encoded = conn.send(msg).map_err(TlsDistTokioError::EncodeOnSend)?;
         self.write_buf.extend_from_slice(&encoded);
         self.check_backpressure();
         self.messages_sent += 1;
@@ -677,6 +682,29 @@ where
                 Err(e)
             }
         }
+    }
+
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<TlsDistTokioError>> {
+        // The watermark is checked here, before the message is handed over,
+        // so a refusal can hand it back. `TlsDistConnection::enqueue` applies the
+        // identical predicate, so its own `WriteBufferFull` is unreachable
+        // once this one has passed.
+        let pending_bytes = self.state.write_buf_len();
+        if pending_bytes >= self.state.max_pending_writes_bytes {
+            return Err(EnqueueError::BufferFull {
+                msg: Box::new(msg),
+                pending_bytes,
+            });
+        }
+        TlsDistConnection::enqueue(self, msg).map_err(EnqueueError::Fatal)
+    }
+
+    fn try_flush(&mut self) -> Result<usize, TlsDistTokioError> {
+        TlsDistConnection::try_flush(self)
+    }
+
+    fn pending_write_bytes(&self) -> usize {
+        TlsDistConnection::pending_write_bytes(self)
     }
 
     /// Receive available events, waiting until at least one arrives.

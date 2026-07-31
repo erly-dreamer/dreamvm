@@ -45,13 +45,17 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     pub async fn step(&mut self) -> StepResult;
 
     /// Issue an `rpc:call`: allocate a PendingId from the Rpc,
-    /// register the waker, and put the request on the wire via
-    /// the adapter BEFORE returning. The PendingId is always
+    /// register the waker, and queue the request through the
+    /// adapter BEFORE returning. The PendingId is always
     /// returned (for later cancellation); the `Result` is the
-    /// send outcome. Sending here -- rather than enqueuing for
-    /// the next `step()` -- keeps a caller's per-call timeout
-    /// honest: it starts only after the request is on the wire
-    /// (OTP `gen:call` starts its deadline only after sending).
+    /// adapter outcome. Queueing here -- rather than deferring
+    /// to the next `step()` -- keeps a caller's per-call timeout
+    /// honest: it starts only once the request is in the
+    /// outbound queue. Queued, not drained: OTP's `gen:call`
+    /// deadline likewise starts at `erlang:send` returning, and
+    /// for a remote destination that appends to the distribution
+    /// buffer (`erts_dsig_send`, `erts/emulator/beam/dist.c`)
+    /// without waiting for the socket.
     pub async fn issue_call(
         &mut self,
         module: Atom,
@@ -89,6 +93,14 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// Cancel a pending call: drop the waker and call
     /// Rpc::cancel(id). Idempotent.
     pub fn cancel(&mut self, pending_id: PendingId);
+
+    /// Outbound backlog: (bytes the adapter still has queued,
+    /// messages the driver is holding because the adapter's
+    /// buffer refused them). Both climbing means a peer that has
+    /// stopped reading; the driver keeps polling inbound
+    /// throughout and individual calls resolve through their own
+    /// timeouts.
+    pub fn pending_outbound(&self) -> (usize, usize);
 
     /// Shutdown: drain pending wakers (each receives a Closed
     /// signal) and return. The adapter is dropped; no send is
@@ -547,8 +559,28 @@ its own `step` equivalent, because `AsyncRpcDriver`'s fields
 are private and cannot be borrowed out of an externally-owned
 driver. The standalone path (`AsyncClient` / `drive_loop`)
 issues calls via `DriverCmd::IssueCall`; the pool path owns
-its own actor loop. Caller `rpc:call` requests are put on the
-wire inside `issue_call` before the `PendingId` is returned,
-so a caller's per-call timeout starts only after the request
-is on the wire (OTP `gen:call` starts its deadline only after
-sending).
+its own actor loop. Caller `rpc:call` requests are queued
+inside `issue_call` before the `PendingId` is returned, so a
+caller's per-call timeout starts only once the request is in
+the outbound queue (OTP `gen:call` starts its deadline when
+`erlang:send` returns, which for a remote destination is
+queue insertion, not wire departure).
+
+### Outbound backpressure
+
+The driver never awaits a full flush. `issue_call` and the
+`step()` auto-reply drain go through `AsyncAdapter::enqueue`
+plus one `try_flush` per step; awaiting the flush would park
+the whole driver task -- no inbound replies, no ticks, no
+`Closed` detection -- for as long as a peer declined to read,
+wedging the connection for every caller sharing it.
+
+A message the adapter's watermark refuses is held in the
+driver's deferred queue and retried at the top of the next
+`step()`, oldest first; once that queue is non-empty every
+subsequent message joins it, because distribution is a single
+ordered byte stream. Nothing is dropped and no error variant
+is manufactured: the caller stays parked on its reply oneshot
+and its own per-call timeout is what eventually gives up.
+That is what OTP does at the `+zdbbl` busy limit, where the
+sending process is suspended rather than failed.

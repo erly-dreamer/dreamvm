@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage};
+use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError};
 use erly_etf::Term;
 use erly_otp_harness::mock::extract_alias;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
@@ -132,15 +132,40 @@ impl PipelineAdapter {
     }
 }
 
-impl AsyncAdapter for PipelineAdapter {
-    type Error = PipelineError;
-
-    async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+impl PipelineAdapter {
+    /// The record-the-message step shared by [`AsyncAdapter::send`] and
+    /// [`AsyncAdapter::enqueue`]. This adapter has no socket, so the two
+    /// differ only in that `send` is `async`.
+    fn record_send(&mut self, msg: DistMessage) -> Result<(), PipelineError> {
         self.sends += 1;
         if let Some(alias) = extract_alias(&msg) {
             self.pending.push_back(alias);
         }
         Ok(())
+    }
+}
+
+impl AsyncAdapter for PipelineAdapter {
+    type Error = PipelineError;
+
+    async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+        self.record_send(msg)
+    }
+
+    /// Records the message exactly as [`AsyncAdapter::send`] does; this
+    /// adapter buffers nothing, so nothing is ever left to flush.
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+        self.record_send(msg).map_err(EnqueueError::Fatal)
+    }
+
+    /// Always `Ok(0)`: [`AsyncAdapter::enqueue`] left nothing queued.
+    fn try_flush(&mut self) -> Result<usize, Self::Error> {
+        Ok(0)
+    }
+
+    /// Always `0`: this adapter records messages rather than buffering bytes.
+    fn pending_write_bytes(&self) -> usize {
+        0
     }
 
     async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {

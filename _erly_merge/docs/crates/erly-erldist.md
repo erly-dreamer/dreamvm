@@ -1049,11 +1049,46 @@ pub trait Adapter {
 pub trait LocalAsyncAdapter {
     type Error: std::error::Error + Send + Sync + 'static;
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>>;
+    fn try_flush(&mut self) -> Result<usize, Self::Error>;
+    fn pending_write_bytes(&self) -> usize;
     async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error>;
     fn negotiated_flags(&self) -> DFlags;
 }
 pub trait AsyncAdapter: LocalAsyncAdapter + Send { /* generated */ }
+
+pub enum EnqueueError<E> {
+    BufferFull { msg: Box<DistMessage>, pending_bytes: usize },
+    Fatal(E),
+}
 ```
+
+**Accumulating-producer seam.** `send` awaits until every byte
+has left; `enqueue` / `try_flush` are the non-parking pair, and
+they are deliberately plain `fn`s so a driver multiplexing
+command intake with inbound polling on one task is structurally
+incapable of stalling its outbound path. A peer that stops
+reading otherwise fills both socket buffers and parks the driver
+task inside the write: no inbound replies, no ticks, no `Closed`
+detection, for every caller sharing the connection.
+
+This is OTP's model, not a relaxation of it. `gen:call/4`
+(`do_call/4` in `lib/stdlib/src/gen.erl`) sends with
+`erlang:send(Process, Msg, [noconnect])` and only then enters
+its `receive ... after Timeout`; for a remote destination that
+send runs `erts_dsig_send` (`erts/emulator/beam/dist.c`), which
+appends to the distribution buffer and returns without waiting
+for the socket. A sender waits only once the queue crosses the
+`+zdbbl` busy limit (`erts_dist_buf_busy_limit`).
+
+`EnqueueError` splits the two cases that need opposite handling.
+`BufferFull` is backpressure, not a dead connection: it hands
+the message back so the caller can hold it and retry, and the
+connection keeps running. Handing it back is a requirement, not
+a convenience -- an adapter that fed the message to its codec
+before deciding the watermark would advance the outbound atom
+cache for a frame the peer never sees. `Fatal` carries the
+adapter's own error and is fatal on `send`'s terms.
 
 **Closure contract.** When the underlying transport closes
 (peer EOF, missed-tick timeout, socket I/O error,

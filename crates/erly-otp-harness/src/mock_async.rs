@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, NodeDownReason};
+use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason};
 use erly_etf::Term;
 use erly_symbols::{Pid, Ref};
 
@@ -267,10 +267,11 @@ impl MockAsyncAdapter {
     }
 }
 
-impl AsyncAdapter for MockAsyncAdapter {
-    type Error = MockAsyncError;
-
-    async fn send(&mut self, msg: DistMessage) -> Result<(), MockAsyncError> {
+impl MockAsyncAdapter {
+    /// The mode-dependent record-the-message step shared by
+    /// [`AsyncAdapter::send`] and [`AsyncAdapter::enqueue`]. The mock has no
+    /// socket, so the two differ only in that `send` is `async`.
+    fn record_send(&mut self, msg: DistMessage) -> Result<(), MockAsyncError> {
         match &mut self.mode {
             Mode::Failing => Err(MockAsyncError("send failure")),
             Mode::Replies { pending_alias, .. } => {
@@ -319,6 +320,30 @@ impl AsyncAdapter for MockAsyncAdapter {
                 Ok(())
             }
         }
+    }
+}
+
+impl AsyncAdapter for MockAsyncAdapter {
+    type Error = MockAsyncError;
+
+    async fn send(&mut self, msg: DistMessage) -> Result<(), MockAsyncError> {
+        self.record_send(msg)
+    }
+
+    /// Records the message exactly as [`AsyncAdapter::send`] does: the mock
+    /// has no socket, so nothing is ever left queued.
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<MockAsyncError>> {
+        self.record_send(msg).map_err(EnqueueError::Fatal)
+    }
+
+    /// Always `Ok(0)`: [`AsyncAdapter::enqueue`] left nothing to flush.
+    fn try_flush(&mut self) -> Result<usize, MockAsyncError> {
+        Ok(0)
+    }
+
+    /// Always `0`: the mock records messages rather than buffering bytes.
+    fn pending_write_bytes(&self) -> usize {
+        0
     }
 
     async fn poll(&mut self) -> Result<Vec<DistEvent>, MockAsyncError> {

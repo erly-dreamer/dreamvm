@@ -233,7 +233,7 @@ fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_erldist::{DFlags, DistMessage, MonitorTarget};
+    use erly_erldist::{DFlags, DistMessage, EnqueueError, MonitorTarget};
     use erly_otp_harness::mock_async::mock_local_caller;
     use erly_symbols::{Atom, Pid, Ref};
 
@@ -259,6 +259,19 @@ mod tests {
         async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
             self.sent += 1;
             Ok(())
+        }
+
+        fn enqueue(&mut self, _msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            self.sent += 1;
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            0
         }
 
         async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {

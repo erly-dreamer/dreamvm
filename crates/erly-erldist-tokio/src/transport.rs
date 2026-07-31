@@ -220,17 +220,22 @@ impl AsyncDistState {
         if self.closed_signaled {
             return Err(DistTokioError::Closed);
         }
-        let conn = self.connection.as_mut().ok_or(DistTokioError::Closed)?;
-
-        let encoded = conn.send(msg).map_err(DistTokioError::EncodeOnSend)?;
-
-        let new_len = self.write_buf.len() + encoded.len();
-        if new_len > self.max_pending_writes_bytes {
-            return Err(DistTokioError::WriteBufferFull {
-                pending_bytes: new_len,
-            });
+        // Decide the watermark BEFORE handing the message to the codec.
+        // `Connection::send` advances the outbound atom cache as it encodes,
+        // so refusing after that point would leave our cache claiming the
+        // peer has seen atoms whose frame we then dropped -- a divergence the
+        // peer can never recover from. Comparing the already-queued length
+        // against the limit (rather than the post-append length) also mirrors
+        // OTP, whose `+zdbbl` check is `qsize >= erts_dist_buf_busy_limit`
+        // in `erts/emulator/beam/dist.c`; the buffer may overshoot by at most
+        // one message.
+        let pending_bytes = self.write_buf.len();
+        if pending_bytes >= self.max_pending_writes_bytes {
+            return Err(DistTokioError::WriteBufferFull { pending_bytes });
         }
 
+        let conn = self.connection.as_mut().ok_or(DistTokioError::Closed)?;
+        let encoded = conn.send(msg).map_err(DistTokioError::EncodeOnSend)?;
         self.write_buf.extend_from_slice(&encoded);
         self.check_backpressure();
         self.messages_sent += 1;

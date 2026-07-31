@@ -562,3 +562,225 @@ async fn driver_panic_produces_driver_gone() {
         "error should mention DriverGone: {err_msg}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Outbound backpressure: a peer that never reads must not wedge the driver
+// ---------------------------------------------------------------------------
+
+mod stalled_peer {
+    //! The driver runs command intake and inbound polling on one task. If the
+    //! outbound path awaits a full flush, a peer that stops reading fills both
+    //! socket buffers and the task parks inside the write -- no inbound
+    //! replies, no ticks, no `Closed` detection -- for every caller sharing
+    //! the connection. These tests pin the accumulating-producer contract that
+    //! rules that out: `enqueue` and `try_flush` never park, and a refused
+    //! message is held rather than dropped.
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use erly_erldist::{
+        AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason,
+    };
+    use erly_etf::Term;
+    use erly_otp_harness::mock::atom;
+    use erly_otp_harness::mock_async::{MockAsyncError, mock_rpc};
+    use erly_rpc_tokio::{AsyncRpcDriver, StepResult};
+    use tokio::sync::oneshot;
+
+    /// A peer that has stopped reading: the socket accepts nothing, so
+    /// `try_flush` always reports zero bytes moved and the write buffer only
+    /// grows. `send` models the old await-until-drained path and never
+    /// returns, so any code path that still calls it hangs the test.
+    struct StalledPeerAdapter {
+        /// Encoded-message stand-in: one entry per queued message.
+        queued: Vec<DistMessage>,
+        /// Refuse `enqueue` past this many queued messages. Shared so a test
+        /// can lift the watermark mid-run (the peer starts reading again).
+        watermark: Arc<AtomicUsize>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl StalledPeerAdapter {
+        fn new(watermark: usize) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let watermark = Arc::new(AtomicUsize::new(watermark));
+            (
+                Self {
+                    queued: Vec::new(),
+                    watermark: Arc::clone(&watermark),
+                    polls: Arc::clone(&polls),
+                },
+                polls,
+                watermark,
+            )
+        }
+    }
+
+    impl AsyncAdapter for StalledPeerAdapter {
+        type Error = MockAsyncError;
+
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            // The peer never drains, so a full flush never completes.
+            std::future::pending().await
+        }
+
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            if self.queued.len() >= self.watermark.load(Ordering::SeqCst) {
+                return Err(EnqueueError::BufferFull {
+                    msg: Box::new(msg),
+                    pending_bytes: self.queued.len(),
+                });
+            }
+            self.queued.push(msg);
+            Ok(())
+        }
+
+        /// The socket takes nothing; everything stays queued.
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            self.queued.len()
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(vec![])
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    /// The regression: issuing a call and stepping the driver against a peer
+    /// that never reads must both complete. Under the await-until-drained
+    /// path `issue_call` never returns and `poll` is never reached.
+    #[tokio::test]
+    async fn a_peer_that_never_reads_does_not_wedge_the_driver() {
+        let (adapter, polls, _watermark) = StalledPeerAdapter::new(usize::MAX);
+        let mut driver = AsyncRpcDriver::new(adapter, mock_rpc());
+
+        for _ in 0..3 {
+            let (tx, _rx) = oneshot::channel();
+            let (_id, send) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                driver.issue_call(atom("m"), atom("f"), Term::Nil, tx),
+            )
+            .await
+            .expect("issue_call must not park on a stalled peer");
+            send.expect("backpressure is not a fatal adapter error");
+
+            let step = tokio::time::timeout(std::time::Duration::from_secs(1), driver.step())
+                .await
+                .expect("step must not park on a stalled peer");
+            assert!(matches!(step, StepResult::Continue), "{step:?}");
+        }
+
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            3,
+            "inbound polling must keep running while the outbound side is stalled"
+        );
+        let (pending_bytes, deferred) = driver.pending_outbound();
+        assert_eq!(pending_bytes, 3, "every request should still be queued");
+        assert_eq!(deferred, 0, "nothing was refused at an unlimited watermark");
+    }
+
+    /// A refused message is held, not dropped: it goes to the deferred queue
+    /// and reaches the adapter once the watermark lifts. Dropping it would
+    /// silently lose a request the caller is waiting on.
+    #[tokio::test]
+    async fn a_refused_message_is_deferred_and_later_delivered() {
+        let (adapter, _polls, watermark) = StalledPeerAdapter::new(1);
+        let mut driver = AsyncRpcDriver::new(adapter, mock_rpc());
+
+        // First call fits under the watermark; the second and third do not.
+        for _ in 0..3 {
+            let (tx, _rx) = oneshot::channel();
+            let (_id, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+            send.expect("backpressure is not a fatal adapter error");
+        }
+
+        let (pending_bytes, deferred) = driver.pending_outbound();
+        assert_eq!(pending_bytes, 1, "watermark of one message");
+        assert_eq!(deferred, 2, "the refused requests are held, not dropped");
+
+        // The connection is still usable: stepping does not tear it down.
+        let step = driver.step().await;
+        assert!(matches!(step, StepResult::Continue), "{step:?}");
+        assert_eq!(
+            driver.pending_outbound().1,
+            2,
+            "still refused while the watermark holds"
+        );
+
+        // Peer starts reading again: the deferred requests drain in order.
+        watermark.store(usize::MAX, Ordering::SeqCst);
+        let step = driver.step().await;
+        assert!(matches!(step, StepResult::Continue), "{step:?}");
+        assert_eq!(
+            driver.pending_outbound(),
+            (3, 0),
+            "both deferred requests reached the adapter"
+        );
+    }
+
+    /// A `Closed` event still resolves the connection while the outbound side
+    /// is stalled -- the case the wedge made undetectable.
+    #[tokio::test]
+    async fn a_close_is_still_observed_while_outbound_is_stalled() {
+        struct ClosingAdapter(StalledPeerAdapter, bool);
+
+        impl AsyncAdapter for ClosingAdapter {
+            type Error = MockAsyncError;
+
+            async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+                std::future::pending().await
+            }
+
+            fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+                self.0.enqueue(msg)
+            }
+
+            fn try_flush(&mut self) -> Result<usize, Self::Error> {
+                Ok(0)
+            }
+
+            fn pending_write_bytes(&self) -> usize {
+                self.0.pending_write_bytes()
+            }
+
+            async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+                tokio::task::yield_now().await;
+                if self.1 {
+                    return Ok(vec![]);
+                }
+                self.1 = true;
+                Ok(vec![DistEvent::Closed {
+                    reason: NodeDownReason::ConnectionClosed,
+                }])
+            }
+
+            fn negotiated_flags(&self) -> DFlags {
+                DFlags::default()
+            }
+        }
+
+        let (inner, _polls, _watermark) = StalledPeerAdapter::new(usize::MAX);
+        let mut driver = AsyncRpcDriver::new(ClosingAdapter(inner, false), mock_rpc());
+
+        let (tx, rx) = oneshot::channel();
+        let (_id, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+        send.expect("queued");
+
+        let step = tokio::time::timeout(std::time::Duration::from_secs(1), driver.step())
+            .await
+            .expect("step must not park");
+        assert!(matches!(step, StepResult::Closed { .. }), "{step:?}");
+        assert!(rx.await.is_ok(), "the waker is drained on close");
+    }
+}
