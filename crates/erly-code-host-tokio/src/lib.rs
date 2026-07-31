@@ -109,6 +109,10 @@ use erly_node_tokio::{MailboxEvent, Node, NodeError};
 /// clause. This includes `Message(_)` payloads that are not a
 /// `{code_call, _, _}` tuple.
 ///
+/// Ignored variants (`Exit`, `MonitorDown`, `Cast`, `SysCall`) return
+/// `Ok(None)` without acquiring the node substrate lock, so they do not
+/// contend the central mutex. Only `Message` and `GenCall` acquire the lock.
+///
 /// On success returns `Some(`[`CodeHostEvent::Replied`]`)` when a
 /// `{code_call, ...}` message was handled and a reply was sent, and `None`
 /// for all other paths (gen_call replies, ignored events, no-reply paths).
@@ -122,6 +126,16 @@ pub async fn handle_mailbox_event(
     node: &Node,
     event: MailboxEvent,
 ) -> Result<Option<CodeHostEvent>, CodeHostError<NodeError>> {
+    let event = SubstrateEvent::from(event);
+    // `CodeHost::handle_event` acts on exactly these two variants and returns
+    // `Ok(None)` for the rest without touching the substrate, so filtering
+    // here is behaviour-preserving and keeps ignored events off the lock.
+    if !matches!(
+        event,
+        SubstrateEvent::Message(_) | SubstrateEvent::GenCall { .. }
+    ) {
+        return Ok(None);
+    }
     let mut sub = node.substrate().await;
-    host.handle_event(&mut sub, SubstrateEvent::from(event))
+    host.handle_event(&mut sub, event)
 }

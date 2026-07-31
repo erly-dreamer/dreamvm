@@ -99,11 +99,15 @@ pub type IoHost<S> = erly_io_host_core::IoHost<erly_node_tokio::AsyncMailbox, S>
 
 /// Feed one [`MailboxEvent`] drained from the host's async mailbox into the host.
 ///
-/// Lifts `MailboxEvent::Message(t)` into a [`SubstrateEvent::Message`] and
-/// dispatches it to [`IoHost::handle_event`]. All other event types (exit,
-/// monitor-down, killed) are silently ignored: the io host only acts on plain
-/// `{io_request, ...}` messages. The io_protocol is carried by plain `!`
-/// messages rather than `'$gen_call'`, so no gen_call decoding is needed.
+/// Lifts the event into a [`SubstrateEvent`] (via the
+/// `From<MailboxEvent>` impl in `erly-node-tokio`) and dispatches it to
+/// [`IoHost::handle_event`]. Only `Message({io_request, ...})` events drive
+/// any work; all other variants (`Cast`, `Exit`, `MonitorDown`, `GenCall`,
+/// `SysCall`) are silently ignored and return `Ok(())` without acquiring the
+/// node substrate lock, so they do not contend the central mutex.
+///
+/// The io_protocol is carried by plain `!` messages rather than
+/// `'$gen_call'`, so no gen_call decoding is needed.
 ///
 /// # Errors
 ///
@@ -113,9 +117,15 @@ pub async fn handle_mailbox_event<S: IoSink>(
     node: &Node,
     event: MailboxEvent,
 ) -> Result<(), IoHostError<NodeError>> {
-    let MailboxEvent::Message(term) = event else {
+    let event = SubstrateEvent::from(event);
+    // `IoHost::handle_event` acts on exactly `Message` and returns `Ok(())`
+    // for the rest without touching the substrate, so filtering here is
+    // behaviour-preserving and keeps ignored events off the lock. A
+    // `{io_request, ...}` is a 4-tuple, so the `From` impl's `'$gen_cast'`
+    // pre-decode never diverts one into `Cast`.
+    if !matches!(event, SubstrateEvent::Message(_)) {
         return Ok(());
-    };
+    }
     let mut sub = node.substrate().await;
-    host.handle_event(&mut sub, SubstrateEvent::Message(term))
+    host.handle_event(&mut sub, event)
 }
