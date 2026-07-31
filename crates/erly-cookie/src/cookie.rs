@@ -266,9 +266,11 @@ pub fn ensure_default() -> Result<Cookie, CookieError> {
     // path if resolvable (OTP auth.erl:466), else no-path error.
     let create_path = home_path.or(xdg_path).ok_or(CookieError::NoHomeAndNoXdg)?;
 
-    create_at_path(&create_path)?;
-    // Re-read through the normal validation path.
-    read_from_path(&create_path)
+    // `create_at_path` already reads the freshly written file back through
+    // `read_from_path` (the normal validation path, which also double-checks
+    // our own generated output), so return its result directly rather than
+    // re-reading the file a second time.
+    create_at_path(&create_path)
 }
 
 /// Write a fresh cookie to `path`, set mode `0o400`, and return the cookie.
