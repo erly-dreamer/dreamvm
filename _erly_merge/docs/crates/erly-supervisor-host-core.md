@@ -372,6 +372,21 @@ enforcement (`docs/stewardship/resilience.md`).
 
 ---
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  substrate trait and event types this crate's public methods are generic
+  over.
+- `Atom`, `Pid`, `Ref` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+
 ## Design notes
 
 ### Generic over `NodeSubstrate` (ADR 0034) -- non-negotiable

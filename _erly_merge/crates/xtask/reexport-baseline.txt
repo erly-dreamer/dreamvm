@@ -368,21 +368,7 @@ erly-supervisor-host-blocking	erly_node_substrate::NodeSubstrate	todo:pre-dates-
 erly-supervisor-host-blocking	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-supervisor-host-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-supervisor-host-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-supervisor-host-core	erly_etf::Term	todo:pre-dates-the-gate
-erly-supervisor-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-supervisor-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
-erly-supervisor-host-core	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-supervisor-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-supervisor-host-core	erly_symbols::Ref	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_node_tokio::AsyncMailbox	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_node_tokio::NodeEvent	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-supervisor-host-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
+erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	nameable at the root already: the crate's `pub type SupervisorHostError` alias binds this type under that exact name, pinned to erly_node_tokio::NodeError, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-sys	erly_etf::Term	todo:pre-dates-the-gate
 erly-sys	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-sys	erly_symbols::Pid	todo:pre-dates-the-gate

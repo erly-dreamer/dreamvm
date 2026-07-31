@@ -121,3 +121,10 @@ pub use host::{
 };
 pub use restart::{AutoShutdown, RestartStrategy};
 pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown};
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
+pub use erly_symbols::{Atom, Pid, Ref};

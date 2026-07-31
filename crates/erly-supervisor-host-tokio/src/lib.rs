@@ -130,12 +130,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{
-    AsyncMailbox, MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term,
-};
+use erly_node_tokio::node_down_reason_term;
 use erly_supervisor_host_core::killed_term;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::Ref;
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_substrate::SubstrateEvent;
+pub use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError, NodeEvent};
+pub use erly_symbols::{Atom, Pid};
 
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildStatus, ChildType, Modules, PendingAwait, RestartStrategy,

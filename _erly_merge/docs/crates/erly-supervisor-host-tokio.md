@@ -205,6 +205,21 @@ operations the core does not yet support.
 
 ---
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `SubstrateEvent` (from `erly-node-substrate`) -- the substrate trait and
+  event types this crate's public methods are generic over.
+- `AsyncMailbox`, `MailboxEvent`, `Node`, `NodeError`, `NodeEvent` (from
+  `erly-node-tokio`) -- the node, mailbox and event types this bridge's
+  public functions take and return.
+- `Atom`, `Pid` (from `erly-symbols`) -- the identity types this crate's
+  public signatures take and return.
+
 ## Driving normal-completion in tests
 
 OTP's "process exits `normal` by returning from its loop, firing `DOWN(normal)`
