@@ -18,14 +18,13 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use super::shared::{otp_release, xtask_dir};
+use super::shared::{mise_exec_for_canonical, otp_release, xtask_dir};
 
 /// Copy OTP stdlib .beam files into the fixtures directory and compile the
 /// hand-written Erlang source fixtures.
 ///
-/// Requires OTP (`erl`, `erlc`) on `PATH` (pinned via `mise.toml`).
+/// Runs `erl` / `erlc` under the `mise.toml`-pinned canonical OTP.
 pub fn gen_behaviours_fixtures() -> Result<(), String> {
     let xtask_dir = xtask_dir();
     let workspace_root = xtask_dir
@@ -87,7 +86,7 @@ pub fn gen_behaviours_fixtures() -> Result<(), String> {
 
 /// Compile a single Erlang source file with `+debug_info` into `dest_dir`.
 fn compile_with_debug_info(src: &Path, dest_dir: &Path) -> Result<(), String> {
-    let status = Command::new("erlc")
+    let status = mise_exec_for_canonical("erlc")?
         .arg("+debug_info")
         .arg("-W0")
         .arg("-o")
@@ -109,7 +108,7 @@ fn compile_with_debug_info(src: &Path, dest_dir: &Path) -> Result<(), String> {
 /// Ask `erl` for `code:lib_dir(stdlib)` and return the path to its `ebin/`
 /// subdirectory.
 fn resolve_stdlib_ebin() -> Result<std::path::PathBuf, String> {
-    let out = Command::new("erl")
+    let out = mise_exec_for_canonical("erl")?
         .args([
             "-noshell",
             "-eval",

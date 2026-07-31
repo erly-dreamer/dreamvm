@@ -8,12 +8,11 @@
 //! Map entries get a structural-equality variant since ETF map encoding key
 //! order is non-deterministic (OTP may reorder keys).
 
-use std::process::Command;
-
 use serde::{Deserialize, Serialize};
 
 use super::shared::{
-    load_inputs, otp_release, render_body, run_probe, write_oracle_file, xtask_dir,
+    load_inputs, mise_exec_for_canonical, otp_release, render_body, run_probe, write_oracle_file,
+    xtask_dir,
 };
 
 const ERL_TERM_PROBE_REL: &str = "oracles/erl-term/probe.erl";
@@ -77,7 +76,7 @@ pub fn gen_erl_term_oracle() -> Result<(), String> {
 
     let release = otp_release()?;
 
-    let mut probe_cmd = Command::new("escript");
+    let mut probe_cmd = mise_exec_for_canonical("escript")?;
     probe_cmd.arg(&probe);
     let lines = run_probe(probe_cmd, &stdin_lines)?;
 

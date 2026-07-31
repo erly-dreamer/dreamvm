@@ -1,11 +1,12 @@
 //! ETS snapshot fixtures + oracle (erly-ets-snapshot differential oracle)
 
 use std::fs;
-use std::process::Command;
 
 use serde::Serialize;
 
-use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
+use super::shared::{
+    mise_exec_for_canonical, otp_release, render_body, run_probe, write_oracle_file, xtask_dir,
+};
 
 // ===========================================================================
 // gen-ets-snapshot-fixtures / gen-ets-snapshot-oracle
@@ -94,7 +95,7 @@ pub fn gen_ets_snapshot_fixtures() -> Result<(), String> {
             .to_string();
 
         eprintln!("gen-ets-snapshot-fixtures: generating {scenario} -> {dirname} ...");
-        let status = Command::new("escript")
+        let status = mise_exec_for_canonical("escript")?
             .arg(&script_path)
             .arg(scenario)
             .arg(&dest_str)
@@ -188,7 +189,7 @@ pub fn gen_ets_snapshot_oracle() -> Result<(), String> {
         })
         .collect::<Result<_, _>>()?;
 
-    let mut probe_cmd = Command::new("escript");
+    let mut probe_cmd = mise_exec_for_canonical("escript")?;
     probe_cmd.arg(&probe);
     let lines = run_probe(probe_cmd, &stdin_lines)?;
 

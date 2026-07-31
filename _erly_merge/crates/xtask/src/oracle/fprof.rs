@@ -7,7 +7,9 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use super::shared::{otp_release, render_body, run_command, write_oracle_file, xtask_dir};
+use super::shared::{
+    mise_exec_for_canonical, otp_release, render_body, run_command, write_oracle_file, xtask_dir,
+};
 
 // ===========================================================================
 // fprof fixtures + oracle (erly-fprof differential oracle)
@@ -69,7 +71,7 @@ pub fn gen_fprof_fixtures() -> Result<(), String> {
             .ok_or_else(|| format!("non-UTF-8 dest path: {dest_file:?}"))?
             .to_string();
         eprintln!("gen-fprof-fixtures: generating {scenario} -> {dirname} ...");
-        let status = Command::new("escript")
+        let status = mise_exec_for_canonical("escript")?
             .arg(&script_path)
             .arg(scenario)
             .arg(&dest_str)
@@ -282,7 +284,7 @@ fn run_fprof_probe(probe: &std::path::Path, stdin_lines: &[String]) -> Result<Ve
     use std::io::Write;
     use std::process::Stdio;
 
-    let mut child = Command::new("escript")
+    let mut child = mise_exec_for_canonical("escript")?
         .arg(probe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

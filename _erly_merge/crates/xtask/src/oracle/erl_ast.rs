@@ -7,12 +7,11 @@
 //! The Rust oracle test decodes absform_etf_hex, runs parse_forms, computes
 //! a matching fingerprint, and asserts equality per entry.
 
-use std::process::Command;
-
 use serde::{Deserialize, Serialize};
 
 use super::shared::{
-    load_inputs, otp_release, render_body, run_probe_blob, write_oracle_file, xtask_dir,
+    load_inputs, mise_exec_for_canonical, otp_release, render_body, run_probe_blob,
+    write_oracle_file, xtask_dir,
 };
 
 const ERL_AST_PROBE_REL: &str = "oracles/erl-ast/probe.erl";
@@ -82,7 +81,7 @@ pub fn gen_erl_ast_oracle() -> Result<(), String> {
 
     let release = otp_release()?;
 
-    let mut probe_cmd = Command::new("escript");
+    let mut probe_cmd = mise_exec_for_canonical("escript")?;
     probe_cmd.arg(&probe);
     let lines = run_probe_blob(probe_cmd, &blob, inputs.len())?;
 

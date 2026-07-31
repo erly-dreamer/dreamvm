@@ -7,7 +7,9 @@ use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
-use super::shared::{otp_release, render_body, write_oracle_file, xtask_dir};
+use super::shared::{
+    mise_exec_for_canonical, otp_release, render_body, write_oracle_file, xtask_dir,
+};
 
 // ===========================================================================
 // mnesia fixtures + oracle (erly-mnesia differential oracle)
@@ -84,7 +86,7 @@ pub fn gen_mnesia_fixtures() -> Result<(), String> {
             .ok_or_else(|| format!("non-UTF-8 dest path: {dest:?}"))?
             .to_string();
         eprintln!("gen-mnesia-fixtures: generating {scenario} -> {dirname} ...");
-        let status = Command::new("escript")
+        let status = mise_exec_for_canonical("escript")?
             .arg(&script_path)
             .arg(scenario)
             .arg(&dest_str)
@@ -201,7 +203,7 @@ pub fn gen_mnesia_oracle() -> Result<(), String> {
         })
         .collect::<Result<_, _>>()?;
 
-    let mut probe_cmd = Command::new("escript");
+    let mut probe_cmd = mise_exec_for_canonical("escript")?;
     probe_cmd.arg(&probe);
 
     // The probe emits a variable number of lines per directory

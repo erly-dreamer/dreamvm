@@ -10,11 +10,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Serialize;
 
-use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
+use super::shared::{
+    mise_exec_for_canonical, otp_release, render_body, run_probe, write_oracle_file, xtask_dir,
+};
 
 const CRASHDUMP_PROBE_REL: &str = "oracles/crashdump/probe.erl";
 const CRASHDUMP_ORACLE_REL: &str = "../erly-crashdump/tests/fixtures/crashdump_oracle.toml";
@@ -138,7 +139,7 @@ fn gen_dump_with_eval(dest_path: &Path, eval_expr: &str) -> Result<(), String> {
     let tmpdir = tempfile::tempdir().map_err(|e| format!("creating temp dir: {e}"))?;
     let dump_path = tmpdir.path().join("erl_crash.dump");
 
-    let mut cmd = Command::new("erl");
+    let mut cmd = mise_exec_for_canonical("erl")?;
     cmd.args(["-noshell", "-eval", eval_expr])
         .current_dir(tmpdir.path())
         .env(
@@ -213,7 +214,7 @@ pub fn gen_crashdump_oracle() -> Result<(), String> {
         })
         .collect::<Result<_, _>>()?;
 
-    let mut probe_cmd = Command::new("escript");
+    let mut probe_cmd = mise_exec_for_canonical("escript")?;
     probe_cmd.arg(&probe);
     let lines = run_probe(probe_cmd, &stdin_lines)?;
 

@@ -1,12 +1,11 @@
 //! ETF term-order oracle (erly-etf `compare_terms` vs OTP standard
 //! term order via `<` / `>`).
 
-use std::process::Command;
-
 use serde::{Deserialize, Serialize};
 
 use super::shared::{
-    load_inputs, otp_release, render_body, run_probe, write_oracle_file, xtask_dir,
+    load_inputs, mise_exec_for_canonical, otp_release, render_body, run_probe, write_oracle_file,
+    xtask_dir,
 };
 
 const PROBE_REL: &str = "oracles/etf-term-order/probe.erl";
@@ -68,7 +67,7 @@ pub fn gen_etf_term_order_oracle() -> Result<(), String> {
 
     let release = otp_release()?;
 
-    let mut probe_cmd = Command::new("escript");
+    let mut probe_cmd = mise_exec_for_canonical("escript")?;
     probe_cmd.arg(&probe);
     let lines = run_probe(probe_cmd, &stdin_lines)?;
 

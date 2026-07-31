@@ -86,6 +86,13 @@ helper `oracle::shared::mise_exec(version, command)` wraps this
 mechanic so individual gen commands do not re-implement the
 version-switching logic.
 
+Single-version generators — the ones that only ever run against
+the canonical pin — use the sibling
+`oracle::shared::mise_exec_for_canonical(command)`, which reads
+`otp-matrix.toml`'s `[canonical] erlang` and delegates to
+`mise_exec`. Between the two helpers, no oracle generator spawns
+`erl`, `erlc`, or `escript` from the ambient `PATH`.
+
 `--otp all` iterates every `[[erlang]]` row in top-level
 `otp-matrix.toml` (or a per-crate-declared subset) and writes
 fixtures for each. `mise.toml` still names the canonical
@@ -100,11 +107,13 @@ mise exec -- cargo xtask gen-<crate>-oracle
 mise exec -- cargo xtask gen-<crate>-fixtures
 ```
 
-This matters because `cargo xtask ...` may spawn `erl`,
-`escript`, `erlc`, or `elixirc` from the ambient `PATH`.
-`mise current` can report the intended repo pin while a plain
-shell still resolves an older installed executable. The
-mise-wrapped form makes the canonical toolchain explicit.
+The OTP binaries (`erl`, `erlc`, `escript`) are pinned inside
+xtask by the two helpers above, but the producer toolchains
+(`elixir`, `mix`, `rebar3`, `gleam`) are still spawned from the
+ambient `PATH` by some generators. `mise current` can report the
+intended repo pin while a plain shell still resolves an older
+installed executable. The mise-wrapped form makes the canonical
+toolchain explicit for those too.
 
 ## Oracle generation
 

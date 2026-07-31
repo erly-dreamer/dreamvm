@@ -6,11 +6,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Serialize;
 
-use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
+use super::shared::{
+    mise_exec_for_canonical, otp_release, render_body, run_probe, write_oracle_file, xtask_dir,
+};
 
 const TRACE_EVENTS_FIXTURE_DIR_REL: &str = "crates/erly-trace-events/tests/fixtures";
 
@@ -64,7 +65,7 @@ pub fn gen_trace_events_fixtures() -> Result<(), String> {
             .ok_or_else(|| format!("non-UTF-8 dest path: {:?}", dest))?
             .to_string();
 
-        let status = Command::new("escript")
+        let status = mise_exec_for_canonical("escript")?
             .arg(&script_path)
             .arg(scenario)
             .arg(&dest_str)
@@ -169,7 +170,7 @@ pub fn gen_trace_events_oracle() -> Result<(), String> {
         })
         .collect::<Result<_, _>>()?;
 
-    let mut probe_cmd = Command::new("escript");
+    let mut probe_cmd = mise_exec_for_canonical("escript")?;
     probe_cmd.arg(&probe);
     let lines = run_probe(probe_cmd, &stdin_lines)?;
 

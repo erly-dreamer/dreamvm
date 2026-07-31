@@ -8,9 +8,8 @@
 //!
 
 use std::fs;
-use std::process::Command;
 
-use super::shared::xtask_dir;
+use super::shared::{mise_exec_for_canonical, xtask_dir};
 
 /// Regenerate the erly-core-erlang differential oracle.
 pub fn gen_core_erlang_oracle() -> Result<(), String> {
@@ -62,7 +61,7 @@ pub fn gen_core_erlang_oracle() -> Result<(), String> {
 
         eprintln!("gen-core-erlang-oracle: compiling {stem}...");
 
-        let output = Command::new("escript")
+        let output = mise_exec_for_canonical("escript")?
             .arg(probe.as_os_str())
             .arg(input)
             .arg(outputs_dir.as_os_str())

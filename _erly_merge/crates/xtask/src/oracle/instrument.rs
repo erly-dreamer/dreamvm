@@ -2,11 +2,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Serialize;
 
-use super::shared::{otp_release, render_body, run_probe, write_oracle_file, xtask_dir};
+use super::shared::{
+    mise_exec_for_canonical, otp_release, render_body, run_probe, write_oracle_file, xtask_dir,
+};
 
 // ===========================================================================
 // erly-instrument
@@ -73,7 +74,7 @@ pub fn gen_instrument_fixtures() -> Result<(), String> {
             .ok_or_else(|| format!("non-UTF-8 dest path: {dest_dir:?}"))?
             .to_string();
         eprintln!("gen-instrument-fixtures: generating {scenario} ({kind}) ...");
-        let status = Command::new("escript")
+        let status = mise_exec_for_canonical("escript")?
             .arg(&script_path)
             .arg(scenario)
             .arg(kind)
@@ -183,7 +184,7 @@ pub fn gen_instrument_oracle() -> Result<(), String> {
         })
         .collect::<Result<_, _>>()?;
 
-    let mut probe_cmd = Command::new("escript");
+    let mut probe_cmd = mise_exec_for_canonical("escript")?;
     probe_cmd.arg(&probe);
     let lines = run_probe(probe_cmd, &stdin_lines)?;
 
