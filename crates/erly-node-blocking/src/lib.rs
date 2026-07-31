@@ -178,3 +178,14 @@ pub use node::Node;
 pub use send_target::{LinkTarget, SendTarget};
 pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 pub use system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
+
+// The identity and term vocabulary the Node's own surface speaks in, so a
+// consumer needs no direct dependency on the crate that defines it.
+// `NodeConfig::name` and `connect` take a `NodeName`; `spawn_local` /
+// `register_name` / `monitor` / `reply_spawn_request` deal in `Pid`, `Atom`,
+// `MonitorTarget` and `Ref`; `NodeError` and `NetKernelQueryKind` carry
+// `Atom` / `Pid` / `Term`; `MailboxEvent::MonitorDown` carries a
+// `MonitorDownTarget`.
+pub use erly_etf::Term;
+pub use erly_node_substrate::MonitorDownTarget;
+pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};

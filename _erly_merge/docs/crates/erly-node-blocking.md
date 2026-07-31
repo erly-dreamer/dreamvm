@@ -1200,6 +1200,26 @@ a blocking-node file host is never driven with a `get_until` request, so the op
 fails loud rather than silently dropping the apply (which would hang the caller
 awaiting its io_reply).
 
+#### Re-exports
+
+Every workspace type the surface above hands back or demands is nameable from
+the crate root, so a consumer needs no direct dependency on the defining crate:
+
+```text
+// Identity and term vocabulary. `NodeConfig::name` / `connect` take a
+// `NodeName`; `spawn_local` / `register_name` / `monitor` /
+// `reply_spawn_request` deal in `Pid`, `Atom`, `MonitorTarget` and `Ref`;
+// `NodeError` and `NetKernelQueryKind` carry `Atom` / `Pid` / `Term`;
+// `MailboxEvent::MonitorDown` carries a `MonitorDownTarget`.
+pub use erly_etf::Term;
+pub use erly_node_substrate::MonitorDownTarget;
+pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
+```
+
+Plus `DistConnection` (from `erly-erldist-blocking`) and the
+`SpawnMfa` / `SpawnOpts` / `SpawnRequest` / `SpawnResponse` set (from
+`erly-node-substrate`), both already re-exported and documented above.
+
 ### Hosting client-state machines
 
 Per ADR 0022, every client-style crate that synthesises caller
