@@ -1345,13 +1345,24 @@ fn data_diff(old: &HashMap<Term, Vec<Pid>>, new: &HashMap<Term, Vec<Pid>>) -> Ve
     // Deltas are emitted in Erlang standard term order over the union of the
     // two key sets, so a diff is reproducible regardless of `HashMap`
     // iteration order. `compare_terms` is the canonical comparator
-    // (`erly_etf::compare_terms`); `dedup` then collapses a key present in
-    // both maps, which is safe because equal terms sort adjacent. Two keys
-    // that are distinct but numerically equal (`1` and `1.0`) compare
-    // `Equal` and stay distinct entries, matching the maps that hold them.
-    let mut groups: Vec<&Term> = old.keys().chain(new.keys()).collect();
+    // (`erly_etf::compare_terms`).
+    //
+    // Deduplicate by map-key identity BEFORE sorting, not with `dedup` after.
+    // `dedup` collapses only *consecutive* elements equal under `PartialEq`,
+    // and `compare_terms` returns `Equal` for terms that are not `==`: `1` and
+    // `1.0` compare `Equal` but are distinct keys (`terms_equal` has no
+    // cross-variant numeric arm). A union of `[1, 1.0, 1]` is therefore
+    // already sorted, `dedup` collapses nothing, and the key present in both
+    // maps yields two identical `GroupDelta`s. Hashing on the key's own
+    // `Eq`/`Hash` -- the same relation the `HashMap`s use -- is both correct
+    // and cheaper than relying on sort adjacency.
+    let mut seen = std::collections::HashSet::new();
+    let mut groups: Vec<&Term> = old
+        .keys()
+        .chain(new.keys())
+        .filter(|g| seen.insert(*g))
+        .collect();
     groups.sort_by(|a, b| compare_terms(a, b));
-    groups.dedup();
 
     let mut deltas = Vec::new();
     for group in groups {
@@ -1413,12 +1424,55 @@ fn apply_deltas_to_local(local: &mut HashMap<Term, Vec<Pid>>, deltas: &[GroupDel
 
 #[cfg(test)]
 mod tests {
-    use super::multiset_sub;
+    use super::{data_diff, multiset_sub};
+    use erly_etf::{EtfFloat, Term};
     use erly_symbols::Pid;
+    use std::collections::HashMap;
 
     fn pid(id: u32) -> Pid {
         let node = erly_symbols::Atom::from_utf8(b"n@h").expect("valid atom");
         Pid::new(node, id, 0, 1)
+    }
+
+    /// A group key present in both maps must yield exactly one delta even when
+    /// a numerically-equal but distinct key sits between the two copies in
+    /// term order.
+    ///
+    /// `compare_terms` reports `SmallInteger(1)` and `Float(1.0)` as `Equal`
+    /// (Erlang standard term order compares numbers by value), while
+    /// `Term`'s `PartialEq` reports them distinct (`=:=` semantics, no
+    /// cross-variant numeric arm). A `sort_by(compare_terms)` + `dedup`
+    /// therefore leaves `[1, 1.0, 1]` untouched -- `dedup` collapses only
+    /// consecutive `PartialEq`-equal neighbours -- and emits `1` twice.
+    #[test]
+    fn data_diff_emits_one_delta_per_key_across_numeric_aliases() {
+        let int_key = Term::SmallInteger(1);
+        let float_key = Term::Float(EtfFloat::try_from(1.0).expect("finite"));
+
+        let mut old = HashMap::new();
+        old.insert(int_key.clone(), vec![pid(1)]);
+        old.insert(float_key.clone(), vec![pid(2)]);
+
+        // `1` is in both maps with a changed membership; `1.0` is unchanged
+        // and must be omitted entirely.
+        let mut new = HashMap::new();
+        new.insert(int_key.clone(), vec![pid(1), pid(3)]);
+        new.insert(float_key.clone(), vec![pid(2)]);
+
+        let deltas = data_diff(&old, &new);
+
+        let int_deltas = deltas.iter().filter(|d| d.group == int_key).count();
+        assert_eq!(
+            int_deltas, 1,
+            "the integer key must produce exactly one delta, got {deltas:#?}"
+        );
+        assert_eq!(
+            deltas.len(),
+            1,
+            "the unchanged float key must be omitted, got {deltas:#?}"
+        );
+        assert_eq!(deltas[0].add, vec![pid(3)]);
+        assert!(deltas[0].remove.is_empty());
     }
 
     #[test]
