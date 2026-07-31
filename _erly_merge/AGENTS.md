@@ -222,7 +222,43 @@ expensive mistakes.
 - **Writing a parser without round-trip property tests.** Format
   and protocol crates round-trip or they don't ship.
 - **Treating "no obvious footguns" as enforceable by tooling.**
-  It is a mindset. The only enforced gate is the layer rule.
+  It is a mindset, and no gate will ever check it for you. What
+  tooling *does* enforce has grown well past the layer rule,
+  though, and assuming otherwise means re-deriving by hand what
+  `cargo xtask preflight` would have told you. The drift checks,
+  all of them preflight stages:
+
+  - `check-layers` -- no crate depends upward on a higher-layer
+    crate. Also available on its own as `just check-layers`.
+  - `check-msrv` -- the workspace-declared MSRV actually builds.
+  - `check-scope-docs` -- scope-doc-vs-code coherence: variant
+    counts, named-type existence, test counts, dead workspace
+    deps.
+  - `check-roadmap-status` -- every scope doc's `Status:` matches
+    the roadmap table, and no `ready` crate still lists pending
+    "must build before ready" items.
+  - `check-deferrals` -- every "Deferred (with engineering
+    reason)" entry actually carries one.
+  - `check-reexports` -- every workspace type a crate's public
+    surface hands you is nameable from that crate's own root.
+    Resolves through rustdoc JSON, so it needs nightly and is
+    preflight-only, not part of `just gate`.
+  - `check-badrpc-discipline` -- every `parse_*_reply` checks
+    `is_badrpc` before matching the success shape.
+  - `check-anticipated-stub` -- no scope doc describes a crate
+    that does not exist.
+  - `check-fixtures-compile`, `check-companion-beams`,
+    `test-companion-beams`, `check-types-stdlib`,
+    `check-types-stdlib-coverage` -- the BEAM-side fixture and
+    oracle corpora still compile and regenerate byte-identically
+    against the pinned OTP.
+
+  `check-otp-matrix` exists too but is not a preflight stage; it
+  belongs to `preflight-matrix`, the peer-OTP sweep.
+
+  Read `crates/xtask/src/main.rs` for the authoritative list
+  rather than this one; it is where the stages are declared, and
+  this bullet is a summary that can fall behind.
 - **Treating Erlang / Elixir / Gleam as symmetric peers.** They
   are not. Erlang is the canonical reference; Elixir compiles
   to Erlang abstract format; Gleam compiles to Erlang source
