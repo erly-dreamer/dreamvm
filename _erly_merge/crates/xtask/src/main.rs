@@ -104,6 +104,13 @@
 //!                              claims ("N tests" near a tests/*.rs reference);
 //!                              (4) dead workspace-crate deps (path = "../erly-X"
 //!                              with no erly_X usage in src/). Part of `preflight`.
+//!   check-conflict-markers     Reject committed merge-conflict marker lines
+//!                              (`<`x7, `|`x7, `>`x7 at column 0) anywhere under
+//!                              docs/ or crates/. The scope-doc stages read only
+//!                              docs/crates/, so a corrupted docs/upstream-footguns.md
+//!                              reached main with all four diff3 marker lines intact
+//!                              and no gate saw it. `=======` is not checked -- it is
+//!                              a markdown heading underline. Part of `preflight`.
 //!   check-reexports            Verify that every workspace type named in a crate's
 //!                              public surface (struct / variant fields, fn and
 //!                              inherent-method signatures including `dyn Trait` and
@@ -758,6 +765,7 @@ fn main() {
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
         Some("check-deferrals") => exit_on_err(cmd_check_deferrals()),
         Some("check-scope-docs") => exit_on_err(cmd_check_scope_docs()),
+        Some("check-conflict-markers") => exit_on_err(cmd_check_conflict_markers()),
         Some("check-reexports") => {
             let arg = args.next();
             match arg.as_deref() {
@@ -878,7 +886,8 @@ fn usage() {
         "available: preflight, preflight-matrix, test-epmd (start|stop), \
          check-otp-matrix, \
          check-layers, check-msrv, check-roadmap-status, check-deferrals, \
-         check-scope-docs, check-badrpc-discipline, check-anticipated-stub, \
+         check-scope-docs, check-conflict-markers, check-badrpc-discipline, \
+         check-anticipated-stub, \
          check-fixtures-compile, \
          sync-fixture-cache, \
          gen-app-runtime-oracle, \
@@ -984,6 +993,10 @@ fn cmd_preflight() -> Result<(), String> {
         ),
         ("xtask check-deferrals", &["xtask", "check-deferrals"]),
         ("xtask check-scope-docs", &["xtask", "check-scope-docs"]),
+        (
+            "xtask check-conflict-markers",
+            &["xtask", "check-conflict-markers"],
+        ),
         ("xtask check-reexports", &["xtask", "check-reexports"]),
         (
             "xtask check-badrpc-discipline",
@@ -3402,6 +3415,98 @@ fn normalise_scope_status(status: &str, release: Option<&str>, is_pair: bool) ->
         }
         other => other.to_string(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// check-conflict-markers
+// ---------------------------------------------------------------------------
+
+/// The three merge-conflict marker prefixes, built rather than written.
+///
+/// Spelling them as literals would make this file its own first hit. Each
+/// is seven characters, which is what git emits at column 0.
+fn conflict_marker_prefixes() -> [String; 3] {
+    ["<", "|", ">"].map(|c| c.repeat(7))
+}
+
+/// Reject committed merge-conflict markers anywhere under `docs/` or
+/// `crates/`.
+///
+/// A diff3-style conflict in `docs/upstream-footguns.md` was resolved with
+/// a pattern written for two-way markers, so the `|||||||` section fell
+/// inside what the pattern treated as the `HEAD` side and all four marker
+/// lines survived into a commit on `main`. Nothing caught it: the scope-doc
+/// stages read `docs/crates/` and nothing at all greps for markers. Both
+/// the corruption and the stale SHA the marker text embedded -- which
+/// `AGENTS.md` forbids in a durable doc for exactly the reason that bit
+/// here -- were review's problem alone.
+///
+/// `=======` is deliberately not checked. It is a markdown heading
+/// underline and an ASCII rule, and the other three are unambiguous enough
+/// to catch every real conflict on their own; adding it would buy nothing
+/// and cost a false-positive class.
+///
+/// Files that are not valid UTF-8 are skipped: fixture corpora under
+/// `crates/*/tests/` carry `.beam` and other binaries, and a byte sequence
+/// inside one is not a conflict marker.
+fn cmd_check_conflict_markers() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+    let root = Path::new(metadata.workspace_root.as_str()).to_path_buf();
+    let prefixes = conflict_marker_prefixes();
+    let mut hits: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
+
+    for top in ["docs", "crates"] {
+        let dir = root.join(top);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut stack = vec![dir];
+        while let Some(current) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                // `target/` holds build output, and a vendored `.git` inside
+                // a fixture project holds packed objects; neither is source.
+                if name == "target" || name == ".git" {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                scanned += 1;
+                for (n, line) in text.lines().enumerate() {
+                    if prefixes.iter().any(|p| line.starts_with(p.as_str())) {
+                        let shown = path.strip_prefix(&root).unwrap_or(&path);
+                        hits.push(format!("  {}:{}: {line}", shown.display(), n + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        eprintln!("check-conflict-markers: ok ({scanned} text files scanned)");
+        return Ok(());
+    }
+    Err(format!(
+        "check-conflict-markers: {} committed merge-conflict marker line(s):\n{}\n  \
+         Resolve the conflict by hand. A three-way (diff3) conflict has four \
+         marker lines, not three, and a pattern written for the two-way form \
+         leaves the `|||||||` section behind.",
+        hits.len(),
+        hits.join("\n")
+    ))
 }
 
 // ---------------------------------------------------------------------------
