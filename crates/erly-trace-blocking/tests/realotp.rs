@@ -132,7 +132,7 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
                     Ok(v) => v,
                     Err(_) => break false, // transport error; retry.
                 };
-            for ev in &events {
+            for ev in events {
                 rpc.on_event(ev);
             }
             match rpc.poll(pending_id) {

@@ -490,7 +490,7 @@ fn try_large_fragmented_rpc(
             ));
         }
         let events = conn.poll(timeout).map_err(|e| format!("poll: {e}"))?;
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
         match rpc.poll(pending_id) {
@@ -566,7 +566,7 @@ fn try_rpc_call_node(
         }
 
         let events = conn.poll(timeout).map_err(|e| format!("poll: {e}"))?;
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
 
@@ -698,7 +698,7 @@ fn drive_one_node_call(
             ));
         }
         let events = conn.poll(timeout).map_err(|e| format!("poll: {e}"))?;
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
         match rpc.poll(pending_id) {

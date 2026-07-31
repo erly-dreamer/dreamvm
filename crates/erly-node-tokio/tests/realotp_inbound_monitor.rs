@@ -105,7 +105,7 @@ fn connect_live(
                         Ok(e) => e,
                         Err(_) => return SentinelStep::Transient,
                     };
-                    for ev in &events {
+                    for ev in events {
                         rpc.on_event(ev);
                     }
                     match rpc.poll(id) {
@@ -139,7 +139,7 @@ fn rpc_call(
                     .min(Duration::from_millis(200)),
             )
             .expect("rpc poll");
-        for ev in &events {
+        for ev in events {
             rpc.on_event(ev);
         }
         if let Status::Ready(t) = rpc.poll(id) {

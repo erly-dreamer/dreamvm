@@ -147,7 +147,7 @@ fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
                     rem.min(Duration::from_millis(200)),
                 )
                 .map_err(|e| format!("poll: {e}"))?;
-                for ev in &events {
+                for ev in events {
                     rpc.on_event(ev);
                 }
                 match rpc.poll(id) {

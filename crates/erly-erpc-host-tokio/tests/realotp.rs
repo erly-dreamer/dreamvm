@@ -61,7 +61,7 @@ fn connect_to_fixture(
                         Ok(events) => events,
                         Err(_) => return SentinelStep::Transient,
                     };
-                    for event in &events {
+                    for event in events {
                         rpc.on_event(event);
                     }
                     match rpc.poll(id) {
@@ -97,7 +97,7 @@ fn rpc_call(
                     .min(Duration::from_millis(200)),
             )
             .map_err(|e| format!("poll: {e}"))?;
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
         match rpc.poll(id) {

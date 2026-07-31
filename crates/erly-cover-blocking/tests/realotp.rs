@@ -152,7 +152,7 @@ fn recv_reply(
         let events = conn
             .poll(Duration::from_millis(200))
             .map_err(|e| format!("poll: {e}"))?;
-        for ev in &events {
+        for ev in events {
             rpc.on_event(ev);
         }
         while let Some(out) = rpc.take_outbound() {

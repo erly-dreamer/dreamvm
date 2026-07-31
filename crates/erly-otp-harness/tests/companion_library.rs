@@ -48,7 +48,7 @@ fn rpc_call(
         let events = conn
             .poll(remaining.min(Duration::from_millis(200)))
             .expect("poll");
-        for ev in &events {
+        for ev in events {
             rpc.on_event(ev);
         }
         match rpc.poll(pending_id) {

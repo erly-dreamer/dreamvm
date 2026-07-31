@@ -313,7 +313,7 @@ fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) 
                     Ok(v) => v,
                     Err(_) => break None,
                 };
-            for ev in &events {
+            for ev in events {
                 rpc.on_event(ev);
             }
             match rpc.poll(pending_id) {

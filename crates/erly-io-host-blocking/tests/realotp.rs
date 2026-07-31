@@ -118,7 +118,7 @@ fn drive_io_ansi_fwrite(
                     .min(Duration::from_millis(100)),
             )
             .map_err(|e| format!("poll: {e}"))?;
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
 
@@ -161,7 +161,7 @@ fn drive_rpc_call(
                     .min(Duration::from_millis(100)),
             )
             .map_err(|e| format!("poll: {e}"))?;
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
         while let Some(out) = rpc.take_outbound() {

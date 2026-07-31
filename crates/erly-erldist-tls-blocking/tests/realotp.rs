@@ -183,7 +183,7 @@ fn try_rpc_call_node(
         }
 
         let events = conn.poll(timeout).map_err(|e| format!("poll: {e}"))?;
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
 

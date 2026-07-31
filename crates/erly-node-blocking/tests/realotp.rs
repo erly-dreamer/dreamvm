@@ -122,7 +122,7 @@ fn connect_to_fixture(
                         Ok(e) => e,
                         Err(_) => return SentinelStep::Transient,
                     };
-                    for ev in &events {
+                    for ev in events {
                         rpc.on_event(ev);
                     }
                     match rpc.poll(id) {
@@ -159,7 +159,7 @@ fn rpc_call(
                     .min(Duration::from_millis(200)),
             )
             .map_err(|e| format!("poll: {e}"))?;
-        for ev in &events {
+        for ev in events {
             rpc.on_event(ev);
         }
         match rpc.poll(id) {
@@ -1970,7 +1970,7 @@ fn drive_handle_rpc(
                     .min(Duration::from_millis(200)),
             )
             .map_err(|e| format!("poll: {e}"))?;
-        for ev in &events {
+        for ev in events {
             rpc.on_event(ev);
         }
         match rpc.poll(id) {

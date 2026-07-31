@@ -107,7 +107,7 @@ fn connect_to_fixture(
                         Ok(events) => events,
                         Err(_) => return SentinelStep::Transient,
                     };
-                    for event in &events {
+                    for event in events {
                         rpc.on_event(event);
                     }
                     match rpc.poll(id) {
@@ -221,7 +221,7 @@ async fn real_otp_io_format_via_gleader_rpc_reaches_tokio_io_host() {
         // Flush any buffered events from the blocking conn (non-blocking).
         match conn.poll(Duration::ZERO) {
             Ok(events) => {
-                for event in &events {
+                for event in events {
                     rpc.on_event(event);
                 }
             }
@@ -253,7 +253,7 @@ async fn real_otp_io_format_via_gleader_rpc_reaches_tokio_io_host() {
         // continues running the io_reply send task while this thread waits.
         match conn.poll(Duration::from_millis(20)) {
             Ok(events) => {
-                for event in &events {
+                for event in events {
                     rpc.on_event(event);
                 }
             }

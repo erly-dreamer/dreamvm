@@ -45,7 +45,7 @@ fn erlang_nodes(fixture: &OtpFixture) -> Vec<String> {
         let events = conn
             .poll(remaining.min(Duration::from_millis(200)))
             .expect("poll");
-        for ev in &events {
+        for ev in events {
             rpc.on_event(ev);
         }
         match rpc.poll(pending_id) {
@@ -324,7 +324,7 @@ fn code_which(fixture: &OtpFixture, module: &str) -> Term {
         let events = conn
             .poll(remaining.min(Duration::from_millis(200)))
             .expect("poll");
-        for ev in &events {
+        for ev in events {
             rpc.on_event(ev);
         }
         match rpc.poll(pending_id) {
