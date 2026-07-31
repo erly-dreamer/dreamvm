@@ -595,18 +595,22 @@ impl<M> PgHost<M> {
         let Some(per_peer) = self.remote.get_mut(group) else {
             return false;
         };
-        let Some(peer) = per_peer
-            .iter()
-            .find_map(|(peer, members)| members.iter().any(|p| p == pid).then(|| peer.clone()))
-        else {
+        // Locate the contributing peer and the pid's position within its
+        // member list in the same pass: the previous shape scanned each
+        // peer's members to find the peer, then re-looked-up the peer and
+        // re-scanned its members to find the position.
+        let Some((peer, members, pos)) = per_peer.iter_mut().find_map(|(peer, members)| {
+            members
+                .iter()
+                .position(|p| p == pid)
+                .map(|pos| (peer, members, pos))
+        }) else {
             return false;
         };
-        let Some(members) = per_peer.get_mut(&peer) else {
-            return false;
-        };
-        if let Some(pos) = members.iter().position(|p| p == pid) {
-            members.remove(pos);
-        }
+        // The peer key is needed after the borrow ends, to prune the emptied
+        // entry and to fix up the peer's last-known snapshot below.
+        let peer = peer.clone();
+        members.remove(pos);
         if members.is_empty() {
             per_peer.remove(&peer);
         }
