@@ -49,8 +49,8 @@ use crate::Atom;
 /// With the `serde` feature, `NodeName` serializes as the raw
 /// `name@host` string and deserializes via [`NodeName::parse`] so
 /// the `name@host` invariant is enforced on deserialize.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "String"))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeName {
     raw: Atom,
@@ -65,10 +65,12 @@ impl From<NodeName> for Atom {
     }
 }
 
+/// Serializes as the borrowed `name@host` slice. `serde(into = "String")`
+/// would copy it into an owned `String` for every node name serialized.
 #[cfg(feature = "serde")]
-impl From<NodeName> for String {
-    fn from(n: NodeName) -> Self {
-        n.as_str().to_string()
+impl serde::Serialize for NodeName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 

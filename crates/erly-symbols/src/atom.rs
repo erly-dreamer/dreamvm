@@ -13,17 +13,20 @@ use std::sync::Arc;
 /// With the `serde` feature, an `Atom` serializes as a plain
 /// string and deserializes via [`Atom::from_str`] so the
 /// 255-character cap is honoured on deserialize.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "String"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Atom {
     inner: Arc<str>,
 }
 
+/// Serializes as the borrowed name. `serde(into = "String")` would copy
+/// the name into an owned `String` for every atom serialized; the atom
+/// already holds it contiguously.
 #[cfg(feature = "serde")]
-impl From<Atom> for String {
-    fn from(a: Atom) -> Self {
-        a.as_str().to_string()
+impl serde::Serialize for Atom {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 

@@ -76,6 +76,20 @@ fn ref_roundtrip_preserves_encoded_words() {
 }
 
 #[test]
+fn ref_serializes_the_shape_it_deserializes() {
+    // `Ref` has a hand-written `Serialize` (to avoid allocating a `Vec<u32>`
+    // per reference) paired with a derived `Deserialize` on the private
+    // `RefRepr`. Pin the emitted shape so the two cannot drift: field names,
+    // field order, and `ids` carrying only the encoded words.
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    let r = Ref::new(node, 1, &[10, 20]).unwrap();
+    assert_eq!(
+        serde_json::to_string(&r).unwrap(),
+        r#"{"node":"nonode@nohost","creation":1,"ids":[10,20]}"#
+    );
+}
+
+#[test]
 fn ref_deserialize_rejects_zero_ids() {
     // RefRepr with empty ids -> Ref::new returns InvalidRefLen
     let json = r#"{"node":"foo@bar","creation":1,"ids":[]}"#;

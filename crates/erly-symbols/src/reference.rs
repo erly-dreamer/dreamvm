@@ -40,12 +40,12 @@ pub const REF_MAX_IDS: usize = 5;
 ///
 /// The fixed-size `[u32; REF_MAX_IDS]` array keeps the type allocation-free.
 ///
-/// With the `serde` feature, `Ref` round-trips through `RefRepr` so the
+/// With the `serde` feature, `Ref` deserializes through `RefRepr` so the
 /// `1..=REF_MAX_IDS` invariant on `ids.len()` is enforced via
-/// [`Ref::new`] on deserialize.
+/// [`Ref::new`]. Serialization writes the same three fields directly.
 #[derive(Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(into = "RefRepr", try_from = "RefRepr"))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RefRepr"))]
 pub struct Ref {
     /// The originating node's atom.
     node: Atom,
@@ -58,26 +58,32 @@ pub struct Ref {
     len: u8,
 }
 
-/// Wire shape for [`Ref`] (de)serialization. Private to the `serde`
-/// feature so callers see a flat JSON view with the significant
-/// `ids` slice; deserialize routes through [`Ref::new`] to enforce
-/// the `1..=REF_MAX_IDS` length invariant.
+/// Deserialize shape for [`Ref`]. Private to the `serde` feature so
+/// callers see a flat view with the significant `ids` slice; deserialize
+/// routes through [`Ref::new`] to enforce the `1..=REF_MAX_IDS` length
+/// invariant.
 #[cfg(feature = "serde")]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct RefRepr {
     node: Atom,
     creation: u32,
     ids: Vec<u32>,
 }
 
+/// Serializes the same three fields `RefRepr` carries, writing `ids` as
+/// the borrowed significant slice. Routing through `serde(into =
+/// "RefRepr")` would allocate a `Vec<u32>` for every reference
+/// serialized, purely to hand the same words to the serializer.
 #[cfg(feature = "serde")]
-impl From<Ref> for RefRepr {
-    fn from(r: Ref) -> Self {
-        Self {
-            ids: r.ids[..r.len as usize].to_vec(),
-            node: r.node,
-            creation: r.creation,
-        }
+impl serde::Serialize for Ref {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+
+        let mut state = serializer.serialize_struct("Ref", 3)?;
+        state.serialize_field("node", &self.node)?;
+        state.serialize_field("creation", &self.creation)?;
+        state.serialize_field("ids", self.ids())?;
+        state.end()
     }
 }
 

@@ -480,9 +480,10 @@ implemented or classified as out-of-domain above.
 - **Additional integration test files:**
   - `tests/monitor_target.rs` (7 tests): `MonitorTarget` variant
     construction, equality, and accessor correctness.
-  - `tests/serde_roundtrip.rs` (10 tests): `Atom`, `NodeName`,
+  - `tests/serde_roundtrip.rs` (11 tests): `Atom`, `NodeName`,
     `Pid`, `Port`, `Ref`, `MonitorTarget`, `Mfa` serde feature
-    round-trips (requires `features = ["serde"]`).
+    round-trips, plus a pinned-shape assertion on `Ref`'s emitted
+    JSON (requires `features = ["serde"]`).
 - **Inline tests in source files** (90 tests total):
   `src/atom_quoting.rs` (33), `src/function_ref.rs` (13),
   `src/mfa.rs` (18), `src/type_ref.rs` (10), `src/node_name.rs` (4),
@@ -503,9 +504,18 @@ validating constructors (`Atom::from_str`, `NodeName::parse`) so
 the OTP 255-character cap and `name@host` form are honoured on
 deserialize. `Pid`, `Port`, `MonitorTarget`, and `Mfa` deserialize
 directly because their only invariant is structural (any combination
-of fields is valid per ADR 0012). `Ref` round-trips through a private
+of fields is valid per ADR 0012). `Ref` deserializes through a private
 `RefRepr` shape so the `1..=REF_MAX_IDS` invariant on `ids` is
-enforced on deserialize.
+enforced.
+
+`Atom`, `NodeName`, and `Ref` implement `Serialize` by hand rather
+than through `serde(into = ...)`. The `into` form has to produce an
+owned value first -- a `String` copy of a name the type already holds
+contiguously, or a `Vec<u32>` copy of the id words -- for every value
+serialized. The hand-written impls borrow instead and emit the same
+shape; `ref_serializes_the_shape_it_deserializes` pins that shape so
+the hand-written `Serialize` and the derived `Deserialize` cannot
+drift.
 
 ## Open questions
 
