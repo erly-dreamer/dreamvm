@@ -342,4 +342,3 @@ impl<'a> Iterator for Events<'a> {
 /// part of the type, so adaptors that rely on fusing (`.flatten()`,
 /// `.zip()`, `Iterator::fuse` as a no-op) can do so soundly.
 impl std::iter::FusedIterator for Events<'_> {}
-
