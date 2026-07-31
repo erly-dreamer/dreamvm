@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use erly_cprof::{CprofAnalysis, bigint_to_u64, parse_term};
+use erly_cprof::{CprofAnalysis, parse_term};
 use erly_cprof_blocking::{
     _internals::{
         duration_to_ms, encode_analyse0_call, encode_analyse1_call, encode_analyse2_call,
@@ -12,7 +12,7 @@ use erly_cprof_blocking::{
     CprofScope,
 };
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
-use erly_etf::Term;
+use erly_etf::{Term, term_to_u64};
 use erly_rpc::{LocalCaller, Rpc, is_badrpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::NodeName;
@@ -435,29 +435,14 @@ fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofTokioClien
             reason: Box::new(reason.clone()),
         });
     }
-    use erly_etf::Sign;
-    match reply {
-        Term::SmallInteger(n) => Ok(n as u64),
-        Term::Integer(n) if n >= 0 => Ok(n as u64),
-        Term::BigInt(ref bi) if bi.sign == Sign::Negative => {
-            Err(CprofTokioClientError::UnexpectedReply {
-                call,
-                term: Box::new(reply),
-            })
-        }
-        Term::BigInt(ref bi) => {
-            // Delegate reconstruction to the canonical helper in erly-cprof.
-            // bigint_to_u64 rejects digit lists wider than 8 bytes (overflow).
-            bigint_to_u64(bi, call).map_err(|_| CprofTokioClientError::UnexpectedReply {
-                call,
-                term: Box::new(reply),
-            })
-        }
-        other => Err(CprofTokioClientError::UnexpectedReply {
-            call,
-            term: Box::new(other),
-        }),
-    }
+    // `term_to_u64` is the canonical integer extractor: it accepts
+    // `SmallInteger`, non-negative `Integer`, and non-negative `BigInt`
+    // that fits in 8 little-endian digits, and returns `None` for every
+    // other shape (negative sign, over-wide magnitude, non-integer).
+    term_to_u64(&reply).ok_or_else(|| CprofTokioClientError::UnexpectedReply {
+        call,
+        term: Box::new(reply),
+    })
 }
 
 /// Decode the reply from `cprof:analyse/*` via `erly_cprof::parse_term`.

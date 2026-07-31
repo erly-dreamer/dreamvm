@@ -93,7 +93,6 @@ mod probe;
 mod types;
 
 pub use error::CprofError;
-pub use parse::bigint_to_u64;
 pub use probe::probe;
 pub use types::{CprofAnalysis, CprofFunction, CprofModule};
 
