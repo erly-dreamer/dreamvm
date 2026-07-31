@@ -1304,11 +1304,23 @@ fn data_diff(old: &HashMap<Term, Vec<Pid>>, new: &HashMap<Term, Vec<Pid>>) -> Ve
 
 /// Multiset difference `a -- b` with `lists:subtract/2` semantics: each
 /// element of `b` removes the first matching occurrence in `a`.
+///
+/// Counting `b` up front and walking `a` once keeps this at `O(|a| + |b|)`.
+/// pg groups can hold thousands of members and this runs on every peer
+/// connect, peer disconnect, and membership delta, so the scan-and-shift
+/// form it replaces (`O(|a| * |b|)`) had a reachable cliff.
 fn multiset_sub(a: &[Pid], b: &[Pid]) -> Vec<Pid> {
-    let mut result = a.to_vec();
+    let mut budget: HashMap<&Pid, usize> = HashMap::new();
     for pid in b {
-        if let Some(pos) = result.iter().position(|p| p == pid) {
-            result.remove(pos);
+        *budget.entry(pid).or_default() += 1;
+    }
+    let mut result = Vec::with_capacity(a.len());
+    for pid in a {
+        match budget.get_mut(pid) {
+            // This occurrence is consumed by one element of `b`: spend one
+            // of the pid's removal budget and drop it from the output.
+            Some(remaining) if *remaining > 0 => *remaining -= 1,
+            _ => result.push(pid.clone()),
         }
     }
     result
@@ -1327,5 +1339,51 @@ fn apply_deltas_to_local(local: &mut HashMap<Term, Vec<Pid>>, deltas: &[GroupDel
         if !next.is_empty() {
             local.insert(delta.group.clone(), next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::multiset_sub;
+    use erly_symbols::Pid;
+
+    fn pid(id: u32) -> Pid {
+        let node = erly_symbols::Atom::from_utf8(b"n@h").expect("valid atom");
+        Pid::new(node, id, 0, 1)
+    }
+
+    #[test]
+    fn multiset_sub_no_removals() {
+        let a = vec![pid(1), pid(2), pid(3)];
+        let b: Vec<Pid> = vec![];
+        assert_eq!(multiset_sub(&a, &b), a);
+    }
+
+    #[test]
+    fn multiset_sub_removes_one_occurrence() {
+        let a = vec![pid(1), pid(2), pid(3)];
+        let b = vec![pid(2)];
+        assert_eq!(multiset_sub(&a, &b), vec![pid(1), pid(3)]);
+    }
+
+    #[test]
+    fn multiset_sub_preserves_relative_order() {
+        let a = vec![pid(3), pid(1), pid(2), pid(1)];
+        let b = vec![pid(1)];
+        assert_eq!(multiset_sub(&a, &b), vec![pid(3), pid(2), pid(1)]);
+    }
+
+    #[test]
+    fn multiset_sub_duplicate_in_b_removes_duplicates() {
+        let a = vec![pid(1), pid(1), pid(2)];
+        let b = vec![pid(1), pid(1)];
+        assert_eq!(multiset_sub(&a, &b), vec![pid(2)]);
+    }
+
+    #[test]
+    fn multiset_sub_element_in_b_not_in_a_is_noop() {
+        let a = vec![pid(1), pid(2)];
+        let b = vec![pid(9)];
+        assert_eq!(multiset_sub(&a, &b), vec![pid(1), pid(2)]);
     }
 }
