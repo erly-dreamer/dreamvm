@@ -100,7 +100,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use erly_epmd_host_core::{
-    ConnDirective, ConnId, CreationClock, EPMD_PORT, EpmdDaemon, Request, decode_request,
+    ConnDirective, ConnId, CreationClock, EPMD_PORT, EpmdDaemon, MAX_REQUEST_BODY, Request,
+    decode_request,
 };
 
 pub use error::EpmdHostError;
@@ -283,17 +284,24 @@ async fn handle_connection(
 }
 
 /// Read one length-prefixed EPMD request frame: a 2-byte big-endian
-/// length, then that many body bytes (tag + payload). Returns `Ok(None)`
-/// on clean EOF before a full frame is available.
+/// length, then that many body bytes (tag + payload).
+///
+/// Returns `Ok(None)` on clean EOF before a full frame is available, and
+/// also when the declared length is one OTP would refuse: its epmd gates
+/// the length against its fixed input buffer before reading the body and
+/// closes the connection on a bad size (`epmd_srv.c:673-682`; see
+/// [`MAX_REQUEST_BODY`]). Both outcomes close the connection, which is what
+/// OTP's `epmd_conn_close` does. Gating here rather than after the read is
+/// what keeps a 16-bit length prefix from turning into a 64 KiB allocation
+/// per frame for any client that can complete a TCP handshake.
 async fn read_frame(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
     if !read_exact_or_eof(stream, &mut len_buf).await? {
         return Ok(None);
     }
     let len = u16::from_be_bytes(len_buf) as usize;
-    if len == 0 {
-        // A zero-length frame has no tag byte; treat as a malformed close.
-        return Ok(Some(Vec::new()));
+    if len == 0 || len > MAX_REQUEST_BODY {
+        return Ok(None);
     }
     let mut body = vec![0u8; len];
     if !read_exact_or_eof(stream, &mut body).await? {

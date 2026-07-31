@@ -65,6 +65,22 @@ pub struct Alive2Req {
     pub extra: Vec<u8>,
 }
 
+/// Largest request-frame body the daemon accepts, in bytes.
+///
+/// OTP's epmd reads every request into one fixed buffer of `INBUF_SIZE`
+/// (`3 * MAXSYMLEN`, where `MAXSYMLEN` is `255 * 4`; `epmd_int.h:262,275`).
+/// When the two-byte length prefix declares a frame that does not fit, it
+/// logs "invalid packet size" and closes the connection without reading the
+/// body (`epmd_srv.c:673-682`: `want = get_int16(buf) + 2`, rejected when
+/// `want < 3 || want >= INBUF_SIZE`). `want` counts the length prefix
+/// itself, so the largest body OTP will read is `INBUF_SIZE - 3`.
+///
+/// Drivers apply this *before* allocating a body buffer. The 16-bit prefix
+/// otherwise lets any client that can open a TCP connection make the daemon
+/// allocate 64 KiB per frame for a request the decoder is guaranteed to
+/// reject -- twenty times what OTP would ever read.
+pub const MAX_REQUEST_BODY: usize = 3 * (255 * 4) - 3;
+
 /// Decode one request body (tag byte + payload) into a [`Request`].
 ///
 /// The 2-byte length prefix has already been consumed by the driver;

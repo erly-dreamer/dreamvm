@@ -48,7 +48,12 @@ A single entry type plus its accept loop.
 The daemon state is shared across connection tasks behind a
 `tokio::sync::Mutex`. Per connection:
 
-1. Read a 2-byte big-endian length prefix, then that many body bytes.
+1. Read a 2-byte big-endian length prefix, gate it against
+   `MAX_REQUEST_BODY`, then read that many body bytes. OTP checks the
+   declared length against its fixed input buffer and closes the connection
+   before reading a body it will not hold (`epmd_srv.c:673-682`); doing the
+   same here keeps a 16-bit prefix from turning into a 64 KiB allocation per
+   frame.
 2. `decode_request` the body. A malformed frame drops the connection
    without replying, mirroring OTP's `do_request` (`epmd_srv.c` `return`s
    on every malformed input).
@@ -84,7 +89,10 @@ shuts the socket) and confirm the node is gone. The `erly-epmd-tokio`
 client is independently pinned to OTP's wire bytes via `erly-epmd`'s
 ADR-0008 `epmd_oracle`, so a client that successfully parses the daemon's
 replies proves the daemon emits OTP-shaped bytes. A second test confirms
-duplicate-name refusal surfaces as the client's `RegistrationRejected`.
+duplicate-name refusal surfaces as the client's `RegistrationRejected`. A
+third drives a raw socket that declares an over-long frame and confirms the
+daemon closes that connection without reading a body, while continuing to
+serve other clients.
 
 Per ADR 0036, the `-host-{core,tokio}` pair is a thin bridge over the
 already-oracle-pinned `erly-epmd` codec and does not need its own

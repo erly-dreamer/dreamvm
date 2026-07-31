@@ -93,6 +93,12 @@ plus a connection directive.
 - `RequestError` -- `Empty`, `UnknownTag`, `Truncated`, `FieldOverrun`,
   `NameLengthExceeded`, `ExtraLengthExceeded`, `NameContainsNul`,
   `BadUtf8InName`, `UnknownNodeType`, `UnknownProtocol`.
+- `MAX_REQUEST_BODY` -- 3057, the largest request-frame body OTP's epmd will
+  read: it gates the two-byte length prefix against its fixed `INBUF_SIZE`
+  input buffer and closes the connection on a bad size, before reading any
+  body (`epmd_int.h:262,275`, `epmd_srv.c:673-682`). Drivers apply it at the
+  same point, so the 16-bit prefix cannot make the daemon allocate 64 KiB
+  for a frame the decoder would reject.
 - `EPMD_PORT` -- 4369 (`epmd.h:ERLANG_EPMD_PORT`).
 
 ### The connection-liveness model

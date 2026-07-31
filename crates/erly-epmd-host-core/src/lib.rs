@@ -106,7 +106,7 @@ mod response;
 pub use daemon::{ConnDirective, EPMD_PORT, EpmdDaemon, RequestOutcome};
 pub use error::RequestError;
 pub use registry::{ConnId, CreationClock, NodeRecord, RegisterOutcome, Registry};
-pub use request::{Alive2Req, Request, decode_request};
+pub use request::{Alive2Req, MAX_REQUEST_BODY, Request, decode_request};
 pub use response::{
     encode_alive2_resp, encode_names_resp, encode_port2_resp_found, encode_port2_resp_not_found,
     encode_stop_resp_noexist, encode_stop_resp_stopped,

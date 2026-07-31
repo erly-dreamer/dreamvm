@@ -13,6 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use erly_epmd::{NodeType, PortResponse, Protocol, RegisterRequest};
+use erly_epmd_host_core::MAX_REQUEST_BODY;
 use erly_epmd_host_tokio::EpmdHost;
 use erly_epmd_tokio::{EpmdClient, EpmdTokioError};
 
@@ -104,4 +105,42 @@ async fn duplicate_registration_is_refused() {
         EpmdTokioError::RegistrationRejected { raw_result } => assert_eq!(raw_result, 1),
         other => panic!("expected RegistrationRejected, got {other:?}"),
     }
+}
+
+/// A frame whose declared length exceeds what OTP's fixed input buffer would
+/// hold is refused without the body ever being read: OTP logs "invalid packet
+/// size" and closes the connection (`epmd_srv.c:673-682`). The daemon must do
+/// the same rather than allocate up to 64 KiB on a 16-bit length prefix.
+#[tokio::test]
+async fn oversized_frame_length_closes_the_connection_without_reading_a_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = spawn_host().await;
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to daemon");
+
+    // Declare a body one byte longer than OTP would read, then send nothing.
+    let declared = u16::try_from(MAX_REQUEST_BODY + 1).expect("fits in the length prefix");
+    stream
+        .write_all(&declared.to_be_bytes())
+        .await
+        .expect("write length prefix");
+
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("daemon must close promptly, not wait for a body it will not read");
+    assert_eq!(
+        read.expect("read outcome"),
+        0,
+        "daemon closes the connection with no reply"
+    );
+
+    // The daemon itself is still serving: only the offending connection went.
+    let client = EpmdClient::new(addr);
+    let _ok = client
+        .register(&RegisterRequest::new("survivor".to_owned(), 4712))
+        .await
+        .expect("daemon still accepts registrations");
 }
