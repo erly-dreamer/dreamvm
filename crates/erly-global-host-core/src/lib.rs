@@ -131,3 +131,7 @@ mod host;
 
 pub use error::GlobalHostError;
 pub use host::GlobalHost;
+// Re-exported at the root: `SubstrateEvent` is the argument type of the
+// public `GlobalHost::handle_event`, so a consumer must be able to name
+// it without depending on `erly-node-substrate` directly.
+pub use erly_node_substrate::SubstrateEvent;

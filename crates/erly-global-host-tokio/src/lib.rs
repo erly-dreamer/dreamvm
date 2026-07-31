@@ -110,7 +110,11 @@
 
 use erly_etf::Term;
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError};
+use erly_node_tokio::{Node, NodeError};
+// Re-exported at the root: both appear in this crate's public
+// `handle_mailbox_event` / `mailbox` surface, so a consumer must be able
+// to name them without depending on `erly-node-tokio` directly.
+pub use erly_node_tokio::{AsyncMailbox, MailboxEvent};
 use erly_symbols::Pid;
 
 pub use erly_global_host_core::GlobalHostError as CoreError;

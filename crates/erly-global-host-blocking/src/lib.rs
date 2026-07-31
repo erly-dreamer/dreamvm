@@ -100,7 +100,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use erly_node_blocking::MailboxEvent;
+// Re-exported at the root: both appear in this crate's public
+// `handle_mailbox_event` signature, so a consumer must be able to name
+// them without depending on `erly-node-blocking` directly.
+pub use erly_node_blocking::{Mailbox, MailboxEvent};
 use erly_node_substrate::SubstrateEvent;
 
 pub use erly_global_host_core::GlobalHostError as CoreError;

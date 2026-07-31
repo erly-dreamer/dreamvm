@@ -360,16 +360,11 @@ erly-global-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
 erly-global-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-global-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-global-host-blocking	erly_global_host_core::GlobalHost	nameable at the root already: the crate's `pub type GlobalHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-global-host-blocking	erly_node_blocking::Mailbox	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
-erly-global-host-blocking	erly_node_blocking::MailboxEvent	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
 erly-global-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
 erly-global-host-core	erly_etf::Term	todo:pre-dates-the-gate
 erly-global-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-global-host-core	erly_node_substrate::SubstrateEvent	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
 erly-global-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-global-host-tokio	erly_node_tokio::AsyncMailbox	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
-erly-global-host-tokio	erly_node_tokio::MailboxEvent	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
 erly-global-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
