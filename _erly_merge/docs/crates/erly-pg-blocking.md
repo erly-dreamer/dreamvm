@@ -129,6 +129,24 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 `join` and `leave` consume `impl IntoIterator<Item = Pid>` so
 single or streamed owned pids do not require an intermediate vector.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `ConnectOptions`, `DistBlockingError`, `DistConnection` (from
+  `erly-erldist-blocking`) -- `DistBlockingError` is the `Connect` error
+  payload; `DistConnection` is what the client's own generic parameter
+  defaults to; the rest is the connection vocabulary `connect` takes.
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
+  argument; `ZeroCreation` is an error-variant payload.
+- `Atom`, `NodeName` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain
