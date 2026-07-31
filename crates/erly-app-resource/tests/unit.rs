@@ -74,7 +74,7 @@ fn kv(key: &str, val: Term) -> Term {
 fn err_not_application_tuple_bare_atom() {
     let term = atom("whatever");
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::NotApplicationTuple { .. })
     ));
 }
@@ -83,7 +83,7 @@ fn err_not_application_tuple_bare_atom() {
 fn err_not_application_tuple_wrong_arity() {
     let term = tuple(vec![atom("application"), atom("foo")]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::NotApplicationTuple { .. })
     ));
 }
@@ -93,7 +93,7 @@ fn err_not_application_tuple_wrong_tag() {
     // First element is not the atom `application`.
     let term = tuple(vec![atom("release"), atom("foo"), nil()]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::NotApplicationTuple { .. })
     ));
 }
@@ -102,7 +102,7 @@ fn err_not_application_tuple_wrong_tag() {
 fn err_not_application_tuple_integer_tag() {
     let term = tuple(vec![Term::SmallInteger(1), atom("foo"), nil()]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::NotApplicationTuple { .. })
     ));
 }
@@ -115,7 +115,7 @@ fn err_not_application_tuple_integer_tag() {
 fn err_name_not_atom_string() {
     let term = tuple(vec![atom("application"), charlist("foo"), nil()]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::NameNotAtom { .. })
     ));
 }
@@ -124,7 +124,7 @@ fn err_name_not_atom_string() {
 fn err_name_not_atom_integer() {
     let term = tuple(vec![atom("application"), Term::SmallInteger(42), nil()]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::NameNotAtom { .. })
     ));
 }
@@ -137,7 +137,7 @@ fn err_name_not_atom_integer() {
 fn err_properties_not_list_atom() {
     let term = tuple(vec![atom("application"), atom("foo"), atom("bad")]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::PropertiesNotList { .. })
     ));
 }
@@ -153,7 +153,7 @@ fn err_properties_not_list_improper() {
         },
     ]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::PropertiesNotList { .. })
     ));
 }
@@ -166,7 +166,7 @@ fn err_properties_not_list_improper() {
 fn err_property_not_key_value_bare_atom() {
     let term = app_tuple("foo", vec![atom("not_a_kv")]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::PropertyNotKeyValue { .. })
     ));
 }
@@ -178,7 +178,7 @@ fn err_property_not_key_value_triple() {
         vec![tuple(vec![atom("k"), atom("v"), atom("extra")])],
     );
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::PropertyNotKeyValue { .. })
     ));
 }
@@ -188,7 +188,7 @@ fn err_property_not_key_value_key_not_atom() {
     // Key is an integer, not an atom.
     let term = app_tuple("foo", vec![tuple(vec![Term::SmallInteger(1), nil()])]);
     assert!(matches!(
-        from_term(&term),
+        from_term(term),
         Err(AppResourceError::PropertyNotKeyValue { .. })
     ));
 }
@@ -200,7 +200,7 @@ fn err_property_not_key_value_key_not_atom() {
 #[test]
 fn err_modules_not_list() {
     let term = app_tuple("foo", vec![kv("modules", charlist("not_a_list"))]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "modules");
         }
@@ -215,7 +215,7 @@ fn err_modules_non_atom_element() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("foo", vec![kv("modules", bad_list)]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "modules");
         }
@@ -226,7 +226,7 @@ fn err_modules_non_atom_element() {
 #[test]
 fn err_description_not_charlist() {
     let term = app_tuple("foo", vec![kv("description", atom("not_a_string"))]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "description");
         }
@@ -237,7 +237,7 @@ fn err_description_not_charlist() {
 #[test]
 fn err_vsn_not_charlist() {
     let term = app_tuple("foo", vec![kv("vsn", Term::SmallInteger(1))]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "vsn");
         }
@@ -248,7 +248,7 @@ fn err_vsn_not_charlist() {
 #[test]
 fn err_mod_callback_not_tuple() {
     let term = app_tuple("foo", vec![kv("mod", charlist("not_a_tuple"))]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "mod");
         }
@@ -259,7 +259,7 @@ fn err_mod_callback_not_tuple() {
 #[test]
 fn err_start_phases_not_list() {
     let term = app_tuple("foo", vec![kv("start_phases", atom("not_a_list"))]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "start_phases");
         }
@@ -312,7 +312,7 @@ fn duplicate_recognised_properties_keep_the_first_value() {
         ],
     );
 
-    let app = from_term(&term).expect("later recognised duplicates are ignored");
+    let app = from_term(term).expect("later recognised duplicates are ignored");
     assert_eq!(app.description.as_deref(), Some("first"));
     assert_eq!(
         app.modules.iter().map(Atom::as_str).collect::<Vec<_>>(),
@@ -335,7 +335,7 @@ fn duplicate_recognised_properties_keep_the_first_value() {
 #[test]
 fn happy_minimal_empty_props() {
     let term = minimal_app_tuple("myapp");
-    let app = from_term(&term).expect("minimal empty app parses");
+    let app = from_term(term).expect("minimal empty app parses");
     assert_eq!(app.name.as_str(), "myapp");
     assert!(app.description.is_none());
     assert!(app.id.is_none());
@@ -361,14 +361,14 @@ fn happy_minimal_empty_props() {
 #[test]
 fn happy_description() {
     let term = app_tuple("foo", vec![kv("description", charlist("a test app"))]);
-    let app = from_term(&term).expect("description parses");
+    let app = from_term(term).expect("description parses");
     assert_eq!(app.description, Some("a test app".to_string()));
 }
 
 #[test]
 fn happy_vsn_placeholder() {
     let term = app_tuple("foo", vec![kv("vsn", charlist("%VSN%"))]);
-    let app = from_term(&term).expect("vsn placeholder parses");
+    let app = from_term(term).expect("vsn placeholder parses");
     assert_eq!(app.vsn, Some(Vsn::Literal("%VSN%".to_string())));
 }
 
@@ -381,7 +381,7 @@ fn happy_vsn_charlist_form_routes_to_literal() {
     // pins the deliberate behaviour so a future change has to
     // confront the design choice.
     let term = app_tuple("foo", vec![kv("vsn", charlist("git"))]);
-    let app = from_term(&term).expect("charlist-form vsn parses as Literal");
+    let app = from_term(term).expect("charlist-form vsn parses as Literal");
     assert_eq!(app.vsn, Some(Vsn::Literal("git".to_string())));
 }
 
@@ -395,7 +395,7 @@ fn happy_vsn_vcs_atom() {
             Term::Atom(erly_symbols::Atom::from_utf8(b"git").unwrap()),
         )],
     );
-    let app = from_term(&term).expect("bare VCS atom vsn parses");
+    let app = from_term(term).expect("bare VCS atom vsn parses");
     match app.vsn {
         Some(Vsn::Vcs(a)) => assert_eq!(a.as_str(), "git"),
         other => panic!("expected Vcs, got {other:?}"),
@@ -410,7 +410,7 @@ fn happy_vsn_cmd_directive() {
         charlist("git describe --tags"),
     ]);
     let term = app_tuple("foo", vec![kv("vsn", inner)]);
-    let app = from_term(&term).expect("cmd directive vsn parses");
+    let app = from_term(term).expect("cmd directive vsn parses");
     match app.vsn {
         Some(Vsn::Cmd(s)) => assert_eq!(s, "git describe --tags"),
         other => panic!("expected Cmd, got {other:?}"),
@@ -424,7 +424,7 @@ fn happy_vsn_file_directive() {
         charlist("VSN"),
     ]);
     let term = app_tuple("foo", vec![kv("vsn", inner)]);
-    let app = from_term(&term).expect("file directive vsn parses");
+    let app = from_term(term).expect("file directive vsn parses");
     match app.vsn {
         Some(Vsn::File(s)) => assert_eq!(s, "VSN"),
         other => panic!("expected File, got {other:?}"),
@@ -439,7 +439,7 @@ fn happy_vsn_vcs_tagged() {
         Term::Atom(erly_symbols::Atom::from_utf8(b"short").unwrap()),
     ]);
     let term = app_tuple("foo", vec![kv("vsn", inner)]);
-    let app = from_term(&term).expect("VCS-tagged vsn parses");
+    let app = from_term(term).expect("VCS-tagged vsn parses");
     match app.vsn {
         Some(Vsn::VcsTagged { vcs, args }) => {
             assert_eq!(vcs.as_str(), "git");
@@ -460,7 +460,7 @@ fn err_vsn_cmd_with_non_charlist_payload() {
         Term::SmallInteger(42),
     ]);
     let term = app_tuple("foo", vec![kv("vsn", inner)]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "vsn");
         }
@@ -474,7 +474,7 @@ fn happy_modules_list() {
         "foo",
         vec![kv("modules", atom_list(&["foo_core", "foo_api"]))],
     );
-    let app = from_term(&term).expect("modules list parses");
+    let app = from_term(term).expect("modules list parses");
     assert_eq!(app.modules.len(), 2);
     assert_eq!(app.modules[0].as_str(), "foo_core");
     assert_eq!(app.modules[1].as_str(), "foo_api");
@@ -483,7 +483,7 @@ fn happy_modules_list() {
 #[test]
 fn happy_registered() {
     let term = app_tuple("foo", vec![kv("registered", atom_list(&["foo_server"]))]);
-    let app = from_term(&term).expect("registered parses");
+    let app = from_term(term).expect("registered parses");
     assert_eq!(app.registered.len(), 1);
     assert_eq!(app.registered[0].as_str(), "foo_server");
 }
@@ -494,7 +494,7 @@ fn happy_applications() {
         "foo",
         vec![kv("applications", atom_list(&["kernel", "stdlib"]))],
     );
-    let app = from_term(&term).expect("applications parses");
+    let app = from_term(term).expect("applications parses");
     assert_eq!(app.applications.len(), 2);
 }
 
@@ -513,7 +513,7 @@ fn float_round_trips_with_decimal_point() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("foo", vec![kv("env", env_list)]);
-    let app = from_term(&term).expect("env with floats parses");
+    let app = from_term(term).expect("env with floats parses");
 
     let rendered = render(&app);
     assert!(
@@ -550,7 +550,7 @@ fn improper_list_with_no_elements_renders_valid_syntax() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("foo", vec![kv("env", env_list)]);
-    let app = from_term(&term).expect("env with an improper list parses");
+    let app = from_term(term).expect("env with an improper list parses");
 
     let rendered = render(&app);
     assert!(
@@ -574,7 +574,7 @@ fn happy_env_proplist() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("foo", vec![kv("env", env_list)]);
-    let app = from_term(&term).expect("env proplist parses");
+    let app = from_term(term).expect("env proplist parses");
     assert_eq!(app.env.len(), 1);
     assert_eq!(app.env[0].0.as_str(), "log_level");
 }
@@ -583,7 +583,7 @@ fn happy_env_proplist() {
 fn happy_mod_callback() {
     let mod_val = tuple(vec![atom("foo_app"), nil()]);
     let term = app_tuple("foo", vec![kv("mod", mod_val)]);
-    let app = from_term(&term).expect("mod callback parses");
+    let app = from_term(term).expect("mod callback parses");
     let cb = app.mod_callback.expect("mod_callback should be Some");
     assert_eq!(cb.module.as_str(), "foo_app");
     assert_eq!(cb.args, Term::Nil);
@@ -593,7 +593,7 @@ fn happy_mod_callback() {
 fn happy_mod_empty_list_is_none() {
     // {mod, []} is the degenerate library shape -> mod_callback: None
     let term = app_tuple("foo", vec![kv("mod", nil())]);
-    let app = from_term(&term).expect("{mod, []} parses");
+    let app = from_term(term).expect("{mod, []} parses");
     assert!(
         app.mod_callback.is_none(),
         "{{mod, []}} should yield mod_callback: None"
@@ -603,7 +603,7 @@ fn happy_mod_empty_list_is_none() {
 #[test]
 fn happy_start_phases_undefined() {
     let term = app_tuple("foo", vec![kv("start_phases", atom("undefined"))]);
-    let app = from_term(&term).expect("start_phases undefined parses");
+    let app = from_term(term).expect("start_phases undefined parses");
     assert!(app.start_phases.is_none());
 }
 
@@ -615,7 +615,7 @@ fn happy_start_phases_list() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("foo", vec![kv("start_phases", phases_list)]);
-    let app = from_term(&term).expect("start_phases list parses");
+    let app = from_term(term).expect("start_phases list parses");
     let phases = app.start_phases.expect("start_phases should be Some");
     assert_eq!(phases.len(), 1);
     assert_eq!(phases[0].phase.as_str(), "crypto");
@@ -628,7 +628,7 @@ fn happy_included_applications() {
         "foo",
         vec![kv("included_applications", atom_list(&["bar"]))],
     );
-    let app = from_term(&term).expect("included_applications parses");
+    let app = from_term(term).expect("included_applications parses");
     assert_eq!(app.included_applications.len(), 1);
     assert_eq!(app.included_applications[0].as_str(), "bar");
 }
@@ -640,14 +640,14 @@ fn happy_runtime_dependencies() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("foo", vec![kv("runtime_dependencies", dep_list)]);
-    let app = from_term(&term).expect("runtime_dependencies parses");
+    let app = from_term(term).expect("runtime_dependencies parses");
     assert_eq!(app.runtime_dependencies, vec!["stdlib-4.0".to_string()]);
 }
 
 #[test]
 fn happy_other_property() {
     let term = app_tuple("foo", vec![kv("licenses", atom_list(&["apache2"]))]);
-    let app = from_term(&term).expect("other property parses");
+    let app = from_term(term).expect("other property parses");
     assert_eq!(app.other.len(), 1);
     assert_eq!(app.other[0].0.as_str(), "licenses");
 }
@@ -870,7 +870,7 @@ fn api_funs_routes_through_other() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("bar", vec![kv("api_funs", api_list)]);
-    let app = from_term(&term).expect("app_tuple with api_funs parses");
+    let app = from_term(term).expect("app_tuple with api_funs parses");
 
     // The api_funs key must land in other, not a typed field.
     assert_eq!(app.other.len(), 1, "api_funs must route to other");
@@ -897,14 +897,14 @@ fn api_funs_routes_through_other() {
 #[test]
 fn happy_id_charlist() {
     let term = app_tuple("foo", vec![kv("id", charlist("foo-1.0"))]);
-    let app = from_term(&term).expect("id charlist parses");
+    let app = from_term(term).expect("id charlist parses");
     assert_eq!(app.id, Some("foo-1.0".to_string()));
 }
 
 #[test]
 fn err_id_not_charlist() {
     let term = app_tuple("foo", vec![kv("id", atom("not_a_string"))]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "id");
         }
@@ -921,7 +921,7 @@ fn happy_optional_applications_preserves_order() {
             atom_list(&["mnesia", "observer", "wx"]),
         )],
     );
-    let app = from_term(&term).expect("optional_applications parses");
+    let app = from_term(term).expect("optional_applications parses");
     let names: Vec<&str> = app
         .optional_applications
         .iter()
@@ -933,21 +933,21 @@ fn happy_optional_applications_preserves_order() {
 #[test]
 fn happy_max_p_infinity() {
     let term = app_tuple("foo", vec![kv("maxP", atom("infinity"))]);
-    let app = from_term(&term).expect("maxP infinity parses");
+    let app = from_term(term).expect("maxP infinity parses");
     assert_eq!(app.max_p, Some(MaxLimit::Infinity));
 }
 
 #[test]
 fn happy_max_p_positive_integer() {
     let term = app_tuple("foo", vec![kv("maxP", Term::SmallInteger(100))]);
-    let app = from_term(&term).expect("maxP positive integer parses");
+    let app = from_term(term).expect("maxP positive integer parses");
     assert_eq!(app.max_p, Some(MaxLimit::Limit(100)));
 }
 
 #[test]
 fn err_max_p_zero() {
     let term = app_tuple("foo", vec![kv("maxP", Term::SmallInteger(0))]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "maxP");
         }
@@ -958,7 +958,7 @@ fn err_max_p_zero() {
 #[test]
 fn err_max_p_negative() {
     let term = app_tuple("foo", vec![kv("maxP", Term::Integer(-1))]);
-    match from_term(&term) {
+    match from_term(term) {
         Err(AppResourceError::PropertyValueShape { property, .. }) => {
             assert_eq!(property, "maxP");
         }
@@ -969,7 +969,7 @@ fn err_max_p_negative() {
 #[test]
 fn happy_max_t_round_trip() {
     let term = app_tuple("foo", vec![kv("maxT", Term::Integer(5000))]);
-    let app = from_term(&term).expect("maxT positive integer parses");
+    let app = from_term(term).expect("maxT positive integer parses");
     assert_eq!(app.max_t, Some(MaxLimit::Limit(5000)));
 }
 
@@ -987,7 +987,7 @@ fn start_phases_bare_atom_args() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("foo", vec![kv("start_phases", phases_list)]);
-    let app = from_term(&term).expect("start_phases with bare atom args must parse");
+    let app = from_term(term).expect("start_phases with bare atom args must parse");
     let phases = app.start_phases.expect("start_phases should be Some");
     assert_eq!(phases.len(), 1);
     assert_eq!(phases[0].phase.as_str(), "init");
@@ -1005,7 +1005,7 @@ fn start_phases_integer_args() {
         tail: Box::new(nil()),
     };
     let term = app_tuple("foo", vec![kv("start_phases", phases_list)]);
-    let app = from_term(&term).expect("start_phases with integer args must parse");
+    let app = from_term(term).expect("start_phases with integer args must parse");
     let phases = app.start_phases.expect("start_phases should be Some");
     assert_eq!(phases[0].args, Term::SmallInteger(42));
 }
@@ -1018,7 +1018,7 @@ fn start_phases_integer_args() {
 fn mod_callback_bare_atom_args() {
     let mod_val = tuple(vec![atom("my_app"), atom("my_atom_arg")]);
     let term = app_tuple("foo", vec![kv("mod", mod_val)]);
-    let app = from_term(&term).expect("mod callback with bare atom args must parse");
+    let app = from_term(term).expect("mod callback with bare atom args must parse");
     let cb = app.mod_callback.expect("mod_callback should be Some");
     assert_eq!(cb.module.as_str(), "my_app");
     match &cb.args {
@@ -1033,7 +1033,7 @@ fn mod_callback_empty_list_args() {
     // top-level bare [] that means "library application".
     let mod_val = tuple(vec![atom("my_app"), nil()]);
     let term = app_tuple("foo", vec![kv("mod", mod_val)]);
-    let app = from_term(&term).expect("mod callback with [] args must parse");
+    let app = from_term(term).expect("mod callback with [] args must parse");
     let cb = app.mod_callback.expect("mod_callback should be Some");
     assert_eq!(cb.args, Term::Nil);
 }

@@ -22,43 +22,50 @@ use crate::types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 /// file as produced by `file:consult/1`: a 3-tuple
 /// `{application, Name, Properties}`.
 ///
+/// Takes ownership so the parser can move the property values it keeps
+/// rather than deep-copying them: `env` values, `start_phases` args, the
+/// `mod` callback args, and everything landing in [`App::other`] are
+/// arbitrary user terms. Callers who need the input term afterwards clone
+/// before calling.
+///
 /// All recognised property keys are decoded into typed fields on [`App`];
 /// unrecognised keys flow into [`App::other`] in source order.
-pub fn from_term(term: &Term) -> Result<App, AppResourceError> {
-    let tuple = as_tuple(term).ok_or_else(|| AppResourceError::NotApplicationTuple {
-        got: erly_etf::describe_term(term),
-    })?;
-
-    if tuple.len() != 3 {
-        return Err(AppResourceError::NotApplicationTuple {
-            got: erly_etf::describe_term(term),
-        });
-    }
-
-    // First element: atom `application`.
-    match &tuple[0] {
-        Term::Atom(a) if a.as_str() == "application" => {}
-        _ => {
+pub fn from_term(term: Term) -> Result<App, AppResourceError> {
+    // Validate the outer shape through a borrow first: `NotApplicationTuple`
+    // describes the whole input term, which is no longer describable once
+    // its elements have been moved out.
+    match &term {
+        Term::Tuple(elems)
+            if elems.len() == 3
+                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "application") => {}
+        other => {
             return Err(AppResourceError::NotApplicationTuple {
-                got: erly_etf::describe_term(term),
+                got: erly_etf::describe_term(other),
             });
         }
     }
 
+    let mut tuple = erly_etf::into_tuple(term, 3)
+        .map_err(|got| AppResourceError::NotApplicationTuple { got })?
+        .into_iter();
+    // First element: the atom `application`, checked above.
+    tuple.next();
+    let name_term = tuple.next().expect("3-tuple has a second element");
+    let props_term = tuple.next().expect("3-tuple has a third element");
+
     // Second element: the application name atom.
-    let name = match &tuple[1] {
+    let name = match &name_term {
         Term::Atom(a) => a.clone(),
-        _ => {
+        other => {
             return Err(AppResourceError::NameNotAtom {
-                got: erly_etf::describe_term(&tuple[1]),
+                got: erly_etf::describe_term(other),
             });
         }
     };
 
     // Third element: property list.
-    let props = as_proper_list(&tuple[2]).ok_or_else(|| AppResourceError::PropertiesNotList {
-        got: erly_etf::describe_term(&tuple[2]),
-    })?;
+    let props = erly_etf::into_list(props_term)
+        .map_err(|got| AppResourceError::PropertiesNotList { got })?;
 
     parse_properties(name, props)
 }
@@ -72,14 +79,14 @@ pub fn from_term(term: &Term) -> Result<App, AppResourceError> {
 pub fn from_source_bytes(bytes: &[u8]) -> Result<App, AppResourceError> {
     let term = erly_erl_term::parse_term(bytes)
         .map_err(|source| AppResourceError::SourceParse { source })?;
-    from_term(&term)
+    from_term(term)
 }
 
 // ---------------------------------------------------------------------------
 // Property walker
 // ---------------------------------------------------------------------------
 
-fn parse_properties(name: Atom, props: &[Term]) -> Result<App, AppResourceError> {
+fn parse_properties(name: Atom, props: Vec<Term>) -> Result<App, AppResourceError> {
     let mut description: Option<String> = None;
     let mut id: Option<String> = None;
     let mut vsn: Option<Vsn> = None;
@@ -98,41 +105,42 @@ fn parse_properties(name: Atom, props: &[Term]) -> Result<App, AppResourceError>
     let mut seen = HashSet::new();
 
     for prop in props {
-        let kv = as_tuple(prop).ok_or_else(|| AppResourceError::PropertyNotKeyValue {
-            got: erly_etf::describe_term(prop),
-        })?;
-        if kv.len() != 2 {
-            return Err(AppResourceError::PropertyNotKeyValue {
-                got: erly_etf::describe_term(prop),
-            });
-        }
+        // `into_tuple` folds "not a tuple" and "wrong arity" into one
+        // description, which is what both arms reported before.
+        let mut kv = erly_etf::into_tuple(prop, 2)
+            .map_err(|got| AppResourceError::PropertyNotKeyValue { got })?
+            .into_iter();
+        let key_term = kv.next().expect("2-tuple has a first element");
+        // The property value is owned from here on: the arms that keep it
+        // (`env`, `mod`, `start_phases`, `other`) move it into `App`; the
+        // arms that only read it borrow.
+        let val = kv.next().expect("2-tuple has a second element");
 
-        let key = match &kv[0] {
+        let key = match &key_term {
             Term::Atom(a) => a.clone(),
-            _ => {
+            other => {
                 return Err(AppResourceError::PropertyNotKeyValue {
-                    got: erly_etf::describe_term(&kv[0]),
+                    got: erly_etf::describe_term(other),
                 });
             }
         };
-        let val = &kv[1];
 
         match key.as_str() {
             "description" if seen.insert("description") => {
                 let s =
-                    parse_charlist(val).ok_or_else(|| AppResourceError::PropertyValueShape {
+                    parse_charlist(&val).ok_or_else(|| AppResourceError::PropertyValueShape {
                         property: "description",
                         detail: "expected a charlist (list of integer codepoints)",
-                        got: erly_etf::describe_term(val),
+                        got: erly_etf::describe_term(&val),
                     })?;
                 description = Some(s);
             }
             "id" if seen.insert("id") => {
                 let s =
-                    parse_charlist(val).ok_or_else(|| AppResourceError::PropertyValueShape {
+                    parse_charlist(&val).ok_or_else(|| AppResourceError::PropertyValueShape {
                         property: "id",
                         detail: "expected a charlist (list of integer codepoints)",
-                        got: erly_etf::describe_term(val),
+                        got: erly_etf::describe_term(&val),
                     })?;
                 id = Some(s);
             }
@@ -140,16 +148,16 @@ fn parse_properties(name: Atom, props: &[Term]) -> Result<App, AppResourceError>
                 vsn = Some(parse_vsn(val)?);
             }
             "modules" if seen.insert("modules") => {
-                modules = parse_atom_list(val, "modules")?;
+                modules = parse_atom_list(&val, "modules")?;
             }
             "registered" if seen.insert("registered") => {
-                registered = parse_atom_list(val, "registered")?;
+                registered = parse_atom_list(&val, "registered")?;
             }
             "applications" if seen.insert("applications") => {
-                applications = parse_atom_list(val, "applications")?;
+                applications = parse_atom_list(&val, "applications")?;
             }
             "optional_applications" if seen.insert("optional_applications") => {
-                optional_applications = parse_atom_list(val, "optional_applications")?;
+                optional_applications = parse_atom_list(&val, "optional_applications")?;
             }
             "env" if seen.insert("env") => {
                 env = parse_proplist(val, "env")?;
@@ -161,16 +169,16 @@ fn parse_properties(name: Atom, props: &[Term]) -> Result<App, AppResourceError>
                 start_phases = parse_start_phases(val)?;
             }
             "included_applications" if seen.insert("included_applications") => {
-                included_applications = parse_atom_list(val, "included_applications")?;
+                included_applications = parse_atom_list(&val, "included_applications")?;
             }
             "maxP" if seen.insert("maxP") => {
-                max_p = Some(parse_max_limit(val, "maxP")?);
+                max_p = Some(parse_max_limit(&val, "maxP")?);
             }
             "maxT" if seen.insert("maxT") => {
-                max_t = Some(parse_max_limit(val, "maxT")?);
+                max_t = Some(parse_max_limit(&val, "maxT")?);
             }
             "runtime_dependencies" if seen.insert("runtime_dependencies") => {
-                runtime_dependencies = parse_charlist_list(val, "runtime_dependencies")?;
+                runtime_dependencies = parse_charlist_list(&val, "runtime_dependencies")?;
             }
             "description"
             | "id"
@@ -187,7 +195,7 @@ fn parse_properties(name: Atom, props: &[Term]) -> Result<App, AppResourceError>
             | "maxT"
             | "runtime_dependencies" => {}
             _ => {
-                other.push((key, val.clone()));
+                other.push((key, val));
             }
         }
     }
@@ -226,49 +234,57 @@ fn parse_properties(name: Atom, props: &[Term]) -> Result<App, AppResourceError>
 /// - `{file, FileName}`: file read at build time
 /// - `{VCS, Args}`: arbitrary VCS resource directive (e.g.
 ///   `{git, short}`, `{git, long}`)
-fn parse_vsn(val: &Term) -> Result<Vsn, AppResourceError> {
-    if let Some(s) = parse_charlist(val) {
+///
+/// Consumes the value: `Vsn::VcsTagged` carries the `Args` slot through
+/// unchanged, and that is an arbitrary term.
+fn parse_vsn(mut val: Term) -> Result<Vsn, AppResourceError> {
+    if let Some(s) = parse_charlist(&val) {
         return Ok(Vsn::Literal(s));
     }
-    match val {
-        Term::Atom(a) => Ok(Vsn::Vcs(a.clone())),
-        Term::Tuple(elems) if elems.len() == 2 => {
-            let head = match &elems[0] {
-                Term::Atom(a) => a,
-                _ => {
-                    return Err(AppResourceError::PropertyValueShape {
-                        property: "vsn",
-                        detail: "expected atom in first slot of `{Vcs, Args}` tuple",
-                        got: erly_etf::describe_term(&elems[0]),
-                    });
-                }
-            };
-            match head.as_str() {
-                "cmd" => parse_charlist(&elems[1]).map(Vsn::Cmd).ok_or(
-                    AppResourceError::PropertyValueShape {
-                        property: "vsn",
-                        detail: "expected charlist as second element of `{cmd, _}`",
-                        got: erly_etf::describe_term(&elems[1]),
-                    },
-                ),
-                "file" => parse_charlist(&elems[1]).map(Vsn::File).ok_or(
-                    AppResourceError::PropertyValueShape {
-                        property: "vsn",
-                        detail: "expected charlist as second element of `{file, _}`",
-                        got: erly_etf::describe_term(&elems[1]),
-                    },
-                ),
-                _ => Ok(Vsn::VcsTagged {
-                    vcs: head.clone(),
-                    args: elems[1].clone(),
-                }),
-            }
+    // Three-way dispatch where only one arm consumes, so `into_tuple`
+    // alone cannot express it: take the tuple's elements in place.
+    let mut elems = match &mut val {
+        Term::Atom(a) => return Ok(Vsn::Vcs(a.clone())),
+        Term::Tuple(elems) if elems.len() == 2 => std::mem::take(elems).into_iter(),
+        other => {
+            return Err(AppResourceError::PropertyValueShape {
+                property: "vsn",
+                detail: "expected charlist, atom, or `{Vcs, Args}` tuple",
+                got: erly_etf::describe_term(other),
+            });
         }
-        _ => Err(AppResourceError::PropertyValueShape {
-            property: "vsn",
-            detail: "expected charlist, atom, or `{Vcs, Args}` tuple",
-            got: erly_etf::describe_term(val),
-        }),
+    };
+    let head_term = elems.next().expect("2-tuple has a first element");
+    let args = elems.next().expect("2-tuple has a second element");
+
+    let head = match &head_term {
+        Term::Atom(a) => a.clone(),
+        other => {
+            return Err(AppResourceError::PropertyValueShape {
+                property: "vsn",
+                detail: "expected atom in first slot of `{Vcs, Args}` tuple",
+                got: erly_etf::describe_term(other),
+            });
+        }
+    };
+    match head.as_str() {
+        "cmd" => parse_charlist(&args)
+            .map(Vsn::Cmd)
+            .ok_or(AppResourceError::PropertyValueShape {
+                property: "vsn",
+                detail: "expected charlist as second element of `{cmd, _}`",
+                got: erly_etf::describe_term(&args),
+            }),
+        "file" => {
+            parse_charlist(&args)
+                .map(Vsn::File)
+                .ok_or(AppResourceError::PropertyValueShape {
+                    property: "vsn",
+                    detail: "expected charlist as second element of `{file, _}`",
+                    got: erly_etf::describe_term(&args),
+                })
+        }
+        _ => Ok(Vsn::VcsTagged { vcs: head, args }),
     }
 }
 
@@ -294,32 +310,32 @@ fn parse_atom_list(val: &Term, property: &'static str) -> Result<Vec<Atom>, AppR
 }
 
 /// Parse a proplist property: `[{Atom, Term}, ...]`.
+///
+/// Consumes the value: the `Term` half of every pair is an arbitrary user
+/// term (this is how `env` is decoded) and is moved into the result.
 fn parse_proplist(
-    val: &Term,
+    val: Term,
     property: &'static str,
 ) -> Result<Vec<(Atom, Term)>, AppResourceError> {
-    let items = as_proper_list(val).ok_or_else(|| AppResourceError::PropertyValueShape {
+    let items = erly_etf::into_list(val).map_err(|got| AppResourceError::PropertyValueShape {
         property,
         detail: "expected a proper list",
-        got: erly_etf::describe_term(val),
+        got,
     })?;
 
     items
-        .iter()
+        .into_iter()
         .map(|item| {
-            let kv = as_tuple(item).ok_or_else(|| AppResourceError::PropertyValueShape {
-                property,
-                detail: "expected {atom, term} 2-tuple in proplist",
-                got: erly_etf::describe_term(item),
-            })?;
-            if kv.len() != 2 {
-                return Err(AppResourceError::PropertyValueShape {
+            let mut kv = erly_etf::into_tuple(item, 2)
+                .map_err(|got| AppResourceError::PropertyValueShape {
                     property,
                     detail: "expected a {atom, term} 2-tuple in proplist",
-                    got: erly_etf::describe_term(item),
-                });
-            }
-            let key = match &kv[0] {
+                    got,
+                })?
+                .into_iter();
+            let key_term = kv.next().expect("2-tuple has a first element");
+            let value = kv.next().expect("2-tuple has a second element");
+            let key = match &key_term {
                 Term::Atom(a) => a.clone(),
                 other => {
                     return Err(AppResourceError::PropertyValueShape {
@@ -329,7 +345,7 @@ fn parse_proplist(
                     });
                 }
             };
-            Ok((key, kv[1].clone()))
+            Ok((key, value))
         })
         .collect()
 }
@@ -338,28 +354,30 @@ fn parse_proplist(
 ///
 /// Returns `None` for the degenerate library shape `[]` (empty list), which
 /// some OTP applications use instead of omitting the property entirely.
-fn parse_mod_callback(val: &Term) -> Result<Option<ModCallback>, AppResourceError> {
+///
+/// Consumes the value: `ModCallback::args` is an arbitrary term and is
+/// moved out of the input.
+fn parse_mod_callback(val: Term) -> Result<Option<ModCallback>, AppResourceError> {
     // Degenerate library shape: {mod, []} -> None.
     if matches!(val, Term::Nil) {
         return Ok(None);
     }
 
     // Standard shape: {Module, Args} 2-tuple.
-    let tuple = as_tuple(val).ok_or_else(|| AppResourceError::PropertyValueShape {
-        property: "mod",
-        detail: "expected {Module, Args} 2-tuple or []",
-        got: erly_etf::describe_term(val),
-    })?;
-
-    if tuple.len() != 2 {
-        return Err(AppResourceError::PropertyValueShape {
+    let mut tuple = erly_etf::into_tuple(val, 2)
+        .map_err(|got| AppResourceError::PropertyValueShape {
             property: "mod",
-            detail: "expected a {Module, Args} 2-tuple",
-            got: erly_etf::describe_term(val),
-        });
-    }
+            detail: "expected {Module, Args} 2-tuple or []",
+            got,
+        })?
+        .into_iter();
+    let module_term = tuple.next().expect("2-tuple has a first element");
+    // OTP defines StartArgs as `term()` (application_controller.erl:1579-1582
+    // and systools_make.erl:717-718 only validate the module atom). Accept any
+    // term in the args slot.
+    let args = tuple.next().expect("2-tuple has a second element");
 
-    let module = match &tuple[0] {
+    let module = match &module_term {
         Term::Atom(a) => a.clone(),
         other => {
             return Err(AppResourceError::PropertyValueShape {
@@ -370,48 +388,44 @@ fn parse_mod_callback(val: &Term) -> Result<Option<ModCallback>, AppResourceErro
         }
     };
 
-    // OTP defines StartArgs as `term()` (application_controller.erl:1579-1582
-    // and systools_make.erl:717-718 only validate the module atom). Accept any
-    // term in the args slot.
-    Ok(Some(ModCallback {
-        module,
-        args: tuple[1].clone(),
-    }))
+    Ok(Some(ModCallback { module, args }))
 }
 
 /// Parse the `start_phases` property.
 ///
 /// Value is `[{Phase, Args}]` or the atom `undefined` (which surfaces as `None`).
-fn parse_start_phases(val: &Term) -> Result<Option<Vec<StartPhase>>, AppResourceError> {
+///
+/// Consumes the value: `StartPhase::args` is an arbitrary term and is
+/// moved out of the input.
+fn parse_start_phases(val: Term) -> Result<Option<Vec<StartPhase>>, AppResourceError> {
     // OTP allows the atom `undefined` here -> None.
-    if let Term::Atom(a) = val
+    if let Term::Atom(a) = &val
         && a.as_str() == "undefined"
     {
         return Ok(None);
     }
 
-    let items = as_proper_list(val).ok_or_else(|| AppResourceError::PropertyValueShape {
+    let items = erly_etf::into_list(val).map_err(|got| AppResourceError::PropertyValueShape {
         property: "start_phases",
         detail: "expected a proper list or the atom `undefined`",
-        got: erly_etf::describe_term(val),
+        got,
     })?;
 
     let phases = items
-        .iter()
+        .into_iter()
         .map(|item| {
-            let kv = as_tuple(item).ok_or_else(|| AppResourceError::PropertyValueShape {
-                property: "start_phases",
-                detail: "expected {Phase, Args} 2-tuple",
-                got: erly_etf::describe_term(item),
-            })?;
-            if kv.len() != 2 {
-                return Err(AppResourceError::PropertyValueShape {
+            let mut kv = erly_etf::into_tuple(item, 2)
+                .map_err(|got| AppResourceError::PropertyValueShape {
                     property: "start_phases",
                     detail: "expected a {Phase, Args} 2-tuple in the start_phases list",
-                    got: erly_etf::describe_term(item),
-                });
-            }
-            let phase = match &kv[0] {
+                    got,
+                })?
+                .into_iter();
+            let phase_term = kv.next().expect("2-tuple has a first element");
+            // OTP defines PhaseArgs as `term()` (app.md:79; systools_make.erl:2164-2166
+            // only validates the outer list and the phase atom). Accept any term.
+            let args = kv.next().expect("2-tuple has a second element");
+            let phase = match &phase_term {
                 Term::Atom(a) => a.clone(),
                 other => {
                     return Err(AppResourceError::PropertyValueShape {
@@ -421,12 +435,7 @@ fn parse_start_phases(val: &Term) -> Result<Option<Vec<StartPhase>>, AppResource
                     });
                 }
             };
-            // OTP defines PhaseArgs as `term()` (app.md:79; systools_make.erl:2164-2166
-            // only validates the outer list and the phase atom). Accept any term.
-            Ok(StartPhase {
-                phase,
-                args: kv[1].clone(),
-            })
+            Ok(StartPhase { phase, args })
         })
         .collect::<Result<Vec<StartPhase>, AppResourceError>>()?;
 
@@ -496,14 +505,6 @@ pub(crate) fn as_proper_list(term: &Term) -> Option<&[Term]> {
             }
             Some(elements)
         }
-        _ => None,
-    }
-}
-
-/// Interpret a `Term` as a tuple and return references to its elements.
-pub(crate) fn as_tuple(term: &Term) -> Option<&[Term]> {
-    match term {
-        Term::Tuple(elems) => Some(elems.as_slice()),
         _ => None,
     }
 }

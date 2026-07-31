@@ -43,9 +43,9 @@
 //!
 //! - [`from_source_bytes`]: parse `.app` or `.app.src` source bytes
 //!   directly. This is the typical case, since `.app` files ship as text.
-//! - [`from_term`]: parse a `&Term` into an [`App`]. Use this when you
+//! - [`from_term`]: parse a `Term` into an [`App`]. Use this when you
 //!   already have the term decoded (for example extracted from a release
-//!   archive by `erly-release`).
+//!   archive by `erly-release`). It consumes the term.
 //! - [`render`]: pretty-print an [`App`] back to source-level Erlang.
 //! - [`App`]: the typed value; each property is a named field.
 //!
@@ -105,8 +105,14 @@ pub use types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 /// recognised property keys are decoded into typed fields; unrecognised
 /// keys flow into [`App::other`] in source order.
 ///
+/// Takes the term by value so the parser can move the property values it
+/// keeps -- `env`, `start_phases` args, the `mod` callback args, and
+/// everything landing in [`App::other`] are arbitrary user terms -- rather
+/// than deep-copying each one. Callers who need the input term afterwards
+/// clone before calling. Same contract as `erly_erl_ast::parse_forms`.
+///
 /// Errors carry no source positions; `.app` terms have none.
-pub fn from_term(term: &erly_etf::Term) -> Result<App, AppResourceError> {
+pub fn from_term(term: erly_etf::Term) -> Result<App, AppResourceError> {
     parse::from_term(term)
 }
 

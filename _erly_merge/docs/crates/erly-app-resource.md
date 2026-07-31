@@ -50,20 +50,26 @@ property tests; oracle coverage is inherited from `erly-erl-term`
 ## Scope
 
 A single crate exposing a typed `App` value, typed property
-types, two entry points (`from_term` accepting `&erly_etf::Term`
+types, two entry points (`from_term` consuming an `erly_etf::Term`
 and `from_source_bytes` accepting raw bytes), and a typed
 `AppResourceError` for malformed input.
 
 ### Input shape
 
 ```text
-pub fn from_term(term: &erly_etf::Term) -> Result<App, AppResourceError>;
+pub fn from_term(term: erly_etf::Term) -> Result<App, AppResourceError>;
 pub fn from_source_bytes(bytes: &[u8]) -> Result<App, AppResourceError>;
 ```
 
 `from_term` accepts the canonical 3-tuple `{application, Name,
 Properties}` shape; foreign shapes return
-`AppResourceError::NotApplicationTuple`.
+`AppResourceError::NotApplicationTuple`. It takes the term by
+value so the property values it keeps -- `env`, `start_phases`
+args, the `mod` callback args, and everything landing in
+`App::other` are arbitrary user terms -- are moved out rather
+than deep-copied. Callers who need the input term afterwards
+clone before calling; the contract matches
+`erly_erl_ast::parse_forms`.
 
 `from_source_bytes` parses raw `.app` or `.app.src` source bytes
 via `erly_erl_term::parse_term` and routes the resulting term
