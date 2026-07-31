@@ -137,6 +137,99 @@ fn unknown_source_tag_tolerated() {
 }
 
 // ---------------------------------------------------------------------------
+// Legacy hex tuple arities
+//
+// The `:hex` tuple grew: `repo` was appended at position 6 and
+// `outer_checksum` at position 7. Hex reads shorter entries via
+// `Kernel.destructure/2` and only warns at `tuple_size >= 9`, so a
+// lock file that has not been regenerated since is still valid input.
+// Verified by running Hex 2.5.1's `Hex.Utils.lock/1` on each arity.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn legacy_six_element_hex_tuple() {
+    // No repo, no outer checksum.
+    let input = br#"%{
+  "old_dep": {:hex, :old_dep, "0.1.0", "DEADBEEF", [:mix], []},
+}"#;
+    let lf = parse_mix_lock(input).expect("6-element hex tuple must parse");
+    assert_eq!(lf.packages.len(), 1);
+    let pkg = &lf.packages[0];
+    assert_eq!(pkg.name, "old_dep");
+    assert_eq!(
+        pkg.checksum_inner.as_deref(),
+        Some("DEADBEEF"),
+        "position 3 is the inner checksum in every arity"
+    );
+    assert!(
+        pkg.checksum_outer.is_none(),
+        "no outer checksum in the 6-element form"
+    );
+    match &pkg.source {
+        PackageSource::Hex {
+            version,
+            build_tools,
+            repo,
+            ..
+        } => {
+            assert_eq!(version, "0.1.0");
+            assert_eq!(build_tools, &["mix"]);
+            assert!(
+                repo.is_none(),
+                "no repo in the 6-element form; we report absence rather \
+                 than synthesising Hex's \"hexpm\" default"
+            );
+        }
+        other => panic!("expected Hex, got {other:?}"),
+    }
+}
+
+#[test]
+fn legacy_seven_element_hex_tuple() {
+    // Repo present, outer checksum still absent. A non-hexpm repo proves
+    // the value is read from the file rather than defaulted.
+    let input = br#"%{
+  "mid_dep": {:hex, :mid_dep, "1.0.0", "CAFEBABE", [:rebar3], [], "myorg"},
+}"#;
+    let lf = parse_mix_lock(input).expect("7-element hex tuple must parse");
+    assert_eq!(lf.packages.len(), 1);
+    let pkg = &lf.packages[0];
+    assert_eq!(pkg.name, "mid_dep");
+    assert_eq!(pkg.checksum_inner.as_deref(), Some("CAFEBABE"));
+    assert!(pkg.checksum_outer.is_none());
+    match &pkg.source {
+        PackageSource::Hex {
+            build_tools, repo, ..
+        } => {
+            assert_eq!(build_tools, &["rebar3"]);
+            assert_eq!(repo.as_deref(), Some("myorg"));
+        }
+        other => panic!("expected Hex, got {other:?}"),
+    }
+}
+
+#[test]
+fn hex_tuple_shorter_than_six_rejected() {
+    // Below 6 the tuple no longer carries build tools and deps; there is
+    // no format revision that short, so it is malformed input and gets a
+    // typed error rather than a padded-with-None decode.
+    let input = br#"%{
+  "tiny": {:hex, :tiny, "0.1.0", "AAAA"},
+}"#;
+    let err = parse_mix_lock(input).expect_err("5-element hex tuple must be rejected");
+    match err {
+        LockfileError::BadMixEntry { name, detail } => {
+            assert_eq!(name, "tiny");
+            assert!(
+                detail.contains("at least 6"),
+                "detail should name the minimum arity, got {detail:?}"
+            );
+        }
+        other => panic!("expected BadMixEntry, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Map with and without trailing comma
 // ---------------------------------------------------------------------------
 

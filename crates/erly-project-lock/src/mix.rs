@@ -287,16 +287,27 @@ fn parse_source_tuple(
 /// The position-to-field mapping is Hex's, not ours: `Hex.Utils.lock/1`
 /// destructures the tuple into a map with `inner_checksum` at position 3
 /// and `outer_checksum` at position 7.
+///
+/// The tuple grew over time -- `repo` (position 6) and `outer_checksum`
+/// (position 7) were appended by later Hex releases -- so shorter entries
+/// appear in lock files that have not been regenerated. Hex reads these
+/// with `Kernel.destructure/2`, which pads a short tuple with `nil` and
+/// then defaults a missing `repo` to `"hexpm"`; only `tuple_size >= 9`
+/// draws a warning. We accept 6 elements and up, the shortest form that
+/// still carries checksum, build tools, and deps, and leave the trailing
+/// fields `None` when absent. We do NOT synthesise the `"hexpm"` repo
+/// default: this crate reports what the file says, and a caller that
+/// wants Hex's default can apply it.
 fn parse_hex_entry(
     elements: &[tree_sitter::Node<'_>],
     source: &str,
     dep_name: &str,
 ) -> Result<MixEntry, LockfileError> {
-    if elements.len() < 8 {
+    if elements.len() < 6 {
         return Err(LockfileError::BadMixEntry {
             name: dep_name.to_owned(),
             detail: format!(
-                "hex source tuple has {} elements; expected 8",
+                "hex source tuple has {} elements; expected at least 6",
                 elements.len()
             ),
         });
@@ -334,14 +345,16 @@ fn parse_hex_entry(
 
     // elements[5]: dep sub-list -- intentionally skipped.
 
-    let repo = if elements[6].kind() == "string" {
+    // Position 6: repo. Absent in the shortest legacy form.
+    let repo = if elements.len() > 6 && elements[6].kind() == "string" {
         let s = extract_string_text(elements[6], source);
         if s.is_empty() { None } else { Some(s) }
     } else {
         None
     };
 
-    let checksum_outer = if elements[7].kind() == "string" {
+    // Position 7: outer checksum. Absent in both legacy forms.
+    let checksum_outer = if elements.len() > 7 && elements[7].kind() == "string" {
         let s = extract_string_text(elements[7], source);
         if s.is_empty() { None } else { Some(s) }
     } else {

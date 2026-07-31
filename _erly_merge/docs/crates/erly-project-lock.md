@@ -225,9 +225,19 @@ matching the closed-adapter per-variant typed-source pattern used by
    When a second top-level term is present and well-formed
    (`[{pkg_hash, [{Name, Hash}]}, {pkg_hash_ext, [{Name, Hash}]}]`),
    `checksum_inner` (from `pkg_hash`) and `checksum_outer`
-   (from `pkg_hash_ext`) are populated for each named package. An absent or malformed second term
-   leaves checksums as `None`; the parse never fails due to
+   (from `pkg_hash_ext`) are populated for each named
+   package. An absent or malformed second term leaves
+   checksums as `None`; the parse never fails due to
    second-term issues (best-effort enrichment).
+8. **Legacy mix.lock hex arities accepted.** The `:hex`
+   tuple grew `repo` at position 6 and `outer_checksum` at
+   position 7, so lock files that predate those additions
+   carry 6- or 7-element tuples. `parse_mix_lock` accepts
+   6 elements and up, leaving the absent trailing fields
+   `None`. It does not synthesise Hex's `"hexpm"` repo
+   default -- the crate reports what the file says. Below 6
+   the tuple no longer carries build tools and deps; that is
+   malformed input and surfaces as `BadMixEntry`.
 
 ## Out of scope
 
@@ -328,7 +338,7 @@ never panics).
 
 - **`tests/rebar_lock.rs`** (15 tests): per-shape decode tests
   with hand-constructed source bytes; per-error-variant tests.
-- **`tests/mix_lock.rs`** (18 tests): per-shape decode tests
+- **`tests/mix_lock.rs`** (21 tests): per-shape decode tests
   with hand-constructed source bytes; per-error-variant tests.
 - **`tests/realfixture.rs`** (5 tests): committed lock
   files, parsed and asserted per the DoD.
