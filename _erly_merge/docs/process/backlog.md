@@ -69,34 +69,45 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   `-tokio` siblings. Detail: `docs/crates/erly-net-kernel.md`.
 
 - **io_uring socket backend for `erly-erldist-tokio`.** Measured
-  and declined; see ADR 0037. The proposal was to collapse the
-  per-round-trip read+write syscall pair behind a Linux-only,
-  default-off feature, gated by the >=20% criterion in dreamvm's
-  ADR 0009. The measurement came first, and it says the residual
-  is not syscalls. `crates/erly-erldist-tokio/benches/dist_rtt.rs`
-  decomposes a small-message round trip against a codec floor
-  (duplex pipe), a kernel floor (blocking `std::net`), and the
-  same async bytes with and without a real park per direction: of
-  a 12.5 us multi-thread round trip, ~1.6 us is codec, ~1.9 us is
-  the kernel, and **~58% is the two tokio multi-thread scheduler
-  parks** that the identical code does not pay on a current-thread
-  runtime. A socket backend cannot reach that share, so the bar is
-  unreachable before implementation details matter; and both
-  implementation routes break the `AsyncRead + AsyncWrite`
+  and declined; see ADR 0037, as amended by ADR 0038. The proposal
+  was to collapse the per-round-trip read+write syscall pair behind
+  a Linux-only, default-off feature, gated by the >=20% criterion
+  in dreamvm's ADR 0009. The measurement came first, and it says
+  the residual is not syscalls.
+  `crates/erly-erldist-tokio/benches/dist_rtt.rs` decomposes a
+  small-message round trip against a codec floor (duplex pipe), a
+  kernel floor (blocking `std::net`), and the same async bytes
+  under four driver placements: ~1.6 us codec, ~1.8 us kernel, and
+  a syscall-entry share a ring could actually reach of under 5%.
+  Both implementation routes break the `AsyncRead + AsyncWrite`
   transport seam anyway (`tokio-uring` is ownership-passing by
   necessity and needs its own runtime, last released May 2024;
   the low-level `io-uring` bindings put the unsafe here, where a
   mid-read drop of `poll` would let the kernel write into freed
-  memory).
+  memory) -- and that argument, not the margin, is what carries
+  the decline. Reopening needs a workload whose codec and
+  scheduler shares are small and whose syscall share is large;
+  bulk large-frame transfer is the plausible candidate and is not
+  this workload.
 
-  What this opened instead: the deferred `erly-erldist-tokio-local`
-  current-thread sibling now has a measured payoff (54-63% on the
-  RTT workload, paired repetitions), and it is portable -- no
-  unsafe, no feature gate, no Linux-only code. That is the item
-  worth sequencing. Reopening the io_uring question needs a
-  workload whose codec and scheduler shares are small and whose
-  syscall share is large; bulk large-frame transfer is the
-  plausible candidate and is not this workload.
+- **`erly-erldist-tokio-local` current-thread sibling.** Measured
+  and declined as a performance item; see ADR 0038. ADR 0037 had
+  promoted it on a measured 54-63% payoff. That number was the
+  cost of driving the connection from `Runtime::block_on` on a
+  multi-thread runtime -- which polls the future on the calling
+  thread, not a worker, so every readiness event is a cross-thread
+  handoff. The identical future `tokio::spawn`ed on the identical
+  runtime is 58.8% faster with zero parks, which leaves the
+  current-thread runtime worth ~10% on loopback, ~18% over a veth
+  pair, and under 1% once netem adds wire latency. A caller who
+  wants a current-thread runtime does not need the crate for it
+  either: `DistConnection<S>` bounds the stream, not the future,
+  and drives unchanged under `Builder::new_current_thread()`. The
+  crate is now gated on a caller with a genuinely non-`Send`
+  stream or non-`Send` surrounding state; `LocalAsyncAdapter`
+  stays in `erly-erldist` for that day. What the investigation
+  produced instead is guidance, in the crate's Runtime stance:
+  spawn the driver, never `block_on` it.
 
 ### Other cross-cutting
 

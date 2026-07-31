@@ -224,15 +224,26 @@ one that links the old.
   supervisor-host-core. Pg-host-core "owns" (oracle built);
   global-host-core "N/A" (HashMap state).
 - [0037](0037-dist-rtt-residual-is-scheduling.md) -- No `io_uring`
-  socket backend for `erly-erldist-tokio`. The
-  `benches/dist_rtt.rs` decomposition prices a small-message
-  round trip: ~1.6 us codec, ~1.9 us kernel, and ~58% of the
-  total in the two tokio multi-thread scheduler parks that a
-  current-thread runtime does not pay. A socket backend cannot
-  reach the scheduler share, so the >=20% criterion in dreamvm's
-  ADR 0009 is unreachable; the portable lever is the runtime
-  flavour. Discharges the ADR 0015 benchmark deferral for this
-  crate.
+  socket backend for `erly-erldist-tokio`. A socket backend cannot
+  reach the scheduler share of a small-message round trip, and
+  neither available implementation route preserves the
+  `AsyncRead + AsyncWrite` transport seam, so the >=20% criterion
+  in dreamvm's ADR 0009 is unreachable. Discharges the ADR 0015
+  benchmark deferral for this crate. **Amended by ADR 0038:** the
+  decomposition that priced the scheduler share at ~58% measured
+  `Runtime::block_on` placement, not the multi-thread scheduler.
+- [0038](0038-dist-rtt-scheduler-share-is-block-on.md) -- Amends
+  ADR 0037. Driving a dist connection from `Runtime::block_on` on
+  a multi-thread runtime polls the future on a non-worker thread
+  that never owns the I/O driver, so every readiness event is a
+  cross-thread handoff: 1.93 voluntary parks per round trip. The
+  same future spawned on the same runtime is 58.8% faster with
+  zero parks, and lands within 10% of a current-thread runtime
+  (18% over a veth pair, 0.2-0.7% once netem adds wire latency).
+  The lever is driver *placement*, not runtime flavour. Declines
+  `erly-erldist-tokio-local` on performance grounds and declines a
+  bounded spin-before-park; upholds ADR 0037's `io_uring` decline
+  on its implementation-route argument.
 
 ### Concurrency direction (2026-05)
 

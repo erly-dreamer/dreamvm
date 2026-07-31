@@ -11,19 +11,34 @@
 //! criterion is only decidable against a measured baseline that says which
 //! part of the RTT a socket backend could address at all.
 //!
-//! So this bench does not just time the RTT: it decomposes it. The finding is
-//! recorded in ADR 0037 and in the crate scope doc's Performance budget.
+//! So this bench does not just time the RTT: it decomposes it. ADR 0037
+//! declined the backend on that decomposition; ADR 0038 corrected the
+//! decomposition and upheld the decline. Both, plus the crate scope doc's
+//! Performance budget, carry the numbers.
 //!
 //! # The measurements
 //!
 //! `dist_rtt` -- a full `DistConnection` ping-pong: encode, write, read,
-//! decode, twice.
+//! decode, twice. The five variants differ only in **where the driving
+//! future runs**, which ADR 0038 found to matter more than anything else
+//! in this benchmark.
 //!
-//! - `tcp` -- loopback TCP on a **multi-thread** tokio runtime. The crate's
-//!   declared runtime stance, and the workload of record.
-//! - `tcp_current_thread` -- byte-identical work on a **current-thread**
-//!   runtime. The only thing that differs is which scheduler delivers the
-//!   read completion.
+//! - `tcp` -- loopback TCP on a **multi-thread** runtime, driven from
+//!   `Runtime::block_on`. This is the shape ADR 0037 measured and called the
+//!   workload of record; ADR 0038 established that it is neither. `block_on`
+//!   polls the future on the **calling** thread, which is not a worker and
+//!   never owns the I/O driver, so every readiness event is a cross-thread
+//!   handoff. Keep it as the anti-pattern's price tag, not as a target.
+//! - `tcp_spawned` -- the **same future** on the **same runtime**, reached
+//!   through `tokio::spawn`. `tcp` against `tcp_spawned` prices the
+//!   placement mistake and nothing else.
+//! - `tcp_two_tasks` -- one task per connection end, on the multi-thread
+//!   runtime. The production shape: a wake crosses a task boundary and can
+//!   cross a worker.
+//! - `tcp_current_thread` / `tcp_current_thread_two_tasks` -- byte-identical
+//!   work on a **current-thread** runtime, in the `block_on` and two-task
+//!   shapes. `tcp_two_tasks` against `tcp_current_thread_two_tasks` is the
+//!   honest runtime-flavour comparison.
 //! - `duplex` -- the same ping-pong over `tokio::io::duplex`. No socket, no
 //!   syscall, no reactor: the **codec + state-machine floor**, i.e. whatever
 //!   a perfect zero-cost transport would leave behind.
@@ -44,32 +59,42 @@
 //!
 //! # Reading the result
 //!
-//! A socket backend can only address the part of `dist_rtt/tcp` that is not
-//! `dist_rtt/duplex`, and within that only the part that is not the kernel
-//! cost `blocking_tcp` also pays. The `tcp` / `tcp_current_thread` pair
-//! prices the remainder: it is scheduler wakeup, not syscall entry, and it
-//! does not move when the socket backend changes -- an `io_uring` completion
-//! is delivered to a parked tokio task through exactly the same scheduler
-//! path an epoll readiness event is, unless the ring is busy-polled inline
-//! (which the pool-tier idle-CPU budget in
-//! `docs/stewardship/performance-bar.md` rules out).
+//! Read the paired ratios, never the absolute deltas -- point estimates on
+//! the reference host move 12-49% run to run on identical binaries.
+//!
+//! Two pairs carry the findings:
+//!
+//! - `tcp` against `tcp_spawned` prices driver **placement**. On the
+//!   reference host it is ~59%: the largest single term in this benchmark,
+//!   and entirely avoidable by not calling `Runtime::block_on` on a
+//!   multi-thread runtime.
+//! - `tcp_two_tasks` against `tcp_current_thread_two_tasks` prices the
+//!   **runtime flavour**, once placement is right. ~10% on loopback, and it
+//!   shrinks with every microsecond of real path latency.
+//!
+//! A socket backend can only address the part of the round trip that is not
+//! `duplex` (codec) and not the kernel cost `blocking_tcp` also pays. It
+//! cannot reach either pair above: an `io_uring` completion is delivered to a
+//! tokio task through exactly the same scheduler path an epoll readiness
+//! event is. ADR 0037 declined it; ADR 0038 re-derives the margin against the
+//! corrected baseline and upholds the decline.
 //!
 //! # Known limitations
 //!
-//! - Both ends of the connection are driven from one task in one process.
-//!   That is what makes `tokio_tcp` able to skip the park, and it is why
-//!   `tokio_tcp_tasked` exists beside it. The `dist_rtt` variants do park
-//!   (measured: ~2 voluntary context switches per round trip under the
-//!   multi-thread runtime, none under current-thread), so the dist numbers
-//!   are not affected by that particular artefact.
-//! - The runtime is otherwise idle, so a wakeup always finds a parked worker.
-//!   Under real load a woken task may be picked up from a run queue without a
-//!   thread wakeup, which would shrink the scheduler share. The number here
-//!   is the idle-runtime case; the loaded case is not measured.
+//! - The runtime is otherwise idle. Under CPU-bound load the dist task
+//!   queues behind it, which a dedicated current-thread runtime on its own
+//!   thread avoids -- worth ~40% at an equal OS-thread budget, and an
+//!   isolation effect rather than a scheduler one (both shapes record zero
+//!   parks). Not benchmarked here; the evidence is in ADR 0038.
 //! - Loopback has no NIC, no interrupt, and no wire latency, so it flatters
 //!   the syscall share relative to a real two-host cluster -- in the
 //!   direction that makes an alternate socket backend look *better* than it
-//!   would be in production, not worse.
+//!   would be in production, not worse. It also inflates the runtime-flavour
+//!   share: over a veth pair the same pair measures ~18%, and with 50 us of
+//!   netem delay it collapses to under 1%.
+//! - Both ends live in one process, so a wake never crosses a kernel
+//!   boundary the way it would against a real BEAM peer, whose `dist_util`
+//!   loop has its own wake latency none of these shapes include.
 
 use std::hint::black_box;
 use std::io::{Read, Write};
@@ -218,11 +243,15 @@ async fn loopback_pair() -> (TcpStream, TcpStream) {
     let addr = listener.local_addr().expect("listener has a local address");
     let accept_handle = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept loopback connection");
-        stream.set_nodelay(true).ok();
+        stream
+            .set_nodelay(true)
+            .expect("TCP_NODELAY on the benchmark socket");
         stream
     });
     let client = TcpStream::connect(addr).await.expect("connect to loopback");
-    client.set_nodelay(true).ok();
+    client
+        .set_nodelay(true)
+        .expect("TCP_NODELAY on the benchmark socket");
     let server = accept_handle.await.expect("accept task did not panic");
     (client, server)
 }
@@ -296,6 +325,55 @@ where
     start.elapsed()
 }
 
+/// Run `iters` timed round trips with **each connection end on its own
+/// task**, which is the shape a real caller has: our side is one task, the
+/// peer is somewhere else entirely, and a wake therefore crosses a task
+/// boundary rather than being consumed by the same future that caused it.
+///
+/// `timed_round_trips` drives both ends from one task, which lets tokio's
+/// cached readiness satisfy the second half of the round trip without ever
+/// yielding. That is fine for pricing the codec, and misleading for pricing
+/// the scheduler.
+async fn timed_two_task_round_trips(
+    pair: (DistConnection<TcpStream>, DistConnection<TcpStream>),
+    iters: u64,
+) -> Duration {
+    let (mut client, mut server) = pair;
+    let to_server = bench_pid(ACCEPTOR, server.local_creation());
+    let to_client = bench_pid(INITIATOR, client.local_creation());
+    let payload = Atom::from_latin1(b"ping").expect("payload atom is valid latin-1");
+    let total = WARMUP_ROUND_TRIPS as u64 + iters;
+
+    let echo_payload = payload.clone();
+    let echo = tokio::spawn(async move {
+        for _ in 0..total {
+            black_box(poll_one(&mut server).await);
+            server
+                .send(small_message(&to_client, &echo_payload))
+                .await
+                .expect("server send");
+        }
+    });
+
+    let ping = async |client: &mut DistConnection<TcpStream>| {
+        client
+            .send(small_message(&to_server, &payload))
+            .await
+            .expect("client send");
+        black_box(poll_one(client).await);
+    };
+    for _ in 0..WARMUP_ROUND_TRIPS {
+        ping(&mut client).await;
+    }
+    let start = Instant::now();
+    for _ in 0..iters {
+        ping(&mut client).await;
+    }
+    let elapsed = start.elapsed();
+    echo.await.expect("echo task did not panic");
+    elapsed
+}
+
 /// The steady-state encoded frame size of the ping message, so the
 /// transport-floor benchmarks move the same number of bytes as the dist RTT.
 async fn steady_state_frame_bytes() -> usize {
@@ -329,6 +407,9 @@ fn bench_dist_rtt(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("dist_rtt");
 
+    // The anti-pattern, kept for its price tag: `Runtime::block_on` polls the
+    // future on the calling thread, which is not a worker and does not own
+    // the I/O driver. See ADR 0038.
     group.bench_function("tcp", |b| {
         b.iter_custom(|iters| {
             multi_thread
@@ -336,10 +417,41 @@ fn bench_dist_rtt(c: &mut Criterion) {
         });
     });
 
+    // Identical future, identical runtime, reached through `spawn`.
+    group.bench_function("tcp_spawned", |b| {
+        b.iter_custom(|iters| {
+            multi_thread.block_on(async move {
+                tokio::spawn(async move { timed_round_trips(tcp_dist_pair().await, iters).await })
+                    .await
+                    .expect("driver task did not panic")
+            })
+        });
+    });
+
+    group.bench_function("tcp_two_tasks", |b| {
+        b.iter_custom(|iters| {
+            multi_thread.block_on(async move {
+                tokio::spawn(async move {
+                    timed_two_task_round_trips(tcp_dist_pair().await, iters).await
+                })
+                .await
+                .expect("driver task did not panic")
+            })
+        });
+    });
+
     group.bench_function("tcp_current_thread", |b| {
         b.iter_custom(|iters| {
             current_thread
                 .block_on(async move { timed_round_trips(tcp_dist_pair().await, iters).await })
+        });
+    });
+
+    group.bench_function("tcp_current_thread_two_tasks", |b| {
+        b.iter_custom(|iters| {
+            current_thread.block_on(async move {
+                timed_two_task_round_trips(tcp_dist_pair().await, iters).await
+            })
         });
     });
 
@@ -382,11 +494,15 @@ fn bench_transport_floor(c: &mut Criterion) {
             let addr = listener.local_addr().expect("listener address");
             let accept = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().expect("accept blocking connection");
-                stream.set_nodelay(true).ok();
+                stream
+                    .set_nodelay(true)
+                    .expect("TCP_NODELAY on the benchmark socket");
                 stream
             });
             let mut client = std::net::TcpStream::connect(addr).expect("connect blocking");
-            client.set_nodelay(true).ok();
+            client
+                .set_nodelay(true)
+                .expect("TCP_NODELAY on the benchmark socket");
             let mut server = accept.join().expect("accept thread did not panic");
 
             let mut scratch = vec![0u8; payload.len()];

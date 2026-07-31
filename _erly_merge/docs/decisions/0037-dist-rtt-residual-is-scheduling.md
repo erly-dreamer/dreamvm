@@ -1,9 +1,22 @@
 # 0037: The dist RTT residual is runtime scheduling, not syscalls
 
-Status: Accepted
+Status: Accepted (amended by ADR 0038 for the decomposition)
 Date: 2026-07-31
 
 Closes the `io_uring` socket backend item for `erly-erldist-tokio`.
+
+> **Amended by ADR 0038.** The decision below stands; the decomposition
+> that motivated it does not. The ~58% attributed here to "two tokio
+> multi-thread scheduler parks" is the cost of driving the connection
+> from `Runtime::block_on` on a multi-thread runtime, which polls the
+> future on the calling thread -- not a worker, and never the owner of
+> the I/O driver. The same future `tokio::spawn`ed on the same runtime
+> is 58.8% faster and records zero parks. Read this ADR for why the
+> `io_uring` backend was declined, which ADR 0038 re-derives and
+> upholds; read ADR 0038 for what the round trip is actually made of,
+> for the loaded-runtime and non-loopback cases this ADR left untested,
+> and for the withdrawal of the `erly-erldist-tokio-local` forcing
+> function below.
 
 ## Context
 
