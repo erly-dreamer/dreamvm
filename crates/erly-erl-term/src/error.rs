@@ -127,7 +127,7 @@ pub enum ParseErrorKind {
     #[error("invalid UTF-8: {detail}")]
     InvalidUtf8 { detail: String },
 
-    /// An atom name exceeds OTP's 255-byte limit.
+    /// An atom name exceeds OTP's 255-character limit.
     #[error("atom too long: {detail}")]
     AtomTooLong { detail: String },
 
