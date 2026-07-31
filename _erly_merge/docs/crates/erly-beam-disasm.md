@@ -191,6 +191,11 @@ pub enum BeamTypeBound {
     Value(i64),      // finite signed bound
     PosInf,          // positive infinity
 }
+
+/// Re-exported because `DisasmError::MalformedCompileInfo` carries one
+/// in a public field: a consumer can match the variant without taking a
+/// direct `erly-etf` dependency.
+pub use erly_etf::TermDescription;
 ```
 
 `probe()` is not provided: this crate does not detect a file format; it
@@ -239,6 +244,35 @@ segments inside a `bs_create_bin` op-list), lambda index ->
 `Lambda` (`make_fun2`, `make_fun3`, `call_fun2`). `FunT` is decoded by
 this crate: `<<Count:32, [<<NameIdx:32, Arity:32, Label:32, Index:32,
 NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
+
+**Module-source name (`CInf` `source`).** `LineFile::Source` entries in
+the `Line` chunk name no file of their own; the name is the `source`
+key of the `CInf` compile-info proplist, exactly as `beam_disasm.erl`
+reads it (`filename:basename(proplists:get_value(source, CompInfo,
+""))`). Two absences are tolerated and leave the name empty, matching
+that `""` default: no `CInf` chunk at all, and a `CInf` proplist with
+no `source` key. Everything else is a typed error rather than an empty
+filename -- a `CInf` payload that will not decode as ETF surfaces
+`ChunkDecode { table: "CInf", .. }`; a payload that is not a proper
+list, or a `source` value `erly_etf::decode_string` rejects (an
+integer, an improper list, an out-of-range code point), surfaces
+`MalformedCompileInfo { what, got }`. Substituting `""` would fabricate
+an empty `SourceLocation.file` for every line in the module, which is
+the "fallback to unknown" shape `docs/stewardship/resilience.md` rules
+out. OTP is the reference for the absence case only: `filename:
+basename/1` is liberal about the chardata it flattens (on OTP 29
+`filename:basename([16#110000])` returns `[1114112]`), so it is not a
+validator.
+
+The `source` value is decoded with `erly_etf::decode_string`, which
+also accepts `Term::Binary`. `erly-beam-diff`'s
+`extract_compile_info_string` deliberately does *not*: it screens the
+binary shape out and reports a difference. The asymmetry is intended.
+This crate renders a best-effort name for a human reading a
+disassembly, and rendering the bytes of a `<<"...">>` `source` is the
+useful answer; beam-diff compares two modules for equality, where
+silently equating `"foo.erl"` with `<<"foo.erl">>` would hide a real
+difference between them.
 
 ## Out of scope
 
@@ -340,13 +374,16 @@ required at v0.1.
   list of code points, not UTF-8 bytes.
 - **Criterion benchmark.** `benches/disassemble.rs` repeatedly
   disassembles the line-bearing `disasm_corpus_core.beam` fixture.
-- **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 20 tests):
+- **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 26 tests):
   one test per typed error: truncated operand, opcode past table,
   arity overrun, out-of-range string/literal/lambda index,
   non-label/line instruction before the first `func_info` -> each
   its typed error. Includes a source-chain test asserting a
   sibling-chunk failure surfaces `ChunkDecode` carrying a
-  downcastable `BeamError` source.
+  downcastable `BeamError` source, and one test per malformed `CInf`
+  `source` shape (undecodable payload, non-proplist payload,
+  non-string value, improper list, out-of-range code point) plus the
+  tolerated no-`source`-key case.
 - **Inline unit tests**: `src/operand.rs` (29 tests,
   size-encoding boundary cases for all operand tag families --
   4-bit, 11-bit, multi-byte, `n==7` nested-length; extended-tag

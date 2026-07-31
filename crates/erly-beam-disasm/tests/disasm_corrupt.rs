@@ -430,11 +430,12 @@ fn funt_body_length_not_multiple_of_24_is_typed_error() {
 
 // --- ChunkDecode ----------------------------------------------------------
 //
-// disassemble (decode.rs:115-138) decodes three sibling chunks via
-// erly-beam-format and wraps failures as ChunkDecode:
-//   - LitT (decode.rs:117): beam.literals() returns Err
-//   - ImpT (decode.rs:132): beam.imports() returns Err
-//   - Line (decode.rs:137): beam.lines() returns Err
+// disassemble decodes four sibling chunks via erly-beam-format and
+// wraps failures as ChunkDecode:
+//   - LitT: beam.literals() returns Err
+//   - ImpT: beam.imports() returns Err
+//   - Line: beam.lines() returns Err
+//   - CInf: beam.compile_info() returns Err
 // Patching the respective chunk to a single 0x00 byte gives a byte
 // slice that the format decoder cannot parse, surfacing ChunkDecode.
 //
@@ -445,8 +446,7 @@ fn funt_body_length_not_multiple_of_24_is_typed_error() {
 fn corrupt_litt_chunk_surfaces_chunk_decode_error() {
     // A 1-byte LitT payload cannot be a valid compressed literal table;
     // erly-beam-format's literal decoder will return Err, which
-    // disassemble wraps as ChunkDecode { table: "LitT", .. }
-    // (decode.rs:117).
+    // disassemble wraps as ChunkDecode { table: "LitT", .. }.
     let bytes = with_named_chunk_payload(CORPUS_CORE, b"LitT", &[0x00]);
     assert!(matches!(
         disasm_bytes(&bytes),
@@ -458,7 +458,7 @@ fn corrupt_litt_chunk_surfaces_chunk_decode_error() {
 fn corrupt_impt_chunk_surfaces_chunk_decode_error() {
     // A 1-byte ImpT payload cannot hold the 4-byte count word, so
     // erly-beam-format's import decoder returns Err, wrapped as
-    // ChunkDecode { table: "ImpT", .. } (decode.rs:132).
+    // ChunkDecode { table: "ImpT", .. } by `disassemble`.
     let bytes = with_named_chunk_payload(SMOKE, b"ImpT", &[0x00]);
     assert!(matches!(
         disasm_bytes(&bytes),
@@ -493,7 +493,7 @@ fn chunk_decode_preserves_typed_beam_error_source() {
 fn corrupt_line_chunk_surfaces_chunk_decode_error() {
     // A 1-byte Line payload cannot hold the Line chunk header;
     // erly-beam-format's line decoder returns Err, wrapped as
-    // ChunkDecode { table: "Line", .. } (decode.rs:137).
+    // ChunkDecode { table: "Line", .. } by `disassemble`.
     // The smoke fixture has a Line chunk (OTP 29 default).
     let bytes = with_named_chunk_payload(SMOKE, b"Line", &[0x00]);
     assert!(matches!(
@@ -521,4 +521,146 @@ fn type_chunk_first_entry_not_any_is_rejected() {
         disasm_bytes(&bytes),
         Err(DisasmError::MalformedTypeChunk { .. })
     ));
+}
+
+// ---------------------------------------------------------------------
+// CInf `source` resolution.
+//
+// `beam_disasm.erl` names module-source line locations with
+// `filename:basename(proplists:get_value(source, CompInfo, ""))`. Only
+// *absence* defaults to `""`. Substituting `""` for a malformed value
+// would fabricate an empty `SourceLocation.file` for every line in the
+// module, so each malformed shape is a typed error instead.
+//
+// OTP is the reference for the absence case, not for the validation:
+// `binary_to_term/1` raises badarg on a non-ETF payload and
+// `proplists:get_value/3` raises function_clause on a non-list, but
+// `filename:basename/1` is liberal about the chardata it flattens (on
+// OTP 29 `filename:basename([16#110000])` returns `[1114112]` and
+// `filename:basename([97|x])` returns `"ax"`). `erly_etf::decode_string`
+// is our validator; what it rejects is surfaced, not swallowed.
+// ---------------------------------------------------------------------
+
+/// Rebuild `CORPUS_CORE` with a `CInf` chunk holding `term`. Every
+/// `Line` entry in that fixture is `LineFile::Source`, so the resolved
+/// filename comes from `CInf`.
+fn corpus_with_cinf(term: &erly_etf::Term) -> Vec<u8> {
+    with_named_chunk_payload(CORPUS_CORE, b"CInf", &erly_etf::encode_with_prefix(term))
+}
+
+fn source_kv(value: erly_etf::Term) -> erly_etf::Term {
+    erly_etf::Term::List {
+        elements: vec![erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("source")),
+            value,
+        ])],
+        tail: Box::new(erly_etf::Term::Nil),
+    }
+}
+
+#[test]
+fn undecodable_cinf_surfaces_chunk_decode_error() {
+    // A 1-byte CInf payload is not an ETF blob. OTP's binary_to_term/1
+    // raises badarg here; we surface the typed BeamError from
+    // erly-beam-format rather than resolving the module source to "".
+    let bytes = with_named_chunk_payload(CORPUS_CORE, b"CInf", &[0x00]);
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::ChunkDecode { table: "CInf", .. })
+    ));
+}
+
+#[test]
+fn cinf_that_is_not_a_proplist_is_rejected() {
+    // proplists:get_value/3 on a non-list raises function_clause.
+    let bytes = corpus_with_cinf(&erly_etf::Term::Atom(erly_symbols::Atom::known("nonsense")));
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::MalformedCompileInfo {
+            what: "payload is not a proper list",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn cinf_source_that_is_not_a_string_is_rejected() {
+    // `filename:basename(42)` raises function_clause on OTP 29. The
+    // interesting part is that this is the *general* shape: the
+    // code-point fix only closed the non-ASCII case, and every other
+    // malformed `source` still resolved to an empty filename.
+    let bytes = corpus_with_cinf(&source_kv(erly_etf::Term::SmallInteger(42)));
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::MalformedCompileInfo {
+            what: "`source` value is not a string",
+            got: erly_beam_disasm::TermDescription::Integer(42),
+        })
+    ));
+}
+
+#[test]
+fn cinf_source_improper_list_is_rejected() {
+    // A charlist with a non-nil tail is not a string. (OTP's
+    // `filename:basename/1` would flatten an atom tail into the name;
+    // a decoder must not guess at what the compiler meant.)
+    let bytes = corpus_with_cinf(&source_kv(erly_etf::Term::List {
+        elements: vec![erly_etf::Term::SmallInteger(b'a')],
+        tail: Box::new(erly_etf::Term::Atom(erly_symbols::Atom::known("x"))),
+    }));
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::MalformedCompileInfo {
+            what: "`source` value is not a string",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn cinf_source_out_of_range_code_point_is_rejected() {
+    // 0x110000 is past the Unicode maximum, so it is not a code point
+    // any charlist can carry. (OTP's `filename:basename/1` passes it
+    // through unvalidated; `decode_string` will not fabricate a char.)
+    let bytes = corpus_with_cinf(&source_kv(erly_etf::Term::List {
+        elements: vec![erly_etf::Term::Integer(0x0011_0000)],
+        tail: Box::new(erly_etf::Term::Nil),
+    }));
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::MalformedCompileInfo {
+            what: "`source` value is not a string",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn cinf_without_a_source_key_leaves_the_module_source_unnamed() {
+    // The one tolerated absence: `proplists:get_value(source, _, "")`.
+    // A `CInf` with other keys and no `source` is well-formed, and
+    // OTP names those locations with the empty basename.
+    let cinf = erly_etf::Term::List {
+        elements: vec![erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("version")),
+            erly_etf::Term::List {
+                elements: "8.5"
+                    .chars()
+                    .map(|c| erly_etf::Term::SmallInteger(c as u8))
+                    .collect(),
+                tail: Box::new(erly_etf::Term::Nil),
+            },
+        ])],
+        tail: Box::new(erly_etf::Term::Nil),
+    };
+    let bytes = corpus_with_cinf(&cinf);
+    let beam = ParsedBeam::parse(&bytes).expect("fixture should parse as IFF");
+    let dis = disassemble(&beam).expect("a CInf without `source` is well-formed");
+    let location = dis
+        .functions
+        .iter()
+        .flat_map(|function| &function.instructions)
+        .find_map(|instruction| instruction.location.as_ref())
+        .expect("fixture has line locations");
+    assert_eq!(location.file.as_ref(), "");
 }

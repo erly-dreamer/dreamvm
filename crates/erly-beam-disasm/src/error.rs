@@ -8,6 +8,7 @@
 use std::fmt;
 
 use erly_beam_format::BeamError;
+use erly_etf::TermDescription;
 
 /// Errors returned by [`crate::disassemble`].
 ///
@@ -161,6 +162,25 @@ pub enum DisasmError {
         /// The underlying typed `erly-beam-format` decode error.
         source: BeamError,
     },
+    /// The `CInf` chunk decoded as ETF but did not have the shape the
+    /// resolve pass needs to name module-source line locations: either
+    /// the payload was not a proper list, or the `source` key was
+    /// present with a value that is not an Erlang string.
+    ///
+    /// An *absent* `CInf` chunk, or a `CInf` proplist with no `source`
+    /// key, is not an error -- `beam_disasm.erl` defaults that case to
+    /// `""` (`proplists:get_value(source, CompInfo, "")`) and so do we.
+    /// A present-but-malformed value is: substituting `""` would
+    /// fabricate an empty [`crate::SourceLocation::file`] for every line
+    /// in the module, and OTP makes no such substitution either --
+    /// `filename:basename/1` is liberal about what chardata it flattens
+    /// but raises `function_clause` on a value it cannot.
+    MalformedCompileInfo {
+        /// Which part of the chunk was wrong.
+        what: &'static str,
+        /// Shape of the offending term.
+        got: TermDescription,
+    },
 }
 
 impl DisasmError {
@@ -236,6 +256,9 @@ impl fmt::Display for DisasmError {
             }
             DisasmError::ChunkDecode { table, source } => {
                 write!(f, "{table} chunk decode failed: {source}")
+            }
+            DisasmError::MalformedCompileInfo { what, got } => {
+                write!(f, "malformed CInf chunk: {what} is {got}")
             }
         }
     }

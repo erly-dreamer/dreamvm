@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use erly_beam_format::{BeamError, LineTable, ParsedBeam};
-use erly_etf::{Term, decode_string};
+use erly_etf::{Term, decode_string, describe_term};
 use erly_symbols::Atom;
 
 use crate::error::DisasmError;
@@ -154,7 +154,7 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         None => None,
     };
 
-    let source = Arc::<str>::from(cinf_source(beam).unwrap_or_default());
+    let source = Arc::<str>::from(cinf_source(beam)?.unwrap_or_default());
     let line_files: Vec<Arc<str>> = lines
         .as_ref()
         .map(|table| {
@@ -192,21 +192,59 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
 /// `source` compile-info key, the same value `beam_disasm` uses to
 /// name line locations in the module source. `CInf` is
 /// `term_to_binary([{version,_},{options,_} | CompileInfo])`, a proplist
-/// of `{atom, value}` tuples. Returns `None` when `CInf` is absent,
-/// fails to decode, or has no `source` entry. Used only to name
+/// of `{atom, value}` tuples. Used only to name
 /// [`erly_beam_format::LineFile::Source`] line entries.
-fn cinf_source(beam: &ParsedBeam) -> Option<String> {
-    let info = beam.compile_info()?.ok()?;
-    let Term::List { elements, .. } = &info else {
-        return None;
+///
+/// `Ok(None)` covers the two absences `beam_disasm.erl` also tolerates:
+/// no `CInf` chunk (`optional_chunk(F, "CInf") -> none` gives `[]`) and
+/// a `CInf` proplist with no `source` key
+/// (`proplists:get_value(source, CompInfo, "")`). Both leave the module
+/// source unnamed, and the caller substitutes `""`.
+///
+/// Every other fault is a typed error rather than a silent `""`.
+/// Returning `None` for a malformed `CInf` would fabricate an empty
+/// `SourceLocation.file` for every line in the module -- the "fallback
+/// to unknown" shape `docs/stewardship/resilience.md` rules out. OTP
+/// makes no such substitution: `binary_to_term/1` raises `badarg` on a
+/// non-ETF payload and `proplists:get_value/3` raises `function_clause`
+/// on a non-list. `filename:basename/1` is liberal about the chardata
+/// it will flatten (it passes an out-of-range code point straight
+/// through and flattens an atom list tail), so it is not the validator
+/// here; `erly_etf::decode_string` is, and its rejection is surfaced
+/// rather than swallowed.
+fn cinf_source(beam: &ParsedBeam) -> Result<Option<String>, DisasmError> {
+    let Some(info) = beam.compile_info() else {
+        return Ok(None);
     };
-    elements.iter().find_map(|item| match item {
+    let info = info.map_err(|e| DisasmError::chunk_decode("CInf", e))?;
+    let elements: &[Term] = match &info {
+        Term::Nil => &[],
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
+        other => {
+            return Err(DisasmError::MalformedCompileInfo {
+                what: "payload is not a proper list",
+                got: describe_term(other),
+            });
+        }
+    };
+    // Non-`{Key, Value}` elements are skipped rather than rejected:
+    // `proplists:get_value/3` walks past anything that is not a pair
+    // with the sought key, so a stray element does not stop the lookup.
+    let Some(value) = elements.iter().find_map(|item| match item {
         Term::Tuple(kv) => match kv.as_slice() {
-            [Term::Atom(key), value] if key.as_str() == "source" => decode_string(value).ok(),
+            [Term::Atom(key), value] if key.as_str() == "source" => Some(value),
             _ => None,
         },
         _ => None,
-    })
+    }) else {
+        return Ok(None);
+    };
+    decode_string(value)
+        .map(Some)
+        .map_err(|got| DisasmError::MalformedCompileInfo {
+            what: "`source` value is not a string",
+            got,
+        })
 }
 
 fn be_u32(bytes: &[u8], offset: usize) -> u32 {
