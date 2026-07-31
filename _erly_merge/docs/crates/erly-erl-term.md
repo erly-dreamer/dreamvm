@@ -160,6 +160,14 @@ answers them. The empty forms `{}`, `<<>>`, `[]` and `#{}` are
 accepted -- those are separate productions, not a comma-list of
 length zero.
 
+The trailing-comma over-acceptance this crate shipped for a while
+was not introduced by the move from a recursive parser to the heap
+frame stack: the recursive `parse_tuple` accepted `{a,}` too. The
+conversion changed only which arm reports the error. Worth stating
+because the fix landed after the conversion, and a reader working
+backwards from the fix would otherwise read it as a conversion
+regression and go looking for siblings that do not exist.
+
 ### `ParseError`
 
 ```text
