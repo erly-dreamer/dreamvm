@@ -137,7 +137,8 @@ where A::Error: Send + Sync + 'static
     /// Fan-out across every `Up` peer in parallel; snapshot
     /// taken at call time in lexicographic order. Each peer
     /// receives an independent clone of `op`; `per_peer_timeout`
-    /// is applied per peer.
+    /// is applied per peer. Honours
+    /// `PoolConfig::fan_out_wait_connecting` (see below).
     pub async fn fan_out<F, R>(
         &self,
         op: F,
@@ -218,6 +219,25 @@ callers (a tokio task watching for `PeerDown` to trigger
 recovery). Backed by `tokio::sync::broadcast`; lag surfaces as
 `EventsDropped` markers, matching `poll_events`'s bounded-queue
 behaviour.
+
+### `fan_out_wait_connecting`
+
+Same contract as the blocking sibling, and both pools read the
+shared `PoolConfig` field. Default `false`: peers in `Connecting`
+state at snapshot time are skipped up front. With `true`,
+already-`Up` peers are dispatched immediately while `fan_out`
+waits on peer lifecycle transitions for the connecting ones. Each
+peer shares the call's `per_peer_timeout` between reaching `Up`
+and running the operation. A peer that does not reach `Up` before
+the deadline -- it stays connecting, settles into `Reconnecting` /
+`Failed`, or is removed -- is reported in `skipped` with its
+then-current `SkipReason`.
+
+The waiting mechanism differs with the runtime and is not part of
+the contract: the blocking pool parks on its worker event
+channel, this pool re-reads peer state on a short sleep cadence
+inside the per-peer timeout. Both layouts (`TaskPerPeer` and
+`Multiplexed`) honour the flag.
 
 ### Cancellation propagation
 
