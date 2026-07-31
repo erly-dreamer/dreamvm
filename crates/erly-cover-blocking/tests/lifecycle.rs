@@ -150,6 +150,140 @@ fn extract_mf(msg: &DistMessage) -> (String, String) {
     (m.as_str().to_owned(), f.as_str().to_owned())
 }
 
+/// Extract the RPC argument list from a `DistMessage::RegSend` envelope.
+///
+/// Companion of [`extract_mf`]: the envelope's request tuple is
+/// `{call, M, F, Args, ...}`, so this returns the elements of `Args`.
+fn extract_args(msg: &DistMessage) -> Vec<Term> {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    assert!(request.len() >= 4, "request should carry an args element");
+    match &request[3] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil), "args must be proper");
+            elements.clone()
+        }
+        Term::Nil => vec![],
+        other => panic!("expected args list, got {other:?}"),
+    }
+}
+
+/// Extract the encoded cleanup-action list from an
+/// `erly_companion:update_anchor(Pid, Actions)` RPC.
+fn extract_update_anchor_actions(msg: &DistMessage) -> Vec<Term> {
+    let (m, f) = extract_mf(msg);
+    assert_eq!(
+        (m.as_str(), f.as_str()),
+        ("erly_companion", "update_anchor")
+    );
+    let args = extract_args(msg);
+    assert_eq!(args.len(), 2, "update_anchor/2 takes (Pid, Actions)");
+    match &args[1] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            elements.clone()
+        }
+        Term::Nil => vec![],
+        other => panic!("expected action list, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup-action registration is per resolved path
+// ---------------------------------------------------------------------------
+
+/// The form-patch path's teardown is `erly_companion:cover_uncover/2`, which
+/// needs the *original* `.beam` bytes to reload. So `begin` must register one
+/// `{cover_uncover, Module, OriginalBeam}` per instrumented module, carrying
+/// exactly the bytes `code:get_object_code/1` returned.
+///
+/// The shape this replaced -- `{uncover, Module}` -> `cover:stop(Module)` --
+/// could not revert anything: `cover:stop/1` takes a node, and OTP's `cover`
+/// exports no per-module uncover at all (`docs/upstream-footguns.md`).
+#[test]
+fn fp_begin_registers_cover_uncover_per_module_with_original_beam() {
+    let pid = make_pid();
+    let replies = fp_require_anchor_begin_replies(&pid);
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let _session =
+        CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
+
+    let msgs = sent.lock().unwrap();
+    let actions = extract_update_anchor_actions(msgs.last().expect("at least one RPC"));
+    assert_eq!(actions.len(), 1, "one action per instrumented module");
+
+    match &actions[0] {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            assert!(matches!(&elems[0], Term::Atom(t) if t.as_str() == "cover_uncover"));
+            assert!(matches!(&elems[1], Term::Atom(m) if m.as_str() == "bool_ops"));
+            match &elems[2] {
+                Term::Binary(bytes) => assert_eq!(
+                    bytes.as_slice(),
+                    BOOL_OPS_BEAM,
+                    "action must carry the original .beam bytes verbatim"
+                ),
+                other => panic!("expected original beam binary, got {other:?}"),
+            }
+        }
+        other => panic!("expected {{cover_uncover, M, Bin}}, got {other:?}"),
+    }
+}
+
+/// The native path is `code:set_coverage_mode/1`, which is node-global: one
+/// call covers every module and one call reverts every module. So `begin`
+/// registers exactly one bare `set_coverage_mode_none` action regardless of
+/// how many modules the filter resolved to -- not one action per module.
+#[test]
+fn native_begin_registers_one_set_coverage_mode_none() {
+    let pid = make_pid();
+    let replies = require_anchor_begin_replies(&pid);
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let _session =
+        CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
+
+    let msgs = sent.lock().unwrap();
+    let actions = extract_update_anchor_actions(msgs.last().expect("at least one RPC"));
+    assert_eq!(
+        actions.len(),
+        1,
+        "native teardown is node-global, not per-module"
+    );
+    assert!(
+        matches!(&actions[0], Term::Atom(t) if t.as_str() == "set_coverage_mode_none"),
+        "expected bare set_coverage_mode_none atom, got {:?}",
+        actions[0]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Happy path: RequireAnchor, Function mode, one module
 // ---------------------------------------------------------------------------

@@ -87,7 +87,7 @@ const BEAM_OTP_29: &[u8] = include_bytes!("../beams/erly_companion_otp29.beam");
 /// The `vsn` attribute inside every bundled `.beam` equals this value;
 /// the crate checks agreement on first access via [`all`]. A mismatch
 /// between this constant and a bundled blob is a packaging bug.
-pub const COMPANION_PROTOCOL_VSN: u32 = 5;
+pub const COMPANION_PROTOCOL_VSN: u32 = 6;
 // Guard: test-file casts rely on this fitting in a u8 (Term::SmallInteger).
 const _: () = assert!(COMPANION_PROTOCOL_VSN <= u8::MAX as u32);
 

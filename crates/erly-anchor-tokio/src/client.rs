@@ -507,9 +507,15 @@ fn charlist(s: &str) -> Term {
 
 fn encode_action(action: CleanupAction) -> Term {
     match action {
-        CleanupAction::UncoverModule(m) => {
-            Term::Tuple(vec![Term::Atom(Atom::known("uncover")), Term::Atom(m)])
-        }
+        CleanupAction::CoverUncover {
+            module,
+            original_beam,
+        } => Term::Tuple(vec![
+            Term::Atom(Atom::known("cover_uncover")),
+            Term::Atom(module),
+            Term::Binary(original_beam),
+        ]),
+        CleanupAction::SetCoverageModeNone => Term::Atom(Atom::known("set_coverage_mode_none")),
         CleanupAction::StopTracer => Term::Atom(Atom::known("stop_tracer")),
         CleanupAction::UnregisterName(n) => Term::Tuple(vec![
             Term::Atom(Atom::known("unregister_name")),
@@ -683,16 +689,27 @@ mod encode_action_tests {
     use super::*;
 
     #[test]
-    fn encode_uncover_module() {
-        let action = CleanupAction::UncoverModule(Atom::known("my_module"));
+    fn encode_cover_uncover() {
+        let action = CleanupAction::CoverUncover {
+            module: Atom::known("my_module"),
+            original_beam: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
         let term = encode_action(action);
         match &term {
-            Term::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("uncover")));
+            Term::Tuple(elems) if elems.len() == 3 => {
+                assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("cover_uncover")));
                 assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("my_module")));
+                assert!(matches!(&elems[2], Term::Binary(b) if b == &[0xDE, 0xAD, 0xBE, 0xEF]));
             }
-            other => panic!("expected 2-tuple, got {other:?}"),
+            other => panic!("expected 3-tuple, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn encode_set_coverage_mode_none() {
+        let action = CleanupAction::SetCoverageModeNone;
+        let term = encode_action(action);
+        assert!(matches!(&term, Term::Atom(a) if a == &Atom::known("set_coverage_mode_none")));
     }
 
     #[test]

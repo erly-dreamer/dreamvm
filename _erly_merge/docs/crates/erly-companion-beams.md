@@ -184,6 +184,24 @@ running newer / older OTP" surprise. The cost is a small
 matrix; the alternative is brittleness the matrix approach
 avoids.
 
+**Per-major artifacts do not solve version-gated BIFs.** The
+matrix gives each peer a `.beam` its own loader accepts; it
+does not give the source a way to *omit* a call on an older
+major, because the source is one file compiled N times. A
+remote call to a BIF that does not exist on every major
+compiles cleanly everywhere -- `erlc` resolves remote calls at
+run time -- and then raises `undef` at the call site on the
+majors that lack it. The companion's rule is therefore to
+guard such call sites at run time and degrade only that one
+case: `do_action(set_coverage_mode_none)` catches an `undef`
+whose top stack frame is `code:set_coverage_mode` (OTP 27+)
+and returns `ok`, while every other failure -- including the
+`badarg` OTP raises when the runtime was built without
+coverage support -- propagates as a real action failure. A
+blanket `catch _:_ -> ok` around such a call would be the
+wrong shape: it converts genuine peer-side breakage into
+silent success.
+
 ## Out of scope
 
 ### Out of domain

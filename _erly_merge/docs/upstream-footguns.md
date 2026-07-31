@@ -1295,21 +1295,30 @@ maintainer action, never an agent one.
   stop([Node])`. A module atom is an atom, so `cover:stop(my_module)`
   type-checks and gets routed as "stop cover on a node named
   `my_module`" -- no error at the call site, no instrumentation
-  reverted. `cover:uncover/1` does not exist; the export list is
-  `reset/1, reset/0, flush/1, stop/0, stop/1, local_only/0` and there is
-  no per-module unload anywhere in it. `reset/1` zeroes a module's
-  counters but leaves it cover-compiled. The only real "undo" is
-  `cover:stop/0` (whole server, all modules) or reloading the original
-  module yourself via `code:purge/1` + `code:load_file/1`.
-- **Mitigation:** none yet -- `erly-anchor`'s
-  `CleanupAction::UncoverModule` and the companion's
-  `do_action({uncover, M}) -> cover:stop(M)` both still assume a
-  per-module API exists. Escalated for a protocol decision; see the
-  F-0008 stanza in the audrey needs-guidance notes. Note that erly's
-  *form-patch* coverage never wanted an OTP-cover call in the first
-  place: it needs `erly_companion:cover_uncover/2` to reload the
-  captured original `.beam` and erase the `persistent_term` counter
-  ref.
+  reverted. `cover:uncover/1` does not exist at any arity. The
+  teardown-shaped entries in the module's `-export` attribute are
+  `reset/0`, `reset/1`, `flush/1`, `stop/0`, `stop/1`, and
+  `local_only/0` -- and nothing *anywhere* in that export list (which
+  runs to some four dozen functions, mostly the `compile*` /
+  `analyse*` / `export`-`import` families) unloads a single module.
+  `reset/1` zeroes a module's counters but leaves it cover-compiled.
+  The only real "undo" is `cover:stop/0` (whole server, all modules) or
+  reloading the original module yourself via `code:purge/1` +
+  `code:load_file/1`.
+- **Mitigation:** both of erly's coverage paths now route to their own
+  teardowns and neither calls into OTP's `cover` at all -- the
+  compiled companion's import table no longer references the `cover`
+  module. The form-patch path (erly's own instrumentation, counters in
+  `persistent_term`) uses `CleanupAction::CoverUncover { module,
+  original_beam }` -> `erly_companion:cover_uncover/2`, which reloads
+  the captured original `.beam` and erases the `{cover, Module}`
+  counter ref. The native path (`code:set_coverage_mode/1`, OTP 27+)
+  is node-global, so a per-module teardown was never meaningful for
+  it; it uses a single `CleanupAction::SetCoverageModeNone` ->
+  `code:set_coverage_mode(none)`. The companion previously shipped
+  `do_action({uncover, M}) -> cover:stop(M)`, which reverted nothing
+  on either path; the anchor's action set was reshaped to remove it
+  (companion protocol vsn 6).
 - **Real upstream bug?** No -- `stop/1` is documented as taking nodes,
   and `node()` being an alias for `atom()` means the guard cannot
   distinguish a module from a node name. Surprising, not defective.

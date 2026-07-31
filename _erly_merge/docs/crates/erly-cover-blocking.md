@@ -595,11 +595,16 @@ must be cleaned up independently. The default
 not cluster-wide.
 
 1. **One Anchor per peer.** Each peer in the
-   `ClusterCoverSession` gets its own `Anchor` handle. The
-   anchor's actions (`UncoverModule(m)` for each instrumented
-   module on that peer, plus the counter-array / persistent-
-   term cleanup actions) cover only that peer's state.
-   Cleanup is per-peer; there is no cluster-wide rollback.
+   `ClusterCoverSession` gets its own `Anchor` handle,
+   carrying the cleanup actions for that peer's resolved
+   path: `CleanupAction::CoverUncover { module,
+   original_beam }` per instrumented module on the form-patch
+   path (the companion reloads the original bytes and erases
+   the counter array's `persistent_term` entry), or a single
+   `CleanupAction::SetCoverageModeNone` on the native path
+   (`code:set_coverage_mode/1` is node-global). Either way
+   the actions cover only that peer's state; cleanup is
+   per-peer and there is no cluster-wide rollback.
 2. **Mid-survey peer disconnect.** If a peer drops while a
    survey is in flight, that peer's anchor fires on the peer
    side via `monitor_node` -- the documented `{nodedown, _}`
@@ -638,8 +643,14 @@ not cluster-wide.
    survey disconnect leaks instrumentation on the dropped
    peer's side. The leak is bounded -- the cover-instrumented
    modules carry counter-bump calls but no further harm --
-   and the operator's recovery path is the OTP-faithful one
-   (manual `cover:stop/0` or a peer restart). Documented as
+   and the operator's recovery path is a manual repeat of the
+   teardown the anchor would have run: reload the affected
+   modules from disk and `persistent_term:erase({cover,
+   Module})` on the form-patch path,
+   `code:set_coverage_mode(none)` on the native path, or a
+   peer restart. `cover:stop/0` is *not* a recovery path for
+   either -- erly instruments without OTP's `cover` server
+   (see `docs/upstream-footguns.md`). Documented as
    a known caller trade-off, mirroring the single-peer
    `NoAnchor` posture in *Notes on design choices*.
 
@@ -811,11 +822,14 @@ crate does.
 - Both paths implemented: native via the four `code:` BIFs,
   form-patch via `erly-erl-rewrite` + companion-side beam-
   load helpers. `Auto` resolution per *Path selection logic*.
-- Anchor integration: `RequireAnchor` installs an anchor
-  with `CleanupAction::UncoverModule(m)` per instrumented
-  module on `begin()`; disconnect-driven cleanup runs the
-  anchor's actions. `OptionalAnchor` + `NoAnchor` paths skip
-  install per documented semantics.
+- Anchor integration: `RequireAnchor` installs an anchor on
+  `begin()` whose actions match the resolved path --
+  `CleanupAction::CoverUncover { module, original_beam }` per
+  instrumented module on the form-patch path, a single
+  `CleanupAction::SetCoverageModeNone` on the native path;
+  disconnect-driven cleanup runs the anchor's actions.
+  `OptionalAnchor` + `NoAnchor` paths skip install per
+  documented semantics.
 - Single-node + cluster-wide surveys both work end-to-end.
 - Mock-adapter unit / lifecycle tests
   (`tests/lifecycle.rs`, `tests/reply_unwrapping.rs`) via

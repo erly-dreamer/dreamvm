@@ -17,7 +17,7 @@
 %% the bundled .beams agree.
 -module(erly_companion).
 
--vsn(5).
+-vsn(6).
 
 -export([version/0,
          install_anchor/2,
@@ -34,7 +34,7 @@
 %% `erly_companion_beams::COMPANION_PROTOCOL_VSN` on the Rust
 %% side; `check-companion-beams` asserts the bundled .beams all
 %% carry the same value.
--define(PROTOCOL_VSN, 5).
+-define(PROTOCOL_VSN, 6).
 
 %% Per-action cap, applied inside the anchor process when
 %% running the cleanup list. An action that hangs longer is
@@ -172,9 +172,12 @@ collect_keys(Tab, Key, N, Acc) ->
 %% `erly-erl-rewrite` Instrument pass) carry per-site bump calls of the shape
 %% `counters:add(persistent_term:get({cover, Module}), Index, 1)`, so the
 %% counter array must exist in `persistent_term` under `{cover, Module}` before
-%% the instrumented module runs. This is why `{uncover, M}` -> `cover:stop(M)`
-%% (the OTP-cover cleanup action) is the WRONG teardown for this path; use
-%% `cover_uncover/2` instead.
+%% the instrumented module runs. Its teardown is therefore `cover_uncover/2`
+%% (reload the original bytes, erase the counter ref), NOT anything in OTP's
+%% `cover` module: `cover` exports no per-module uncover at any arity, and
+%% `cover:stop/1` takes a node, so a module atom passed to it type-checks and
+%% reverts nothing. The anchor's `{cover_uncover, M, Bin}` cleanup action
+%% routes here.
 
 %% Compile instrumented Erlang source and hot-load it. `Source` is a binary
 %% carrying the instrumented module's source text, produced Rust-side by
@@ -465,8 +468,33 @@ run_one_result(Action) ->
         {error, timeout}
     end.
 
-do_action({uncover, Module}) when is_atom(Module) ->
-    cover:stop(Module);
+%% Form-patch coverage teardown: reload the original `.beam` bytes the Rust
+%% side captured before instrumenting and erase the counter ref. See the
+%% `cover_uncover/2` commentary above for why this is not an OTP-`cover` call.
+do_action({cover_uncover, Module, OriginalBin})
+        when is_atom(Module), is_binary(OriginalBin) ->
+    cover_uncover(Module, OriginalBin);
+%% Native coverage teardown. `code:set_coverage_mode/1` is node-global, so
+%% one action reverts every module.
+%%
+%% The BIF is OTP 27+ and this module also ships compiled for OTP 26, where
+%% the call raises `undef`. Degrade exactly that case to a no-op -- a peer
+%% that cannot enter native coverage mode has nothing to revert -- and let
+%% every other failure propagate to `run_one_result/1` as `{error, Reason}`,
+%% the same handling the other actions get. In particular the `badarg` OTP
+%% raises when the runtime was built without coverage support is a real
+%% failure and is NOT swallowed here.
+do_action(set_coverage_mode_none) ->
+    try
+        _ = code:set_coverage_mode(none),
+        ok
+    catch
+        error:undef:Stack ->
+            case Stack of
+                [{code, set_coverage_mode, _, _} | _] -> ok;
+                _ -> erlang:raise(error, undef, Stack)
+            end
+    end;
 do_action(stop_tracer) ->
     try dbg:stop() of
         _ -> ok
@@ -497,7 +525,8 @@ validate_actions([H | T]) ->
     end;
 validate_actions(_) -> {error, badarg}.
 
-is_valid_action({uncover, M}) when is_atom(M) -> true;
+is_valid_action({cover_uncover, M, Bin}) when is_atom(M), is_binary(Bin) -> true;
+is_valid_action(set_coverage_mode_none) -> true;
 is_valid_action(stop_tracer) -> true;
 is_valid_action({unregister_name, N}) when is_atom(N) -> true;
 is_valid_action({delete_ets, T}) when is_atom(T) -> true;

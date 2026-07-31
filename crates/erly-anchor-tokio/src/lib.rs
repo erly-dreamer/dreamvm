@@ -67,8 +67,8 @@
 //!   [`AsyncAnchorClient::connect`] (standalone) or
 //!   [`AsyncAnchorClient::with_adapter`] (pre-existing transport).
 //! - [`CleanupAction`] - the typed action list: delete an ETS table, stop
-//!   the tracer, uncover a module, unregister a name, or apply an
-//!   arbitrary MFA.
+//!   the tracer, revert a module's coverage instrumentation, turn off
+//!   native coverage, unregister a name, or apply an arbitrary MFA.
 //! - [`AsyncAnchorClient::install`] - load the companion and spawn the
 //!   peer-side anchor process.
 //! - [`AsyncAnchorClient::update`] - replace the action list on a live

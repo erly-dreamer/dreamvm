@@ -25,7 +25,47 @@ version_returns_compiled_protocol_version_test() ->
     %% the Rust side checks. Bumping it is a deliberate cross-side
     %% change; this test catches accidental drift between the source
     %% and the rebuilt .beam.
-    ?assertEqual(5, erly_companion:version()).
+    ?assertEqual(6, erly_companion:version()).
+
+%% ---------------------------------------------------------------------
+%% Cleanup actions: coverage teardown
+%% ---------------------------------------------------------------------
+%%
+%% `do_action/1` and `is_valid_action/1` are internal, so these drive them
+%% through the public surface: `install_anchor/2` runs `validate_actions/1`
+%% on the list, and `cleanup_anchor/2` runs each action via
+%% `run_one_result/1`.
+
+%% The pre-vsn-6 coverage action was `{uncover, Module}`, dispatched to
+%% `cover:stop(Module)`. `cover:stop/1` takes a *node*, so it reverted
+%% nothing, and OTP's `cover` exports no per-module uncover at any arity
+%% (see `docs/upstream-footguns.md`). The shape is gone from the closed
+%% action set and must now be rejected at validation rather than silently
+%% accepted and silently doing nothing.
+old_uncover_action_shape_is_rejected_test() ->
+    ?assertEqual({error, {bad_action, {uncover, some_mod}}},
+                 erly_companion:install_anchor(node(), [{uncover, some_mod}])).
+
+%% The form-patch teardown. `cover_uncover/2` reloads the original bytes
+%% and erases the `{cover, Module}` counter ref; the erase runs even when
+%% the reload fails, so garbage bytes still prove dispatch reached it.
+cover_uncover_action_erases_counter_ref_test() ->
+    Mod = erly_companion_tests_fake_mod,
+    persistent_term:put({cover, Mod}, marker),
+    Actions = [{cover_uncover, Mod, <<"not-a-beam">>}],
+    {ok, Anchor} = erly_companion:install_anchor(node(), Actions),
+    ok = erly_companion:cleanup_anchor(Anchor, length(Actions)),
+    ?assertEqual(absent, persistent_term:get({cover, Mod}, absent)).
+
+%% The native teardown. `code:set_coverage_mode/1` is OTP 27+; on this
+%% test major it runs for real, and on an OTP 26 peer `do_action/1`
+%% degrades the resulting `undef` to `ok` so the rest of the cleanup list
+%% still runs. Either way the action reports success, never
+%% `{error, {action_failures, _}}`.
+set_coverage_mode_none_action_succeeds_test() ->
+    Actions = [set_coverage_mode_none],
+    {ok, Anchor} = erly_companion:install_anchor(node(), Actions),
+    ?assertEqual(ok, erly_companion:cleanup_anchor(Anchor, length(Actions))).
 
 %% ---------------------------------------------------------------------
 %% Anchor race: {nodedown, _} drains {dismiss, _} pending in the mailbox

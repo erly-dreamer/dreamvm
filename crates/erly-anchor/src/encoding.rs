@@ -14,14 +14,23 @@ use crate::types::CleanupAction;
 
 /// Encode one [`CleanupAction`] into its companion wire shape.
 ///
-/// - `UncoverModule(m)` -> `{uncover, m}`
+/// - `CoverUncover { module, original_beam }` -> `{cover_uncover, module, original_beam}`
+/// - `SetCoverageModeNone` -> `set_coverage_mode_none`
 /// - `StopTracer` -> `stop_tracer`
 /// - `UnregisterName(n)` -> `{unregister_name, n}`
 /// - `DeleteEtsTable(t)` -> `{delete_ets, t}`
 /// - `Apply { module, function, args }` -> `{apply, module, function, args_list}`
 fn encode_action(action: CleanupAction) -> Term {
     match action {
-        CleanupAction::UncoverModule(m) => Term::Tuple(vec![atom("uncover"), Term::Atom(m)]),
+        CleanupAction::CoverUncover {
+            module,
+            original_beam,
+        } => Term::Tuple(vec![
+            atom("cover_uncover"),
+            Term::Atom(module),
+            Term::Binary(original_beam),
+        ]),
+        CleanupAction::SetCoverageModeNone => atom("set_coverage_mode_none"),
         CleanupAction::StopTracer => atom("stop_tracer"),
         CleanupAction::UnregisterName(n) => {
             Term::Tuple(vec![atom("unregister_name"), Term::Atom(n)])
@@ -181,17 +190,34 @@ fn charlist(s: &str) -> Term {
 mod tests {
     use super::*;
 
+    /// `CoverUncover` encodes to the companion's `cover_uncover/2` shape,
+    /// carrying the original `.beam` bytes as a binary. The companion needs
+    /// the bytes to reload the pre-instrumentation module; a module atom
+    /// alone (the shape this variant replaced) could not revert anything.
     #[test]
-    fn encode_uncover_module() {
-        let action = CleanupAction::UncoverModule(Atom::known("my_module"));
+    fn encode_cover_uncover() {
+        let action = CleanupAction::CoverUncover {
+            module: Atom::known("my_module"),
+            original_beam: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
         let term = encode_action(action);
         match &term {
-            Term::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "uncover"));
+            Term::Tuple(elems) if elems.len() == 3 => {
+                assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "cover_uncover"));
                 assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "my_module"));
+                assert!(matches!(&elems[2], Term::Binary(b) if b == &[0xDE, 0xAD, 0xBE, 0xEF]));
             }
-            other => panic!("expected 2-tuple, got {other:?}"),
+            other => panic!("expected 3-tuple, got {other:?}"),
         }
+    }
+
+    /// `SetCoverageModeNone` is a bare atom, like `StopTracer`: native
+    /// coverage is node-global, so there is no module to name.
+    #[test]
+    fn encode_set_coverage_mode_none() {
+        let action = CleanupAction::SetCoverageModeNone;
+        let term = encode_action(action);
+        assert!(matches!(&term, Term::Atom(a) if a.as_str() == "set_coverage_mode_none"));
     }
 
     #[test]

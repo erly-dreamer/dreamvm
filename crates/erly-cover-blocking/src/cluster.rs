@@ -33,7 +33,8 @@ use crate::native::{
 };
 use crate::path::resolve_path;
 use crate::session::{
-    ModuleRpcSpec, anchor_err_to_cover, pipeline_module_rpcs, probe_companion_present,
+    ModuleRpcSpec, anchor_err_to_cover, cleanup_actions_for, pipeline_module_rpcs,
+    probe_companion_present,
 };
 use crate::types::{
     AnchorPolicy, CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter,
@@ -469,12 +470,10 @@ fn begin_peer<A: Adapter>(
         CoverPath::Auto => unreachable!("resolve_path must not return CoverPath::Auto"),
     };
 
-    // Step 7: register per-peer UncoverModule cleanup actions.
+    // Step 7: register the per-peer cleanup actions for the resolved path
+    // (see `cleanup_actions_for`).
     let anchor_pid = if let Some((ref pid, _)) = anchor_pid {
-        let actions: Vec<CleanupAction> = modules
-            .iter()
-            .map(|m| CleanupAction::UncoverModule(m.clone()))
-            .collect();
+        let actions = cleanup_actions_for(resolved_path, &form_patch_states);
         let new_count = actions.len();
         update_anchor_actions_peer(rpc, adapter, pid, actions, timeout)?;
         Some((pid.clone(), new_count))

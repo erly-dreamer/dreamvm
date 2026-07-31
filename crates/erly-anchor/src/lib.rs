@@ -50,8 +50,8 @@
 //!
 //! - [`Anchor`] - the live handle. Construct via [`Anchor::install`].
 //! - [`CleanupAction`] - the typed action list: delete an ETS table, stop
-//!   the tracer, uncover a module, unregister a name, or apply an
-//!   arbitrary MFA.
+//!   the tracer, revert a module's coverage instrumentation, turn off
+//!   native coverage, unregister a name, or apply an arbitrary MFA.
 //! - [`Anchor::update`] - replace the action list on a live anchor.
 //! - [`Anchor::ping`] - confirm the peer-side process is alive.
 //! - [`Anchor::cleanup_now`] - run the actions immediately and exit.
@@ -101,7 +101,7 @@ pub use error::{
 pub use types::CleanupAction;
 
 // Re-export the term, identity, and rpc-marker types carried by public
-// fields, variants, and signatures (`CleanupAction::UncoverModule`,
+// fields, variants, and signatures (`CleanupAction::CoverUncover`,
 // `AnchorError::{UnexpectedReply, CleanupFailure, SpawnNotNegotiated}`,
 // `Anchor::anchor_pid`, `args_update_anchor`) so callers need no direct
 // `erly-etf` / `erly-symbols` / `erly-rpc` dependency.

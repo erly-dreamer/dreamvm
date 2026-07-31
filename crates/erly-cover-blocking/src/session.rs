@@ -29,6 +29,36 @@ use crate::types::{
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Build the anchor's cleanup-action list for a freshly instrumented session.
+///
+/// The two coverage paths have different teardowns, and the registered
+/// actions have to match the path that actually ran:
+///
+/// - [`CoverPath::FormPatch`] instruments per module, so every instrumented
+///   module gets its own [`CleanupAction::CoverUncover`] carrying the
+///   original `.beam` bytes the companion reloads. The bytes come from the
+///   per-module state rather than the module filter: only modules that
+///   actually reached `cover_instrument/3` have anything to revert.
+/// - [`CoverPath::Native`] is `code:set_coverage_mode/1`, which is
+///   node-global, so one [`CleanupAction::SetCoverageModeNone`] reverts
+///   every module at once and the module list is irrelevant.
+pub(crate) fn cleanup_actions_for(
+    resolved_path: CoverPath,
+    form_patch_states: &[FormPatchModuleState],
+) -> Vec<CleanupAction> {
+    match resolved_path {
+        CoverPath::FormPatch => form_patch_states
+            .iter()
+            .map(|s| CleanupAction::CoverUncover {
+                module: s.module.clone(),
+                original_beam: s.original_beam.clone(),
+            })
+            .collect(),
+        CoverPath::Native => vec![CleanupAction::SetCoverageModeNone],
+        CoverPath::Auto => unreachable!("resolve_path must not return CoverPath::Auto"),
+    }
+}
+
 fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverClientError> {
     adapter.send(msg).map_err(|e| CoverClientError::Adapter {
         source: Box::new(e),
@@ -498,14 +528,11 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
             }
         };
 
-        // Step 7: Update the anchor with the actual CleanupActions (one UncoverModule
-        // per instrumented module). If we stashed a pid, we update via
-        // erly_companion:update_anchor/2.
+        // Step 7: Update the anchor with the actual CleanupActions for the
+        // resolved path (see `cleanup_actions_for`). If we stashed a pid, we
+        // update via erly_companion:update_anchor/2.
         let final_anchor_pid = if let Some((pid, _)) = anchor_pid {
-            let actions: Vec<CleanupAction> = modules
-                .iter()
-                .map(|m| CleanupAction::UncoverModule(m.clone()))
-                .collect();
+            let actions = cleanup_actions_for(resolved_path, &form_patch_states);
             let new_count = actions.len();
             update_anchor_actions(rpc, adapter, pid, actions, timeout)?;
             Some((pid.clone(), new_count))

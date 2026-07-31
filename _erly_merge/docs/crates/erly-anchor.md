@@ -133,9 +133,22 @@ pub struct Anchor<'a, A: erly_erldist::Adapter> {
 }
 
 pub enum CleanupAction {
-    /// `cover:uncover/1` or `cover:stop/1` for the named
-    /// module. Reverts cover instrumentation.
-    UncoverModule(Atom),
+    /// Revert erly's *form-patch* coverage instrumentation for
+    /// one module via
+    /// `erly_companion:cover_uncover(Module, OriginalBeam)`:
+    /// reload the captured original `.beam` bytes and erase the
+    /// `{cover, Module}` `persistent_term` counter ref.
+    /// Deliberately not a call into OTP's `cover` module --
+    /// `cover` has no per-module uncover at any arity and
+    /// `cover:stop/1` takes a node, not a module
+    /// (`docs/upstream-footguns.md`).
+    CoverUncover { module: Atom, original_beam: Vec<u8> },
+    /// `code:set_coverage_mode(none)` -- turn off OTP's
+    /// *native* coverage (OTP 27+). Node-global rather than
+    /// per-module, so one action reverts every module and the
+    /// variant carries no module atom. On a pre-27 peer the
+    /// companion degrades it to a no-op.
+    SetCoverageModeNone,
     /// `dbg:stop/0` plus `erlang:trace(all, false, [...])`.
     /// Tears down any tracer state regardless of which API
     /// installed it.
@@ -402,7 +415,8 @@ exported functions).
 
 - `erly_companion:install_anchor(LocalNodeName, [Action])`
   -> `{ok, AnchorPid} | {error, Reason}`. `Action` is one
-  of: `{uncover, Module}`, `stop_tracer`,
+  of: `{cover_uncover, Module, OriginalBeam}`,
+  `set_coverage_mode_none`, `stop_tracer`,
   `{unregister_name, Name}`, `{delete_ets, Table}`,
   `{apply, M, F, ArgsList}`. The companion spawns a
   process, has it call `monitor_node(LocalNodeName, true)`,
@@ -468,10 +482,14 @@ in *Behavioural guarantees* below.
    the order the caller registered them; the runner walks
    the full list regardless of how many earlier entries
    failed. Per-action error specifics worth pinning:
-   `cover:uncover/1` is synchronous and bounded by cover's
-   own per-module work (large modules can approach the
-   5-second cap); `dbg:stop/0` is a no-op when dbg is not
-   running and never raises; `erlang:unregister/1` raises
+   `CoverUncover` is synchronous and bounded by
+   `code:load_binary/3` on the original bytes (large modules
+   can approach the 5-second cap); `SetCoverageModeNone`
+   raises `undef` on a pre-OTP-27 peer, which the companion
+   treats as "nothing to revert" and continues past, while a
+   `badarg` from a runtime without coverage support is a real
+   failure and surfaces; `dbg:stop/0` is a no-op when dbg is
+   not running and never raises; `erlang:unregister/1` raises
    `badarg` if the name is not registered, which the runner
    catches and continues past; `ets:delete/1` raises
    `badarg` if the table does not exist, same handling;
@@ -624,7 +642,10 @@ reply arm in the `receive` that observes the timeout.
   must avoid duplicate-action effects should make their
   actions idempotent (deleting an already-deleted ETS
   table is a no-op the runner catches; same for
-  `unregister_name` and `uncover`).
+  `unregister_name`. `CoverUncover` and
+  `SetCoverageModeNone` are naturally idempotent --
+  reloading the original bytes twice and erasing an
+  already-absent `persistent_term` key both succeed).
 - **Trust the orphan.** For one-shot Rust processes
   whose only intent is "make sure peer-side state
   evaporates if I die," the orphan does the job. The
@@ -1021,8 +1042,8 @@ and `TermDescription`), `erly-erldist`,
    codes 5 seconds per action in the companion's
    `run_actions/1`. A configurable per-action timeout
    (sent as part of the action tuple) would let
-   callers tune for known-slow cleanup (e.g. a large
-   `cover:uncover/1` over a big module set). The
+   callers tune for known-slow cleanup (e.g. a
+   `CoverUncover` per module over a big module set). The
    5-second cap is adequate for the typed variants
    today; a workload where it is too short (large
    module sets, slow peers) would justify adding the
@@ -1079,11 +1100,12 @@ alternatives are tempting:
   `erts_internal`-coupling.
 - **Typed `CleanupAction` enum, not free-form MFA.**
   A single `Apply { M, F, A }` variant would cover
-  every use case the typed variants do; we picked five
-  typed variants plus `Apply` for the long tail. The
+  every use case the typed variants do; we picked the
+  named variants plus `Apply` for the long tail. The
   typed variants document intent (a reviewer reading
-  the call site sees "uncover this module on
-  disconnect" without parsing an MFA), constrain the
+  the call site sees "revert this module's coverage
+  instrumentation on disconnect" without parsing an
+  MFA), constrain the
   companion's validation surface (we check shape on
   each variant rather than trusting a generic MFA), and
   give the companion's `run_actions/1` a closed set to
