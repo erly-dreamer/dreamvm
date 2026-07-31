@@ -213,7 +213,7 @@ fn parse_mfa(mut term: Term) -> Result<Mfa, CprofError> {
         }
         Term::BigInt(b) if b.sign == Sign::Negative => {
             return Err(CprofError::InvalidMfa {
-                detail: format!("MFA.arity is a negative BigInt: {b:?}"),
+                detail: format!("MFA.arity is a negative BigInt ({} digits)", b.digits.len()),
             });
         }
         Term::BigInt(b) => {
@@ -263,7 +263,7 @@ fn extract_count(term: Term, field: &'static str) -> Result<u64, CprofError> {
         }),
         Term::BigInt(b) if b.sign == Sign::Negative => Err(CprofError::InvalidCount {
             field,
-            detail: format!("negative BigInt: {b:?}"),
+            detail: format!("negative BigInt ({} digits)", b.digits.len()),
         }),
         Term::BigInt(b) => bigint_to_u64(b, field),
         other => Err(CprofError::InvalidCount {
@@ -280,14 +280,15 @@ fn extract_count(term: Term, field: &'static str) -> Result<u64, CprofError> {
 /// attaches the cprof diagnostic -- `field` names the slot in the term
 /// being decoded (e.g. `"AllCallCount"`), and the detail reports the digit
 /// count, which is what tells a reader how far past `u64::MAX` the value
-/// was. Call sites reject a negative `BigInt` with a slot-specific message
-/// before reaching here, so the negative branch below is the backstop that
-/// keeps this helper total rather than the message a caller normally sees.
+/// was. Both arms report a digit count rather than the `BigInt` itself:
+/// `LARGE_BIG_EXT` admits up to `2^32 - 1` digit bytes, so rendering the
+/// value into an error string reached from a network reply is unbounded
+/// output on a decode path.
 fn bigint_to_u64(b: &BigInt, field: &'static str) -> Result<u64, CprofError> {
     erly_etf::bigint_to_u64(b).ok_or_else(|| CprofError::InvalidCount {
         field,
         detail: if b.sign == Sign::Negative {
-            format!("negative BigInt: {b:?}")
+            format!("negative BigInt ({} digits)", b.digits.len())
         } else {
             format!("BigInt too large to fit in u64 ({} digits)", b.digits.len())
         },
