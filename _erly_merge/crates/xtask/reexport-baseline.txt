@@ -1,17 +1,31 @@
-# Accepted re-export gaps -- see `cargo xtask check-reexports`.
+# Re-export gaps the gate currently tolerates -- see
+# `cargo xtask check-reexports`.
 #
 # Every line is a public-surface mention of a workspace type that the
 # mentioning crate does not make nameable from its own root. Format:
 #
 #   <crate>  <defining_crate>::<Type>  <reason>
 #
+# Most of these are debt, not judgements. The ledger is what let the
+# rule start being enforced without a several-hundred-line sweep first;
+# `todo:` marks a line in that bucket. Any other reason is a deliberate
+# exemption and has to argue for itself. `todo:unreviewed` is what
+# `--write-baseline` writes for a gap it has not seen before, and the
+# gate rejects it, so a regeneration cannot be committed as-is.
+#
 # The gate fails on any gap missing from this file AND on any line here
 # that no longer describes a real gap, so the ledger only shrinks. Fix a
-# gap by adding the `pub use` at the crate root (syncing the scope doc's
-# API block in the same commit) and deleting the line.
+# gap by adding the `pub use` in the crate's `lib.rs` -- root only, a
+# submodule re-export does not clear it -- syncing the scope doc's API
+# block in the same commit, and deleting the line.
 #
-# `todo:` marks debt inherited when the gate was introduced. Any other
-# reason is a deliberate exemption and has to argue for itself.
+# Regenerating over unmerged work: `--write-baseline` measures the tree
+# you are standing on, so a gap your own branch just introduced is
+# indistinguishable from one that was always there. `todo:pre-dates-the-gate`
+# is a claim about `origin/main`, not about your worktree -- check it
+# against `git merge-base origin/main HEAD` before writing it. Six lines
+# in the first generation of this file claimed it falsely for gaps a
+# same-batch commit had introduced.
 
 erly-anchor	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-anchor	erly_rpc::Status	todo:pre-dates-the-gate
@@ -25,6 +39,7 @@ erly-app-runtime	erly_etf::Term	todo:pre-dates-the-gate
 erly-app-runtime	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-app-runtime	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-app-runtime-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-app-runtime-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-app-runtime-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-app-runtime-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-app-runtime-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -65,6 +80,10 @@ erly-boot-script	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-childspec	erly_core_erlang::Module	todo:pre-dates-the-gate
 erly-childspec	erly_etf::Term	todo:pre-dates-the-gate
 erly-childspec	erly_symbols::Atom	todo:pre-dates-the-gate
+erly-cluster	erly_app_runtime::ApplicationEntry	todo:pre-dates-the-gate
+erly-cluster	erly_code::ModuleEntry	todo:pre-dates-the-gate
+erly-cluster	erly_code::ModuleSource	todo:pre-dates-the-gate
+erly-cluster	erly_code::ModuleStatus	todo:pre-dates-the-gate
 erly-cluster	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
 erly-cluster	erly_etf::Term	todo:pre-dates-the-gate
 erly-cluster	erly_global::GlobalError	todo:pre-dates-the-gate
@@ -72,6 +91,8 @@ erly-cluster	erly_net_kernel::DistState	todo:pre-dates-the-gate
 erly-cluster	erly_net_kernel::NetKernelError	todo:pre-dates-the-gate
 erly-cluster	erly_net_kernel::NetTicktime	todo:pre-dates-the-gate
 erly-cluster	erly_net_kernel::NodeName	todo:pre-dates-the-gate
+erly-cluster	erly_process_info::Item	todo:pre-dates-the-gate
+erly-cluster	erly_process_info::ProcessInfo	todo:pre-dates-the-gate
 erly-cluster	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-cluster	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cluster	erly_symbols::NodeName	todo:pre-dates-the-gate
@@ -79,8 +100,18 @@ erly-cluster	erly_symbols::NodeNameError	todo:pre-dates-the-gate
 erly-cluster	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-cluster	erly_symbols::Port	todo:pre-dates-the-gate
 erly-cluster	erly_symbols::Ref	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::MemorySnapshot	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::NodeFilter	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::StatisticsKey	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::StatisticsValue	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::SystemFlag	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::SystemFlagPrevious	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::SystemInfo	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::SystemInfoKey	todo:pre-dates-the-gate
+erly-cluster	erly_system_info::SystemInfoValue	todo:pre-dates-the-gate
 erly-cluster-blocking	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
 erly-cluster-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-cluster-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-cluster-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-cluster-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
 erly-cluster-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
@@ -88,13 +119,18 @@ erly-cluster-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_cluster::ClusterError	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_cluster::ReplyParseError	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_dist_pool_blocking::Pool	todo:pre-dates-the-gate
+erly-cluster-fanout	erly_erldist::Adapter	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_etf::Term	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_code::CodeError	todo:pre-dates-the-gate
+erly-cluster-mutate	erly_code::PurgeResult	todo:pre-dates-the-gate
+erly-cluster-mutate	erly_code::SoftPurgeResult	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_etf::Term	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-cluster-mutate	erly_supervisor::RestartChildOk	todo:pre-dates-the-gate
+erly-cluster-mutate	erly_supervisor::StartChildResult	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_supervisor::SupervisorError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::AtomError	todo:pre-dates-the-gate
@@ -102,6 +138,7 @@ erly-cluster-mutate	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-cluster-strategy	erly_epmd::NamesResponse	todo:pre-dates-the-gate
 erly-cluster-strategy	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cluster-tokio	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
+erly-cluster-tokio	erly_erldist_tokio::DistConnection	todo:pre-dates-the-gate
 erly-cluster-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-cluster-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-cluster-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -110,6 +147,7 @@ erly-cluster-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-code	erly_etf::Term	todo:pre-dates-the-gate
 erly-code	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-code-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-code-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-code-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-code-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-code-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -121,6 +159,7 @@ erly-code-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
 erly-code-host-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
 erly-code-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
 erly-code-host-core	erly_etf::Term	todo:pre-dates-the-gate
+erly-code-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-code-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-code-host-core	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-code-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
@@ -149,13 +188,17 @@ erly-core-erlang	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cover-blocking	erly_anchor::ActionCountOverflow	todo:pre-dates-the-gate
 erly-cover-blocking	erly_cluster_fanout::FleetResult	todo:pre-dates-the-gate
 erly-cover-blocking	erly_dist_pool_blocking::Pool	todo:pre-dates-the-gate
+erly-cover-blocking	erly_erldist::Adapter	todo:pre-dates-the-gate
 erly-cover-blocking	erly_rpc::LocalCaller	todo:pre-dates-the-gate
 erly-cover-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-cover-tokio	erly_erldist::AsyncAdapter	todo:pre-dates-the-gate
 erly-cover-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-cover-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-cover-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-cprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-cprof-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-cprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-cprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-cprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
@@ -186,8 +229,10 @@ erly-epmd-host-core	erly_epmd::NodeType	todo:pre-dates-the-gate
 erly-epmd-host-core	erly_epmd::Protocol	todo:pre-dates-the-gate
 erly-epmd-tokio	erly_epmd::EpmdError	todo:pre-dates-the-gate
 erly-eprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-eprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-eprof-blocking	erly_file::FileError	todo:pre-dates-the-gate
 erly-eprof-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-eprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-eprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-eprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-eprof-tokio	erly_file::FileError	todo:pre-dates-the-gate
@@ -214,28 +259,37 @@ erly-erldist	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-erldist-blocking	erly_epmd_blocking::ConnectOptions	todo:pre-dates-the-gate
 erly-erldist-blocking	erly_epmd_blocking::EpmdBlockingError	todo:pre-dates-the-gate
 erly-erldist-blocking	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
+erly-erldist-blocking	erly_erldist::TrafficObserver	todo:pre-dates-the-gate
 erly-erldist-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
+erly-erldist-tls-blocking	erly_epmd_blocking::ConnectOptions	todo:pre-dates-the-gate
 erly-erldist-tls-blocking	erly_epmd_blocking::EpmdBlockingError	todo:pre-dates-the-gate
+erly-erldist-tls-blocking	erly_erldist::TrafficObserver	todo:pre-dates-the-gate
 erly-erldist-tls-blocking	erly_erldist_blocking::SharedIfaceProvider	todo:pre-dates-the-gate
+erly-erldist-tls-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-erldist-tls-tokio	erly_epmd_tokio::EpmdTokioError	todo:pre-dates-the-gate
+erly-erldist-tls-tokio	erly_erldist::TrafficObserver	todo:pre-dates-the-gate
 erly-erldist-tls-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-erldist-tokio	erly_epmd_tokio::EpmdTokioError	todo:pre-dates-the-gate
 erly-erldist-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-erpc-host-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
 erly-erpc-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
 erly-erpc-host-blocking	erly_node_blocking::NodeEvent	todo:pre-dates-the-gate
+erly-erpc-host-blocking	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-erpc-host-blocking	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-erpc-host-core	erly_etf::Term	todo:pre-dates-the-gate
 erly-erpc-host-core	erly_node_substrate::SpawnRequest	todo:pre-dates-the-gate
 erly-erpc-host-core	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-erpc-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-erpc-host-core	erly_symbols::Ref	todo:pre-dates-the-gate
+erly-erpc-host-tokio	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-erpc-host-tokio	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-erpc-host-tokio	erly_node_tokio::NodeEvent	todo:pre-dates-the-gate
 erly-etf	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-etf	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-etf	erly_symbols::Port	todo:pre-dates-the-gate
 erly-etf	erly_symbols::Ref	todo:pre-dates-the-gate
+erly-etf	erly_term_hash::HashError	todo:pre-dates-the-gate
+erly-etf	erly_term_hash::HashOutcome	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_disk_log::DiskLogError	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_etf::DecodeError	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_etf::Term	todo:pre-dates-the-gate
@@ -243,6 +297,7 @@ erly-ets-snapshot	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-exdoc	erly_source::ByteRange	todo:pre-dates-the-gate
 erly-file	erly_etf::Term	todo:pre-dates-the-gate
 erly-file-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-file-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-file-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-file-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-file-host-blocking	erly_file_host_core::FileHost	todo:pre-dates-the-gate
@@ -254,8 +309,10 @@ erly-file-host-core	erly_etf::Term	todo:pre-dates-the-gate
 erly-file-host-core	erly_file::FileInfo	todo:pre-dates-the-gate
 erly-file-host-core	erly_file::FileTimeFormat	todo:pre-dates-the-gate
 erly-file-host-core	erly_file::PosixError	todo:pre-dates-the-gate
+erly-file-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-file-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-file-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
+erly-file-host-tokio	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-file-host-tokio	erly_node_tokio::AsyncMailbox	todo:pre-dates-the-gate
 erly-file-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
 erly-file-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
@@ -266,7 +323,9 @@ erly-file-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-file-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-fprof	erly_trace_events::TraceError	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-fprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-fprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_rpc_blocking::BlockingClient	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-fprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
@@ -279,6 +338,7 @@ erly-genserver-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-genserver-core	erly_etf::Term	todo:pre-dates-the-gate
 erly-genserver-core	erly_node_substrate::GenCallEnvelope	todo:pre-dates-the-gate
 erly-genserver-core	erly_node_substrate::GenCallTag	todo:pre-dates-the-gate
+erly-genserver-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-genserver-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-genserver-core	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-genserver-core	erly_symbols::Pid	todo:pre-dates-the-gate
@@ -293,24 +353,27 @@ erly-global	erly_etf::Term	todo:pre-dates-the-gate
 erly-global	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-global	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-global-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-global-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-global-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-global-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-global-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
 erly-global-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-global-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-global-host-blocking	erly_global_host_core::GlobalHost	todo:pre-dates-the-gate
-erly-global-host-blocking	erly_node_blocking::Mailbox	todo:pre-dates-the-gate
-erly-global-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
+erly-global-host-blocking	erly_global_host_core::GlobalHost	nameable at the root already: the crate's `pub type GlobalHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
+erly-global-host-blocking	erly_node_blocking::Mailbox	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
+erly-global-host-blocking	erly_node_blocking::MailboxEvent	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
 erly-global-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
 erly-global-host-core	erly_etf::Term	todo:pre-dates-the-gate
-erly-global-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
+erly-global-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
+erly-global-host-core	erly_node_substrate::SubstrateEvent	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
 erly-global-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-global-host-tokio	erly_node_tokio::AsyncMailbox	todo:pre-dates-the-gate
-erly-global-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
+erly-global-host-tokio	erly_node_tokio::AsyncMailbox	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
+erly-global-host-tokio	erly_node_tokio::MailboxEvent	todo: entered the public surface after origin/main, in the global-host monitor-registrations change -- not gate-era debt; fix is a root pub use in the crate, which the chunk that found this did not own
 erly-global-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
+erly-global-tokio	erly_erldist::AsyncAdapter	todo:pre-dates-the-gate
 erly-global-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-global-tokio	erly_etf::Term	todo:pre-dates-the-gate
 erly-global-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
@@ -319,8 +382,10 @@ erly-global-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-global-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-inet-opts	erly_etf::Term	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-instrument-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_instrument::InstrumentError	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-instrument-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-instrument-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-instrument-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
@@ -331,6 +396,7 @@ erly-io-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
 erly-io-host-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
 erly-io-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
 erly-io-host-core	erly_etf::Term	todo:pre-dates-the-gate
+erly-io-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-io-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-io-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-io-host-tokio	erly_io_host_core::IoHost	todo:pre-dates-the-gate
@@ -346,16 +412,20 @@ erly-mnesia	erly_disk_log::DiskLogError	todo:pre-dates-the-gate
 erly-mnesia	erly_etf::Term	todo:pre-dates-the-gate
 erly-mnesia	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-msacc-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-msacc-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-msacc-blocking	erly_msacc::MsaccError	todo:pre-dates-the-gate
 erly-msacc-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-msacc-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-msacc-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-msacc-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-msacc-tokio	erly_msacc::MsaccError	todo:pre-dates-the-gate
 erly-msacc-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-msacc-tokio	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-msacc-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-net-kernel	erly_etf::Term	todo:pre-dates-the-gate
 erly-net-kernel	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-net-kernel-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-net-kernel-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-net-kernel-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-net-kernel-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-net-kernel-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -406,6 +476,7 @@ erly-node-substrate	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-node-substrate	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-node-substrate-conformance	erly_etf::Term	todo:pre-dates-the-gate
 erly-node-substrate-conformance	erly_node_substrate::MonitorDownTarget	todo:pre-dates-the-gate
+erly-node-substrate-conformance	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-node-substrate-conformance	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-node-substrate-conformance	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-node-substrate-conformance	erly_symbols::NodeName	todo:pre-dates-the-gate
@@ -447,6 +518,7 @@ erly-otp-harness	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-persistent-term	erly_etf::Term	todo:pre-dates-the-gate
 erly-persistent-term-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-persistent-term-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-persistent-term-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-persistent-term-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-persistent-term-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -460,6 +532,7 @@ erly-pg	erly_etf::Term	todo:pre-dates-the-gate
 erly-pg	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-pg	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-pg-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-pg-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-pg-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-pg-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-pg-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -472,6 +545,7 @@ erly-pg-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_node_blocking::NodeEvent	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_pg_host_core::PgHost	todo:pre-dates-the-gate
 erly-pg-host-core	erly_etf::Term	todo:pre-dates-the-gate
+erly-pg-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-pg-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-pg-host-core	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-pg-host-core	erly_symbols::NodeName	todo:pre-dates-the-gate
@@ -482,6 +556,7 @@ erly-pg-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
 erly-pg-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
 erly-pg-host-tokio	erly_node_tokio::NodeEvent	todo:pre-dates-the-gate
 erly-pg-host-tokio	erly_pg_host_core::PgHost	todo:pre-dates-the-gate
+erly-pg-tokio	erly_erldist::AsyncAdapter	todo:pre-dates-the-gate
 erly-pg-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-pg-tokio	erly_etf::Term	todo:pre-dates-the-gate
 erly-pg-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
@@ -493,6 +568,7 @@ erly-port-info	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-port-info	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-port-info	erly_symbols::Port	todo:pre-dates-the-gate
 erly-port-info-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-port-info-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-port-info-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-port-info-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-port-info-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -509,6 +585,7 @@ erly-process-info	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-process-info	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-process-info	erly_symbols::Port	todo:pre-dates-the-gate
 erly-process-info-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-process-info-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-process-info-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-process-info-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-process-info-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -538,6 +615,7 @@ erly-rpc	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-rpc	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-rpc	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-rpc	erly_symbols::Ref	todo:pre-dates-the-gate
+erly-rpc-blocking	erly_erldist::Adapter	todo:pre-dates-the-gate
 erly-rpc-blocking	erly_erldist::HandshakeIdentity	todo:pre-dates-the-gate
 erly-rpc-blocking	erly_erldist::PeerInfo	todo:pre-dates-the-gate
 erly-rpc-blocking	erly_erldist_blocking::ConnectOptions	todo:pre-dates-the-gate
@@ -567,6 +645,7 @@ erly-supervisor	erly_etf::Term	todo:pre-dates-the-gate
 erly-supervisor	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-supervisor	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-supervisor-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-supervisor-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-supervisor-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-supervisor-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-supervisor-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -577,10 +656,12 @@ erly-supervisor-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-th
 erly-supervisor-host-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
 erly-supervisor-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
 erly-supervisor-host-blocking	erly_node_blocking::NodeEvent	todo:pre-dates-the-gate
+erly-supervisor-host-blocking	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-supervisor-host-blocking	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-supervisor-host-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-supervisor-host-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-supervisor-host-core	erly_etf::Term	todo:pre-dates-the-gate
+erly-supervisor-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
 erly-supervisor-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
 erly-supervisor-host-core	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-supervisor-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
@@ -594,6 +675,7 @@ erly-supervisor-host-tokio	erly_node_tokio::NodeEvent	todo:pre-dates-the-gate
 erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	todo:pre-dates-the-gate
 erly-supervisor-host-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-supervisor-host-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
+erly-supervisor-tokio	erly_erldist::AsyncAdapter	todo:pre-dates-the-gate
 erly-supervisor-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-supervisor-tokio	erly_etf::Term	todo:pre-dates-the-gate
 erly-supervisor-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
@@ -605,6 +687,7 @@ erly-sys	erly_etf::Term	todo:pre-dates-the-gate
 erly-sys	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-sys	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-sys-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-sys-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-sys-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-sys-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-sys-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -622,6 +705,7 @@ erly-system-info	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-system-info	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-system-info	erly_symbols::Port	todo:pre-dates-the-gate
 erly-system-info-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-system-info-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-system-info-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-system-info-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-system-info-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
@@ -632,8 +716,10 @@ erly-system-info-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-system-info-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
 erly-system-info-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-trace-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
+erly-trace-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-trace-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-trace-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
+erly-trace-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-trace-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
 erly-trace-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-trace-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate

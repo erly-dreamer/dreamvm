@@ -119,8 +119,8 @@ expensive mistakes.
   local copy because the buildout template's `error.rs` is
   read selectively; check `erly-supervisor` for the canonical
   idiom before shipping a sibling.
-- **Forgetting to re-export `TermDescription` in a phase-9.5
-  CLIENT crate's `error.rs`.** Distinct from the previous pitfall
+- **Forgetting to re-export `TermDescription` at a phase-9.5 CLIENT
+  crate's root.** Distinct from the previous pitfall
   (which is about codec crates): a *client* crate (`-blocking` or
   `-tokio`) that carries `UnexpectedReply { term: TermDescription }`
   (or any error variant where `TermDescription` appears as a public
@@ -139,11 +139,29 @@ expensive mistakes.
   workspace type the crate hands you but does not make nameable --
   `TermDescription` and everything else in the same shape. The rule
   was always general; only the `TermDescription` instance of it was
-  written down, which is why it kept coming back. Gaps that predate
-  the gate are carried with a reason in
+  written down, which is why it kept coming back.
+
+  **The root is the root.** A `pub use` in `error.rs` does not clear
+  a gap, even though the module is public: the consumer writes
+  `erly_supervisor_tokio::TermDescription`, and a path they have to
+  go hunting for through a submodule is the same problem one step in.
+  Put the `pub use` in `lib.rs`. Beyond named types, the check counts
+  `dyn Trait` and `impl Trait` in signatures and the bounds on a
+  public *type's* own generic parameters -- `pub struct
+  FleetSession<'a, A: erly_erldist::Adapter>` cannot be written down
+  by anyone who cannot spell `Adapter`. Trait-impl signatures,
+  free-function bounds and `where` clauses stay out.
+
+  Gaps the gate tolerates are carried with a reason in
   `crates/xtask/reexport-baseline.txt` and that ledger only shrinks,
   so a fixed gap cannot quietly return. When you fix one, delete its
   line in the same commit as the `pub use` and the scope-doc sync.
+  `--write-baseline` marks anything new `todo:unreviewed` and the
+  gate rejects that marker, so regenerating cannot launder a fresh
+  gap past review. Write the verdict against `origin/main`, not your
+  worktree: the first generation of the ledger recorded six gaps that
+  an unmerged same-batch commit had just introduced as
+  `todo:pre-dates-the-gate`, which was simply false.
 - **Hand-rolling `expect_*` / `decode_string` helpers in a new
   phase-9.5 BIF-codec crate.** The canonical set lives in
   `erly-etf`: `expect_atom`, `expect_bool`, `expect_nonneg_integer`,

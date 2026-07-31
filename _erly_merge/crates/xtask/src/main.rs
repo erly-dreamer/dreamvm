@@ -106,17 +106,22 @@
 //!                              with no erly_X usage in src/). Part of `preflight`.
 //!   check-reexports            Verify that every workspace type named in a crate's
 //!                              public surface (struct / variant fields, fn and
-//!                              inherent-method signatures, aliases, consts) is
-//!                              nameable from that crate's own root, so a consumer
-//!                              never has to add a dependency just to spell a type
-//!                              it was handed. Resolves through rustdoc JSON, so it
-//!                              needs a nightly toolchain (`ERLY_RUSTDOC_TOOLCHAIN`
-//!                              overrides the default `nightly`). Accepted gaps are
-//!                              listed with a reason in
-//!                              `crates/xtask/reexport-baseline.txt`; the gate fails
-//!                              both on unlisted gaps and on stale listings, so the
-//!                              ledger only shrinks. `--write-baseline` regenerates
-//!                              it, preserving existing reasons. Part of `preflight`.
+//!                              inherent-method signatures including `dyn Trait` and
+//!                              `impl Trait`, aliases, consts, and the bounds on a
+//!                              public type's own generic parameters) is nameable
+//!                              from that crate's own `lib.rs`, so a consumer never
+//!                              has to add a dependency -- or hunt through a
+//!                              submodule -- just to spell a type it was handed. A
+//!                              `pub use` below the root does not count. Resolves
+//!                              through rustdoc JSON, so it needs a nightly
+//!                              toolchain (`ERLY_RUSTDOC_TOOLCHAIN` overrides the
+//!                              default `nightly`). Tolerated gaps are listed with a
+//!                              reason in `crates/xtask/reexport-baseline.txt`; the
+//!                              gate fails on unlisted gaps, on stale listings, and
+//!                              on any line still marked `todo:unreviewed`, so the
+//!                              ledger only shrinks and a regeneration cannot be
+//!                              committed unread. `--write-baseline` regenerates it,
+//!                              preserving existing reasons. Part of `preflight`.
 //!
 //!                              recognisable engineering-reason marker (`*Engineering
 //!                              reason:*` or `Engineering reason:`), and does not
@@ -746,8 +751,15 @@ fn main() {
         Some("check-deferrals") => exit_on_err(cmd_check_deferrals()),
         Some("check-scope-docs") => exit_on_err(cmd_check_scope_docs()),
         Some("check-reexports") => {
-            let write_baseline = args.next().as_deref() == Some("--write-baseline");
-            exit_on_err(reexports::check(write_baseline))
+            let arg = args.next();
+            match arg.as_deref() {
+                None => exit_on_err(reexports::check(false)),
+                Some("--write-baseline") => exit_on_err(reexports::check(true)),
+                Some(other) => exit_on_err(Err(format!(
+                    "check-reexports: unrecognised argument `{other}`; \
+                     the only flag is `--write-baseline`"
+                ))),
+            }
         }
         Some("check-badrpc-discipline") => exit_on_err(cmd_check_badrpc_discipline()),
         Some("check-anticipated-stub") => exit_on_err(cmd_check_anticipated_stub()),

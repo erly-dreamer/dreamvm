@@ -3,26 +3,47 @@
 //! # The rule
 //!
 //! A crate whose *public surface* mentions a type owned by another
-//! workspace crate must make that type nameable from its own root. A
+//! workspace crate must make that type nameable **from its own root**. A
 //! consumer that pattern-matches
 //! `SupervisorClientError::UnexpectedReply { term }` has to be able to
-//! write `TermDescription` without adding `erly-etf` to its own
-//! `Cargo.toml` -- a dependency it has no other reason to take, on a
-//! crate whose version it now has to keep in step. `AGENTS.md` carries
-//! this as a pitfall in three separate entries; it kept recurring
+//! write `use erly_supervisor_tokio::TermDescription;` -- not
+//! `erly_supervisor_tokio::error::TermDescription`, and certainly not
+//! `erly_etf::TermDescription` behind a dependency it has no other
+//! reason to take, on a crate whose version it now has to keep in step.
+//! `AGENTS.md` carries this as a pitfall in three separate entries, and
+//! every one of them says *at the crate root*; it kept recurring
 //! because nothing checked it.
+//!
+//! Root, precisely: an item counts as nameable when the crate's root
+//! module either lists it directly or carries a `use` whose target it
+//! is. A `pub use` sitting in `error.rs` does not clear the gap even
+//! though the module is public -- `erly_supervisor_tokio::error::Foo`
+//! is a path the consumer has to know to look for, and the pitfall
+//! entries have always asked for the root. That is also the only rule
+//! the failure message can honestly instruct: telling an author to add
+//! `pub use` at the root while accepting one anywhere is a gate that
+//! disagrees with its own advice.
 //!
 //! Public surface, precisely, means the type appears in one of:
 //!
 //! - a public struct field or enum-variant field,
 //! - a public function or inherent-method signature (input or output),
-//! - a public type alias, associated type, `const` or `static`.
+//! - a public type alias, associated type, `const` or `static`,
+//! - a bound or default on a public type definition's own generic
+//!   parameters (`pub struct FleetSession<'a, A: erly_erldist::Adapter>`).
 //!
 //! Trait-impl method signatures are deliberately *not* counted: their
 //! types come from the trait's own definition, and the consumer reaches
 //! them through the trait (`?`, `.into()`) without naming them.
-//! Generic bounds and `where` clauses are likewise not counted -- a
-//! bound constrains, it does not have to be spelled by the caller.
+//! Free-function generic bounds are likewise not counted -- the caller
+//! passes a concrete argument and never spells the bound. A *type's*
+//! parameters are different: `FleetSession<'_, A>` cannot be written
+//! down, stored in a struct, or wrapped in a helper without satisfying
+//! `A: Adapter`, and `erly-cluster-fanout`'s own doctest spells
+//! `erly_erldist::Adapter` in full for exactly that reason. `where`
+//! clauses stay out on both: rustdoc puts associated-type and lifetime
+//! predicates there too, and the inline-bound form is what the
+//! declarations in this workspace actually use.
 //!
 //! # Why rustdoc JSON
 //!
@@ -52,16 +73,22 @@
 //!
 //! # The baseline
 //!
-//! The workspace has a large pre-existing population of these gaps.
-//! `crates/xtask/reexport-baseline.txt` is the ledger: every accepted
-//! gap, one per line, with a reason. The gate fails on any gap absent
-//! from the ledger, and equally on any ledger line that no longer
-//! corresponds to a real gap -- so the file can only shrink, and a gap
-//! that is fixed cannot silently come back.
+//! Resolving the workspace as it stands turns up several hundred of
+//! these. `crates/xtask/reexport-baseline.txt` is the ledger: every one
+//! the gate currently tolerates, one per line, with a reason. Almost
+//! all of them are debt, not judgements -- the ledger is what lets the
+//! rule be enforced from today forward without a several-hundred-line
+//! sweep first. The gate fails on any gap absent from the ledger, and
+//! equally on any ledger line that no longer corresponds to a real gap
+//! -- so the file can only shrink, and a gap that is fixed cannot
+//! silently come back.
 //!
 //! Reasons are free text and exist to be read in review. `todo:` marks
-//! debt inherited when the gate was introduced. Anything else is a
-//! deliberate exemption and has to argue for itself.
+//! debt; anything else is a deliberate exemption and has to argue for
+//! itself. `--write-baseline` writes `todo:unreviewed` for anything it
+//! has not seen before, and the gate *rejects* that exact marker, so
+//! `check-reexports --write-baseline && git commit` cannot launder a
+//! fresh gap into the ledger without someone writing down what it is.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -77,6 +104,11 @@ const BASELINE_PATH: &str = "crates/xtask/reexport-baseline.txt";
 /// workspace root. Kept apart from `target/` so the nightly artifacts
 /// never invalidate the pinned-toolchain build cache.
 const DOC_TARGET_DIR: &str = "target/rustdoc-json";
+
+/// Reason `--write-baseline` writes for a gap it has not seen before.
+/// The gate rejects it, so a regeneration cannot quietly become an
+/// exemption.
+const UNREVIEWED: &str = "todo:unreviewed";
 
 /// One missing re-export: consumer crate, and the foreign type it
 /// mentions but does not make nameable.
@@ -120,11 +152,21 @@ pub fn check(write_baseline: bool) -> Result<(), String> {
     for underscored in lib_crates.keys() {
         let json_path = doc_dir.join(format!("{underscored}.json"));
         if !json_path.exists() {
-            // A crate whose lib target did not produce JSON (feature-gated
-            // out, or not documented) is skipped rather than silently
-            // treated as clean -- say so, so the gap is visible.
-            eprintln!("check-reexports: no rustdoc JSON for {underscored}, skipping");
-            continue;
+            // Skipping would read as "clean": the crate contributes no
+            // measured gaps, so every baseline line it owns goes stale and
+            // the gate instructs deleting entries that describe real gaps.
+            // A library that did not document is a broken run, not a
+            // partial result.
+            return Err(format!(
+                "no rustdoc JSON at {} for workspace library `{underscored}`.\n  \
+                 Every workspace library has to be measured -- skipping one would \
+                 make its baseline entries look stale and the gate would tell you \
+                 to delete them.\n  \
+                 Re-run the doc build to see why it produced nothing:\n    \
+                 RUSTDOCFLAGS='-Zunstable-options --output-format json' \
+                 cargo doc --workspace --no-deps --lib",
+                json_path.display()
+            ));
         }
         let text = std::fs::read_to_string(&json_path)
             .map_err(|e| format!("cannot read {}: {e}", json_path.display()))?;
@@ -149,29 +191,43 @@ pub fn check(write_baseline: bool) -> Result<(), String> {
 /// Rewrite the ledger from the measured gaps.
 ///
 /// Reasons already on file are preserved verbatim; anything newly
-/// measured is written as `todo:unreviewed`, so a regeneration that
-/// quietly launders a fresh gap stands out in the diff rather than
-/// blending into the existing debt.
+/// measured is written as `todo:unreviewed`, which the gate rejects --
+/// so a regeneration cannot land as a commit until someone has said
+/// what each new line is.
 fn write_baseline_file(
     gaps: &[Gap],
     existing: &BTreeMap<(String, String), String>,
     path: &Path,
 ) -> Result<(), String> {
     let mut out = String::from(
-        "# Accepted re-export gaps -- see `cargo xtask check-reexports`.\n\
+        "# Re-export gaps the gate currently tolerates -- see\n\
+         # `cargo xtask check-reexports`.\n\
          #\n\
          # Every line is a public-surface mention of a workspace type that the\n\
          # mentioning crate does not make nameable from its own root. Format:\n\
          #\n\
          #   <crate>  <defining_crate>::<Type>  <reason>\n\
          #\n\
+         # Most of these are debt, not judgements. The ledger is what let the\n\
+         # rule start being enforced without a several-hundred-line sweep first;\n\
+         # `todo:` marks a line in that bucket. Any other reason is a deliberate\n\
+         # exemption and has to argue for itself. `todo:unreviewed` is what\n\
+         # `--write-baseline` writes for a gap it has not seen before, and the\n\
+         # gate rejects it, so a regeneration cannot be committed as-is.\n\
+         #\n\
          # The gate fails on any gap missing from this file AND on any line here\n\
          # that no longer describes a real gap, so the ledger only shrinks. Fix a\n\
-         # gap by adding the `pub use` at the crate root (syncing the scope doc's\n\
-         # API block in the same commit) and deleting the line.\n\
+         # gap by adding the `pub use` in the crate's `lib.rs` -- root only, a\n\
+         # submodule re-export does not clear it -- syncing the scope doc's API\n\
+         # block in the same commit, and deleting the line.\n\
          #\n\
-         # `todo:` marks debt inherited when the gate was introduced. Any other\n\
-         # reason is a deliberate exemption and has to argue for itself.\n\n",
+         # Regenerating over unmerged work: `--write-baseline` measures the tree\n\
+         # you are standing on, so a gap your own branch just introduced is\n\
+         # indistinguishable from one that was always there. `todo:pre-dates-the-gate`\n\
+         # is a claim about `origin/main`, not about your worktree -- check it\n\
+         # against `git merge-base origin/main HEAD` before writing it. Six lines\n\
+         # in the first generation of this file claimed it falsely for gaps a\n\
+         # same-batch commit had introduced.\n\n",
     );
     let mut new_entries = 0usize;
     for g in gaps {
@@ -180,7 +236,7 @@ fn write_baseline_file(
             Some(r) => r.clone(),
             None => {
                 new_entries += 1;
-                "todo:unreviewed".to_string()
+                UNREVIEWED.to_string()
             }
         };
         out.push_str(&format!("{}\t{}\t{}\n", g.crate_name, g.key, reason));
@@ -191,6 +247,16 @@ fn write_baseline_file(
         gaps.len(),
         path.display()
     );
+    if new_entries > 0 {
+        eprintln!(
+            "check-reexports: {new_entries} new {} marked `{UNREVIEWED}`; the gate rejects \
+             that marker, so each needs a verdict before this file can be committed.\n  \
+             Measure against the merge base before calling one pre-existing -- \
+             `git diff $(git merge-base origin/main HEAD)..HEAD -- crates/<crate>/src/` \
+             will show whether your own branch introduced the mention.",
+            if new_entries == 1 { "entry" } else { "entries" }
+        );
+    }
     Ok(())
 }
 
@@ -216,9 +282,10 @@ fn report(
     if !unlisted.is_empty() {
         problems.push_str(
             "check-reexports: public surface mentions a workspace type the crate does not \
-             re-export.\n  Add `pub use <crate>::<Type>;` at the crate root (and sync the \
-             scope doc's API block), or -- if the mention is genuinely not something a \
-             consumer has to name -- add a line to\n  ",
+             re-export from its own root.\n  Add `pub use <crate>::<Type>;` in the crate's \
+             `lib.rs` -- a `pub use` in a submodule does not count, because a consumer \
+             writes the root path -- and sync the scope doc's API block. Or, if the \
+             mention is genuinely not something a consumer has to name, add a line to\n  ",
         );
         problems.push_str(&baseline_path.display().to_string());
         problems.push_str(" with a reason that is not `todo`.\n\n");
@@ -258,6 +325,39 @@ fn report(
             baseline_path.display()
         ));
         for (crate_name, key) in stale {
+            problems.push_str(&format!("  {crate_name}\t{key}\n"));
+        }
+    }
+
+    // `--write-baseline` marks anything it has not seen before as
+    // `todo:unreviewed`. Accepting that marker at check time would make
+    // `check-reexports --write-baseline && git commit` a working way to
+    // launder a fresh gap into the ledger, with diff review as the only
+    // backstop. Reject it here so the laundering path is closed in the
+    // tool rather than in a habit.
+    let unreviewed: Vec<&(String, String)> = baseline
+        .iter()
+        .filter(|(_, reason)| reason.trim() == UNREVIEWED)
+        .map(|(k, _)| k)
+        .collect();
+    if !unreviewed.is_empty() {
+        if !problems.is_empty() {
+            problems.push('\n');
+        }
+        problems.push_str(&format!(
+            "check-reexports: {} baseline {} still marked `{UNREVIEWED}` in {}.\n  \
+             That marker is what `--write-baseline` writes for a gap nobody has looked \
+             at yet. Fix the gap with a root `pub use`, or replace the marker with a \
+             reason that says what the gap is and why it stays:\n",
+            unreviewed.len(),
+            if unreviewed.len() == 1 {
+                "entry is"
+            } else {
+                "entries are"
+            },
+            baseline_path.display()
+        ));
+        for (crate_name, key) in unreviewed {
             problems.push_str(&format!("  {crate_name}\t{key}\n"));
         }
     }
@@ -343,14 +443,35 @@ fn id_key(v: &Value) -> Option<String> {
 
 /// Collect every item id that appears in *type* position under `node`.
 ///
-/// rustdoc encodes a named type as `{"resolved_path": {"id": N, ...}}`;
-/// generics (`{"generic": "T"}`), primitives and `impl Trait` carry no
-/// id and so drop out for free.
+/// Two encodings carry an id, and both have to be walked:
+///
+/// - a named type is `{"resolved_path": {"id": N, ...}}`;
+/// - a trait *named as a type* is `{"trait": {"id": N, ...}}`, which
+///   rustdoc nests under `dyn_trait.traits[]` for `dyn Trait`, under
+///   `impl_trait[].trait_bound` for `impl Trait` in argument or return
+///   position, and under `qualified_path.trait` for an associated-type
+///   projection (`<S as NodeSubstrate>::Error`, which is what a private
+///   `type SubErr<S> = ...` alias expands to in a rendered signature).
+///   `Arc<dyn erly_erldist::TrafficObserver>` is the shape that matters
+///   most: a consumer cannot call the method at all without naming the
+///   trait, so it is surface in exactly the same sense as a struct in a
+///   field.
+///
+/// Only generics (`{"generic": "T"}`), primitives and literals drop out
+/// without an id.
+///
+/// Reading `"trait"` is safe here because the callers hand this
+/// function signature, field, alias and associated-type nodes plus the
+/// *parameter list* of a public type definition -- never a free
+/// function's generics or a `where` clause, where a `"trait"` key would
+/// be a bound the caller never spells. Inside a signature the only ways
+/// a `"trait"` key can appear are the three above, and all three are
+/// the trait standing in type position.
 fn type_refs(node: &Value, out: &mut BTreeSet<String>) {
     match node {
         Value::Object(map) => {
             for (k, v) in map {
-                if k == "resolved_path"
+                if (k == "resolved_path" || k == "trait")
                     && let Some(id) = v.get("id").and_then(id_key)
                 {
                     out.insert(id);
@@ -389,17 +510,45 @@ fn analyse_crate(
     // by the trait, and a consumer reaches them without naming the types,
     // so they are not counted as "surface the consumer must spell".
     let mut trait_impl_methods: HashSet<String> = HashSet::new();
-    // Foreign items this crate makes nameable: the target of any public
-    // `use`, plus anything rustdoc inlined into the index outright.
-    let mut nameable: HashSet<String> = HashSet::new();
     // Parent of each field / variant id, for readable diagnostics.
     let mut owner: HashMap<String, String> = HashMap::new();
 
-    for (id, item) in index {
-        let inner = item.get("inner").unwrap_or(&Value::Null);
-        if item.get("crate_id").and_then(Value::as_u64) != Some(0) {
-            nameable.insert(id.clone());
+    // Items nameable *from the crate root*: whatever the root module
+    // lists, plus the target of every `use` the root module lists. A
+    // `pub use` in a submodule is deliberately not enough -- see the
+    // module docs.
+    let root_id = doc
+        .get("root")
+        .and_then(id_key)
+        .ok_or("rustdoc JSON has no `root` id")?;
+    let root_items = index
+        .get(&root_id)
+        .and_then(|it| it.get("inner"))
+        .and_then(|i| i.get("module"))
+        .and_then(|m| m.get("items"))
+        .and_then(Value::as_array)
+        .ok_or("rustdoc JSON `root` does not name a module item")?;
+    let mut nameable: HashSet<String> = HashSet::new();
+    for entry in root_items {
+        let Some(item_id) = id_key(entry) else {
+            continue;
+        };
+        // A foreign item rustdoc inlined at the root is nameable as
+        // itself; anything else is nameable through its `use`.
+        if let Some(target) = index
+            .get(&item_id)
+            .and_then(|it| it.get("inner"))
+            .and_then(|i| i.get("use"))
+            .and_then(|u| u.get("id"))
+            .and_then(id_key)
+        {
+            nameable.insert(target);
         }
+        nameable.insert(item_id);
+    }
+
+    for item in index.values() {
+        let inner = item.get("inner").unwrap_or(&Value::Null);
         if let Some(u) = inner.get("use") {
             // A glob re-export would need its target module expanded; the
             // workspace has none today, so refusing to guess is honest.
@@ -408,9 +557,6 @@ fn analyse_crate(
                     "glob re-export `{}` is not modelled by this check",
                     u.get("source").and_then(Value::as_str).unwrap_or("?")
                 ));
-            }
-            if let Some(target) = u.get("id").and_then(id_key) {
-                nameable.insert(target);
             }
         }
         if let Some(imp) = inner.get("impl") {
@@ -499,6 +645,12 @@ fn analyse_crate(
     };
 
     let mut gaps: BTreeMap<String, Gap> = BTreeMap::new();
+    // Two distinct types with the same name in the same defining crate
+    // (`erly_etf::a::Foo` and `erly_etf::b::Foo`) collapse onto one
+    // ledger key, and one ledger line cannot carry two verdicts. There
+    // are none today; if one appears, say so rather than silently drop
+    // the second.
+    let mut key_collisions: BTreeSet<(String, String)> = BTreeSet::new();
     let mut record = |ids: BTreeSet<String>, site: String, loc: String| {
         for id in ids {
             if nameable.contains(&id) {
@@ -507,13 +659,24 @@ fn analyse_crate(
             let Some((key, full_path)) = foreign(&id) else {
                 continue;
             };
-            gaps.entry(key.clone()).or_insert_with(|| Gap {
-                crate_name: crate_name.to_string(),
-                key,
-                full_path,
-                site: site.clone(),
-                loc: loc.clone(),
-            });
+            match gaps.get(&key) {
+                Some(seen) if seen.full_path != full_path => {
+                    key_collisions.insert((seen.full_path.clone(), full_path));
+                }
+                Some(_) => {}
+                None => {
+                    gaps.insert(
+                        key.clone(),
+                        Gap {
+                            crate_name: crate_name.to_string(),
+                            key,
+                            full_path,
+                            site: site.clone(),
+                            loc: loc.clone(),
+                        },
+                    );
+                }
+            }
         }
     };
 
@@ -565,6 +728,9 @@ fn analyse_crate(
                 type_refs(t, &mut refs);
             }
             format!("associated type {name}")
+        } else if let Some((keyword, params)) = type_generic_params(inner) {
+            type_refs(params, &mut refs);
+            format!("{keyword} {name} generic parameters")
         } else {
             continue;
         };
@@ -572,7 +738,41 @@ fn analyse_crate(
         record(refs, site, loc);
     }
 
+    if let Some((a, b)) = key_collisions.iter().next() {
+        return Err(format!(
+            "two types collapse onto one ledger key: `{a}` and `{b}`.\n  \
+             The ledger keys a gap by `<crate>::<Type>`, which cannot tell these \
+             apart, so one of them would be silently dropped.\n  \
+             Widen the key to include enough of the definition path to \
+             disambiguate before carrying either in the baseline."
+        ));
+    }
+
     Ok(gaps.into_values().collect())
+}
+
+/// The generic *parameter list* of a public type definition, with the
+/// keyword to print alongside it.
+///
+/// A caller who wants to name `FleetSession<'_, A>` -- store it in a
+/// struct, return it, write a helper over it -- has to satisfy `A:
+/// Adapter`, and so has to be able to spell `Adapter`. That makes a
+/// type's own parameters surface in the same sense as its fields.
+///
+/// `where` predicates are deliberately excluded, as are free-function
+/// generics: a function's caller passes a concrete argument and never
+/// writes the bound down.
+fn type_generic_params(inner: &Value) -> Option<(&'static str, &Value)> {
+    for keyword in ["struct", "enum", "union", "trait"] {
+        if let Some(params) = inner
+            .get(keyword)
+            .and_then(|body| body.get("generics"))
+            .and_then(|g| g.get("params"))
+        {
+            return Some((keyword, params));
+        }
+    }
+    None
 }
 
 /// Field ids of a struct-or-variant `kind` node, in either the tuple or
@@ -618,7 +818,9 @@ fn span_of(item: &Value) -> String {
 /// erly-anchor    erly_symbols::NodeName    todo: pre-dates the gate
 /// ```
 ///
-/// `#` starts a comment; blank lines are ignored.
+/// A line whose first non-blank character is `#` is a comment; blank
+/// lines are ignored. `#` is *not* stripped mid-line -- reasons are free
+/// text and a reason may legitimately contain one.
 fn load_baseline(path: &Path) -> Result<BTreeMap<(String, String), String>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -627,8 +829,8 @@ fn load_baseline(path: &Path) -> Result<BTreeMap<(String, String), String>, Stri
     };
     let mut out = BTreeMap::new();
     for (n, line) in text.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let mut parts = line.split_whitespace();
@@ -658,16 +860,34 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Where a crate's `pub use erly_etf::TermDescription;` sits.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reexport {
+        /// No re-export at all.
+        None,
+        /// At the crate root -- what clears the gap.
+        Root,
+        /// In a submodule (`error.rs`), which does not: the consumer
+        /// would have to write `erly_demo::error::TermDescription`.
+        Submodule,
+    }
+
     /// A crate that mentions a foreign type in an enum-variant field and
     /// does not re-export it is a gap; the same crate with the `pub use`
-    /// is clean. The two cases differ only by the `use` item, which is
-    /// exactly the distinction the gate exists to draw.
-    fn fixture(with_reexport: bool) -> Value {
+    /// at its root is clean. The cases differ only by the `use` item and
+    /// where it sits, which is exactly the distinction the gate draws.
+    fn fixture(reexport: Reexport) -> Value {
+        let root_items = if reexport == Reexport::Root {
+            json!([1, 4])
+        } else {
+            json!([1])
+        };
         let mut index = json!({
             "0": {
                 "id": 0, "crate_id": 0, "name": "erly_demo",
                 "span": {"filename": "src/lib.rs", "begin": [1, 0]},
-                "inner": {"module": {"is_crate": true, "items": [1], "is_stripped": false}}
+                "inner": {"module": {"is_crate": true, "items": root_items,
+                                     "is_stripped": false}}
             },
             "1": {
                 "id": 1, "crate_id": 0, "name": "DemoError",
@@ -685,7 +905,7 @@ mod tests {
                 "inner": {"struct_field": {"resolved_path": {"id": 9, "path": "TermDescription", "args": null}}}
             }
         });
-        if with_reexport {
+        if reexport != Reexport::None {
             index.as_object_mut().unwrap().insert(
                 "4".into(),
                 json!({
@@ -718,7 +938,7 @@ mod tests {
 
     #[test]
     fn flags_a_variant_field_naming_an_unexported_foreign_type() {
-        let gaps = analyse_crate("erly-demo", &fixture(false), &libs()).unwrap();
+        let gaps = analyse_crate("erly-demo", &fixture(Reexport::None), &libs()).unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].key, "erly_etf::TermDescription");
         assert_eq!(gaps[0].full_path, "erly_etf::term_shape::TermDescription");
@@ -728,8 +948,154 @@ mod tests {
 
     #[test]
     fn a_root_pub_use_clears_the_gap() {
-        let gaps = analyse_crate("erly-demo", &fixture(true), &libs()).unwrap();
+        let gaps = analyse_crate("erly-demo", &fixture(Reexport::Root), &libs()).unwrap();
         assert!(gaps.is_empty(), "expected no gaps, got {gaps:?}");
+    }
+
+    /// The rule is root-only, and it has to be root-only: the failure
+    /// message tells the author to add the `pub use` at the crate root,
+    /// and `AGENTS.md` has said the same in three separate pitfall
+    /// entries. A gate that accepted a submodule re-export would be
+    /// instructing a fix stricter than it enforces -- and the path a
+    /// consumer actually writes is the root one.
+    #[test]
+    fn a_submodule_pub_use_does_not_clear_the_gap() {
+        let gaps = analyse_crate("erly-demo", &fixture(Reexport::Submodule), &libs()).unwrap();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].key, "erly_etf::TermDescription");
+    }
+
+    /// `Arc<dyn erly_erldist::TrafficObserver>` in argument position:
+    /// rustdoc puts the id under `dyn_trait.traits[].trait`, not under
+    /// `resolved_path`, and a consumer cannot call the method at all
+    /// without naming the trait.
+    #[test]
+    fn a_dyn_trait_argument_is_counted() {
+        let doc = json!({
+            "root": 0,
+            "index": {
+                "0": {"id": 0, "crate_id": 0, "name": "erly_demo", "span": null,
+                      "inner": {"module": {"is_crate": true, "items": [1], "is_stripped": false}}},
+                "1": {"id": 1, "crate_id": 0, "name": null, "span": null,
+                      "inner": {"impl": {"trait": null,
+                                         "for": {"resolved_path": {"id": 1}},
+                                         "items": [2]}}},
+                "2": {"id": 2, "crate_id": 0, "name": "set_traffic_observer",
+                      "span": {"filename": "src/connection.rs", "begin": [103, 4]},
+                      "inner": {"function": {"sig": {
+                          "inputs": [["observer", {"resolved_path": {"path": "Arc", "id": 80,
+                              "args": {"angle_bracketed": {"args": [{"type": {"dyn_trait": {
+                                  "traits": [{"trait": {"path": "TrafficObserver", "id": 9},
+                                              "generic_params": []}],
+                                  "lifetime": null}}}], "constraints": []}}}}]],
+                          "output": null}}}}
+            },
+            "paths": {"9": {"crate_id": 3, "path": ["erly_erldist", "observer", "TrafficObserver"],
+                            "kind": "trait"}},
+            "external_crates": {"3": {"name": "erly_erldist"}}
+        });
+        let mut libs = libs();
+        libs.insert("erly_erldist".into(), "erly-erldist".into());
+        let gaps = analyse_crate("erly-demo", &doc, &libs).unwrap();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].key, "erly_erldist::TrafficObserver");
+        assert_eq!(gaps[0].site, "fn set_traffic_observer");
+    }
+
+    /// A public *type's* own parameters are surface: nobody can write
+    /// `FleetSession<'_, A>` down without satisfying `A: Adapter`, and
+    /// `erly-cluster-fanout`'s own doctest spells the bound in full
+    /// because the crate gives it no local name. A free function's
+    /// bounds stay out -- its caller passes a concrete argument.
+    #[test]
+    fn a_public_types_own_generic_bound_is_counted() {
+        let generics = json!({
+            "params": [{"name": "A", "kind": {"type": {
+                "bounds": [{"trait_bound": {"trait": {"path": "Adapter", "id": 9},
+                                            "generic_params": [], "modifier": "none"}}],
+                "default": null, "is_synthetic": false}}}],
+            "where_predicates": []
+        });
+        let doc = |on_struct: bool| {
+            let (struct_generics, fn_generics) = if on_struct {
+                (
+                    generics.clone(),
+                    json!({"params": [], "where_predicates": []}),
+                )
+            } else {
+                (
+                    json!({"params": [], "where_predicates": []}),
+                    generics.clone(),
+                )
+            };
+            json!({
+                "root": 0,
+                "index": {
+                    "0": {"id": 0, "crate_id": 0, "name": "erly_demo", "span": null,
+                          "inner": {"module": {"is_crate": true, "items": [1, 2],
+                                               "is_stripped": false}}},
+                    "1": {"id": 1, "crate_id": 0, "name": "FleetSession",
+                          "span": {"filename": "src/session.rs", "begin": [49, 0]},
+                          "inner": {"struct": {"kind": {"plain": {"fields": [],
+                                    "has_stripped_fields": true}},
+                                    "generics": struct_generics, "impls": []}}},
+                    "2": {"id": 2, "crate_id": 0, "name": "survey", "span": null,
+                          "inner": {"function": {
+                              "sig": {"inputs": [], "output": null},
+                              "generics": fn_generics}}}
+                },
+                "paths": {"9": {"crate_id": 3,
+                                "path": ["erly_erldist", "connection", "Adapter"],
+                                "kind": "trait"}},
+                "external_crates": {"3": {"name": "erly_erldist"}}
+            })
+        };
+        let mut libs = libs();
+        libs.insert("erly_erldist".into(), "erly-erldist".into());
+
+        let gaps = analyse_crate("erly-demo", &doc(true), &libs).unwrap();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].key, "erly_erldist::Adapter");
+        assert_eq!(gaps[0].site, "struct FleetSession generic parameters");
+
+        let gaps = analyse_crate("erly-demo", &doc(false), &libs).unwrap();
+        assert!(
+            gaps.is_empty(),
+            "free-function bounds are not surface: {gaps:?}"
+        );
+    }
+
+    /// One ledger line cannot carry two verdicts, so two same-named
+    /// types from one defining crate have to fail rather than have the
+    /// second silently dropped.
+    #[test]
+    fn two_types_colliding_on_one_ledger_key_are_rejected() {
+        let field = |id: u64, name: &str, line: u64, ty: u64| {
+            json!({"id": id, "crate_id": 0, "name": name,
+                   "span": {"filename": "src/lib.rs", "begin": [line, 4]},
+                   "inner": {"struct_field": {"resolved_path": {"id": ty}}}})
+        };
+        let doc = json!({
+            "root": 0,
+            "index": {
+                "0": {"id": 0, "crate_id": 0, "name": "erly_demo", "span": null,
+                      "inner": {"module": {"is_crate": true, "items": [1],
+                                           "is_stripped": false}}},
+                "1": {"id": 1, "crate_id": 0, "name": "Holder", "span": null,
+                      "inner": {"struct": {"kind": {"plain": {"fields": [2, 3],
+                                "has_stripped_fields": false}}, "impls": []}}},
+                "2": field(2, "one", 10, 8),
+                "3": field(3, "two", 11, 9)
+            },
+            "paths": {
+                "8": {"crate_id": 3, "path": ["erly_etf", "a", "Foo"], "kind": "struct"},
+                "9": {"crate_id": 3, "path": ["erly_etf", "b", "Foo"], "kind": "struct"}
+            },
+            "external_crates": {"3": {"name": "erly_etf"}}
+        });
+        let err = analyse_crate("erly-demo", &doc, &libs()).unwrap_err();
+        assert!(err.contains("erly_etf::a::Foo"), "{err}");
+        assert!(err.contains("erly_etf::b::Foo"), "{err}");
     }
 
     /// The false-positive class the regex prototype could not see: an
@@ -854,6 +1220,25 @@ mod tests {
         assert!(err.contains("has no reason"), "{err}");
     }
 
+    /// Reasons are free text, and `#` is punctuation in free text.
+    /// Stripping from the first `#` anywhere on the line silently
+    /// truncated any reason that used one.
+    #[test]
+    fn a_hash_inside_a_reason_is_not_treated_as_a_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baseline.txt");
+        std::fs::write(
+            &path,
+            "# real comment\nerly-demo\terly_etf::Term\tsee erly-etf issue #12 for the shape\n",
+        )
+        .unwrap();
+        let baseline = load_baseline(&path).unwrap();
+        assert_eq!(
+            baseline[&("erly-demo".to_string(), "erly_etf::Term".to_string())],
+            "see erly-etf issue #12 for the shape"
+        );
+    }
+
     #[test]
     fn baseline_round_trips_crate_key_and_reason() {
         let dir = tempfile::tempdir().unwrap();
@@ -917,5 +1302,25 @@ mod tests {
             Path::new("baseline.txt"),
         )
         .unwrap();
+    }
+
+    /// The laundering path: `--write-baseline` marks a fresh gap
+    /// `todo:unreviewed`, and without this the very next `check` would
+    /// pass, leaving diff review as the only thing standing between a
+    /// regenerated ledger and a silent exemption.
+    #[test]
+    fn an_unreviewed_baseline_entry_fails_the_gate() {
+        let baseline = BTreeMap::from([(
+            ("erly-demo".to_string(), "erly_etf::Term".to_string()),
+            UNREVIEWED.to_string(),
+        )]);
+        let err = report(
+            &[gap("erly-demo", "erly_etf::Term")],
+            &baseline,
+            Path::new("baseline.txt"),
+        )
+        .unwrap_err();
+        assert!(err.contains(UNREVIEWED), "{err}");
+        assert!(err.contains("erly_etf::Term"), "{err}");
     }
 }

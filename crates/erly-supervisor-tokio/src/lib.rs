@@ -96,7 +96,7 @@ pub use error::SupervisorClientError;
 pub use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildMutationReason, ChildSpec, ChildSpecType,
     ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart, RestartChildOk,
-    Shutdown, StartChildResult, SupervisorTimeout,
+    Shutdown, StartChildResult, SupervisorTimeout, TermDescription,
 };
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /

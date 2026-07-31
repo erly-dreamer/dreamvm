@@ -55,12 +55,33 @@ toolchain:
     rustup toolchain install nightly --profile minimal
 
 Set `ERLY_RUSTDOC_TOOLCHAIN=nightly-YYYY-MM-DD` to point it at a
-nightly you already have. Accepted gaps are listed with a reason in
-`crates/xtask/reexport-baseline.txt`; the gate fails both on gaps
-missing from that file and on lines in it that no longer describe a
-real gap, so the ledger only shrinks. Fix a gap by adding the
-`pub use` at the crate root, syncing the scope doc's API block in the
-same commit, and deleting the line.
+nightly you already have.
+
+"From its own root" is literal: a `pub use` in `error.rs` does not
+clear a gap, because the path a consumer writes is
+`erly_supervisor_tokio::TermDescription`, not
+`erly_supervisor_tokio::error::TermDescription`. The check counts
+struct and variant fields, function and inherent-method signatures,
+aliases, consts, associated types, and the bounds on a public *type's*
+own generic parameters (`pub struct FleetSession<'a, A: Adapter>` --
+you cannot write that type down without naming `Adapter`). It does not
+count trait-impl method signatures, free-function bounds, or `where`
+clauses.
+
+Gaps the gate currently tolerates are listed with a reason in
+`crates/xtask/reexport-baseline.txt`; it fails both on gaps missing
+from that file and on lines in it that no longer describe a real gap,
+so the ledger only shrinks. Fix a gap by adding the `pub use` at the
+crate root, syncing the scope doc's API block in the same commit, and
+deleting the line.
+
+`--write-baseline` regenerates the ledger, keeping the reasons already
+on file and marking anything new `todo:unreviewed`. The gate rejects
+that marker, so a regeneration cannot be committed until each new line
+has a verdict. Write those verdicts against the merge base, not your
+worktree: a gap your own branch just introduced looks identical to one
+that was always there, and `todo:pre-dates-the-gate` is a claim about
+`origin/main`.
 
 ## Commit messages
 
