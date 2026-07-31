@@ -97,7 +97,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc};
+pub use erly_rpc::{LocalCaller, Rpc};
 
 // Serialise fixture start across threads within the same test binary.
 //
@@ -182,7 +182,8 @@ fn external_shared_epmd() -> Option<u16> {
 
 use erly_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
 use erly_epmd_blocking::PortResponse;
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+pub use erly_erldist::DFlags;
+use erly_erldist::{HandshakeIdentity, HandshakeRole};
 use erly_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection};
 use erly_symbols::{Atom, NodeName};
 
@@ -199,6 +200,17 @@ pub mod cluster;
 pub mod otp_tls;
 
 pub use cluster::{MAX_CLUSTER_SIZE, OtpClusterFixture, OtpClusterSpec};
+
+// The `mock` module's public surface hands out these types -- `MockAdapter`'s
+// constructors and its `Adapter` impl take and return them -- so a test crate
+// using the shared mock must be able to name them without depending on
+// `erly-erldist`, `erly-rpc` or `erly-symbols` directly. `AGENTS.md` makes
+// `MockAdapter` the canonical mock every phase-9.5 wrapper builds on, which is
+// exactly the audience that should not need those dependencies.
+#[cfg(feature = "mock")]
+pub use erly_erldist::{DistEvent, DistMessage, NodeDownReason, PeerInfo};
+#[cfg(feature = "mock")]
+pub use erly_symbols::{Pid, Ref};
 
 /// Environment variable used by release-matrix tests to select the
 /// Erlang toolchain for `epmd`, `erl`, and `erlc` subprocesses.

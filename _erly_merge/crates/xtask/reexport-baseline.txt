@@ -523,20 +523,11 @@ erly-node-tokio	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-node-tokio	erly_sys_tokio::SysTokioClient	todo:pre-dates-the-gate
 erly-node-tokio	erly_system_info_tokio::SystemInfoTokioClient	todo:pre-dates-the-gate
 erly-node-tokio	erly_trace_tokio::TraceTokioClient	todo:pre-dates-the-gate
-erly-otp-harness	erly_erldist::DFlags	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
-erly-otp-harness	erly_erldist::DistEvent	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
-erly-otp-harness	erly_erldist::DistMessage	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
 erly-otp-harness	erly_erldist::HandshakeIdentity	todo:pre-dates-the-gate
-erly-otp-harness	erly_erldist::NodeDownReason	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
-erly-otp-harness	erly_erldist::PeerInfo	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
 erly-otp-harness	erly_erldist_blocking::ConnectOptions	todo:pre-dates-the-gate
 erly-otp-harness	erly_etf::Term	todo:pre-dates-the-gate
-erly-otp-harness	erly_rpc::LocalCaller	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
-erly-otp-harness	erly_rpc::Rpc	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
 erly-otp-harness	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-otp-harness	erly_symbols::Pid	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
-erly-otp-harness	erly_symbols::Ref	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
 erly-persistent-term	erly_etf::Term	todo:pre-dates-the-gate
 erly-persistent-term-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-persistent-term-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
