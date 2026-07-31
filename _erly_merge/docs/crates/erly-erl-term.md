@@ -147,6 +147,19 @@ Both `"hello"` (double-quoted charlist) and `[$h, $e, $l, $l, $o]`
 `Term::SmallInteger` values with a `Nil` tail, matching how OTP's
 `erl_parse:parse_term/1` represents each form.
 
+**No trailing commas.** OTP's grammar has no trailing-comma
+production for any bracketed form. In `erl_parse.yrl`: tuples are
+`'{' '}' | '{' exprs '}'` over `exprs -> expr | expr ',' exprs`;
+lists are `'[' ']' | '[' expr tail` over `tail -> ']' | '|' expr
+']' | ',' expr tail`; binaries are `bin_elements -> bin_element |
+bin_element ',' bin_elements`; maps are `map_fields -> map_field
+| map_field ',' map_fields`. Every recursive arm puts a mandatory
+element after the comma. So `{a,}`, `<<1,>>`, `[1,]` and `#{a=>1,}` are
+all syntax errors here, exactly as `erl_parse:parse_term/1`
+answers them. The empty forms `{}`, `<<>>`, `[]` and `#{}` are
+accepted -- those are separate productions, not a comma-list of
+length zero.
+
 ### `ParseError`
 
 ```text
@@ -496,21 +509,32 @@ boundary.
   segment shape); tuples (zero through several elements);
   lists (proper, improper, nested); maps. Per-error-variant
   tests: each `ParseErrorKind` reachable via a constructed
-  malformed input.
+  malformed input. Trailing commas get their own group:
+  `{a,}`, `{a,b,}`, a nested `{a,{b,}}`, `<<1,>>`, `[1,]` and
+  `#{a=>1,}` must all fail, and the empty / no-comma forms must
+  still parse. The `print_term` -> `parse_term` property test
+  cannot reach these -- a printer-driven round trip only ever
+  generates syntax the printer emits, and the printer emits no
+  trailing comma -- so the over-acceptance is a class that needs
+  hand-written negative tests.
 - **Real-fixture round-trip.** `tests/realfixture.rs`
   (2 tests). Decode every committed `.appup` / `.relup` /
   `.rel` fixture from the three caller crates; assert the
   resulting `Term` matches the ETF blob the existing probe
   escripts produce.
 - **Differential oracle.** `cargo xtask gen-erl-term-oracle`
-  runs an Erlang escript that calls `file:consult/1` on a
-  curated input set, encodes the resulting terms via
+  runs an Erlang escript that calls `erl_parse:parse_term/1`
+  on a curated input set, encodes the resulting terms via
   `term_to_binary/1`, and emits a TOML fixture mapping
   source-text inputs to expected ETF outputs. Our parser
   reads the source, runs `erly_etf::encode_term` on the
   result, and asserts byte-equality. Map-keyed entries get a
   structural-equality variant since map iteration order is
-  not preserved by ETF encoders.
+  not preserved by ETF encoders. The oracle carries accepted
+  inputs only: the generator treats a probe-side parse error
+  as a hard failure, so shapes OTP *rejects* are pinned by
+  unit test against a manually-run `erl_parse:parse_term/1`
+  instead.
 - **Property tests.** `proptest` generator over `Term` values
   excluding `Term::Map`; assert `parse_term(print_term(t))`
   produces a structurally-equal `Term`. Map round-trip via

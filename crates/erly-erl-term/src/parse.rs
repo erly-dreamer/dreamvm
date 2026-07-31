@@ -615,32 +615,38 @@ impl<'a> Parser<'a> {
     // Tuples: {elem, ...}
     // -----------------------------------------------------------------------
 
-    /// The `{` production, run up to its first recursion point.
+    /// The `{` production, run up to its first recursion point. `{}` closes
+    /// here; anything else asks the driver for the first element.
+    ///
+    /// `}` closes a tuple *only* here, before any element has been read.
+    /// Once [`Self::tuple_accept`] has consumed a `,` the next element is
+    /// mandatory, so `{a,}` is a syntax error -- matching
+    /// `erl_parse:parse_term/1`, which answers `{error,{1,erl_parse,
+    /// ["syntax error before: ","'}'"]}}` (verified on OTP 29), and
+    /// matching [`Self::parse_list`] / [`Self::parse_map`], whose
+    /// post-comma paths already descend unconditionally. OTP's grammar has
+    /// no trailing-comma production anywhere: `tuple -> '{' '}'` and
+    /// `tuple -> '{' exprs '}'`, with `exprs -> expr ',' exprs`
+    /// (erl_parse.yrl).
     fn parse_tuple(&mut self) -> Result<ParseStep, ParseError> {
         self.advance(); // consume '{'
-        let mut elements = Vec::new();
-        match self.tuple_advance(&mut elements)? {
-            Some(done) => Ok(ParseStep::Complete(done)),
-            None => Ok(ParseStep::Descend(Frame::Tuple(elements))),
-        }
-    }
-
-    /// The tuple loop's head: close on `}`, otherwise ask for an element.
-    fn tuple_advance(&mut self, elements: &mut Vec<Term>) -> Result<Option<Term>, ParseError> {
         match self.peek() {
-            None => Err(ParseError {
-                line: self.last_line(),
-                col: self.last_col(),
-                kind: ParseErrorKind::UnexpectedEndOfInput {
-                    expected: "'}' or element",
-                },
-            }),
             Some(t) if matches!(t.kind, TokenKind::RBrace) => {
                 self.advance();
-                Ok(Some(Term::Tuple(std::mem::take(elements))))
+                return Ok(ParseStep::Complete(Term::Tuple(Vec::new())));
             }
-            Some(_) => Ok(None),
+            None => {
+                return Err(ParseError {
+                    line: self.last_line(),
+                    col: self.last_col(),
+                    kind: ParseErrorKind::UnexpectedEndOfInput {
+                        expected: "'}' or element",
+                    },
+                });
+            }
+            _ => {}
         }
+        Ok(ParseStep::Descend(Frame::Tuple(Vec::new())))
     }
 
     /// The tuple loop's tail: take the element the driver parsed, read the
@@ -654,36 +660,31 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(t) if matches!(t.kind, TokenKind::Comma) => {
                 self.advance();
+                Ok(FrameStep::Descend)
             }
             Some(t) if matches!(t.kind, TokenKind::RBrace) => {
                 self.advance();
-                return Ok(FrameStep::Complete(Term::Tuple(std::mem::take(elements))));
+                Ok(FrameStep::Complete(Term::Tuple(std::mem::take(elements))))
             }
             Some(t) => {
                 let (l, c) = (t.line, t.col);
                 let found = format!("{:?}", t.kind);
-                return Err(ParseError {
+                Err(ParseError {
                     line: l,
                     col: c,
                     kind: ParseErrorKind::UnexpectedToken {
                         expected: "',' or '}'",
                         found,
                     },
-                });
+                })
             }
-            None => {
-                return Err(ParseError {
-                    line: self.last_line(),
-                    col: self.last_col(),
-                    kind: ParseErrorKind::UnexpectedEndOfInput {
-                        expected: "',' or '}'",
-                    },
-                });
-            }
-        }
-        match self.tuple_advance(elements)? {
-            Some(done) => Ok(FrameStep::Complete(done)),
-            None => Ok(FrameStep::Descend),
+            None => Err(ParseError {
+                line: self.last_line(),
+                col: self.last_col(),
+                kind: ParseErrorKind::UnexpectedEndOfInput {
+                    expected: "',' or '}'",
+                },
+            }),
         }
     }
 
@@ -879,8 +880,22 @@ impl<'a> Parser<'a> {
                 }
             }
             Some(TokenKind::GtGt) => {
-                // Empty trailing segment (e.g. `<<1,>>`): nothing to emit.
-                return Ok(());
+                // `<<1,>>`. The empty binary is consumed before the segment
+                // loop starts, so a `>>` in segment position always follows a
+                // `,` and always means a trailing comma. OTP's grammar has no
+                // trailing-comma production (`bin_elements -> bin_element` /
+                // `bin_element ',' bin_elements`, erl_parse.yrl), and
+                // `erl_parse:parse_term/1` answers `{error,{1,erl_parse,
+                // ["syntax error before: ","'>>'"]}}` (verified on OTP 29).
+                let t = self.peek().unwrap();
+                let (l, c) = (t.line, t.col);
+                return Err(ParseError {
+                    line: l,
+                    col: c,
+                    kind: ParseErrorKind::BadBinarySegment {
+                        detail: "trailing ',' before '>>'".to_string(),
+                    },
+                });
             }
             Some(other) => {
                 let t = self.peek().unwrap();

@@ -333,3 +333,96 @@ fn comment_after_value() {
         erly_erl_term::Term::Atom(Atom::from_utf8(b"foo").unwrap())
     );
 }
+
+// ---------------------------------------------------------------------------
+// Trailing commas
+//
+// OTP's grammar has no trailing-comma production for any of the four
+// bracketed forms: `tuple -> '{' '}' | '{' exprs '}'` with
+// `exprs -> expr | expr ',' exprs`, and the same shape for
+// `bin_elements`, `list` and `map_expr` (erl_parse.yrl). Every case
+// below was checked against `erl_parse:parse_term/1` on OTP 29; the
+// accepting ones parse, the rejecting ones answer
+// `{error,{1,erl_parse,["syntax error before: ",...]}}`.
+//
+// A decoder that accepts input OTP rejects is the inverse of this
+// project's fail-loud posture, so each shape gets a test rather than a
+// shared loop -- a regression should name the form that broke.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_tuple_trailing_comma() {
+    let err = parse_term(b"{a,}.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+}
+
+#[test]
+fn error_tuple_trailing_comma_multi_element() {
+    let err = parse_term(b"{a,b,}.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+}
+
+#[test]
+fn error_tuple_trailing_comma_nested() {
+    // The inner tuple is parsed by the same frame, so the fault must
+    // surface from an arbitrary depth, not only at the top level.
+    let err = parse_term(b"{a,{b,}}.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+}
+
+#[test]
+fn error_binary_trailing_comma() {
+    let err = parse_term(b"<<1,>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment, got {err:?}"
+    );
+}
+
+#[test]
+fn error_list_trailing_comma() {
+    let err = parse_term(b"[1,].").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+}
+
+#[test]
+fn error_map_trailing_comma() {
+    let err = parse_term(b"#{a=>1,}.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+}
+
+#[test]
+fn empty_and_single_element_forms_still_parse() {
+    // The guard against the trailing comma must not cost the empty form
+    // (`{}` / `<<>>`, which OTP accepts) or the no-comma form.
+    for source in [
+        &b"{}."[..],
+        &b"{a}."[..],
+        &b"{a,b}."[..],
+        &b"<<>>."[..],
+        &b"<<1>>."[..],
+        &b"<<1,2>>."[..],
+        &b"[]."[..],
+        &b"[1]."[..],
+        &b"#{}."[..],
+        &b"#{a=>1}."[..],
+    ] {
+        parse_term(source)
+            .unwrap_or_else(|e| panic!("{} should parse: {e:?}", String::from_utf8_lossy(source)));
+    }
+}
