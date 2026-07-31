@@ -111,6 +111,14 @@ pub use types::{
     TypeHistogram,
 };
 
+// Re-export the term and identity types carried by public fields,
+// variants, and parameters (`AllocationOrigin::{Named, Mfa, Pid, Port}`,
+// `TypeHistogram::block_type`, `InstrumentError::Etf`,
+// `parse_*_term`) so callers need no direct `erly-etf` /
+// `erly-symbols` dependency.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_symbols::{Atom, Pid, Port};
+
 /// Parse ETF-encoded bytes (with the leading 131 version prefix) of an
 /// `instrument:allocations/0,1` result term.
 ///

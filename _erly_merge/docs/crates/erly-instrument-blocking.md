@@ -397,6 +397,9 @@ pub enum InstrumentClientError {
   test-only mock recorded in `tests/`.
 - `AllocationsOptions`, `CarriersOptions`, `AllocationFlags`,
   `InstrumentClientError` defined.
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`);
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`); `Atom`,
+  `Pid`, `Port` (from `erly-symbols`).
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map` with
   explicit edges to `erly-rpc` (4),
   `erly-erldist-blocking` (5, same-layer per ADR 0009),

@@ -359,6 +359,8 @@ retrying.
   `AllocationOrigin`, `Carriers`, `CarrierEntry`,
   `CarrierAllocation`, `InstrumentError` implemented as
   documented.
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`); `Atom`,
+  `Pid`, `Port` (from `erly-symbols`).
 - Real-fixture corpus committed under
   `crates/erly-instrument/tests/fixtures/`:
   - **allocations-default/**: ETF bytes of

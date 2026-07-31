@@ -118,6 +118,16 @@ pub use erly_instrument::{
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 
+// Re-export the term, identity, and rpc-marker types carried by public
+// fields and error variants (`UnexpectedReply { term }`,
+// `InstrumentError::Etf`, `AllocationOrigin::{Named, Pid, Port}`,
+// `AllocationsOptions::allocator_types`, `SpawnNotNegotiated`,
+// `ZeroCreation`) so callers need no direct `erly-etf` / `erly-symbols` /
+// `erly-rpc` dependency.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+pub use erly_symbols::{Atom, Pid, Port};
+
 /// Internal option-encoding helpers, exposed for tests only.
 ///
 /// Production callers should not depend on this module: shape and

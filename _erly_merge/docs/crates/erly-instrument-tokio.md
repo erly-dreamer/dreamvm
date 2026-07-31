@@ -290,6 +290,11 @@ oracle file at this tier.
   crates.
 - Re-exports of `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
   `HandshakeRole`, `PeerInfo`, `ConnectOptions`.
+- Re-exports of `DecodeError`, `Term` (from `erly-etf`);
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`); `Atom`,
+  `Pid`, `Port` (from `erly-symbols`), so callers pattern-matching
+  the error variants and origin shapes need no direct dependency on
+  those crates.
 - Layer 5 entry confirmed in `crates/xtask/src/main.rs::layer_map`
   with same-layer DAG edge to `erly-erldist-tokio` (ADR 0009).
 - 13 unit tests in `src/error.rs` covering per-variant
