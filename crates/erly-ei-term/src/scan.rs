@@ -638,19 +638,19 @@ fn scan_long(scanned: &[u8]) -> i64 {
 /// here when it saw a `.`, so a valid mantissa prefix always exists.
 /// The prefix may include a trailing exponent (`1.0e5` -> 100000.0).
 ///
-/// We find the longest prefix `f64::from_str` accepts. `from_str`
-/// matches C `strtod` for the finite decimal forms `ei` produces
-/// (sign, digits, `.`, `e`/`E`, exponent sign, exponent digits); it
-/// rejects the hex-float and `inf`/`nan` words that the `.`-gated
-/// `pdigit` path can never deliver.
+/// [`strtod_prefix_len`] measures the prefix `strtod` would consume, and
+/// `f64::from_str` converts it. `from_str` accepts exactly that grammar
+/// for the finite decimal forms `ei` produces (sign, digits, `.`,
+/// `e`/`E`, exponent sign, exponent digits); it also accepts the
+/// hex-float and `inf`/`nan` words, which the prefix scanner never
+/// yields and the `.`-gated `pdigit` path could not deliver anyway.
 ///
 /// # Overflow
 ///
 /// Rust's `f64::from_str` returns `Ok(inf)` on overflow, not `Err`, so
-/// the loop below accepts the full run of `1.0e999` as infinity rather
-/// than shortening the prefix. That matches C `strtod`, which returns
-/// `HUGE_VAL` and sets `ERANGE` while still reporting a successful
-/// conversion to `sscanf`.
+/// `1.0e999` converts to infinity rather than failing. That matches C
+/// `strtod`, which returns `HUGE_VAL` and sets `ERANGE` while still
+/// reporting a successful conversion to `sscanf`.
 ///
 /// `ei` then rejects the value: `pdigit` hands the double to
 /// `ei_x_encode_double`, and `ei_encode_double` returns `-1` for any
@@ -662,38 +662,66 @@ fn scan_long(scanned: &[u8]) -> i64 {
 /// until it parses finite, would fabricate a truncated mantissa from
 /// input the upstream refuses outright.
 fn strtod_value(tail: &[u8], offset: usize) -> Result<EtfFloat, ParseError> {
-    // First take the maximal prefix of bytes that can appear in a
-    // C decimal float (`strtod`): sign, digits, dot, `e`/`E`. This is
-    // pure-ASCII, so the slicing below is always on char boundaries
-    // even when the original input carries multibyte UTF-8 after the
-    // number (e.g. `1.0é`). `strtod` itself stops at the first byte
-    // outside this set.
-    let float_len = tail
-        .iter()
-        .take_while(|&&b| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
-        .count();
-    let s = core::str::from_utf8(&tail[..float_len]).unwrap_or("");
-
-    // Longest accepted prefix of that ASCII run. `strtod` stops at the
-    // first byte that breaks the grammar (e.g. a trailing `e` with no
-    // exponent digits, or a second `.`); the longest `from_str`-
-    // accepted prefix reproduces that. The run is short, so the linear
-    // walk is fine.
-    let mut end = s.len();
-    let value = loop {
-        if let Ok(v) = s[..end].parse::<f64>() {
-            break v;
-        }
-        if end == 0 {
-            // Unreachable today: `pdigit` is entered only on `[+-]?<digit>`,
-            // and every byte of that opener is in the `float_len` set, so
-            // `s[..1]` (or `s[..2]` with a sign) parses. Erroring rather
-            // than substituting `0.0` keeps it that way -- if a future
-            // change to `pdigit`'s entry condition ever reaches here, the
-            // parser fails loud instead of fabricating a zero.
-            return Err(ParseError::new(offset, ParseErrorKind::BadFloat));
-        }
-        end -= 1;
-    };
+    // The prefix is pure ASCII, so slicing `tail` at its length always
+    // lands on a char boundary even when the input carries multibyte
+    // UTF-8 after the number (e.g. `1.0é`).
+    let len = strtod_prefix_len(tail);
+    let value = core::str::from_utf8(&tail[..len])
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .ok_or_else(|| ParseError::new(offset, ParseErrorKind::BadFloat))?;
     EtfFloat::try_from(value).map_err(|_| ParseError::new(offset, ParseErrorKind::BadFloat))
+}
+
+/// Length of the prefix of `s` that C `strtod` consumes for a decimal
+/// float, in bytes:
+///
+/// ```text
+/// [+-]? ( digit* ('.' digit*)? )  ( [eE] [+-]? digit+ )?
+/// ```
+///
+/// with at least one digit required in the mantissa. An exponent marker
+/// not followed by digits is not part of the number (`strtod` backs up to
+/// the mantissa for `1.0e`, and so does this), and a second `.` ends it.
+/// `0` means no float prefix at all.
+///
+/// This is a single forward pass. The obvious alternative -- shorten the
+/// candidate by one byte and re-run `f64::from_str` until it succeeds --
+/// is quadratic on adversarial input: `1.` + 30k digits + `e` + 30k `+`
+/// makes every one of the 30k attempts rescan the whole mantissa before
+/// failing on the exponent. That shape took 118 ms for a 60 KB input.
+fn strtod_prefix_len(s: &[u8]) -> usize {
+    let digits_from = |i: &mut usize| {
+        let start = *i;
+        while matches!(s.get(*i), Some(b'0'..=b'9')) {
+            *i += 1;
+        }
+        *i - start
+    };
+
+    let mut i = 0;
+    if matches!(s.first(), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut mantissa_digits = digits_from(&mut i);
+    if s.get(i) == Some(&b'.') {
+        i += 1;
+        mantissa_digits += digits_from(&mut i);
+    }
+    if mantissa_digits == 0 {
+        return 0;
+    }
+    let mantissa_end = i;
+
+    // The exponent joins the number only if it has at least one digit.
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(s.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if digits_from(&mut i) > 0 {
+            return i;
+        }
+    }
+    mantissa_end
 }

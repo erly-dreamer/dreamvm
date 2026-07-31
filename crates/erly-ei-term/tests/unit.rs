@@ -167,6 +167,121 @@ fn float_overflow_offset_names_the_literal() {
 }
 
 #[test]
+fn float_prefix_matches_longest_parsable_prefix() {
+    // strtod_value used to find the float prefix by shortening the candidate
+    // one byte at a time until f64::from_str accepted it. It now scans the
+    // strtod grammar in one forward pass. Enumerate every string up to five
+    // bytes over the alphabet that can appear in a decimal float and assert
+    // the two agree on the parsed value -- which pins the grammar, since a
+    // shorter or longer prefix gives a different number (or an error).
+    const ALPHABET: &[u8] = b"+-.e01";
+
+    fn longest_parsable(s: &str) -> Option<f64> {
+        (0..=s.len())
+            .rev()
+            .find_map(|end| s[..end].parse::<f64>().ok())
+    }
+
+    /// Mirror of `pdigit`'s scan loop: is this input one it hands to
+    /// `strtod_value` (rather than to the integer path)? It requires a
+    /// `[+-]?<digit>` opener and a `.` in the leading `[0-9.]` run -- the loop
+    /// stops at `e` and at a second `.`, so neither is reached through there.
+    fn pdigit_takes_float_path(b: &[u8]) -> bool {
+        let mut i = 0;
+        if matches!(b.first(), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !matches!(b.get(i), Some(b'0'..=b'9')) {
+            return false;
+        }
+        let mut dotp = false;
+        while let Some(&c) = b.get(i) {
+            if c.is_ascii_digit() {
+                i += 1;
+            } else if !dotp && c == b'.' {
+                dotp = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        dotp
+    }
+
+    fn parsed_by_scanner(s: &str) -> Option<f64> {
+        // Drive the scanner the way pdigit does. It only enters on
+        // `[+-]?<digit>`, so feed it through the public API and read back the
+        // value; inputs it will not accept are skipped by the caller.
+        match parse_term(s.as_bytes()) {
+            Ok(p) => match p.term {
+                Term::Float(f) => Some(f64::from(f)),
+                Term::SmallInteger(n) => Some(f64::from(n)),
+                Term::Integer(n) => Some(f64::from(n)),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut checked = 0usize;
+    for len in 1..=5usize {
+        let mut idx = vec![0usize; len];
+        loop {
+            buf.clear();
+            buf.extend(idx.iter().map(|&i| ALPHABET[i]));
+            let s = core::str::from_utf8(&buf).unwrap();
+            if pdigit_takes_float_path(&buf) {
+                checked += 1;
+                assert_eq!(
+                    parsed_by_scanner(s),
+                    longest_parsable(s),
+                    "float prefix disagreed on {s:?}"
+                );
+            }
+            // Odometer increment.
+            let mut k = len;
+            while k > 0 {
+                k -= 1;
+                idx[k] += 1;
+                if idx[k] < ALPHABET.len() {
+                    break;
+                }
+                idx[k] = 0;
+                if k == 0 {
+                    break;
+                }
+            }
+            if idx.iter().all(|&i| i == 0) {
+                break;
+            }
+        }
+    }
+    assert!(checked > 500, "expected a real corpus, checked {checked}");
+}
+
+#[test]
+fn float_prefix_scan_is_not_quadratic() {
+    // `1.` + N digits + `e` + N `+` : every prefix ending in `+` fails, and
+    // the old shorten-one-byte-and-retry loop rescanned the whole mantissa
+    // on each of the N attempts. 60 KB of this took 118 ms in release and a
+    // 300 KB input took 2.7 s in a debug build; the forward scan is a single
+    // pass, milliseconds at any of these sizes. The bound leaves the passing
+    // case orders of magnitude of headroom and still fails the quadratic one.
+    let n = 300_000;
+    let src = format!("1.{}e{}", "1".repeat(n), "+".repeat(n));
+    let start = std::time::Instant::now();
+    let p = parse_term(src.as_bytes()).expect("mantissa parses, exponent is trailing");
+    let elapsed = start.elapsed();
+    assert!(matches!(p.term, Term::Float(_)));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "float prefix scan took {elapsed:?} for a {} byte input",
+        src.len()
+    );
+}
+
+#[test]
 fn float_underflow_is_zero_not_an_error() {
     // Underflow is not overflow: f64::from_str returns Ok(0.0), which is
     // finite, and C strtod does the same. No error.
