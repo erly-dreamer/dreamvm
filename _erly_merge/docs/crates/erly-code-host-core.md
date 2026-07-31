@@ -98,6 +98,21 @@ load-bearing"; for code-host it is, for the same two reasons:
   code_server_atom()`); no distinguishable `CodeHostError` variant for it at
   v0.1 (no caller has needed the convenience wrapper yet).
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  substrate trait and event types this crate's public methods are generic
+  over.
+- `Atom`, `Pid` (from `erly-symbols`) -- the identity types this crate's
+  public signatures take and return.
+
 ## Out of scope
 
 ### Deferred (with engineering reason)

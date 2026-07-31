@@ -49,6 +49,17 @@ wire messages into structured `MailboxEvent::GenCall` variants, mirroring
 `SubstrateEvent` to `CodeHost::handle_event`; no manual `decode_gen_call`
 inspection is needed on either side.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `AsyncMailbox`, `MailboxEvent`, `Node`, `NodeError` (from
+  `erly-node-tokio`) -- the node, mailbox and event types this bridge's
+  public functions take and return.
+
 ## Out of scope
 
 Everything in `erly-code-host-core`'s Out of scope sections applies here.

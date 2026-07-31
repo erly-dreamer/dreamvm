@@ -95,7 +95,11 @@ pub use erly_code_host_core::{CodeHostError, CodeHostEvent, ModuleEntry};
 pub type CodeHost = erly_code_host_core::CodeHost<erly_node_tokio::AsyncMailbox>;
 
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{MailboxEvent, Node, NodeError};
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError};
 
 /// Feed one [`MailboxEvent`] drained from the host's async mailbox into the host.
 ///

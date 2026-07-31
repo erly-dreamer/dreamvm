@@ -86,7 +86,11 @@ pub use erly_code_host_core::{CodeHostError, CodeHostEvent, ModuleEntry};
 /// is hidden at the bridge tier.
 pub type CodeHost = erly_code_host_core::CodeHost<erly_node_blocking::Mailbox>;
 
-use erly_node_blocking::{MailboxEvent, Node, NodeError};
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_blocking::{Mailbox, MailboxEvent, Node, NodeError};
+
 use erly_node_substrate::SubstrateEvent;
 
 /// Feed one drained [`MailboxEvent`] into the host on a blocking [`Node`].

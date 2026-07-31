@@ -95,22 +95,7 @@ erly-cluster-mutate	erly_code::SoftPurgeResult	domain-module type, nameable as e
 erly-cluster-mutate	erly_supervisor::RestartChildOk	domain-module type, nameable as erly_cluster_mutate::supervisor::RestartChildOk: supervisor.rs re-exports it and the root's own signatures spell supervisor::RestartChildOk, so no caller needs an erly-supervisor dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-cluster-mutate	erly_supervisor::StartChildResult	domain-module type, nameable as erly_cluster_mutate::supervisor::StartChildResult: supervisor.rs re-exports it and the root's own signatures spell supervisor::StartChildResult, so no caller needs an erly-supervisor dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-code-host-blocking	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
-erly-code-host-blocking	erly_node_blocking::Mailbox	todo:pre-dates-the-gate
-erly-code-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
-erly-code-host-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
-erly-code-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
-erly-code-host-core	erly_etf::Term	todo:pre-dates-the-gate
-erly-code-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-code-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
-erly-code-host-core	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-code-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-code-host-tokio	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
-erly-code-host-tokio	erly_node_tokio::AsyncMailbox	todo:pre-dates-the-gate
-erly-code-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
-erly-code-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
-erly-code-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
-erly-code-server-model	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-code-server-model	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-companion-beams	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-config	erly_erl_term::ParseError	todo:pre-dates-the-gate
 erly-config	erly_etf::Term	todo:pre-dates-the-gate

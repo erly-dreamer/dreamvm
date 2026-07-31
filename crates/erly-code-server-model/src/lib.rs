@@ -105,3 +105,8 @@ pub use operations::{
 pub use queries::{
     is_holding_old, is_safe_to_load, is_safe_to_load_file, processes_holding_old, versions_present,
 };
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_symbols::{Atom, Pid};
