@@ -348,7 +348,15 @@ fn error_bad_identifier_not_2_tuple() {
         Term::Nil,
     ]);
     let err = from_term(term).unwrap_err();
-    assert!(matches!(err, BootScriptError::BadIdentifier { .. }));
+    match err {
+        BootScriptError::BadIdentifier { got, .. } => {
+            assert!(
+                matches!(got, erly_etf::TermDescription::Tuple(1)),
+                "expected Tuple/1 description for 1-tuple identifier, got {got}"
+            );
+        }
+        _ => panic!("expected BadIdentifier, got different error"),
+    }
 }
 
 #[test]
@@ -359,7 +367,36 @@ fn error_bad_identifier_name_not_string() {
         Term::Nil,
     ]);
     let err = from_term(term).unwrap_err();
-    assert!(matches!(err, BootScriptError::BadIdentifier { .. }));
+    match err {
+        BootScriptError::BadIdentifier { got, .. } => {
+            assert!(
+                matches!(got, erly_etf::TermDescription::Integer(42)),
+                "expected Integer description for non-string Name slot, got {got}"
+            );
+        }
+        _ => panic!("expected BadIdentifier, got different error"),
+    }
+}
+
+#[test]
+fn error_bad_identifier_vsn_not_string() {
+    // The Vsn slot is not a string. The third call site in decode_identifier
+    // must populate `got` with the offending term's TermDescription.
+    let term = Term::Tuple(vec![
+        atom_term("script"),
+        Term::Tuple(vec![str_term("app"), Term::SmallInteger(7)]),
+        Term::Nil,
+    ]);
+    let err = from_term(term).unwrap_err();
+    match err {
+        BootScriptError::BadIdentifier { got, .. } => {
+            assert!(
+                matches!(got, erly_etf::TermDescription::Integer(7)),
+                "expected Integer description for non-string Vsn slot, got {got}"
+            );
+        }
+        _ => panic!("expected BadIdentifier, got different error"),
+    }
 }
 
 #[test]

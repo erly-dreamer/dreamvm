@@ -84,6 +84,7 @@ fn decode_identifier(mut term: Term) -> Result<(String, String), BootScriptError
         _ => {
             return Err(BootScriptError::BadIdentifier {
                 detail: "expected a 2-tuple {Name, Vsn}",
+                got: erly_etf::describe_term(&term),
             });
         }
     };
@@ -92,12 +93,14 @@ fn decode_identifier(mut term: Term) -> Result<(String, String), BootScriptError
     let name_term = it.next().unwrap();
     let vsn_term = it.next().unwrap();
 
-    let name = extract_string(&name_term).ok_or(BootScriptError::BadIdentifier {
+    let name = extract_string(&name_term).ok_or_else(|| BootScriptError::BadIdentifier {
         detail: "Name slot is not a string (expected list-of-codepoints or binary)",
+        got: erly_etf::describe_term(&name_term),
     })?;
 
-    let vsn = extract_string(&vsn_term).ok_or(BootScriptError::BadIdentifier {
+    let vsn = extract_string(&vsn_term).ok_or_else(|| BootScriptError::BadIdentifier {
         detail: "Vsn slot is not a string (expected list-of-codepoints or binary)",
+        got: erly_etf::describe_term(&vsn_term),
     })?;
 
     Ok((name, vsn))

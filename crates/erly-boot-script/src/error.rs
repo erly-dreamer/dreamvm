@@ -25,10 +25,12 @@ pub enum BootScriptError {
 
     /// The `{Name, Vsn}` identifier pair is malformed
     /// (not a 2-tuple, or one of the slots is not a string).
-    #[error("malformed {{Name, Vsn}} identifier: {detail}")]
+    #[error("malformed {{Name, Vsn}} identifier: {detail} (got {got})")]
     BadIdentifier {
         /// Human-readable detail about which slot is wrong.
         detail: &'static str,
+        /// Description of the offending term's shape.
+        got: TermDescription,
     },
 
     /// The instructions slot is not a proper list.

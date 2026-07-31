@@ -166,7 +166,7 @@ pub enum BootScriptError {
     /// The `{Name, Vsn}` identifier pair is malformed
     /// (not a 2-tuple, or one of the slots is not a
     /// string).
-    BadIdentifier { detail: &'static str },
+    BadIdentifier { detail: &'static str, got: TermDescription },
 
     /// The instructions slot is not a proper list.
     InstructionsNotList { got: TermDescription },
