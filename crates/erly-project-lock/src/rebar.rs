@@ -51,7 +51,7 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
     // Second term (optional): `[{pkg_hash, [...]}, {pkg_hash_ext, [...]}]`.
     // Parse it first so hash lookup is available when building LockedPackage
     // entries. Silently discard any shape we don't recognise.
-    let hash_map: HashMap<String, HashPair> =
+    let mut hash_map: HashMap<String, HashPair> =
         terms.get(1).and_then(parse_hash_term).unwrap_or_default();
 
     // First term: one of three shapes rebar3 writes.
@@ -70,7 +70,7 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
     if let Some(dep_list) = as_proper_list(first) {
         let mut packages = Vec::with_capacity(dep_list.len());
         for dep in dep_list {
-            packages.push(parse_dep_entry(dep, &hash_map)?);
+            packages.push(parse_dep_entry(dep, &mut hash_map)?);
         }
         return Ok(Lockfile {
             format_version: None,
@@ -101,7 +101,7 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 
     let mut packages = Vec::with_capacity(dep_list.len());
     for dep in dep_list {
-        packages.push(parse_dep_entry(dep, &hash_map)?);
+        packages.push(parse_dep_entry(dep, &mut hash_map)?);
     }
 
     Ok(Lockfile {
@@ -134,8 +134,8 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
     let entries = as_proper_list(term)?;
 
     // Collect pkg_hash and pkg_hash_ext proplists from the top-level list.
-    let mut outer: Option<Vec<&Term>> = None;
-    let mut inner: Option<Vec<&Term>> = None;
+    let mut outer: Option<&[Term]> = None;
+    let mut inner: Option<&[Term]> = None;
 
     for entry in entries {
         let tuple = match as_tuple(entry) {
@@ -163,40 +163,36 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
         }
     }
 
-    // Build name -> hash pairs from one proplist.
-    let extract = |pairs: Vec<&Term>| -> HashMap<String, String> {
-        let mut map = HashMap::new();
-        for pair in pairs {
-            let t = match as_tuple(pair) {
-                Some(t) if t.len() == 2 => t,
-                _ => continue,
-            };
-            let name = match parse_string(&t[0]) {
-                Some(n) => n,
-                None => continue,
-            };
-            let hash = match parse_string(&t[1]) {
-                Some(h) => h,
-                None => continue,
-            };
-            map.insert(name, hash);
-        }
-        map
-    };
-
-    let outer_map = outer.map(extract).unwrap_or_default();
-    let inner_map = inner.map(extract).unwrap_or_default();
-
-    // Merge into a single name -> (outer, inner) map.
+    // Fold both proplists straight into the result map: each name is hashed
+    // once, into the map that is actually returned.
     let mut result: HashMap<String, HashPair> = HashMap::new();
-    for (name, hash) in outer_map {
-        result.entry(name).or_default().0 = Some(hash);
-    }
-    for (name, hash) in inner_map {
-        result.entry(name).or_default().1 = Some(hash);
-    }
+    absorb_hashes(outer, &mut result, |pair| &mut pair.0);
+    absorb_hashes(inner, &mut result, |pair| &mut pair.1);
 
     Some(result)
+}
+
+/// Fold one `{Name, Hash}` proplist into `result`, writing each hash through
+/// `slot`.
+///
+/// Elements that are not `{Name, Hash}` 2-tuples of decodable strings are
+/// skipped -- the second top-level term is best-effort enrichment and never
+/// fails the parse.
+fn absorb_hashes(
+    pairs: Option<&[Term]>,
+    result: &mut HashMap<String, HashPair>,
+    slot: impl Fn(&mut HashPair) -> &mut Option<String>,
+) {
+    for pair in pairs.unwrap_or_default() {
+        let t = match as_tuple(pair) {
+            Some(t) if t.len() == 2 => t,
+            _ => continue,
+        };
+        let (Some(name), Some(hash)) = (parse_string(&t[0]), parse_string(&t[1])) else {
+            continue;
+        };
+        *slot(result.entry(name).or_default()) = Some(hash);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -205,7 +201,7 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
 
 fn parse_dep_entry(
     dep: &Term,
-    hashes: &HashMap<String, HashPair>,
+    hashes: &mut HashMap<String, HashPair>,
 ) -> Result<LockedPackage, LockfileError> {
     let tuple = as_tuple(dep).ok_or_else(|| LockfileError::BadDepEntry {
         detail: format!(
@@ -239,7 +235,9 @@ fn parse_dep_entry(
         ),
     })?;
 
-    let (checksum_outer, checksum_inner) = hashes.get(&name).cloned().unwrap_or((None, None));
+    // The hash proplists key on the dep name, so an entry belongs to exactly
+    // one package: take it rather than cloning both checksum strings.
+    let (checksum_outer, checksum_inner) = hashes.remove(&name).unwrap_or_default();
 
     Ok(LockedPackage {
         name,
@@ -264,27 +262,25 @@ fn parse_source(dep_name: &str, term: &Term) -> Result<PackageSource, LockfileEr
         });
     }
 
-    let tag = match &tuple[0] {
-        Term::Atom(a) => a.as_str().to_owned(),
-        other => {
-            return Err(LockfileError::BadDepEntry {
-                detail: format!(
-                    "source tag for {dep_name:?} is not an atom; got {}",
-                    erly_etf::describe_term(other)
-                ),
-            });
-        }
+    let Term::Atom(tag) = &tuple[0] else {
+        return Err(LockfileError::BadDepEntry {
+            detail: format!(
+                "source tag for {dep_name:?} is not an atom; got {}",
+                erly_etf::describe_term(&tuple[0])
+            ),
+        });
     };
 
     match tag.as_str() {
         "pkg" => parse_pkg_source(dep_name, tuple),
         "git" => parse_git_source(dep_name, tuple, false),
         "git_subdir" => parse_git_source(dep_name, tuple, true),
-        _ => {
-            // Unknown source kind -- surface as Unrecognised.
-            let payload = format_tuple_tail(&tuple[1..]);
-            Ok(PackageSource::Unrecognised { tag, payload })
-        }
+        // Unknown source kind -- surface as Unrecognised. Only this arm needs
+        // the tag as an owned String.
+        other => Ok(PackageSource::Unrecognised {
+            tag: other.to_owned(),
+            payload: format_tuple_tail(&tuple[1..]),
+        }),
     }
 }
 
@@ -383,14 +379,11 @@ fn as_tuple(term: &Term) -> Option<&[Term]> {
     }
 }
 
-fn as_proper_list(term: &Term) -> Option<Vec<&Term>> {
+fn as_proper_list(term: &Term) -> Option<&[Term]> {
     match term {
-        Term::Nil => Some(Vec::new()),
-        Term::List { elements, tail } => {
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return None;
-            }
-            Some(elements.iter().collect())
+        Term::Nil => Some(&[]),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            Some(elements.as_slice())
         }
         _ => None,
     }

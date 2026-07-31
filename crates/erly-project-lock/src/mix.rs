@@ -138,17 +138,9 @@ fn parse_pair(
     source: &str,
 ) -> Result<Option<LockedPackage>, LockfileError> {
     // pair has two named children: quoted_keyword (the key) and the value.
-    let named: Vec<tree_sitter::Node<'_>> = {
-        let mut cursor = pair.walk();
-        pair.named_children(&mut cursor).collect()
-    };
-
-    if named.len() < 2 {
+    let (Some(key_node), Some(value_node)) = (pair.named_child(0), pair.named_child(1)) else {
         return Ok(None);
-    }
-
-    let key_node = named[0];
-    let value_node = named[1];
+    };
 
     // Key must be a quoted_keyword: `"name":`
     if key_node.kind() != "quoted_keyword" {
@@ -190,17 +182,9 @@ fn parse_arrow_pair(
     source: &str,
 ) -> Result<Option<LockedPackage>, LockfileError> {
     // binary_operator has two named children: the key (string) and the value.
-    let named: Vec<tree_sitter::Node<'_>> = {
-        let mut cursor = op.walk();
-        op.named_children(&mut cursor).collect()
-    };
-
-    if named.len() < 2 {
+    let (Some(key_node), Some(value_node)) = (op.named_child(0), op.named_child(1)) else {
         return Ok(None);
-    }
-
-    let key_node = named[0];
-    let value_node = named[1];
+    };
 
     // Key must be a string node: `"name"`.
     if key_node.kind() != "string" {
@@ -237,6 +221,9 @@ fn parse_source_tuple(
     source: &str,
     dep_name: &str,
 ) -> Result<MixEntry, LockfileError> {
+    // Collected once because the positional decoders below index the tuple
+    // repeatedly and slice its tail; `named_child(i)` walks from the front on
+    // every call, so a slice is both cheaper and clearer here.
     let elements: Vec<tree_sitter::Node<'_>> = {
         let mut cursor = tuple_node.walk();
         tuple_node.named_children(&mut cursor).collect()
