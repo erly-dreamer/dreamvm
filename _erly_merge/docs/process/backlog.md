@@ -551,7 +551,45 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   OTP-version-drift finding lands that single-version fixtures cannot
   reproduce.
 
+- **`AtomicUsize::fetch_update` -> `try_update` rename.** `fetch_update`
+  was renamed to `try_update` "for consistency"; the old name is
+  deprecated. It cannot be switched today: `try_update` is unstable on
+  the pinned toolchain (`rust-toolchain.toml` pins 1.94.0; `rustc`
+  answers E0658 `atomic_try_update`, rust-lang/rust#135894) and
+  stabilises in 1.97. The deprecation is likewise not visible on 1.94 --
+  it only warns under the nightly `cargo xtask check-reexports` uses for
+  rustdoc JSON, which is why it surfaces at all rather than silently.
+  One call site: `crates/erly-epmd-blocking/src/lib.rs` (the
+  `RESOLVER_THREADS` cap in the resolver-thread spawn path). Pure
+  rename, same signature. **Trigger:** `rust-toolchain.toml` moves to
+  >= 1.97 -- do it in the same commit as the pin bump, alongside
+  whatever other deprecations the bump surfaces.
+
 ## Known bugs (latent)
+
+- **`erly-erl-term` does not implement based floats, which OTP accepts.**
+  `erl_scan` scans a fraction after a based integer's `#`
+  (`scan_based_fraction` at `lib/stdlib/src/erl_scan.erl:1913-1932`,
+  `scan_based_exponent` at `:1945-1959`), so `16#f.f` is `15.9375`,
+  `2#1.1` is `1.5`, and `16#1.8#e1` is `24.0`. `lex_number_text`
+  (`crates/erly-erl-term/src/tokenize.rs`) returns as soon as the base
+  digits run out, so the `.` becomes a term terminator instead:
+  `parse_terms(b"16#f.f.")` is `Ok([15, f])` where OTP has one float.
+  Accepting input OTP rejects is the failure the oracle's rejection
+  corpus guards; this is the other direction, and the oracle's
+  `[[input]]` array would catch it the moment a based float is added
+  there.
+
+  Found while fixing the number-literal termination rule; deliberately
+  left out of that chunk because it is a feature, not a diagnostic fix,
+  and it drags in the based-exponent form (`16#1.8#e1`) and its
+  interaction with `is_float_literal`, which currently short-circuits
+  any `#`-bearing literal to integer. Shape: teach the based branch a
+  fraction + `#e`-exponent tail, teach `is_float_literal` (or replace it
+  with a flag threaded out of the scan), and add `[[input]]` corpus
+  entries for the decimal, hex and binary bases plus the exponent form.
+  **Trigger:** the next real change to `erly-erl-term`'s number lexer,
+  or a consumer hitting a based float in a `sys.config`.
 
 - **realotp tests: cross-binary EPMD port contention residual.** Within
   a single test binary, `FIXTURE_START_LOCK` serialises and the
