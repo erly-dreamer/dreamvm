@@ -168,7 +168,7 @@ impl DistListener {
         stream
             .set_nodelay(true)
             .map_err(|source| DistTokioError::SocketOption {
-                value: true,
+                option: "nodelay",
                 source,
             })?;
         Ok(AcceptedDistHandshake {
@@ -203,7 +203,7 @@ impl DistListener {
         stream
             .set_nodelay(true)
             .map_err(|source| DistTokioError::SocketOption {
-                value: true,
+                option: "nodelay",
                 source,
             })?;
 
@@ -456,7 +456,7 @@ impl DistListenerNoEpmd {
         stream
             .set_nodelay(true)
             .map_err(|source| DistTokioError::SocketOption {
-                value: true,
+                option: "nodelay",
                 source,
             })?;
         Ok(AcceptedDistHandshake {
@@ -488,7 +488,7 @@ impl DistListenerNoEpmd {
         stream
             .set_nodelay(true)
             .map_err(|source| DistTokioError::SocketOption {
-                value: true,
+                option: "nodelay",
                 source,
             })?;
 

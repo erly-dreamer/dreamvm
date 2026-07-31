@@ -93,6 +93,11 @@ pub enum TlsDistTokioError {
     /// keeps accepting, which is OTP's scope too -- `?shutdown2` ends only
     /// the spawned `do_accept` process while `accept_loop` carries on
     /// (`inet_tcp_dist.erl:297-302,339`).
+    /// `option` names which one, so the variant reads the same across the
+    /// four dist adapters even though they do not apply the same set. The
+    /// blocking adapters also report `"nonblocking"`; the tokio adapters
+    /// report only `"nodelay"`, because tokio owns the socket's readiness
+    /// mode and there is no `set_nonblocking` call for them to fail on.
     #[error("set_{option} failed on the distribution socket: {source}")]
     SocketOption {
         /// The option that could not be applied, currently always

@@ -271,7 +271,7 @@ pub enum DistTokioError {
     Connect { addr: SocketAddr, source: io::Error },
     Bind { addr: SocketAddr, source: io::Error },
     Accept(io::Error),
-    SocketOption { value: bool, source: io::Error },
+    SocketOption { option: &'static str, source: io::Error },
     Write(io::Error),
     Read(io::Error),
     Timeout { stage: TimeoutStage },

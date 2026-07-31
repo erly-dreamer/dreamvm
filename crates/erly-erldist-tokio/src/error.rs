@@ -77,24 +77,30 @@ pub enum DistTokioError {
     #[error("TCP accept failed: {0}")]
     Accept(#[source] std::io::Error),
 
-    /// Setting a socket option on the distribution socket failed.
+    /// Applying a mandatory socket option to a distribution socket failed.
     ///
-    /// Today the only such option is `TCP_NODELAY`, which OTP forces on every
-    /// distribution socket (`inet_tcp_dist.erl:110-115`,
-    /// `f_setopts_pre_nodeup`) and treats as fatal when it fails:
-    /// `dist_util.erl:542` shuts the connection down with
-    /// `{f_setopts_pre_nodeup_failed, Error}`. Nagle on a dist socket coalesces
-    /// small frames into the 40 ms ACK window, which is a latency regression of
+    /// `{nodelay, true}` is in OTP's forced option set for distribution
+    /// sockets (`inet_tcp_dist.erl:143`) and is re-applied per connection by
+    /// `f_setopts_pre_nodeup` (`inet_tcp_dist.erl:110-115`); OTP shuts the
+    /// connection down with `{f_setopts_pre_nodeup_failed, Error}` when it
+    /// fails (`dist_util.erl:542`). Nagle on a dist socket coalesces small
+    /// frames into the delayed-ACK window, which is a latency regression of
     /// three orders of magnitude on the small-message round trip -- not a
     /// degradation worth proceeding into silently.
     ///
     /// Distinct from [`Self::Connect`] and [`Self::Accept`]: the connection
-    /// itself was established, only its configuration failed. Mirrors
-    /// `erly-erldist-tls-blocking`'s variant of the same name.
-    #[error("set_nodelay({value}) failed on TCP socket: {source}")]
+    /// itself was established, only its configuration failed.
+    ///
+    /// `option` names which one, so the variant reads the same across the
+    /// four dist adapters even though they do not apply the same set. The
+    /// blocking adapters also report `"nonblocking"`; the tokio adapters
+    /// report only `"nodelay"`, because tokio owns the socket's readiness
+    /// mode and there is no `set_nonblocking` call for them to fail on.
+    #[error("set_{option} failed on the distribution socket: {source}")]
     SocketOption {
-        /// The value passed to `set_nodelay`.
-        value: bool,
+        /// The option that could not be applied, currently always
+        /// `"nodelay"`.
+        option: &'static str,
         /// The underlying I/O error.
         #[source]
         source: std::io::Error,

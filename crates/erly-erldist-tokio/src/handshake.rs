@@ -171,7 +171,7 @@ pub async fn connect(
     stream
         .set_nodelay(true)
         .map_err(|source| DistTokioError::SocketOption {
-            value: true,
+            option: "nodelay",
             source,
         })?;
 
@@ -250,7 +250,7 @@ pub async fn connect_at(
     stream
         .set_nodelay(true)
         .map_err(|source| DistTokioError::SocketOption {
-            value: true,
+            option: "nodelay",
             source,
         })?;
     run_handshake(stream, local, peer, cookie, options, 0).await
