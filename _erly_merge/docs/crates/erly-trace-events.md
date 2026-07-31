@@ -685,6 +685,19 @@ use inside the parser. Identity types (`Pid`, `Port`) arrive
 already-validated from the ETF layer, so no `ConstructionError`
 conversion is needed at this layer.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term`, `TermDescription` (from `erly-etf`) -- the term type its
+  signatures speak and the decode-diagnostic shape its error variants
+  carry.
+- `Atom`, `NodeName`, `Pid`, `Port`, `Ref` (from `erly-symbols`) -- the
+  identity types this crate's public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain

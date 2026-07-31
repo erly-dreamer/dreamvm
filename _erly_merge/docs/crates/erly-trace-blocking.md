@@ -577,6 +577,27 @@ disambiguation).
    *Deferred*); single-session is the right starting shape
    regardless (matches `dbg` on a single-tracer node).
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `ConnectOptions`, `DistBlockingError`, `DistConnection` (from
+  `erly-erldist-blocking`) -- `DistBlockingError` is the `Connect` error
+  payload; `DistConnection` is what the client's own generic parameter
+  defaults to; the rest is the connection vocabulary `connect` takes.
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Rpc`, `RpcEnvelope`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the
+  `with_adapter` argument; `ZeroCreation` is an error-variant payload;
+  `RpcEnvelope` is a public encoder's return type.
+- `Atom`, `NodeName`, `Pid` (from `erly-symbols`) -- the identity types
+  this crate's public signatures take and return.
+- `TracerError` (from `erly-tracer-client`) -- the `TraceStream` error
+  payload.
+
 ## Out of scope
 
 ### Out of domain

@@ -151,8 +151,16 @@ pub mod _recipe_internals {
 
 // Re-export upstream types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
+
+// Re-export the workspace types this crate's own public surface hands
+// back, so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_rpc::{Rpc, RpcEnvelope, ZeroCreation};
+pub use erly_symbols::{Atom, NodeName, Pid};
 pub use erly_trace_events::TraceEvent;
+pub use erly_tracer_client::TracerError;
 
 // `TraceClientError::SpawnNotNegotiated` carries this as its `#[source]`,
 // so callers matching on it need to be able to name it without adding
