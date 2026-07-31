@@ -165,6 +165,15 @@ into a transport-agnostic driver that both this crate and
 - `pub fn is_timeout_error(e: &io::Error) -> bool` -- the
   canonical `TimedOut | WouldBlock` classifier, exposed so sibling
   adapter crates do not duplicate the predicate.
+- `pub fn accept_before_deadline(listener: &TcpListener, deadline:
+  Instant) -> io::Result<(TcpStream, SocketAddr)>` -- accept one
+  connection, parking the thread in `poll(2)` until the accept
+  queue is non-empty or `deadline` passes. Reports
+  `io::ErrorKind::TimedOut` on the deadline; every other error is
+  the accept's own, so the caller classifies it. Exposed for the
+  same reason as `is_timeout_error`: the TLS sibling's
+  `accept_with_timeout` shares this implementation rather than
+  copying the wait.
 
 A future sibling adapter (e.g. a `erly-erldist-tls-tokio` async
 variant) would impl `BlockingTransport` for its own transport

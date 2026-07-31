@@ -1,4 +1,6 @@
 use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::io::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
 use crate::error::DistBlockingError;
@@ -16,6 +18,96 @@ pub(crate) fn deadline_after(timeout: Duration) -> Instant {
     Instant::now()
         .checked_add(timeout)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10))
+}
+
+/// Longest single `poll(2)` slice. `PollTimeout` is a millisecond `i32`, and
+/// [`deadline_after`] can hand out a ten-year horizon, so the wait is sliced
+/// rather than converted whole. One wake every ~24 days is not a tick.
+const POLL_SLICE_MAX: Duration = Duration::from_millis(i32::MAX as u64);
+
+/// Shortest single `poll(2)` slice. `PollTimeout` truncates sub-millisecond
+/// durations to zero, which would turn the last fraction of a millisecond
+/// before the deadline into a busy spin.
+const POLL_SLICE_MIN: Duration = Duration::from_millis(1);
+
+/// Accept one connection from `listener`, parking the thread in `poll(2)`
+/// until the accept queue is non-empty or `deadline` passes.
+///
+/// The thread sleeps at the kernel level rather than waking on a fixed tick,
+/// so an idle acceptor draws ~zero CPU -- the idle-draw constraint in
+/// `docs/stewardship/performance-bar.md`. This replaces a
+/// `thread::sleep(1 ms)` spin that woke a thousand times a second while
+/// waiting and added up to a millisecond of accept latency.
+///
+/// Returns an `io::Error` of kind [`TimedOut`](io::ErrorKind::TimedOut) when
+/// `deadline` passes with no connection. Every other error is the accept's
+/// own; the caller decides how to classify it.
+///
+/// The listener is switched to non-blocking for the duration and switched
+/// back before returning. The non-blocking accept is not an optimisation: a
+/// `poll`-readable listening socket does *not* guarantee that `accept` will
+/// find a connection, because the peer can reset a queued connection between
+/// the wake and the accept, and a blocking `accept` would then park past the
+/// deadline with no way out. `WouldBlock` sends us back to the wait instead.
+///
+/// `pub` so the sibling TLS adapter (`erly-erldist-tls-blocking`) shares one
+/// implementation rather than copying the loop.
+pub fn accept_before_deadline(
+    listener: &TcpListener,
+    deadline: Instant,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    listener.set_nonblocking(true)?;
+    let result = accept_before_deadline_inner(listener, deadline);
+    // Restore blocking mode whichever way the accept went: the listener
+    // outlives this call and `accept()` (the untimed entry point) expects it.
+    let _ = listener.set_nonblocking(false);
+    result
+}
+
+fn accept_before_deadline_inner(
+    listener: &TcpListener,
+    deadline: Instant,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    loop {
+        match listener.accept() {
+            Ok(pair) => return Ok(pair),
+            // Accept queue empty, or a queued connection was reset between
+            // the wake and the accept: fall through to the wait.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            // A signal landed on the accept itself; retry immediately.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        wait_readable(listener.as_fd(), deadline.saturating_duration_since(now))?;
+    }
+}
+
+/// Park in `poll(2)` until `fd` is readable or `remaining` elapses.
+///
+/// `poll(2)` rather than the `select(2)` the data-socket path uses: `select`
+/// cannot represent a descriptor at or above `FD_SETSIZE` (`nix`'s `FdSet`
+/// panics on one), and a listener in a process holding many descriptors can
+/// land there. `poll` has no such ceiling.
+///
+/// `EINTR` returns `Ok(())`: the caller re-checks the deadline and re-arms
+/// with the remaining slice. Every other `poll` failure is returned, so a
+/// persistently failing wait surfaces instead of spinning until the deadline.
+fn wait_readable(fd: BorrowedFd<'_>, remaining: Duration) -> io::Result<()> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+    let slice = remaining.clamp(POLL_SLICE_MIN, POLL_SLICE_MAX);
+    let timeout = PollTimeout::try_from(slice).unwrap_or(PollTimeout::MAX);
+    let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
+    match poll(&mut fds, timeout) {
+        Ok(_) => Ok(()),
+        Err(nix::errno::Errno::EINTR) => Ok(()),
+        Err(e) => Err(io::Error::from(e)),
+    }
 }
 
 /// Map a handshake-phase write error to `DistBlockingError`.
@@ -444,5 +536,69 @@ mod frame_cap_tests {
         let frame = build_send_challenge_frame(0, 0, 0, &name).expect("under cap");
         // 2-byte length prefix + 19-byte header + name bytes.
         assert_eq!(frame.len(), 2 + 19 + name.len());
+    }
+}
+
+#[cfg(test)]
+mod accept_before_deadline_tests {
+    use std::net::TcpStream as StdTcpStream;
+
+    use super::*;
+
+    /// With no peer connecting, the wait parks until the deadline and then
+    /// reports `TimedOut`. The elapsed time proves it parked rather than
+    /// returning `WouldBlock` on the first non-blocking accept.
+    #[test]
+    fn times_out_after_parking_for_the_full_slice() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let started = Instant::now();
+        let err = accept_before_deadline(&listener, started + Duration::from_millis(80))
+            .expect_err("no peer connected");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(70),
+            "returned after {:?}; the wait did not park",
+            started.elapsed()
+        );
+    }
+
+    /// A peer that connects part-way through the wait is accepted, and the
+    /// returned peer address is the connector's local address.
+    #[test]
+    fn accepts_a_connection_that_arrives_during_the_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let joiner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            StdTcpStream::connect(addr).expect("connect")
+        });
+
+        let (stream, peer_addr) =
+            accept_before_deadline(&listener, Instant::now() + Duration::from_secs(5))
+                .expect("connection accepted");
+        let client = joiner.join().expect("connector thread");
+        assert_eq!(peer_addr, client.local_addr().expect("client local_addr"));
+        assert_eq!(stream.peer_addr().expect("peer_addr"), peer_addr);
+    }
+
+    /// The listener is handed back in blocking mode whichever way the wait
+    /// went, so the untimed `accept()` entry point still blocks. A leaked
+    /// non-blocking flag would make the trailing `accept()` return
+    /// `WouldBlock` immediately instead of waiting for the peer.
+    #[test]
+    fn restores_blocking_mode_after_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        accept_before_deadline(&listener, Instant::now() + Duration::from_millis(20))
+            .expect_err("no peer connected");
+
+        let joiner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            StdTcpStream::connect(addr).expect("connect")
+        });
+        let (_stream, _peer) = listener
+            .accept()
+            .expect("blocking accept waits for the peer");
+        joiner.join().expect("connector thread");
     }
 }

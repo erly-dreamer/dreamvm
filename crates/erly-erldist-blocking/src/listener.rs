@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use erly_erldist::{CloseReason, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity};
 use erly_symbols::NodeName;
@@ -13,7 +13,9 @@ use crate::events::TimeoutStage;
 use crate::handshake::{
     build_dist_connection, handle_dynamic_peer_name, map_close_reason, run_acceptor_handshake_inner,
 };
-use crate::internal::{deadline_after, encode_status_frame, is_timeout_error};
+use crate::internal::{
+    accept_before_deadline, deadline_after, encode_status_frame, is_timeout_error,
+};
 use crate::options::{AcceptDecision, AcceptOptions};
 
 /// A listening Erlang distribution node that accepts incoming connections.
@@ -115,29 +117,16 @@ impl DistListener {
 
     fn run_accept(&self, timeout: Duration) -> Result<DistConnection, DistBlockingError> {
         let deadline = deadline_after(timeout);
-        self.listener
-            .set_nonblocking(true)
-            .map_err(|source| DistBlockingError::Accept { source })?;
-
-        let (stream, peer_addr) = loop {
-            match self.listener.accept() {
-                Ok(pair) => break pair,
-                Err(e) if is_timeout_error(&e) => {
-                    if Instant::now() >= deadline {
-                        self.listener.set_nonblocking(false).ok();
-                        return Err(DistBlockingError::Timeout {
-                            stage: TimeoutStage::AcceptHandshakeRead,
-                        });
+        let (stream, peer_addr) =
+            accept_before_deadline(&self.listener, deadline).map_err(|source| {
+                if is_timeout_error(&source) {
+                    DistBlockingError::Timeout {
+                        stage: TimeoutStage::AcceptHandshakeRead,
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    DistBlockingError::Accept { source }
                 }
-                Err(source) => {
-                    self.listener.set_nonblocking(false).ok();
-                    return Err(DistBlockingError::Accept { source });
-                }
-            }
-        };
-        self.listener.set_nonblocking(false).ok();
+            })?;
 
         if self.options.check_ip
             && !check_ip_for_peer_with_provider(
@@ -633,29 +622,16 @@ impl DistListenerNoEpmd {
 
     fn run_accept(&self, timeout: Duration) -> Result<DistConnection, DistBlockingError> {
         let deadline = deadline_after(timeout);
-        self.listener
-            .set_nonblocking(true)
-            .map_err(|source| DistBlockingError::Accept { source })?;
-
-        let (stream, peer_addr) = loop {
-            match self.listener.accept() {
-                Ok(pair) => break pair,
-                Err(e) if is_timeout_error(&e) => {
-                    if Instant::now() >= deadline {
-                        self.listener.set_nonblocking(false).ok();
-                        return Err(DistBlockingError::Timeout {
-                            stage: TimeoutStage::AcceptHandshakeRead,
-                        });
+        let (stream, peer_addr) =
+            accept_before_deadline(&self.listener, deadline).map_err(|source| {
+                if is_timeout_error(&source) {
+                    DistBlockingError::Timeout {
+                        stage: TimeoutStage::AcceptHandshakeRead,
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    DistBlockingError::Accept { source }
                 }
-                Err(source) => {
-                    self.listener.set_nonblocking(false).ok();
-                    return Err(DistBlockingError::Accept { source });
-                }
-            }
-        };
-        self.listener.set_nonblocking(false).ok();
+            })?;
 
         if self.options.check_ip
             && !check_ip_for_peer_with_provider(

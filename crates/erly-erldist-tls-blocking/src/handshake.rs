@@ -19,7 +19,9 @@ use rustls::pki_types::ServerName;
 
 use erly_epmd_blocking::{AddressFamily, PortResponse};
 use erly_erldist::{DFlags, Framing, Handshake, HandshakeEvent};
-use erly_erldist_blocking::{TickConfig, check_ip_for_peer_with_provider, is_timeout_error};
+use erly_erldist_blocking::{
+    TickConfig, accept_before_deadline, check_ip_for_peer_with_provider, is_timeout_error,
+};
 use erly_symbols::NodeName;
 
 use crate::config::{
@@ -472,40 +474,26 @@ impl TlsListener {
     /// handshakes proceed with `self.options.accept_timeout` as the handshake
     /// timeout (identical to [`TlsListener::accept`]).
     ///
-    /// Uses the same non-blocking poll loop as `DistListener::accept_with_timeout`
-    /// in `erly-erldist-blocking`: puts the listening socket into non-blocking
-    /// mode, polls in 1 ms increments until a connection arrives or the deadline
-    /// passes, then restores blocking mode before driving the handshakes.
+    /// Waits for the incoming TCP connection through
+    /// `erly_erldist_blocking::accept_before_deadline`, the same
+    /// `poll(2)`-parked wait `DistListener::accept_with_timeout` uses: the
+    /// thread sleeps at the kernel level instead of spinning on a 1 ms tick.
     pub fn accept_with_timeout(
         &mut self,
         timeout: Duration,
     ) -> Result<TlsDistConnection, TlsDistBlockingError> {
         let deadline = Instant::now() + timeout;
 
-        self.listener
-            .set_nonblocking(true)
-            .map_err(|source| TlsDistBlockingError::Accept { source })?;
-
-        let (tcp, peer_addr) = loop {
-            match self.listener.accept() {
-                Ok(pair) => break pair,
-                Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        self.listener.set_nonblocking(false).ok();
-                        return Err(TlsDistBlockingError::Timeout {
-                            stage: TimeoutStage::AcceptHandshakeRead,
-                        });
+        let (tcp, peer_addr) =
+            accept_before_deadline(&self.listener, deadline).map_err(|source| {
+                if is_timeout_error(&source) {
+                    TlsDistBlockingError::Timeout {
+                        stage: TimeoutStage::AcceptHandshakeRead,
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    TlsDistBlockingError::Accept { source }
                 }
-                Err(source) => {
-                    self.listener.set_nonblocking(false).ok();
-                    return Err(TlsDistBlockingError::Accept { source });
-                }
-            }
-        };
-
-        self.listener.set_nonblocking(false).ok();
+            })?;
 
         if self.options.check_ip
             && !check_ip_for_peer_with_provider(
