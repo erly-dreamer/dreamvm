@@ -276,6 +276,42 @@ fn error_unsupported_underscore_variable() {
     );
 }
 
+/// The variable error blames the variable's first character, not the one
+/// past its last.
+///
+/// The tokenizer used to build this error after consuming the whole
+/// identifier, so the reported column grew with the name's length: `Foo.`
+/// blamed column 4 and `  Foo.` blamed column 6. Every other error site in
+/// the parser blames the offending token's own start, and OTP agrees --
+/// `erl_parse:parse_term/1` answers `bad term` at `first_location(Expr)`.
+/// The single-token case is asserted against OTP by the oracle's rejection
+/// corpus; this test covers the lengths and offsets the corpus does not
+/// carry.
+#[test]
+fn variable_error_points_at_the_variable() {
+    for (source, expected) in [
+        (&b"A."[..], (1, 1)),
+        (&b"Foo."[..], (1, 1)),
+        (&b"_."[..], (1, 1)),
+        (&b"  Foo."[..], (1, 3)),
+        (&b"{a, Bar}."[..], (1, 5)),
+        (&b"[\n  1,\n  Baz\n]."[..], (3, 3)),
+    ] {
+        let err = parse_term(source).unwrap_err();
+        assert!(
+            matches!(err.kind, ParseErrorKind::UnsupportedSyntax { .. }),
+            "expected UnsupportedSyntax for {:?}, got {err:?}",
+            String::from_utf8_lossy(source)
+        );
+        assert_eq!(
+            (err.line, err.col),
+            expected,
+            "wrong position for {:?}",
+            String::from_utf8_lossy(source)
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TrailingContent
 // ---------------------------------------------------------------------------

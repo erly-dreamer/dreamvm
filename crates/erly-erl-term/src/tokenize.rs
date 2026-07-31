@@ -317,7 +317,15 @@ impl<'a> Lexer<'a> {
             '0'..='9' => self.lex_number(),
             c if c.is_ascii_lowercase() => self.lex_atom(),
             c if c.is_ascii_uppercase() || c == '_' => {
-                // Variable or _ -- surface as UnsupportedSyntax
+                // Variable or _ -- surface as UnsupportedSyntax, reported at
+                // the variable's first character. The position is captured
+                // before the identifier is consumed: reporting it afterwards
+                // pointed one past the end of the name, so `Foo.` blamed
+                // column 4. Every other error site in the parser blames the
+                // offending token's own start, and so does OTP -- `erl_parse`
+                // answers `bad term` at `first_location(Expr)`
+                // (erl_parse.yrl:1494).
+                let (line, col) = self.cur_pos();
                 self.advance();
                 // consume rest of ident
                 while let Some(c) = self.peek() {
@@ -327,7 +335,11 @@ impl<'a> Lexer<'a> {
                         break;
                     }
                 }
-                Err(self.err(ParseErrorKind::UnsupportedSyntax { shape: "variable" }))
+                Err(self.err_at(
+                    line,
+                    col,
+                    ParseErrorKind::UnsupportedSyntax { shape: "variable" },
+                ))
             }
             other => {
                 self.advance();

@@ -204,7 +204,10 @@ pub enum ParseErrorKind {
 Errors carry source position. This is the first crate in the
 appup/relup/release chain that sees source text, so it is the
 first to surface meaningful line / col positions. The `line`
-counter starts at 1; `col` starts at 1.
+counter starts at 1; `col` starts at 1. The position is always
+the *first* character of the offending token, never the one past
+its end, which is also the convention `erl_parse` reports under
+(`first_location/1`).
 
 `UnsupportedSyntax` covers the documented `file:consult/1`
 boundary: records (`#name{}`), variables (`_X`, `Var`),
