@@ -214,8 +214,11 @@ tar = "0.4"
 # tempfile backs the file-host crates' tests (tempfile-rooted FileRoot
 # fixtures); test-only, so it lands in dev-dependencies per crate.
 tempfile = "3"
-# capnp is the Cap'n Proto Rust runtime used by erly-gleam-cache.
-capnp = "0.25"
+# bincode 2 is the binary codec Gleam writes its per-module `.cache`
+# files with (`bincode::config::legacy()`); erly-gleam-cache mirrors
+# Gleam's `ModuleInterface` and decodes it with the same config. The
+# `serde` feature routes through the derive impls on those mirror types.
+bincode = { version = "2", default-features = false, features = ["std", "serde"] }
 # tree-sitter and language grammars for erly-source.
 tree-sitter = "0.26.8"
 tree-sitter-erlang = "0.16.0"

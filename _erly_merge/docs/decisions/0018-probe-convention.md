@@ -51,8 +51,9 @@ without a shared convention:
 - **Proprietary binary with header magic** (`erly-dets`,
   `erly-disk-log` / `erly-ets-snapshot`): distinct fixed-width
   headers; no collision within this group or with other families.
-- **Cap'n Proto packed** (`erly-gleam-cache`): Cap'n Proto packed
-  framing; no collision.
+- **Length-prefixed serde encodings** (`erly-gleam-cache`):
+  `bincode` legacy framing, distinguished by the shape of the first
+  few fields rather than by magic bytes; no collision.
 
 Without a convention, each multi-format consumer re-invents detection,
 and invariants (e.g. mutual exclusion within a format family) go
@@ -142,8 +143,8 @@ family test suite includes a fixture-driven test that feeds each
 format's real fixture bytes through every sibling's probe and asserts
 exactly one returns `true`. The op-framed family does the same.
 Families without internal collisions (IFF, text, proprietary-header,
-Cap'n Proto) do not need intra-family tests but must still verify
-their probes return `false` for each other family's fixtures.
+length-prefixed serde) do not need intra-family tests but must still
+verify their probes return `false` for each other family's fixtures.
 
 **`erly-tui::detect_format` is replaced.** The TUI walks probes in
 a defined order (IFF first -- unambiguous; ETF-family by structural
@@ -234,15 +235,21 @@ All check `bytes[0] == 0x83` first. Outermost tag is at `bytes[1]`.
   disk-log magic is sufficient for the probe; the ETS shape check
   is parse territory.
 
-**Cap'n Proto packed**
+**Length-prefixed serde encodings**
 
-- `erly-gleam-cache`: Cap'n Proto packed messages begin with a
-  packed-segment-count word. The first byte of a single-segment
-  packed message is `0x00` (segment count - 1 = 0, first byte of
-  the four-byte count word). This is a weak distinguisher; pair it
-  with a check that byte 0 is 0x00 and the declared segment size is
-  plausible given `bytes.len()`. Consumers should run this probe
-  after all other binary-format probes.
+- `erly-gleam-cache`: a Gleam `.cache` is a `bincode`
+  `legacy()` encoding of the compiler's `ModuleInterface`, with no
+  magic bytes at all. (It was Cap'n Proto packed through Gleam
+  1.15; 1.16.0 replaced the schema with serde outright.) The probe
+  reads the framing of the first three fields, which are a `String`,
+  a three-variant enum, and another `String`: a name length in
+  1..=4096, a name over the Gleam module-path alphabet
+  (`[a-z0-9_/]`), an origin discriminant in 0..=2, and a package
+  length that is plausible and fits the remaining input. Four
+  constraints in the first dozen bytes is a reasonable
+  distinguisher, but it is still a router rather than a validator;
+  consumers should run this probe after all other binary-format
+  probes.
 
 **TTB** (`erly-ttb`): out of domain for the bytes-level probe shape.
 TTB sessions are directory-based -- the `open(path)` entry point takes

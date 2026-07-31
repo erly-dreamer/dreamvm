@@ -37,8 +37,13 @@ elixir = "1.20.2-otp-29"
 rebar = "3.25.1"
 
 # Gleam release. Bumped deliberately when a fixture or analysis
-# question needs a newer compiler.
-gleam = "1.15.0"
+# question needs a newer compiler. This pin also fixes the `.cache`
+# metadata format erly-gleam-cache decodes: Gleam's `ModuleInterface`
+# is compiler-internal and reshapes between releases (1.16.0 replaced
+# the Cap'n Proto schema with a bincode/serde encoding outright), so a
+# bump means regenerating that crate's fixtures and moving its
+# `gleam-core` differential-oracle dev-dependency to the same tag.
+gleam = "1.16.0"
 
 # Rust-side task runner. `just gate` (fast pre-commit) and
 # `just preflight` (full local CI sweep) are the canonical

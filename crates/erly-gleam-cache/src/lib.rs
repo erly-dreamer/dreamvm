@@ -5,8 +5,8 @@
 //! file under `build/<target>/<package>/_gleam_artefacts/<mod>.cache`.
 //! This crate reads those bytes into an owned [`ModuleInterface`] covering
 //! the module's type signatures, value constructors, record accessors,
-//! source spans, and cross-module references. Read-only: there is no
-//! encoder.
+//! source spans, cross-module references, replayed warnings, and inlinable
+//! function bodies. [`encode`] writes them back.
 //!
 //! ## Quick start
 //!
@@ -25,96 +25,93 @@
 //! ## Background
 //!
 //! A `.cache` file holds the typed interface of a compiled Gleam module.
-//! The Gleam compiler writes it so downstream modules (and language-server
-//! queries) can reason about a dependency's types and values without
-//! re-parsing the source. The bytes are a Cap'n Proto message with packed
-//! framing (a compact word-oriented encoding), laid out by the schema in
-//! the Gleam compiler's `compiler-core/schema.capnp`.
+//! The compiler writes it so downstream modules -- and language-server
+//! queries -- can reason about a dependency's types and values without
+//! re-parsing its source. If you are coming from Rust and have not worked
+//! with Gleam before: `.cache` plays a role analogous to `.class` metadata
+//! or a generated `.pb.rs`, but for the Gleam type system.
 //!
-//! If you are coming from Rust and have not worked with Gleam before:
-//! `.cache` plays a role analogous to `.class` metadata or a generated
-//! `.pb.rs`, but for the Gleam type system. The fields on [`ModuleInterface`]
-//! mirror what the Gleam compiler itself decodes, so a tool that walks
-//! module dependencies, builds a callgraph, or powers an LSP can read the
-//! same data the compiler uses.
+//! The bytes are `bincode` in its `legacy()` configuration -- little-endian,
+//! fixed-width integers -- of the compiler's own `ModuleInterface` struct.
+//! That encoding is **positional**: no field name or variant name reaches
+//! the wire, only declaration order and variant index. So the types in
+//! [`types`] are not a convenient re-modelling of Gleam's data, they are a
+//! field-for-field mirror, and a reordered field or a widened integer is a
+//! silent corruption rather than a decode error. The [`types`] module docs
+//! tabulate every place erly's spelling has to differ from Gleam's, and the
+//! `gleam-core` differential test in `tests/differential.rs` is what keeps
+//! the mirror honest.
+//!
+//! ## Supported Gleam versions
+//!
+//! **Gleam 1.16.0 and later, within the 1.16 series.** Gleam dropped Cap'n
+//! Proto for `bincode` + `serde` in 1.16.0 ("Switch from cap'n'proto to
+//! serde"), so caches from 1.15 and earlier are a different format and this
+//! crate rejects them.
+//!
+//! There is no compatibility window to maintain across that boundary: the
+//! Gleam build directory is stamped with the compiler version and deleted
+//! whenever it does not match
+//! (`compiler-core/src/build/project_compiler.rs`, `check_gleam_version`),
+//! so a 1.15-era cache cannot coexist with a 1.16 compiler. Whichever
+//! compiler is installed has already removed the other's caches.
+//!
+//! `ModuleInterface` is compiler-internal and carries no stability
+//! guarantee, so a future Gleam release may reshape it. A cache this crate
+//! cannot model surfaces as [`GleamCacheError::Decode`] or
+//! [`GleamCacheError::TrailingBytes`], never as silently wrong data. See
+//! `docs/crates/erly-gleam-cache.md` for the version-support policy.
 //!
 //! ## Main entry points
 //!
-//! - [`parse`] - decode the raw bytes of a `.cache` file into an owned
+//! - [`parse`] -- decode the raw bytes of a `.cache` file into an owned
 //!   [`ModuleInterface`]. The usual starting point.
-//! - [`probe`] - cheap byte-level check for the Cap'n Proto packed header.
-//!   Use it to route bytes to this parser when a tool handles several
+//! - [`encode`] -- the inverse.
+//! - [`probe`] -- cheap byte-level check for the cache framing. Use it to
+//!   route bytes to this parser when a tool handles several
 //!   compiler-artifact formats.
-//! - [`ModuleInterface`] - the decoded module: types, values, accessors,
-//!   references, and source-span mapping.
-//! - [`SCHEMA_FLOOR`] - the highest Gleam schema version this crate
-//!   understands. Caches demanding a newer version fail with
-//!   [`GleamCacheError::UnsupportedVersion`].
-//! - [`GleamCacheError`] - typed errors for framing failure, version
-//!   mismatch, non-UTF-8 text, and unrecognised union variants.
+//! - [`ModuleInterface`] -- the decoded module.
+//! - [`GleamCacheError`] -- typed decode and encode failures.
 //!
 //! ## Related crates
 //!
-//! - `erly-beam-format` - reads the `.beam` container Gleam also emits;
+//! - `erly-beam-format` -- reads the `.beam` container Gleam also emits;
 //!   use it for bytecode-level inspection where this crate covers the
 //!   type-level metadata.
-//! - `erly-etf` - decodes Erlang external term format payloads carried by
+//! - `erly-etf` -- decodes Erlang external term format payloads carried by
 //!   several `.beam` chunk types.
 //!
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. The decoder
-//! depends only on `capnp` and `thiserror` (plus `std`); the decoded
-//! [`ModuleInterface`] is fully owned (`Send + Sync + 'static`) with no
-//! borrows into the input slice. No `unsafe`, no panics on user input.
+//! depends only on `serde`, `bincode`, and `thiserror` (plus `std`); the
+//! decoded [`ModuleInterface`] is fully owned (`Send + Sync + 'static`)
+//! with no borrows into the input slice. No `unsafe`, no panics on user
+//! input.
 //!
-//! The schema is vendored from Gleam 1.15.0 and the decoder understands
-//! caches up to [`SCHEMA_FLOOR`]. Only decoding is supported; there is no
-//! encoder. Recursion depth is bounded by Cap'n Proto's
-//! `ReaderOptions::nesting_limit`; deeper nesting surfaces as
-//! [`GleamCacheError::Framing`].
+//! Input is bounded by [`MAX_CACHE_BYTES`] and by a matching `bincode` byte
+//! budget, so a corrupt length prefix fails cleanly rather than reserving
+//! the memory it claims to need. Nesting depth is not bounded -- see
+//! `docs/stewardship/resilience.md`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::unwrap_used, clippy::panic)]
 
-// Generated Cap'n Proto bindings for schema.capnp (vendored from
-// gleam-core at Gleam 1.15.0). Generated by capnpc-rust; do not
-// hand-edit. The allow block suppresses lints that apply to all
-// generated code. The file uses `crate::schema_capnp` self-references
-// so it must be a top-level module.
-#[rustfmt::skip]
-#[allow(
-    dead_code,
-    unused_qualifications,
-    clippy::all,
-    clippy::pedantic,
-    missing_debug_implementations,
-    missing_copy_implementations,
-    clippy::unwrap_used,
-    clippy::panic
-)]
-pub(crate) mod schema_capnp {
-    include!("cache_schema/schema_capnp.rs");
-}
-
-// Re-export under the cache_schema path for parse.rs import consistency.
-pub(crate) mod cache_schema {
-    pub(crate) use crate::schema_capnp;
-}
-
+pub mod bigint;
+pub mod bits;
 pub mod error;
+pub mod exhaustiveness;
+pub mod inline;
+pub mod types;
+pub mod version;
+
 pub(crate) mod parse;
 pub(crate) mod probe;
-pub mod types;
 
+pub use bigint::{BigInt, Sign};
 pub use error::GleamCacheError;
-pub use parse::{SCHEMA_FLOOR, parse};
-pub use probe::probe;
-pub use types::{
-    AccessorsMap, BitArraySegment, BitArraySegmentOption, Character, Constant, External, FieldMap,
-    Implementations, InferredVariant, LineNumbers, ModuleInterface, Publicity, Purity,
-    RecordAccessor, Reference, ReferenceKind, ReferenceMap, References, SrcSpan, Type,
-    TypeAliasConstructor, TypeConstructor, TypeValueConstructor, TypeValueConstructorParameter,
-    TypesVariantConstructors, ValueConstructor, ValueVariant, Version,
-};
+pub use parse::{MAX_CACHE_BYTES, encode, parse};
+pub use probe::{MAX_PROBE_NAME_LEN, probe};
+pub use types::ModuleInterface;
+pub use version::{Identifier, Version, VersionParseError};

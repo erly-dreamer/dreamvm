@@ -1,0 +1,157 @@
+//! Arbitrary-precision integer, wire-compatible with `num-bigint`'s
+//! `BigInt` serde representation.
+//!
+//! Gleam stores integer literals and bit-array sizes as `num_bigint::BigInt`.
+//! That crate's serde impl is a documented-stable two-element tuple:
+//!
+//! ```text
+//! (sign: i8, magnitude: Vec<u32>)
+//! ```
+//!
+//! where `sign` is `-1`, `0`, or `1` and `magnitude` holds base-2^32 digits
+//! least-significant first (`num-bigint-0.4.6/src/bigint/serde.rs` and
+//! `.../biguint/serde.rs`, both carrying an explicit "do not change the
+//! serialization format" comment). Mirroring the tuple rather than depending
+//! on `num-bigint` keeps this crate's dependency set to serde + bincode +
+//! thiserror.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Sign of a [`BigInt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Sign {
+    /// The value is negative.
+    Minus,
+    /// The value is exactly zero.
+    NoSign,
+    /// The value is positive.
+    Plus,
+}
+
+/// An arbitrary-precision signed integer.
+///
+/// Held as a sign plus base-2^32 magnitude digits, least-significant first,
+/// exactly as `num-bigint` writes them. [`Display`](std::fmt::Display)
+/// renders the decimal form.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BigInt {
+    sign: Sign,
+    magnitude: Vec<u32>,
+}
+
+impl BigInt {
+    /// Construct from a sign and base-2^32 magnitude digits (least
+    /// significant first).
+    #[must_use]
+    pub fn new(sign: Sign, magnitude: Vec<u32>) -> Self {
+        Self { sign, magnitude }
+    }
+
+    /// The sign of the value.
+    #[must_use]
+    pub fn sign(&self) -> Sign {
+        self.sign
+    }
+
+    /// The magnitude digits, base 2^32, least significant first.
+    #[must_use]
+    pub fn magnitude(&self) -> &[u32] {
+        &self.magnitude
+    }
+
+    /// The value as an `i64`, or `None` if it does not fit.
+    #[must_use]
+    pub fn to_i64(&self) -> Option<i64> {
+        let mut value: u128 = 0;
+        for (index, digit) in self.magnitude.iter().enumerate() {
+            if index >= 4 {
+                if *digit != 0 {
+                    return None;
+                }
+                continue;
+            }
+            value |= u128::from(*digit) << (32 * index);
+        }
+        match self.sign {
+            Sign::Minus => i64::try_from(value)
+                .ok()
+                .and_then(i64::checked_neg)
+                .or_else(|| (value == 1 << 63).then_some(i64::MIN)),
+            Sign::NoSign => Some(0),
+            Sign::Plus => i64::try_from(value).ok(),
+        }
+    }
+}
+
+impl std::fmt::Display for BigInt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Repeated division of the base-2^32 magnitude by 10^9, collecting
+        // nine decimal digits per pass.
+        const CHUNK: u64 = 1_000_000_000;
+
+        let mut digits: Vec<u32> = self.magnitude.clone();
+        while digits.last() == Some(&0) {
+            let _ = digits.pop();
+        }
+        if digits.is_empty() {
+            return f.write_str("0");
+        }
+
+        let mut chunks: Vec<u32> = Vec::new();
+        while !digits.is_empty() {
+            let mut remainder: u64 = 0;
+            for digit in digits.iter_mut().rev() {
+                let current = (remainder << 32) | u64::from(*digit);
+                *digit = u32::try_from(current / CHUNK).unwrap_or(u32::MAX);
+                remainder = current % CHUNK;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            chunks.push(remainder as u32);
+            while digits.last() == Some(&0) {
+                let _ = digits.pop();
+            }
+        }
+
+        if self.sign == Sign::Minus {
+            f.write_str("-")?;
+        }
+        let mut chunks = chunks.into_iter().rev();
+        // The most significant chunk is written without zero padding.
+        match chunks.next() {
+            Some(first) => write!(f, "{first}")?,
+            None => return f.write_str("0"),
+        }
+        for chunk in chunks {
+            write!(f, "{chunk:09}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for BigInt {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let sign: i8 = match self.sign {
+            Sign::Minus => -1,
+            Sign::NoSign => 0,
+            Sign::Plus => 1,
+        };
+        (sign, &self.magnitude).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BigInt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (sign, magnitude) = <(i8, Vec<u32>)>::deserialize(deserializer)?;
+        let sign = match sign {
+            -1 => Sign::Minus,
+            0 => Sign::NoSign,
+            1 => Sign::Plus,
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "BigInt sign must be -1, 0, or 1, got {other}"
+                )));
+            }
+        };
+        Ok(Self { sign, magnitude })
+    }
+}

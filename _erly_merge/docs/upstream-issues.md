@@ -461,3 +461,46 @@ the entry; we keep ours byte-faithful until upstream changes it.
   over a `WSTACK` and has no depth ceiling. A fixed depth limit would
   be the wrong fix here -- it would reject terms the rest of OTP
   accepts.
+
+---
+
+## Gleam `gleam-core` 1.16.0 does not compile against `ecow` 0.3, which its own `ecow = "0"` requirement allows
+
+- **Project / module:** `gleam-lang/gleam`, `compiler-core`
+- **Found while:** wiring `gleam-core` in as the differential
+  oracle for `erly-gleam-cache` after Gleam 1.16.0 moved the
+  module-cache format from Cap'n Proto to `bincode` + `serde`.
+- **Status:** noted
+- **Body:**
+
+  `compiler-core/Cargo.toml` declares `ecow = { workspace = true,
+  features = ["serde"] }` against a workspace requirement of
+  `ecow = "0"`. Cargo reads `"0"` as `^0`, which admits both the
+  0.2 and 0.3 compatibility ranges, and the checked-in
+  `Cargo.lock` resolves 0.2.6.
+
+  Any consumer that depends on `gleam-core` without that lockfile
+  -- a git dependency, or a fresh `cargo build` in a tree whose
+  lock is regenerated -- resolves `ecow` 0.3.0 and fails to
+  compile with six `E0282` / `E0283` type-annotation errors. The
+  first is `compiler-core/src/javascript/expression.rs:202`:
+
+  ```rust
+  if function_name.as_ref() == name {
+  ```
+
+  `ecow` 0.3 added `PartialEq<EcoString>` impls for `str`, `&str`,
+  and `String`, so the target type of `as_ref()` is no longer
+  inferable.
+
+  This is a genuine defect rather than a surprising-but-correct
+  behaviour: the declared requirement admits a version the crate
+  does not build against, and the published `Cargo.lock` is the
+  only thing hiding it. `gleam-core` is not published to
+  crates.io, so the lockfile is always present for the compiler's
+  own build -- which is presumably why it has gone unnoticed.
+
+  Either the requirement should be tightened to `ecow = "0.2"`, or
+  the ambiguous comparisons should be annotated. erly works around
+  it by pinning `ecow` to 0.2.6 in the workspace lockfile; see
+  `docs/crates/erly-gleam-cache.md`.

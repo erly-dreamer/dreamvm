@@ -1,52 +1,53 @@
-//! Error type for Gleam cache decode failures.
-#![allow(missing_docs)]
+//! Error type for Gleam cache decode and encode failures.
 
-use crate::types::Version;
-
-/// Errors that can occur while decoding a Gleam `.cache` file.
+/// Errors that can occur while decoding or encoding a Gleam `.cache` file.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GleamCacheError {
-    /// Cap'n Proto framing failure (truncated input, invalid header,
-    /// malformed packed-encoding stream).
-    #[error("Cap'n Proto framing error: {detail}")]
-    Framing { detail: String },
-
-    /// `requiredVersion` in the cache exceeds the schema floor this crate
-    /// vendors. The cache was written by a Gleam release whose schema this
-    /// crate does not yet understand.
-    #[error(
-        "cache requires Gleam >= {cache_required}, but this crate only understands up to {crate_schema}"
-    )]
-    UnsupportedVersion {
-        cache_required: Version,
-        crate_schema: Version,
+    /// The input is larger than [`crate::MAX_CACHE_BYTES`].
+    ///
+    /// Checked before any allocation, so a corrupt or hostile file cannot
+    /// make the decoder reserve memory proportional to a length prefix it
+    /// invented.
+    #[error("cache is {len} bytes, over the {limit} byte limit")]
+    TooLarge {
+        /// Length of the rejected input.
+        len: usize,
+        /// The limit it exceeded.
+        limit: usize,
     },
 
-    /// A field declared `Text` in the schema decoded as non-UTF-8 bytes.
-    /// Gleam itself rejects non-UTF-8 source, so this is a corruption
-    /// indicator.
-    #[error("non-UTF-8 bytes in field `{field}`: {detail}")]
-    InvalidUtf8 { field: &'static str, detail: String },
+    /// The bytes are not a well-formed encoding of a module interface:
+    /// truncated input, a length prefix that runs off the end, an
+    /// out-of-range enum discriminant, non-UTF-8 in a string field, or a
+    /// version string that does not parse.
+    #[error("malformed Gleam cache")]
+    Decode {
+        /// The underlying `bincode` failure.
+        #[source]
+        source: bincode::error::DecodeError,
+    },
 
-    /// A union variant in the schema is unset or carries an out-of-range tag.
-    /// Surfaces the schema field so a debugging caller can correlate against
-    /// `schema.capnp`.
-    #[error("unrecognised union variant in schema node `{schema_node}`")]
-    InvalidUnion { schema_node: &'static str },
-}
+    /// The bytes decoded as a module interface but did not use all of the
+    /// input.
+    ///
+    /// A Gleam cache holds exactly one module interface, so trailing bytes
+    /// mean the file is not what it claims to be -- most often a cache
+    /// written by a Gleam release whose `ModuleInterface` has fields this
+    /// crate does not model.
+    #[error("decoded {consumed} of {len} bytes; {} trailing bytes", .len - .consumed)]
+    TrailingBytes {
+        /// Bytes the decode consumed.
+        consumed: usize,
+        /// Bytes supplied.
+        len: usize,
+    },
 
-impl From<capnp::Error> for GleamCacheError {
-    fn from(e: capnp::Error) -> Self {
-        GleamCacheError::Framing {
-            detail: e.to_string(),
-        }
-    }
-}
-
-impl From<capnp::NotInSchema> for GleamCacheError {
-    fn from(e: capnp::NotInSchema) -> Self {
-        GleamCacheError::Framing {
-            detail: e.to_string(),
-        }
-    }
+    /// The module interface could not be encoded.
+    #[error("could not encode Gleam cache")]
+    Encode {
+        /// The underlying `bincode` failure.
+        #[source]
+        source: bincode::error::EncodeError,
+    },
 }
