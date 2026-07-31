@@ -100,6 +100,15 @@ pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError>;
 /// to decompress once and then inspect raw tar bytes or pass them
 /// to multiple downstream callers independently.
 pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Cow<[u8]>, ReleaseError>;
+
+/// The same, under a caller-supplied output ceiling. Returns
+/// `GzipOutputTooLarge` once decompression would exceed
+/// `max_output_bytes`. Non-gzip input is returned borrowed and is
+/// never measured against the ceiling.
+pub fn decompress_if_gzip_limited(
+    bytes: &[u8],
+    max_output_bytes: usize,
+) -> Result<Cow<[u8]>, ReleaseError>;
 ```
 
 `from_tarball_bytes` is the primary entry. It takes the
@@ -351,6 +360,9 @@ pub enum ReleaseError {
     /// the input slice). The message points the caller at
     /// `decompress_if_gzip`. Replaces a cryptic Tar parse failure.
     GzipNotDecompressed,
+    /// Gzip decompression produced more bytes than the caller's limit.
+    /// Only `decompress_if_gzip_limited` returns this.
+    GzipOutputTooLarge { limit: usize },
     /// Tar archive walking failed. The typed io::Error source is
     /// preserved (the tar crate wraps its internal TarError into an
     /// io::Error before returning, keeping the kind intact).
@@ -588,6 +600,21 @@ Gzip and tar parsing trust the underlying crates (`flate2`,
 surface as typed `ReleaseError::Gzip` / `Tar` rather than
 panics.
 
+**Decompression is bounded by the caller, not by the crate.**
+`decompress_if_gzip` inflates without a ceiling, which is the
+right default under the same-access caveat below but is a
+decompression-bomb shape for a tarball that arrived from
+elsewhere. `decompress_if_gzip_limited` takes the ceiling as a
+parameter. The bound cannot come from the stream -- gzip's
+`ISIZE` trailer is modulo 2^32 and sits after the data, so it
+cannot size an allocation made before reading -- and it cannot
+be a constant erly picks: real releases decompress to hundreds
+of megabytes (see Performance budget), so any constant would
+either reject legitimate releases or fail to bound a hostile
+one. This is the one place erly-release diverges from
+`erly-etf`, which *can* pick a 32 MiB cap because the ETF
+compressed wrapper declares its size up front.
+
 Same-access caveat: a user walking their own release.
 
 ## Performance budget
@@ -616,9 +643,10 @@ Same-access caveat: a user walking their own release.
   `<App>.app` slices through the typed accessors, plus hand-built
   tarballs for the `sys.config` and `vm.args` accessors; covers the
   `None` (absent-entry) arms and typed-parse-error surfaces.
-- **`tests/unit_walk_errors.rs`** (23 tests). Per-`ReleaseError`-
+- **`tests/unit_walk_errors.rs`** (25 tests). Per-`ReleaseError`-
   variant paths from hand-constructed malformed tarballs, plus
-  auxiliary `releases/` subdirectory classification.
+  auxiliary `releases/` subdirectory classification and the
+  `decompress_if_gzip_limited` output ceiling.
 - **`tests/unit_path_traversal.rs`** (7 tests). Path traversal
   rejection tests (`../`, absolute paths).
 - **`tests/rel_source_bytes.rs`** (4 tests). `from_rel_source_bytes`
@@ -628,7 +656,7 @@ Same-access caveat: a user walking their own release.
 - **`tests/proptest_rel_round_trip.rs`** (5 tests). `from_rel_term` /
   `rel_to_term` round-trip property tests plus concrete print
   assertions.
-- **`src/walk.rs` inline tests** (5 tests). Path-role classification
+- **`src/walk.rs` inline tests** (6 tests). Path-role classification
   coverage for the canonical tarball walk helper.
 - **`tests/registry.rs`** (17 tests). The `RELEASES` registry
   reader/writer. Spine fixture is a real OTP-29.0.1-produced

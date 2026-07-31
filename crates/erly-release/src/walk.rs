@@ -85,16 +85,63 @@ use crate::types::{ApplicationDir, Release};
 /// # }
 /// ```
 pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ReleaseError> {
-    if bytes.starts_with(b"\x1f\x8b") {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| ReleaseError::Gzip { source: e })?;
-        Ok(Cow::Owned(out))
-    } else {
-        Ok(Cow::Borrowed(bytes))
+    decompress_if_gzip_limited(bytes, usize::MAX)
+}
+
+/// Decompress gzip bytes under a caller-supplied output ceiling.
+///
+/// Identical to [`decompress_if_gzip`] except that decompression stops and
+/// returns [`ReleaseError::GzipOutputTooLarge`] once the output would exceed
+/// `max_output_bytes`. Non-gzip input is returned borrowed and is never
+/// measured against the limit -- it is already in the caller's memory.
+///
+/// # Choosing a limit
+///
+/// The gzip format carries no trustworthy uncompressed size: the `ISIZE`
+/// trailer is modulo 2^32 and sits after the data, so it cannot bound an
+/// allocation made before reading. That leaves the ceiling as a caller
+/// policy, which is why this crate does not pick one. A release built by the
+/// caller's own toolchain is the trust model this crate documents, and real
+/// releases decompress to hundreds of megabytes -- any constant erly picked
+/// would either reject legitimate releases or fail to bound a hostile one.
+///
+/// Callers that accept a tarball from somewhere else should use this
+/// function with a ceiling drawn from their own budget; callers unpacking a
+/// release they built can use [`decompress_if_gzip`].
+///
+/// # Errors
+///
+/// - [`ReleaseError::Gzip`] if the stream is not valid gzip.
+/// - [`ReleaseError::GzipOutputTooLarge`] if the output exceeds
+///   `max_output_bytes`.
+pub fn decompress_if_gzip_limited(
+    bytes: &[u8],
+    max_output_bytes: usize,
+) -> Result<Cow<'_, [u8]>, ReleaseError> {
+    if !bytes.starts_with(b"\x1f\x8b") {
+        return Ok(Cow::Borrowed(bytes));
     }
+
+    // Read one byte past the ceiling so overshoot is detectable rather than
+    // silently truncating the archive into a `Tar` parse failure.
+    let read_bound = max_output_bytes.saturating_add(1) as u64;
+    let mut decoder = GzDecoder::new(bytes).take(read_bound);
+
+    // Deflate never expands, so the compressed length is a guaranteed-useful
+    // floor for the output and reserving it costs nothing: those bytes are
+    // already resident. `read_to_end` otherwise grows from zero, doubling its
+    // way through a multi-megabyte archive.
+    let mut out = Vec::with_capacity(bytes.len().min(max_output_bytes));
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| ReleaseError::Gzip { source: e })?;
+
+    if out.len() > max_output_bytes {
+        return Err(ReleaseError::GzipOutputTooLarge {
+            limit: max_output_bytes,
+        });
+    }
+    Ok(Cow::Owned(out))
 }
 
 /// Walk a tar archive (uncompressed) and assemble a typed [`Release`].
@@ -175,31 +222,30 @@ impl TarWalker {
         for entry_result in entries {
             let entry = entry_result.map_err(|e| ReleaseError::Tar { source: e })?;
 
-            // Get path as UTF-8 string.
-            let path_str = {
-                let path = entry.path().map_err(|e| ReleaseError::Tar { source: e })?;
-                path.to_str()
-                    .ok_or_else(|| ReleaseError::NonUtf8Path {
-                        detail: path.to_string_lossy().into_owned(),
-                    })?
-                    .to_owned()
-            };
-
             // Skip directory entries (no data, just structural).
             if entry.header().entry_type().is_dir() {
                 continue;
             }
 
+            // The path borrows the entry's header buffer; every accessor
+            // below takes `&self`, so nothing here needs an owned copy. Only
+            // the classifier's terminal slots retain a path, and they own
+            // exactly one copy each.
+            let path = entry.path().map_err(|e| ReleaseError::Tar { source: e })?;
+            let path_str = path.to_str().ok_or_else(|| ReleaseError::NonUtf8Path {
+                detail: path.to_string_lossy().into_owned(),
+            })?;
+
             // Validate and normalize: reject `..` / absolute paths; strip `.`
             // components and leading `./` so paths are canonical before
             // classification and duplicate-path detection.
-            let path_str = reject_path_traversal(&path_str)?;
+            let path_str = reject_path_traversal(path_str)?;
 
             // Record the byte offset of this entry's data in the archive.
             let data_offset = entry.raw_file_position() as usize;
             let data_len = entry.size() as usize;
 
-            self.classify_entry(path_str, data_offset, data_len)?;
+            self.classify_entry(&path_str, data_offset, data_len)?;
         }
 
         Ok(())
@@ -207,22 +253,29 @@ impl TarWalker {
 
     fn classify_entry(
         &mut self,
-        path: String,
+        path: &str,
         offset: usize,
         len: usize,
     ) -> Result<(), ReleaseError> {
-        let components: Vec<&str> = path.splitn(4, '/').collect();
+        // Four components is all the classifier discriminates on, so the
+        // split lands in a fixed-size array rather than a per-entry `Vec`.
+        let mut buf = [""; 4];
+        let mut n = 0;
+        for (slot, component) in buf.iter_mut().zip(path.splitn(4, '/')) {
+            *slot = component;
+            n += 1;
+        }
 
-        match components.as_slice() {
+        match &buf[..n] {
             ["lib", app_vsn, rest @ ..] => {
-                self.classify_lib_entry(&path, app_vsn, rest, offset, len)?;
+                self.classify_lib_entry(path, app_vsn, rest, offset, len)?;
             }
             ["releases", vsn, rest @ ..] => {
-                self.classify_releases_entry(&path, vsn, rest, offset, len)?;
+                self.classify_releases_entry(path, vsn, rest, offset, len)?;
             }
             _ => {
                 // Catch-all extras (erts-<Vsn>/..., top-level files, etc.)
-                self.extras.push((path, offset, len));
+                self.extras.push((path.to_owned(), offset, len));
             }
         }
 
@@ -244,16 +297,17 @@ impl TarWalker {
                 detail: format!("directory name {app_vsn:?} does not match <App>-<Vsn> pattern"),
             })?;
 
-        let key = app_name.clone();
-        let dir_path = format!("lib/{app_vsn}");
-
+        // `parse_app_vsn_dir` borrows out of `app_vsn`, so the only owned
+        // strings here are the accumulator's own, built once per application
+        // rather than once per file entry. A release holds thousands of
+        // entries across a handful of applications.
         let acc = self
             .app_accumulators
-            .entry(key)
+            .entry(app_name.to_owned())
             .or_insert_with(|| AppAccumulator {
-                name_str: app_name.clone(),
-                vsn: app_vsn_str.clone(),
-                dir_path: dir_path.clone(),
+                name_str: app_name.to_owned(),
+                vsn: app_vsn_str.to_owned(),
+                dir_path: format!("lib/{app_vsn}"),
                 ..Default::default()
             });
 
@@ -276,7 +330,7 @@ impl TarWalker {
                             paths: vec![prev_path, full_path.to_owned()],
                         });
                     }
-                } else if *filename == format!("{app_name}.app") {
+                } else if filename.strip_suffix(".app") == Some(app_name) {
                     if let Some((ref prev_path, _, _)) = acc.app_file {
                         return Err(ReleaseError::DuplicatePath {
                             role: "app_file",
@@ -284,7 +338,7 @@ impl TarWalker {
                         });
                     }
                     acc.app_file = Some((full_path.to_owned(), offset, len));
-                } else if *filename == format!("{app_name}.appup") {
+                } else if filename.strip_suffix(".appup") == Some(app_name) {
                     if let Some((ref prev_path, _, _)) = acc.appup_file {
                         return Err(ReleaseError::DuplicatePath {
                             role: "appup_file",
@@ -550,7 +604,7 @@ impl TarWalker {
 /// This correctly handles app names that contain hyphens (like a future
 /// `some-app-1.2.3`) and rejects entries where no digit-prefixed version
 /// part exists (like `no-version-here`).
-fn parse_app_vsn_dir(dir: &str) -> Option<(String, String)> {
+fn parse_app_vsn_dir(dir: &str) -> Option<(&str, &str)> {
     // Scan right-to-left; stop at the first `-` immediately followed by a digit.
     let bytes = dir.as_bytes();
     let mut split_pos = None;
@@ -561,8 +615,8 @@ fn parse_app_vsn_dir(dir: &str) -> Option<(String, String)> {
         }
     }
     let pos = split_pos?;
-    let app = dir[..pos].to_owned();
-    let vsn = dir[pos + 1..].to_owned();
+    let app = &dir[..pos];
+    let vsn = &dir[pos + 1..];
     if app.is_empty() || vsn.is_empty() {
         return None;
     }
@@ -575,26 +629,44 @@ fn parse_app_vsn_dir(dir: &str) -> Option<(String, String)> {
 /// like `lib/./kernel-9.0/./ebin/./kernel.beam` round-trip consistently
 /// with `lib/kernel-9.0/ebin/kernel.beam` for duplicate-path detection.
 /// Returns the normalized path on success.
-fn reject_path_traversal(path: &str) -> Result<String, ReleaseError> {
+fn reject_path_traversal(path: &str) -> Result<Cow<'_, str>, ReleaseError> {
     if path.starts_with('/') {
         return Err(ReleaseError::PathTraversal {
             path: path.to_owned(),
         });
     }
-    let mut normalized = Vec::new();
+
+    // Scan first. A tar entry written by `systools:make_tar` is already
+    // canonical, so the common case borrows and the rebuild below only runs
+    // for the paths that actually carry `.` or a doubled separator.
+    let mut needs_rebuild = false;
     for component in path.split('/') {
         if component == ".." {
             return Err(ReleaseError::PathTraversal {
                 path: path.to_owned(),
             });
         }
-        // Skip `.` components and empty components from leading/trailing slashes.
+        // `.` components and the empty components produced by leading,
+        // trailing, or doubled separators are dropped.
+        if component == "." || component.is_empty() {
+            needs_rebuild = true;
+        }
+    }
+    if !needs_rebuild {
+        return Ok(Cow::Borrowed(path));
+    }
+
+    let mut normalized = String::with_capacity(path.len());
+    for component in path.split('/') {
         if component == "." || component.is_empty() {
             continue;
         }
-        normalized.push(component);
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(component);
     }
-    Ok(normalized.join("/"))
+    Ok(Cow::Owned(normalized))
 }
 
 /// Slice `bytes[offset..offset + len]`, returning a `ReleaseError::Tar`
@@ -627,30 +699,21 @@ mod tests {
 
     #[test]
     fn test_parse_app_vsn_dir() {
-        assert_eq!(
-            parse_app_vsn_dir("kernel-10.5"),
-            Some(("kernel".into(), "10.5".into()))
-        );
-        assert_eq!(
-            parse_app_vsn_dir("stdlib-6.0"),
-            Some(("stdlib".into(), "6.0".into()))
-        );
-        assert_eq!(
-            parse_app_vsn_dir("wx-2.4.1"),
-            Some(("wx".into(), "2.4.1".into()))
-        );
+        assert_eq!(parse_app_vsn_dir("kernel-10.5"), Some(("kernel", "10.5")));
+        assert_eq!(parse_app_vsn_dir("stdlib-6.0"), Some(("stdlib", "6.0")));
+        assert_eq!(parse_app_vsn_dir("wx-2.4.1"), Some(("wx", "2.4.1")));
         assert_eq!(
             parse_app_vsn_dir("crypto-5.5.2.2"),
-            Some(("crypto".into(), "5.5.2.2".into()))
+            Some(("crypto", "5.5.2.2"))
         );
         // Hyphenated app names: split at the LAST `-` followed by a digit.
         assert_eq!(
             parse_app_vsn_dir("some-app-1.0.0"),
-            Some(("some-app".into(), "1.0.0".into()))
+            Some(("some-app", "1.0.0"))
         );
         assert_eq!(
             parse_app_vsn_dir("multi-word-name-2.7.3"),
-            Some(("multi-word-name".into(), "2.7.3".into()))
+            Some(("multi-word-name", "2.7.3"))
         );
         assert_eq!(parse_app_vsn_dir("no-version-here"), None);
         assert_eq!(parse_app_vsn_dir("noversion"), None);
@@ -673,6 +736,23 @@ mod tests {
     fn test_path_traversal_ok() {
         assert!(reject_path_traversal("lib/kernel-10.5/ebin/kernel.beam").is_ok());
         assert!(reject_path_traversal("releases/1.0/myapp.rel").is_ok());
+    }
+
+    /// A canonical path -- what `systools:make_tar` writes for every entry --
+    /// must come back borrowed. The rebuild branch exists for the paths that
+    /// actually carry `.` or a doubled separator, and a release holds
+    /// thousands of entries.
+    #[test]
+    fn test_canonical_path_is_not_reallocated() {
+        let path = "lib/kernel-10.5/ebin/kernel.beam";
+        assert!(matches!(
+            reject_path_traversal(path).unwrap(),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            reject_path_traversal("./lib/kernel-10.5/ebin/kernel.beam").unwrap(),
+            Cow::Owned(_)
+        ));
     }
 
     #[test]

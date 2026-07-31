@@ -6,7 +6,9 @@
 
 use std::error::Error;
 
-use erly_release::{ReleaseError, decompress_if_gzip, from_tarball_bytes};
+use erly_release::{
+    ReleaseError, decompress_if_gzip, decompress_if_gzip_limited, from_tarball_bytes,
+};
 
 // ---------------------------------------------------------------------------
 // Tarball builder helpers
@@ -66,6 +68,51 @@ fn test_gzip_invalid_bytes() {
         matches!(err, ReleaseError::Gzip { .. }),
         "expected Gzip, got {err}"
     );
+}
+
+/// The output ceiling is a caller policy, not something read out of the
+/// stream: gzip's `ISIZE` trailer is modulo 2^32 and sits after the data.
+/// A stream that inflates past the ceiling must surface
+/// `GzipOutputTooLarge` rather than a silently truncated archive.
+#[test]
+fn test_decompress_ceiling_rejects_oversized_output() {
+    use std::io::Write;
+
+    // 64 KiB of zeros compresses to a couple of hundred bytes: the classic
+    // decompression-bomb ratio in miniature.
+    let payload = vec![0u8; 64 * 1024];
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&payload).expect("gzip write");
+    let gzipped = encoder.finish().expect("gzip finish");
+    assert!(
+        gzipped.len() < payload.len(),
+        "fixture must actually compress"
+    );
+
+    let err = decompress_if_gzip_limited(&gzipped, 1024).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::GzipOutputTooLarge { limit: 1024 }),
+        "expected GzipOutputTooLarge, got {err}"
+    );
+
+    // At and above the true size the same stream decompresses cleanly.
+    let out = decompress_if_gzip_limited(&gzipped, payload.len()).expect("exact ceiling fits");
+    assert_eq!(out.as_ref(), payload.as_slice());
+    assert_eq!(
+        decompress_if_gzip(&gzipped)
+            .expect("unbounded form")
+            .as_ref(),
+        payload.as_slice()
+    );
+}
+
+/// Non-gzip input is never measured against the ceiling -- it is already in
+/// the caller's memory and is returned borrowed.
+#[test]
+fn test_decompress_ceiling_ignores_non_gzip_input() {
+    let bytes: &[u8] = b"this is a plain tar archive, no gzip magic here";
+    let result = decompress_if_gzip_limited(bytes, 1).expect("non-gzip pass-through");
+    assert!(matches!(result, std::borrow::Cow::Borrowed(_)));
 }
 
 /// A gzip stream truncated mid-body surfaces as `Gzip` carrying an

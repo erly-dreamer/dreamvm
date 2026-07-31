@@ -45,6 +45,18 @@ pub enum ReleaseError {
     )]
     GzipNotDecompressed,
 
+    /// Gzip decompression produced more bytes than the caller's limit.
+    ///
+    /// Only [`crate::decompress_if_gzip_limited`] returns this. The gzip
+    /// format carries no trustworthy uncompressed size (the `ISIZE` trailer
+    /// is modulo 2^32 and sits *after* the data), so the bound has to be a
+    /// caller policy rather than something read out of the stream.
+    #[error("gzip output exceeded the {limit}-byte limit")]
+    GzipOutputTooLarge {
+        /// The limit the caller passed, in bytes.
+        limit: usize,
+    },
+
     /// Tar archive walking failed.
     ///
     /// The typed [`io::Error`] source is preserved so callers can inspect

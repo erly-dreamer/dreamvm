@@ -48,3 +48,6 @@ toml = "0.8"
 tar = { workspace = true }
 # Used by tests/registry.rs to construct the expected LibEntry atoms.
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+# Used by tests/unit_walk_errors.rs to build gzip streams for the
+# decompress-ceiling tests.
+flate2 = { workspace = true }

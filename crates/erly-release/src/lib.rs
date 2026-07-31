@@ -133,7 +133,7 @@ pub use registry::{
 pub use registry_io::{ensure_releases, read_releases, write_releases, write_releases_atomic};
 pub use rel::from_rel_term;
 pub use types::{ApplicationDir, RelApplication, RelSpec, RelWarning, Release};
-pub use walk::{decompress_if_gzip, from_tarball_bytes};
+pub use walk::{decompress_if_gzip, decompress_if_gzip_limited, from_tarball_bytes};
 
 /// Parse `.rel` source bytes directly into a typed [`RelSpec`].
 ///
