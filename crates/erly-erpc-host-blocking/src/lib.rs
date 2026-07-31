@@ -99,3 +99,9 @@ mod host;
 pub use erly_erpc_host_core::{ErpcCall, ErpcOutcome};
 pub use error::ErpcHostError;
 pub use host::{ErpcEvent, ErpcHost};
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_blocking::{Node, NodeError, NodeEvent};
+pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};

@@ -30,3 +30,10 @@ mod outcome;
 pub use call::ErpcCall;
 pub use decode::{DecodedRequest, build_outcome_term, build_panic_term, decode_erpc_request};
 pub use outcome::ErpcOutcome;
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_node_substrate::SpawnRequest;
+pub use erly_symbols::{Atom, Pid, Ref};

@@ -203,6 +203,20 @@ arbitrary `spawn_request` traffic is out of this crate's domain.
 
 ---
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Node`, `NodeError`, `NodeEvent` (from `erly-node-blocking`) -- the
+  node, mailbox and event types this bridge's public functions take and
+  return.
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  substrate trait and event types this crate's public methods are generic
+  over.
+
 ## Runtime stance
 
 Runtime-specific at the host tier: depends on `erly-node-blocking`
