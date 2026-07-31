@@ -333,12 +333,13 @@ pub fn is_safe_to_load(
     module: &Atom,
 ) -> bool;
 
-/// Pids currently holding old code for `module`. Empty if no old
-/// version exists or no processes are holding it.
-pub fn processes_holding_old(
-    snap: &Snapshot,
+/// Pids currently holding old code for `module`, borrowed out of
+/// the snapshot. Empty if the module is not loaded, no old version
+/// exists, or no processes are holding it.
+pub fn processes_holding_old<'a>(
+    snap: &'a Snapshot,
     module: &Atom,
-) -> BTreeSet<Pid>;
+) -> &'a BTreeSet<Pid>;
 
 /// All currently-loaded module versions across the snapshot. Pairs
 /// are `(module, version)` for each live version (current + old

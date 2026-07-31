@@ -507,7 +507,7 @@ fn processes_holding_old_with_holders() {
         module.clone(),
         state_current_old_with_holders("2.0.0", "1.0.0", holders.clone()),
     );
-    assert_eq!(processes_holding_old(&snap, &module), holders);
+    assert_eq!(processes_holding_old(&snap, &module), &holders);
 }
 
 #[test]

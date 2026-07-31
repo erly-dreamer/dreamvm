@@ -84,16 +84,25 @@ pub fn is_safe_to_load_file(snap: &Snapshot, module: &Atom) -> bool {
 
 /// Pids currently holding old code for `module`.
 ///
+/// Borrows out of the snapshot: the set is a field of [`ModuleState`], so a
+/// caller that only iterates or tests membership pays nothing. Callers that
+/// need it to outlive the snapshot clone it themselves.
+///
 /// Returns an empty set when the module is not loaded, when no old version
-/// exists, or when no processes are holding it.
+/// exists, or when no processes are holding it -- the same uniform "empty
+/// means none" contract in all three cases.
 ///
 /// Analogue of `erlang:check_process_code/2` applied across all known
 /// processes in the snapshot.
-pub fn processes_holding_old(snap: &Snapshot, module: &Atom) -> BTreeSet<Pid> {
+///
+/// [`ModuleState`]: crate::ModuleState
+pub fn processes_holding_old<'a>(snap: &'a Snapshot, module: &Atom) -> &'a BTreeSet<Pid> {
+    /// The "not loaded / nothing held" answer, so the uniform empty-set
+    /// contract costs no allocation.
+    static NONE: BTreeSet<Pid> = BTreeSet::new();
     snap.modules
         .get(module)
-        .map(|s| s.holders_of_old.clone())
-        .unwrap_or_default()
+        .map_or(&NONE, |s| &s.holders_of_old)
 }
 
 /// All currently-loaded module versions across the snapshot.
