@@ -94,15 +94,6 @@ erly-cluster-mutate	erly_code::PurgeResult	domain-module type, nameable as erly_
 erly-cluster-mutate	erly_code::SoftPurgeResult	domain-module type, nameable as erly_cluster_mutate::code::SoftPurgeResult: code.rs re-exports it and the root's own signatures spell code::SoftPurgeResult, so no caller needs an erly-code dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-cluster-mutate	erly_supervisor::RestartChildOk	domain-module type, nameable as erly_cluster_mutate::supervisor::RestartChildOk: supervisor.rs re-exports it and the root's own signatures spell supervisor::RestartChildOk, so no caller needs an erly-supervisor dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
 erly-cluster-mutate	erly_supervisor::StartChildResult	domain-module type, nameable as erly_cluster_mutate::supervisor::StartChildResult: supervisor.rs re-exports it and the root's own signatures spell supervisor::StartChildResult, so no caller needs an erly-supervisor dep. A root pub use would give one type two names inside one crate and contradict the signatures that return it.
-erly-code	erly_etf::Term	todo:pre-dates-the-gate
-erly-code	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-code-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-code-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-code-blocking	erly_etf::Term	todo:pre-dates-the-gate
-erly-code-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-code-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-code-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-code-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-code-host-blocking	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
 erly-code-host-blocking	erly_node_blocking::Mailbox	todo:pre-dates-the-gate
 erly-code-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
@@ -120,12 +111,6 @@ erly-code-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
 erly-code-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
 erly-code-server-model	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-code-server-model	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-code-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-code-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-code-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-code-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-code-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-code-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-companion-beams	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-config	erly_erl_term::ParseError	todo:pre-dates-the-gate
 erly-config	erly_etf::Term	todo:pre-dates-the-gate
