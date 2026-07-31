@@ -719,6 +719,59 @@ fn print_expr_float() {
 }
 
 #[test]
+fn print_expr_float_always_carries_a_decimal_point() {
+    // Rust's Display for f64 renders 1.0 as "1" and 1e16 as
+    // "10000000000000000"; erl_scan reads both as integer tokens, so
+    // the printer has to put the decimal point back. The end-to-end
+    // proof is `float_literals_round_trip` in round_trip_realotp.rs;
+    // this pins the rendering without needing the BEAM toolchain.
+    for (value, expected) in [
+        (1.0_f64, "1.0"),
+        (-2.0, "-2.0"),
+        (0.0, "0.0"),
+        (1e16, "10000000000000000.0"),
+        (1e-10, "0.0000000001"),
+        (3.5, "3.5"),
+    ] {
+        let form = Form::Function {
+            name: a("f"),
+            arity: 0,
+            clauses: vec![fn_clause(
+                vec![],
+                vec![Expr::Float {
+                    value: EtfFloat::try_from(value).unwrap(),
+                    anno: anno(),
+                }],
+            )],
+            anno: anno(),
+        };
+        let out = print_form(&form);
+        assert!(
+            out.contains(expected),
+            "{value:?} should render as {expected}, got: {out}"
+        );
+    }
+}
+
+#[test]
+fn print_term_float_always_carries_a_decimal_point() {
+    // Same rule on the raw-Term path, used for -compile options and
+    // wild attribute values.
+    for (value, expected) in [(1.0_f64, "1.0"), (-2.0, "-2.0"), (3.5, "3.5")] {
+        let form = Form::WildAttribute {
+            name: a("some_attr"),
+            value: Term::Float(EtfFloat::try_from(value).unwrap()),
+            anno: anno(),
+        };
+        let out = print_form(&form);
+        assert!(
+            out.contains(expected),
+            "{value:?} should render as {expected}, got: {out}"
+        );
+    }
+}
+
+#[test]
 fn print_expr_atom() {
     let form = Form::Function {
         name: a("f"),

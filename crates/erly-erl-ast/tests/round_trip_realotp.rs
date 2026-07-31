@@ -103,6 +103,139 @@ fn nested_round_trips() {
     assert_round_trips(NESTED_BEAM, "nested");
 }
 
+/// Float literals the printer has to render so `erl_scan` reads them
+/// back as floats.
+///
+/// Rust's `Display` for `f64` drops the fractional part of an
+/// integer-valued float, so `1.0` renders as `1` and `1e16` as
+/// `10000000000000000` -- both of which `erl_scan` tokenises as
+/// integers, silently turning `Expr::Float` into `Expr::Integer` across
+/// the round trip. `Debug` is not a fix either: it keeps the `.0` but
+/// switches to exponent notation at the extremes, and
+/// `erl_scan:string("1e16.")` is `{error, {_, erl_scan,
+/// {illegal, integer}}}`.
+///
+/// `proptest_round_trip.rs` still defers float generation (see its
+/// "Skipped variants" note); this curated set is the dedicated study
+/// that note asks for.
+const ROUND_TRIP_FLOATS: &[(&str, f64)] = &[
+    // Integer-valued: Display renders "1" / "-2".
+    ("one", 1.0),
+    ("neg_two", -2.0),
+    ("zero", 0.0),
+    // Exponent range: Debug would render "1e16" / "1e-10" / "5e-324".
+    ("big", 1e16),
+    ("small", 1e-10),
+    ("denormal_min", 5e-324),
+    ("f64_max", f64::MAX),
+    // Ordinary, already carrying a decimal point in every rendering.
+    ("plain", 3.5),
+    ("many_digits", 0.1 + 0.2),
+];
+
+#[test]
+fn float_literals_round_trip() {
+    use erly_erl_ast::{Anno, Clause, Expr, Form, UnaryOpKind};
+    use erly_etf::EtfFloat;
+    use erly_symbols::Atom;
+
+    if !escript_available() {
+        return;
+    }
+
+    let mod_name: Atom = "float_round_trip".parse().expect("valid atom");
+    let mut forms = vec![Form::Module {
+        name: mod_name.clone(),
+        anno: Anno::default(),
+    }];
+    for (name, value) in ROUND_TRIP_FLOATS {
+        forms.push(Form::Function {
+            name: name.parse().expect("valid atom"),
+            arity: 0,
+            clauses: vec![Clause {
+                patterns: vec![],
+                guards: vec![],
+                body: vec![Expr::Float {
+                    value: EtfFloat::try_from(*value).expect("finite float"),
+                    anno: Anno::default(),
+                }],
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        });
+    }
+    let module = Module {
+        name: mod_name,
+        forms,
+    };
+
+    let source = print_module(&module);
+    let (status, etf_hex) = probe_round_trip(&source, "float_round_trip");
+    assert_eq!(
+        status, "ok",
+        "round-trip compilation failed:\n{status}\n\nPrinted source:\n{source}"
+    );
+
+    let forms_term =
+        decode_with_prefix(&hex_decode(&etf_hex)).expect("probe ETF decodes as a term");
+    let recompiled = parse_forms(forms_term).expect("recompiled abstract_code parses");
+
+    // Per-value assertion so a failure names the float, and on the raw
+    // AST rather than the normalised form: `for_equivalence` must not be
+    // able to paper over an Integer that should have stayed a Float.
+    for (name, value) in ROUND_TRIP_FLOATS {
+        let body = recompiled
+            .forms
+            .iter()
+            .find_map(|form| match form {
+                Form::Function {
+                    name: fname,
+                    clauses,
+                    ..
+                } if fname.as_str() == *name => Some(&clauses[0].body),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}/0 absent from recompiled module:\n{source}"));
+        // Erlang has no negative literals: the scanner reads `-2.0` as
+        // unary minus applied to the positive literal `2.0`, so the
+        // recompiled AST carries `UnaryOp { Minus, Float(2.0) }`.
+        let got = match body.as_slice() {
+            [Expr::Float { value: got, .. }] => got.value(),
+            [
+                Expr::UnaryOp {
+                    op: UnaryOpKind::Minus,
+                    operand,
+                    ..
+                },
+            ] => match operand.as_ref() {
+                Expr::Float { value: got, .. } => -got.value(),
+                other => panic!(
+                    "{name}: expected a negated Expr::Float, got {other:?}\n\
+                     Printed source:\n{source}"
+                ),
+            },
+            other => panic!(
+                "{name}: expected a single Expr::Float after the round trip, got {other:?}\n\
+                 Printed source:\n{source}"
+            ),
+        };
+        assert_eq!(
+            got.to_bits(),
+            value.to_bits(),
+            "{name}: float value changed across the round trip \
+             (ours {value:?}, recompiled {got:?})"
+        );
+    }
+
+    // No whole-module `for_equivalence` assertion here. The relation is
+    // built for round-tripping ASTs that came out of a real Dbgi chunk;
+    // a hand-built Module differs from a recompiled one in two ways that
+    // have nothing to do with float rendering: OTP appends a `Form::Eof`
+    // the hand-built module has no reason to carry, and it represents
+    // `-2.0` as unary minus over a positive literal, which the relation
+    // does not fold. The per-value assertions above are the substance.
+}
+
 // ---------------------------------------------------------------------------
 // Core helpers
 // ---------------------------------------------------------------------------

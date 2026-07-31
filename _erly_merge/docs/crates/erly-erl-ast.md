@@ -604,9 +604,11 @@ or carry explicit engineering-bounded deferral:
   - `String` with non-ASCII codepoints -- the printer emits
     integer-list fallback; round-trip through OTP has codepoint
     encoding subtleties for rare values.
-  - `BigInteger` / `Float` / `Char` -- parseable and printable,
-    but floating-point representation and OTP scanner escape rules
-    add equivalence edge cases that need dedicated study.
+  - `BigInteger` / `Char` -- parseable and printable, but the OTP
+    scanner's escape rules add equivalence edge cases that need
+    dedicated study. (`Float` was on this list until the curated
+    `float_literals_round_trip` test in `round_trip_realotp.rs`
+    settled the rendering question; see below.)
   - `-spec` / `-callback` forms -- multi-clause specs with
     constraints interact with the TypeConstraint printer in ways
     not yet round-trip-verified under proptest.
@@ -714,11 +716,24 @@ or carry explicit engineering-bounded deferral:
   Pretty-printer parseability is covered by the round-trip
   real-OTP fixture tests, not by the structural oracle below.
 - **Pretty-printer round-trip via OTP recompile**
-  (`tests/round_trip_realotp.rs`, 7 tests): parse `Dbgi` ->
-  `Module`, pretty-print, feed through `round_trip_probe.erl`,
-  parse back, compare under Anno-equivalence. Self-skips via
-  `escript_available()` when the BEAM toolchain is absent.
-- **Printer unit tests** (`tests/printer_unit.rs`, 97 tests):
+  (`tests/round_trip_realotp.rs`): parse `Dbgi` -> `Module`,
+  pretty-print, feed through `round_trip_probe.erl`, parse back,
+  compare under Anno-equivalence, over 7 committed BEAM fixtures.
+  Self-skips via `escript_available()` when the BEAM toolchain is
+  absent. `float_literals_round_trip` in the same file drives a
+  hand-built module of curated float literals through the same
+  probe and asserts each value comes back as `Expr::Float` with
+  bit-identical value. The curated set is what proves the float
+  rendering rule: `Display` for `f64` drops the fractional part of
+  an integer-valued float (`1.0` -> `1`, `1e16` ->
+  `10000000000000000`), which `erl_scan` reads as an integer
+  token, so the printer appends `.0` when its rendering carries
+  neither a `.` nor an exponent. `Debug` is not usable in its
+  place: it switches to exponent notation at the extremes, and
+  `erl_scan` rejects a decimal-point-less mantissa
+  (`erl_scan:string("1e16.")` is
+  `{error, {_, erl_scan, {illegal, integer}}}`).
+- **Printer unit tests** (`tests/printer_unit.rs`, 99 tests):
   per-form pretty-printer output assertions.
 - **Differential oracle (ADR 0008).** `tests/erl_ast_oracle.rs`.
   `mise exec -- cargo xtask gen-erl-ast-oracle` drives

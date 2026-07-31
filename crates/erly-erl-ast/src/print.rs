@@ -118,6 +118,32 @@ impl Printer {
             .write_fmt(args)
             .expect("writing to String is infallible");
     }
+
+    /// Emit `v` as an Erlang float literal.
+    ///
+    /// Rust's `Display` for `f64` drops the fractional part of an
+    /// integer-valued float: `1.0` renders as `1`, `-2.0` as `-2`, and
+    /// `1e16` as `10000000000000000`. Erlang's scanner reads all three
+    /// as integer tokens, so a printed `{float, Anno, 1.0}` re-parses
+    /// as `{integer, Anno, 1}` and the round trip changes the node
+    /// variant. Appending `.0` when the rendering carries no `.` and no
+    /// exponent restores a literal the scanner reads back as a float.
+    ///
+    /// `Debug` is not the answer here: it keeps the `.0` but switches to
+    /// exponent notation at the extremes (`1e16`, `5e-324`), and
+    /// `erl_scan` rejects a mantissa with no decimal point --
+    /// `erl_scan:string("1e16.")` is `{error, {_, erl_scan,
+    /// {illegal, integer}}}`.
+    ///
+    /// Non-finite values (`inf`, `-inf`, `NaN`) cannot reach this path:
+    /// `EtfFloat` construction rejects them.
+    fn push_float(&mut self, v: f64) {
+        let start = self.buf.len();
+        self.push_display(v);
+        if !self.buf[start..].contains(['.', 'e', 'E']) {
+            self.push(".0");
+        }
+    }
 }
 
 // Atom-quoting rules (bare-atom predicate, reserved-word check, escape
@@ -517,11 +543,7 @@ impl Printer {
             Term::SmallInteger(n) => self.push_display(n),
             Term::Integer(n) => self.push_display(n),
             Term::BigInt(big) => print_bigint(self, big),
-            Term::Float(f) => {
-                let v = f.value();
-                // Rust's Display for f64 always includes a decimal point.
-                self.push_display(v);
-            }
+            Term::Float(f) => self.push_float(f.value()),
             Term::Atom(a) => print_atom(self, a),
             Term::Nil => self.push("[]"),
             Term::List { elements, tail } => {
@@ -644,10 +666,7 @@ impl Printer {
             Expr::BigInteger { value, .. } => {
                 print_bigint(self, value);
             }
-            Expr::Float { value, .. } => {
-                let v = value.value();
-                self.push_display(v);
-            }
+            Expr::Float { value, .. } => self.push_float(value.value()),
             Expr::Char { value, .. } => {
                 // Print chars as integers -- erl_pp emits the integer
                 // form for non-printable codepoints, and the equivalence
