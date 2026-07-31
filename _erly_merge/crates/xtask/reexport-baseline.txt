@@ -616,14 +616,6 @@ erly-release	erly_relup::RelupError	todo:pre-dates-the-gate
 erly-release	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-relup	erly_etf::Term	todo:pre-dates-the-gate
 erly-relup	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-rpc	erly_erldist::DistEvent	todo:pre-dates-the-gate
-erly-rpc	erly_erldist::DistMessage	todo:pre-dates-the-gate
-erly-rpc	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
-erly-rpc	erly_etf::Term	todo:pre-dates-the-gate
-erly-rpc	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-rpc	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-rpc	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-rpc	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-rpc-blocking	erly_erldist::Adapter	todo:pre-dates-the-gate
 erly-rpc-blocking	erly_erldist::HandshakeIdentity	todo:pre-dates-the-gate
 erly-rpc-blocking	erly_erldist::PeerInfo	todo:pre-dates-the-gate

@@ -123,6 +123,16 @@ on which constructor was used.
 
 ### Shared types
 
+Re-exports: the wire vocabulary `Rpc` trades in is nameable from this
+crate's root, so a consumer driving the state machine does not need
+direct dependencies on `erly-erldist`, `erly-etf` or `erly-symbols`:
+
+```rust
+pub use erly_erldist::{DistEvent, DistMessage, NodeDownReason};
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName, Pid, Ref};
+```
+
 - `pub struct RpcEnvelope { module: Atom, function: Atom, args: Term, label: &'static str }`
   -- a fully-encoded RPC call descriptor shared across all live-node
   codec siblings (`erly-net-kernel`, `erly-global`, `erly-supervisor`,

@@ -132,3 +132,14 @@ pub use error::SpawnNotNegotiated;
 pub use helpers::{is_badrpc, take_badrpc_reason};
 pub use identity::{LocalCaller, ZeroCreation};
 pub use state::{ErpcOptions, ErpcReply, GenServerTarget, GleaderSlot, PendingId, Rpc, Status};
+
+// The wire vocabulary `Rpc` trades in. Every request method returns a
+// `DistMessage`, `on_event` consumes a `DistEvent`, `close_reason`
+// hands back a `NodeDownReason`, and arguments and replies are `Term`s
+// addressed by `Atom` / `Pid` / `Ref` / `NodeName`. A caller cannot
+// drive the state machine without naming all of these, so name them
+// here rather than making every consumer depend on erly-erldist,
+// erly-etf and erly-symbols directly.
+pub use erly_erldist::{DistEvent, DistMessage, NodeDownReason};
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName, Pid, Ref};
