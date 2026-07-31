@@ -168,7 +168,7 @@ pub enum RelupError {
     /// `release_handler_1:eval/2`. Distinct from `UnknownInstructionTag`
     /// so callers can distinguish "wrong layer" from "unknown tag".
     UnsupportedInScript { tag: String, reason: &'static str },
-    UnsupportedInstructionShape { tag: String, expected_arity: u8, actual_arity: u8 },
+    UnsupportedInstructionShape { tag: String, expected_arities: &'static [u8], actual_arity: usize },
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
     HighLevelInstructionInRelup { tag: String },
     EtfShapeMismatch { expected: &'static str, found: &'static str },
@@ -177,7 +177,7 @@ pub enum RelupError {
 
 pub enum ToplevelDetail {
     NotATuple,
-    BadArity { actual_arity: u8 },
+    BadArity { actual_arity: usize },
     CurrentVsnNotString,
     UpgradesNotList,
     DowngradesNotList,

@@ -43,7 +43,7 @@ pub fn from_term(term: &Term) -> Result<Relup, RelupError> {
     if tuple.len() != 3 {
         return Err(RelupError::MalformedToplevel {
             detail: ToplevelDetail::BadArity {
-                actual_arity: tuple.len().min(255) as u8,
+                actual_arity: tuple.len(),
             },
         });
     }
@@ -270,8 +270,8 @@ fn parse_load_object_code(elems: &[Term]) -> Result<LowLevelInstruction, RelupEr
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "load_object_code".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let inner = as_tuple(&elems[1]).ok_or_else(|| RelupError::BadInstructionField {
@@ -316,8 +316,8 @@ fn parse_load_low(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "load".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let inner = as_tuple(&elems[1]).ok_or_else(|| RelupError::BadInstructionField {
@@ -351,8 +351,8 @@ fn parse_remove_low(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "remove".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let inner = as_tuple(&elems[1]).ok_or_else(|| RelupError::BadInstructionField {
@@ -389,8 +389,8 @@ fn parse_purge(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "purge".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let modules = parse_atom_list(&elems[1], "purge", "modules")?;
@@ -401,8 +401,8 @@ fn parse_resume(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "resume".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let modules = parse_atom_list(&elems[1], "resume", "modules")?;
@@ -413,8 +413,8 @@ fn parse_stop(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "stop".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let modules = parse_atom_list(&elems[1], "stop", "modules")?;
@@ -425,8 +425,8 @@ fn parse_start(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "start".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let modules = parse_atom_list(&elems[1], "start", "modules")?;
@@ -441,8 +441,8 @@ fn parse_suspend(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "suspend".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let targets = match &elems[1] {
@@ -507,8 +507,8 @@ fn parse_code_change(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> 
         }
         n => Err(RelupError::UnsupportedInstructionShape {
             tag: "code_change".to_string(),
-            expected_arity: 2,
-            actual_arity: n.min(255) as u8,
+            expected_arities: &[2, 3],
+            actual_arity: n,
         }),
     }
 }
@@ -581,8 +581,8 @@ fn parse_sync_nodes(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 3 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "sync_nodes".to_string(),
-            expected_arity: 3,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[3],
+            actual_arity: elems.len(),
         });
     }
     let id = elems[1].clone();
@@ -644,8 +644,8 @@ fn parse_apply(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "apply".to_string(),
-            expected_arity: 2,
-            actual_arity: elems.len().min(255) as u8,
+            expected_arities: &[2],
+            actual_arity: elems.len(),
         });
     }
     let inner = as_tuple(&elems[1]).ok_or_else(|| RelupError::BadInstructionField {
@@ -778,7 +778,7 @@ fn parse_suspend_timeout(
             tag,
             field,
             detail: format!(
-                "expected `default`, `infinity`, or integer >= 0; found {:?}",
+                "expected `default`, `infinity`, or integer > 0; found {:?}",
                 term_type_name(other)
             ),
         }),

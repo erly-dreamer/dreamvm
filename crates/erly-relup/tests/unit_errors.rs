@@ -443,10 +443,22 @@ fn test_unsupported_shape_code_change_four_tuple() {
         atom("extra_2"), // extra arg 3 -- 5-element
     ]));
     let err = from_term(&t).unwrap_err();
-    assert!(
-        matches!(err, RelupError::UnsupportedInstructionShape { ref tag, .. } if tag == "code_change"),
-        "expected UnsupportedInstructionShape for code_change 5-tuple, got {err:?}"
-    );
+    match &err {
+        RelupError::UnsupportedInstructionShape {
+            tag,
+            expected_arities,
+            actual_arity,
+        } => {
+            assert_eq!(tag, "code_change");
+            assert_eq!(
+                *expected_arities,
+                &[2u8, 3],
+                "code_change accepts arity 2 and 3"
+            );
+            assert_eq!(*actual_arity, 4);
+        }
+        _ => panic!("expected UnsupportedInstructionShape for code_change, got {err:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

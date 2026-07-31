@@ -70,16 +70,17 @@ pub enum RelupError {
     /// A recognised instruction tag appeared with a tuple arity that
     /// does not match any of the documented forms.
     #[error(
-        "unsupported instruction shape: tag={tag:?} expected arity {expected_arity}, got {actual_arity}"
+        "unsupported instruction shape: tag={tag:?} expected arity in {expected_arities:?}, got {actual_arity}"
     )]
     UnsupportedInstructionShape {
         /// The instruction tag.
         tag: String,
-        /// The arity that would make the instruction valid (or the smallest
-        /// valid arity for instructions with multiple valid arities).
-        expected_arity: u8,
+        /// Every arity that would make the instruction valid. Some relup
+        /// instructions accept more than one tuple shape, so all valid
+        /// arities are reported.
+        expected_arities: &'static [u8],
         /// The actual tuple arity received.
-        actual_arity: u8,
+        actual_arity: usize,
     },
 
     /// A field within a recognised instruction contained a term that
@@ -141,7 +142,7 @@ pub enum ToplevelDetail {
     /// The tuple had the wrong number of elements (not 3).
     BadArity {
         /// The actual number of elements.
-        actual_arity: u8,
+        actual_arity: usize,
     },
     /// The first element (current version) was not a string.
     CurrentVsnNotString,
