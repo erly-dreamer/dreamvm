@@ -119,8 +119,9 @@ Identity types and their construction / conversion helpers:
   Accessors: `module() -> &ModuleRef`, `name() -> &Atom`,
   `arity() -> u8`. Derives `Debug + Clone + PartialEq + Eq + Hash
   + PartialOrd + Ord`; `Display` renders the canonical OTP MFA
-  form `module:name/arity`, including Erlang atom quoting. `arity`
-  is `u8` to match OTP's
+  form `module:name/arity`, including Erlang atom quoting, streaming
+  the module through `ModuleRef::write_erlang_atom_form` so no
+  intermediate `Atom` is built. `arity` is `u8` to match OTP's
   documented bound (`erlang:fun_info/2`'s `arity` field, 255 max).
 - **`MonitorTarget`** -- the canonical target of a monitor operation:
   `Pid(Pid)` for a direct process, `Name(Atom)` for a registered name.
@@ -158,6 +159,11 @@ the typed `AtomError`, `NodeNameError`, and `ConstructionError`
 (shared by `Pid`, `Port`, `Ref`), the four module conversion
 helpers (`elixir_module_to_erlang_atom`, `erlang_atom_to_elixir_module`,
 `gleam_module_to_erlang_atom`, `erlang_atom_to_gleam_module`),
+`ModuleRef::write_erlang_atom_form<W: fmt::Write>(&self, out: &mut W)
+-> fmt::Result` (the streaming counterpart to `ModuleRef::to_atom`,
+writing the BEAM atom in Erlang source form without allocating and
+without the 255-character cap, since a formatter is not building an
+atom),
 `REF_MAX_IDS`, and `Display` / `Debug` impls for all types.
 
 The atom-quoting predicate and source-form printer also live here
@@ -323,6 +329,12 @@ implemented or classified as out-of-domain above.
   decode round-trip gap.
 - `ModuleRef::to_atom()` `TooLong` path covered by unit tests (long Elixir
   module and long Gleam path exceeding the 255-character cap).
+  `ModuleRef::write_erlang_atom_form` has no such path -- printing a name
+  is not constructing an atom -- and `FunctionRef` / `TypeRef` `Display`
+  render an over-cap module in full rather than as a placeholder. Unit
+  tests cover both the over-cap render and the equivalence of the
+  streaming form with `write_atom_name(out, to_atom()?.as_str())` across
+  every `ModuleRef` variant.
 - `NodeName` multi-byte (non-ASCII) parsing verified by unit tests: latin-
   extended name part, CJK host, and both-parts-multibyte roundtrip. Confirms
   byte-position tracking is correct across variable-width UTF-8 sequences.
@@ -471,9 +483,9 @@ implemented or classified as out-of-domain above.
   - `tests/serde_roundtrip.rs` (10 tests): `Atom`, `NodeName`,
     `Pid`, `Port`, `Ref`, `MonitorTarget`, `Mfa` serde feature
     round-trips (requires `features = ["serde"]`).
-- **Inline tests in source files** (86 tests total):
-  `src/atom_quoting.rs` (33), `src/function_ref.rs` (11),
-  `src/mfa.rs` (18), `src/type_ref.rs` (8), `src/node_name.rs` (4),
+- **Inline tests in source files** (90 tests total):
+  `src/atom_quoting.rs` (33), `src/function_ref.rs` (13),
+  `src/mfa.rs` (18), `src/type_ref.rs` (10), `src/node_name.rs` (4),
   `src/atom.rs` (2), `src/pid.rs` (5), `src/port.rs` (5).
 - **Fuzz targets.** Not in v0.1. Atom construction is finite
   (length-capped, single decode rule); ModuleRef conversions are

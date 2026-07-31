@@ -7,7 +7,7 @@
 //! would let a function lookup accidentally consult a type table (or
 //! vice versa) by mistake.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use crate::{Atom, ModuleRef, write_atom_name};
 
@@ -58,20 +58,13 @@ impl fmt::Display for TypeRef {
     /// `erly-spec` is the place where source-form rendering
     /// (`module:name(Arg1, Arg2)`) lives; this layer carries only
     /// the identity form.
+    ///
+    /// The module is streamed through [`ModuleRef::write_erlang_atom_form`],
+    /// so a module name past OTP's 255-character atom cap renders in full
+    /// rather than as a placeholder.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let module = match &self.module {
-            ModuleRef::Erlang(atom) => atom.clone(),
-            ModuleRef::Elixir(_) | ModuleRef::Gleam(_) => match self.module.to_atom() {
-                Ok(atom) => atom,
-                Err(_) => {
-                    f.write_str("?:")?;
-                    write_atom_name(f, self.name.as_str())?;
-                    return write!(f, "/{}", self.arity);
-                }
-            },
-        };
-        write_atom_name(f, module.as_str())?;
-        f.write_str(":")?;
+        self.module.write_erlang_atom_form(f)?;
+        f.write_char(':')?;
         write_atom_name(f, self.name.as_str())?;
         write!(f, "/{}", self.arity)
     }
@@ -135,6 +128,31 @@ mod tests {
     fn display_quotes_erlang_module_and_type_atoms() {
         let t = tr(erlang("my module"), "case", 1);
         assert_eq!(t.to_string(), "'my module':'case'/1");
+    }
+
+    #[test]
+    fn display_uses_canonical_beam_atom_for_elixir_and_gleam() {
+        assert_eq!(
+            tr(ModuleRef::elixir(&["Foo", "Bar"]), "t", 0).to_string(),
+            "'Elixir.Foo.Bar':t/0"
+        );
+        assert_eq!(
+            tr(ModuleRef::gleam(&["mod", "sub"]), "t", 1).to_string(),
+            "mod@sub:t/1"
+        );
+    }
+
+    #[test]
+    fn display_renders_a_module_past_the_atom_cap_in_full() {
+        // Matches `FunctionRef::Display`: over the 255-character atom cap the
+        // name still renders, because `Display` is not building an atom.
+        let long = "L".repeat(200);
+        let module = ModuleRef::gleam(&[&long, &long]);
+        assert!(module.to_atom().is_err(), "test module must exceed the cap");
+        assert_eq!(
+            tr(module, "t", 0).to_string(),
+            format!("'{long}@{long}':t/0")
+        );
     }
 
     #[test]

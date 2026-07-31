@@ -6,7 +6,7 @@
 //! into a single type would let a function lookup accidentally consult a
 //! type table (or vice versa) by mistake.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use crate::{Atom, ModuleRef, write_atom_name};
 
@@ -59,20 +59,13 @@ impl fmt::Display for FunctionRef {
     /// Module and function atoms use Erlang source-form quoting when needed.
     /// Elixir / Gleam variants use their BEAM-canonical atom forms
     /// (`'Elixir.Foo.Bar'`, `mod@sub`).
+    ///
+    /// The module is streamed through [`ModuleRef::write_erlang_atom_form`],
+    /// so a module name past OTP's 255-character atom cap renders in full
+    /// rather than as a placeholder.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let module = match &self.module {
-            ModuleRef::Erlang(atom) => atom.clone(),
-            ModuleRef::Elixir(_) | ModuleRef::Gleam(_) => match self.module.to_atom() {
-                Ok(atom) => atom,
-                Err(_) => {
-                    f.write_str("?:")?;
-                    write_atom_name(f, self.name.as_str())?;
-                    return write!(f, "/{}", self.arity);
-                }
-            },
-        };
-        write_atom_name(f, module.as_str())?;
-        f.write_str(":")?;
+        self.module.write_erlang_atom_form(f)?;
+        f.write_char(':')?;
         write_atom_name(f, self.name.as_str())?;
         write!(f, "/{}", self.arity)
     }
@@ -166,6 +159,47 @@ mod tests {
     fn display_quotes_erlang_module_and_function_atoms() {
         let f = fr(erlang("my module"), "case", 1);
         assert_eq!(f.to_string(), "'my module':'case'/1");
+    }
+
+    #[test]
+    fn display_matches_the_to_atom_form_it_streams() {
+        // `write_erlang_atom_form` claims to produce the same bytes as
+        // `write_atom_name(out, to_atom()?.as_str())`. Check that on each
+        // variant, so the streaming form cannot drift from the owned one.
+        for module in [
+            erlang("lists"),
+            erlang("my module"),
+            erlang("case"),
+            ModuleRef::elixir(&["Foo", "Bar"]),
+            ModuleRef::elixir(&[]),
+            ModuleRef::gleam(&["mod", "sub"]),
+            ModuleRef::gleam(&["gleam_stdlib"]),
+        ] {
+            let atom = module.to_atom().expect("test modules fit the cap");
+            let mut expected = String::new();
+            crate::push_atom_name(&mut expected, atom.as_str());
+
+            let mut streamed = String::new();
+            module
+                .write_erlang_atom_form(&mut streamed)
+                .expect("writing to String is infallible");
+            assert_eq!(streamed, expected, "module {module:?}");
+        }
+    }
+
+    #[test]
+    fn display_renders_a_module_past_the_atom_cap_in_full() {
+        // A joined Elixir module name over OTP's 255-character cap has no
+        // `Atom` representation, so `to_atom` fails -- but `Display` is not
+        // constructing an atom, and renders the name rather than a
+        // placeholder.
+        let long = "L".repeat(200);
+        let module = ModuleRef::elixir(&[&long, &long]);
+        assert!(module.to_atom().is_err(), "test module must exceed the cap");
+
+        let f = fr(module, "go", 0);
+        let rendered = f.to_string();
+        assert_eq!(rendered, format!("'Elixir.{long}.{long}':go/0"));
     }
 
     #[test]

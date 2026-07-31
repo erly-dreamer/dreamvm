@@ -22,9 +22,10 @@
 //! means exactly that module. This choice avoids ambiguity: normalisation only
 //! adds the prefix when it is absent, never strips a caller-supplied one.
 
+use std::fmt;
 use std::sync::Arc;
 
-use crate::{Atom, AtomError};
+use crate::{Atom, AtomError, write_atom_name, write_joined_atom_name};
 
 /// Sealed parts list for `ModuleRef::Elixir` and `ModuleRef::Gleam` variants.
 ///
@@ -158,6 +159,28 @@ impl ModuleRef {
             Self::Erlang(atom) => Ok(atom.clone()),
             Self::Elixir(parts) => join_parts(parts.as_slice(), '.').parse(),
             Self::Gleam(parts) => join_parts(parts.as_slice(), '@').parse(),
+        }
+    }
+
+    /// Write the canonical BEAM atom for this module reference in Erlang
+    /// source form: bare where the name permits it, single-quoted with the
+    /// standard escapes otherwise.
+    ///
+    /// This is [`ModuleRef::to_atom`]'s streaming counterpart, for callers
+    /// writing to a [`std::fmt::Formatter`] rather than building an [`Atom`].
+    /// It allocates nothing and has no length cap: OTP's 255-character atom
+    /// cap governs what can *be* an atom on the BEAM, not what a formatter is
+    /// allowed to print, so an over-long module name renders in full rather
+    /// than failing.
+    ///
+    /// `'Elixir.Foo.Bar'` for Elixir, `mod@sub` for Gleam, and the atom's own
+    /// source form for Erlang -- the same output as
+    /// `write_atom_name(out, self.to_atom()?.as_str())`.
+    pub fn write_erlang_atom_form<W: fmt::Write>(&self, out: &mut W) -> fmt::Result {
+        match self {
+            Self::Erlang(atom) => write_atom_name(out, atom.as_str()),
+            Self::Elixir(parts) => write_joined_atom_name(out, parts.as_slice(), '.'),
+            Self::Gleam(parts) => write_joined_atom_name(out, parts.as_slice(), '@'),
         }
     }
 }
