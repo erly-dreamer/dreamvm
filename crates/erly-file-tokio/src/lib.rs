@@ -57,8 +57,8 @@ pub use erly_file::{
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
 // Re-export the term and rpc-marker types carried by public error
-// variants (`BadRpc { reason }`, `ZeroCreation`) so callers
-// pattern-matching them need no direct `erly-etf` / `erly-rpc`
+// variants (`BadRpc { reason }`, `ZeroCreation`, `SpawnNotNegotiated`) so
+// callers pattern-matching them need no direct `erly-etf` / `erly-rpc`
 // dependency.
 pub use erly_etf::Term;
-pub use erly_rpc::ZeroCreation;
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};

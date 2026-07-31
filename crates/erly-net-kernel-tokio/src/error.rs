@@ -8,6 +8,7 @@ use std::error::Error as StdError;
 
 use erly_etf::Term;
 use erly_net_kernel::NetKernelError;
+use erly_rpc::SpawnNotNegotiated;
 use erly_rpc_tokio::{ClosedReason, DriveError};
 
 pub use erly_etf::TermDescription;
@@ -72,6 +73,14 @@ pub enum NetKernelClientError {
         got: TermDescription,
     },
 
+    /// An erpc entry point was invoked against an `Rpc` built with
+    /// `spawn_negotiated = false`. erpc requires `DFLAG_SPAWN` to have
+    /// been negotiated at the dist handshake; construct the `Rpc` via
+    /// `Rpc::new(local, true)` only when the adapter's
+    /// `negotiated_flags()` contains `DFlag::Spawn`.
+    #[error("spawn flag not negotiated: {0}")]
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -120,8 +129,14 @@ where
             },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
-            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
+            DriveError::SpawnNotNegotiated { .. } => Self::SpawnNotNegotiated(SpawnNotNegotiated),
         }
+    }
+}
+
+impl From<SpawnNotNegotiated> for NetKernelClientError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        NetKernelClientError::SpawnNotNegotiated(e)
     }
 }
 
@@ -314,6 +329,22 @@ mod tests {
             matches!(err, NetKernelClientError::DriverGone { .. }),
             "expected DriverGone, got {err:?}"
         );
+    }
+
+    #[test]
+    fn from_drive_error_spawn_not_negotiated_maps_to_spawn_not_negotiated() {
+        let err: NetKernelClientError =
+            DriveError::<MockAsyncError>::SpawnNotNegotiated { label: "erpc_call" }.into();
+        assert!(
+            matches!(err, NetKernelClientError::SpawnNotNegotiated(_)),
+            "expected SpawnNotNegotiated, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_not_negotiated_from_impl() {
+        let err = NetKernelClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, NetKernelClientError::SpawnNotNegotiated(_)));
     }
 
     #[test]

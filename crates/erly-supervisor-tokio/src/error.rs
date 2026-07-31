@@ -7,6 +7,7 @@
 use std::error::Error as StdError;
 
 use erly_etf::Term;
+use erly_rpc::SpawnNotNegotiated;
 use erly_rpc_tokio::{ClosedReason, DriveError};
 use erly_supervisor::SupervisorError;
 
@@ -83,6 +84,14 @@ pub enum SupervisorClientError {
         got: TermDescription,
     },
 
+    /// An erpc entry point was invoked against an `Rpc` built with
+    /// `spawn_negotiated = false`. erpc requires `DFLAG_SPAWN` to have
+    /// been negotiated at the dist handshake; construct the `Rpc` via
+    /// `Rpc::new(local, true)` only when the adapter's
+    /// `negotiated_flags()` contains `DFlag::Spawn`.
+    #[error("spawn flag not negotiated: {0}")]
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -142,8 +151,14 @@ where
             },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
-            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
+            DriveError::SpawnNotNegotiated { .. } => Self::SpawnNotNegotiated(SpawnNotNegotiated),
         }
+    }
+}
+
+impl From<SpawnNotNegotiated> for SupervisorClientError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        SupervisorClientError::SpawnNotNegotiated(e)
     }
 }
 
@@ -272,6 +287,25 @@ mod tests {
             matches!(err, SupervisorClientError::NodeDown { .. }),
             "expected NodeDown, got {err:?}"
         );
+    }
+
+    #[test]
+    fn from_drive_error_spawn_not_negotiated_maps_to_spawn_not_negotiated() {
+        let err: SupervisorClientError =
+            DriveError::<erly_otp_harness::mock_async::MockAsyncError>::SpawnNotNegotiated {
+                label: "erpc_call",
+            }
+            .into();
+        assert!(
+            matches!(err, SupervisorClientError::SpawnNotNegotiated(_)),
+            "expected SpawnNotNegotiated, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_not_negotiated_from_impl() {
+        let err = SupervisorClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, SupervisorClientError::SpawnNotNegotiated(_)));
     }
 
     #[test]

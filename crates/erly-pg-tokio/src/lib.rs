@@ -100,6 +100,11 @@ pub use error::PgClientError;
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
+// Re-export `SpawnNotNegotiated` so callers pattern-matching
+// `PgClientError::SpawnNotNegotiated` can name the type without
+// adding `erly-rpc` as a direct dep.
+pub use erly_rpc::SpawnNotNegotiated;
+
 // Re-export the sans-io sibling's public surface so tokio-client callers
 // do not need a second dep just to name `PgError`, `RpcEnvelope`, or
 // `default_scope`.

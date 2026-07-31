@@ -40,6 +40,9 @@ The client mirrors `erly-file-blocking` method-for-method:
 All wire encoding and reply decoding remains in `erly-file`.
 `FileTokioClientError` adds async transport failures and lifts
 `FileError::BadRpc` to a family-uniform top-level variant.
+`DriverGone` (the driver task died) and `SpawnNotNegotiated` (an
+erpc entry point was invoked against an `Rpc` built with
+`spawn_negotiated = false`) are distinct variants, not merged.
 
 ## Out of scope
 
@@ -57,11 +60,13 @@ All wire encoding and reply decoding remains in `erly-file`.
   local pid, and its `AsyncMailbox`.
 - [x] Method parity with `erly-file-blocking`.
 - [x] Typed options for write and file-info calls.
-- [x] Typed codec, timeout, node-down, adapter, and driver errors.
+- [x] Typed codec, timeout, node-down, adapter, driver, and
+  spawn-negotiation errors.
 - [x] Re-exports match the blocking sibling: the sans-io public
-  surface, plus `Term` (from `erly-etf`) and `ZeroCreation` (from
-  `erly-rpc`) for the `BadRpc { reason }` and `ZeroCreation` error
-  variants. `RpcEnvelope` is not re-exported (see the blocking scope
+  surface, plus `Term` (from `erly-etf`) and `ZeroCreation` and
+  `SpawnNotNegotiated` (from `erly-rpc`) for the `BadRpc { reason }`,
+  `ZeroCreation`, and `SpawnNotNegotiated` error variants.
+  `RpcEnvelope` is not re-exported (see the blocking scope
   doc for the rationale).
 - [x] Async reply-unwrapping tests cover queries, mutations, links,
   options, peer errors, `badrpc`, and adapter failure.

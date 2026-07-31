@@ -46,8 +46,11 @@ reply.
 The error surface mirrors the blocking sibling and adds Tokio driver
 failures:
 
-- `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `DriverGone`, and
-  `ZeroCreation` for transport and lifecycle failures.
+- `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `DriverGone`,
+  `SpawnNotNegotiated`, and `ZeroCreation` for transport and lifecycle
+  failures. `DriverGone` means the driver task died; `SpawnNotNegotiated`
+  means an erpc entry point was invoked against an `Rpc` built with
+  `spawn_negotiated = false` -- distinct faults, not merged.
 - `PortDead` for `port_info/1`'s `undefined` reply.
 - Top-level `BadRpc` for uniform retry matching across capabilities.
 - `Codec` for all other `PortInfoError` variants.
@@ -86,7 +89,8 @@ entry point is shipped as `Node::start_port_info_tokio`.
 - [x] All codec operations are exposed as typed async methods.
 - [x] Dead-port and unregistered-name distinctions match OTP.
 - [x] Codec `BadRpc` is lifted to the client-level variant.
-- [x] Driver, timeout, connection, and identity failures are typed.
+- [x] Driver, timeout, connection, spawn-negotiation, and identity
+  failures are typed.
 - [x] Mock tests cover all methods, every item option, errors, ordered
   reuse, decode recovery, cancellation, and shutdown.
 - [x] A live test exercises the client against the pinned OTP.

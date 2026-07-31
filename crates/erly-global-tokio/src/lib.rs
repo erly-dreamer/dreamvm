@@ -93,6 +93,11 @@ pub use error::GlobalClientError;
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
+// Re-export `SpawnNotNegotiated` so callers pattern-matching
+// `GlobalClientError::SpawnNotNegotiated` can name the type without
+// adding `erly-rpc` as a direct dep.
+pub use erly_rpc::SpawnNotNegotiated;
+
 // Re-export the sans-io sibling's public surface so async-client callers
 // do not need a second dep just to name `GlobalError`, `RpcEnvelope`,
 // `LockId`, `LockRetries`, or the encode/decode functions. Per ADR 0017's

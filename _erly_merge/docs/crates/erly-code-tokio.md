@@ -158,8 +158,9 @@ real group leader can receive the report.
 ### Error type
 
 `CodeTokioClientError` mirrors `CodeClientError` from the blocking sibling,
-replacing `DistBlockingError` with `DistTokioError` and adding one variant
-for async-specific failure. Eight variants:
+replacing `DistBlockingError` with `DistTokioError` and adding two variants:
+`SpawnNotNegotiated` for an erpc call made without a negotiated spawn flag,
+and `DriverGone` for async driver-task failure. Nine variants:
 
 - `Connect(DistTokioError)` -- dist handshake failed.
 - `Adapter(Box<dyn Error + Send + Sync>)` -- mid-call control-plane
@@ -170,6 +171,11 @@ for async-specific failure. Eight variants:
   `-tokio` family (see `docs/stewardship/capability-family-shape.md`).
 - `Codec(CodeError)` -- transparent; codec-side decode failure for any
   non-BadRpc codec error.
+- `SpawnNotNegotiated(erly_rpc::SpawnNotNegotiated)` -- an erpc entry
+  point was invoked against an `Rpc` built with `spawn_negotiated =
+  false`. erpc requires `DFLAG_SPAWN` to have been negotiated at the
+  dist handshake; construct the `Rpc` via `Rpc::new(local, true)` only
+  when the adapter's `negotiated_flags()` contains `DFlag::Spawn`.
 - `RpcTimeout { call }` -- round-trip exceeded the per-call timeout (default 5s).
 - `NodeDown { call }` -- dist channel closed before reply arrived, or
   adapter send error drained wakers (async-specific path; see *Notes on
@@ -232,7 +238,7 @@ exposes.
   `CodeTokioClientError`.
 - [x] `CodeTokioClientError` implements `From<DriveError<A::Error>>` and
   `From<CodeError>`; lifts `BadRpc` top-level; adds `Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`, `DriverGone`.
+  `RpcTimeout`, `NodeDown`, `SpawnNotNegotiated`, `DriverGone`.
 - [x] `tests/reply_unwrapping.rs` -- happy-path drive-loop tests for every
   method family plus options, malformed replies, adapter-send-error
   (`NodeDown`), and `BadRpc` detection.
@@ -242,7 +248,7 @@ exposes.
   network I/O.
 - [x] `tests/realotp.rs` -- async transport and representative query,
   path-mutation, cache, and shutdown paths against pinned OTP.
-- [x] `src/error.rs` inline tests (8) -- `From` impl round-trips, display
+- [x] `src/error.rs` inline tests (10) -- `From` impl round-trips, display
   assertions, and timeout / node-down mapping.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
@@ -280,7 +286,7 @@ shapes. Also covers the critical async-specific failure paths:
   on send failure; see *Notes on design choices*).
 - `BadRpc` surfaces when OTP wraps the reply in `{badrpc, Reason}`.
 
-**`src/error.rs` inline tests (8).** Unit-level coverage of `From` impl
+**`src/error.rs` inline tests (10).** Unit-level coverage of `From` impl
 round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
 NodeDown`, `CodeError::BadRpc -> BadRpc`, non-BadRpc `CodeError -> Codec`),
 display assertions, and `Connect` error propagation.

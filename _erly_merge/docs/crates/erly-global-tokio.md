@@ -117,7 +117,9 @@ retry bound, or `LockRetries::Infinity`.
 
 `GlobalClientError` mirrors `GlobalClientError` from the blocking
 sibling, replacing `DistBlockingError` with `DistTokioError` and adding
-one variant for async-specific failure:
+two variants: `SpawnNotNegotiated` for an erpc call made without a
+negotiated spawn flag, and `DriverGone` for async driver-task failure.
+Ten variants:
 
 - `Connect(DistTokioError)` -- dist handshake failed.
 - `Adapter(Box<dyn Error + Send + Sync>)` -- mid-call control-plane
@@ -130,6 +132,11 @@ one variant for async-specific failure:
 - `UnexpectedReply { call, term: Box<Term> }` -- reply was neither a
   list (for `registered_names`) nor a `pid()` / `undefined` (for
   `whereis_name`). Lifted from `GlobalError::UnexpectedReply`.
+- `SpawnNotNegotiated(erly_rpc::SpawnNotNegotiated)` -- an erpc entry
+  point was invoked against an `Rpc` built with `spawn_negotiated =
+  false`. erpc requires `DFLAG_SPAWN` to have been negotiated at the
+  dist handshake; construct the `Rpc` via `Rpc::new(local, true)` only
+  when the adapter's `negotiated_flags()` contains `DFlag::Spawn`.
 - `RpcTimeout { call }` -- round-trip exceeded the per-call timeout
   (default 5s).
 - `NodeDown { call, reason: ClosedReason }` -- dist channel closed before
@@ -202,7 +209,7 @@ client does not add verbs beyond the codec.
   `From<GlobalError>`; lifts `BadRpc`, `SyncFailed`, and
   `UnexpectedReply` top-level;
   adds `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`,
-  `DriverGone`.
+  `SpawnNotNegotiated`, `DriverGone`.
 - [x] `tests/reply_unwrapping.rs` contains async tests
   covering happy-path drive-loop sanity per BIF (query and mutation),
   `undefined`-atom `whereis_name` (`Ok(None)`), tuple name argument,

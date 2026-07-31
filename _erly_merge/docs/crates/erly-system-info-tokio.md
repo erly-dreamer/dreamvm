@@ -100,6 +100,7 @@ pub enum SystemInfoTokioClientError {
     DecodeKey { call: &'static str, key: ErrorKey, got: TermDescription },
     FlagValueOverflow { flag: &'static str, value: u32 },
     NestedMultiFilter,
+    SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str, reason: ClosedReason },
     ZeroCreation(ZeroCreation),
@@ -108,9 +109,13 @@ pub enum SystemInfoTokioClientError {
 ```
 
 `DriverGone` is the async-only variant not present on the blocking sibling.
-The `NodeDown` variant carries a typed `ClosedReason` from the dist drive
-loop (the blocking sibling's `NodeDown` has only the `call` field; the
-async drive loop captures the close reason). `From<SystemInfoError>`
+`DriverGone` means the async driver task died (panic / shutdown);
+`SpawnNotNegotiated` means an erpc entry point was invoked against an
+`Rpc` built with `spawn_negotiated = false` -- distinct faults, no
+longer collapsed into one variant. The `NodeDown` variant carries a
+typed `ClosedReason` from the dist drive loop (the blocking sibling's
+`NodeDown` has only the `call` field; the async drive loop captures the
+close reason). `From<SystemInfoError>`
 flattens the five codec-side error variants
 (`BadRpc`, `UnexpectedReply`, `DecodeKey`, `FlagValueOverflow`,
 `NestedMultiFilter`) into the matching async variants.
@@ -124,9 +129,10 @@ Re-exports from `erly-system-info`: all typed shapes and codec-public types
 `ErrorKey`, `TermDescription`, and the remaining value and option types).
 Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
 `HandshakeRole`, `PeerInfo`; `ConnectOptions` from `erly-erldist-tokio`;
-`ClosedReason` and `ShutdownResult` from `erly-rpc-tokio` so callers of
-`close()` / `NodeDown { reason, .. }` can name the types without a direct
-`erly-rpc-tokio` dep.
+`ClosedReason` and `ShutdownResult` from `erly-rpc-tokio`; `SpawnNotNegotiated`
+from `erly-rpc` so callers of `close()` / `NodeDown { reason, .. }` /
+`SpawnNotNegotiated(_)` can name the types without a direct `erly-rpc-tokio`
+/ `erly-rpc` dep.
 
 ## Out of scope
 

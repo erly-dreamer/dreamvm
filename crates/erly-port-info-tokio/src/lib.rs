@@ -61,3 +61,8 @@ pub use erly_port_info::{
     parse_port_info_item_reply, parse_port_info_reply, parse_ports_reply,
 };
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// Re-export `SpawnNotNegotiated` so callers pattern-matching
+// `SpawnNotNegotiated(_)` can name the type without adding `erly-rpc` as a
+// direct dep.
+pub use erly_rpc::SpawnNotNegotiated;

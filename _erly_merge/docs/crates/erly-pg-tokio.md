@@ -103,8 +103,10 @@ can expose transient empty-membership rows; the codec passes them through.
 ### Error type
 
 `PgClientError` mirrors `PgClientError` from `erly-pg-blocking`, replacing
-`DistBlockingError` with `DistTokioError` and adding one variant for
-async-specific failure. Nine variants:
+`DistBlockingError` with `DistTokioError`, adding `DriverGone` for
+async-specific driver failure, and adding `SpawnNotNegotiated` for the
+spawn-negotiation gate surfaced through the async drive loop. Ten
+variants:
 
 ```text
 pub enum PgClientError {
@@ -113,6 +115,7 @@ pub enum PgClientError {
     BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeMember { call: &'static str, got: TermDescription },
+    SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str, reason: ClosedReason },
     ZeroCreation(erly_rpc::ZeroCreation),
@@ -122,11 +125,14 @@ pub enum PgClientError {
 
 `BadRpc`, `UnexpectedReply`, and `DecodeMember` mirror the codec's
 `PgError` variants. `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, and
-`ZeroCreation` match the blocking sibling. `DriverGone` is the tokio-only
-variant for async driver-task exit.
+`ZeroCreation` match the blocking sibling. `SpawnNotNegotiated` and
+`DriverGone` are the tokio-only variants: `SpawnNotNegotiated` for an
+erpc entry point invoked before `DFLAG_SPAWN` negotiation, `DriverGone`
+for async driver-task exit.
 
-`From<DriveError<A::Error>> for PgClientError` maps the four `DriveError`
-variants to `RpcTimeout`, `NodeDown`, `Adapter`, and `DriverGone`.
+`From<DriveError<A::Error>> for PgClientError` maps the five `DriveError`
+variants to `RpcTimeout`, `NodeDown`, `Adapter`, `DriverGone`, and
+`SpawnNotNegotiated`.
 `From<PgError> for PgClientError` lifts the three codec variants verbatim.
 
 ## Out of scope
@@ -185,16 +191,16 @@ codec's five.
 - [x] `which_groups`, `get_members`, and `get_local_members` methods
   implemented: encode via codec, drive via `AsyncClient::run_rpc`, decode
   via codec, propagate errors via `From` impls.
-- [x] `PgClientError` -- nine variants including `DriverGone`; implements
-  `From<DriveError<A::Error>>` and `From<PgError>`; lifts `BadRpc`
-  top-level from codec.
+- [x] `PgClientError` -- ten variants including `SpawnNotNegotiated` and
+  `DriverGone`; implements `From<DriveError<A::Error>>` and
+  `From<PgError>`; lifts `BadRpc` top-level from codec.
 - [x] `tests/reply_unwrapping.rs` -- 16 async tests: happy-path
   drive-loop sanity for all five BIFs (empty + non-empty replies;
   join `ok`, leave `ok`->Left / `not_joined`->NotJoined),
   malformed-reply paths (`UnexpectedReply`, `DecodeMember`), adapter
   send-error path (`NodeDown` in async tier), `BadRpc` surface,
   live timeout path (`RpcTimeout`), and `NodeDown` display assertion.
-- [x] `src/error.rs` inline tests (8) -- `From` impl round-trips,
+- [x] `src/error.rs` inline tests (10) -- `From` impl round-trips,
   display assertions, `Connect` error propagation.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] All five workspace gates green.
@@ -234,7 +240,7 @@ covers the critical async-specific failure paths:
 - Non-pid element in member list surfaces as `DecodeMember`.
 - `{badrpc, Reason}` reply surfaces as `BadRpc`.
 
-**`src/error.rs` inline tests (8).** Unit-level coverage of `From` impl
+**`src/error.rs` inline tests (10).** Unit-level coverage of `From` impl
 round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown
 -> NodeDown`, `PgError::BadRpc -> BadRpc`, `PgError::UnexpectedReply ->
 UnexpectedReply`), display assertions, and `Connect` error propagation.
@@ -296,6 +302,17 @@ exits for any reason other than `NodeDown` or a timeout, outstanding calls
 receive `DriveError::DriverGone`. Surfacing this as a distinct variant lets
 callers distinguish "channel is down" from "our own driver crashed" for
 retry logic.
+
+**`SpawnNotNegotiated` is a tokio-only variant, but not an async-specific
+fault.** It lives only on the tokio side because the blocking client never
+reaches an erpc entry point, while `From<DriveError<E>>` here has to be
+total. `DriveError::SpawnNotNegotiated`
+fires when an erpc entry point (`erpc_call` / `erpc_cast`) is invoked
+against an `Rpc` built with `spawn_negotiated = false`; erpc requires
+`DFLAG_SPAWN` to have been negotiated at the dist handshake. It is a
+distinct fault from `DriverGone` (a dead driver task) and must not be
+folded into it -- doing so tells the caller to inspect a crashed task
+when the actual fix is `Rpc::new(local, true)`.
 
 **`PgClientError` re-uses the same variant names as `erly-pg-blocking`'s
 `PgClientError`.** Both live in different crates so there is no ambiguity.

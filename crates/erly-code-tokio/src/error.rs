@@ -8,6 +8,7 @@ use std::error::Error as StdError;
 
 use erly_code::CodeError;
 use erly_etf::Term;
+use erly_rpc::SpawnNotNegotiated;
 use erly_rpc_tokio::{ClosedReason, DriveError};
 
 // ---------------------------------------------------------------------------
@@ -45,6 +46,14 @@ pub enum CodeTokioClientError {
     /// unrecognised status atom, wrong value type, etc.).
     #[error(transparent)]
     Codec(CodeError),
+
+    /// An erpc entry point was invoked against an `Rpc` built with
+    /// `spawn_negotiated = false`. erpc requires `DFLAG_SPAWN` to have
+    /// been negotiated at the dist handshake; construct the `Rpc` via
+    /// `Rpc::new(local, true)` only when the adapter's
+    /// `negotiated_flags()` contains `DFlag::Spawn`.
+    #[error("spawn flag not negotiated: {0}")]
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
@@ -94,7 +103,7 @@ where
             },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
-            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
+            DriveError::SpawnNotNegotiated { .. } => Self::SpawnNotNegotiated(SpawnNotNegotiated),
         }
     }
 }
@@ -109,6 +118,12 @@ impl From<CodeError> for CodeTokioClientError {
             CodeError::BadRpc { call, reason } => Self::BadRpc { call, reason },
             other => Self::Codec(other),
         }
+    }
+}
+
+impl From<SpawnNotNegotiated> for CodeTokioClientError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        CodeTokioClientError::SpawnNotNegotiated(e)
     }
 }
 
@@ -181,6 +196,22 @@ mod tests {
         assert!(
             matches!(live_err, CodeTokioClientError::Codec(_)),
             "expected Codec variant for non-BadRpc error, got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_not_negotiated_from_impl() {
+        let err = CodeTokioClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, CodeTokioClientError::SpawnNotNegotiated(_)));
+    }
+
+    #[test]
+    fn from_drive_error_spawn_not_negotiated_maps_to_spawn_not_negotiated() {
+        let err: CodeTokioClientError =
+            DriveError::<MockAsyncError>::SpawnNotNegotiated { label: "erpc_call" }.into();
+        assert!(
+            matches!(err, CodeTokioClientError::SpawnNotNegotiated(_)),
+            "expected SpawnNotNegotiated, got {err:?}"
         );
     }
 

@@ -104,6 +104,11 @@ pub use erly_supervisor::{
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
+// Re-export `SpawnNotNegotiated` so callers pattern-matching
+// `SpawnNotNegotiated(_)` can name the type without adding `erly-rpc` as a
+// direct dep.
+pub use erly_rpc::SpawnNotNegotiated;
+
 // Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

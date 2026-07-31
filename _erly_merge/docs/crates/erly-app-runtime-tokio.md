@@ -43,8 +43,9 @@ the async connection-driving wrapper:
 - `AppRuntimeClientError` -- the async error type, mirroring the blocking
   sibling's variants (including the mutation-only `MutationFailed` and
   `EnsureAllStartedFailed`) with `DistTokioError` in place of
-  `DistBlockingError` and `DriverGone` added for async driver-task
-  failure. Implements `From<DriveError<A::Error>>` and
+  `DistBlockingError`, `SpawnNotNegotiated` added for an erpc call made
+  without a negotiated spawn flag, and `DriverGone` added for async
+  driver-task failure. Implements `From<DriveError<A::Error>>` and
   `From<AppRuntimeError>`.
 
 Per ADR 0017, the sans-io codec is `erly-app-runtime`. The blocking
@@ -177,6 +178,14 @@ tokio family.
   for when the background `AsyncClient` driver task exits
   unexpectedly while a call is in flight. The blocking client
   owns the poll loop inline and cannot have this failure mode.
+- **`SpawnNotNegotiated` variant.** Surfaced from `DriveError`
+  when an erpc entry point is invoked against an `Rpc` built
+  with `spawn_negotiated = false`; erpc requires `DFLAG_SPAWN`
+  to have been negotiated at the dist handshake. Distinct from
+  `DriverGone`: the driver task is alive, the caller's `Rpc`
+  configuration is the fault. Construct the `Rpc` via
+  `Rpc::new(local, true)` only when the adapter's
+  `negotiated_flags()` contains `DFlag::Spawn`.
 - **`close()` returns `ShutdownResult`.** The tokio client owns a
   background driver task, so graceful shutdown has an observable
   outcome: clean task exit vs panic. The blocking sibling has no
@@ -192,7 +201,7 @@ tokio family.
   `BadRpc`, `UnexpectedReply`, and `DecodeKey` variants so
   `From<AppRuntimeError>` flattens 1:1 at the boundary. Call
   sites use `?` naturally. `Connect`, `Adapter`, `RpcTimeout`,
-  `NodeDown`, `ZeroCreation`, and `DriverGone` are
+  `NodeDown`, `ZeroCreation`, `SpawnNotNegotiated`, and `DriverGone` are
   tokio-client-only variants from the `DriveError` surface. Most
   send failures in the current async driver wake pending callers as
   `NodeDown`; `Adapter` remains in the public type to preserve the

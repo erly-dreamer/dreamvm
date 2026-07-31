@@ -111,6 +111,7 @@ pub enum ProcessInfoTokioClientError {
     BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeItem { call: &'static str, item: Item, got: TermDescription },
+    SpawnNotNegotiated(erly_rpc::SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str, reason: erly_rpc_tokio::ClosedReason },
     ZeroCreation(erly_rpc::ZeroCreation),
@@ -120,9 +121,13 @@ pub enum ProcessInfoTokioClientError {
 
 `From<DriveError<E>>` maps `Timeout` -> `RpcTimeout`, `NodeDown` ->
 `NodeDown`, `Adapter(e)` -> `Adapter(Box::new(e))`, `DriverGone` ->
-`DriverGone`. `From<ProcessInfoError>` lifts `BadRpc`, `UnexpectedReply`,
+`DriverGone`, `SpawnNotNegotiated` -> `SpawnNotNegotiated`.
+`From<ProcessInfoError>` lifts `BadRpc`, `UnexpectedReply`,
 and `DecodeItem` verbatim so codec errors `?`-propagate through the live
-methods.
+methods. `SpawnNotNegotiated`: an erpc entry point was invoked against
+an `Rpc` built with `spawn_negotiated = false`; construct the `Rpc` via
+`Rpc::new(local, true)` only when the adapter's `negotiated_flags()`
+contains `DFlag::Spawn`.
 
 ### Re-exports
 

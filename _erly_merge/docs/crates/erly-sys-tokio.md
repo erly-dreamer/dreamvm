@@ -127,8 +127,10 @@ Return types mirror the blocking sibling:
 ### Error type
 
 `SysTokioClientError` mirrors `SysClientError` from the blocking sibling,
-replacing `DistBlockingError` with `DistTokioError` and adding one variant
-for async-specific driver failure. Twelve variants:
+replacing `DistBlockingError` with `DistTokioError`, adding `DriverGone`
+for async-specific driver failure, and adding `SpawnNotNegotiated` for the
+spawn-negotiation gate surfaced through the async drive loop. Thirteen
+variants:
 
 ```text
 pub enum SysTokioClientError {
@@ -140,6 +142,7 @@ pub enum SysTokioClientError {
     DecodeStatistics     { call: &'static str, got: TermDescription },
     MissingStatisticsKey { call: &'static str, key: &'static str },
     ChangeCodeFailed     { call: &'static str, reason: Box<Term> },
+    SpawnNotNegotiated(erly_rpc::SpawnNotNegotiated),
     RpcTimeout           { call: &'static str },
     NodeDown             { call: &'static str, reason: ClosedReason },
     ZeroCreation(erly_rpc::ZeroCreation),
@@ -162,6 +165,11 @@ the `TermDescription` from `erly-etf`.
 `DecodeStatistics`: the `statistics` proplist had an unexpected shape.
 `MissingStatisticsKey`: the `statistics` proplist was missing a required key.
 `ChangeCodeFailed`: `change_code` returned a documented `{error, Reason}`.
+`SpawnNotNegotiated`: an erpc entry point was invoked against an `Rpc`
+built with `spawn_negotiated = false`. erpc requires `DFLAG_SPAWN` to
+have been negotiated at the dist handshake; construct the `Rpc` via
+`Rpc::new(local, true)` only when the adapter's `negotiated_flags()`
+contains `DFlag::Spawn`.
 `RpcTimeout`: round-trip exceeded the per-call timeout (default 5 s).
 `NodeDown`: dist channel closed before reply arrived, or adapter send error
 drained wakers (see *Notes on design choices*).
@@ -224,8 +232,8 @@ arm (not `#[from]`) per the family convention.
 - [x] Destructive verbs have doc-comments marking them destructive.
 - [x] `SysTokioClientError` implements `From<DriveError<A::Error>>` and
   `From<SysError>`; lifts `BadRpc` top-level; adds `Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`, `ZeroCreation`, `DriverGone`; re-exports
-  `TermDescription`.
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`, `DriverGone`,
+  `SpawnNotNegotiated`; re-exports `TermDescription`.
 - [x] `tests/reply_unwrapping.rs` (30 async tests): happy-path drive-loop
   sanity tests for each BIF (both `LogReply` variants, all three
   `StatisticsReply` variants), malformed reply paths, destructive-verb
@@ -237,7 +245,7 @@ arm (not `#[from]`) per the family convention.
   network I/O.
 - [x] `tests/realotp.rs` -- async `get_status`, `get_state`, `log`, and
   `statistics` round trips against pinned OTP.
-- [x] `src/error.rs` inline tests (12): `From` impl round-trips, display
+- [x] `src/error.rs` inline tests (14): `From` impl round-trips, display
   assertions, and timeout / node-down / adapter / connect variant checks.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
@@ -290,10 +298,11 @@ with async shapes. Also covers:
   *Notes on design choices*).
 - `RpcTimeout` on no-reply with a short per-call timeout.
 
-**`src/error.rs` inline tests (12).** Unit-level coverage of `From` impl
+**`src/error.rs` inline tests (14).** Unit-level coverage of `From` impl
 round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
-NodeDown`), display assertions, `From<SysError>` flattening of every codec
-variant, and `Connect` error propagation.
+NodeDown`, `DriveError::SpawnNotNegotiated -> SpawnNotNegotiated`), display
+assertions, `From<SysError>` flattening of every codec variant,
+`From<SpawnNotNegotiated>`, and `Connect` error propagation.
 
 **`tests/lifecycle.rs`.** Verifies that sequential calls share one driver
 and preserve request order, a decode failure does not poison the next

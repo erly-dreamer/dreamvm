@@ -136,3 +136,8 @@ pub use erly_erldist_tokio::ConnectOptions;
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// Re-export `SpawnNotNegotiated` so callers pattern-matching
+// `CodeTokioClientError::SpawnNotNegotiated` can name the type without
+// adding `erly-rpc` as a direct dep.
+pub use erly_rpc::SpawnNotNegotiated;

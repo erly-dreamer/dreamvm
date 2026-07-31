@@ -87,11 +87,13 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - The async methods that drive each BIF round trip through an `AsyncAdapter`.
-- `PersistentTermTokioClientError` with nine variants: `Connect`, `Adapter`,
-  `BadRpc`, `UnexpectedReply`, `MissingInfoKey`, `RpcTimeout`, `NodeDown`,
-  `ZeroCreation`, `DriverGone`. Only `DriverGone` is async-only; the blocking
+- `PersistentTermTokioClientError` with ten variants: `Connect`, `Adapter`,
+  `BadRpc`, `UnexpectedReply`, `MissingInfoKey`, `SpawnNotNegotiated`,
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`, `DriverGone`. `SpawnNotNegotiated`
+  and `DriverGone` are async-only, mapped from `DriveError`; the blocking
   sibling also carries `RpcTimeout`, `NodeDown`, and `ZeroCreation` (it lacks
-  only `DriverGone`, having no async driver task).
+  `SpawnNotNegotiated` and `DriverGone`, having no `DriveError`-driven async
+  RPC state machine).
 - `From<DriveError<A::Error>>` required by `AsyncClient`.
 - `From<PersistentTermError>` so codec errors flatten naturally via `?`.
 - Re-exports of the codec's public surface so tokio-client callers do not
@@ -198,6 +200,13 @@ access across tasks does not require `Mutex`.
   `DriverGone` surfaces this case distinctly from `NodeDown` (which signals
   the dist channel went down) and `Adapter` (which signals a mid-call I/O
   error). The variant carries the call label for diagnostics.
+- **`SpawnNotNegotiated` variant.** `DriveError::SpawnNotNegotiated` fires
+  when an erpc entry point is invoked against an `Rpc` built with
+  `spawn_negotiated = false` (erpc requires `DFLAG_SPAWN` negotiated at
+  the dist handshake). It is a distinct fault from `DriverGone` -- a dead
+  driver task -- and is not folded into it; the fix for
+  `SpawnNotNegotiated` is `Rpc::new(local, true)`, not investigating a
+  crashed task.
 - **Connection-owning, not borrowing.** Same call as the rest of the
   live-node tokio client family. v0.1 keeps the connection-owning shape for
   symmetry with the blocking sibling.

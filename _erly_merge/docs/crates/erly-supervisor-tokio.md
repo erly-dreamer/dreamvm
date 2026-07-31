@@ -130,8 +130,10 @@ most common forms.
 ### Error type
 
 `SupervisorClientError` mirrors `SupervisorClientError` from the blocking
-sibling, replacing `DistBlockingError` with `DistTokioError` and adding one
-variant for async-specific failure. Twelve variants:
+sibling, replacing `DistBlockingError` with `DistTokioError`, adding
+`DriverGone` for async-specific driver failure, and adding
+`SpawnNotNegotiated` for the spawn-negotiation gate surfaced through the
+async drive loop. Thirteen variants:
 
 ```text
 pub enum SupervisorClientError {
@@ -142,6 +144,7 @@ pub enum SupervisorClientError {
     DecodeChild         { call: &'static str, got: TermDescription },
     MissingCountKey     { call: &'static str, key: &'static str },
     MalformedCountValue { call: &'static str, key: &'static str, got: TermDescription },
+    SpawnNotNegotiated(erly_rpc::SpawnNotNegotiated),
     RpcTimeout          { call: &'static str },
     NodeDown            { call: &'static str, reason: ClosedReason },
     ChildMutationFailed { call: &'static str, reason: ChildMutationReason },
@@ -168,6 +171,11 @@ identifying which entry slot failed and what shape it had.
 the required keys (`specs`, `active`, `supervisors`, `workers`).
 `MalformedCountValue`: `count_children`'s map reply contained the
 expected key but its value was not a non-negative integer.
+`SpawnNotNegotiated`: an erpc entry point was invoked against an `Rpc`
+built with `spawn_negotiated = false`. erpc requires `DFLAG_SPAWN` to
+have been negotiated at the dist handshake; construct the `Rpc` via
+`Rpc::new(local, true)` only when the adapter's `negotiated_flags()`
+contains `DFlag::Spawn`.
 `RpcTimeout`: round-trip exceeded the per-call timeout (default 5 s).
 `NodeDown`: dist channel closed before reply arrived, or adapter send
 error drained wakers (see *Notes on design choices*).
@@ -233,13 +241,14 @@ variants. Explicit `match` arm (not `#[from]`) per the family convention.
 - [x] Destructive verbs have doc-comments marking them destructive.
 - [x] `SupervisorClientError` implements `From<DriveError<A::Error>>` and
   `From<SupervisorError>`; lifts `BadRpc` top-level; adds `Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`, `DriverGone`.
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`, `DriverGone`,
+  `SpawnNotNegotiated`.
 - [x] `tests/reply_unwrapping.rs` (22 async tests): happy-path drive-loop
   sanity tests for all eight BIFs, `get_childspec` not-found (`Ok(None)`),
   malformed reply paths for the three query BIFs, adapter send error
   (`NodeDown`), per-destructive-verb `ChildMutationFailed` and `BadRpc`
   paths.
-- [x] `src/error.rs` inline tests (8): `From` impl round-trips, display
+- [x] `src/error.rs` inline tests (10): `From` impl round-trips, display
   assertions, and timeout / node-down / adapter / connect variant checks.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
@@ -283,10 +292,12 @@ with async shapes. Also covers:
 - Adapter send error surfaces as `NodeDown` (async-specific path; see
   *Notes on design choices*).
 
-**`src/error.rs` inline tests (8).** Unit-level coverage of `From` impl
+**`src/error.rs` inline tests (10).** Unit-level coverage of `From` impl
 round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
-NodeDown`), display assertions, `From<SupervisorError>` flattening of
-`BadRpc` and `UnexpectedReply`, and `Connect` error propagation.
+NodeDown`, `DriveError::SpawnNotNegotiated -> SpawnNotNegotiated`), display
+assertions, `From<SupervisorError>` flattening of `BadRpc` and
+`UnexpectedReply`, `From<SpawnNotNegotiated>`, and `Connect` error
+propagation.
 
 **Oracle posture.** ADR 0016 carve-out: this crate is an adapter over the
 `erly-supervisor` codec's encode/decode surface. The codec's deferred

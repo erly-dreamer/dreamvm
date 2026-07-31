@@ -121,3 +121,8 @@ pub use erly_erldist_tokio::ConnectOptions;
 // Re-export `ClosedReason` so callers pattern-matching `NodeDown { reason }`
 // can name the type without a second import.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// Re-export `SpawnNotNegotiated` so callers pattern-matching
+// `SpawnNotNegotiated(_)` can name the type without adding `erly-rpc` as a
+// direct dep.
+pub use erly_rpc::SpawnNotNegotiated;

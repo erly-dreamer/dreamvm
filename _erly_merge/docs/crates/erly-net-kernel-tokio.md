@@ -37,8 +37,10 @@ the async connection-driving wrapper:
   inspect.
 - `NetKernelClientError` -- the async error type, mirroring the blocking
   sibling's variants with `DistTokioError` in place of `DistBlockingError`
-  and `DriverGone` added for async driver-task failure. Implements
-  `From<DriveError<A::Error>>` and `From<NetKernelError>`.
+  and `SpawnNotNegotiated` / `DriverGone` added for, respectively, an erpc
+  entry point invoked before `DFLAG_SPAWN` negotiation and async
+  driver-task failure. Implements `From<DriveError<A::Error>>` and
+  `From<NetKernelError>`.
 
 Per ADR 0017, the sans-io codec is `erly-net-kernel`. The blocking
 alternative is `erly-net-kernel-blocking`.
@@ -110,7 +112,10 @@ Reference: `lib/kernel/src/net_kernel.erl`.
   `dflag_unicode_io` (`true` / `false` / `UnexpectedReply`).
 - Live-only error variants are exercised: adapter send error surfaces as
   `NodeDown` (async tier drains wakers before returning), `BadRpc` envelope
-  is caught and mapped, `DriverGone` variant exists and displays correctly.
+  is caught and mapped, `DriverGone` variant exists and displays correctly,
+  `SpawnNotNegotiated` surfaces distinctly from `DriverGone` when an erpc
+  entry point (`erpc_call` / `erpc_cast`) is invoked on an `Rpc` built with
+  `spawn_negotiated = false`.
 - `From<DriveError<A::Error>>` maps each `DriveError` variant onto the
   corresponding `NetKernelClientError` variant.
 - `From<NetKernelError>` flattens each codec variant into the matching
