@@ -617,6 +617,21 @@ The `Error` / `Corruption` distinction is load-bearing for callers:
 `Error` = well-framed payload that parsed wrong (skip and continue);
 `Corruption` = bytes were lost (gap, reset state).
 
+### Re-exports
+
+```text
+pub use erly_etf::DecodeError as EtfDecodeError;
+pub use erly_etf::{Term, TermDescription};
+pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};
+```
+
+`parse_event` takes a `Term`, `TraceError::UnknownTraceShape` carries a
+`TermDescription`, and every tracee, send target, registered name and
+node reference in the decoded events is one of the `erly-symbols`
+identity types. `DecodeError` is aliased `EtfDecodeError` because a
+bare `DecodeError` at this root would read as "the trace file failed to
+decode", when what failed is the ETF payload inside a frame.
+
 ### Error type
 
 ```text

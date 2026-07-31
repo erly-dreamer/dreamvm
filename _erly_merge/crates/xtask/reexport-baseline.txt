@@ -160,11 +160,6 @@ erly-node-tokio	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-node-tokio	erly_sys_tokio::SysTokioClient	todo:pre-dates-the-gate
 erly-node-tokio	erly_system_info_tokio::SystemInfoTokioClient	todo:pre-dates-the-gate
 erly-node-tokio	erly_trace_tokio::TraceTokioClient	todo:pre-dates-the-gate
-erly-otp-harness	erly_erldist::HandshakeIdentity	todo:pre-dates-the-gate
-erly-otp-harness	erly_erldist_blocking::ConnectOptions	todo:pre-dates-the-gate
-erly-otp-harness	erly_etf::Term	todo:pre-dates-the-gate
-erly-otp-harness	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	nameable at the root already: the crate's `pub type SupervisorHostError` alias binds this type under that exact name, pinned to erly_node_tokio::NodeError, so a `pub use` of the generic form would collide with the alias rather than help anyone

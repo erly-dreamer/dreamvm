@@ -69,6 +69,27 @@ References:
 
 ## Scope
 
+### Re-exports
+
+```text
+pub use erly_rpc::{LocalCaller, Rpc};
+pub use erly_erldist::{DFlags, HandshakeIdentity};
+pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName};
+// feature = "mock"
+pub use erly_erldist::{DistEvent, DistMessage, NodeDownReason, PeerInfo};
+pub use erly_symbols::{Pid, Ref};
+```
+
+The fixture surface hands these back -- `local_identity` a
+`HandshakeIdentity`, `connect_options` a `ConnectOptions`,
+`peer_node_name` a `NodeName`, the registered-name and mock helpers
+`Atom`s and `Term`s -- so a test crate driving a fixture needs no direct
+dependency on the crates that define them. Same reasoning as the
+`mock`-gated group below it, which was already re-exported for
+`MockAdapter`'s constructors.
+
 ### Crate-wide shape
 
 ```text

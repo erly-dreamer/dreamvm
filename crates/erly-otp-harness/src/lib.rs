@@ -96,7 +96,6 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use erly_etf::Term;
 pub use erly_rpc::{LocalCaller, Rpc};
 
 // Serialise fixture start across threads within the same test binary.
@@ -183,9 +182,19 @@ fn external_shared_epmd() -> Option<u16> {
 use erly_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
 use erly_epmd_blocking::PortResponse;
 pub use erly_erldist::DFlags;
-use erly_erldist::{HandshakeIdentity, HandshakeRole};
-use erly_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection};
-use erly_symbols::{Atom, NodeName};
+use erly_erldist::HandshakeRole;
+use erly_erldist_blocking::{AddressFamily, DistConnection};
+
+// The fixture surface hands these back: `local_identity` a
+// `HandshakeIdentity`, `connect_options` a `ConnectOptions`,
+// `peer_node_name` a `NodeName`, and the registered-name helpers take
+// `Atom`s and `Term`s. A test crate driving a fixture should not need
+// direct deps on `erly-erldist`, `erly-erldist-blocking`, `erly-etf` or
+// `erly-symbols` to spell them.
+pub use erly_erldist::HandshakeIdentity;
+pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName};
 
 #[cfg(feature = "mock")]
 pub mod mock;

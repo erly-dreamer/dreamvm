@@ -138,6 +138,13 @@ pub use stream::{EventStream, FrameStream, StreamItem};
 // `erly-etf`.
 pub use erly_etf::DecodeError as EtfDecodeError;
 
+// The rest of the vocabulary the parsed events carry: `parse_event`
+// takes a `Term`, `TraceError::UnknownTraceShape` carries a
+// `TermDescription`, and the tracee / target / registered-name shapes
+// are the `erly-symbols` identity types.
+pub use erly_etf::{Term, TermDescription};
+pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};
+
 /// Iterate the binary file framing without ETF decoding.
 ///
 /// Errors are per-frame: a malformed frame returns `Err(TraceError)` and
