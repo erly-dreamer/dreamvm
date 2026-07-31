@@ -96,7 +96,14 @@ pub use erly_persistent_term::{
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
+
+// Re-export the workspace types this crate's own public surface hands
+// back, so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_rpc::{Rpc, ZeroCreation};
+pub use erly_symbols::NodeName;
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`

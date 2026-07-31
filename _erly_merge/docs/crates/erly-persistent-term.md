@@ -220,6 +220,16 @@ cannot fail.
 5. **Non-2-tuple entries in `get/0` are errors.** Malformed entries surface
    as `UnexpectedReply`.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+
 ## Out of scope
 
 ### Out of domain
