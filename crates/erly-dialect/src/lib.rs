@@ -43,8 +43,8 @@
 //!   `RefDisplay<'_>`, `TermDisplay<'_>` - the wrapper types themselves.
 //!   Public so you can store them in a struct field or `Vec` without
 //!   re-calling the formatter.
-//! - [`MAX_TERM_DEPTH`] - depth cap on [`Dialect::term`] recursion;
-//!   sub-trees past the cap render as `...`.
+//! - [`Dialect::term_limited`] - the same rendering with a
+//!   caller-supplied nesting bound; sub-trees past it render as `...`.
 //!
 //! ## Rendering matrix
 //!
@@ -87,13 +87,6 @@ use std::str::FromStr;
 
 pub use erly_etf::Term;
 pub use erly_symbols::{Atom, FunctionRef, Mfa, NodeName, Pid, Port, Ref};
-
-/// Maximum depth to which [`Dialect::term`] recurses into a [`Term`] tree.
-///
-/// Sub-trees at depth >= `MAX_TERM_DEPTH` are rendered as `...`. The
-/// value is part of this crate's public contract; downstream tools may
-/// document it to set reader expectations about truncation.
-pub const MAX_TERM_DEPTH: usize = 10;
 
 /// The target output language dialect for rendering BEAM identifiers.
 ///
@@ -284,15 +277,35 @@ impl Dialect {
         }
     }
 
-    /// Render a [`Term`] in this dialect.
+    /// Render a [`Term`] in this dialect, in full.
     ///
-    /// Recurses into [`Term::List`], [`Term::Tuple`], and [`Term::Map`]
-    /// children. Recursion depth is capped at [`MAX_TERM_DEPTH`]; sub-trees
-    /// beyond the cap are rendered as `...`.
+    /// Nesting is unbounded: the whole tree is rendered however deep it
+    /// goes, matching OTP's `~p`. Use [`Dialect::term_limited`] when the
+    /// reader is better served by a truncated view.
     pub fn term<'a>(&self, term: &'a Term) -> TermDisplay<'a> {
         TermDisplay {
             dialect: *self,
             term,
+            max_depth: None,
+        }
+    }
+
+    /// Render a [`Term`] in this dialect, truncated past `max_depth`
+    /// nesting levels.
+    ///
+    /// The term itself is at depth 0, its children at depth 1, and so on;
+    /// a sub-term at depth `>= max_depth` renders as `...`. `max_depth`
+    /// of 0 therefore renders the whole term as `...`.
+    ///
+    /// This is the counterpart of OTP's `~P` / `~W`, which likewise take
+    /// the depth from the caller rather than fixing one. (`io_lib`'s
+    /// element-counting flavour of that depth lives in `erly-io-lib`'s
+    /// `write_limited`; the bound here is plain nesting.)
+    pub fn term_limited<'a>(&self, term: &'a Term, max_depth: usize) -> TermDisplay<'a> {
+        TermDisplay {
+            dialect: *self,
+            term,
+            max_depth: Some(max_depth),
         }
     }
 }
@@ -394,10 +407,13 @@ impl fmt::Display for RefDisplay<'_> {
 pub struct TermDisplay<'a> {
     dialect: Dialect,
     term: &'a Term,
+    /// `None` renders the term in full; `Some(limit)` truncates sub-terms
+    /// at nesting depth `>= limit` to `...`.
+    max_depth: Option<usize>,
 }
 
 impl fmt::Display for TermDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        term_fmt::fmt_term(f, self.dialect, self.term, 0)
+        term_fmt::fmt_term(f, self.dialect, self.term, self.max_depth)
     }
 }

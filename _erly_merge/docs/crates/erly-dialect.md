@@ -11,7 +11,7 @@ Every tool that surfaces BEAM identifiers to a user must choose a rendering
 convention -- should a pid appear as `<0.42.0>` (Erlang shell) or
 `#PID<0.42.0>` (Elixir iex)? -- and without a shared home for that decision
 each tool invents its own `Dialect` trait, accumulating drift across method
-names, `local_node` plumbing, and term-recursion depth caps.
+names, `local_node` plumbing, and term-truncation depth policy.
 
 `erly-dialect` is the crate that carries the rendering opinion so foundation
 types (`erly-symbols`, `erly-etf`) stay neutral. The analogy is ADR 0003's
@@ -52,6 +52,8 @@ output. `erly-dialect` is where they converge.
       pub fn reference<'a>(&self, r: &'a Ref, local_node: Option<&'a NodeName>)
           -> RefDisplay<'a>;
       pub fn term<'a>(&self, term: &'a Term) -> TermDisplay<'a>;
+      pub fn term_limited<'a>(&self, term: &'a Term, max_depth: usize)
+          -> TermDisplay<'a>;
   }
   ```
 
@@ -64,10 +66,15 @@ output. `erly-dialect` is where they converge.
   identifiers from multiple nodes in the same output pass the correct local
   node at each call site. A single-node tool trivially wraps the call.
 
-- **`MAX_TERM_DEPTH: usize = 10`** -- the depth cap for `Dialect::term`. Sub-
-  terms at depth >= 10 render as `...`. Matches the established constant in
-  `erly-crashdump-engine`. This is the public contract; downstream tools may
-  document it to set user expectations.
+- **Nesting depth is the caller's to choose.** `Dialect::term` renders a
+  term in full, however deep it goes -- the counterpart of OTP's `~p`, which
+  has no cap either. `Dialect::term_limited` takes the bound as an argument,
+  the way OTP's `~P` / `~W` do, and renders sub-terms at depth >= the bound
+  as `...`. Both run over an explicit heap frame stack, so an unlimited
+  render (or a bound no term reaches) is safe at any depth. A hardcoded
+  ten-level cap used to be baked into `Dialect::term`, silently truncating
+  ordinary terms with no way to ask for more; see
+  `docs/stewardship/resilience.md`.
 
 - **`UnknownDialect`** -- the error type returned by `FromStr`.
 
@@ -237,10 +244,11 @@ Notes:
 - `Dialect` enum with `Erlang`, `Elixir`, `Gleam` variants. Derives per
   spec. `FromStr` (case-insensitive), `Display` (lowercase). `UnknownDialect`
   error type.
-- Eight formatter methods (`atom`, `module`, `function`, `mfa`, `pid`, `port`,
-  `reference`, `term`) returning public wrapper types. All wrapper types
-  implement `Display`.
-- `MAX_TERM_DEPTH = 10`. Depth cap enforced in `term` formatter.
+- Nine formatter methods (`atom`, `module`, `function`, `mfa`, `pid`, `port`,
+  `reference`, `term`, `term_limited`) returning public wrapper types. All
+  wrapper types implement `Display`.
+- Term rendering is unbounded by default and bounded on request, over a heap
+  frame stack rather than the native call stack.
 - Optional `serde` feature per ADR 0014. `Dialect` round-trips through
   serde_json as a lowercase string.
 - Cross-dialect rendering matrix implemented as specified. Atom quoting
@@ -282,7 +290,8 @@ Notes:
   `crates/erly-dialect/tests/`, each covering one axis:
   `erlang_render.rs`, `elixir_render.rs`, `gleam_render.rs` (all three
   dialects' rendering rules with explicit expected strings), `depth_cap.rs`
-  (truncation at `MAX_TERM_DEPTH`), `from_str.rs` (round-trip through
+  (unbounded rendering and caller-supplied truncation), `from_str.rs`
+  (round-trip through
   `FromStr` + `Display`), `serde_roundtrip.rs` (serde feature).
 - **No differential oracle at v0.1.** Hand-curated tests are cross-checked
   against known OTP shell output and iex conventions. Oracle deferred;
