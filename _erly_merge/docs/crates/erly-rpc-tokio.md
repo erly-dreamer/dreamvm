@@ -27,6 +27,8 @@ wrapper.
 ```rust
 pub use erly_rpc::{ErpcOptions, ErpcReply, PendingId, Rpc, RpcEnvelope, SpawnNotNegotiated, Status};
 pub use erly_erldist::AsyncAdapter;
+pub use erly_etf::Term;        // replies and rpc/erpc arguments
+pub use erly_symbols::Atom;    // module / function names on the erpc path
 
 pub struct AsyncRpcDriver<A: AsyncAdapter> { /* opaque */ }
 

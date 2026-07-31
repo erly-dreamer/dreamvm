@@ -131,6 +131,8 @@ pub use error::{ClosedReason, DriveError, TryRpcCastError};
 // Re-export the core types callers need so they don't also have to depend on
 // erly-rpc / erly-erldist directly for the driver tier.
 pub use erly_erldist::AsyncAdapter;
+pub use erly_etf::Term;
 pub use erly_rpc::{
     ErpcOptions, ErpcReply, PendingId, Rpc, RpcEnvelope, SpawnNotNegotiated, Status,
 };
+pub use erly_symbols::Atom;

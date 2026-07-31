@@ -46,6 +46,25 @@ crate, absorbed into this crate per ADR 0032.
 
 ## Scope
 
+### Re-exports
+
+Everything this tier hands a wrapper crate is nameable from the root, so
+a `-blocking` wrapper depends on `erly-rpc-blocking` and nothing else in
+the RPC stack. Mirrors the block `erly-rpc-tokio` carries for the async
+driver tier.
+
+```rust
+pub use erly_erldist::{Adapter, HandshakeIdentity, PeerInfo};
+pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_etf::Term;
+pub use erly_rpc::{PendingId, Rpc, RpcEnvelope, ZeroCreation};
+pub use erly_symbols::{NodeName, Pid};
+```
+
+`DistConnection` is the concrete adapter `BlockingClient::connect`
+returns, so a wrapper storing the result in a field has to spell
+`BlockingClient<DistConnection, MyError>`.
+
 ### drive() -- the blocking RPC drive loop
 
 ```text
