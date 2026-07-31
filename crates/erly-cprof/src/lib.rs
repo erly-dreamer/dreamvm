@@ -60,9 +60,8 @@
 //!
 //! - [`erly_etf`] - the external term format decoder these bytes come
 //!   from. [`parse_term`] takes its [`erly_etf::Term`] directly.
-//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom) and
-//!   [`Mfa`](erly_symbols::Mfa) identity types embedded in the parsed
-//!   result.
+//! - [`erly_symbols`] - the [`Atom`] and [`Mfa`] identity types embedded in
+//!   the parsed result, both re-exported here.
 //! - `erly-cprof-blocking`, `erly-cprof-tokio` - runtime clients that
 //!   drive `cprof:start/*`, `stop/0`, `restart/0`, and `analyse/*`
 //!   over a dist connection and feed the reply through this parser.

@@ -356,10 +356,13 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// resolves the connection as node-down, which drains this call's waker
     /// with [`CallOutcome::Closed`]. Surfacing a failed send as node-down
     /// avoids leaving an orphaned pending entry that a late reply could
-    /// resurrect. Backpressure is not a failure: if the outbound buffer is at
-    /// its watermark the pending is cancelled and the waker fires with
-    /// [`CallOutcome::WriteBufferFull`], and the second element stays `Ok`
-    /// so the connection keeps running.
+    /// resurrect. Backpressure is not a failure and not a distinct outcome:
+    /// a message the adapter's buffer refuses is held in the driver's deferred
+    /// outbound queue and retried on the next step, the second tuple element
+    /// stays `Ok`, and the caller stays parked on its reply oneshot until the
+    /// peer drains or its own per-call timeout fires. That mirrors OTP, where
+    /// crossing the `+zdbbl` distribution-buffer busy limit suspends the
+    /// sending process rather than returning it an error.
     pub async fn issue_call(
         &mut self,
         module: Atom,

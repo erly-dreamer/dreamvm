@@ -73,9 +73,8 @@
 //! - [`erly_etf`] - the external term format decoder these bytes come
 //!   from. [`parse_allocations_term`] / [`parse_carriers_term`] take its
 //!   [`erly_etf::Term`] directly.
-//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom),
-//!   [`Pid`](erly_symbols::Pid), and [`Port`](erly_symbols::Port)
-//!   identity types carried by the result.
+//! - [`erly_symbols`] - the [`Atom`], [`Pid`], and [`Port`] identity types
+//!   carried by the result, all re-exported here.
 //! - `erly-instrument-blocking`, `erly-instrument-tokio` - runtime
 //!   clients that drive `instrument:allocations/1` and
 //!   `instrument:carriers/1` over a dist connection and feed the reply

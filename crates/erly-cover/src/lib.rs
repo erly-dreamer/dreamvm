@@ -85,8 +85,8 @@
 //!
 //! - [`erly_etf`] - decodes each frame's payload (the bytes produced
 //!   by Erlang's `term_to_binary/1`).
-//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom) type used
-//!   for module and function names.
+//! - [`erly_symbols`] - the [`Atom`] type used for module and function
+//!   names, re-exported here.
 //!
 //! ## Runtime stance and limitations
 //!
