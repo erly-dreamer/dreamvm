@@ -301,6 +301,14 @@ ecosystem follows their lead):
   A pid cannot die between the check and the record: `monitor`
   holds `&mut NodeCore` for its whole body, so no exit, peer
   event, or teardown can interleave.
+
+  Caller-visible consequence: a bare `Node::local_pid()` identity
+  is not a process. Minting one and monitoring it without
+  `subscribe`ing (or linking) it now yields `noproc` rather than
+  a silent unfireable monitor. A host whose children are real
+  node processes is unaffected; a host that hands out identities
+  for entities the node does not manage has to say so by giving
+  them a mailbox or a link.
 - Pid / Reference wire format
   (`~/github/erlang/otp/erts/emulator/beam/external.h`):
   `NEW_PID_EXT = 'X' = 88`, `NEWER_REFERENCE_EXT = 'Z' = 90`,

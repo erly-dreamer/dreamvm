@@ -93,11 +93,24 @@ fn simple_start_fn(node: &mut Node) -> Result<StartOutcome, StartError> {
     Ok(StartOutcome::Started(node.local_pid()))
 }
 
-/// A `start_fn` that increments a shared counter, then allocates a local pid.
+/// A `start_fn` that increments a shared counter, then allocates a local pid
+/// AND subscribes a mailbox for it.
+///
+/// The subscription is not incidental. `register_started_child` monitors the
+/// returned pid, and `Node::monitor` answers a monitor on a local pid the node
+/// has no trace of with an immediate `noproc` DOWN (OTP `bif.c`'s `monitor`
+/// BIF). A bare `local_pid()` child would therefore report itself dead the
+/// moment it was registered, and every test that lets the supervisor drain its
+/// own mailbox would see phantom restarts. The mailbox handle is dropped; the
+/// node's manager keeps the subscription alive.
 fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn<Node> {
     Arc::new(move |node: &mut Node| {
         *counter.lock().unwrap() += 1;
-        Ok(StartOutcome::Started(node.local_pid()))
+        let pid = node.local_pid();
+        let _mb = node
+            .subscribe(pid.clone())
+            .expect("fresh pid subscribes cleanly");
+        Ok(StartOutcome::Started(pid))
     })
 }
 

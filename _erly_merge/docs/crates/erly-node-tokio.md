@@ -153,6 +153,13 @@ loop.
   between the check and the record: `monitor` runs under the `NodeCore`
   mutex for its whole body, so no exit, peer event, or teardown can
   interleave.
+
+  Caller-visible consequence: a bare `Node::local_pid()` identity is not a
+  process. Minting one and monitoring it without `spawn_local`-ing or
+  linking it now yields `noproc` rather than a silent unfireable monitor. A
+  host whose children are real node processes is unaffected; a host that
+  hands out identities for entities the node does not manage has to say so
+  by giving them a mailbox or a link.
 - `Node::take_pending_events()` -- drain caller-facing lifecycle
   events (`PeerConnected`, `PeerDisconnected`,
   `InboundHandshakeFailed`).
