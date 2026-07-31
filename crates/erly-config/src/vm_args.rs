@@ -327,6 +327,36 @@ mod tests {
     }
 
     #[test]
+    fn mid_token_hash_terminates_token_and_comments_rest_of_line() {
+        // OTP's `Build` state (erlexec.c:1837-1855) treats an unquoted
+        // `#` as BOTH a token terminator and a comment opener: `p` is not
+        // advanced, the token is closed, and `Start` -> `Build0` then
+        // enters `BuildComment`. So `-name node#1` yields the argument
+        // `node`, not `node#1`, and everything after is discarded.
+        // OTP's own erlexec_SUITE relies on this: an args file line
+        // `+\#500#anothercomment -MiscArg11` keeps `-#500` (escaped) and
+        // drops `-MiscArg11` (erlexec_SUITE.erl:220, 241-242, 251).
+        let v = parse("-name node#1 -setcookie c\n-pa a#b\n").unwrap();
+        assert_eq!(v.flags.len(), 2);
+        assert_eq!(v.flags[0].name, "-name");
+        assert_eq!(
+            v.flags[0].args,
+            vec!["node".to_string()],
+            "mid-token # terminates the token"
+        );
+        assert_eq!(v.flags[1].name, "-pa");
+        assert_eq!(v.flags[1].args, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn quoted_hash_is_literal() {
+        // BuildDQuoted / BuildSQuoted copy `#` verbatim (erlexec.c:1875-1902).
+        let v = parse("-name \"node#1\"\n-pa 'a#b'\n").unwrap();
+        assert_eq!(v.flags[0].args, vec!["node#1".to_string()]);
+        assert_eq!(v.flags[1].args, vec!["a#b".to_string()]);
+    }
+
+    #[test]
     fn backslash_escape_takes_next_char_literally() {
         // AcceptNext: `\X` yields a literal X. `\#` escapes the comment
         // delimiter; `\ ` escapes the whitespace delimiter.
