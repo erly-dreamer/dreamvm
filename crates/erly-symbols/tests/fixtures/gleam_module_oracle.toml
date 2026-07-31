@@ -7,18 +7,27 @@
 # gleam 1.16.0
 # Inputs:  crates/xtask/oracles/gleam-module/inputs.toml
 #
-# Each entry is read back out of the Erlang the Gleam compiler
-# generated for a throwaway project, not computed by us.
+# Each entry is read back out of what the Gleam compiler wrote for a
+# throwaway project, not computed by us.
 #
 # Schema:
 #   [[entry]]
 #   description   -- human-readable label for the input case
 #   gleam_module  -- Gleam module name (source path under src/, '/'-separated)
 #   module_attr   -- text inside `-module(...)` in the module's generated .erl
-#   artefact_stem -- file stem of the generated .erl / .cache artefacts
+#   artefact_stem -- file stem the compiler wrote the .erl under
 #   call_form     -- how a remote call in another module spells this module
-#                    (this column, unlike the other two, goes through
+#                    (this column, unlike the other three, goes through
 #                    Gleam's atom escaper)
+#   cache_stem    -- file stem of the module's .cache
+#
+# The first three columns all route through one function,
+# `module_erlang_name` (compiler-core/src/build.rs:414), so their
+# agreement is true by construction; what they carry separately is
+# whether the result was escaped and what it was written into.
+# `cache_stem` comes from a second implementation of the same rule
+# (`CacheFiles::new`, compiler-core/src/build/package_loader.rs:1809),
+# and is the only column whose disagreement would be news.
 
 [[entry]]
 description = "digits in segments"
@@ -26,6 +35,7 @@ gleam_module = "mod2/sub3"
 module_attr = "mod2@sub3"
 artefact_stem = "mod2@sub3"
 call_form = "mod2@sub3"
+cache_stem = "mod2@sub3"
 
 [[entry]]
 description = "four segments"
@@ -33,6 +43,7 @@ gleam_module = "w/x/y/z"
 module_attr = "w@x@y@z"
 artefact_stem = "w@x@y@z"
 call_form = "w@x@y@z"
+cache_stem = "w@x@y@z"
 
 [[entry]]
 description = "realistic nested application path"
@@ -40,6 +51,7 @@ gleam_module = "my_app/web/router"
 module_attr = "my_app@web@router"
 artefact_stem = "my_app@web@router"
 call_form = "my_app@web@router"
+cache_stem = "my_app@web@router"
 
 [[entry]]
 description = "reserved word 'after' as leading segment"
@@ -47,6 +59,7 @@ gleam_module = "after/helper"
 module_attr = "after@helper"
 artefact_stem = "after@helper"
 call_form = "after@helper"
+cache_stem = "after@helper"
 
 [[entry]]
 description = "reserved word 'div' as final segment"
@@ -54,6 +67,7 @@ gleam_module = "helper/div"
 module_attr = "helper@div"
 artefact_stem = "helper@div"
 call_form = "helper@div"
+cache_stem = "helper@div"
 
 [[entry]]
 description = "reserved word 'receive' as final segment"
@@ -61,6 +75,7 @@ gleam_module = "helper/receive"
 module_attr = "helper@receive"
 artefact_stem = "helper@receive"
 call_form = "helper@receive"
+cache_stem = "helper@receive"
 
 [[entry]]
 description = "reserved words in both segments"
@@ -68,6 +83,7 @@ gleam_module = "band/bsl"
 module_attr = "band@bsl"
 artefact_stem = "band@bsl"
 call_form = "band@bsl"
+cache_stem = "band@bsl"
 
 [[entry]]
 description = "single segment"
@@ -75,6 +91,7 @@ gleam_module = "alpha"
 module_attr = "alpha"
 artefact_stem = "alpha"
 call_form = "alpha"
+cache_stem = "alpha"
 
 [[entry]]
 description = "three segments"
@@ -82,6 +99,7 @@ gleam_module = "alpha/beta/gamma"
 module_attr = "alpha@beta@gamma"
 artefact_stem = "alpha@beta@gamma"
 call_form = "alpha@beta@gamma"
+cache_stem = "alpha@beta@gamma"
 
 [[entry]]
 description = "trailing underscores"
@@ -89,6 +107,7 @@ gleam_module = "x_/y_"
 module_attr = "x_@y_"
 artefact_stem = "x_@y_"
 call_form = "x_@y_"
+cache_stem = "x_@y_"
 
 [[entry]]
 description = "two segments"
@@ -96,6 +115,7 @@ gleam_module = "alpha/beta"
 module_attr = "alpha@beta"
 artefact_stem = "alpha@beta"
 call_form = "alpha@beta"
+cache_stem = "alpha@beta"
 
 [[entry]]
 description = "underscores in every segment"
@@ -103,3 +123,4 @@ gleam_module = "deep_a/b_2/c_3"
 module_attr = "deep_a@b_2@c_3"
 artefact_stem = "deep_a@b_2@c_3"
 call_form = "deep_a@b_2@c_3"
+cache_stem = "deep_a@b_2@c_3"

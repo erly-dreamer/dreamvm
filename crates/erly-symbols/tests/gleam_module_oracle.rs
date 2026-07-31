@@ -2,18 +2,32 @@
 //
 // Each entry in the committed oracle (`tests/fixtures/gleam_module_oracle.toml`)
 // records what the Gleam compiler *emitted* for one module: the `-module`
-// attribute in the module's own generated `.erl`, the stem of the generated
-// artefact files, and how a remote call in another module spells it. All
-// three come out of a real `gleam build`, not out of a Rust reimplementation
-// of the rule -- see `crates/xtask/src/oracle/gleam_module.rs` and ADR 0008.
+// attribute in the module's own generated `.erl`, the stem it wrote the `.erl`
+// under, how a remote call in another module spells it, and the stem of its
+// `.cache`. All four come out of a real `gleam build`, not out of a Rust
+// reimplementation of the rule -- see `crates/xtask/src/oracle/gleam_module.rs`
+// and ADR 0008.
 //
 // What each column pins:
 //
 //   module_attr   -> `gleam_module_to_erlang_atom` / `ModuleRef::to_atom`
-//   artefact_stem -> the same rule at Gleam's second site; must agree
+//   artefact_stem -> the name the file has to have for erlc to accept the
+//                    `-module` attribute in it
 //   call_form     -> `ModuleRef::write_erlang_atom_form`, since this is the
-//                    only one of the three that Gleam runs through its atom
+//                    only one of the four that Gleam runs through its atom
 //                    escaper
+//   cache_stem    -> the same rule as spelled by Gleam's *other*
+//                    implementation of it
+//
+// The first three are not independent witnesses. Gleam mangles a module name
+// in exactly one function -- `module_erlang_name`,
+// `compiler-core/src/build.rs:414` -- and the `-module` attribute, the `.erl`
+// stem and the remote call all call it. Their agreement is true by
+// construction, and this file does not claim otherwise. `cache_stem` is the
+// one column Gleam derives elsewhere (`CacheFiles::new`,
+// `compiler-core/src/build/package_loader.rs:1809-1810`, with its own inline
+// `replace("/", "@")`), so it is the only pair whose disagreement would mean
+// the rule had forked inside Gleam.
 //
 // The reverse direction (`erlang_atom_to_gleam_module`) is asserted against
 // the same entries: splitting the emitted atom on `@` must give the source
@@ -35,6 +49,7 @@ struct OracleEntry {
     module_attr: String,
     artefact_stem: String,
     call_form: String,
+    cache_stem: String,
 }
 
 fn parse_oracle(text: &str) -> Vec<OracleEntry> {
@@ -83,6 +98,7 @@ fn fields_to_entry(fields: std::collections::HashMap<String, String>) -> OracleE
         module_attr: get("module_attr"),
         artefact_stem: get("artefact_stem"),
         call_form: get("call_form"),
+        cache_stem: get("cache_stem"),
     }
 }
 
@@ -108,13 +124,24 @@ fn encode_matches_the_module_gleam_emitted() {
     for entry in &oracle() {
         let parts: Vec<&str> = entry.gleam_module.split('/').collect();
 
-        // Gleam derives the artefact file stem and the `-module` attribute
-        // through two separate call sites. If they ever stop agreeing, the
-        // rule under test has forked and one of our two consumers
-        // (erly-symbols, erly-gleam-cache) is following the wrong one.
+        // Gleam mangles a module name in two places: `module_erlang_name`,
+        // which the `-module` attribute and the `.erl` stem both call, and an
+        // inline copy in `CacheFiles::new` for the `.cache` stem. If the two
+        // ever stop agreeing, the rule has forked inside Gleam and one of our
+        // two consumers (erly-symbols, erly-gleam-cache) is following the
+        // wrong one -- so this is the comparison worth making. The
+        // `-module`-vs-`.erl`-stem pair is one function read twice and cannot
+        // disagree; erlc's requirement that the two match is what it stands
+        // for, which is why it is still asserted.
+        if entry.module_attr != entry.cache_stem {
+            failures.push(format!(
+                "[{}] Gleam's two mangling sites disagree: -module({}) vs .cache stem {:?}",
+                entry.description, entry.module_attr, entry.cache_stem,
+            ));
+        }
         if entry.module_attr != entry.artefact_stem {
             failures.push(format!(
-                "[{}] Gleam's own two sites disagree: -module({}) vs artefact stem {:?}",
+                "[{}] -module({}) would not compile in a file named {:?}.erl",
                 entry.description, entry.module_attr, entry.artefact_stem,
             ));
         }

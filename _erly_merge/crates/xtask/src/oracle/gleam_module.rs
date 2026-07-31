@@ -12,24 +12,38 @@
 //! generator drives the **shipped compiler binary** end to end: it writes
 //! a throwaway Gleam project with one module per curated input plus an
 //! aggregator that imports and calls all of them, runs `gleam build`, and
-//! reads three independently-produced answers back out of the generated
-//! Erlang:
+//! reads four answers back out of what the compiler wrote:
 //!
 //! - `module_attr` -- the text inside `-module(...)` in the module's own
-//!   generated `.erl`. Gleam produces this from `Module::erlang_name`
-//!   (`compiler-core/src/build.rs::module_erlang_name`), with **no** atom
-//!   escaping applied (see the caveat below).
-//! - `artefact_stem` -- the file stem of the generated `.erl` / `.cache`,
-//!   which Gleam derives separately in
-//!   `compiler-core/src/build/package_loader.rs::CacheFiles::new`.
+//!   generated `.erl` (`compiler-core/src/erlang.rs:162-165`, via
+//!   `ast::Module::erlang_name`, `compiler-core/src/ast.rs:67`), with
+//!   **no** atom escaping applied (see the caveat below).
+//! - `artefact_stem` -- the file stem the compiler wrote the `.erl` under
+//!   (`compiler-core/src/codegen.rs:42`, via `build::Module::erlang_name`,
+//!   `compiler-core/src/build.rs:325`).
 //! - `call_form` -- how the aggregator's generated Erlang spells the
-//!   module in a remote call. This one *does* go through Gleam's atom
-//!   escaper (`compiler-core/src/erlang.rs::escape_atom_string`), so it is
-//!   the column that pins `ModuleRef::write_erlang_atom_form`.
+//!   module in a remote call (`compiler-core/src/erlang.rs:2239`). This
+//!   one *does* go through Gleam's atom escaper (`atom_string` ->
+//!   `escape_atom_string`, `compiler-core/src/erlang.rs:646` and `:668`),
+//!   so it is the column that pins `ModuleRef::write_erlang_atom_form`.
+//! - `cache_stem` -- the file stem of the module's `.cache`
+//!   (`CacheFiles::new`, `compiler-core/src/build/package_loader.rs:1809`).
 //!
-//! Three sites, one rule: if they ever disagree, the regenerated fixture
-//! shows it as a diff rather than as a silent agreement with whichever
-//! site we happened to read.
+//! **Only the last of those is independently derived.** The first three
+//! all funnel through one function -- `module_erlang_name`,
+//! `compiler-core/src/build.rs:414`, whose whole body is
+//! `gleam_name.replace("/", "@")` -- so they witness the rule once each
+//! rather than three times over, and their pairwise agreement is true by
+//! construction. What they do carry separately is the *use*: whether the
+//! result was escaped, and whether it was written into an attribute, a
+//! file name, or a call site. `cache_stem` is the one column whose value
+//! comes from a second implementation of the mangling
+//! (`module_name.replace("/", "@")` inline in `CacheFiles::new`), so it is
+//! the only pair whose disagreement would be news.
+//!
+//! Its linkage to an input has to avoid the rule under test: a `.cache` is
+//! bincode, so the generator locates it by searching for the uniquely-named
+//! function that input's module exports, not by looking up a mangled name.
 //!
 //! ## Corpus caveat
 //!
@@ -79,6 +93,7 @@ struct GleamModuleEntry {
     module_attr: String,
     artefact_stem: String,
     call_form: String,
+    cache_stem: String,
 }
 
 /// Regenerate the erly-symbols Gleam-module oracle.
@@ -117,6 +132,7 @@ pub fn gen_gleam_module_oracle() -> Result<(), String> {
     let aggregator = fs::read_to_string(artefacts.join(format!("{PROJECT}.erl")))
         .map_err(|e| format!("reading aggregator .erl: {e}"))?;
     let by_source = index_artefacts_by_source(&artefacts)?;
+    let caches = read_caches(&artefacts)?;
 
     let mut entries: Vec<GleamModuleEntry> = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
@@ -138,12 +154,14 @@ pub fn gen_gleam_module_oracle() -> Result<(), String> {
                 input.gleam_module
             )
         })?;
+        let cache_stem = cache_stem_for(&caches, index, &input.gleam_module)?;
         entries.push(GleamModuleEntry {
             description: input.description.clone(),
             gleam_module: input.gleam_module.clone(),
             module_attr,
             artefact_stem,
             call_form,
+            cache_stem,
         });
     }
     entries.sort_by(|a, b| a.description.cmp(&b.description));
@@ -158,18 +176,27 @@ pub fn gen_gleam_module_oracle() -> Result<(), String> {
          # {version}\n\
          # Inputs:  crates/xtask/oracles/gleam-module/inputs.toml\n\
          #\n\
-         # Each entry is read back out of the Erlang the Gleam compiler\n\
-         # generated for a throwaway project, not computed by us.\n\
+         # Each entry is read back out of what the Gleam compiler wrote for a\n\
+         # throwaway project, not computed by us.\n\
          #\n\
          # Schema:\n\
          #   [[entry]]\n\
          #   description   -- human-readable label for the input case\n\
          #   gleam_module  -- Gleam module name (source path under src/, '/'-separated)\n\
          #   module_attr   -- text inside `-module(...)` in the module's generated .erl\n\
-         #   artefact_stem -- file stem of the generated .erl / .cache artefacts\n\
+         #   artefact_stem -- file stem the compiler wrote the .erl under\n\
          #   call_form     -- how a remote call in another module spells this module\n\
-         #                    (this column, unlike the other two, goes through\n\
-         #                    Gleam's atom escaper)\n",
+         #                    (this column, unlike the other three, goes through\n\
+         #                    Gleam's atom escaper)\n\
+         #   cache_stem    -- file stem of the module's .cache\n\
+         #\n\
+         # The first three columns all route through one function,\n\
+         # `module_erlang_name` (compiler-core/src/build.rs:414), so their\n\
+         # agreement is true by construction; what they carry separately is\n\
+         # whether the result was escaped and what it was written into.\n\
+         # `cache_stem` comes from a second implementation of the same rule\n\
+         # (`CacheFiles::new`, compiler-core/src/build/package_loader.rs:1809),\n\
+         # and is the only column whose disagreement would be news.\n",
     );
     let count = entries.len();
     let body = render_body(entries)?;
@@ -291,6 +318,98 @@ fn index_artefacts_by_source(artefacts: &Path) -> Result<ArtefactIndex, String> 
     Ok(index)
 }
 
+/// Every curated module's `.cache` in the artefact directory, as
+/// (file stem, raw bytes).
+///
+/// The stem is what `CacheFiles::new` derived
+/// (`compiler-core/src/build/package_loader.rs:1809-1810`) -- the one place
+/// Gleam mangles a module name without going through `module_erlang_name`,
+/// and therefore the only column of this oracle that is a second witness of
+/// the rule rather than a second reading of the same one.
+///
+/// The aggregator's own cache is skipped: it records the modules it imports
+/// and the functions it calls, so it names every `f_<index>` marker and
+/// would make all of them ambiguous.
+fn read_caches(artefacts: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut caches: Vec<(String, Vec<u8>)> = Vec::new();
+    let dir =
+        fs::read_dir(artefacts).map_err(|e| format!("reading {}: {e}", artefacts.display()))?;
+    for entry in dir {
+        let path = entry
+            .map_err(|e| format!("reading {}: {e}", artefacts.display()))?
+            .path();
+        if path.extension().and_then(|e| e.to_str()) != Some("cache") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("non-UTF-8 cache name {}", path.display()))?
+            .to_string();
+        if stem == PROJECT {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        caches.push((stem, bytes));
+    }
+    if caches.is_empty() {
+        return Err(format!(
+            "no .cache artefacts under {}; did `gleam build` change where it \
+             writes them?",
+            artefacts.display()
+        ));
+    }
+    Ok(caches)
+}
+
+/// The `.cache` stem for the input at `index`, found without using the
+/// mangling rule.
+///
+/// A `.cache` is bincode, but it carries the module's exported value names
+/// verbatim, and `write_project` gives every input's module a function whose
+/// name no other module has. Searching for that name is the linkage; the
+/// stem is then read off the file. Requiring exactly one match is what makes
+/// it a linkage rather than a guess: `f_1` is a prefix of `f_10`, so the
+/// search also refuses a match followed by a digit, and any remaining
+/// ambiguity fails generation instead of picking one.
+fn cache_stem_for(
+    caches: &[(String, Vec<u8>)],
+    index: usize,
+    gleam_module: &str,
+) -> Result<String, String> {
+    let needle = format!("f_{index}").into_bytes();
+    let matches: Vec<&str> = caches
+        .iter()
+        .filter(|(_, bytes)| contains_exported_name(bytes, &needle))
+        .map(|(stem, _)| stem.as_str())
+        .collect();
+    match matches.as_slice() {
+        [stem] => Ok((*stem).to_string()),
+        [] => Err(format!(
+            "no .cache artefact exports `f_{index}` for {gleam_module:?}; \
+             did the cache encoding stop storing value names verbatim?"
+        )),
+        many => Err(format!(
+            "`f_{index}` for {gleam_module:?} matched {many:?}; the marker is \
+             no longer unique, so the .cache linkage cannot be trusted"
+        )),
+    }
+}
+
+/// True if `haystack` contains `needle` not immediately followed by an
+/// ASCII digit.
+fn contains_exported_name(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .any(|(at, window)| {
+            window == needle
+                && !haystack
+                    .get(at + needle.len())
+                    .is_some_and(u8::is_ascii_digit)
+        })
+}
+
 /// The source path out of `-define(FILEPATH, "src/a/b.gleam").`
 fn filepath_define(erl: &str) -> Option<&str> {
     erl.lines()
@@ -332,7 +451,55 @@ fn call_form_for(erl: &str, index: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GleamModuleInput, call_form_for, filepath_define, module_attr};
+    use super::{
+        GleamModuleInput, cache_stem_for, call_form_for, contains_exported_name, filepath_define,
+        module_attr,
+    };
+
+    fn cache(stem: &str, marker: &str) -> (String, Vec<u8>) {
+        // Shaped like the real thing: a length-prefixed name embedded in
+        // opaque bytes, not a bare string.
+        let mut bytes = vec![0x03, 0xff];
+        bytes.extend_from_slice(marker.as_bytes());
+        bytes.extend_from_slice(&[0x00, 0x7f]);
+        (stem.to_string(), bytes)
+    }
+
+    #[test]
+    fn cache_stem_is_found_by_its_modules_exported_name() {
+        let caches = vec![cache("alpha", "f_0"), cache("alpha@beta", "f_1")];
+        assert_eq!(
+            cache_stem_for(&caches, 1, "alpha/beta").unwrap(),
+            "alpha@beta"
+        );
+    }
+
+    /// `f_1` is a prefix of `f_10`, so a naive substring search would match
+    /// two caches and silently take the first.
+    #[test]
+    fn a_marker_that_prefixes_another_does_not_match_it() {
+        let caches = vec![cache("ten", "f_10"), cache("one", "f_1")];
+        assert_eq!(cache_stem_for(&caches, 1, "one").unwrap(), "one");
+        assert_eq!(cache_stem_for(&caches, 10, "ten").unwrap(), "ten");
+    }
+
+    #[test]
+    fn an_ambiguous_marker_fails_generation() {
+        let caches = vec![cache("a", "f_0"), cache("b", "f_0")];
+        assert!(cache_stem_for(&caches, 0, "a").is_err());
+    }
+
+    #[test]
+    fn a_missing_marker_fails_generation() {
+        let caches = vec![cache("a", "f_0")];
+        assert!(cache_stem_for(&caches, 7, "g/h").is_err());
+    }
+
+    #[test]
+    fn exported_name_search_rejects_a_digit_suffix() {
+        assert!(contains_exported_name(b"xxf_1yy", b"f_1"));
+        assert!(!contains_exported_name(b"xxf_10yy", b"f_1"));
+    }
 
     #[test]
     fn gleam_module_input_rejects_unknown_field() {

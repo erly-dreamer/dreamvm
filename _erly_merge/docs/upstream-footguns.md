@@ -1514,17 +1514,25 @@ maintainer action, never an agent one.
 - **What bit us (Gleam 1.16.0, verified by building the projects):**
   Gleam mangles a module name with `module_erlang_name/1` --
   `gleam_name.replace("/", "@")`, `compiler-core/src/build.rs:414` --
-  and that is the *whole* rule. It is applied at three sites, and one
-  of them skips the atom escaper:
+  and that is the *whole* rule. Four sites emit the mangled name, and
+  only one of them escapes it:
   - the `-module` attribute (`compiler-core/src/erlang.rs:162-165`,
-    via `Module::erlang_name`, `compiler-core/src/ast.rs:67`) --
+    via `ast::Module::erlang_name`, `compiler-core/src/ast.rs:67`) --
     **unescaped**;
-  - the artefact file stem (`CacheFiles::new`,
-    `compiler-core/src/build/package_loader.rs:1809`) -- unescaped,
-    which is correct, it is a file name;
-  - a remote call in another module (`module_fn_with_arguments/4`,
-    `compiler-core/src/erlang.rs:2136`) -- routed through
-    `escape_atom_string/1` (`compiler-core/src/erlang.rs:668`).
+  - the `.erl` artefact file stem (`compiler-core/src/codegen.rs:42`,
+    via `build::Module::erlang_name`, `compiler-core/src/build.rs:325`)
+    -- unescaped, which is correct, it is a file name;
+  - the `.cache` artefact file stem (`CacheFiles::new`,
+    `compiler-core/src/build/package_loader.rs:1809-1810`) --
+    unescaped, and the one site that does **not** call
+    `module_erlang_name/1`: it has its own inline
+    `module_name.replace("/", "@")`;
+  - a remote call in another module
+    (`compiler-core/src/erlang.rs:2239` for a `ModuleSelect` call,
+    `module_fn_with_arguments/4` at `:2136-2147` for the other
+    shapes) -- routed through `atom_string/1`
+    (`compiler-core/src/erlang.rs:646`) and so through
+    `escape_atom_string/1` (`:668`).
 
   So a single-segment module named after an Erlang reserved word
   emits `-module(div).` and erlc refuses the file. Gleam does not
@@ -1534,10 +1542,16 @@ maintainer action, never an agent one.
   / `query` are not among them. Multi-segment names are safe, since
   `helper@div` is not a reserved word.
 
-  The practical trap when writing an oracle: you cannot build a Gleam
-  fixture for the escaping-required case, so a corpus generated from
-  the compiler cannot reach it. Do not read that absence as "the rule
-  does not apply there."
+  Two practical traps when writing an oracle against this. First, you
+  cannot build a Gleam fixture for the escaping-required case, so a
+  corpus generated from the compiler cannot reach it -- do not read
+  that absence as "the rule does not apply there." Second, reading
+  three of those four sites back out of a build is *one* witness of
+  the rule, not three: they all call `module_erlang_name/1`, so their
+  agreement is true by construction and would survive the rule being
+  wrong. Only the `.cache` stem is a second derivation. Our own
+  `gleam_module_oracle` claimed three independent columns for a while
+  on exactly this mistake.
 - **Real upstream bug?** Yes -- recorded in `docs/upstream-issues.md`.
 - **Mitigation:** `erly-symbols` decides quoting on the *joined* atom
   (`write_joined_atom_name` in `crates/erly-symbols/src/atom_quoting.rs`),
@@ -1545,7 +1559,10 @@ maintainer action, never an agent one.
   OTP's own `erl_scan` rules require and where erly and Gleam diverge
   in erly's favour. The corpus limit is stated in
   `crates/xtask/oracles/gleam-module/inputs.toml` and in
-  `docs/crates/erly-symbols.md` rather than left implicit.
+  `docs/crates/erly-symbols.md` rather than left implicit, and
+  `crates/xtask/src/oracle/gleam_module.rs` records the `.cache` stem
+  as a fourth column so the oracle carries a real cross-check rather
+  than the same answer read three ways.
 
 ### Gleam module names are narrower than Erlang atoms, which bounds what an oracle can cover
 

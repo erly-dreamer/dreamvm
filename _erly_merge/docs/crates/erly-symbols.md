@@ -478,15 +478,28 @@ implemented or classified as out-of-domain above.
     `mise exec -- cargo xtask gen-gleam-module-oracle` writes a
     dependency-free Gleam project with one module per input plus
     an aggregator that calls into all of them, runs `gleam build`,
-    and reads three independently-derived answers out of the
-    generated Erlang: the `-module` attribute, the artefact file
-    stem, and how a remote call in another module spells the
-    module. Asserted in `tests/gleam_module_oracle.rs`, which
-    pins `gleam_module_to_erlang_atom`, `ModuleRef::to_atom`,
+    and reads four answers out of what the compiler wrote: the
+    `-module` attribute, the stem it wrote the `.erl` under, how a
+    remote call in another module spells the module, and the stem
+    of the module's `.cache`. Asserted in
+    `tests/gleam_module_oracle.rs`, which pins
+    `gleam_module_to_erlang_atom`, `ModuleRef::to_atom`,
     `erlang_atom_to_gleam_module`, `ModuleRef::from_atom`, and
-    `ModuleRef::write_erlang_atom_form` against those three
-    columns. Regenerate deliberately when the `gleam` version in
+    `ModuleRef::write_erlang_atom_form` against those columns.
+    Regenerate deliberately when the `gleam` version in
     `mise.toml` changes; the file diff is the audit trail.
+
+    The first three columns are not independent witnesses of the
+    rule. Gleam mangles a module name in one function,
+    `module_erlang_name` (`compiler-core/src/build.rs:414`), and
+    the `-module` attribute, the `.erl` stem and the remote call
+    all call it, so their pairwise agreement is true by
+    construction; what they carry separately is whether the result
+    was escaped and what it was written into. `cache_stem` is the
+    one column Gleam derives elsewhere -- `CacheFiles::new`
+    (`compiler-core/src/build/package_loader.rs:1809-1810`) has its
+    own inline `replace("/", "@")` -- so it is the only pair whose
+    disagreement would mean the rule had forked inside Gleam.
 
     The oracle is generated from the shipped compiler binary
     rather than from a `gleam-core` dev-dependency (the pattern
@@ -495,14 +508,17 @@ implemented or classified as out-of-domain above.
     encoding drifts by field order without changing the byte
     count, so a committed fixture agrees with a wrong mirror.
     Here the mangling rule is a total function of the segment
-    list, the fixture is a witness of it at all three of Gleam's
-    emission sites, and the only coverage `gleam-core` would add
-    is over `escape_atom_string` applied to a module name -- a
-    path Gleam cannot actually reach, because a module whose name
-    needs escaping does not compile (see the upstream-issues
-    entry below). That is not worth the whole compiler in the
-    dev-dependency graph of the workspace's most-depended-on
-    crate.
+    list, so a committed fixture is a complete witness of it for
+    the segment shapes in the corpus; and the only coverage
+    `gleam-core` would add is over `escape_atom_string` applied to
+    a module name -- a path Gleam cannot actually reach, because a
+    module whose name needs escaping does not compile (see the
+    upstream-issues entry below). That is not worth the whole
+    compiler in the dev-dependency graph of the workspace's
+    most-depended-on crate. The decision rests on those two legs
+    alone: an earlier version of this paragraph also claimed the
+    fixture witnessed the rule at three independent emission
+    sites, which was not true -- see the column note above.
 
     Corpus limit, not a gap we chose: a single-segment Gleam
     module named after an Erlang reserved word (`div`, `after`,
