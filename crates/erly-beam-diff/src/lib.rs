@@ -107,7 +107,11 @@ mod types;
 // identity types. Nameable from this root so a consumer reading a
 // `ModuleDiff` needs no direct dep on the crates that define them.
 pub use erly_beam_format::{BeamError, Export, Import, ParsedBeam};
-pub use erly_erl_ast::{Anno, Form, ParseError};
+// `ParseError` is aliased to the format it belongs to, following
+// `erly-project-lock` and the release-artifact crates: a bare
+// `ParseError` at this root would read as "the diff failed to parse",
+// when what failed is the Erlang abstract format underneath it.
+pub use erly_erl_ast::{Anno, Form, ParseError as ErlAstParseError};
 pub use erly_etf::{Term, TermDescription};
 pub use erly_symbols::{Atom, FunctionRef, ModuleRef};
 
