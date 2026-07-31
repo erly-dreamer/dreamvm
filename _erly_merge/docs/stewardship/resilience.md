@@ -99,6 +99,19 @@ doc for the mechanism.
   `io_lib:format`'s `~P` and `~W` take a caller-supplied depth and
   truncate to `...`. Mirroring that is parity. Hardcoding a truncation
   depth into a renderer whose counterpart is `~p` is not.
+
+  **The conversion is not free, and the cost is worth knowing.** Measured
+  on `erly-erl-term`'s parser against a 3-5% run-to-run noise floor:
+  realistic file input (a real `kernel.app.src`, an `.appup`, a
+  depth-4 `sys.config`) is *indistinguishable* -- deltas inside the
+  floor with an unstable sign. Structure-dense input -- many small
+  compounds, minimal token payload, maximal frame churn per byte -- is
+  consistently **~5% slower** with frames. The cost is inherent: per
+  child, a `Vec::last_mut` bounds check plus a frame-tag match plus an
+  index write-back, against a loop index living in a register. No tweak
+  recovers it. Pay it: the alternative is a parser that aborts the
+  process on attacker-chosen input, and ~5% on an input shape that is
+  not the common case is a good trade for that.
 - **Foundation crates do not log.** They return data and
   errors. Logging is an application-layer concern. A
   foundation crate that does its own logging makes downstream
