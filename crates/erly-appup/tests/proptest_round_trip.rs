@@ -587,7 +587,7 @@ proptest! {
         let appup_term = wrap_in_appup(term);
 
         // Step 3: parse back through from_term.
-        let appup = from_term(&appup_term)
+        let appup = from_term(appup_term)
             .expect("from_term should succeed for a well-formed instruction term");
 
         let parsed = &appup.upgrades[0].instructions[0];
@@ -637,7 +637,7 @@ fn test_print_parse_bare_atom_instructions() {
         // Build the corresponding term and verify it round-trips.
         let term_repr = instruction_to_term(instr);
         let appup_term = wrap_in_appup(term_repr);
-        let parsed_appup = from_term(&appup_term).unwrap();
+        let parsed_appup = from_term(appup_term).unwrap();
         assert_eq!(&parsed_appup.upgrades[0].instructions[0], instr);
         // Verify the print is sane (not empty, ASCII only).
         assert!(!printed.is_empty());
@@ -883,7 +883,7 @@ fn code_change_2tuple(targets: &[(Atom, Term)]) -> Term {
 
 /// Parse a single-instruction appup term and return the first upgrade instruction.
 fn parse_single(term: Term) -> Instruction {
-    let appup = from_term(&wrap_in_appup(term)).expect("short-form term should parse successfully");
+    let appup = from_term(wrap_in_appup(term)).expect("short-form term should parse successfully");
     appup.upgrades[0].instructions[0].clone()
 }
 

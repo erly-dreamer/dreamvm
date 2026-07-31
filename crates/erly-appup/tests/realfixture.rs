@@ -59,7 +59,7 @@ fn test_all_fixtures_round_trip() {
         let term = decode_with_prefix(&bytes)
             .unwrap_or_else(|e| panic!("ETF decode failed for {:?}: {e}", entry.description));
 
-        let appup = from_term(&term)
+        let appup = from_term(term)
             .unwrap_or_else(|e| panic!("from_term failed for {:?}: {e}", entry.description));
 
         // Leg 2: pretty-print -> re-parse.
@@ -131,7 +131,7 @@ fn test_fixture_instruction_coverage() {
     for entry in &entries {
         let bytes = hex_decode(&entry.etf_hex);
         let term = decode_with_prefix(&bytes).expect("ETF decode");
-        let appup = from_term(&term).expect("from_term");
+        let appup = from_term(term).expect("from_term");
 
         match entry.description.as_str() {
             "kernel" | "stdlib" | "sasl" => {

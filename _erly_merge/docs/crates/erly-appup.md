@@ -47,20 +47,26 @@ hand-crafted fixtures exercising every instruction variant
 ## Scope
 
 A single crate exposing a typed `Appup` value, per-variant
-instruction types, a `from_term` entry point that accepts
-`&erly_etf::Term`, a pretty-printer that emits source-level
+instruction types, a `from_term` entry point that consumes an
+`erly_etf::Term`, a pretty-printer that emits source-level
 Erlang, and a typed `AppupError` for malformed input.
 
 ### Input shape
 
 ```text
-pub fn from_term(term: &erly_etf::Term) -> Result<Appup, AppupError>;
+pub fn from_term(term: erly_etf::Term) -> Result<Appup, AppupError>;
 pub fn from_source_bytes(bytes: &[u8]) -> Result<Appup, AppupError>;
 ```
 
 Two input paths. `from_term` accepts a parsed
 [`erly_etf::Term`] (typically from a downstream `file:consult`
-that captured the `.appup` term as ETF). `from_source_bytes`
+that captured the `.appup` term as ETF). It takes the term by
+value so the subterms it keeps -- `{advanced, Extra}` change
+payloads, `code_change` extras, `sync_nodes` ids, and
+`sync_nodes` / `apply` argument lists are all arbitrary user
+terms -- are moved out rather than deep-copied; callers who need
+the input term afterwards clone before calling. The contract
+matches `erly_erl_ast::parse_forms`. `from_source_bytes`
 accepts raw `.appup` source bytes and composes
 `erly_erl_term::parse_term` with `from_term`; source-position
 errors from the term parser surface as `AppupError::SourceParse`,
@@ -412,7 +418,9 @@ parsing their own appups.
   fewer than 50 instructions across all version branches.
 - Budget: under 100 microseconds per appup on a warm cache.
   `from_term` walks the term once and constructs flat owned
-  values; that is `O(n)` in the term node count.
+  values, moving the arbitrary-term payloads out of the input
+  rather than copying them; that is `O(n)` in the term node
+  count.
 - Benchmarks: not earned. The crate is not in any hot loop;
   tool builders parse one appup per application per analysis
   pass. If a future incremental analyzer surfaces a perf

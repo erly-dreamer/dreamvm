@@ -50,7 +50,8 @@
 //!
 //! ## Main entry points
 //!
-//! - [`from_term`] - parse an [`erly_etf::Term`] into an [`Appup`].
+//! - [`from_term`] - parse an [`erly_etf::Term`] into an [`Appup`],
+//!   consuming the term.
 //! - [`from_source_bytes`] - parse `.appup` source bytes directly
 //!   (composes `erly-erl-term`'s source parser with [`from_term`]).
 //! - [`print_appup`] / [`print_instruction`] - render an [`Appup`] or a
@@ -113,8 +114,15 @@ pub use types::{
 /// consumption). All instruction defaults are materialised on parse;
 /// callers always see a fully-populated value.
 ///
+/// Takes the term by value so the parser can move the subterms it keeps
+/// -- `{advanced, Extra}` change payloads, `code_change` extras,
+/// `sync_nodes` ids, and `sync_nodes` / `apply` argument lists are all
+/// arbitrary user terms -- rather than deep-copying each one. Callers who
+/// need the input term afterwards clone before calling. Same contract as
+/// `erly_erl_ast::parse_forms`.
+///
 /// Errors do not carry source positions; `.appup` terms have none.
-pub fn from_term(term: &erly_etf::Term) -> Result<Appup, AppupError> {
+pub fn from_term(term: erly_etf::Term) -> Result<Appup, AppupError> {
     parse::from_term(term)
 }
 
@@ -127,5 +135,5 @@ pub fn from_term(term: &erly_etf::Term) -> Result<Appup, AppupError> {
 pub fn from_source_bytes(bytes: &[u8]) -> Result<Appup, AppupError> {
     let term =
         erly_erl_term::parse_term(bytes).map_err(|source| AppupError::SourceParse { source })?;
-    from_term(&term)
+    from_term(term)
 }
