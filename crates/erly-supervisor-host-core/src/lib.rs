@@ -122,9 +122,11 @@ pub use host::{
 pub use restart::{AutoShutdown, RestartStrategy};
 pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown};
 
-// The workspace vocabulary this crate's own public surface hands back,
-// re-exported so a caller does not need a second dependency to name
-// something it was given.
+// Types this crate's public surface hands back or demands, re-exported so a
+// consumer needs no direct dependency on the crate that defines them.
+// `NodeSubstrate` and `SubstrateEvent` are the substrate contract every
+// generic method is bounded on; the rest are the payloads carried by
+// `SupervisorEvent`, `PendingAwait` and `killed_term`.
 pub use erly_etf::Term;
 pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
 pub use erly_symbols::{Atom, Pid, Ref};

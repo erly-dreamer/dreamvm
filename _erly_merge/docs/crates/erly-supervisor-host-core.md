@@ -334,6 +334,21 @@ an idle supervisor, so reaching `apply_start_result` mid-termination
 indicates a bridge bug; failing fast is the framework-level invariant
 enforcement (`docs/stewardship/resilience.md`).
 
+#### Re-exports
+
+Every workspace type this crate's public surface hands back or demands is
+nameable from the crate root, so a consumer needs no direct dependency on
+the defining crate:
+
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  substrate contract every generic method is bounded on, and the event type
+  `handle_event` / `next_buffered` take and return.
+- `Term` (from `erly-etf`) -- the exit reason on
+  `SupervisorEvent::ChildTerminated` / `ShutdownError`, and `killed_term`'s
+  return.
+- `Atom`, `Pid`, `Ref` (from `erly-symbols`) -- child ids and pids on
+  `SupervisorEvent` and `ChildStatus`, and `PendingAwait::mon_ref`.
+
 ### Out of scope
 
 #### Out of domain
@@ -517,6 +532,9 @@ by `rest_for_one_restarts_rest`.
   (hand-port from `supervisor.erl:1609-1657`).
 - `next_pending_start` / `apply_start_result` queue protocol for
   closure-out user dispatch.
+- Re-exports: `NodeSubstrate`, `SubstrateEvent` (from
+  `erly-node-substrate`); `Term` (from `erly-etf`); `Atom`, `Pid`, `Ref`
+  (from `erly-symbols`).
 
 ---
 
