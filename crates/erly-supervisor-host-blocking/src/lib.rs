@@ -115,18 +115,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use erly_node_blocking::{
-    MailboxError, MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term,
-};
-use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
+use erly_node_blocking::{MailboxError, node_down_reason_term};
 use erly_supervisor_host_core::killed_term;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::Ref;
 
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildStatus, ChildType, Modules, PendingAwait, RestartStrategy,
     RestartType, Shutdown, StartError, StartOutcome, SupervisorEvent, SupervisorHostError,
     WhichChild,
 };
+
+// Types this crate's public surface hands back or demands, re-exported so a
+// consumer needs no direct dependency on the crate that defines them.
+// `Node` is the concrete substrate the shutdown-ergonomics methods are
+// specialised to, and `MailboxEvent` / `NodeEvent` / `NodeError` are what the
+// caller's poll loop feeds in and gets back out.
+pub use erly_node_blocking::{MailboxEvent, Node, NodeError, NodeEvent};
+pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
+pub use erly_symbols::{Atom, Pid};
 
 /// Shorthand for the crate error specialised to a substrate's error type.
 type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;

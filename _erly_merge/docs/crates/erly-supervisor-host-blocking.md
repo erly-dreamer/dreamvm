@@ -174,6 +174,22 @@ via `Arc` requires the closure to be re-callable without `&mut self`).
 `PendingAwait`, `RestartStrategy`, `RestartType`, `Shutdown`, `StartError`,
 `StartOutcome`, `SupervisorEvent`, `SupervisorHostError`, `WhichChild`.
 
+#### Re-exports of the substrate vocabulary
+
+Everything else this crate's public surface hands back or demands is
+nameable from the crate root too, so a consumer needs no direct dependency
+on the defining crate:
+
+- `Node`, `NodeError`, `NodeEvent`, `MailboxEvent` (from
+  `erly-node-blocking`) -- the concrete substrate the shutdown-ergonomics
+  methods are specialised to, plus what the caller's poll loop feeds into
+  `handle_node_event` / `handle_mailbox_event` and gets back out.
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  bound on `ChildSpec<S>` / `SupervisorHost<S>`, which nobody can write down
+  without spelling, and the event type `handle_event` takes.
+- `Atom`, `Pid` (from `erly-symbols`) -- `ChildSpec::id` and the pid
+  `start_dynamic_child` returns.
+
 ### Idle precondition on mutating ops
 
 `start_child`, `start_dynamic_child`, `request_terminate_child`, and
@@ -289,6 +305,9 @@ state machine:
 - `impl SupervisorHost<Node>`: `terminate_child` + `handle_mailbox_event` +
   private `drive_pending` blocking pump with kill-escalation deadline.
 - `handle_node_event` free function for uniform drive-loop pattern.
+- Re-exports: `Node`, `NodeError`, `NodeEvent`, `MailboxEvent` (from
+  `erly-node-blocking`); `NodeSubstrate`, `SubstrateEvent` (from
+  `erly-node-substrate`); `Atom`, `Pid` (from `erly-symbols`).
 - Full bridge integration tests covering all four strategies, intensity,
   deferred retry, `auto_shutdown`, synchronous shutdown (kill escalation),
   `SupervisorEvent` surface, and `MailboxEvent::Killed` intercept.
