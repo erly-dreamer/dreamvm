@@ -1217,11 +1217,44 @@ impl NodeCore {
     /// Allocates a fresh local reference, sends `DistMessage::MonitorP` if the
     /// target is on a peer, records in the monitor registry, and returns the
     /// reference.
+    ///
+    /// Both target shapes fire an immediate `noproc` DOWN and record nothing
+    /// when the target does not exist -- a dead or never-known local pid, or
+    /// an unregistered name. OTP's `monitor/2` BIF (`bif.c`, the `monitor`
+    /// static function) reaches both through the same `local_process:` label:
+    /// it creates the monitor, then tries to install it at the target with
+    /// `erts_proc_sig_send_monitor`, and when that fails calls
+    /// `erts_proc_sig_send_monitor_down(NULL, id, &mdp->u.target, am_noproc)`.
+    /// The named form falls into that label via `erts_whereis_name_to_id`
+    /// returning `undefined`, which is not an internal pid. OTP's own
+    /// origin-side entry is torn down when the caller processes the DOWN, so
+    /// "record nothing" is the same observable end state.
     pub(crate) fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
         match target {
             MonitorTarget::Pid(to_pid) => {
-                if let Some(entry) = self.peer_registry.get_mut_by_atom(to_pid.node()) {
+                if self.is_local_pid(&to_pid) {
+                    // A local pid this node has no trace of is dead (or never
+                    // existed): no exit can ever reach `fire_monitor_down_*`
+                    // for it, so recording the monitor would strand one
+                    // permanently unfireable row and hang any caller awaiting
+                    // the DOWN. `knows_local_pid` -- not `is_process_alive` --
+                    // is the process-table analogue here: it also counts pids
+                    // known only through links or monitors (erpc-hosted pids
+                    // accepted via SPAWN_REQUEST carry no mailbox but are real
+                    // processes), so a live one never gets a fabricated
+                    // `noproc`.
+                    if !self.knows_local_pid(&to_pid) {
+                        self.fire_local_monitor_down(
+                            &from,
+                            ref_.clone(),
+                            MonitorTarget::Pid(to_pid),
+                            Term::Atom(Atom::known("noproc")),
+                        );
+                        return Ok(ref_);
+                    }
+                    // Live local pid: record only, no dist message needed.
+                } else if let Some(entry) = self.peer_registry.get_mut_by_atom(to_pid.node()) {
                     let msg = DistMessage::MonitorP {
                         from: from.clone(),
                         to: MonitorTarget::Pid(to_pid.clone()),
@@ -1232,7 +1265,6 @@ impl NodeCore {
                         .send(msg)
                         .map_err(|e| NodeError::DispatchFailed { reason: e })?;
                 }
-                // Local pids: record only, no dist message needed.
                 self.monitor_registry
                     .add(ref_.clone(), from, MonitorTarget::Pid(to_pid));
             }
@@ -1250,23 +1282,47 @@ impl NodeCore {
                 if let Some(resolved) = self.named_processes.whereis(&name) {
                     self.monitor_registry
                         .add_name_targeted(ref_.clone(), from, name, resolved);
-                } else if self.mailbox_manager.is_subscribed(&from) {
-                    let target =
-                        monitor_target_to_down_target(&MonitorTarget::Name(name), &self.name);
-                    let event = MailboxEvent::MonitorDown {
-                        ref_: ref_.clone(),
-                        target,
-                        reason: Term::Atom(Atom::known("noproc")),
-                    };
-                    let _ = self.mailbox_manager.enqueue(&from, event, None);
+                } else {
+                    self.fire_local_monitor_down(
+                        &from,
+                        ref_.clone(),
+                        MonitorTarget::Name(name),
+                        Term::Atom(Atom::known("noproc")),
+                    );
                 }
-                // If the unresolved-name caller has no subscribed mailbox,
-                // drop the noproc DOWN; matches OTP's "send DOWN to caller's
-                // mailbox" -- a process with no live mailbox can observe
-                // nothing.
             }
         }
         Ok(ref_)
+    }
+
+    /// Deliver a monitor `DOWN` into a local watcher's mailbox.
+    ///
+    /// The `Object` in the DOWN is built by
+    /// [`monitor_target_to_down_target`], so a `Pid` target reports the bare
+    /// pid and a `Name` target reports `{Name, node()}` -- the same shape the
+    /// resolved-then-exited path produces, keeping the immediate-`noproc`
+    /// case in lockstep with it.
+    ///
+    /// A watcher with no subscribed mailbox drops the DOWN. That matches
+    /// OTP's "send the DOWN to the caller's mailbox": a process with no live
+    /// mailbox can observe nothing.
+    fn fire_local_monitor_down(
+        &mut self,
+        from: &Pid,
+        ref_: Ref,
+        target: MonitorTarget,
+        reason: Term,
+    ) {
+        if !self.mailbox_manager.is_subscribed(from) {
+            return;
+        }
+        let target = monitor_target_to_down_target(&target, &self.name);
+        let event = MailboxEvent::MonitorDown {
+            ref_,
+            target,
+            reason,
+        };
+        let _ = self.mailbox_manager.enqueue(from, event, None);
     }
 
     /// Establish a monitor from `from` (a local pid) to the registered name

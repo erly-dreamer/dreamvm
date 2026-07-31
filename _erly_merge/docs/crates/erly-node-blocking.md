@@ -276,6 +276,31 @@ ecosystem follows their lead):
   and `DOP_EXIT { from: to, to: from, reason: noproc }`
   otherwise.
   See also `docs/by-design.md` "Inbound Link to dead local pid".
+- `monitor` on a target that does not exist: an immediate
+  `noproc` DOWN to the caller, and nothing recorded. Both target
+  shapes reach it -- a `MonitorTarget::Pid` naming a local pid
+  this node has no trace of, and a `MonitorTarget::Name` that is
+  not registered. OTP's `monitor/2` BIF (`bif.c`, the `monitor`
+  static function) routes both through its `local_process:`
+  label: it creates the monitor, tries to install it at the
+  target with `erts_proc_sig_send_monitor`, and on failure calls
+  `erts_proc_sig_send_monitor_down(NULL, id, &mdp->u.target,
+  am_noproc)`; the named form arrives there via
+  `erts_whereis_name_to_id` returning `undefined`. OTP's
+  origin-side entry is torn down when the caller processes the
+  DOWN, so "record nothing" is the same observable end state.
+  A watcher with no subscribed mailbox drops the DOWN -- it can
+  observe nothing.
+
+  The liveness predicate for the pid case is `knows_local_pid`
+  (mailbox subscription, link registry, or monitor registry),
+  not the narrower `is_process_alive` (mailbox only). An
+  erpc-hosted pid accepted via `SPAWN_REQUEST` carries no
+  mailbox but is a real process, and giving it a fabricated
+  `noproc` would be worse than the stranded row this closes.
+  A pid cannot die between the check and the record: `monitor`
+  holds `&mut NodeCore` for its whole body, so no exit, peer
+  event, or teardown can interleave.
 - Pid / Reference wire format
   (`~/github/erlang/otp/erts/emulator/beam/external.h`):
   `NEW_PID_EXT = 'X' = 88`, `NEWER_REFERENCE_EXT = 'Z' = 90`,

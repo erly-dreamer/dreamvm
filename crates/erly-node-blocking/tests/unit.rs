@@ -5303,6 +5303,122 @@ fn net_kernel_get_state_reply_shape_longnames() {
 }
 
 // ---------------------------------------------------------------------------
+// Monitoring a dead local pid fires an immediate noproc DOWN
+// ---------------------------------------------------------------------------
+//
+// OTP's `monitor/2` BIF (`bif.c`, the `monitor` static function) creates the
+// monitor, tries to install it at the target with
+// `erts_proc_sig_send_monitor`, and when that fails -- the target is not a
+// live process -- calls
+// `erts_proc_sig_send_monitor_down(NULL, id, &mdp->u.target, am_noproc)`. The
+// caller therefore always learns the target is gone, never waits forever.
+//
+// Both scenarios below pair the DOWN with the registry assertion: a monitor
+// that fires `noproc` records nothing, so a caller cannot leave one
+// permanently unfireable row behind per dead-pid monitor.
+
+/// Monitoring a local pid that was never subscribed delivers `noproc`
+/// immediately and records nothing.
+#[test]
+fn monitor_of_never_subscribed_local_pid_fires_noproc() {
+    use erly_erldist::MonitorTarget;
+
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+
+    let watcher = node.local_pid();
+    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
+
+    // Allocated but never subscribed: the node has no trace of it.
+    let dead = node.local_pid();
+    assert!(!node.is_process_alive(&dead), "sanity: never subscribed");
+
+    let ref_ = node
+        .monitor(watcher.clone(), MonitorTarget::Pid(dead.clone()))
+        .expect("monitor returns a ref even for a dead target");
+
+    match watcher_mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("noproc DOWN must already be queued, with no drive-loop turn")
+    {
+        MailboxEvent::MonitorDown {
+            ref_: got_ref,
+            target,
+            reason,
+        } => {
+            assert_eq!(got_ref, ref_, "the DOWN carries the returned monitor ref");
+            assert_eq!(
+                target,
+                erly_node_substrate::MonitorDownTarget::Pid(dead.clone()),
+                "a pid-target monitor reports the bare pid as the DOWN object"
+            );
+            assert_eq!(reason, Term::Atom(Atom::known("noproc")));
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
+
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "a noproc monitor records nothing; the registry must not grow"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// Monitoring a local pid whose mailbox has since been torn down delivers
+/// `noproc` immediately and records nothing.
+#[test]
+fn monitor_of_terminated_local_pid_fires_noproc() {
+    use erly_erldist::MonitorTarget;
+
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+
+    let watcher = node.local_pid();
+    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
+
+    let target = node.local_pid();
+    let _target_mb = node.subscribe(target.clone()).expect("subscribe target");
+    assert!(
+        node.is_process_alive(&target),
+        "sanity: alive once subscribed"
+    );
+    node.terminate_local(&target);
+    assert!(
+        !node.is_process_alive(&target),
+        "sanity: dead after terminate"
+    );
+
+    let ref_ = node
+        .monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
+        .expect("monitor returns a ref even for a dead target");
+
+    match watcher_mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("noproc DOWN must already be queued")
+    {
+        MailboxEvent::MonitorDown {
+            ref_: got_ref,
+            reason,
+            ..
+        } => {
+            assert_eq!(got_ref, ref_);
+            assert_eq!(reason, Term::Atom(Atom::known("noproc")));
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
+
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "a noproc monitor records nothing; the registry must not grow"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // F-0014: Inbound DOP_LINK to dead local pid sends EXIT(noproc) [F-0014]
 // ---------------------------------------------------------------------------
 
@@ -5606,18 +5722,25 @@ fn inbound_exit2_to_unsubscribed_pid_fires_down_to_watcher() {
     let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
     watcher_mb.set_trap_exit(true);
 
-    // Monitor: watcher -> unsubscribed target.
-    node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
-        .expect("monitor should succeed");
-
     // Linked pid: subscribed, trap_exit=true so we receive the EXIT signal.
     let linked = node.local_pid();
     let mut linked_mb = node.subscribe(linked.clone()).expect("subscribe linked");
     linked_mb.set_trap_exit(true);
 
     // Link: linked -> unsubscribed target.
+    //
+    // The link is established BEFORE the monitor, and the order is load-
+    // bearing: `monitor` answers a local pid the node has no trace of with an
+    // immediate `noproc` DOWN (OTP `bif.c`'s `local_process:` label). The
+    // link is what makes this mailbox-less pid known to the node -- exactly
+    // as an erpc-hosted pid becomes known when its SPAWN_REQUEST is accepted
+    // with the `Linked` flag, before any host monitors it.
     node.link(linked.clone(), LinkTarget::LocalPid(target.clone()))
         .expect("link should succeed");
+
+    // Monitor: watcher -> unsubscribed-but-known target.
+    node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
+        .expect("monitor should succeed");
 
     // Peer sends Exit2 with a non-normal reason to the unsubscribed target.
     let reason = Term::Tuple(vec![

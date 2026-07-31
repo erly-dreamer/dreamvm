@@ -344,6 +344,34 @@ impl NodeCore {
         }
     }
 
+    /// Whether `pid` is locally known to this node, by any means.
+    ///
+    /// True iff `pid` has a mailbox subscription or a client route, or
+    /// appears in the link or monitor registries. The node has no standalone
+    /// "all allocated pids" tracker, so this is the union of every place a
+    /// real OTP process leaves a trace: subscribed mailbox (the usual case),
+    /// client route (a node-bound capability client), link, or monitor (an
+    /// erpc-hosted pid accepted via `SPAWN_REQUEST` never gets a local
+    /// mailbox slot but is a real process from the cluster's perspective).
+    ///
+    /// This is the node's process-table analogue, and the predicate
+    /// [`monitor`](Self::monitor) uses to decide whether a local pid target
+    /// warrants an immediate `noproc`. [`is_process_alive`](Self::is_process_alive)
+    /// is deliberately narrower -- it answers the `is_process_alive/1` BIF,
+    /// where "live" means a running mailbox.
+    ///
+    /// Caller must check [`is_local_pid`](Self::is_local_pid) first; this
+    /// helper does NOT validate the node atom or creation. Mirrors
+    /// `erly-node-blocking`'s `NodeCore::knows_local_pid`.
+    pub(crate) fn knows_local_pid(&self, pid: &Pid) -> bool {
+        self.mailbox_manager.contains(pid)
+            || self.client_routes.contains_key(pid)
+            || self.links.has_pid(pid)
+            || self.pid_targeted_by_pid.contains_key(pid)
+            || self.name_targeted_by_pid.contains_key(pid)
+            || self.monitors_by_source_pid.contains_key(pid)
+    }
+
     // -----------------------------------------------------------------------
     // Name registry
     // -----------------------------------------------------------------------
@@ -1306,26 +1334,57 @@ impl NodeCore {
     ///
     /// Allocates a fresh local reference. For a remote pid target, sends
     /// `DistMessage::MonitorP` to the peer if connected, then records in the
-    /// monitor registry. For a local pid target, records only; no dist
+    /// monitor registry. For a live local pid target, records only; no dist
     /// message needed (`fire_monitor_down_for_pid` fires DOWN on local exit).
+    ///
+    /// A target that does not exist -- a dead or never-known local pid, or an
+    /// unregistered name -- fires an immediate `noproc` DOWN and records
+    /// nothing. OTP's `monitor/2` BIF (`bif.c`, the `monitor` static
+    /// function) reaches both shapes through the same `local_process:` label:
+    /// it creates the monitor, tries to install it at the target with
+    /// `erts_proc_sig_send_monitor`, and on failure calls
+    /// `erts_proc_sig_send_monitor_down(NULL, id, &mdp->u.target, am_noproc)`.
+    /// The named form arrives there via `erts_whereis_name_to_id` returning
+    /// `undefined`, which is not an internal pid. OTP's origin-side entry is
+    /// torn down when the caller processes the DOWN, so "record nothing" is
+    /// the same observable end state.
     ///
     /// For `MonitorTarget::Name`: the name is always a LOCAL registered name
     /// here (remote-named monitoring is the off-trait `monitor_named` path).
-    /// OTP `bif.c` (the `monitor/2` BIF): resolve the name at monitor-creation
-    /// time; if unregistered, fire an immediate noproc DOWN to the caller and
-    /// record nothing. If registered, index the monitor by the resolved pid so
-    /// a subsequent exit on that pid fires DOWN; the DOWN object carries
+    /// If registered, the monitor is indexed by the resolved pid so a
+    /// subsequent exit on that pid fires DOWN; the DOWN object carries
     /// `{Name, node()}`, built by `fire_local_monitor_down` from the stored
     /// `MonitorTarget::Name` (the same shape inbound named monitors take).
     ///
-    /// Mirrors `erly-node-blocking::NodeCore::monitor` (node.rs:1120-1173).
+    /// Mirrors `erly-node-blocking::NodeCore::monitor`.
     pub(crate) fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
         match target {
             MonitorTarget::Pid(to) => {
-                // For a remote pid: send MonitorP to the peer if connected.
-                // Local pids: record only, no dist message needed.
-                if let Some(peer_node) = pid_node_name(&to) {
+                if self.is_local_pid(&to) {
+                    // A local pid this node has no trace of is dead (or never
+                    // existed): no exit can ever reach
+                    // `fire_monitor_down_for_pid` for it, so recording the
+                    // monitor would strand one permanently unfireable row and
+                    // hang any caller awaiting the DOWN. `knows_local_pid` --
+                    // not `is_process_alive` -- is the process-table analogue
+                    // here: it also counts pids known only through links or
+                    // monitors (erpc-hosted pids accepted via SPAWN_REQUEST
+                    // carry no mailbox but are real processes), so a live one
+                    // never gets a fabricated `noproc`.
+                    if !self.knows_local_pid(&to) {
+                        self.fire_local_monitor_down(
+                            &from,
+                            ref_.clone(),
+                            MonitorTarget::Pid(to),
+                            None,
+                            Term::Atom(Atom::known("noproc")),
+                        );
+                        return Ok(ref_);
+                    }
+                    // Live local pid: record only, no dist message needed.
+                } else if let Some(peer_node) = pid_node_name(&to) {
+                    // Remote pid: send MonitorP to the peer if connected.
                     let msg = DistMessage::MonitorP {
                         from: from.clone(),
                         to: MonitorTarget::Pid(to.clone()),
@@ -2729,6 +2788,149 @@ mod tests {
                 Some(MailboxEvent::MonitorDown { ref_, .. }) if ref_ == mref
             ),
             "the cleanup must not suppress DOWN delivery"
+        );
+    }
+
+    /// OTP's `monitor/2` BIF (`bif.c`, the `monitor` static function) creates
+    /// the monitor, tries to install it at the target with
+    /// `erts_proc_sig_send_monitor`, and when that fails -- the target is not
+    /// a live process -- calls
+    /// `erts_proc_sig_send_monitor_down(NULL, id, &mdp->u.target, am_noproc)`.
+    /// A watcher therefore always learns a dead target is gone rather than
+    /// waiting on a DOWN that can never come, and the node keeps no
+    /// permanently unfireable registry row.
+    #[test]
+    fn monitor_of_never_subscribed_local_pid_fires_noproc() {
+        let mut core = core();
+        let watcher = core.local_pid();
+        let mut mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+
+        // Allocated but never subscribed: the node has no trace of it.
+        let dead = core.local_pid();
+        assert!(!core.is_process_alive(&dead), "sanity: never subscribed");
+        assert!(!core.knows_local_pid(&dead), "sanity: no trace at all");
+
+        let ref_ = core
+            .monitor(watcher, MonitorTarget::Pid(dead.clone()))
+            .expect("monitor returns a ref even for a dead target");
+
+        match mailbox
+            .try_recv()
+            .expect("try_recv")
+            .expect("noproc DOWN must already be queued, with no drive-loop turn")
+        {
+            MailboxEvent::MonitorDown {
+                ref_: got_ref,
+                target,
+                reason,
+            } => {
+                assert_eq!(got_ref, ref_, "the DOWN carries the returned monitor ref");
+                assert_eq!(
+                    target,
+                    erly_node_substrate::MonitorDownTarget::Pid(dead),
+                    "a pid-target monitor reports the bare pid as the DOWN object"
+                );
+                assert_eq!(reason, Term::Atom(Atom::known("noproc")));
+            }
+            other => panic!("expected MonitorDown, got {other:?}"),
+        }
+
+        assert_eq!(
+            core.monitor_registry_len(),
+            0,
+            "a noproc monitor records nothing; the registry must not grow"
+        );
+    }
+
+    /// A local pid whose mailbox has been torn down is equally gone: same
+    /// immediate `noproc`, same empty registry.
+    #[test]
+    fn monitor_of_terminated_local_pid_fires_noproc() {
+        let mut core = core();
+        let watcher = core.local_pid();
+        let mut mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+
+        let target = core.local_pid();
+        let _target_mb = core.mailbox_manager.subscribe(
+            target.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        assert!(
+            core.is_process_alive(&target),
+            "sanity: alive once subscribed"
+        );
+        core.terminate_local(&target);
+        assert!(
+            !core.knows_local_pid(&target),
+            "sanity: gone after terminate"
+        );
+
+        let ref_ = core
+            .monitor(watcher, MonitorTarget::Pid(target))
+            .expect("monitor returns a ref even for a dead target");
+
+        assert!(
+            matches!(
+                mailbox.try_recv().expect("try_recv"),
+                Some(MailboxEvent::MonitorDown { ref_: got, reason, .. })
+                    if got == ref_ && reason == Term::Atom(Atom::known("noproc"))
+            ),
+            "a terminated local pid must produce an immediate noproc DOWN"
+        );
+        assert_eq!(
+            core.monitor_registry_len(),
+            0,
+            "a noproc monitor records nothing; the registry must not grow"
+        );
+    }
+
+    /// A mailbox-less local pid that the node still knows through a link (the
+    /// erpc-hosted `SPAWN_REQUEST` shape) is a real process: it must NOT get a
+    /// fabricated `noproc`. This is why `monitor` gates on `knows_local_pid`
+    /// rather than the narrower `is_process_alive`.
+    #[test]
+    fn monitor_of_mailbox_less_but_linked_local_pid_records_the_monitor() {
+        let mut core = core();
+        let watcher = core.local_pid();
+        let mut mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+
+        let hosted = core.local_pid();
+        core.links.add(watcher.clone(), hosted.clone());
+        assert!(!core.is_process_alive(&hosted), "sanity: no mailbox");
+        assert!(core.knows_local_pid(&hosted), "sanity: known via its link");
+
+        core.monitor(watcher, MonitorTarget::Pid(hosted))
+            .expect("monitor a mailbox-less but known local pid");
+
+        assert!(
+            mailbox.try_recv().expect("try_recv").is_none(),
+            "a live erpc-hosted pid must not produce a fabricated noproc"
+        );
+        assert_eq!(
+            core.monitor_registry_len(),
+            1,
+            "the monitor is recorded and will fire when the pid's exit arrives"
         );
     }
 
