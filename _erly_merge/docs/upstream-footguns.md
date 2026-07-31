@@ -1117,6 +1117,36 @@ maintainer action, never an agent one.
 
 ## Native code coverage (`code:` BIFs, OTP 27+)
 
+### `cover:stop/1` takes a *node*, not a module -- and OTP has no per-module uncover at all
+
+- **Audit:** are you building a per-module "revert cover instrumentation"
+  teardown? Did you reach for `cover:stop(Module)` or `cover:uncover/1`?
+- **What bit us:** `cover:stop/1`'s spec is
+  `stop(Nodes) when Nodes :: node() | [node()]`
+  (`lib/tools/src/cover.erl`, the `stop/1` clauses directly below
+  `stop/0`), and its first clause is `stop(Node) when is_atom(Node) ->
+  stop([Node])`. A module atom is an atom, so `cover:stop(my_module)`
+  type-checks and gets routed as "stop cover on a node named
+  `my_module`" -- no error at the call site, no instrumentation
+  reverted. `cover:uncover/1` does not exist; the export list is
+  `reset/1, reset/0, flush/1, stop/0, stop/1, local_only/0` and there is
+  no per-module unload anywhere in it. `reset/1` zeroes a module's
+  counters but leaves it cover-compiled. The only real "undo" is
+  `cover:stop/0` (whole server, all modules) or reloading the original
+  module yourself via `code:purge/1` + `code:load_file/1`.
+- **Mitigation:** none yet -- `erly-anchor`'s
+  `CleanupAction::UncoverModule` and the companion's
+  `do_action({uncover, M}) -> cover:stop(M)` both still assume a
+  per-module API exists. Escalated for a protocol decision; see the
+  F-0008 stanza in the audrey needs-guidance notes. Note that erly's
+  *form-patch* coverage never wanted an OTP-cover call in the first
+  place: it needs `erly_companion:cover_uncover/2` to reload the
+  captured original `.beam` and erase the `persistent_term` counter
+  ref.
+- **Real upstream bug?** No -- `stop/1` is documented as taking nodes,
+  and `node()` being an alias for `atom()` means the guard cannot
+  distinguish a module from a node name. Surprising, not defective.
+
 ### Elixir modules carry `:elixir_erl` debug_info, not Erlang abstract forms -- convert via the backend's `debug_info(erlang_v1, ...)` callback
 
 - **Audit:** does your form-patch / AST path assume a module's `Dbgi`
