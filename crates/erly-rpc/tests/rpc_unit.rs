@@ -7,11 +7,13 @@
 //! shape it claims to validate.
 
 use erly_erldist::{
-    AltactTarget, DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnResult,
+    AltactTarget, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, MonitorTarget,
+    NodeDownReason, SpawnResult,
 };
 use erly_etf::Term;
 use erly_rpc::{
     ErpcReply, GenServerTarget, GleaderSlot, LocalCaller, Rpc, SpawnNotNegotiated, Status,
+    ZeroCreation,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -62,6 +64,43 @@ fn reply_event(target: &Pid, alias: &Ref, reply: Term) -> DistEvent {
         message: Term::Tuple(vec![alias_tag, reply]),
         trace_token: None,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// LocalCaller / ZeroCreation
+// ---------------------------------------------------------------------------
+
+/// `creation == 0` is the pre-distribution / local-encoding marker and is
+/// not a valid distribution-tier caller identity. `TryFrom<&HandshakeIdentity>`
+/// must reject it with `ZeroCreation`.
+#[test]
+fn local_caller_rejects_zero_creation() {
+    let id = HandshakeIdentity::new(
+        NodeName::parse("erly@host").expect("valid node name"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let err = LocalCaller::try_from(&id).expect_err("zero creation must be rejected");
+    assert!(
+        matches!(err, ZeroCreation),
+        "error must be ZeroCreation, got {err:?}"
+    );
+}
+
+/// A non-zero creation produces a valid `LocalCaller` carrying the
+/// handshake's node name and creation counter.
+#[test]
+fn local_caller_accepts_nonzero_creation() {
+    let id = HandshakeIdentity::new(
+        NodeName::parse("erly@host").expect("valid node name"),
+        7,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let caller = LocalCaller::try_from(&id).expect("nonzero creation must be accepted");
+    assert_eq!(caller.node.as_str(), "erly@host");
+    assert_eq!(caller.creation.get(), 7);
 }
 
 // ---------------------------------------------------------------------------
