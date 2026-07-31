@@ -90,6 +90,32 @@ See Out of scope.
 
 ### Crate-wide shape
 
+The public API is five domain modules plus a root that carries the
+crate-wide types. Re-exports follow that split rather than flattening
+onto the root: a type that belongs to one domain is re-exported by that
+domain's module and named `module::Type` by the signatures that return
+it (`Result<system::SystemInfo, _>`, `Result<Vec<code::ModuleEntry>, _>`);
+a type the root itself spells is re-exported at the root.
+
+```rust
+// Crate-wide -- root.
+pub use erly_erldist::{Adapter, DistEvent, DistMessage, NodeDownReason};
+pub use erly_etf::Term;
+pub use erly_global::GlobalError;
+pub use erly_net_kernel::{DistState, NetKernelError, NetTicktime,
+                          NodeName as KernelNodeName};
+pub use erly_rpc::{PendingId, Rpc, SpawnNotNegotiated, Status};
+pub use erly_symbols::{Atom, NodeName, NodeNameError, Pid, Port, Ref};
+
+// Domain-owned -- the module that deals in them.
+// app::ApplicationEntry, code::{ModuleEntry, ModuleSource, ModuleStatus},
+// process::{Item, ProcessInfo, ...}, system::{SystemInfo, MemorySnapshot, ...}
+```
+
+`net_kernel:nodename/0` has its own two-armed answer type, aliased
+`KernelNodeName` at the root so it does not shadow the identity
+`NodeName` -- the same alias the `-blocking` and `-tokio` siblings use.
+
 Every submodule entry point follows the same pattern:
 
 ```text

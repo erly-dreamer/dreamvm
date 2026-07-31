@@ -102,6 +102,30 @@ pub use error::{ClusterError, ReplyParseError, SessionError, TermDescription};
 pub use erly_erldist::{DistEvent, DistMessage};
 pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
 
+// Crate-wide vocabulary. Everything here is spelled by the crate root
+// itself -- either in a `Session` / verb signature or in one of the root
+// error enums -- so it belongs at the root rather than in one of the
+// five domain modules. (Types that *are* domain-owned stay in their
+// module: `system::SystemInfo`, `process::ProcessInfo`, and the rest are
+// re-exported there and named that way by the signatures that return
+// them.)
+//
+// `NodeDownReason` is carried by `SessionError::NodeDown`;
+// `GlobalError` / `NetKernelError` / `NodeNameError` by
+// `ReplyParseError::{Global, NetKernel, BadNodeName}`. `Rpc` is the
+// first argument of every verb and of `Session::new`. `Term` is what
+// `ReplyParser::parse` consumes. `Atom` / `NodeName` / `Pid` / `Port` /
+// `Ref` are the identity types the verbs take and return, including
+// through `process::WhereisTarget` and `ets::EtsTableId`.
+pub use erly_erldist::NodeDownReason;
+pub use erly_etf::Term;
+pub use erly_global::GlobalError;
+// `net_kernel:nodename/0` has its own two-armed answer type, so it is
+// aliased the way the `-blocking` / `-tokio` siblings already alias it
+// rather than shadowing the identity `NodeName`.
+pub use erly_net_kernel::{DistState, NetKernelError, NetTicktime, NodeName as KernelNodeName};
+pub use erly_symbols::{Atom, NodeName, NodeNameError, Pid, Port, Ref};
+
 // ---------------------------------------------------------------------------
 // ReplyParser<T>
 // ---------------------------------------------------------------------------
@@ -166,7 +190,7 @@ pub use erly_erldist::Adapter;
 
 use std::time::{Duration, Instant};
 
-use erly_rpc::Rpc;
+pub use erly_rpc::Rpc;
 
 /// Ergonomics layer that collapses the (build, send, poll, parse) dance
 /// into a single method call.
