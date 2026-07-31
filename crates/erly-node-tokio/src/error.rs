@@ -99,15 +99,6 @@ pub enum NodeError {
         capacity: usize,
     },
 
-    /// A reply envelope carried a pid whose node atom is not a valid node name.
-    #[error("invalid reply peer node atom {node_atom:?} in pid {pid:?}")]
-    InvalidReplyPeerNode {
-        /// The pid whose node atom could not be parsed.
-        pid: Pid,
-        /// The invalid node atom text.
-        node_atom: String,
-    },
-
     /// Outbound connection attempt failed.
     #[error("connect failed to {node}: {source}")]
     ConnectFailed {

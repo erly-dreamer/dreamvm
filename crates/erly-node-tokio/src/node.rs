@@ -336,6 +336,12 @@ impl Node {
     // -----------------------------------------------------------------------
 
     /// Reply to a decoded `'$gen_call'` envelope.
+    ///
+    /// Fire-and-forget when the caller is unreachable: no connected peer, or
+    /// a `from_pid` whose node atom is not a valid node name, drops the reply
+    /// and returns `Ok(())` (OTP `gen:reply/2`, `gen.erl:552-553`). A
+    /// connected peer with a saturated outbound queue returns
+    /// [`NodeError::OutboundQueueFull`].
     pub async fn reply_gen_call(
         &self,
         envelope: &GenCallEnvelope,

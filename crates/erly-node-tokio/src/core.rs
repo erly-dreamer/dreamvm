@@ -1243,18 +1243,35 @@ impl NodeCore {
     /// Routes via `AliasSend` (OTP 24+ alias path) or `Send` with a 2-tuple
     /// for the legacy path. Mirrors `NodeCore::reply_gen_call` in
     /// `erly-node-blocking`.
+    ///
+    /// An unreachable caller -- no peer connected, or a `from_pid` whose node
+    /// atom is not a valid node name -- is a silent drop returning `Ok(())`,
+    /// per OTP `gen:reply/2` (`gen.erl:552-553`). Only a connected peer with
+    /// a full outbound queue produces an error.
     pub(crate) fn reply_gen_call(
         &mut self,
         envelope: &crate::gen_call::GenCallEnvelope,
         reply: Term,
     ) -> Result<(), NodeError> {
         use erly_erldist::DistMessage;
-        let from_node = NodeName::parse(envelope.from_pid.node().as_str()).map_err(|_| {
-            NodeError::InvalidReplyPeerNode {
-                pid: envelope.from_pid.clone(),
-                node_atom: envelope.from_pid.node().as_str().to_owned(),
-            }
-        })?;
+        // Replying to a caller we cannot reach is a fire-and-forget no-op,
+        // not an error -- the conformance battery pins it
+        // (`reply_gen_call_returns_ok`) and OTP's `gen:reply/2` does the same,
+        // its catch-all clause being literally
+        // `try To ! {Tag, Reply}, ok catch _:_ -> ok end`
+        // (`gen.erl:552-553`). A `from_pid` whose node atom is not a valid
+        // node name is one more shape of unreachable: no peer entry can exist
+        // under it, so the reply goes nowhere either way. Drop it and return
+        // `Ok(())`, matching `exit`'s `else if let Ok(node)` fall-through and
+        // the blocking sibling, which looks the peer up by the raw atom
+        // (`get_mut_by_atom`) and so never sees a parse failure at all.
+        //
+        // This is not blanket infallibility: a *connected* peer whose bounded
+        // outbound queue is full still surfaces `OutboundQueueFull` from
+        // `send_pid_to_peer` below.
+        let Ok(from_node) = NodeName::parse(envelope.from_pid.node().as_str()) else {
+            return Ok(());
+        };
 
         match &envelope.tag {
             crate::gen_call::GenCallTag::Mref(mref) => {

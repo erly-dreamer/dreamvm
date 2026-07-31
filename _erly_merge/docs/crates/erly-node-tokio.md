@@ -408,8 +408,11 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   `AlreadySubscribed`,
   `NameAlreadyRegistered` / `NameNotRegistered`,
   `PidNotLocal`, `ProcessNotAlive`, `PidAlreadyRegistered`
-  all covered in `mode_a.rs`; `InvalidReplyPeerNode` is covered
-  in `substrate.rs`. Variants tied to live I/O (`BindFailed`,
+  all covered in `mode_a.rs`; `reply_gen_call`'s fire-and-forget
+  contract (silent drop of a reply to an absent or unparseable-node
+  caller, returning `Ok(())`) is covered by
+  `reply_gen_call_drops_invalid_peer_node_atom_silently` in
+  `substrate.rs`. Variants tied to live I/O (`BindFailed`,
   `ConnectFailed`) surface naturally through the realotp paths
   and are not individually constructed in unit tests.
   `ApplyUnsupported` is the `NodeSubstrate::request_apply` answer

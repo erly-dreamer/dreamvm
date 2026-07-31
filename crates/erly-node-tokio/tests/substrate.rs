@@ -211,31 +211,26 @@ async fn reply_gen_call_via_trait_accepts_envelope() {
 }
 
 #[tokio::test]
-async fn reply_gen_call_rejects_invalid_peer_node_atom() {
+async fn reply_gen_call_drops_invalid_peer_node_atom_silently() {
     let node = Node::new(make_config("substrate-bad-gencall@127.0.0.1", 1)).unwrap();
 
+    // A `from_pid` whose node atom is not a valid node name is another form
+    // of "no reachable peer": no peer entry can exist under it. The
+    // conformance battery's `reply_gen_call_returns_ok` pins the
+    // unreachable-caller case as a silent drop returning `Ok(())` (OTP
+    // `gen:reply/2`, `gen.erl:552-553`), and the blocking sibling reaches the
+    // same outcome by looking the peer up by the raw atom.
     let from_pid = Pid::new(Atom::known("nonode"), 7, 0, 1);
     let mref = Ref::new(Atom::known("peer@127.0.0.1"), 1, &[1, 0, 0]).unwrap();
     let envelope = GenCallEnvelope {
-        from_pid: from_pid.clone(),
+        from_pid,
         tag: GenCallTag::Mref(mref),
         request: Term::Atom(Atom::known("status")),
     };
 
-    let err = node
-        .reply_gen_call(&envelope, Term::Atom(Atom::known("ok")))
+    node.reply_gen_call(&envelope, Term::Atom(Atom::known("ok")))
         .await
-        .expect_err("invalid peer node atom must be rejected");
-    assert!(
-        matches!(
-            err,
-            erly_node_tokio::NodeError::InvalidReplyPeerNode {
-                ref pid,
-                ref node_atom,
-            } if pid == &from_pid && node_atom == "nonode"
-        ),
-        "unexpected error: {err:?}"
-    );
+        .expect("reply to an unparseable peer node atom drops silently and returns Ok");
 }
 
 #[tokio::test]
