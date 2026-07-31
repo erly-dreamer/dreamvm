@@ -135,3 +135,10 @@ pub use host::GlobalHost;
 // public `GlobalHost::handle_event`, so a consumer must be able to name
 // it without depending on `erly-node-substrate` directly.
 pub use erly_node_substrate::SubstrateEvent;
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_node_substrate::NodeSubstrate;
+pub use erly_symbols::Pid;

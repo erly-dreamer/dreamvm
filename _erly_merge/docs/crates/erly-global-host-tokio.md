@@ -110,6 +110,21 @@ See `docs/crates/erly-global-host-core.md` for full semantics (names,
 liveness-gated register / whereis, idempotent unregister, local/remote send
 routing, multi-name opt-in, the monitor-cleanup design, OTP references).
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `AsyncMailbox`, `MailboxEvent`, `Node`, `NodeError` (from
+  `erly-node-tokio`) -- the node, mailbox and event types this bridge's
+  public functions take and return.
+- `Pid` (from `erly-symbols`) -- the identity type this crate's public
+  signatures take and return.
+
 ## Out of scope
 
 All deferred and out-of-domain items live on `erly-global-host-core`:

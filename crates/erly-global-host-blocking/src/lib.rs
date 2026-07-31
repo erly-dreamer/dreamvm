@@ -145,3 +145,8 @@ pub type GlobalHostError = CoreError<erly_node_blocking::NodeError>;
 pub fn handle_mailbox_event(host: &mut GlobalHost, event: MailboxEvent) {
     host.handle_event(SubstrateEvent::from(event));
 }
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_blocking::NodeError;
