@@ -112,3 +112,11 @@ pub use config::{FileHostConfig, FileRoot};
 pub use device::apply_result_message;
 pub use error::FileHostError;
 pub use host::{CompletedFileEvent, FileHost, PreparedFileEvent};
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_file::{FileInfo, FileTimeFormat, PosixError};
+pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
+pub use erly_symbols::Pid;

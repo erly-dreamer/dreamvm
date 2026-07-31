@@ -87,9 +87,14 @@
 pub use erly_file_host_core::{FileHostConfig, FileHostError, FileRoot};
 
 use erly_file_host_core::CompletedFileEvent;
-use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
-use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError};
-use erly_symbols::Pid;
+use erly_node_substrate::SubstrateEvent;
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_substrate::NodeSubstrate;
+pub use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError};
+pub use erly_symbols::Pid;
 use tokio::task::JoinHandle;
 
 /// A `file_server_2` host bound to the tokio node.

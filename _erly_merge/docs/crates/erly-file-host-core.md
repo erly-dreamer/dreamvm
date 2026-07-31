@@ -366,6 +366,23 @@ dispatch or extending `NodeSubstrate` with a waiting operation.
 `PreparedFileEvent` and `CompletedFileEvent` are opaque carriers;
 callers cannot alter the decoded request or reply.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `FileInfo`, `FileTimeFormat`, `PosixError` (from `erly-file`) -- the
+  typed filesystem shapes the public `fs_ops` surface returns.
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  substrate trait and event types this crate's public methods are generic
+  over.
+- `Pid` (from `erly-symbols`) -- the identity type this crate's public
+  signatures take and return.
+
 ## Out of scope
 
 ### Deferred (with engineering reason)

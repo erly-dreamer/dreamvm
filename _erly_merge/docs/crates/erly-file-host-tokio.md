@@ -155,6 +155,21 @@ a full root-path clone per request.
 Tokio. Filesystem execution uses `spawn_blocking`; host state and replies use
 the node substrate only after execution completes.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `NodeSubstrate` (from `erly-node-substrate`) -- the substrate trait and
+  event types this crate's public methods are generic over.
+- `AsyncMailbox`, `MailboxEvent`, `Node`, `NodeError` (from
+  `erly-node-tokio`) -- the node, mailbox and event types this bridge's
+  public functions take and return.
+- `Pid` (from `erly-symbols`) -- the identity type this crate's public
+  signatures take and return.
+
 ## Out of scope
 
 Everything in `erly-file-host-core`'s Out of domain section applies here.

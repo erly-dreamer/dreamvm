@@ -199,24 +199,7 @@ erly-ets-snapshot	erly_etf::DecodeError	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_etf::Term	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-exdoc	erly_source::ByteRange	todo:pre-dates-the-gate
-erly-file-host-blocking	erly_file_host_core::FileHost	todo:pre-dates-the-gate
-erly-file-host-blocking	erly_node_blocking::Mailbox	todo:pre-dates-the-gate
-erly-file-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
-erly-file-host-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
-erly-file-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
-erly-file-host-core	erly_etf::Term	todo:pre-dates-the-gate
-erly-file-host-core	erly_file::FileInfo	todo:pre-dates-the-gate
-erly-file-host-core	erly_file::FileTimeFormat	todo:pre-dates-the-gate
-erly-file-host-core	erly_file::PosixError	todo:pre-dates-the-gate
-erly-file-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-file-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
-erly-file-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-file-host-tokio	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-file-host-tokio	erly_node_tokio::AsyncMailbox	todo:pre-dates-the-gate
-erly-file-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
-erly-file-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
-erly-file-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
-erly-file-host-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
+erly-file-host-blocking	erly_file_host_core::FileHost	nameable at the root already: the crate's `pub type FileHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-fprof	erly_trace_events::TraceError	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
