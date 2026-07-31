@@ -984,10 +984,10 @@ impl FileIoDevice {
                     ReadMode::List => {
                         proper_list(data.iter().map(|&b| codepoint_term(u32::from(b))).collect())
                     }
-                    ReadMode::Binary => {
-                        let cps: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
-                        Term::Binary(encode_codepoints(&cps, out_enc))
-                    }
+                    ReadMode::Binary => Term::Binary(encode_codepoints(
+                        data.iter().copied().map(u32::from),
+                        out_enc,
+                    )),
                 };
                 (data1, Vec::new())
             }
@@ -997,14 +997,11 @@ impl FileIoDevice {
                 let data1 = match self.read_mode {
                     ReadMode::List => {
                         let s = String::from_utf8_lossy(complete);
-                        proper_list(s.chars().map(|c| codepoint_term(c as u32)).collect())
+                        proper_list(s.chars().map(|c| codepoint_term(u32::from(c))).collect())
                     }
                     ReadMode::Binary => {
-                        let cps: Vec<u32> = String::from_utf8_lossy(complete)
-                            .chars()
-                            .map(|c| c as u32)
-                            .collect();
-                        Term::Binary(encode_codepoints(&cps, out_enc))
+                        let s = String::from_utf8_lossy(complete);
+                        Term::Binary(encode_codepoints(s.chars().map(u32::from), out_enc))
                     }
                 };
                 (data1, rest.to_vec())
@@ -1242,7 +1239,7 @@ fn split_complete_utf8(data: &[u8]) -> usize {
 fn chardata_to_indisk(buf: &Term, out_enc: UnicodeMode, in_enc: UnicodeMode) -> Vec<u8> {
     let mut cps = Vec::new();
     collect_chardata_codepoints(buf, out_enc, &mut cps);
-    encode_codepoints(&cps, in_enc)
+    encode_codepoints(cps, in_enc)
 }
 
 /// Flatten chardata (a deep list of codepoints and `enc`-encoded binaries) into
@@ -1270,9 +1267,13 @@ fn collect_chardata_codepoints(term: &Term, enc: UnicodeMode, out: &mut Vec<u32>
 
 /// Encode a codepoint sequence into `enc` bytes. In latin1, a codepoint > 255
 /// (which a well-formed boot-path leftover never produces) maps lossily to `?`.
-fn encode_codepoints(cps: &[u32], enc: UnicodeMode) -> Vec<u8> {
+///
+/// Takes an iterator rather than a slice so callers that already have the
+/// codepoints as a lazy sequence -- a byte scan, a `chars()` walk -- do not
+/// have to materialise a `Vec<u32>` on the way in.
+fn encode_codepoints(cps: impl IntoIterator<Item = u32>, enc: UnicodeMode) -> Vec<u8> {
     let mut out = Vec::new();
-    for &cp in cps {
+    for cp in cps {
         match enc {
             UnicodeMode::Latin1 => out.push(if cp <= u8::MAX as u32 { cp as u8 } else { b'?' }),
             UnicodeMode::Unicode => {
