@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod shape;
+
 /// Every fixture in the corpus, by base name.
 pub const FIXTURE_NAMES: &[&str] = &[
     "gleam_stdlib_option",

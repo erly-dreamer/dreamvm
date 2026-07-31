@@ -343,18 +343,42 @@ That is a strictly stronger check than a committed file: it catches
 a divergence the moment the dependency pin moves, rather than the
 next time someone remembers to regenerate.
 
-The check is a cross-implementation round trip -- decode with
-`gleam-core`, decode with erly, re-encode with erly, decode *that*
-with `gleam-core`, assert the two compiler-side values are equal.
-It is order-insensitive (Gleam's `HashMap`s compare by content)
-while still failing on any structural disagreement.
+The check compares the two decodes **by name**, not by re-encoded
+bytes. Both values are serialised into a tree that keeps struct
+field names in declaration order, enum variant names, and integer
+widths (`tests/common/shape.rs`), and the trees are compared.
 
-This matters more here than it would for most format crates. The
-cache is `bincode::config::legacy()`, which is positional: no field
-name reaches the wire, so a decoder that mirrors the compiler's
-structs with two fields transposed produces plausible values rather
-than an error. Fixtures cannot catch that class of bug; the
-compiler can.
+That distinction is the whole point, and the suite originally got
+it wrong. The cache is `bincode::config::legacy()`, which is
+positional: no field name and no variant name reaches the wire.
+Under a positional encoding, a decode/re-encode round trip is the
+*identity* on the bug class the oracle exists to catch. A mirror
+that declares two same-typed fields in the opposite order reads the
+compiler's `start` into its `end` slot and its `end` into its
+`start` slot, then writes them back out in its own slot order --
+reproducing the input bytes exactly, so the compiler decodes them
+to the value it started with and the assertion passes. Any
+permutation of enum variants with identical payloads behaves the
+same way. What a byte round trip proves is that the total byte
+layout agrees, which the fixture suite already asserts by comparing
+re-encoded length against the committed bytes.
+
+Names are the one thing the wire does not carry and `serde`'s data
+model does. Recording them is what lets the oracle say something
+the fixtures cannot.
+
+A name comparison over the corpus still only pins the variants the
+corpus produces, and most of them it cannot produce: Gleam writes
+`inline_functions` only for the five functions on its inlining
+allowlist, an `Origin` other than `Src` only for a `test/` or
+`dev/` module, and a given `Warning` only when a program triggers
+it. So a second suite (`tests/constructed.rs`) runs the comparison
+the other way -- build an erly value, encode it, decode *that* with
+`gleam-core`, compare shapes -- over hand-built values covering one
+instance of every mirrored enum variant and every mirrored struct.
+That is what reaches the bit-array pattern machinery and the
+compiled decision tree, neither of which any Gleam program can
+currently put in a cache.
 
 `gleam-core` is a **dev-dependency only**, and the scope doc says
 why it must stay one: it is the whole compiler plus its docs

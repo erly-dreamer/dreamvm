@@ -80,6 +80,16 @@ types including the compiled-case decision tree, and why the
 decorative: a swapped field produces plausible values, not an
 error.
 
+It also means a decode/re-encode round trip cannot be the check.
+Two same-typed fields declared in the wrong order are read into
+each other's slots and written back out in the mirror's own order,
+reproducing the input bytes exactly; the same holds for a
+permutation of enum variants with identical payloads. The
+differential therefore compares the two implementations' values by
+*name* -- field names in declaration order, variant names, integer
+widths -- which is the information the wire discards. See "Test
+strategy".
+
 **`remap_type_variable_ids` is not part of the format.** Gleam's
 `decode` runs it after `bincode` returns, renumbering type
 variables through a fresh `UniqueIdGenerator` so ids do not
@@ -459,9 +469,11 @@ caller yet" is a valid reason to wait for speculative ergonomics.
   - `gleam_inline_result` -- `gleam/result` from `gleam_stdlib`,
     the only source of `inline_functions` and hence of
     `CompiledCase`.
-- Differential test against `gleam-core` as a dev-dependency:
-  cross-implementation round trip plus a field-by-field
-  comparison, over every fixture.
+- Differential test against `gleam-core` as a dev-dependency: a
+  by-name comparison of the two decodes over every fixture, plus a
+  field-by-field comparison of the scalars, plus a constructed-value
+  suite covering one instance of every mirrored enum variant and
+  every mirrored struct.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`. All
   five gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and the
@@ -490,14 +502,54 @@ malformed framing, oversized input, and unmodelled fields. See
 
 - **Differential against `gleam-core`** (`tests/differential.rs`).
   The primary check. For every fixture: decode with `gleam-core`,
-  decode with erly, re-encode with erly, decode *that* with
-  `gleam-core`, and assert the two `gleam_core::ModuleInterface`
-  values are equal. Order-insensitive (Gleam's `HashMap`s compare
-  by content) yet fails on any structural disagreement. A
-  field-by-field comparison sits alongside it so a failure names
-  the field. `bincode::serde::decode_from_slice` is called
+  decode with erly, and compare the two values **by name** --
+  struct field names in declaration order, enum variant names, and
+  integer widths. Then re-encode with erly, decode *that* with
+  `gleam-core`, and compare again, which is what exercises the
+  encoder. A field-by-field comparison of the scalars sits
+  alongside so the commonest failure names the field in the
+  assertion itself. `bincode::serde::decode_from_slice` is called
   directly rather than `gleam_core::metadata::decode`, to skip
   `remap_type_variable_ids`.
+
+  The comparison must be by name. Comparing re-encoded bytes -- or
+  comparing two `gleam_core::ModuleInterface` values obtained
+  through erly's re-encoding, which is the same thing -- is the
+  identity on a positional format's characteristic bug. A mirror
+  with two same-typed fields transposed reads them into each
+  other's slots and writes them back in its own order, reproducing
+  the input bytes; a mirror with two identically-shaped enum
+  variants permuted maps wire index *i* to its *i*-th variant and
+  back. Neither is visible in bytes. Both change the names.
+  `tests/common/shape.rs` is the recorder; the sole structural
+  equivalence it allows is a map against a sequence of pairs, which
+  is the documented `im::HashMap` -> `Vec<(K, V)>` mirror, plus a
+  sorted fallback for `HashSet` iteration order.
+
+  A test in the suite pins that the recorder rejects a
+  transposition and a variant permutation, so a comparison that
+  silently stopped comparing could not report success forever.
+
+- **Constructed-value differential** (`tests/constructed.rs`).
+  The name comparison over the corpus only pins the variants the
+  corpus produces, and the corpus cannot produce most of them (see
+  "Known corpus gaps"). This suite runs the comparison the other
+  way: build an erly value, encode it, decode *that* with
+  `gleam-core`, compare shapes. The coverage target is one instance
+  of every mirrored enum variant and every mirrored struct, which is
+  what it takes to pin every name -- values beyond that add nothing,
+  since field names are compared regardless of what the fields hold.
+
+  This is also the only thing that exercises `bits::BitSeq` against
+  `bitvec`'s own decoder, and the only thing that reaches
+  `exhaustiveness`'s bit-array machinery at all.
+
+  `gleam_core::inline::InlinableFunction` is `pub(crate)` and so
+  unnameable from a dev-dependent test, but that does not exclude
+  the inlining IR: the values are built on erly's side and the
+  compiler-side value is only ever handled as a whole
+  `ModuleInterface`, whose derived `Serialize` walks into the IR
+  without anyone naming its types.
 
   `gleam-core` is a **dev-dependency only**, and must stay one. It
   is the whole compiler plus its docs generator (four dozen direct
@@ -558,18 +610,68 @@ malformed framing, oversized input, and unmodelled fields. See
 
 ### Known corpus gaps
 
-The corpus reaches every mirrored type except the bit-array
-pattern machinery under `exhaustiveness` -- `BitArrayTest`,
-`MatchTest`, `SizeTest`, `ReadAction`, `ReadSize`, `Offset`,
-`BitArrayMatchedValue`, and `bits::BitSeq`. Those are only written
-when an *inlinable* function pattern-matches on a bit array, and
-Gleam's inlining allowlist (`compiler-core/src/inline.rs`,
-`is_inlinable`) covers exactly `gleam/bool.guard`,
-`gleam/bool.lazy_guard`, `gleam/result.try`, `gleam/result.map`,
-and `gleam/result.map_error`. None of them touch bit arrays, so no
-Gleam program can currently produce a cache that exercises those
-types. They are mirrored from the source and unexercised; if the
-allowlist grows to a bit-array function, add that fixture.
+The fixture corpus reaches most mirrored *types* but a minority of
+mirrored *variants*, and the shortfall is structural rather than a
+matter of adding one more fixture. What the corpus does not reach,
+`tests/constructed.rs` covers by building the value directly; this
+section is what motivates that suite existing.
+
+The `exhaustiveness` tree is the largest gap. It is only written
+for an *inlinable* function, and Gleam's inlining allowlist
+(`compiler-core/src/inline.rs`, `is_inlinable`) is exactly
+`gleam/bool.guard`, `gleam/bool.lazy_guard`, `gleam/result.try`,
+`gleam/result.map`, and `gleam/result.map_error` -- plus a
+test-only `testing.always_inline` gated on `cfg!(test)`. The
+corpus's one inlining source is `gleam/result`, so the whole tree
+is reached through three `case`s over `Result`. That reaches
+`Decision::{Switch, Run}`, `RuntimeCheck::Variant`,
+`FallbackCheck::RuntimeCheck`, `VariantMatch::ExplicitlyMatchedOn`,
+and `BoundValue::Variable`, and nothing else -- not
+`Decision::{Guard, Fail}`, not the other eight `RuntimeCheck`
+variants, not the other two `FallbackCheck`s, and none of the
+bit-array machinery (`BitArrayTest`, `SizeTest`, `MatchTest`,
+`ReadAction`, `ReadSize`, `ReadType`, `Offset`,
+`OffsetCalculation`, `VariableUsage`, `BitArrayMatchedValue`,
+`IntToBitsError`, `StringEncoding`, `bits::BitSeq`,
+`bits::BitIdx`), which additionally needs an inlinable function
+that pattern-matches a bit array -- and none of the five does.
+
+That last reachability argument is explicitly temporary. The
+allowlist's own doc comment says it "just checks it against a list
+of stdlib functions we want to prioritise inlining, but later it
+will be changed to a more complicated heuristic"
+(`compiler-core/src/inline.rs`, `function_to_inlinable`). When it
+widens, the fixture corpus should grow a bit-array case.
+
+The rest of the shortfall is ordinary: a cache only carries a
+`Warning` a program triggered, an `Origin` its directory implies,
+and a `Constant` shape its source wrote.
+
+- `Warning` -- 5 of 39 variants (`Todo`, `DeprecatedItem`,
+  `UnreachableCasePattern`, `UnusedVariable`,
+  `UnnecessaryDoubleIntNegation`), and only one arm each of
+  `TodoKind`, `Layer`, and `UnreachablePatternReason`.
+- `FeatureKind` -- none of the 18. Reaching them means writing a
+  module that uses a feature *and* declaring a `gleam` version
+  constraint that forbids it.
+- `Origin` -- `Src` only; the fixtures are `src/` modules.
+- `Constant` -- 9 of 11; `RecordUpdate` and `Invalid` are
+  unreached, and with `Invalid` goes all of `InvalidExpression`.
+- `ImplicitCallArgOrigin` -- none of the 5; no fixture has a
+  compiler-inserted call argument in constant position.
+- `ValueConstructorVariant::LocalVariable` -- unreached, and
+  arguably unreachable: a module interface holds module-level
+  values. It is mirrored because the compiler shares the type with
+  in-memory analysis, and the wire is positional, so its variant
+  index has to be right whether or not it is ever written.
+- `VariableSyntax` and `VariableDeclaration` -- one arm each
+  (`Variable`, `LetPattern`).
+- `ReferenceKind` -- 3 of 5; `Import` and `Alias` are unreached.
+- `TypeVar` -- `Unbound` is unreached; a cached interface has no
+  unresolved variables left in it.
+- `InlinableType` -- 3 of 11 (`Other`, `Function`, `Result`), and
+  `InlinableValueConstructor::Function` is unreached.
+- `Opaque::Opaque` -- no fixture declares a `pub opaque type`.
 
 ## Runtime stance
 
