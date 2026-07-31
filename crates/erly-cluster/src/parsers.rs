@@ -203,11 +203,20 @@ pub(crate) fn badrpc_error(t: &Term, context: &'static str) -> Option<ReplyParse
 // ---------------------------------------------------------------------------
 
 /// Parse a `Term::Atom` into a `erly_symbols::NodeName`.
+///
+/// Borrows the atom rather than going through [`expect_atom`]: the name is
+/// only ever read as `&str` here, so cloning the `Arc<str>` behind the atom
+/// once per list element would be work with no consumer.
 pub(crate) fn parse_node_name(
     t: &Term,
     ctx: &'static str,
 ) -> Result<erly_symbols::NodeName, ReplyParseError> {
-    let atom = expect_atom(t, ctx)?;
+    let Term::Atom(atom) = t else {
+        return Err(ReplyParseError::UnexpectedShape {
+            context: ctx,
+            got: describe_term(t),
+        });
+    };
     erly_symbols::NodeName::parse(atom.as_str()).map_err(|source| ReplyParseError::BadNodeName {
         context: ctx,
         name: atom.as_str().to_owned(),
