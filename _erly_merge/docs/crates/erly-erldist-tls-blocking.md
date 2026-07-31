@@ -174,8 +174,14 @@ entry point. It flushes pending writes, sends a TLS
 `close_notify` alert (`conn.send_close_notify()` followed by
 `conn.complete_io(&mut sock)`), half-closes the underlying
 TCP via `shutdown(Write)`, and then drains the peer's inbound
-`close_notify` from the read side with a 500 ms timeout (matching
+`close_notify` from the read side against a 500 ms deadline (matching
 OTP's `tls_gen_connection:close/2` at `tls_gen_connection.erl:562-574`).
+The socket is non-blocking for the connection's whole post-handshake
+life (see `erly_erldist_blocking::BlockingTransport`), so the deadline
+comes from `erly_erldist_blocking::wait_readable_until` -- a bounded
+`poll(2)` -- rather than a temporary `SO_RCVTIMEO`. `WouldBlock` on
+that path means "nothing yet, keep waiting", so it must not end the
+drain the way a real error does.
 The drain is best-effort; drain errors are discarded silently since
 the local close has already been initiated. Errors from the flush,
 `send_close_notify`, or `shutdown` steps are returned to the caller.
@@ -693,8 +699,9 @@ pub enum TlsDistBlockingError {
     Connect { addr: SocketAddr, source: io::Error },
     Bind { addr: SocketAddr, source: io::Error },
     Accept { source: io::Error },
-    // set_nodelay failed; not a connection-lifecycle error.
-    SocketOption { value: bool, source: io::Error },
+    // A mandatory socket option ("nodelay" / "nonblocking") could
+    // not be applied; not a connection-lifecycle error.
+    SocketOption { option: &'static str, source: io::Error },
 
     // Dist handshake + I/O, same shape as the plaintext sibling.
     Write { source: io::Error },

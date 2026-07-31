@@ -1,28 +1,45 @@
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::io::BorrowedFd;
-use std::time::Duration;
 
 /// I/O surface abstraction for the blocking distribution driver.
 ///
-/// Implementors provide the raw read/write channel, timeout control, and
+/// Implementors provide the raw read/write channel, blocking-mode control, and
 /// write-side shutdown. The plaintext adapter uses `std::net::TcpStream`;
 /// the TLS adapter uses `rustls::StreamOwned<_, TcpStream>`.
 ///
 /// The driver is generic over `T: BlockingTransport` and is monomorphised
 /// at compile time, with no vtable overhead on the hot read/write path.
+///
+/// # Non-blocking contract
+///
+/// "Blocking" in the name describes the *caller-facing* API -- `poll` and
+/// `send` are synchronous calls on the caller's own thread -- not the socket
+/// mode. The socket itself is in **non-blocking mode for the whole
+/// post-handshake life of the connection**: the driver parks in `select(2)`
+/// for readiness and then issues reads and writes that never sleep in the
+/// kernel. Construction sites call [`set_nonblocking(true)`] exactly once,
+/// after the handshake and before the first driver call, and must surface a
+/// failure rather than discard it -- every subsequent driver function assumes
+/// the mode took.
+///
+/// This replaced a simulated non-blocking layer: a `getsockopt(SO_SNDTIMEO)`
+/// plus two `setsockopt(SO_SNDTIMEO)` calls wrapped every flush, and a
+/// `setsockopt(SO_RCVTIMEO)` preceded every post-`select` read, to fake with
+/// 1 ns / 1 ms deadlines what `O_NONBLOCK` provides for free. The simulation
+/// also forced `WouldBlock` and `TimedOut` to be treated alike, which hid a
+/// genuine `ETIMEDOUT` (a dead TCP connection) behind "no data yet".
+///
+/// [`set_nonblocking(true)`]: BlockingTransport::set_nonblocking
 pub trait BlockingTransport: io::Read + io::Write {
-    /// Set the underlying socket's read timeout. `None` clears the timeout.
-    fn set_read_timeout(&mut self, t: Option<Duration>) -> io::Result<()>;
-
-    /// Set the underlying socket's write timeout. `None` clears the timeout.
-    fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()>;
-
-    /// Return the current write timeout.
+    /// Put the underlying socket into (`true`) or out of (`false`)
+    /// non-blocking mode.
     ///
-    /// Used by the driver to save and restore the timeout around non-blocking
-    /// flush attempts (which temporarily set a 1 ns write timeout).
-    fn write_timeout(&self) -> io::Result<Option<Duration>>;
+    /// The driver requires `true` and never toggles the mode itself; see the
+    /// trait-level non-blocking contract. `false` exists for the surrender
+    /// paths (`DistConnection::into_inner`) that hand the socket back to a
+    /// caller who expects the platform default.
+    fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()>;
 
     /// Half-close the write side of the connection.
     ///
@@ -43,16 +60,8 @@ pub trait BlockingTransport: io::Read + io::Write {
 }
 
 impl BlockingTransport for TcpStream {
-    fn set_read_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
-        TcpStream::set_read_timeout(self, t)
-    }
-
-    fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
-        TcpStream::set_write_timeout(self, t)
-    }
-
-    fn write_timeout(&self) -> io::Result<Option<Duration>> {
-        TcpStream::write_timeout(self)
+    fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
     }
 
     fn shutdown_write(&mut self) -> io::Result<()> {

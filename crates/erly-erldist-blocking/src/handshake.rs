@@ -75,11 +75,20 @@ pub fn connect(
         }
     })?;
 
-    // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
-    // f_setopts_pre_nodeup). Without it Nagle's algorithm adds up to 200 ms of
-    // latency on small messages (ticks, short control frames). Best-effort: if
-    // the OS rejects the option the connection still works, just slower.
-    socket.set_nodelay(true).ok();
+    // OTP sets TCP_NODELAY on all distribution sockets: `{nodelay, true}` is
+    // in the forced option set (`inet_tcp_dist.erl:143`) and is re-applied per
+    // connection by `f_setopts_pre_nodeup` (`inet_tcp_dist.erl:110-116`).
+    // Without it Nagle's algorithm adds up to 200 ms of latency on small
+    // messages (ticks, short control frames). OTP treats a failure as fatal to
+    // the connection -- `?shutdown2({Node, Socket},
+    // {f_setopts_pre_nodeup_failed, Error2})` at `dist_util.erl:542` -- so it
+    // surfaces here rather than being discarded into a silently slow link.
+    socket
+        .set_nodelay(true)
+        .map_err(|source| DistBlockingError::SocketOption {
+            option: "nodelay",
+            source,
+        })?;
 
     // `peer_creation` from EPMD (stored on the NodeRegistration) is not
     // available (NodeRegistration has no creation field; that is assigned by
@@ -115,7 +124,14 @@ pub fn connect_at(
             DistBlockingError::Connect { addr, source: e }
         }
     })?;
-    socket.set_nodelay(true).ok();
+    // See `connect` for why a `set_nodelay` failure is fatal rather than
+    // best-effort.
+    socket
+        .set_nodelay(true)
+        .map_err(|source| DistBlockingError::SocketOption {
+            option: "nodelay",
+            source,
+        })?;
 
     run_handshake(socket, local, peer, cookie, options, 0)
 }
@@ -361,7 +377,7 @@ fn run_handshake(
         now,
         local_node_name,
         local_creation,
-    );
+    )?;
 
     // If the peer pipelined post-handshake bytes, process them now so they
     // are available on the first poll rather than waiting for the next read.
@@ -395,9 +411,19 @@ pub(crate) fn run_acceptor_handshake_inner(
     accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
 ) -> Result<DistConnection, DistBlockingError> {
     validate_cookie(cookie)?;
-    // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
-    // f_setopts_pre_nodeup). Best-effort: connection still works if ignored.
-    stream.set_nodelay(true).ok();
+    // See `connect` for why a `set_nodelay` failure is fatal rather than
+    // best-effort. It is fatal to *this connection* only: the error leaves
+    // `accept_with_timeout` the same way `AuthFailed` or
+    // `PeerOutsideLocalSubnet` do, and the caller's accept loop carries on --
+    // which is OTP's scope too, where `?shutdown2` ends the spawned
+    // `do_accept` process and `accept_loop` keeps accepting
+    // (`inet_tcp_dist.erl:297-302,339`).
+    stream
+        .set_nodelay(true)
+        .map_err(|source| DistBlockingError::SocketOption {
+            option: "nodelay",
+            source,
+        })?;
     stream
         .set_read_timeout(Some(options.handshake_timeout))
         .ok();
@@ -696,7 +722,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
         now,
         local.node_name.clone(),
         local.creation(),
-    );
+    )?;
 
     // Feed any bytes the peer pipelined after the final challenge_reply frame.
     // BadFrame events from remainder bytes are routed through the same close path
@@ -1016,7 +1042,7 @@ fn run_up_pending_state_machine_inner(
         now,
         local.node_name.clone(),
         local.creation(),
-    );
+    )?;
 
     if !remainder.is_empty()
         && let Some(conn) = dist_conn.state.connection.as_mut()
@@ -1219,7 +1245,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
         .map_err(|source| DistBlockingError::Write { source })?;
 
     let now = options.tick.clock_now();
-    Ok(build_dist_connection(
+    build_dist_connection(
         stream,
         connection,
         peer_info,
@@ -1228,10 +1254,18 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
         now,
         local.node_name.clone(),
         local.creation(),
-    ))
+    )
 }
 
-/// Build a `DistConnection` from its constituent parts.
+/// Assemble the post-handshake [`DistConnection`] and hand the socket to the
+/// steady-state driver.
+///
+/// This is the single point where a plaintext connection crosses from the
+/// handshake's blocking, `SO_RCVTIMEO`-bounded socket into the driver's
+/// non-blocking one, so the mode flip lives here: once, on the way in, rather
+/// than simulated per send and per poll cycle. A failure is fatal to the
+/// connection -- every driver function is written against non-blocking
+/// semantics -- so it surfaces as `SocketOption` instead of being discarded.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_dist_connection(
     socket: TcpStream,
@@ -1242,7 +1276,13 @@ pub(crate) fn build_dist_connection(
     now: Instant,
     local_node_name: NodeName,
     local_creation: u32,
-) -> DistConnection {
+) -> Result<DistConnection, DistBlockingError> {
+    socket
+        .set_nonblocking(true)
+        .map_err(|source| DistBlockingError::SocketOption {
+            option: "nonblocking",
+            source,
+        })?;
     let state = BlockingDistState::new(
         connection,
         peer_info,
@@ -1253,12 +1293,12 @@ pub(crate) fn build_dist_connection(
         local_creation,
     );
     let wakeup = WakeupPipe::new();
-    DistConnection {
+    Ok(DistConnection {
         socket: Some(socket),
         state,
         wakeup_rx: wakeup.rx,
         wakeup_tx: wakeup.tx,
-    }
+    })
 }
 
 pub(crate) fn handle_dynamic_peer_name(

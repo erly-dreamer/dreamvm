@@ -1966,19 +1966,21 @@ fn error_display_invalid_sni() {
 
 #[test]
 fn error_display_socket_option() {
-    let err = TlsDistBlockingError::SocketOption {
-        value: true,
-        source: std::io::Error::other("not supported"),
-    };
-    let s = err.to_string();
-    assert!(
-        s.contains("set_nodelay"),
-        "Display must mention set_nodelay; got: {s:?}"
-    );
-    assert!(
-        s.contains("true"),
-        "Display must include the boolean value; got: {s:?}"
-    );
+    for option in ["nodelay", "nonblocking"] {
+        let err = TlsDistBlockingError::SocketOption {
+            option,
+            source: std::io::Error::other("not supported"),
+        };
+        let s = err.to_string();
+        assert!(
+            s.contains(&format!("set_{option}")),
+            "Display must name the option; got: {s:?}"
+        );
+        assert!(
+            s.contains("not supported"),
+            "Display must include the underlying cause; got: {s:?}"
+        );
+    }
 }
 
 /// Verify that `TlsHandshakeIo` Display uses "protocol error" phrasing when

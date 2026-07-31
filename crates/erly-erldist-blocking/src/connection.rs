@@ -229,11 +229,21 @@ impl DistConnection {
     ///
     /// Disables `Drop`-based shutdown: the caller becomes responsible for
     /// ticking, flushing, and eventually closing the socket.
+    ///
+    /// The socket is handed back in **blocking** mode. The driver keeps it
+    /// non-blocking for the connection's whole life; restoring the mode on the
+    /// way out means a caller that reads the surrendered stream directly sees
+    /// the same `SO_RCVTIMEO` / `SO_SNDTIMEO`-bounded blocking socket the
+    /// handshake left behind, rather than an unannounced `WouldBlock` on the
+    /// first read. The restore is best-effort: it is the last thing this type
+    /// does with the socket, and a failure has no error channel that would not
+    /// also have to take the surrendered stream back.
     pub fn into_inner(mut self) -> (TcpStream, Connection) {
         let socket = self
             .socket
             .take()
             .expect("into_inner called on already-closed DistConnection");
+        let _ = socket.set_nonblocking(false);
         let connection = self
             .state
             .connection

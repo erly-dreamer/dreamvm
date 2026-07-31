@@ -44,7 +44,8 @@ const POLL_SLICE_MIN: Duration = Duration::from_millis(1);
 /// own; the caller decides how to classify it.
 ///
 /// The listener is switched to non-blocking for the duration and switched
-/// back before returning. The non-blocking accept is not an optimisation: a
+/// back before returning -- once per call, on either side of the wait loop,
+/// not once per iteration of it. The non-blocking accept is not an optimisation: a
 /// `poll`-readable listening socket does *not* guarantee that `accept` will
 /// find a connection, because the peer can reset a queued connection between
 /// the wake and the accept, and a blocking `accept` would then park past the
@@ -79,34 +80,66 @@ fn accept_before_deadline_inner(
             Err(e) => return Err(e),
         }
 
-        let now = Instant::now();
-        if now >= deadline {
+        if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        wait_readable(listener.as_fd(), deadline.saturating_duration_since(now))?;
+        wait_readable_until(listener.as_fd(), deadline)?;
     }
 }
 
-/// Park in `poll(2)` until `fd` is readable or `remaining` elapses.
+/// Park in `poll(2)` until `fd` is readable or `deadline` passes.
 ///
-/// `poll(2)` rather than the `select(2)` the data-socket path uses: `select`
-/// cannot represent a descriptor at or above `FD_SETSIZE` (`nix`'s `FdSet`
-/// panics on one), and a listener in a process holding many descriptors can
-/// land there. `poll` has no such ceiling.
+/// Returns `Ok(true)` when `fd` became readable and `Ok(false)` when the
+/// deadline passed first. `EINTR` and an expired slice both re-arm against the
+/// remaining time rather than returning; every other `poll` failure is
+/// returned, so a persistently failing wait surfaces instead of spinning.
 ///
-/// `EINTR` returns `Ok(())`: the caller re-checks the deadline and re-arms
-/// with the remaining slice. Every other `poll` failure is returned, so a
-/// persistently failing wait surfaces instead of spinning until the deadline.
-fn wait_readable(fd: BorrowedFd<'_>, remaining: Duration) -> io::Result<()> {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+/// `poll(2)` rather than the `select(2)` the steady-state data path uses:
+/// `select` cannot represent a descriptor at or above `FD_SETSIZE` (`nix`'s
+/// `FdSet` panics on one), and a process holding many descriptors can land
+/// there. `poll` has no such ceiling.
+///
+/// `pub` because it is how a non-blocking socket waits: sibling adapters
+/// (`erly-erldist-tls-blocking`) need the same bounded wait to drain a peer's
+/// `close_notify` without a `SO_RCVTIMEO` round trip.
+pub fn wait_readable_until(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<bool> {
+    wait_until(fd, nix::poll::PollFlags::POLLIN, deadline)
+}
 
-    let slice = remaining.clamp(POLL_SLICE_MIN, POLL_SLICE_MAX);
-    let timeout = PollTimeout::try_from(slice).unwrap_or(PollTimeout::MAX);
-    let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
-    match poll(&mut fds, timeout) {
-        Ok(_) => Ok(()),
-        Err(nix::errno::Errno::EINTR) => Ok(()),
-        Err(e) => Err(io::Error::from(e)),
+/// Park in `poll(2)` until `fd` is writable or `deadline` passes.
+///
+/// The write-side counterpart of [`wait_readable_until`], with the same
+/// return contract. Used by the driver's close path to bound a final flush of
+/// queued bytes on a non-blocking socket.
+pub fn wait_writable_until(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<bool> {
+    wait_until(fd, nix::poll::PollFlags::POLLOUT, deadline)
+}
+
+fn wait_until(
+    fd: BorrowedFd<'_>,
+    flags: nix::poll::PollFlags,
+    deadline: Instant,
+) -> io::Result<bool> {
+    use nix::poll::{PollFd, PollTimeout, poll};
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .clamp(POLL_SLICE_MIN, POLL_SLICE_MAX);
+        let timeout = PollTimeout::try_from(slice).unwrap_or(PollTimeout::MAX);
+        let mut fds = [PollFd::new(fd, flags)];
+        match poll(&mut fds, timeout) {
+            // Slice expired with nothing ready: re-check the deadline and, if
+            // time remains (the slice is capped at ~24 days), re-arm.
+            Ok(0) => continue,
+            Ok(_) => return Ok(true),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(io::Error::from(e)),
+        }
     }
 }
 
@@ -133,12 +166,21 @@ pub(crate) fn handshake_write_err(e: io::Error) -> DistBlockingError {
 ///
 /// # Contract
 ///
-/// Call this **only** on errors from a `TcpStream` with a configured
-/// `set_read_timeout` / `set_write_timeout` (the deadline-bounded
-/// blocking shape this adapter uses everywhere). On a stream in
-/// non-blocking mode without a configured deadline, `WouldBlock`
-/// means "retry, no I/O available yet," not "timeout"; the caller must
-/// not collapse the two.
+/// Call this **only** on errors from a `TcpStream` in blocking mode with a
+/// configured `set_read_timeout` / `set_write_timeout`. That shape is the
+/// *handshake* phase -- `connect`, `run_handshake`, the acceptor loops, and
+/// the sibling TLS crate's handshake -- where a per-syscall `SO_RCVTIMEO` /
+/// `SO_SNDTIMEO` is installed and `WouldBlock` can only mean that deadline
+/// expiring.
+///
+/// It is **not** valid on the steady-state driver path. There the socket is
+/// in non-blocking mode for the connection's whole life (see
+/// [`BlockingTransport`](crate::BlockingTransport)), so `WouldBlock` means
+/// "retry, no I/O available yet" and `TimedOut` means a genuine `ETIMEDOUT`
+/// -- a TCP connection the kernel has given up on. Collapsing those two turns
+/// a dead connection into a silent no-op that only surfaces when the net-tick
+/// deadline fires. `driver.rs` therefore matches `WouldBlock` explicitly and
+/// lets `TimedOut` fall through to the fatal arm.
 ///
 /// `pub` so sibling adapter crates (`erly-erldist-tls-blocking`, ...)
 /// can reuse the same classification rather than copying it per-crate.

@@ -1730,6 +1730,51 @@ fn into_inner_returns_usable_components() {
     // both components.
 }
 
+/// The socket `into_inner` surrenders is in blocking mode.
+///
+/// The driver holds the socket non-blocking for the whole post-handshake life
+/// of the connection. `into_inner` hands it to a caller who has every reason
+/// to expect the platform default, so the mode is restored on the way out --
+/// otherwise the caller's first read returns `WouldBlock` instantly instead of
+/// waiting for the peer.
+///
+/// A read with a 200 ms `SO_RCVTIMEO` distinguishes the two: a blocking socket
+/// parks for the timeout and reports `TimedOut`; a non-blocking one returns
+/// `WouldBlock` immediately.
+#[test]
+fn into_inner_hands_back_a_blocking_socket() {
+    let (addr, _handle) = spawn_success_harness();
+    let opts = fast_tick_opts(addr);
+    let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    let (stream, _connection) = conn.into_inner();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("set_read_timeout");
+
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 1];
+    let err = (&stream)
+        .read(&mut buf)
+        .expect_err("the idle harness sends nothing");
+    // Linux surfaces an expired SO_RCVTIMEO as EAGAIN, i.e. `WouldBlock` --
+    // the same kind a non-blocking socket returns. The elapsed time below is
+    // what actually separates the two, which is exactly why the driver cannot
+    // classify by error kind alone on a socket whose mode it does not pin.
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "expected a deadline error from the idle peer; got {err:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "the read returned after {:?}: the socket is still non-blocking",
+        started.elapsed()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Closed error after into_inner
 // ---------------------------------------------------------------------------

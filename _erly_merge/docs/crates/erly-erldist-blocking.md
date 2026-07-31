@@ -140,11 +140,21 @@ into a transport-agnostic driver that both this crate and
 `erly-erldist-tls-blocking` share. The public surface:
 
 - `pub trait BlockingTransport: Read + Write` -- the abstraction
-  the driver loops over. Methods: `set_read_timeout`,
-  `set_write_timeout`, `write_timeout`, `shutdown_write`. Impled
+  the driver loops over. Methods: `set_nonblocking`,
+  `shutdown_write`, `socket_fd`. Impled
   for `std::net::TcpStream` in this crate; `erly-erldist-tls-
   blocking` impls it for its `TlsStream` enum. Monomorphised at
   compile time -- no vtable on the hot path.
+
+  "Blocking" names the caller-facing API, not the socket mode.
+  The socket is in **non-blocking mode for the connection's whole
+  post-handshake life**: the driver parks in `select(2)` for
+  readiness and then issues reads and writes that never sleep in
+  the kernel. The construction sites
+  (`handshake::build_dist_connection` here,
+  `TlsDistConnection::build` in the TLS sibling) flip the mode
+  once, after the handshake, and surface a failure as
+  `SocketOption { option: "nonblocking", .. }`.
 - `pub struct BlockingDistState` -- the shared bookkeeping
   (read / write buffers, lifecycle queue, tick state, stats,
   atom-cache snapshot, peer info). Wrapper types
@@ -164,7 +174,19 @@ into a transport-agnostic driver that both this crate and
   `T: BlockingTransport`.
 - `pub fn is_timeout_error(e: &io::Error) -> bool` -- the
   canonical `TimedOut | WouldBlock` classifier, exposed so sibling
-  adapter crates do not duplicate the predicate.
+  adapter crates do not duplicate the predicate. Valid only on the
+  **handshake** path, where the socket is blocking under an
+  explicit `SO_RCVTIMEO` / `SO_SNDTIMEO`. The steady-state driver
+  does not use it: on a non-blocking socket `WouldBlock` means
+  "retry" and `TimedOut` means a real `ETIMEDOUT` on a connection
+  the kernel has given up on, and folding those together hides a
+  dead peer until the net-tick deadline fires.
+- `pub fn wait_readable_until(fd: BorrowedFd<'_>, deadline: Instant)
+  -> io::Result<bool>` and `pub fn wait_writable_until(..)` --
+  bounded `poll(2)` waits returning `Ok(true)` on readiness and
+  `Ok(false)` on the deadline. How a non-blocking socket waits;
+  `pub` so the TLS sibling bounds its `close_notify` drain with the
+  same wait rather than a temporary `SO_RCVTIMEO`.
 - `pub fn accept_before_deadline(listener: &TcpListener, deadline:
   Instant) -> io::Result<(TcpStream, SocketAddr)>` -- accept one
   connection, parking the thread in `poll(2)` until the accept
@@ -586,8 +608,9 @@ matching `dist_util.erl`'s formula.
 ### `DistConnection::close`
 
 Cleanly closes the connection. Flushes any queued writes
-(up to 1 s), then calls `shutdown(Both)`. Returns `Err` if
-the flush or shutdown errors. The `Drop` impl calls `close`
+(up to 1 s, as a write / `poll(2)`-for-writable loop against a
+deadline -- the socket is non-blocking), then calls
+`shutdown(Both)`. Returns `Err` if the flush or shutdown errors. The `Drop` impl calls `close`
 and ignores the result (best-effort).
 
 ### `DistConnection::into_inner`
@@ -595,6 +618,10 @@ and ignores the result (best-effort).
 Surrenders the live `TcpStream` and `Connection` to the
 caller. After this call the `DistConnection` is gone; the
 caller is responsible for further reads / writes / ticks.
+The socket is handed back in **blocking** mode: the driver
+holds it non-blocking, and the restore keeps a caller who reads
+the surrendered stream directly from meeting an unannounced
+`WouldBlock` on its first read.
 Documented as a footgun in the rustdoc; useful for callers
 that want to weave the connection into an event loop.
 
@@ -812,6 +839,7 @@ pub enum DistBlockingError {
     Connect { addr: SocketAddr, source: io::Error },
     Bind { addr: SocketAddr, source: io::Error },
     Accept { source: io::Error },
+    SocketOption { option: &'static str, source: io::Error },
     Write { source: io::Error },
     Read { source: io::Error },
     Timeout { stage: TimeoutStage },
@@ -845,6 +873,22 @@ pub enum DistBlockingError {
     PeerOutsideLocalSubnet { peer: IpAddr },
 }
 ```
+
+`SocketOption` carries `"nodelay"` or `"nonblocking"` -- the two
+socket options a distribution connection cannot do without.
+`nodelay` is in OTP's forced option set
+(`inet_tcp_dist.erl:143`, re-applied per connection by
+`f_setopts_pre_nodeup` at `inet_tcp_dist.erl:110-116`) and a
+failure shuts the connection down there with
+`{f_setopts_pre_nodeup_failed, Error}` (`dist_util.erl:542`);
+`nonblocking` is the mode the whole steady-state driver is
+written against. Both used to be discarded with `.ok()`. The
+error is per-connection, not per-listener: it leaves
+`accept_with_timeout` the way `AuthFailed` and
+`PeerOutsideLocalSubnet` already do and the caller keeps
+accepting, which is OTP's scope too -- `?shutdown2` ends only
+the spawned `do_accept` process while `accept_loop` carries on
+(`inet_tcp_dist.erl:297-302,339`).
 
 `CookieNotLatin1` separates the bad-cookie path
 (`gen_digest/2` returns `{error, bad_cookie}` when a codepoint

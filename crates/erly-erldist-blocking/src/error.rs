@@ -60,6 +60,32 @@ pub enum DistBlockingError {
         /// The underlying I/O error.
         source: io::Error,
     },
+    /// Applying a mandatory socket option to a distribution socket failed.
+    ///
+    /// Both options this covers are load-bearing, so neither is discarded:
+    ///
+    /// - `nodelay` is in OTP's forced option set for distribution sockets
+    ///   (`inet_tcp_dist.erl:143` for the listener, re-applied per connection
+    ///   by `f_setopts_pre_nodeup` at `inet_tcp_dist.erl:110-116`). OTP shuts
+    ///   the connection down with `{f_setopts_pre_nodeup_failed, Error}` when
+    ///   it fails (`dist_util.erl:542`); Nagle's algorithm would otherwise add
+    ///   up to 200 ms of latency to every tick and short control frame.
+    /// - `nonblocking` is the mode the whole steady-state driver is written
+    ///   against (see [`BlockingTransport`](crate::BlockingTransport)). A
+    ///   connection whose socket stayed blocking would park the caller's
+    ///   thread inside `poll` instead of returning at the requested timeout.
+    ///
+    /// This is a per-connection failure: an acceptor that sees it should drop
+    /// the connection and keep accepting, which is what OTP's `accept_loop`
+    /// does -- `?shutdown2` ends only the spawned `do_accept` process
+    /// (`inet_tcp_dist.erl:297-302,339`).
+    SocketOption {
+        /// The option that could not be applied: `"nodelay"` or
+        /// `"nonblocking"`.
+        option: &'static str,
+        /// The underlying I/O error.
+        source: io::Error,
+    },
     /// Writing to the socket failed.
     Write {
         /// The underlying I/O error.
@@ -299,6 +325,12 @@ impl fmt::Display for DistBlockingError {
             Self::Accept { source } => {
                 write!(f, "TCP accept failed: {source}")
             }
+            Self::SocketOption { option, source } => {
+                write!(
+                    f,
+                    "set_{option} failed on the distribution socket: {source}"
+                )
+            }
             Self::Write { source } => write!(f, "socket write failed: {source}"),
             Self::Read { source } => write!(f, "socket read failed: {source}"),
             Self::Timeout { stage } => write!(f, "distribution {stage} timed out"),
@@ -466,6 +498,7 @@ impl std::error::Error for DistBlockingError {
             Self::Connect { source, .. } => Some(source),
             Self::Bind { source, .. } => Some(source),
             Self::Accept { source } => Some(source),
+            Self::SocketOption { source, .. } => Some(source),
             Self::Write { source } => Some(source),
             Self::Read { source } => Some(source),
             Self::EncodeOnSend { source } => Some(source),

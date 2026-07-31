@@ -83,7 +83,7 @@ pub fn connect(
     })?;
     tcp.set_nodelay(true)
         .map_err(|source| TlsDistBlockingError::SocketOption {
-            value: true,
+            option: "nodelay",
             source,
         })?;
 
@@ -112,7 +112,7 @@ pub fn connect_at(
     })?;
     tcp.set_nodelay(true)
         .map_err(|source| TlsDistBlockingError::SocketOption {
-            value: true,
+            option: "nodelay",
             source,
         })?;
 
@@ -401,7 +401,7 @@ fn run_initiator_dist_handshake(
         return Err(TlsDistBlockingError::DecodeAfterHandshake { source });
     }
 
-    Ok(TlsDistConnection::build(stream, state))
+    TlsDistConnection::build(stream, state)
 }
 
 // ---------------------------------------------------------------------------
@@ -545,7 +545,7 @@ impl TlsListener {
     ) -> Result<TlsDistConnection, TlsDistBlockingError> {
         tcp.set_nodelay(true)
             .map_err(|source| TlsDistBlockingError::SocketOption {
-                value: true,
+                option: "nodelay",
                 source,
             })?;
         tcp.set_read_timeout(Some(self.options.accept_timeout))
@@ -776,7 +776,7 @@ fn run_acceptor_dist_handshake(
         return Err(TlsDistBlockingError::DecodeAfterHandshake { source });
     }
 
-    Ok(TlsDistConnection::build(stream, state))
+    TlsDistConnection::build(stream, state)
 }
 
 // ---------------------------------------------------------------------------

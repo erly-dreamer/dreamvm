@@ -22,11 +22,16 @@ use erly_symbols::NodeName;
 
 use crate::error::DistBlockingError;
 use crate::events::{DistConnectionEvent, DistConnectionStats, TimeoutStage};
-use crate::internal::{deadline_after, is_timeout_error};
+use crate::internal::{deadline_after, wait_writable_until};
 use crate::tick::TickConfig;
 use crate::transport::BlockingTransport;
 
 pub(crate) const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
+
+/// How long [`close`] will keep trying to push queued bytes to the peer before
+/// abandoning them. Close is best-effort and must not park a caller's thread
+/// indefinitely behind a peer that has stopped reading.
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Process-unique incarnation counter for blocking dist connections.
 ///
@@ -507,8 +512,14 @@ fn maybe_hexdump_send(bytes: &[u8]) {
 
 /// Write as much of `buf` as the transport accepts without blocking.
 ///
-/// Successfully written bytes are consumed from `buf`. Returns `Ok(())` when
-/// `buf` is empty, or the I/O error if the write fails.
+/// Successfully written bytes are consumed from `buf`.
+///
+/// `Ok(())` means "made all the progress the socket allowed", **not** "the
+/// buffer is empty": on a non-blocking socket a short write followed by
+/// `WouldBlock` is the normal outcome under backpressure. Callers test
+/// `buf.is_empty()` to learn whether the queue drained. `Err` is reserved for
+/// errors that are the socket's own -- a peer reset, a broken pipe, an
+/// `ETIMEDOUT` the kernel raised after exhausting retransmits.
 fn try_flush_write_buf<T: BlockingTransport>(
     buf: &mut BytesMut,
     transport: &mut T,
@@ -519,6 +530,11 @@ fn try_flush_write_buf<T: BlockingTransport>(
             Ok(n) => {
                 buf.advance(n);
             }
+            // The socket is non-blocking for the connection's whole life, so a
+            // short write is the ordinary steady-state outcome, not a failure:
+            // stop, and leave the residual queued for the next attempt.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
@@ -580,20 +596,18 @@ pub fn poll<T: BlockingTransport>(
         }
 
         // Step 3: flush write buffer opportunistically.
+        //
+        // The socket is non-blocking, so this is a plain write: bytes the
+        // socket refuses stay queued and `write_buf` is simply still
+        // non-empty afterwards. No timeout arm -- an `Err` here is the
+        // socket's own failure.
         if !state.write_buf.is_empty() {
-            let saved = transport
-                .write_timeout()
-                .map_err(|source| DriverError::Write { source })?;
-            let _ = transport.set_write_timeout(Some(Duration::from_nanos(1)));
-            let flushed = try_flush_write_buf(&mut state.write_buf, transport);
-            let _ = transport.set_write_timeout(saved);
-            match flushed {
+            match try_flush_write_buf(&mut state.write_buf, transport) {
                 Ok(()) => {
                     if state.write_buf.is_empty() {
                         state.last_write_at = state.tick.clock_now();
                     }
                 }
-                Err(e) if is_timeout_error(&e) => {}
                 Err(e) => {
                     // A flush failure on `write_buf` (which can hold queued
                     // user data, not just ticks) means the connection is
@@ -640,23 +654,27 @@ pub fn poll<T: BlockingTransport>(
                 .as_mut()
                 .ok_or(DriverError::Closed)?
                 .send_tick();
-            match transport.write_all(&tick_bytes) {
+            // The tick goes through `write_buf`, never straight to the socket.
+            // The hidden-peer clause above lets `should_tick` fire while
+            // `write_buf` still holds the unflushed tail of a frame; a direct
+            // write would splice the tick's four bytes into the middle of that
+            // frame's byte stream and desynchronise the peer's decoder. Going
+            // through the queue also means a short write is accounted for
+            // byte-exactly rather than re-queuing the whole tick.
+            state.write_buf.extend_from_slice(&tick_bytes);
+            match try_flush_write_buf(&mut state.write_buf, transport) {
                 Ok(()) => {
-                    let tick_now = state.tick.clock_now();
-                    state.last_write_at = tick_now;
-                    state.bytes_received_at_last_tick = state.bytes_received;
-                    state.ticks_sent += 1;
-                    state.push_lifecycle(DistConnectionEvent::TickSent);
-                }
-                Err(e) if is_timeout_error(&e) => {
-                    // Could not send the tick directly; queue it in write_buf
-                    // for the next flush.  Advance last_write_at anyway so the
-                    // tick condition does not re-fire on the very next loop
-                    // iteration (we already decided this tick interval needs a
-                    // tick; queuing it counts).
-                    state.write_buf.extend_from_slice(&tick_bytes);
+                    // Advance the tick bookkeeping whether or not the bytes
+                    // made it out: we already decided this interval needs a
+                    // tick, and queuing it counts, so the condition must not
+                    // re-fire on the very next loop iteration. `ticks_sent` /
+                    // `TickSent` are reserved for a tick actually on the wire.
                     state.last_write_at = state.tick.clock_now();
                     state.bytes_received_at_last_tick = state.bytes_received;
+                    if state.write_buf.is_empty() {
+                        state.ticks_sent += 1;
+                        state.push_lifecycle(DistConnectionEvent::TickSent);
+                    }
                 }
                 Err(e) => {
                     // A dedicated keepalive-tick send failed. Thread the typed
@@ -751,13 +769,9 @@ pub fn poll<T: BlockingTransport>(
             continue;
         }
 
-        // Socket is ready: read non-blocking. The socket is readable so the
-        // read should not block; the transport does not hold a read timeout
-        // from a previous path, so we issue the read directly.
-        // Set a minimal read timeout as a last-resort guard against a spurious
-        // select wake where the read would block anyway (e.g. on macOS with
-        // SO_RCVLOWAT). The 1 ms timeout is shorter than any test budget.
-        let _ = transport.set_read_timeout(Some(Duration::from_millis(1)));
+        // Socket is ready: read. The socket is non-blocking, so this cannot
+        // park even if `select` woke us spuriously -- no `SO_RCVTIMEO` guard
+        // is needed, and none is installed.
         let n = match transport.read(&mut state.read_buf) {
             Ok(0) => {
                 // Peer closed the TCP connection cleanly (sent TCP FIN).
@@ -779,11 +793,24 @@ pub fn poll<T: BlockingTransport>(
                 );
             }
             Ok(n) => n,
-            Err(e) if is_timeout_error(&e) => {
-                // Spurious select wake (possible on some POSIX platforms):
-                // select said the socket was ready but the read timed out.
-                // Re-enter the loop; the outer deadline check will fire if
-                // this keeps repeating.
+            // Spurious `select` wake: it reported the socket readable but the
+            // socket has nothing to hand us (a queued segment failed its
+            // checksum; for TLS, a record arrived incomplete and rustls
+            // consumed it without producing plaintext). Re-enter the loop; the
+            // outer deadline check fires if this keeps repeating.
+            //
+            // `WouldBlock` explicitly, NOT `is_timeout_error`: on a
+            // non-blocking socket the two errors that helper folds together
+            // mean opposite things. `TimedOut` here is a real `ETIMEDOUT` --
+            // the kernel gave up retransmitting and the connection is dead --
+            // so it belongs in the arm below, where it closes the connection
+            // instead of being retried until the net-tick deadline notices.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
                 if Instant::now() >= deadline {
                     return Ok(Vec::new());
                 }
@@ -917,22 +944,13 @@ pub fn send<T: BlockingTransport>(
     state.messages_sent += 1;
     state.bytes_sent += bytes.len() as u64;
 
-    // Best-effort non-blocking flush.
-    let saved = transport
-        .write_timeout()
-        .map_err(|source| DriverError::Write { source })?;
-    let _ = transport.set_write_timeout(Some(Duration::from_nanos(1)));
-    let flushed = try_flush_write_buf(&mut state.write_buf, transport);
-    let _ = transport.set_write_timeout(saved);
-
-    match flushed {
+    // Best-effort flush. The socket is non-blocking; whatever it refuses
+    // stays queued for the next `poll`.
+    match try_flush_write_buf(&mut state.write_buf, transport) {
         Ok(()) => {
             if state.write_buf.is_empty() {
                 state.last_write_at = state.tick.clock_now();
             }
-        }
-        Err(e) if is_timeout_error(&e) => {
-            // Could not flush yet; bytes stay queued.
         }
         Err(e) => return Err(DriverError::Write { source: e }),
     }
@@ -1006,70 +1024,47 @@ pub fn send_blocking<T: BlockingTransport>(
     state.check_backpressure();
 
     // Flush loop.
+    //
+    // The socket is non-blocking, so "the write did not complete" is a
+    // non-empty `write_buf` rather than an error. That collapses what used to
+    // be five match arms -- two of which existed only to tell a simulated
+    // 1 ns `SO_SNDTIMEO` expiry apart from a real failure -- into one linear
+    // path, and removes the `Ok(()) | Err(_) if cond` hazard the old shape
+    // needed a comment to guard against.
     loop {
         if state.connection.is_none() {
             return Err(DriverError::Closed);
         }
 
-        let saved = transport
-            .write_timeout()
+        try_flush_write_buf(&mut state.write_buf, transport)
             .map_err(|source| DriverError::Write { source })?;
-        let _ = transport.set_write_timeout(Some(Duration::from_nanos(1)));
-        let res = try_flush_write_buf(&mut state.write_buf, transport);
-        let _ = transport.set_write_timeout(saved);
 
-        match res {
-            Ok(()) if state.write_buf.is_empty() => {
-                state.last_write_at = state.tick.clock_now();
-                return Ok(());
-            }
-            Ok(()) if Instant::now() >= deadline => {
-                return Err(DriverError::Timeout {
-                    stage: TimeoutStage::Write,
-                });
-            }
-            Ok(()) => {
-                // Partial flush; keep looping with a short poll.
-                // Propagate connection-down signals immediately rather than
-                // spinning to the write deadline: OTP's con_loop exits on
-                // `not_responding` without waiting (dist_util.erl ~655-659).
-                // CAUTION: use SEPARATE match arms -- `Ok(()) | Err(_) if cond`
-                // applies the guard to the whole |-pattern and would swallow
-                // real I/O errors.
-                let poll_dur = state
-                    .tick
-                    .poll_interval
-                    .min(deadline.saturating_duration_since(Instant::now()));
-                match poll(state, transport, wakeup_rx, poll_dur) {
-                    Ok(events) => {
-                        if requeue_poll_events(state, events) {
-                            return Err(DriverError::Closed);
-                        }
-                    }
-                    Err(e) => return Err(e),
+        if state.write_buf.is_empty() {
+            state.last_write_at = state.tick.clock_now();
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            return Err(DriverError::Timeout {
+                stage: TimeoutStage::Write,
+            });
+        }
+
+        // Partial flush; poll for a short slice to let the socket drain and to
+        // propagate connection-down signals immediately rather than spinning
+        // to the write deadline. OTP's con_loop exits on `not_responding`
+        // without waiting (dist_util.erl ~655-659).
+        let poll_dur = state
+            .tick
+            .poll_interval
+            .min(deadline.saturating_duration_since(Instant::now()));
+        match poll(state, transport, wakeup_rx, poll_dur) {
+            Ok(events) => {
+                if requeue_poll_events(state, events) {
+                    return Err(DriverError::Closed);
                 }
             }
-            Err(e) if is_timeout_error(&e) => {
-                if Instant::now() >= deadline {
-                    return Err(DriverError::Timeout {
-                        stage: TimeoutStage::Write,
-                    });
-                }
-                // Same: propagate connection-down signals from the poll call.
-                let poll_dur = state
-                    .tick
-                    .poll_interval
-                    .min(deadline.saturating_duration_since(Instant::now()));
-                match poll(state, transport, wakeup_rx, poll_dur) {
-                    Ok(events) => {
-                        if requeue_poll_events(state, events) {
-                            return Err(DriverError::Closed);
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(e) => return Err(DriverError::Write { source: e }),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -1430,9 +1425,29 @@ pub fn close<T: BlockingTransport>(
     }
 
     if !state.write_buf.is_empty() {
-        // Best-effort flush; ignore timeout errors.
-        let _ = transport.set_write_timeout(Some(Duration::from_secs(1)));
-        let _ = transport.write_all(&state.write_buf);
+        // Best-effort bounded flush. The socket is non-blocking, so the drain
+        // is a write / `poll(2)`-for-writable loop against a deadline rather
+        // than a blocking `write_all` under a temporary 1 s `SO_SNDTIMEO`.
+        // Same budget, and unlike `write_all` a short write leaves the
+        // unwritten tail addressed rather than silently dropped.
+        let deadline = deadline_after(CLOSE_FLUSH_TIMEOUT);
+        loop {
+            if try_flush_write_buf(&mut state.write_buf, transport).is_err() {
+                break;
+            }
+            if state.write_buf.is_empty() {
+                break;
+            }
+            let writable = {
+                let fd = transport.socket_fd();
+                wait_writable_until(fd, deadline)
+            };
+            // Deadline reached, or the wait itself failed: give up on the
+            // residual. Close is best-effort by contract.
+            if !matches!(writable, Ok(true)) {
+                break;
+            }
+        }
         state.write_buf.clear();
     }
 
@@ -1574,12 +1589,11 @@ mod tests {
         written: RefCell<Vec<u8>>,
         /// Whether `write_all` calls should fail.
         write_fail: bool,
-        /// Whether `write` calls (try_flush) should timeout.
-        write_timeout_all: bool,
-        /// When set, accept at most this many bytes before one timeout.
+        /// Whether `write` calls (try_flush) should report `WouldBlock`.
+        write_would_block_all: bool,
+        /// When set, accept at most this many bytes before one `WouldBlock`.
         max_write_len: Option<usize>,
         write_ready: bool,
-        saved_write_timeout: Cell<Option<Duration>>,
         /// Pre-signaled pipe so select(2) immediately sees the socket as ready.
         fake_fd: FakeSocketFd,
     }
@@ -1591,10 +1605,9 @@ mod tests {
                 read_queue: RefCell::new(VecDeque::new()),
                 written: RefCell::new(Vec::new()),
                 write_fail: false,
-                write_timeout_all: false,
+                write_would_block_all: false,
                 max_write_len: None,
                 write_ready: true,
-                saved_write_timeout: Cell::new(None),
                 fake_fd: FakeSocketFd::new(),
             }
         }
@@ -1608,10 +1621,9 @@ mod tests {
                 read_queue: RefCell::new(q),
                 written: RefCell::new(Vec::new()),
                 write_fail: false,
-                write_timeout_all: false,
+                write_would_block_all: false,
                 max_write_len: None,
                 write_ready: true,
-                saved_write_timeout: Cell::new(None),
                 fake_fd: FakeSocketFd::new(),
             }
         }
@@ -1623,11 +1635,11 @@ mod tests {
             }
         }
 
-        /// Every write times out, so queued bytes never drain. Models a peer
-        /// that has stopped reading.
+        /// Every write reports `WouldBlock`, so queued bytes never drain.
+        /// Models a peer that has stopped reading (a full send buffer).
         fn write_stalled() -> Self {
             Self {
-                write_timeout_all: true,
+                write_would_block_all: true,
                 ..Self::idle()
             }
         }
@@ -1644,9 +1656,12 @@ mod tests {
                 }
                 Some(Err(e)) => Err(e),
                 None => {
-                    // No more scripted reads: simulate a read timeout so
-                    // `poll` exits gracefully after deadline.
-                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                    // No more scripted reads. `WouldBlock`, not `TimedOut`:
+                    // the driver's socket is non-blocking, so "nothing to
+                    // read right now" is EAGAIN. `TimedOut` on that path is a
+                    // real ETIMEDOUT and closes the connection -- which is
+                    // what `read_etimedout_closes_the_connection` asserts.
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
                 }
             }
         }
@@ -1657,12 +1672,12 @@ mod tests {
             if self.write_fail {
                 return Err(io::Error::from(io::ErrorKind::BrokenPipe));
             }
-            if self.write_timeout_all {
-                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            if self.write_would_block_all {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
             }
             if !self.write_ready {
                 self.write_ready = true;
-                return Err(io::Error::from(io::ErrorKind::TimedOut));
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
             }
             let len = self
                 .max_write_len
@@ -1680,17 +1695,8 @@ mod tests {
     }
 
     impl BlockingTransport for ScriptedTransport {
-        fn set_read_timeout(&mut self, _t: Option<Duration>) -> io::Result<()> {
+        fn set_nonblocking(&mut self, _nonblocking: bool) -> io::Result<()> {
             Ok(())
-        }
-
-        fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
-            self.saved_write_timeout.set(t);
-            Ok(())
-        }
-
-        fn write_timeout(&self) -> io::Result<Option<Duration>> {
-            Ok(self.saved_write_timeout.get())
         }
 
         fn shutdown_write(&mut self) -> io::Result<()> {
@@ -1744,14 +1750,10 @@ mod tests {
             let flushed = (payload.len() - consumed).min(3);
             consumed += flushed;
             assert_eq!(&buf[..], &payload[consumed..]);
-            if buf.is_empty() {
-                assert!(result.is_ok());
-            } else {
-                assert_eq!(
-                    result.expect_err("partial flush pauses on timeout").kind(),
-                    io::ErrorKind::TimedOut
-                );
-            }
+            // A short write is `Ok` with a residual, not an error: on a
+            // non-blocking socket that is the ordinary backpressure outcome,
+            // and the caller learns of it from `buf.is_empty()`.
+            result.expect("a short write is not a failure");
         }
 
         assert_eq!(&*transport.written.borrow(), &payload);
@@ -2027,7 +2029,7 @@ mod tests {
         // write_buf stays non-empty. The tick write_all will also timeout,
         // causing the tick bytes to be queued into write_buf.
         let mut transport = ScriptedTransport::idle();
-        transport.write_timeout_all = true;
+        transport.write_would_block_all = true;
         let wakeup = test_wakeup_pipe();
 
         // Run a poll iteration (very short -- we just want the tick-send step).
@@ -2073,7 +2075,7 @@ mod tests {
         let flags = DFlags::default().set(DFlag::Published);
         let mut state = make_state(flags, clock, t0);
 
-        // Put bytes in write_buf and set write_timeout so flush stalls.
+        // Put bytes in write_buf and stall the socket so the flush cannot drain.
         state.write_buf.extend_from_slice(&[0x00, 0x01, 0x02]);
         let write_buf_before = state.write_buf.len(); // 3
 
@@ -2081,7 +2083,7 @@ mod tests {
         FakeClock::advance(&shared, Duration::from_millis(60));
 
         let mut transport = ScriptedTransport::idle();
-        transport.write_timeout_all = true;
+        transport.write_would_block_all = true;
         let wakeup = test_wakeup_pipe();
 
         use std::os::unix::io::AsFd;
@@ -2133,7 +2135,7 @@ mod tests {
         // Transport: write always times out so the flush in send_blocking
         // stalls and we enter the poll branch.
         let mut transport = ScriptedTransport::idle();
-        transport.write_timeout_all = true;
+        transport.write_would_block_all = true;
         let wakeup = test_wakeup_pipe();
 
         // Build a minimal message.
@@ -2173,7 +2175,6 @@ mod tests {
     /// scripted inbound read before timing out.
     struct DripTransport {
         read_queue: RefCell<VecDeque<Vec<u8>>>,
-        saved_write_timeout: Cell<Option<Duration>>,
         /// Toggles each `write` call: accept one byte, then report `Ok(0)` so
         /// `try_flush_write_buf` returns with the buffer still non-empty and
         /// `send_blocking`'s flush loop is forced into its poll branch.
@@ -2188,7 +2189,6 @@ mod tests {
             q.push_back(inbound);
             Self {
                 read_queue: RefCell::new(q),
-                saved_write_timeout: Cell::new(None),
                 write_stall: Cell::new(false),
                 fake_fd: FakeSocketFd::new(),
             }
@@ -2203,7 +2203,9 @@ mod tests {
                     buf[..n].copy_from_slice(&bytes[..n]);
                     Ok(n)
                 }
-                None => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                // See `ScriptedTransport::read`: nothing available on a
+                // non-blocking socket is `WouldBlock`, not `TimedOut`.
+                None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             }
         }
     }
@@ -2231,15 +2233,8 @@ mod tests {
     }
 
     impl BlockingTransport for DripTransport {
-        fn set_read_timeout(&mut self, _t: Option<Duration>) -> io::Result<()> {
+        fn set_nonblocking(&mut self, _nonblocking: bool) -> io::Result<()> {
             Ok(())
-        }
-        fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
-            self.saved_write_timeout.set(t);
-            Ok(())
-        }
-        fn write_timeout(&self) -> io::Result<Option<Duration>> {
-            Ok(self.saved_write_timeout.get())
         }
         fn shutdown_write(&mut self) -> io::Result<()> {
             Ok(())
@@ -2707,7 +2702,7 @@ mod tests {
                         Ok(n)
                     }
                     Some(Err(e)) => Err(e),
-                    None => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                    None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
                 }
             }
         }
@@ -2722,14 +2717,8 @@ mod tests {
         }
 
         impl crate::transport::BlockingTransport for EofTransport {
-            fn set_read_timeout(&mut self, _t: Option<Duration>) -> io::Result<()> {
+            fn set_nonblocking(&mut self, _nonblocking: bool) -> io::Result<()> {
                 Ok(())
-            }
-            fn set_write_timeout(&mut self, _t: Option<Duration>) -> io::Result<()> {
-                Ok(())
-            }
-            fn write_timeout(&self) -> io::Result<Option<Duration>> {
-                Ok(None)
             }
             fn shutdown_write(&mut self) -> io::Result<()> {
                 Ok(())
@@ -2785,6 +2774,199 @@ mod tests {
              PeerClosed at {}, Closed at {}",
             peer_closed_pos.unwrap(),
             closed_pos.unwrap()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Non-blocking socket: `WouldBlock` and `TimedOut` are not the same error
+    //
+    // The driver used to keep the socket blocking and fake non-blocking I/O
+    // with a 1 ms `SO_RCVTIMEO` before each read and a 1 ns `SO_SNDTIMEO`
+    // around each flush. Under that shape `is_timeout_error` -- which folds
+    // `WouldBlock` and `TimedOut` together -- was the right classifier, and
+    // every retry arm used it. The socket is now non-blocking for the whole
+    // post-handshake life of the connection, where the two errors mean
+    // opposite things:
+    //
+    //   WouldBlock  EAGAIN, nothing available yet    -> retry
+    //   TimedOut    ETIMEDOUT, the kernel gave up on
+    //               retransmitting; the peer is gone -> close
+    //
+    // These tests pin both halves.
+    // -----------------------------------------------------------------------
+
+    /// A read that fails with `TimedOut` is a real `ETIMEDOUT` and must close
+    /// the connection.
+    ///
+    /// Fail-when-reverted: restore the `Err(e) if is_timeout_error(&e)` retry
+    /// arm on the post-`select` read and this returns `Ok([])` instead -- the
+    /// dead connection then lingers until the net-tick deadline notices, with
+    /// the typed cause discarded.
+    #[test]
+    fn read_etimedout_closes_the_connection() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let mut state = make_state(DFlags::default(), clock, t0);
+
+        let mut q: VecDeque<io::Result<Vec<u8>>> = VecDeque::new();
+        q.push_back(Err(io::Error::from(io::ErrorKind::TimedOut)));
+        let mut transport = ScriptedTransport {
+            read_queue: RefCell::new(q),
+            ..ScriptedTransport::idle()
+        };
+
+        let wakeup = test_wakeup_pipe();
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(50),
+        )
+        .expect("the close is reported as an event batch, not an Err");
+
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "ETIMEDOUT must close the connection; got: {events:?}"
+        );
+    }
+
+    /// A read that fails with `WouldBlock` is a spurious `select` wake and
+    /// must be retried, not treated as a closed connection.
+    #[test]
+    fn read_wouldblock_is_retried_not_a_close() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let mut state = make_state(DFlags::default(), clock, t0);
+
+        let mut q: VecDeque<io::Result<Vec<u8>>> = VecDeque::new();
+        q.push_back(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+        let mut transport = ScriptedTransport {
+            read_queue: RefCell::new(q),
+            ..ScriptedTransport::idle()
+        };
+
+        let wakeup = test_wakeup_pipe();
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(20),
+        )
+        .expect("a would-block read is not a failure");
+
+        assert!(
+            events.is_empty(),
+            "WouldBlock must leave the connection open and yield no events; got: {events:?}"
+        );
+        assert!(
+            !state.closed_signaled,
+            "WouldBlock must not signal the connection closed"
+        );
+    }
+
+    /// A tick that only partially reaches the socket leaves the exact
+    /// unwritten suffix queued -- it does not re-queue the whole frame.
+    ///
+    /// The tick used to go straight to the socket via `write_all`, whose
+    /// contract on a short write is to return the error having already
+    /// consumed the accepted bytes. The old timeout arm then pushed the
+    /// *entire* four-byte tick into `write_buf`, so the peer received the
+    /// accepted prefix twice and its length-prefixed framing desynchronised.
+    /// Routing the tick through `write_buf` makes the accounting byte-exact.
+    ///
+    /// Fail-when-reverted: with the direct `write_all` + full re-queue, six
+    /// bytes reach the transport instead of four.
+    #[test]
+    fn a_partially_written_tick_queues_only_its_unwritten_suffix() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        // Visible peer with an empty write buffer: the first `need_to_tick`
+        // clause (`dist_util.erl:1231`) applies.
+        let flags = DFlags::default().set(DFlag::Published);
+        let mut state = make_state(flags, clock, t0);
+
+        // The socket accepts two bytes, then reports WouldBlock.
+        let mut transport = ScriptedTransport::partial_writes(2);
+
+        FakeClock::advance(&shared, Duration::from_millis(60));
+
+        let wakeup = test_wakeup_pipe();
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("poll");
+
+        // Drive the rest of the queued tick out. The clock does not advance,
+        // so no second tick is due; this only flushes the residual.
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("poll");
+
+        assert_eq!(
+            &*transport.written.borrow(),
+            &[0u8, 0, 0, 0],
+            "exactly one four-byte tick must reach the wire"
+        );
+        assert!(
+            state.write_buf.is_empty(),
+            "the tick residual must have drained"
+        );
+    }
+
+    /// A tick for a hidden peer fires even while writes are pending, and must
+    /// queue behind them rather than splice into the middle of a frame whose
+    /// tail has not been flushed yet.
+    ///
+    /// `should_tick`'s hidden-peer clause (`need_to_tick(hidden, 0, _, _)`,
+    /// `dist_util.erl:1235`) is the only way the tick and a non-empty
+    /// `write_buf` coexist. A direct socket write there interleaves the tick's
+    /// bytes with the queued frame's, and the peer's length-prefixed framing
+    /// desynchronises.
+    ///
+    /// Fail-when-reverted: with the direct `write_all`, the socket accepts the
+    /// tick's first two bytes ahead of the queued `0xCC`, so the wire carries
+    /// `AA BB 00 00 ...` -- not a prefix of the intended order.
+    #[test]
+    fn a_hidden_peer_tick_queues_behind_pending_writes() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        // Hidden peer: `Published` deliberately absent.
+        let mut state = make_state(DFlags::default(), clock, t0);
+
+        // A frame tail the socket has not accepted yet.
+        state.write_buf.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        FakeClock::advance(&shared, Duration::from_millis(60));
+
+        // The socket takes two bytes per attempt and reports WouldBlock in
+        // between, so the pending tail cannot drain in one go.
+        let mut transport = ScriptedTransport::partial_writes(2);
+
+        let wakeup = test_wakeup_pipe();
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("poll");
+
+        let intended = [0xAAu8, 0xBB, 0xCC, 0x00, 0x00, 0x00, 0x00];
+        let written = transport.written.borrow().clone();
+        assert!(
+            intended.starts_with(&written),
+            "the wire must carry a prefix of {intended:x?}; got {written:x?}"
+        );
+        assert_eq!(
+            written.len() + state.write_buf.len(),
+            intended.len(),
+            "no byte may be dropped or duplicated between the socket and the queue"
         );
     }
 }

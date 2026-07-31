@@ -146,9 +146,23 @@ impl DistListener {
         &self,
         mut stream: TcpStream,
     ) -> Result<DistConnection, DistBlockingError> {
-        // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
-        // f_setopts_pre_nodeup). Best-effort: connection still works if ignored.
-        stream.set_nodelay(true).ok();
+        // OTP sets TCP_NODELAY on all distribution sockets: `{nodelay, true}`
+        // is in the forced option set (`inet_tcp_dist.erl:143`) and is
+        // re-applied per connection by `f_setopts_pre_nodeup`
+        // (`inet_tcp_dist.erl:110-116`); a failure shuts the connection down
+        // with `{f_setopts_pre_nodeup_failed, Error2}` (`dist_util.erl:542`).
+        // Fatal to *this connection* only: the error leaves
+        // `accept_with_timeout` the way `AuthFailed` and
+        // `PeerOutsideLocalSubnet` already do, and the caller keeps accepting
+        // -- OTP's `?shutdown2` likewise ends only the spawned `do_accept`
+        // process while `accept_loop` carries on
+        // (`inet_tcp_dist.erl:297-302,339`).
+        stream
+            .set_nodelay(true)
+            .map_err(|source| DistBlockingError::SocketOption {
+                option: "nodelay",
+                source,
+            })?;
         stream
             .set_read_timeout(Some(self.options.handshake_timeout))
             .ok();
@@ -377,7 +391,7 @@ impl DistListener {
             now,
             self.local.node_name.clone(),
             self.local.creation(),
-        );
+        )?;
 
         // Feed any bytes the peer pipelined after the final challenge_reply frame.
         // BadFrame events from remainder bytes are routed through the same close path

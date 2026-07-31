@@ -56,6 +56,12 @@ impl From<&TlsDistConnectionStats> for DistConnectionStats {
 // TlsStream -- type-erased wrapper over client / server StreamOwned
 // ---------------------------------------------------------------------------
 
+/// How long [`TlsStream::shutdown_write`] waits for the peer's `close_notify`
+/// before abandoning the drain. Deliberately shorter than OTP's 5000 ms
+/// `DEFAULT_TIMEOUT`: close should not block, and a live peer answers in
+/// microseconds.
+const CLOSE_NOTIFY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Type-erased TLS stream that can be either client-side or server-side.
 ///
 /// Using an enum avoids generics on `TlsDistConnection` while still keeping
@@ -121,24 +127,16 @@ impl Write for TlsStream {
 }
 
 impl BlockingTransport for TlsStream {
-    fn set_read_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+    /// Toggle `O_NONBLOCK` on the TCP socket beneath the TLS record layer.
+    ///
+    /// rustls is sans-io: `StreamOwned` propagates whatever the socket returns,
+    /// so a non-blocking socket surfaces as `WouldBlock` out of `read` / `write`
+    /// with the partially-consumed record retained inside the `Connection`.
+    /// That is exactly the contract the shared driver expects.
+    fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
         match self {
-            TlsStream::Client(s) => s.sock.set_read_timeout(t),
-            TlsStream::Server(s) => s.sock.set_read_timeout(t),
-        }
-    }
-
-    fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
-        match self {
-            TlsStream::Client(s) => s.sock.set_write_timeout(t),
-            TlsStream::Server(s) => s.sock.set_write_timeout(t),
-        }
-    }
-
-    fn write_timeout(&self) -> io::Result<Option<Duration>> {
-        match self {
-            TlsStream::Client(s) => s.sock.write_timeout(),
-            TlsStream::Server(s) => s.sock.write_timeout(),
+            TlsStream::Client(s) => s.sock.set_nonblocking(nonblocking),
+            TlsStream::Server(s) => s.sock.set_nonblocking(nonblocking),
         }
     }
 
@@ -165,10 +163,16 @@ impl BlockingTransport for TlsStream {
     /// record is flushed.
     ///
     /// After the write half-close, the peer's `close_notify` is drained from
-    /// the read side with a bounded 500 ms timeout. Close should not block,
+    /// the read side against a bounded 500 ms deadline. Close should not block,
     /// and a live peer sends `close_notify` within microseconds; OTP's own
     /// drain uses the longer 5000 ms `DEFAULT_TIMEOUT`. Drain errors are not
     /// fatal (the close is already in progress), so they are discarded.
+    ///
+    /// The socket is non-blocking here, so the deadline comes from
+    /// `poll(2)` rather than a temporary `SO_RCVTIMEO`. `WouldBlock` on this
+    /// path means "nothing yet, keep waiting until the deadline", not
+    /// "give up" -- collapsing the two would end the drain on the first empty
+    /// read and defeat the wait entirely.
     fn shutdown_write(&mut self) -> io::Result<()> {
         // Macro-like helper to avoid repeating the drain logic for each arm.
         macro_rules! do_shutdown {
@@ -180,15 +184,26 @@ impl BlockingTransport for TlsStream {
                 // Bounded drain of the peer's close_notify. 500 ms is erly's
                 // deliberately-shorter limit (close should not block; a live
                 // peer sends close_notify within microseconds). Failure
-                // (timeout, broken pipe) is intentionally ignored -- the close
+                // (deadline, broken pipe) is intentionally ignored -- the close
                 // is already in progress and a drain error does not change the
                 // outcome for the caller.
-                let _ = $s.sock.set_read_timeout(Some(Duration::from_millis(500)));
+                let deadline = Instant::now() + CLOSE_NOTIFY_DRAIN_TIMEOUT;
                 let mut drain_buf = [0u8; 256];
                 loop {
                     match $s.read(&mut drain_buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {} // discard peer bytes until EOF or error
+                        Ok(0) => break, // EOF: the peer is done
+                        Ok(_) => {}     // discard peer bytes until EOF or error
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            let readable = erly_erldist_blocking::wait_readable_until(
+                                $s.sock.as_fd(),
+                                deadline,
+                            );
+                            if !matches!(readable, Ok(true)) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
                 Ok(())
@@ -257,11 +272,24 @@ impl TlsDistConnection {
     ///
     /// Called by `connect` and `TlsListener::accept` after both the TLS
     /// and dist handshakes complete.
+    ///
+    /// This is the single point where a TLS connection crosses from the
+    /// handshake's blocking, `SO_RCVTIMEO`-bounded socket into the shared
+    /// driver's non-blocking one, so the mode flip lives here: once, on the
+    /// way in. A failure is fatal to the connection -- every driver function
+    /// is written against non-blocking semantics -- so it surfaces as
+    /// `SocketOption` instead of being discarded.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
-        stream: TlsStream,
+        mut stream: TlsStream,
         state: erly_erldist_blocking::BlockingDistState,
-    ) -> Self {
+    ) -> Result<Self, TlsDistBlockingError> {
+        stream
+            .set_nonblocking(true)
+            .map_err(|source| TlsDistBlockingError::SocketOption {
+                option: "nonblocking",
+                source,
+            })?;
         let tls_version = stream
             .tls_version()
             .expect("TLS version invariant: connection only built after handshake completes");
@@ -270,14 +298,14 @@ impl TlsDistConnection {
             .expect("cipher suite invariant: connection only built after handshake completes");
 
         let wakeup = WakeupPipe::new();
-        TlsDistConnection {
+        Ok(TlsDistConnection {
             stream: Some(stream),
             state,
             tls_version,
             cipher_suite,
             wakeup_rx: wakeup.rx,
             wakeup_tx: wakeup.tx,
-        }
+        })
     }
 
     // -----------------------------------------------------------------------

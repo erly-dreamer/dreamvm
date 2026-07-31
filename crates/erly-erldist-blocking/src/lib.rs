@@ -124,7 +124,9 @@ pub use driver::{BlockingDistState, DriverError};
 pub use error::DistBlockingError;
 pub use events::{DistConnectionEvent, DistConnectionStats, TimeoutStage};
 pub use handshake::{connect, connect_at};
-pub use internal::{accept_before_deadline, is_timeout_error};
+pub use internal::{
+    accept_before_deadline, is_timeout_error, wait_readable_until, wait_writable_until,
+};
 pub use listener::{DistListener, DistListenerNoEpmd, bind, bind_without_epmd};
 pub use options::{
     AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions, DynamicNameAssigner,

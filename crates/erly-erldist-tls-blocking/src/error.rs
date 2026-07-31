@@ -264,14 +264,26 @@ pub enum TlsDistBlockingError {
         /// The hostname that failed SNI validation.
         hostname: String,
     },
-    /// `set_nodelay` failed on the TCP socket.
+    /// Applying a mandatory socket option to a distribution socket failed.
     ///
     /// Distinct from [`TlsDistBlockingError::Connect`] and
     /// [`TlsDistBlockingError::Accept`]: socket-option errors are not
     /// connection-lifecycle errors.
+    ///
+    /// Both options this covers are load-bearing, so neither is discarded:
+    ///
+    /// - `nodelay` is in OTP's forced option set for distribution sockets
+    ///   (`inet_tcp_dist.erl:143`, re-applied per connection by
+    ///   `f_setopts_pre_nodeup` at `inet_tcp_dist.erl:110-116`); OTP shuts the
+    ///   connection down with `{f_setopts_pre_nodeup_failed, Error}` when it
+    ///   fails (`dist_util.erl:542`).
+    /// - `nonblocking` is the mode the shared steady-state driver is written
+    ///   against (`erly_erldist_blocking::BlockingTransport`). The TCP socket
+    ///   under the TLS record layer carries the flag.
     SocketOption {
-        /// The value passed to `set_nodelay`.
-        value: bool,
+        /// The option that could not be applied: `"nodelay"` or
+        /// `"nonblocking"`.
+        option: &'static str,
         /// Underlying I/O error.
         source: std::io::Error,
     },
@@ -431,8 +443,11 @@ impl fmt::Display for TlsDistBlockingError {
             Self::InvalidSni { hostname } => {
                 write!(f, "invalid SNI hostname {hostname:?}")
             }
-            Self::SocketOption { value, source } => {
-                write!(f, "set_nodelay({value}) failed on TCP socket: {source}")
+            Self::SocketOption { option, source } => {
+                write!(
+                    f,
+                    "set_{option} failed on the distribution socket: {source}"
+                )
             }
             Self::TlsCertVerification { source } => {
                 write!(f, "TLS certificate verification failed: {source}")
