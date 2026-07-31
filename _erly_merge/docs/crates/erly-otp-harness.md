@@ -277,15 +277,18 @@ impl OtpFixture {
     pub fn otp_version(&self) -> Option<&str>;
 
     /// Whether the peer booted with `-proto_dist inet_tls`.
-    /// `true` for a fixture started from a `with_tls` spec.
-    /// A TLS-only node rejects every plaintext dist handshake,
-    /// so `wait_for_applications` and
-    /// `wait_for_registered_name` -- both of which poll over a
-    /// plaintext connection -- return `false` immediately when
-    /// this is set, printing the reason. Tests that need to
-    /// poll a TLS peer drive `erly-erldist-tls-blocking`
-    /// themselves; the harness library links only the
-    /// plaintext client (the TLS client is a dev-dependency).
+    /// `true` for a fixture started from a `with_tls` spec, and
+    /// reports that boot flag and nothing else.
+    ///
+    /// `wait_for_applications` and `wait_for_registered_name` --
+    /// both of which poll over a plaintext connection -- gate on
+    /// the broader "cannot take a plaintext dist connection"
+    /// predicate, which `skip_application_readiness` also sets
+    /// (`with_tls` auto-chains it, but a caller may set it
+    /// alone). Tests that need to poll a TLS peer drive
+    /// `erly-erldist-tls-blocking` themselves; the harness
+    /// library links only the plaintext client (the TLS client
+    /// is a dev-dependency).
     pub fn is_tls(&self) -> bool;
 
     /// Default `ConnectOptions` pointing at this fixture's
@@ -308,7 +311,8 @@ impl OtpFixture {
     /// fresh dist connection on each attempt. Returns `true`
     /// once `whereis` returns a Pid; `false` on budget
     /// exhaustion, and immediately (with a diagnostic on
-    /// stderr) when `is_tls()`.
+    /// stderr) when the peer cannot take a plaintext dist
+    /// connection.
     ///
     /// Companion to `wait_for_applications`: that one waits for
     /// OTP applications; this waits for arbitrary registered
@@ -328,7 +332,8 @@ impl OtpFixture {
     /// Wait until all `required` OTP application names are running on
     /// the peer (via `application:which_applications/0`), or `budget`
     /// elapses. Returns `true` once all are present; `false` on timeout,
-    /// and immediately (with a diagnostic on stderr) when `is_tls()`.
+    /// and immediately (with a diagnostic on stderr) when the peer
+    /// cannot take a plaintext dist connection.
     pub fn wait_for_applications(&self, required: &[&str], budget: Duration) -> bool;
 
     /// Compile Erlang `source` via the fixture-selected `erlc`
@@ -526,6 +531,12 @@ impl OtpFixture {
     /// Boot and mesh-connect N nodes per `spec`. Returns `None` when the
     /// toolchain is unavailable or any boot step fails. Delegates to
     /// `OtpClusterFixture`.
+    ///
+    /// Every node boots from its own `OtpNodeSpec` verbatim -- per-node
+    /// `otp_version`, `cookie`, `eval`, `net_ticktime`, `extra_pa`,
+    /// `with_companion_library`, `with_coverage_support`, `tls`, and
+    /// `skip_application_readiness` all flow through, on the same code
+    /// path `start` uses for the single-node case.
     pub fn start_cluster(spec: &OtpClusterSpec) -> Option<OtpClusterFixture>;
 }
 ```
@@ -1002,6 +1013,22 @@ each, with `cite` pointing at the implementation.
   string. *Engineering reason:* only `erly-trace-blocking`
   needs a custom workload today; canned helpers earn their
   place at the third caller.
+- **Readiness polling over a TLS dist connection.**
+  `wait_for_applications`, `wait_for_registered_name`, and the
+  cluster mesh-connect / mesh-verify loops all drive
+  `erly-erldist-blocking`, so they cannot reach a peer booted
+  with `-proto_dist inet_tls`. Each declines fast with a
+  diagnostic instead of burning the caller's budget; a test that
+  needs to poll a TLS peer drives `erly-erldist-tls-blocking`
+  itself. *Engineering reason:* the TLS client pulls rustls and
+  its transitive crypto stack, and `erly-otp-harness` is a
+  dev-dependency of a large share of the workspace -- promoting
+  it from dev-dep to dep would link that stack into every test
+  binary that touches the harness, for a code path most of them
+  never take. Lifts if the harness gains a TLS-polling caller
+  that justifies the link cost, at which point the natural shape
+  is a `tls` cargo feature that swaps the client behind the
+  existing helper signatures.
 - **Cluster size > `MAX_CLUSTER_SIZE` (10).** Upper bound set
   conservatively as a guard against accidental resource
   exhaustion in tests (each node spawns an `erl` child, opens
@@ -1094,9 +1121,11 @@ completes within one or two iterations (50-100ms).
   - `tests/start_cluster.rs` -- exercises
     `OtpFixture::start_cluster`: uniform two-node and three-node
     cluster membership assertions via `OtpClusterSpec::new`,
-    plus three v2 scenarios via `OtpClusterSpec::from_specs`
+    plus four v2 scenarios via `OtpClusterSpec::from_specs`
     (heterogeneous three-node, degenerate one-node, seven-node
-    above the v1 cap).
+    above the v1 cap, and a two-node cluster where only one
+    node asks for `with_companion_library` -- the per-node
+    spec fields reach the `erl` command line or they do not).
   - `tests/with_coverage_support.rs` -- exercises
     `OtpNodeSpec::with_coverage_support`; verifies the
     fixture starts and is `Some` on a standard OTP 29

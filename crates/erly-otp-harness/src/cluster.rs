@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 use erly_erldist_blocking::DistConnection;
 use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc};
-use erly_symbols::{Atom, NodeName};
+use erly_symbols::Atom;
 
 use crate::{
     DEFAULT_COOKIE, DEFAULT_EVAL, DEFAULT_READINESS_TIMEOUT, EpmdGuard, FIXTURE_START_LOCK,
-    OtpFixture, OtpNodeGuard, OtpNodeSpec, READINESS_POLL_INTERVAL, epmd_available_for,
-    erl_available_for, fixture_unavailable_cluster, otp_command_for, poll_epmd_for_node,
+    OtpFixture, OtpNodeSpec, READINESS_POLL_INTERVAL, SpawnedNode, assemble_node_fixture,
+    check_coverage_support, epmd_available_for, erl_available_for, fixture_unavailable_cluster,
+    spawn_node_on_epmd,
 };
 
 /// Cluster-wide boot specification for `OtpFixture::start_cluster`.
@@ -242,43 +243,6 @@ impl OtpClusterFixture {
 }
 
 // ---------------------------------------------------------------------------
-// Internal construction helpers
-// ---------------------------------------------------------------------------
-
-/// Build an `OtpFixture` for a cluster member that shares an already-
-/// running EPMD at `epmd_port`. Does NOT spawn a new EPMD; the fixture's
-/// `_epmd` field is set to `None`.
-///
-/// Called after the shared EPMD is confirmed listening and the `erl`
-/// child is already spawned. This function only assembles the struct
-/// from its parts; boot and poll steps happen in `start_cluster`.
-pub(crate) fn cluster_fixture_from_parts(
-    node_guard: OtpNodeGuard,
-    epmd_port: u16,
-    node_name: String,
-    cookie: String,
-    otp_version: Option<String>,
-) -> Result<OtpFixture, String> {
-    let peer_node_name =
-        NodeName::parse(&node_name).map_err(|e| format!("invalid node name `{node_name}`: {e}"))?;
-    Ok(OtpFixture {
-        _node: node_guard,
-        _epmd: None,
-        epmd_port,
-        node_name,
-        cookie,
-        peer_node_name,
-        otp_version,
-        // The cluster path boots every node in plaintext; TLS cluster
-        // members are not supported (`_tls_conf_tempdir` is likewise
-        // always `None` here).
-        tls: false,
-        _companion_tempdir: None,
-        _tls_conf_tempdir: None,
-    })
-}
-
-// ---------------------------------------------------------------------------
 // start_cluster implementation
 // ---------------------------------------------------------------------------
 
@@ -294,8 +258,9 @@ impl OtpFixture {
     /// `None` when `spec.otp_version` is set (matrix mode).
     ///
     /// Readiness guarantee when `Some(cluster)` is returned:
-    /// - All N nodes are EPMD-registered and have `kernel` + `stdlib`
-    ///   running on their `application_controller`.
+    /// - All N nodes are EPMD-registered and, unless their spec set
+    ///   [`OtpNodeSpec::skip_application_readiness`], have `kernel` +
+    ///   `stdlib` running on their `application_controller`.
     /// - Every node has an active dist connection to every other node;
     ///   `erlang:nodes()` on any node returns the other N-1 names.
     pub fn start_cluster(spec: &OtpClusterSpec) -> Option<OtpClusterFixture> {
@@ -304,11 +269,10 @@ impl OtpFixture {
             "start_cluster: cluster must have at least one node"
         );
 
-        // Pick the OTP version off the first spec: every node in a uniform
-        // cluster shares it; in a heterogeneous from_specs cluster the
-        // toolchain availability is still a per-node concern that each
-        // OtpFixture's own start() pathway enforces, but the cluster-level
-        // toolchain check needs one representative version to probe.
+        // The cluster-level toolchain check needs one representative
+        // version to probe; take it off the first spec. Per-node
+        // `otp_version` is still honoured at spawn time -- each node's
+        // erl command is built from its own spec by `spawn_node_on_epmd`.
         let otp_version = spec.node_specs[0].otp_version.as_deref();
 
         // Toolchain availability check before taking the lock.
@@ -316,13 +280,28 @@ impl OtpFixture {
             return None;
         }
 
+        // Per-node coverage probes run before the lock: each spawns its
+        // own short-lived erl that never touches EPMD or net_kernel, so
+        // holding the fixture-start lock across them would serialise
+        // work that does not contend.
+        for ns in &spec.node_specs {
+            if let Err(msg) = check_coverage_support(ns) {
+                return fixture_unavailable_cluster(
+                    otp_version,
+                    format!("cluster node `{}`: {msg}", ns.short_name),
+                );
+            }
+        }
+
         let node_specs = &spec.node_specs;
 
         // Phase 1 + 2 + 3 (under FIXTURE_START_LOCK): allocate ports,
         // spawn EPMD, spawn all erl children. Hold the lock through all
         // spawns to keep port allocation atomic relative to other
-        // concurrent fixture starts.
-        let (epmd, nodes) = {
+        // concurrent fixture starts. Each node boots from its own spec
+        // verbatim -- otp_version, cookie, eval, net_ticktime, extra_pa,
+        // companion library, and TLS all flow through.
+        let (epmd, spawned_nodes) = {
             // Same unpoison-on-acquire pattern as in OtpFixture::start:
             // a prior panic must not cascade every subsequent test.
             let _guard = FIXTURE_START_LOCK
@@ -345,85 +324,50 @@ impl OtpFixture {
                 }
             };
 
-            let mut nodes: Vec<OtpFixture> = Vec::with_capacity(spec.size());
+            let mut spawned: Vec<SpawnedNode> = Vec::with_capacity(spec.size());
             for ns in node_specs {
-                let dist_port = match crate::free_port() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return fixture_unavailable_cluster(
-                            otp_version,
-                            format!("failed to allocate dist port for `{}`: {e}", ns.short_name),
-                        );
-                    }
-                };
-                let node_name = format!("{}@127.0.0.1", ns.short_name);
-
-                let mut cmd = otp_command_for(otp_version, "erl");
-                cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
-                    .arg("-name")
-                    .arg(&node_name)
-                    .arg("-setcookie")
-                    .arg(&ns.cookie)
-                    .arg("-noshell")
-                    .arg("-noinput")
-                    .arg("-kernel")
-                    .arg("inet_dist_listen_min")
-                    .arg(dist_port.to_string())
-                    .arg("-kernel")
-                    .arg("inet_dist_listen_max")
-                    .arg(dist_port.to_string());
-                if let Some(secs) = ns.net_ticktime {
-                    cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
-                }
-                let erl_child = match cmd.arg("-eval").arg(&ns.eval).spawn() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        // nodes drop here, killing already-spawned children.
-                        // epmd drops here, killing the shared daemon.
-                        return fixture_unavailable_cluster(
-                            otp_version,
-                            format!("failed to spawn erl for `{}`: {e}", ns.short_name),
-                        );
-                    }
-                };
-                let node_guard = OtpNodeGuard { child: erl_child };
-                match cluster_fixture_from_parts(
-                    node_guard,
-                    epmd_port,
-                    node_name,
-                    ns.cookie.clone(),
-                    ns.otp_version.clone(),
-                ) {
-                    Ok(fixture) => nodes.push(fixture),
-                    Err(e) => {
-                        return fixture_unavailable_cluster(otp_version, e);
+                match spawn_node_on_epmd(ns, epmd_port) {
+                    Ok(node) => spawned.push(node),
+                    Err(msg) => {
+                        // spawned drops here, killing already-spawned
+                        // children; epmd drops here, killing the daemon.
+                        return fixture_unavailable_cluster(otp_version, msg);
                     }
                 }
             }
-            (epmd, nodes)
+            (epmd, spawned)
         };
-        // Lock released here.
+        // Lock released here, so the nodes finish booting in parallel
+        // while phase 4 polls them one at a time.
 
-        // Phase 4 (poll): wait for each node to register with EPMD.
-        for (i, ns) in node_specs.iter().enumerate() {
-            if !poll_epmd_for_node(nodes[i].epmd_port(), &ns.short_name, ns.readiness_timeout) {
-                eprintln!(
-                    "erly-otp-harness: cluster node `{}` did not register \
-                     with epmd within {:?}; tearing down cluster",
-                    ns.short_name, ns.readiness_timeout,
-                );
-                return fixture_unavailable_cluster(
-                    otp_version,
-                    format!(
-                        "cluster node `{}` did not register with epmd within {:?}",
-                        ns.short_name, ns.readiness_timeout,
-                    ),
-                );
+        // Phase 4 (poll): wait for each node to register with EPMD, then
+        // assemble its fixture.
+        let epmd_port = epmd.port();
+        let mut nodes: Vec<OtpFixture> = Vec::with_capacity(spawned_nodes.len());
+        for spawned in spawned_nodes {
+            match assemble_node_fixture(spawned, epmd_port) {
+                Ok(fixture) => nodes.push(fixture),
+                Err(msg) => {
+                    eprintln!("erly-otp-harness: {msg}; tearing down cluster");
+                    return fixture_unavailable_cluster(otp_version, msg);
+                }
             }
         }
 
-        // Phase 5 (app readiness): wait for kernel + stdlib on each node.
-        for fixture in &nodes {
+        // Phase 5 (app readiness): wait for kernel + stdlib on each node
+        // that can take a plaintext dist connection. A node whose spec
+        // set `skip_application_readiness` (directly, or via `with_tls`
+        // which auto-chains it) is skipped: the probe runs over the
+        // plaintext client and would only burn the readiness budget.
+        for (ns, fixture) in node_specs.iter().zip(&nodes) {
+            if ns.skip_application_readiness {
+                eprintln!(
+                    "erly-otp-harness: cluster node `{}`: skip_application_readiness \
+                     set -- skipping wait_for_applications probe",
+                    ns.short_name,
+                );
+                continue;
+            }
             if !fixture.wait_for_applications(&["kernel", "stdlib"], spec.readiness_timeout) {
                 let name = fixture.node_name();
                 eprintln!(

@@ -989,6 +989,20 @@ impl OtpNodeSpec {
         self.skip_application_readiness = true;
         self
     }
+
+    /// Whether a peer booted from this spec can take a plaintext dist
+    /// connection.
+    ///
+    /// The predicate the harness's polling helpers need. It is
+    /// deliberately broader than `tls.is_some()`: `with_tls` auto-chains
+    /// `skip_application_readiness`, but a caller can set the latter
+    /// alone for a peer whose `eval` installs some other dist protocol,
+    /// and that peer is equally unreachable from the plaintext client.
+    /// Keying the guard on `tls` alone left the direct-use path burning
+    /// its full readiness budget on handshakes the peer never answers.
+    pub(crate) fn plaintext_pollable(&self) -> bool {
+        !(self.tls.is_some() || self.skip_application_readiness)
+    }
 }
 
 /// A booted-and-ready epmd + erl pair.
@@ -1023,13 +1037,23 @@ pub struct OtpFixture {
     pub(crate) cookie: String,
     pub(crate) peer_node_name: NodeName,
     pub(crate) otp_version: Option<String>,
-    /// `true` when the peer booted with `-proto_dist inet_tls`, i.e. it
-    /// rejects every plaintext dist handshake. The harness library links
-    /// only the plaintext dist client (`erly-erldist-tls-blocking` is a
-    /// dev-dependency), so the readiness helpers use this to fail fast
-    /// with a diagnostic instead of retrying a handshake that cannot
-    /// succeed. Surfaced publicly via [`OtpFixture::is_tls`].
+    /// `true` when the peer booted with `-proto_dist inet_tls`.
+    /// Surfaced publicly via [`OtpFixture::is_tls`]; means exactly that
+    /// and nothing more.
     pub(crate) tls: bool,
+    /// `false` when the peer cannot take a plaintext dist connection,
+    /// which is the predicate the readiness helpers actually need.
+    ///
+    /// Derived at boot from `!(spec.tls.is_some() ||
+    /// spec.skip_application_readiness)`. The two are distinct:
+    /// [`OtpNodeSpec::with_tls`] auto-chains
+    /// `skip_application_readiness`, but a caller can also set the
+    /// latter alone -- for a peer booted through a custom `eval` that
+    /// installs its own dist protocol, say. The harness library links
+    /// only the plaintext dist client (`erly-erldist-tls-blocking` is
+    /// a dev-dependency), so both shapes must fail fast with a
+    /// diagnostic rather than retry a handshake that cannot succeed.
+    pub(crate) plaintext_pollable: bool,
     pub(crate) _companion_tempdir: Option<tempfile::TempDir>,
     /// Tempdir holding the per-fixture `ssl_dist.conf`. `None` when
     /// TLS is not enabled. Declared last so it outlives `_node`.
@@ -1074,6 +1098,254 @@ pub(crate) fn spawn_epmd_with_retries(otp_version: Option<&str>) -> Option<EpmdG
     None
 }
 
+/// An `erl` child that has been spawned against a running EPMD but not
+/// yet polled for registration.
+///
+/// Produced by [`spawn_node_on_epmd`] (called under
+/// `FIXTURE_START_LOCK`) and consumed by [`assemble_node_fixture`]
+/// (called after the lock is released). Splitting the two lets the
+/// cluster path spawn every node under one lock acquisition and then
+/// poll them all in parallel, instead of serialising each node's boot
+/// behind the previous node's EPMD poll.
+#[derive(Debug)]
+pub(crate) struct SpawnedNode {
+    node_guard: OtpNodeGuard,
+    short_name: String,
+    node_name: String,
+    cookie: String,
+    otp_version: Option<String>,
+    readiness_timeout: Duration,
+    tls: bool,
+    plaintext_pollable: bool,
+    companion_tempdir: Option<tempfile::TempDir>,
+    tls_conf_tempdir: Option<tempfile::TempDir>,
+}
+
+/// Run the `code:coverage_support/0` probe when `spec` asks for it.
+///
+/// Returns the caller-facing diagnostic on failure; the caller routes
+/// it through its own `fixture_unavailable` variant so matrix mode
+/// still panics. Does NOT require `FIXTURE_START_LOCK`: the probe
+/// spawns its own short-lived `erl -noshell` that never touches EPMD
+/// or `net_kernel`.
+pub(crate) fn check_coverage_support(spec: &OtpNodeSpec) -> Result<(), String> {
+    if !spec.with_coverage_support {
+        return Ok(());
+    }
+    match probe_coverage_support(spec.otp_version.as_deref()) {
+        CoverageSupportResult::Supported => Ok(()),
+        CoverageSupportResult::Unsupported => Err("coverage_support probe returned false -- \
+             BEAMASM not compiled into this OTP build"
+            .to_string()),
+        CoverageSupportResult::UnexpectedException => {
+            Err("coverage_support probe threw an unexpected exception \
+                 (exit 3); the OTP build may be broken"
+                .to_string())
+        }
+        CoverageSupportResult::ProbeFailed(msg) => {
+            Err(format!("coverage_support probe failed: {msg}"))
+        }
+    }
+}
+
+/// Build the `erl` command for one node, stage its companion / TLS
+/// tempdirs, and spawn the child against the already-running EPMD at
+/// `epmd_port`.
+///
+/// Every per-node field on [`OtpNodeSpec`] flows through verbatim:
+/// `otp_version` (selects the toolchain), `cookie`, `eval`,
+/// `net_ticktime`, `extra_pa`, `with_companion_library`, and `tls`.
+/// Must be called while `FIXTURE_START_LOCK` is held -- the dist-port
+/// allocation and the spawn have to be atomic relative to other
+/// concurrent fixture starts. Does not poll EPMD; that is
+/// [`assemble_node_fixture`]'s job, deliberately outside the lock.
+pub(crate) fn spawn_node_on_epmd(
+    spec: &OtpNodeSpec,
+    epmd_port: u16,
+) -> Result<SpawnedNode, String> {
+    let dist_port = free_port().map_err(|e| {
+        format!(
+            "failed to allocate dist port for `{}`: {e}",
+            spec.short_name
+        )
+    })?;
+    let node_name = format!("{}@127.0.0.1", spec.short_name);
+
+    // Companion library: if requested, write the OTP-major-matched
+    // erly_companion.beam into a per-fixture tempdir and add it as
+    // a -pa <path> arg so the peer's code path contains the companion
+    // at boot time, before the -eval expression runs.
+    let companion_tempdir: Option<tempfile::TempDir> = if spec.with_companion_library {
+        let otp_major = spec
+            .otp_version
+            .as_deref()
+            .and_then(|v| v.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .unwrap_or_else(expected_otp_major);
+        let companion_beam = erly_companion_beams::for_otp_major(otp_major).ok_or_else(|| {
+            format!(
+                "with_companion_library: node `{}` OTP major {otp_major} has no \
+                 bundled erly_companion.beam; supported range is OTP {min}..={max}",
+                spec.short_name,
+                min = erly_companion_beams::all()
+                    .first()
+                    .map(|b| b.otp_major)
+                    .unwrap_or(0),
+                max = erly_companion_beams::all()
+                    .last()
+                    .map(|b| b.otp_major)
+                    .unwrap_or(0),
+            )
+        })?;
+        let tmpdir = tempfile::TempDir::new().map_err(|e| {
+            format!(
+                "with_companion_library: node `{}` failed to create tempdir: {e}",
+                spec.short_name
+            )
+        })?;
+        let beam_path = tmpdir.path().join("erly_companion.beam");
+        fs::write(&beam_path, companion_beam.bytes).map_err(|e| {
+            format!(
+                "with_companion_library: node `{}` failed to write \
+                 erly_companion.beam: {e}",
+                spec.short_name
+            )
+        })?;
+        Some(tmpdir)
+    } else {
+        None
+    };
+
+    // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
+    // as -epmd_port automatically; passing the flag explicitly alongside
+    // the env var is redundant.
+    let mut cmd = otp_command_for(spec.otp_version.as_deref(), "erl");
+    cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
+        .arg("-name")
+        .arg(&node_name)
+        .arg("-setcookie")
+        .arg(&spec.cookie)
+        .arg("-noshell")
+        .arg("-noinput")
+        .arg("-kernel")
+        .arg("inet_dist_listen_min")
+        .arg(dist_port.to_string())
+        .arg("-kernel")
+        .arg("inet_dist_listen_max")
+        .arg(dist_port.to_string());
+    if let Some(secs) = spec.net_ticktime {
+        cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
+    }
+    // Companion tempdir goes first so that erly_companion is
+    // resolved before any user-supplied extra_pa paths.
+    if let Some(ref tmpdir) = companion_tempdir {
+        cmd.arg("-pa").arg(tmpdir.path());
+    }
+    for pa_path in &spec.extra_pa {
+        cmd.arg("-pa").arg(pa_path);
+    }
+    // If TLS is requested, render ssl_dist.conf into a per-fixture
+    // tempdir and thread the -proto_dist / -ssl_dist_optfile args.
+    // The tempdir handle is kept alive (returned as part of the
+    // fixture) so the conf file stays on disk for the node's lifetime.
+    let tls_conf_tempdir = if let Some(tls_cfg) = &spec.tls {
+        let tmpdir = tempfile::TempDir::new().map_err(|e| {
+            format!(
+                "node `{}` failed to create TLS conf tempdir: {e}",
+                spec.short_name
+            )
+        })?;
+        let conf_content = otp_tls::render_ssl_dist_conf(tls_cfg);
+        let conf_path = tmpdir.path().join("ssl_dist.conf");
+        std::fs::write(&conf_path, conf_content).map_err(|e| {
+            format!(
+                "node `{}` failed to write ssl_dist.conf: {e}",
+                spec.short_name
+            )
+        })?;
+        cmd.arg("-proto_dist")
+            .arg("inet_tls")
+            .arg("-ssl_dist_optfile")
+            .arg(conf_path.to_str().expect("tempdir path is valid UTF-8"));
+        Some(tmpdir)
+    } else {
+        None
+    };
+    let erl_child = cmd
+        .arg("-eval")
+        .arg(&spec.eval)
+        .spawn()
+        .map_err(|e| format!("failed to spawn erl for `{}`: {e}", spec.short_name))?;
+
+    Ok(SpawnedNode {
+        node_guard: OtpNodeGuard { child: erl_child },
+        short_name: spec.short_name.clone(),
+        node_name,
+        cookie: spec.cookie.clone(),
+        otp_version: spec.otp_version.clone(),
+        readiness_timeout: spec.readiness_timeout,
+        tls: spec.tls.is_some(),
+        plaintext_pollable: spec.plaintext_pollable(),
+        companion_tempdir,
+        tls_conf_tempdir,
+    })
+}
+
+/// Poll EPMD for a spawned node's registration, parse its node name,
+/// and assemble the [`OtpFixture`].
+///
+/// Called after `FIXTURE_START_LOCK` is released so that a cluster's
+/// nodes -- all spawned under one lock acquisition -- boot
+/// concurrently rather than one poll at a time.
+pub(crate) fn assemble_node_fixture(
+    spawned: SpawnedNode,
+    epmd_port: u16,
+) -> Result<OtpFixture, String> {
+    let SpawnedNode {
+        node_guard,
+        short_name,
+        node_name,
+        cookie,
+        otp_version,
+        readiness_timeout,
+        tls,
+        plaintext_pollable,
+        companion_tempdir,
+        tls_conf_tempdir,
+    } = spawned;
+
+    if !poll_epmd_for_node(epmd_port, &short_name, readiness_timeout) {
+        // node_guard drops here, killing the erl child.
+        return Err(format!(
+            "node `{short_name}` did not register with epmd within {readiness_timeout:?}"
+        ));
+    }
+
+    let peer_node_name = NodeName::parse(&node_name).map_err(|e| {
+        format!(
+            "invalid node name `{node_name}`: {e}; check that short_name \
+             does not contain `@`"
+        )
+    })?;
+
+    Ok(OtpFixture {
+        _node: node_guard,
+        // The EPMD daemon is owned by the per-binary `SHARED_EPMD` static
+        // (single-node path) or by `OtpClusterFixture` (cluster path);
+        // individual fixtures never own it.
+        _epmd: None,
+        epmd_port,
+        node_name,
+        cookie,
+        peer_node_name,
+        otp_version,
+        tls,
+        plaintext_pollable,
+        _companion_tempdir: companion_tempdir,
+        _tls_conf_tempdir: tls_conf_tempdir,
+    })
+}
+
 impl OtpFixture {
     /// Boot epmd + erl per `spec`. Returns `None` when:
     /// - `epmd` or `erl` are not on PATH (CI without OTP installed),
@@ -1099,30 +1371,8 @@ impl OtpFixture {
         {
             return None;
         }
-        if spec.with_coverage_support {
-            match probe_coverage_support(spec.otp_version.as_deref()) {
-                CoverageSupportResult::Supported => {}
-                CoverageSupportResult::Unsupported => {
-                    return fixture_unavailable(
-                        spec,
-                        "coverage_support probe returned false -- BEAMASM \
-                         not compiled into this OTP build",
-                    );
-                }
-                CoverageSupportResult::UnexpectedException => {
-                    return fixture_unavailable(
-                        spec,
-                        "coverage_support probe threw an unexpected exception \
-                         (exit 3); the OTP build may be broken",
-                    );
-                }
-                CoverageSupportResult::ProbeFailed(msg) => {
-                    return fixture_unavailable(
-                        spec,
-                        format!("coverage_support probe failed: {msg}"),
-                    );
-                }
-            }
+        if let Err(msg) = check_coverage_support(spec) {
+            return fixture_unavailable(spec, msg);
         }
         // Unpoison on acquire: if a prior test panicked while holding this
         // lock the PoisonError would cascade every subsequent test in the
@@ -1174,173 +1424,13 @@ impl OtpFixture {
             let _ = SHARED_EPMD.set(shared);
             port
         };
-        let dist_port = match free_port() {
-            Ok(p) => p,
-            Err(e) => {
-                return fixture_unavailable(spec, format!("failed to allocate dist port: {e}"));
-            }
+        let spawned = match spawn_node_on_epmd(spec, epmd_port) {
+            Ok(s) => s,
+            Err(msg) => return fixture_unavailable(spec, msg),
         };
-        let node_name = format!("{}@127.0.0.1", spec.short_name);
-
-        // Companion library: if requested, write the OTP-major-matched
-        // erly_companion.beam into a per-fixture tempdir and add it as
-        // a -pa <path> arg so the peer's code path contains the companion
-        // at boot time, before the -eval expression runs.
-        let companion_tempdir: Option<tempfile::TempDir> = if spec.with_companion_library {
-            let otp_major = spec
-                .otp_version
-                .as_deref()
-                .and_then(|v| v.split('.').next())
-                .and_then(|major| major.parse::<u32>().ok())
-                .unwrap_or_else(expected_otp_major);
-            let companion_beam = match erly_companion_beams::for_otp_major(otp_major) {
-                Some(b) => b,
-                None => {
-                    return fixture_unavailable(
-                        spec,
-                        format!(
-                            "with_companion_library: OTP major {otp_major} has no \
-                                 bundled erly_companion.beam; supported range is OTP \
-                                 {min}..={max}",
-                            min = erly_companion_beams::all()
-                                .first()
-                                .map(|b| b.otp_major)
-                                .unwrap_or(0),
-                            max = erly_companion_beams::all()
-                                .last()
-                                .map(|b| b.otp_major)
-                                .unwrap_or(0),
-                        ),
-                    );
-                }
-            };
-            let tmpdir = match tempfile::TempDir::new() {
-                Ok(d) => d,
-                Err(e) => {
-                    return fixture_unavailable(
-                        spec,
-                        format!("with_companion_library: failed to create tempdir: {e}"),
-                    );
-                }
-            };
-            let beam_path = tmpdir.path().join("erly_companion.beam");
-            if let Err(e) = fs::write(&beam_path, companion_beam.bytes) {
-                return fixture_unavailable(
-                    spec,
-                    format!("with_companion_library: failed to write erly_companion.beam: {e}"),
-                );
-            }
-            Some(tmpdir)
-        } else {
-            None
-        };
-
-        // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
-        // as -epmd_port automatically; passing the flag explicitly alongside
-        // the env var is redundant.
-        let mut cmd = otp_command_for(spec.otp_version.as_deref(), "erl");
-        cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
-            .arg("-name")
-            .arg(&node_name)
-            .arg("-setcookie")
-            .arg(&spec.cookie)
-            .arg("-noshell")
-            .arg("-noinput")
-            .arg("-kernel")
-            .arg("inet_dist_listen_min")
-            .arg(dist_port.to_string())
-            .arg("-kernel")
-            .arg("inet_dist_listen_max")
-            .arg(dist_port.to_string());
-        if let Some(secs) = spec.net_ticktime {
-            cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
-        }
-        // Companion tempdir goes first so that erly_companion is
-        // resolved before any user-supplied extra_pa paths.
-        if let Some(ref tmpdir) = companion_tempdir {
-            cmd.arg("-pa").arg(tmpdir.path());
-        }
-        for pa_path in &spec.extra_pa {
-            cmd.arg("-pa").arg(pa_path);
-        }
-        // If TLS is requested, render ssl_dist.conf into a per-fixture
-        // tempdir and thread the -proto_dist / -ssl_dist_optfile args.
-        // The tempdir handle is kept alive (returned as part of the
-        // fixture) so the conf file stays on disk for the node's lifetime.
-        let tls_conf_tempdir = if let Some(tls_cfg) = &spec.tls {
-            let tmpdir = match tempfile::TempDir::new() {
-                Ok(d) => d,
-                Err(e) => {
-                    return fixture_unavailable(
-                        spec,
-                        format!("failed to create TLS conf tempdir: {e}"),
-                    );
-                }
-            };
-            let conf_content = otp_tls::render_ssl_dist_conf(tls_cfg);
-            let conf_path = tmpdir.path().join("ssl_dist.conf");
-            if let Err(e) = std::fs::write(&conf_path, conf_content) {
-                return fixture_unavailable(spec, format!("failed to write ssl_dist.conf: {e}"));
-            }
-            cmd.arg("-proto_dist")
-                .arg("inet_tls")
-                .arg("-ssl_dist_optfile")
-                .arg(conf_path.to_str().expect("tempdir path is valid UTF-8"));
-            Some(tmpdir)
-        } else {
-            None
-        };
-        let erl_child = match cmd.arg("-eval").arg(&spec.eval).spawn() {
-            Ok(child) => child,
-            Err(e) => return fixture_unavailable(spec, format!("failed to spawn erl: {e}")),
-        };
-        let node_guard = OtpNodeGuard { child: erl_child };
-
-        if !poll_epmd_for_node(epmd_port, &spec.short_name, spec.readiness_timeout) {
-            // node failed to register; node_guard's Drop kills erl,
-            // epmd's Drop kills the daemon.
-            eprintln!(
-                "erly-otp-harness: node `{}` did not register with epmd \
-                 within {:?}; skipping",
-                spec.short_name, spec.readiness_timeout,
-            );
-            return fixture_unavailable(
-                spec,
-                format!(
-                    "node `{}` did not register with epmd within {:?}",
-                    spec.short_name, spec.readiness_timeout
-                ),
-            );
-        }
-
-        let peer_node_name = match NodeName::parse(&node_name) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!(
-                    "erly-otp-harness: invalid node name `{node_name}`: {e}; \
-                     check that short_name does not contain `@`; skipping"
-                );
-                return fixture_unavailable(
-                    spec,
-                    format!(
-                        "invalid node name `{node_name}`: {e}; check that short_name does not contain `@`"
-                    ),
-                );
-            }
-        };
-        let fixture = Self {
-            _node: node_guard,
-            // The EPMD daemon is owned by the per-binary `SHARED_EPMD` static
-            // for the process lifetime; individual fixtures do not own it.
-            _epmd: None,
-            epmd_port,
-            node_name,
-            cookie: spec.cookie.clone(),
-            peer_node_name,
-            otp_version: spec.otp_version.clone(),
-            tls: spec.tls.is_some(),
-            _companion_tempdir: companion_tempdir,
-            _tls_conf_tempdir: tls_conf_tempdir,
+        let fixture = match assemble_node_fixture(spawned, epmd_port) {
+            Ok(f) => f,
+            Err(msg) => return fixture_unavailable(spec, msg),
         };
 
         // EPMD readiness confirms net_kernel is listening, but the
@@ -1409,19 +1499,29 @@ impl OtpFixture {
 
     /// Guard for the readiness helpers that poll over a plaintext dist
     /// connection. Returns `true` (meaning "do not proceed") when the
-    /// peer is TLS-only, printing the reason once per call so a test
-    /// that hits this sees why the helper reported not-ready instead of
-    /// watching it silently burn its whole budget on handshakes the peer
-    /// answers with a TLS alert.
+    /// peer cannot take a plaintext dist connection, printing the reason
+    /// once per call so a test that hits this sees why the helper
+    /// reported not-ready instead of watching it silently burn its whole
+    /// budget on handshakes the peer never completes.
+    ///
+    /// Keyed on `plaintext_pollable`, not on `tls`: `with_tls` and a
+    /// bare `skip_application_readiness` both declare a peer the
+    /// plaintext client cannot reach, and only the first sets `tls`.
     fn reject_plaintext_poll(&self, helper: &str) -> bool {
-        if !self.tls {
+        if self.plaintext_pollable {
             return false;
         }
+        let why = if self.tls {
+            "booted with -proto_dist inet_tls"
+        } else {
+            "declared unreachable over plaintext dist via skip_application_readiness"
+        };
         eprintln!(
-            "erly-otp-harness: node `{}` booted with -proto_dist inet_tls; \
-             `{helper}` polls over a plaintext dist connection and cannot \
-             reach it. Returning false without retrying. Drive \
-             erly-erldist-tls-blocking directly to poll a TLS peer.",
+            "erly-otp-harness: node `{}` {why}; `{helper}` polls over a \
+             plaintext dist connection and cannot reach it. Returning \
+             false without retrying. Drive a dist client that speaks the \
+             peer's protocol (e.g. erly-erldist-tls-blocking for a TLS \
+             peer) to poll it.",
             self.node_name,
         );
         true
@@ -1429,14 +1529,16 @@ impl OtpFixture {
 
     /// Whether the peer booted with `-proto_dist inet_tls`.
     ///
-    /// A TLS-only node rejects every plaintext dist handshake with a TLS
-    /// alert, so the helpers that poll over a plaintext connection --
+    /// This reports the boot flag and nothing else. The helpers that
+    /// poll over a plaintext connection --
     /// [`OtpFixture::wait_for_applications`] and
-    /// [`OtpFixture::wait_for_registered_name`] -- cannot work against
-    /// one. Both check this flag and return `false` immediately rather
-    /// than retrying until the budget expires. Tests that need to poll a
-    /// TLS peer must drive `erly-erldist-tls-blocking` themselves; the
-    /// harness library links only the plaintext client.
+    /// [`OtpFixture::wait_for_registered_name`] -- gate on the broader
+    /// "cannot take a plaintext dist connection" predicate, which
+    /// [`OtpNodeSpec::skip_application_readiness`] also sets. Both
+    /// return `false` immediately for such a peer rather than retrying
+    /// until the budget expires. Tests that need to poll a TLS peer
+    /// must drive `erly-erldist-tls-blocking` themselves; the harness
+    /// library links only the plaintext client.
     pub fn is_tls(&self) -> bool {
         self.tls
     }
@@ -2650,6 +2752,31 @@ mod node_spec_builder_tests {
             "with_tls must auto-chain skip_application_readiness"
         );
         assert!(spec.tls.is_some(), "with_tls populates the tls field");
+    }
+
+    #[test]
+    fn plaintext_pollable_covers_both_opt_out_paths() {
+        // `plaintext_pollable` is what gates the polling helpers'
+        // fast decline. Keying it on `tls` alone would leave the
+        // documented direct-use path -- `skip_application_readiness`
+        // without `with_tls` -- burning the caller's whole budget on
+        // handshakes the peer never answers.
+        assert!(
+            OtpNodeSpec::new("plain").plaintext_pollable(),
+            "a default spec boots a plaintext-reachable peer"
+        );
+        assert!(
+            !OtpNodeSpec::new("tls")
+                .with_tls(OtpTlsConfig::default())
+                .plaintext_pollable(),
+            "with_tls opts out"
+        );
+        assert!(
+            !OtpNodeSpec::new("custom_proto")
+                .skip_application_readiness()
+                .plaintext_pollable(),
+            "skip_application_readiness alone opts out too"
+        );
     }
 
     #[test]

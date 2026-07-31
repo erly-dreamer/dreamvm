@@ -254,3 +254,83 @@ fn from_specs_seven_node_cluster_above_v1_cap() {
         );
     }
 }
+
+/// `from_specs` promises each node boots from its own spec verbatim.
+/// Prove it on a field whose effect is observable from the outside:
+/// `with_companion_library` stages `erly_companion.beam` into a
+/// per-node tempdir and threads it as `-pa`, so `code:which/1` answers
+/// with a charlist path on the node that asked for it and the atom
+/// `non_existing` on the node that did not.
+///
+/// The cluster path used to build its `erl` command inline, dropping
+/// every per-node field except `cookie`, `eval`, and `net_ticktime` --
+/// under which this test sees `non_existing` on both nodes.
+#[test]
+fn from_specs_honours_per_node_companion_library() {
+    let spec = OtpClusterSpec::from_specs(vec![
+        OtpNodeSpec::new("percomp_with").with_companion_library(),
+        OtpNodeSpec::new("percomp_without"),
+    ]);
+
+    let cluster = match OtpFixture::start_cluster(&spec) {
+        Some(c) => c,
+        None => return,
+    };
+    let nodes = cluster.nodes();
+    assert_eq!(nodes.len(), 2);
+
+    assert!(
+        matches!(code_which(&nodes[0], "erly_companion"), Term::List { .. }),
+        "nodes[0] asked for the companion library; code:which/1 must \
+         answer with the staged .beam path"
+    );
+    match &code_which(&nodes[1], "erly_companion") {
+        Term::Atom(a) if a.as_str() == "non_existing" => {}
+        other => panic!(
+            "nodes[1] did not ask for the companion library; \
+             code:which/1 must answer `non_existing`, got: {other:?}"
+        ),
+    }
+}
+
+/// Call `code:which(Module)` on `fixture` and return the raw reply.
+fn code_which(fixture: &OtpFixture, module: &str) -> Term {
+    let identity = fixture.local_identity("cluster_which_probe");
+    let peer = fixture.peer_node_name();
+    let opts = fixture.connect_options();
+
+    let mut conn = erly_erldist_blocking::connect(&identity, &peer, fixture.cookie(), &opts)
+        .expect("dist connect for code:which/1");
+    let caller = LocalCaller::try_from(&identity).expect("nonzero creation from local_identity");
+    let mut rpc = Rpc::new(caller, false);
+
+    let (pending_id, msg) = rpc.call(
+        Atom::known("code"),
+        Atom::known("which"),
+        Term::List {
+            elements: vec![Term::Atom(
+                Atom::from_utf8(module.as_bytes()).expect("module name is a valid atom"),
+            )],
+            tail: Box::new(Term::Nil),
+        },
+    );
+    erly_erldist_blocking::DistConnection::send(&mut conn, msg).expect("send code:which/1 RPC");
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let now = Instant::now();
+        assert!(now < deadline, "code:which/1 RPC timed out");
+        let remaining = deadline.saturating_duration_since(now);
+        let events = conn
+            .poll(remaining.min(Duration::from_millis(200)))
+            .expect("poll");
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return reply,
+            Status::Pending => continue,
+            Status::Unknown => panic!("connection dropped before code:which/1 reply"),
+        }
+    }
+}
