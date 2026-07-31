@@ -73,6 +73,23 @@ Node-bound construction belongs on `erly-node-tokio` because this
 layer-5 crate cannot depend upward on the layer-7 node crate. That
 entry point is shipped as `Node::start_port_info_tokio`.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `ConnectOptions`, `DistTokioError` (from `erly-erldist-tokio`) --
+  `DistTokioError` is the `Connect` error payload; `ConnectOptions` is a
+  `connect` argument.
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
+  argument; `ZeroCreation` is an error-variant payload.
+- `NodeName`, `Port` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+
 ## Out of scope
 
 - Sans-io encoding and decoding, which live in `erly-port-info`.
