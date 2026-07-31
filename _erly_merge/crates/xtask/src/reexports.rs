@@ -28,9 +28,11 @@
 //!
 //! - a public struct field or enum-variant field,
 //! - a public function or inherent-method signature (input or output),
-//! - a public type alias, associated type, `const` or `static`,
+//! - a public type alias, associated type (its default *and* its
+//!   bounds), free `const`, associated `const`, or `static`,
 //! - a bound or default on a public type definition's own generic
-//!   parameters (`pub struct FleetSession<'a, A: erly_erldist::Adapter>`).
+//!   parameters (`pub struct FleetSession<'a, A: erly_erldist::Adapter>`),
+//! - a public trait's supertraits (`pub trait Foo: erly_erldist::Adapter`).
 //!
 //! Trait-impl method signatures are deliberately *not* counted: their
 //! types come from the trait's own definition, and the consumer reaches
@@ -71,6 +73,24 @@
 //! `check-msrv`, which likewise needs a toolchain the day-to-day build
 //! does not use; the second is seconds once warm.
 //!
+//! # Which features
+//!
+//! `--all-features`. The rule is about what a consumer can be handed,
+//! and a consumer who turns a feature on is handed the feature's types
+//! on the same terms as any other. Measuring the default set instead
+//! made coverage an accident of cargo's workspace feature unification:
+//! `erly-otp-harness`'s `mock` is off by default and `MockAdapter` --
+//! which `AGENTS.md` makes the canonical shared mock for every
+//! phase-9.5 wrapper -- was not in its JSON at all, while
+//! `erly-erldist`'s `test-helpers` *was*, because another member
+//! happened to enable it. Neither outcome was a decision.
+//!
+//! The residue this leaves is genuine: a crate with mutually exclusive
+//! features cannot be measured in one pass, and one with a feature that
+//! does not build under `--all-features` fails the doc build outright.
+//! The workspace has neither today. If one appears, the honest fix is
+//! to measure that crate in a second pass, not to narrow the sweep.
+//!
 //! # The baseline
 //!
 //! Resolving the workspace as it stands turns up several hundred of
@@ -85,10 +105,22 @@
 //!
 //! Reasons are free text and exist to be read in review. `todo:` marks
 //! debt; anything else is a deliberate exemption and has to argue for
-//! itself. `--write-baseline` writes `todo:unreviewed` for anything it
-//! has not seen before, and the gate *rejects* that exact marker, so
-//! `check-reexports --write-baseline && git commit` cannot launder a
-//! fresh gap into the ledger without someone writing down what it is.
+//! itself. Two reasons the gate acts on itself, both compared with
+//! case, whitespace and hyphens ignored so a hand-typed variant is not
+//! a way round them:
+//!
+//! - `todo:unreviewed` is what `--write-baseline` writes for a gap it
+//!   has not seen before, and the gate *rejects* it, so
+//!   `check-reexports --write-baseline && git commit` cannot launder a
+//!   fresh gap into the ledger without someone writing down what it is.
+//! - `todo:pre-dates-the-gate` is the one reason that is checkable
+//!   without judgement, because it is not a claim about the code: it
+//!   says the gap is already carried on the integration branch. The
+//!   gate reads that branch's committed ledger and fails on any line
+//!   claiming it that the branch does not have. Six lines in the first
+//!   generation of this file claimed it for gaps an unmerged same-batch
+//!   commit had just introduced; this is the arithmetic that catches
+//!   that, and it needs no rustdoc at all.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -109,6 +141,11 @@ const DOC_TARGET_DIR: &str = "target/rustdoc-json";
 /// The gate rejects it, so a regeneration cannot quietly become an
 /// exemption.
 const UNREVIEWED: &str = "todo:unreviewed";
+
+/// Reason claiming a gap was already on the integration branch when the
+/// gate started measuring. Unlike every other reason it is checkable
+/// without judgement -- see [`pre_dates_reference`].
+const PRE_DATES: &str = "todo:pre-dates-the-gate";
 
 /// One missing re-export: consumer crate, and the foreign type it
 /// mentions but does not make nameable.
@@ -164,7 +201,7 @@ pub fn check(write_baseline: bool) -> Result<(), String> {
                  to delete them.\n  \
                  Re-run the doc build to see why it produced nothing:\n    \
                  RUSTDOCFLAGS='-Zunstable-options --output-format json' \
-                 cargo doc --workspace --no-deps --lib",
+                 cargo doc --workspace --no-deps --lib --all-features",
                 json_path.display()
             ));
         }
@@ -185,7 +222,12 @@ pub fn check(write_baseline: bool) -> Result<(), String> {
     if write_baseline {
         return write_baseline_file(&gaps, &baseline, &baseline_path);
     }
-    report(&gaps, &baseline, &baseline_path)
+    report(
+        &gaps,
+        &baseline,
+        &baseline_path,
+        pre_dates_reference(&root).as_ref(),
+    )
 }
 
 /// Rewrite the ledger from the measured gaps.
@@ -211,9 +253,19 @@ fn write_baseline_file(
          # Most of these are debt, not judgements. The ledger is what let the\n\
          # rule start being enforced without a several-hundred-line sweep first;\n\
          # `todo:` marks a line in that bucket. Any other reason is a deliberate\n\
-         # exemption and has to argue for itself. `todo:unreviewed` is what\n\
-         # `--write-baseline` writes for a gap it has not seen before, and the\n\
-         # gate rejects it, so a regeneration cannot be committed as-is.\n\
+         # exemption and has to argue for itself.\n\
+         #\n\
+         # Two reasons the gate acts on itself, matched with case, whitespace and\n\
+         # hyphens ignored so a respelling is not a way round them:\n\
+         #\n\
+         #   todo:unreviewed          what `--write-baseline` writes for a gap it\n\
+         #                            has not seen before. The gate rejects it, so\n\
+         #                            a regeneration cannot be committed as-is.\n\
+         #   todo:pre-dates-the-gate  a claim that the gap is already carried on\n\
+         #                            the integration branch. The gate reads that\n\
+         #                            branch's own committed ledger and fails on\n\
+         #                            any line claiming it that the branch does\n\
+         #                            not have.\n\
          #\n\
          # The gate fails on any gap missing from this file AND on any line here\n\
          # that no longer describes a real gap, so the ledger only shrinks. Fix a\n\
@@ -223,11 +275,18 @@ fn write_baseline_file(
          #\n\
          # Regenerating over unmerged work: `--write-baseline` measures the tree\n\
          # you are standing on, so a gap your own branch just introduced is\n\
-         # indistinguishable from one that was always there. `todo:pre-dates-the-gate`\n\
-         # is a claim about `origin/main`, not about your worktree -- check it\n\
-         # against `git merge-base origin/main HEAD` before writing it. Six lines\n\
-         # in the first generation of this file claimed it falsely for gaps a\n\
-         # same-batch commit had introduced.\n\n",
+         # indistinguishable from one that was always there. That is what\n\
+         # `todo:pre-dates-the-gate` is checked against the integration branch\n\
+         # for: six lines in the first generation of this file claimed it falsely\n\
+         # for gaps a same-batch commit had introduced, and the check is pure\n\
+         # arithmetic over this file's own history -- no rustdoc, no judgement.\n\
+         # `ERLY_REEXPORT_BASELINE_REF` names the branch; `origin/main` then\n\
+         # `main` by default. Standing directly on the integration branch makes\n\
+         # the check vacuous, and the gate says so in its output when it is.\n\
+         #\n\
+         # Surface is measured under `--all-features`. Feature-gated public\n\
+         # surface is still public surface, and measuring the default set made\n\
+         # coverage an accident of cargo's workspace feature unification.\n\n",
     );
     let mut new_entries = 0usize;
     for g in gaps {
@@ -265,6 +324,7 @@ fn report(
     gaps: &[Gap],
     baseline: &BTreeMap<(String, String), String>,
     baseline_path: &Path,
+    pre_dates: Option<&PreDatesReference>,
 ) -> Result<(), String> {
     let measured: BTreeSet<(String, String)> = gaps
         .iter()
@@ -337,7 +397,7 @@ fn report(
     // tool rather than in a habit.
     let unreviewed: Vec<&(String, String)> = baseline
         .iter()
-        .filter(|(_, reason)| reason.trim() == UNREVIEWED)
+        .filter(|(_, reason)| is_marker(reason, UNREVIEWED))
         .map(|(k, _)| k)
         .collect();
     if !unreviewed.is_empty() {
@@ -362,9 +422,62 @@ fn report(
         }
     }
 
+    // `todo:pre-dates-the-gate` is the one reason the gate can check
+    // mechanically, because it is not a claim about the code at all: it
+    // says the gap is already carried on the integration branch. Either
+    // that branch's ledger has the line or it does not. No rustdoc, no
+    // judgement -- and the first generation of this file got six of them
+    // wrong, all of which this arithmetic would have caught.
+    let unverifiable: Vec<&(String, String)> = match pre_dates {
+        Some(reference) => baseline
+            .iter()
+            .filter(|(_, reason)| is_marker(reason, PRE_DATES))
+            .map(|(k, _)| k)
+            .filter(|k| !reference.keys.contains(*k))
+            .collect(),
+        None => Vec::new(),
+    };
+    if !unverifiable.is_empty() {
+        let reference = pre_dates.expect("non-empty only when a reference was resolved");
+        if !problems.is_empty() {
+            problems.push('\n');
+        }
+        problems.push_str(&format!(
+            "check-reexports: {} baseline {} `{PRE_DATES}` for a gap `{}` does not carry.\n  \
+             That reason is a claim about the integration branch, not about your \
+             worktree: it says the gap was already there. These were measured off a \
+             tree that has your own unmerged work in it, so a mention your branch \
+             introduced is indistinguishable from one that was always there -- which \
+             is exactly how six lines in the first generation of this ledger came to \
+             claim it falsely.\n  \
+             Fix the gap with a root `pub use`, or replace the reason with what the \
+             gap actually is:\n",
+            unverifiable.len(),
+            if unverifiable.len() == 1 {
+                "entry claims"
+            } else {
+                "entries claim"
+            },
+            reference.revision,
+        ));
+        for (crate_name, key) in unverifiable {
+            problems.push_str(&format!("  {crate_name}\t{key}\n"));
+        }
+    }
+
     if problems.is_empty() {
+        let provenance = match pre_dates {
+            Some(reference) => format!(
+                ", `{PRE_DATES}` claims checked against `{}`",
+                reference.revision
+            ),
+            None => format!(
+                ", `{PRE_DATES}` claims UNCHECKED -- no reachable revision carries a \
+                 ledger to compare against (set ERLY_REEXPORT_BASELINE_REF to one that does)"
+            ),
+        };
         eprintln!(
-            "check-reexports: ok ({} gaps, all carried in the baseline)",
+            "check-reexports: ok ({} gaps, all carried in the baseline{provenance})",
             gaps.len()
         );
         Ok(())
@@ -403,7 +516,24 @@ fn build_rustdoc_json(root: &Path, toolchain: &str) -> Result<PathBuf, String> {
     let target_dir = root.join(DOC_TARGET_DIR);
     let status = Command::new("cargo")
         .current_dir(root)
-        .args(["doc", "--workspace", "--no-deps", "--lib", "--quiet"])
+        // `--all-features`: without it the measured surface is whatever
+        // the default feature set plus cargo's workspace feature
+        // unification happens to turn on, which is an accident of who
+        // depends on whom. `erly-otp-harness`'s `mock` feature is off by
+        // default and `MockAdapter` -- the shared mock AGENTS.md makes
+        // canonical for every phase-9.5 wrapper -- did not appear in its
+        // JSON at all, while `erly-erldist`'s `test-helpers` did appear,
+        // pulled in by another member. Feature-gated surface is still
+        // surface; a consumer who turns the feature on gets handed the
+        // same types.
+        .args([
+            "doc",
+            "--workspace",
+            "--no-deps",
+            "--lib",
+            "--all-features",
+            "--quiet",
+        ])
         // `RUSTUP_TOOLCHAIN` rather than the `+toolchain` argument: mise's
         // env export sets `RUSTUP_TOOLCHAIN` for this workspace, and an
         // inherited value would otherwise win over `rust-toolchain.toml`
@@ -417,7 +547,7 @@ fn build_rustdoc_json(root: &Path, toolchain: &str) -> Result<PathBuf, String> {
         return Err(format!(
             "rustdoc JSON build failed (exit {}); re-run with\n  \
              RUSTUP_TOOLCHAIN={toolchain} RUSTDOCFLAGS='-Zunstable-options --output-format json' \
-             CARGO_TARGET_DIR={} cargo doc --workspace --no-deps --lib\n  \
+             CARGO_TARGET_DIR={} cargo doc --workspace --no-deps --lib --all-features\n  \
              to see the diagnostics",
             status.code().unwrap_or(-1),
             target_dir.display()
@@ -462,11 +592,14 @@ fn id_key(v: &Value) -> Option<String> {
 ///
 /// Reading `"trait"` is safe here because the callers hand this
 /// function signature, field, alias and associated-type nodes plus the
-/// *parameter list* of a public type definition -- never a free
-/// function's generics or a `where` clause, where a `"trait"` key would
-/// be a bound the caller never spells. Inside a signature the only ways
-/// a `"trait"` key can appear are the three above, and all three are
-/// the trait standing in type position.
+/// *parameter list* of a public type definition and a public trait's
+/// supertrait list -- never a free function's generics or a `where`
+/// clause, where a `"trait"` key would be a bound the caller never
+/// spells. Inside a signature the only ways a `"trait"` key can appear
+/// are the three above, and all three are the trait standing in type
+/// position. In a parameter list, a supertrait list or an associated
+/// type's bounds it is a bound the *implementor* has to spell, which is
+/// surface in the same sense.
 fn type_refs(node: &Value, out: &mut BTreeSet<String>) {
     match node {
         Value::Object(map) => {
@@ -717,18 +850,38 @@ fn analyse_crate(
         } else if let Some(a) = inner.get("type_alias") {
             type_refs(a.get("type").unwrap_or(&Value::Null), &mut refs);
             format!("type {name}")
-        } else if let Some(c) = inner.get("constant") {
+        } else if let Some(c) = inner.get("constant").or_else(|| inner.get("assoc_const")) {
+            // rustdoc splits consts across two keys: `constant` for a free
+            // one, `assoc_const` for one in an `impl` or `trait` body. Both
+            // spell a type the reader of `Type::NAME` has to be able to
+            // name -- `erly-cluster`'s
+            // `pub const DEFAULT: &'static [erly_process_info::Item]` is
+            // the in-tree instance, and reading only `constant` never saw
+            // it.
             type_refs(c.get("type").unwrap_or(&Value::Null), &mut refs);
             format!("const {name}")
         } else if let Some(s) = inner.get("static") {
             type_refs(s.get("type").unwrap_or(&Value::Null), &mut refs);
             format!("static {name}")
         } else if let Some(a) = inner.get("assoc_type") {
+            // The default (`type Foo = Bar;`) and the bounds
+            // (`type Foo: Bar;`) are both surface: an implementor has to
+            // satisfy the bound, so it has to be able to spell it.
             if let Some(t) = a.get("type") {
                 type_refs(t, &mut refs);
             }
+            if let Some(b) = a.get("bounds") {
+                type_refs(b, &mut refs);
+            }
             format!("associated type {name}")
-        } else if let Some((keyword, params)) = type_generic_params(inner) {
+        } else if let Some((keyword, params, supertraits)) = type_own_bounds(inner) {
+            // A trait carries two lists, and they read differently in a
+            // diagnostic, so each is recorded under its own site.
+            if let Some(supers) = supertraits {
+                let mut super_refs = BTreeSet::new();
+                type_refs(supers, &mut super_refs);
+                record(super_refs, format!("trait {name} supertraits"), loc.clone());
+            }
             type_refs(params, &mut refs);
             format!("{keyword} {name} generic parameters")
         } else {
@@ -751,25 +904,34 @@ fn analyse_crate(
     Ok(gaps.into_values().collect())
 }
 
-/// The generic *parameter list* of a public type definition, with the
-/// keyword to print alongside it.
+/// The bounds a public type definition imposes *on its own declaration*:
+/// its generic parameter list, plus a trait's supertrait list. Returns
+/// the keyword to print alongside them.
 ///
 /// A caller who wants to name `FleetSession<'_, A>` -- store it in a
 /// struct, return it, write a helper over it -- has to satisfy `A:
 /// Adapter`, and so has to be able to spell `Adapter`. That makes a
 /// type's own parameters surface in the same sense as its fields.
 ///
+/// Supertraits are the same obligation one step over: nobody can write
+/// `impl Foo for X` for `pub trait Foo: erly_erldist::Adapter` without
+/// naming `Adapter`. rustdoc puts them in `trait.bounds`, a sibling of
+/// `trait.generics`, so reading only the parameter list never saw them.
+/// There are none over a workspace crate today -- every supertrait in
+/// the workspace is `Send` / `Sync` / `Read` / `Write` / `Sized` /
+/// `Error` -- but the key was simply unread, which is a blind spot
+/// rather than a clean result.
+///
 /// `where` predicates are deliberately excluded, as are free-function
 /// generics: a function's caller passes a concrete argument and never
 /// writes the bound down.
-fn type_generic_params(inner: &Value) -> Option<(&'static str, &Value)> {
+fn type_own_bounds(inner: &Value) -> Option<(&'static str, &Value, Option<&Value>)> {
     for keyword in ["struct", "enum", "union", "trait"] {
-        if let Some(params) = inner
-            .get(keyword)
-            .and_then(|body| body.get("generics"))
-            .and_then(|g| g.get("params"))
-        {
-            return Some((keyword, params));
+        let Some(body) = inner.get(keyword) else {
+            continue;
+        };
+        if let Some(params) = body.get("generics").and_then(|g| g.get("params")) {
+            return Some((keyword, params, body.get("bounds")));
         }
     }
     None
@@ -850,9 +1012,112 @@ fn load_baseline(path: &Path) -> Result<BTreeMap<(String, String), String>, Stri
                 n + 1
             ));
         }
-        out.insert((crate_name.to_string(), key.to_string()), reason);
+        // Two lines for one `(crate, key)` cannot both be honoured: the
+        // second silently wins and its predecessor's reason -- possibly a
+        // real exemption, possibly a `todo:` someone was tracking -- is
+        // gone from the map while still sitting in the file, where review
+        // reads it. `analyse_crate` already fails loud when two *types*
+        // collapse onto one ledger key, on exactly this principle; the
+        // ledger's own parser was the one place that quietly collapsed.
+        if let Some(prior) = out.insert((crate_name.to_string(), key.to_string()), reason) {
+            return Err(format!(
+                "{}:{}: duplicate ledger entry for `{crate_name} {key}`.\n  \
+                 An earlier line already carries a reason for it (`{prior}`), and one \
+                 gap cannot hold two verdicts -- the later line would silently win.\n  \
+                 Delete one, or merge the two reasons into a single line.",
+                path.display(),
+                n + 1
+            ));
+        }
     }
     Ok(out)
+}
+
+/// Does `reason` spell `marker`, ignoring case, whitespace and hyphens?
+///
+/// `load_baseline` splits on whitespace and rejoins with single spaces,
+/// so a reason is already collapsed -- but `todo: unreviewed` and
+/// `todo:unreviewed` are two *different* collapsed strings, and only the
+/// second was rejected. A hand-typed space defeated the check. The
+/// markers are a fixed vocabulary the gate acts on, not free text, so
+/// they are compared with case, whitespace and hyphens removed:
+/// `todo:pre-dates-the-gate` and `todo: pre dates the gate` are the same
+/// claim and get the same treatment. Anything with extra words is not a
+/// marker and falls through to review, which is where free text belongs.
+fn is_marker(reason: &str, marker: &str) -> bool {
+    let strip = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    strip(reason) == strip(marker)
+}
+
+/// The ledger as of the revision a `todo:pre-dates-the-gate` claim is
+/// implicitly about, with the revision named for the diagnostic.
+struct PreDatesReference {
+    revision: String,
+    keys: BTreeSet<(String, String)>,
+}
+
+/// Read the ledger out of a git revision, if that revision has one.
+///
+/// `Ok(None)` means the revision resolves but carries no ledger, or does
+/// not resolve at all -- both are "no reference available", neither is
+/// an error in the gate's own terms.
+fn baseline_at(root: &Path, revision: &str) -> Option<BTreeSet<(String, String)>> {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["show", &format!("{revision}:{BASELINE_PATH}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| {
+                let mut parts = l.split_whitespace();
+                Some((parts.next()?.to_string(), parts.next()?.to_string()))
+            })
+            .collect(),
+    )
+}
+
+/// Pick the revision to measure `todo:pre-dates-the-gate` claims against.
+///
+/// The claim is by construction a claim about the *integration branch*,
+/// never about the worktree you are standing on -- which is exactly how
+/// six lines in the first generation of this ledger came to record gaps
+/// that an unmerged same-batch commit had just introduced. Checking it
+/// needs no rustdoc and no judgement: the `(crate, key)` either appears
+/// in the integration branch's committed ledger or it does not.
+///
+/// `origin/main` first, because that is what "already landed" means once
+/// the work is published. `main` second, because this workspace runs long
+/// unpushed batches in per-agent worktrees, where `origin/main` can
+/// predate the ledger entirely and `main` is the branch point that
+/// matters. `ERLY_REEXPORT_BASELINE_REF` overrides both.
+///
+/// Working *directly on* the integration branch makes the check vacuous
+/// -- the reference is your own HEAD. That is a real limit and it is
+/// stated in the output rather than papered over; the branch-per-chunk
+/// flow is where the check bites.
+fn pre_dates_reference(root: &Path) -> Option<PreDatesReference> {
+    let candidates: Vec<String> = match std::env::var("ERLY_REEXPORT_BASELINE_REF") {
+        Ok(r) => vec![r],
+        Err(_) => vec!["origin/main".to_string(), "main".to_string()],
+    };
+    for revision in candidates {
+        if let Some(keys) = baseline_at(root, &revision) {
+            return Some(PreDatesReference { revision, keys });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1271,6 +1536,7 @@ mod tests {
             &[gap("erly-demo", "erly_etf::Term")],
             &BTreeMap::new(),
             Path::new("baseline.txt"),
+            None,
         )
         .unwrap_err();
         assert!(err.contains("erly_etf::Term"), "{err}");
@@ -1285,7 +1551,7 @@ mod tests {
             ("erly-demo".to_string(), "erly_etf::Term".to_string()),
             "todo".to_string(),
         )]);
-        let err = report(&[], &baseline, Path::new("baseline.txt")).unwrap_err();
+        let err = report(&[], &baseline, Path::new("baseline.txt"), None).unwrap_err();
         assert!(err.contains("no longer describes a real gap"), "{err}");
         assert!(err.contains("erly_etf::Term"), "{err}");
     }
@@ -1300,6 +1566,7 @@ mod tests {
             &[gap("erly-demo", "erly_etf::Term")],
             &baseline,
             Path::new("baseline.txt"),
+            None,
         )
         .unwrap();
     }
@@ -1318,9 +1585,251 @@ mod tests {
             &[gap("erly-demo", "erly_etf::Term")],
             &baseline,
             Path::new("baseline.txt"),
+            None,
         )
         .unwrap_err();
         assert!(err.contains(UNREVIEWED), "{err}");
         assert!(err.contains("erly_etf::Term"), "{err}");
+    }
+
+    /// The marker was matched by exact string while reasons are
+    /// whitespace-normalised on the way in, so one hand-typed space --
+    /// `todo: unreviewed` -- walked straight past the check that exists
+    /// to stop exactly that.
+    #[test]
+    fn an_unreviewed_marker_with_stray_whitespace_still_fails() {
+        for spelling in ["todo: unreviewed", "TODO:UNREVIEWED", "todo : un-reviewed"] {
+            let baseline = BTreeMap::from([(
+                ("erly-demo".to_string(), "erly_etf::Term".to_string()),
+                spelling.to_string(),
+            )]);
+            let err = report(
+                &[gap("erly-demo", "erly_etf::Term")],
+                &baseline,
+                Path::new("baseline.txt"),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains(UNREVIEWED), "`{spelling}` passed: {err}");
+        }
+    }
+
+    /// A reason that merely *mentions* the marker is free text and
+    /// belongs to review, not to the gate. Normalising must not widen
+    /// into substring matching.
+    #[test]
+    fn a_reason_that_only_mentions_a_marker_is_not_the_marker() {
+        let baseline = BTreeMap::from([(
+            ("erly-demo".to_string(), "erly_etf::Term".to_string()),
+            "was todo:unreviewed, now a deliberate exemption: sealed trait".to_string(),
+        )]);
+        report(
+            &[gap("erly-demo", "erly_etf::Term")],
+            &baseline,
+            Path::new("baseline.txt"),
+            None,
+        )
+        .unwrap();
+    }
+
+    fn reference(revision: &str, keys: &[(&str, &str)]) -> PreDatesReference {
+        PreDatesReference {
+            revision: revision.into(),
+            keys: keys
+                .iter()
+                .map(|(c, k)| ((*c).to_string(), (*k).to_string()))
+                .collect(),
+        }
+    }
+
+    /// `todo:pre-dates-the-gate` is a claim about the integration
+    /// branch, and the integration branch's own ledger settles it. No
+    /// rustdoc, no judgement: this is the arithmetic that would have
+    /// caught the six lines the first generation of the file got wrong.
+    #[test]
+    fn a_false_pre_dates_claim_fails_the_gate() {
+        let baseline = BTreeMap::from([(
+            ("erly-demo".to_string(), "erly_etf::Term".to_string()),
+            PRE_DATES.to_string(),
+        )]);
+        let err = report(
+            &[gap("erly-demo", "erly_etf::Term")],
+            &baseline,
+            Path::new("baseline.txt"),
+            Some(&reference("origin/main", &[])),
+        )
+        .unwrap_err();
+        assert!(err.contains(PRE_DATES), "{err}");
+        assert!(err.contains("origin/main"), "{err}");
+        assert!(err.contains("erly_etf::Term"), "{err}");
+    }
+
+    #[test]
+    fn a_true_pre_dates_claim_passes() {
+        let baseline = BTreeMap::from([(
+            ("erly-demo".to_string(), "erly_etf::Term".to_string()),
+            PRE_DATES.to_string(),
+        )]);
+        report(
+            &[gap("erly-demo", "erly_etf::Term")],
+            &baseline,
+            Path::new("baseline.txt"),
+            Some(&reference(
+                "origin/main",
+                &[("erly-demo", "erly_etf::Term")],
+            )),
+        )
+        .unwrap();
+    }
+
+    /// Same hole as the `todo:unreviewed` one: the claim has to be the
+    /// claim however it is spelled, or the check is one keystroke of
+    /// paraphrase away from inert.
+    #[test]
+    fn a_respelled_pre_dates_claim_is_still_checked() {
+        let baseline = BTreeMap::from([(
+            ("erly-demo".to_string(), "erly_etf::Term".to_string()),
+            "todo: pre dates the gate".to_string(),
+        )]);
+        let err = report(
+            &[gap("erly-demo", "erly_etf::Term")],
+            &baseline,
+            Path::new("baseline.txt"),
+            Some(&reference("main", &[])),
+        )
+        .unwrap_err();
+        assert!(err.contains(PRE_DATES), "{err}");
+    }
+
+    /// Every other reason is free text a human has to read; the gate has
+    /// nothing to say about it and must not invent a verdict.
+    #[test]
+    fn a_non_pre_dates_reason_is_not_measured_against_the_reference() {
+        let baseline = BTreeMap::from([(
+            ("erly-demo".to_string(), "erly_etf::Term".to_string()),
+            "deliberate: the `pub type` alias binds this name already".to_string(),
+        )]);
+        report(
+            &[gap("erly-demo", "erly_etf::Term")],
+            &baseline,
+            Path::new("baseline.txt"),
+            Some(&reference("origin/main", &[])),
+        )
+        .unwrap();
+    }
+
+    /// One gap cannot carry two verdicts. `analyse_crate` already fails
+    /// loud when two types collapse onto one ledger key; the ledger's own
+    /// parser was the remaining place that quietly kept the last writer.
+    #[test]
+    fn a_duplicate_ledger_key_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baseline.txt");
+        std::fs::write(
+            &path,
+            "erly-demo\terly_etf::Term\ttodo:pre-dates-the-gate\n\
+             erly-demo\terly_etf::Term\tdeliberate: sealed\n",
+        )
+        .unwrap();
+        let err = load_baseline(&path).unwrap_err();
+        assert!(err.contains("duplicate ledger entry"), "{err}");
+        assert!(err.contains("todo:pre-dates-the-gate"), "{err}");
+    }
+
+    /// rustdoc splits consts across `constant` (free) and `assoc_const`
+    /// (in an `impl` or a `trait`). Reading only the first missed
+    /// `erly-cluster`'s
+    /// `impl ProcessInfoKeys { pub const DEFAULT: &'static [Item]; }`.
+    #[test]
+    fn an_associated_const_is_counted() {
+        let doc = json!({
+            "root": 0,
+            "index": {
+                "0": {"id": 0, "crate_id": 0, "name": "erly_demo", "span": null,
+                      "inner": {"module": {"is_crate": true, "items": [1], "is_stripped": false}}},
+                "1": {"id": 1, "crate_id": 0, "name": null, "span": null,
+                      "inner": {"impl": {"trait": null,
+                                         "for": {"resolved_path": {"id": 1}},
+                                         "items": [2]}}},
+                "2": {"id": 2, "crate_id": 0, "name": "DEFAULT",
+                      "span": {"filename": "src/process.rs", "begin": [98, 4]},
+                      "inner": {"assoc_const": {
+                          "type": {"slice": {"resolved_path": {"path": "Item", "id": 9}}},
+                          "value": null}}}
+            },
+            "paths": {"9": {"crate_id": 3, "path": ["erly_process_info", "keys", "Item"],
+                            "kind": "enum"}},
+            "external_crates": {"3": {"name": "erly_process_info"}}
+        });
+        let mut libs = libs();
+        libs.insert("erly_process_info".into(), "erly-process-info".into());
+        let gaps = analyse_crate("erly-demo", &doc, &libs).unwrap();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].key, "erly_process_info::Item");
+        assert_eq!(gaps[0].site, "const DEFAULT");
+    }
+
+    /// An associated type's *bounds* are an obligation on the
+    /// implementor, exactly as a struct's parameter bounds are on the
+    /// user. Only the default (`assoc_type.type`) was read.
+    #[test]
+    fn an_associated_types_bound_is_counted() {
+        let doc = json!({
+            "root": 0,
+            "index": {
+                "0": {"id": 0, "crate_id": 0, "name": "erly_demo", "span": null,
+                      "inner": {"module": {"is_crate": true, "items": [1], "is_stripped": false}}},
+                "1": {"id": 1, "crate_id": 0, "name": "Substrate",
+                      "span": {"filename": "src/subject.rs", "begin": [31, 4]},
+                      "inner": {"assoc_type": {
+                          "type": null,
+                          "generics": {"params": [], "where_predicates": []},
+                          "bounds": [{"trait_bound": {
+                              "trait": {"path": "NodeSubstrate", "id": 9},
+                              "generic_params": [], "modifier": "none"}}]}}}
+            },
+            "paths": {"9": {"crate_id": 3,
+                            "path": ["erly_node_substrate", "substrate", "NodeSubstrate"],
+                            "kind": "trait"}},
+            "external_crates": {"3": {"name": "erly_node_substrate"}}
+        });
+        let mut libs = libs();
+        libs.insert("erly_node_substrate".into(), "erly-node-substrate".into());
+        let gaps = analyse_crate("erly-demo", &doc, &libs).unwrap();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].key, "erly_node_substrate::NodeSubstrate");
+        assert_eq!(gaps[0].site, "associated type Substrate");
+    }
+
+    /// Supertraits live in `trait.bounds`, a sibling of
+    /// `trait.generics`, so scanning the parameter list never saw them.
+    /// Nobody can write `impl Foo for X` without naming `Adapter`.
+    #[test]
+    fn a_supertrait_is_counted() {
+        let doc = json!({
+            "root": 0,
+            "index": {
+                "0": {"id": 0, "crate_id": 0, "name": "erly_demo", "span": null,
+                      "inner": {"module": {"is_crate": true, "items": [1], "is_stripped": false}}},
+                "1": {"id": 1, "crate_id": 0, "name": "Foo",
+                      "span": {"filename": "src/lib.rs", "begin": [12, 0]},
+                      "inner": {"trait": {
+                          "is_auto": false, "is_unsafe": false, "is_dyn_compatible": true,
+                          "items": [], "implementations": [],
+                          "generics": {"params": [], "where_predicates": []},
+                          "bounds": [{"trait_bound": {
+                              "trait": {"path": "Adapter", "id": 9},
+                              "generic_params": [], "modifier": "none"}}]}}}
+            },
+            "paths": {"9": {"crate_id": 3, "path": ["erly_erldist", "connection", "Adapter"],
+                            "kind": "trait"}},
+            "external_crates": {"3": {"name": "erly_erldist"}}
+        });
+        let mut libs = libs();
+        libs.insert("erly_erldist".into(), "erly-erldist".into());
+        let gaps = analyse_crate("erly-demo", &doc, &libs).unwrap();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].key, "erly_erldist::Adapter");
+        assert_eq!(gaps[0].site, "trait Foo supertraits");
     }
 }

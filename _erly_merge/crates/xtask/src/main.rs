@@ -107,18 +107,26 @@
 //!   check-reexports            Verify that every workspace type named in a crate's
 //!                              public surface (struct / variant fields, fn and
 //!                              inherent-method signatures including `dyn Trait` and
-//!                              `impl Trait`, aliases, consts, and the bounds on a
-//!                              public type's own generic parameters) is nameable
+//!                              `impl Trait`, aliases, free and associated consts,
+//!                              an associated type's default and bounds, the bounds
+//!                              on a public type's own generic parameters, and a
+//!                              public trait's supertraits) is nameable
 //!                              from that crate's own `lib.rs`, so a consumer never
 //!                              has to add a dependency -- or hunt through a
 //!                              submodule -- just to spell a type it was handed. A
 //!                              `pub use` below the root does not count. Resolves
-//!                              through rustdoc JSON, so it needs a nightly
+//!                              through rustdoc JSON under `--all-features`, so it
+//!                              needs a nightly
 //!                              toolchain (`ERLY_RUSTDOC_TOOLCHAIN` overrides the
 //!                              default `nightly`). Tolerated gaps are listed with a
 //!                              reason in `crates/xtask/reexport-baseline.txt`; the
-//!                              gate fails on unlisted gaps, on stale listings, and
-//!                              on any line still marked `todo:unreviewed`, so the
+//!                              gate fails on unlisted gaps, on stale listings, on
+//!                              duplicate ledger keys, on any line still marked
+//!                              `todo:unreviewed`, and on any line claiming
+//!                              `todo:pre-dates-the-gate` for a gap the integration
+//!                              branch's own ledger does not carry
+//!                              (`ERLY_REEXPORT_BASELINE_REF` names that branch;
+//!                              `origin/main` then `main` by default). So the
 //!                              ledger only shrinks and a regeneration cannot be
 //!                              committed unread. `--write-baseline` regenerates it,
 //!                              preserving existing reasons. Part of `preflight`.

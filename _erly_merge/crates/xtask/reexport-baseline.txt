@@ -9,9 +9,19 @@
 # Most of these are debt, not judgements. The ledger is what let the
 # rule start being enforced without a several-hundred-line sweep first;
 # `todo:` marks a line in that bucket. Any other reason is a deliberate
-# exemption and has to argue for itself. `todo:unreviewed` is what
-# `--write-baseline` writes for a gap it has not seen before, and the
-# gate rejects it, so a regeneration cannot be committed as-is.
+# exemption and has to argue for itself.
+#
+# Two reasons the gate acts on itself, matched with case, whitespace and
+# hyphens ignored so a respelling is not a way round them:
+#
+#   todo:unreviewed          what `--write-baseline` writes for a gap it
+#                            has not seen before. The gate rejects it, so
+#                            a regeneration cannot be committed as-is.
+#   todo:pre-dates-the-gate  a claim that the gap is already carried on
+#                            the integration branch. The gate reads that
+#                            branch's own committed ledger and fails on
+#                            any line claiming it that the branch does
+#                            not have.
 #
 # The gate fails on any gap missing from this file AND on any line here
 # that no longer describes a real gap, so the ledger only shrinks. Fix a
@@ -21,11 +31,18 @@
 #
 # Regenerating over unmerged work: `--write-baseline` measures the tree
 # you are standing on, so a gap your own branch just introduced is
-# indistinguishable from one that was always there. `todo:pre-dates-the-gate`
-# is a claim about `origin/main`, not about your worktree -- check it
-# against `git merge-base origin/main HEAD` before writing it. Six lines
-# in the first generation of this file claimed it falsely for gaps a
-# same-batch commit had introduced.
+# indistinguishable from one that was always there. That is what
+# `todo:pre-dates-the-gate` is checked against the integration branch
+# for: six lines in the first generation of this file claimed it falsely
+# for gaps a same-batch commit had introduced, and the check is pure
+# arithmetic over this file's own history -- no rustdoc, no judgement.
+# `ERLY_REEXPORT_BASELINE_REF` names the branch; `origin/main` then
+# `main` by default. Standing directly on the integration branch makes
+# the check vacuous, and the gate says so in its output when it is.
+#
+# Surface is measured under `--all-features`. Feature-gated public
+# surface is still public surface, and measuring the default set made
+# coverage an accident of cargo's workspace feature unification.
 
 erly-anchor	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-anchor	erly_rpc::Status	todo:pre-dates-the-gate
@@ -506,11 +523,20 @@ erly-node-tokio	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-node-tokio	erly_sys_tokio::SysTokioClient	todo:pre-dates-the-gate
 erly-node-tokio	erly_system_info_tokio::SystemInfoTokioClient	todo:pre-dates-the-gate
 erly-node-tokio	erly_trace_tokio::TraceTokioClient	todo:pre-dates-the-gate
+erly-otp-harness	erly_erldist::DFlags	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
+erly-otp-harness	erly_erldist::DistEvent	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
+erly-otp-harness	erly_erldist::DistMessage	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
 erly-otp-harness	erly_erldist::HandshakeIdentity	todo:pre-dates-the-gate
+erly-otp-harness	erly_erldist::NodeDownReason	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
+erly-otp-harness	erly_erldist::PeerInfo	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
 erly-otp-harness	erly_erldist_blocking::ConnectOptions	todo:pre-dates-the-gate
 erly-otp-harness	erly_etf::Term	todo:pre-dates-the-gate
+erly-otp-harness	erly_rpc::LocalCaller	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
+erly-otp-harness	erly_rpc::Rpc	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
 erly-otp-harness	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
+erly-otp-harness	erly_symbols::Pid	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
+erly-otp-harness	erly_symbols::Ref	todo: MockAdapter surface behind the off-by-default `mock` feature; unmeasured until the gate gained --all-features
 erly-persistent-term	erly_etf::Term	todo:pre-dates-the-gate
 erly-persistent-term-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-persistent-term-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
