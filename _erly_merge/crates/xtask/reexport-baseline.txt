@@ -237,12 +237,7 @@ erly-msacc-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-node-blocking	erly_app_runtime_blocking::AppRuntimeClient	todo:pre-dates-the-gate
 erly-node-blocking	erly_code_blocking::CodeClient	todo:pre-dates-the-gate
 erly-node-blocking	erly_cprof_blocking::CprofClient	todo:pre-dates-the-gate
-erly-node-blocking	erly_epmd_blocking::ConnectOptions	todo:pre-dates-the-gate
 erly-node-blocking	erly_eprof_blocking::EprofClient	todo:pre-dates-the-gate
-erly-node-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-node-blocking	erly_erldist_tls_blocking::TlsAcceptOptions	todo:pre-dates-the-gate
-erly-node-blocking	erly_erldist_tls_blocking::TlsConnectOptions	todo:pre-dates-the-gate
-erly-node-blocking	erly_erldist_tls_blocking::TlsDistBlockingError	todo:pre-dates-the-gate
 erly-node-blocking	erly_file_blocking::FileClient	todo:pre-dates-the-gate
 erly-node-blocking	erly_fprof_blocking::FprofClient	todo:pre-dates-the-gate
 erly-node-blocking	erly_global_blocking::GlobalClient	todo:pre-dates-the-gate

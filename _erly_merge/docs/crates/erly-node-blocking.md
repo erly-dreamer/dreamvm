@@ -1214,7 +1214,20 @@ the crate root, so a consumer needs no direct dependency on the defining crate:
 pub use erly_etf::Term;
 pub use erly_node_substrate::MonitorDownTarget;
 pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
+
+// Transport configuration and error types. `NodeConfig::epmd` / `tls` /
+// `tls_connect` hold the first three; `PeerConnError`'s two variants carry
+// the plaintext and TLS dist errors.
+pub use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+pub use erly_erldist_blocking::DistBlockingError;
+pub use erly_erldist_tls_blocking::{TlsAcceptOptions, TlsConnectOptions, TlsDistBlockingError};
 ```
+
+`ConnectOptions` is aliased to `EpmdConnectOptions` because the workspace has
+two distinct types under that name and this doc references both: the EPMD
+client's (what `NodeConfig::epmd` holds) and `erly-erldist-blocking`'s (what
+`net_ticktime` is threaded into). Same disambiguation `erly-cluster-strategy`
+makes.
 
 Plus `DistConnection` (from `erly-erldist-blocking`) and the
 `SpawnMfa` / `SpawnOpts` / `SpawnRequest` / `SpawnResponse` set (from

@@ -189,3 +189,13 @@ pub use system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
 pub use erly_etf::Term;
 pub use erly_node_substrate::MonitorDownTarget;
 pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
+
+// Transport configuration and error types `NodeConfig` and `PeerConnError`
+// expose. `ConnectOptions` is aliased because the workspace has two distinct
+// types under that name and this crate's own docs reference both: the EPMD
+// client's (what `NodeConfig::epmd` holds) and `erly-erldist-blocking`'s (what
+// `net_ticktime` is threaded into). Same disambiguation `erly-cluster-strategy`
+// makes.
+pub use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+pub use erly_erldist_blocking::DistBlockingError;
+pub use erly_erldist_tls_blocking::{TlsAcceptOptions, TlsConnectOptions, TlsDistBlockingError};
