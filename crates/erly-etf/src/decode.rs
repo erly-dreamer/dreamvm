@@ -968,7 +968,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
     ///
     /// Used for `EXPORT_EXT` arity and `NEW_FUN_EXT` `OldIndex` / `OldUniq`
     /// fields. OTP decodes these via the generic `dec_term` and validates
-    /// `is_small(temp)` (external.c:5000-5007 for export arity,
+    /// `is_small(temp)` (external.c:5004-5010 for export arity,
     /// external.c:5115-5130 for newfun fields), accepting any tag that
     /// produces a fixnum -- including `SMALL_BIG_EXT` and `LARGE_BIG_EXT`
     /// when the bignum value fits the fixnum range. OTP's own encoder

@@ -2232,3 +2232,30 @@ is flagged at the call site (`render.rs::write_native_record`), in the
 scope-doc *Out of scope*, and here. If a consumer ever needs strict
 `ei` `-1`-equivalent behaviour (decline to print) or `ei` itself grows
 a `RECORD_EXT` arm, revisit. See `docs/crates/erly-ei-print.md`.
+
+## Why does erly reject an `EXPORT_EXT` arity of 256 when OTP accepts it?
+
+`erly_etf`'s `decode_export` rejects any arity outside `0..=255` with
+`DecodeError::InvalidExportArity`. OTP does not: `external.c:5004-5010`
+validates only `is_small(temp)` and `arity >= 0`, so a wire value of
+256 -- or of 2^40 -- decodes fine and reaches
+`erts_export_get_or_make_stub`. The only `MAX_ARG` bound anywhere in
+the ETF decode path is at `external.c:6361`, and it bounds
+`NEW_FUN_EXT`'s `num_free`, not export arity.
+
+**Answer.** The cap is erly's own design constraint, not a
+reproduction of OTP's. `Export::arity` is a `u8`, which matches the
+`SMALL_INTEGER_EXT` (`0..=255`) that OTP's own encoder emits for this
+field and matches the real BEAM limit on function arity (`MAX_ARG` is
+255; there is no callable `fun M:F/256`). The alternative -- widening
+the field to `i32` so the type can hold a value no BEAM function can
+have -- buys nothing and pushes the question to every consumer.
+
+Deliberately stricter than OTP, in the same register as the 32 MiB
+compressed-payload cap documented a few lines away in
+`docs/crates/erly-etf.md`. A decoder that fails loud on a value the VM
+could not have produced is the resilience stance
+(`docs/stewardship/resilience.md`); silently widening it would be the
+coercion the same doc rules out. Recorded here because it was
+previously visible only in a code comment in `decode.rs`, which is not
+where someone asks "why did erly reject this?".

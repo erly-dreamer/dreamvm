@@ -106,8 +106,14 @@ covering the OTP-29 tag set we need:
   there is no separate `num_free` field on the `NewFun` struct.
   Decode rejects `num_free > 255`, matching OTP's `MAX_ARG`
   validation before allocating the environment.
-  `EXPORT_EXT` (113) for `fun M:F/A` references. Both as typed
-  variants on `Term`. Construct compiled funs with
+  `EXPORT_EXT` (113) for `fun M:F/A` references, with arity as a
+  `u8`. Decode rejects an arity above 255, which is intentionally
+  stricter than OTP: `external.c:5004-5010` validates only
+  `is_small` and `arity >= 0`, and the sole `MAX_ARG` bound in the
+  decode path (`external.c:6361`) applies to `NEW_FUN_EXT`'s
+  `num_free`. 255 is the real BEAM arity limit, so a wider value
+  describes no callable function; see `docs/by-design.md`. Both as
+  typed variants on `Term`. Construct compiled funs with
   `Term::new_fun(NewFun { ... })`; the helper owns the compact
   boxed storage. Removed `FUN_EXT` (117) is rejected on decode
   with a typed error (not seen in OTP 24+ output).
