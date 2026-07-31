@@ -594,6 +594,15 @@ pub fn static_bif_callext_lowerings() -> u64 {
 static STATIC_ENTRY_NATIVE_COMPLETIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Count of dynamically compiled entries that completed without deopting.
+///
+/// This diagnostic complements the retained-entry counter so generated
+/// executable tests can prove that an exact-source variant used the ordinary
+/// hot dynamic tier rather than retained text or bytecode replay.
+#[cfg(feature = "test-observability")]
+static DYNAMIC_ENTRY_NATIVE_COMPLETIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Count of retained static recursion continuations re-entered natively.
 ///
 /// A nonzero delta proves a parked retained SCC resumed through its linked
@@ -611,6 +620,13 @@ pub fn static_entry_native_attempts() -> u64 {
 #[doc(hidden)]
 pub fn static_entry_native_completions() -> u64 {
     STATIC_ENTRY_NATIVE_COMPLETIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Return how many dynamically compiled entries completed natively.
+#[doc(hidden)]
+#[cfg(feature = "test-observability")]
+pub fn dynamic_entry_native_completions() -> u64 {
+    DYNAMIC_ENTRY_NATIVE_COMPLETIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Return how many retained static recursion continuations resumed natively.
@@ -16414,6 +16430,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             if runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
                 STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            #[cfg(feature = "test-observability")]
+            if !runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
+                DYNAMIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return outcome;
         }
 
@@ -16513,6 +16533,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         }
         if runs_static_code && !deopted && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
             STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(feature = "test-observability")]
+        if !runs_static_code && !deopted && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
+            DYNAMIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         outcome
     }
@@ -16843,6 +16867,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             *fcalls = initial_fcalls.saturating_sub(total_consumed);
             if runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
                 STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            #[cfg(feature = "test-observability")]
+            if !runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
+                DYNAMIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             return outcome;
         }

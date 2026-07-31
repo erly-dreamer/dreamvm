@@ -637,6 +637,10 @@ application telemetry contract. The doc-hidden
 `static_entry_native_resumes` counters distinguish retained-pointer invocation,
 completion without native deopt, and continuation re-entry, so generated and
 focused tests cannot mistake successful bytecode replay for static execution.
+The dynamic-completion counter is stricter: it exists only under the
+non-default `test-observability` feature used by focused generated probes.
+Default and ordinary `unsafe-jit` builds compile out both that atomic and its
+dynamic hot-path increment.
 
 ## Current boundaries
 
@@ -696,5 +700,6 @@ also require both feature modes:
 ```bash
 cargo test -p dreamvm-jit-cranelift
 cargo test -p dreamvm-jit-cranelift --features unsafe-jit
+cargo check -p dreamvm-jit-cranelift --features unsafe-jit,test-observability
 cargo clippy -p dreamvm-jit-cranelift --all-targets --features unsafe-jit -- -D warnings
 ```

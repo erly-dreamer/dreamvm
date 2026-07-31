@@ -93,6 +93,8 @@ pub use artifact_material::{
     DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
     decode_static_artifact_material,
 };
+#[cfg(feature = "test-observability")]
+pub use compiler::dynamic_entry_native_completions;
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
     StaticArtifactEmissionError, StaticModuleArtifact, emit_static_module_artifact,

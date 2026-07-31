@@ -305,9 +305,26 @@ product-decision gate is complete.
 
 ### A4 — certification and product decision
 
+The equivalence gate is a matrix rather than one undifferentiated claim.
+Generated-release tests prove observable behavior against pinned C BEAM and
+assert which native tier did or did not execute. Focused tests cover internal
+ownership and publication invariants that C BEAM does not expose.
+
+| Semantic area | Generated-release differential | Focused certification | Remaining gap |
+| --- | --- | --- | --- |
+| Supported instructions | Retained arithmetic, BIF tail calls, bit syntax, select cases, literals, operand vectors, and map association match pinned C BEAM. The ordinary arithmetic case also runs the same exact-source semantics cold in the interpreter and hot in the dynamic JIT, with mode counters proving all three paths. | Dynamic JIT and interpreter equivalence tests cover the currently admitted instruction families and require real native compilation. | The three-mode generated proof is one ordinary fixnum family, not an exhaustive cross-product of every supported instruction and material family. |
+| Errors | Recursive retained guard replay preserves pinned `error:badarith`; rejected fun and stacktrace entries preserve pinned typed-bytecode behavior. | JIT exception and deopt tests cover native guard, unwind, and replay contracts. | Native error modes do not yet have one generated interpreter/JIT/AOT matrix. |
+| Reductions | A retained self-tail loop and exact-source typed fallback report equal reductions across a scheduler slot. | Dynamic JIT versus interpreter tests cover straight-line, branch, inline, and recursive accounting; retained fused recursion has exact result and reduction coverage across resumes. | One generated workload has not yet compared reductions across all three execution modes. |
+| Closures and local-context ownership | Captured-fun construction can have a retained catalog entry while callable dispatch stays typed with zero native attempts; rejected badarity construction also stays typed. Retained recursive and fused wrappers execute with their linked local contexts, and operand material returns generation-owned terms. | Complete recursive groups, shared fused bodies, shared call-out material ownership, and generation lifetime are pinned directly. | Closure creation is not admitted to native execution, so there is no supported retained-closure execution claim. |
+| Tracing and deopt | Process call tracing keeps ordinary and recursive retained entries on typed bytecode. Ordinary and recursive specialization misses replay to the pinned result, including recursive error replay. | Whole-group demotion and fresh-epoch recovery are pinned for recursive and fused publication. | Broader trace modes and deopt shapes remain open. |
+| Reload and old code | A generated release runs old and replacement generations with pinned C BEAM results and proves old code does not enter retained text. | Reload, delete, purge, VM handoff, exact-generation rejection, and fresh binding after epoch reset cover ordinary, recursive, and fused entries. | The generated old-code proof is one ordinary entry; broader generated recursive and fused old-code matrices remain open. |
+| Concurrent publication | None. Publication is an internal DREAM mechanism with no direct C BEAM observable. | Multi-scheduler ordinary, recursive, and fused tests require scheduler-local complete graphs. Epoch-race tests discard unpublished stale graphs and retry the exact generation after reset. | A generated executable does not yet drive a publication race while differentially checking the post-race result. |
+
 - [ ] Differentially prove interpreter/JIT/AOT equivalence across supported
   instructions, errors, reductions, closures, tracing/deopt, reload, old code,
-  and concurrent publication.
+  and concurrent publication. The matrix above records the current split
+  coverage without treating focused ownership proofs as full generated
+  differentials.
 - [x] Prove reproducible object, manifest, archive-retention, duplicate-symbol,
   dead-stripping, and exact descriptor-discovery behavior in a generated
   executable. Cross-process tests vary paths, timestamps, traversal order,
@@ -476,6 +493,13 @@ descending through native mutual calls. Nonrecursive multi-definition roots are
 certified typed fallback. Generated-release recursive error replay preserves
 `error:badarith` after a deep native guard miss. Focused deopt-backstop coverage
 retires complete recursive and fused publication groups until epoch reset.
+The ordinary retained arithmetic release also runs an exact-source variant
+through three cold wrapper calls, each of which reaches the arithmetic callee
+twice, then runs a fourth call that takes the callee through the dynamic
+hotness threshold. It requires no dynamic cache insertion or completion during
+the interpreter calls, then requires both dynamic compilation and native
+completion on the hot call, while retained-entry counters remain unchanged.
+All three results match the pinned C BEAM output.
 Focused and generated-release old-generation coverage rejects retained text
 before exact bytecode execution. Generated-release fun coverage proves
 `make_fun_env/1` has a retained catalog definition while callable dispatch
