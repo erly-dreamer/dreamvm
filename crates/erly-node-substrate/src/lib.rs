@@ -109,6 +109,15 @@ mod system;
 mod timer;
 mod value_types;
 
+// The protocol, term and identity vocabulary the substrate trait and its
+// event / spawn types hand back: `SpawnOpts::from_erldist_options` takes
+// `SpawnOption`s, `SubstrateEvent::to_term` a `Term`, `monitor` a
+// `MonitorTarget`, `reply_spawn_request` a `Ref`, and the events name
+// peers and processes by `NodeName` / `Pid` / `Atom`.
+pub use erly_erldist::SpawnOption;
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
+
 pub use event::{MonitorDownTarget, SubstrateEvent, try_from_down_object};
 pub use events::{NodeDownCause, PeerDirection, node_down_reason_term};
 pub use options::SpawnOptions;

@@ -418,6 +418,29 @@ Contract test: `crates/erly-node-tokio/tests/substrate.rs` drives the
 guard through the full `NodeSubstrate` surface, parallel to the blocking
 node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 
+### Re-exports
+
+Beyond the substrate and protocol types already re-exported
+(`LinkTarget`, `MonitorTarget`, `NodeSubstrate`, `SendTarget`,
+`SystemMessage`), the crate root names:
+
+- `DistMessage` (`Node::send_raw`), `MonitorDownTarget`
+  (`MailboxEvent::MonitorDown`), `Term` (`decode_gen_call`), and
+  `Atom` / `NodeName` / `Pid` / `Ref` from `erly-symbols` -- the
+  identity types on `NodeConfig`, `NodeError` and the client-host
+  surface.
+- Every capability client a `Node::start_*` method hands back: `Rpc`,
+  `AsyncAnchorClient`, `AppRuntimeClient`, `ClusterTokioClient`,
+  `CodeTokioClient`, `CoverTokioClient`, `CprofTokioClient`,
+  `EprofTokioClient`, `FileTokioClient`, `FprofTokioClient`,
+  `GlobalClient`, `InstrumentTokioClient`, `MsaccTokioClient`,
+  `NetKernelClient`, `PersistentTermTokioClient`, `PgClient`,
+  `PortInfoTokioClient`, `ProcessInfoTokioClient`, `SupervisorClient`,
+  `SysTokioClient`, `SystemInfoTokioClient`, `TraceTokioClient`. A
+  caller that stores a started client in a struct, or names it in a
+  helper's signature, would otherwise need a direct dependency on each
+  capability crate purely to spell what the node handed it.
+
 ## Definition of done for v0.1
 
 - The full public surface implemented per the *Scope* section.

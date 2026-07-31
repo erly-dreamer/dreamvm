@@ -124,42 +124,6 @@ erly-msacc-tokio	erly_msacc::MsaccError	todo:pre-dates-the-gate
 erly-msacc-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-msacc-tokio	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-msacc-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-node-substrate	erly_erldist::SpawnOption	todo:pre-dates-the-gate
-erly-node-substrate	erly_etf::Term	todo:pre-dates-the-gate
-erly-node-substrate	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-node-substrate	erly_symbols::MonitorTarget	todo:pre-dates-the-gate
-erly-node-substrate	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-node-substrate	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-node-substrate	erly_symbols::Ref	todo:pre-dates-the-gate
-erly-node-tokio	erly_anchor_tokio::AsyncAnchorClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_app_runtime_tokio::AppRuntimeClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_cluster_tokio::ClusterTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_code_tokio::CodeTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_cover_tokio::CoverTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_cprof_tokio::CprofTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_eprof_tokio::EprofTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_erldist::DistMessage	todo:pre-dates-the-gate
-erly-node-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-node-tokio	erly_file_tokio::FileTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_fprof_tokio::FprofTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_global_tokio::GlobalClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_instrument_tokio::InstrumentTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_msacc_tokio::MsaccTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_net_kernel_tokio::NetKernelClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_node_substrate::MonitorDownTarget	todo:pre-dates-the-gate
-erly-node-tokio	erly_persistent_term_tokio::PersistentTermTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_pg_tokio::PgClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_port_info_tokio::PortInfoTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_process_info_tokio::ProcessInfoTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-node-tokio	erly_supervisor_tokio::SupervisorClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-node-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-node-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-node-tokio	erly_symbols::Ref	todo:pre-dates-the-gate
-erly-node-tokio	erly_sys_tokio::SysTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_system_info_tokio::SystemInfoTokioClient	todo:pre-dates-the-gate
-erly-node-tokio	erly_trace_tokio::TraceTokioClient	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	nameable at the root already: the crate's `pub type SupervisorHostError` alias binds this type under that exact name, pinned to erly_node_tokio::NodeError, so a `pub use` of the generic form would collide with the alias rather than help anyone

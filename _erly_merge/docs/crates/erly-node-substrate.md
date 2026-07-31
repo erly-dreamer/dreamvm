@@ -61,6 +61,22 @@ caller gets for free" at the codec tier).
 
 ## Scope
 
+### Re-exports
+
+```text
+pub use erly_erldist::SpawnOption;
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
+```
+
+The trait and its value types hand all of these back:
+`SpawnOpts::from_erldist_options` takes `SpawnOption`s,
+`SubstrateEvent::to_term` a `Term`, `monitor` a `MonitorTarget`,
+`reply_spawn_request` a `Ref`, and the events name peers and processes
+by `NodeName` / `Pid` / `Atom`. An implementor or a host driving the
+trait should not need direct dependencies on `erly-erldist`,
+`erly-etf` or `erly-symbols` to spell them.
+
 ### In scope
 
 The trait, its associated types, and the value types the operations

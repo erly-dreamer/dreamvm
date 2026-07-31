@@ -120,7 +120,42 @@ pub use mailbox::{
 pub use node::{Node, NodePeerHandle};
 pub use outbound_capture::{CapturedMessage, CapturedSend};
 // Re-export MonitorTarget so callers can use it without depending on erly-erldist directly.
-pub use erly_erldist::MonitorTarget;
-pub use erly_node_substrate::{LinkTarget, NodeSubstrate, SendTarget, SystemMessage};
+pub use erly_erldist::{DistMessage, MonitorTarget};
+pub use erly_node_substrate::{
+    LinkTarget, MonitorDownTarget, NodeSubstrate, SendTarget, SystemMessage,
+};
+
+// `decode_gen_call` and the raw-send path take `Term`s; the error and
+// config types name nodes, processes and registered names by the
+// `erly-symbols` identity types.
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName, Pid, Ref};
+
+// Every `Node::start_*` method hands back a capability client owned by
+// another crate. A caller that stores one in a struct, or names it in a
+// helper's signature, would otherwise need a direct dependency on each
+// capability crate purely to spell what the node handed it.
+pub use erly_anchor_tokio::AsyncAnchorClient;
+pub use erly_app_runtime_tokio::AppRuntimeClient;
+pub use erly_cluster_tokio::ClusterTokioClient;
+pub use erly_code_tokio::CodeTokioClient;
+pub use erly_cover_tokio::CoverTokioClient;
+pub use erly_cprof_tokio::CprofTokioClient;
+pub use erly_eprof_tokio::EprofTokioClient;
+pub use erly_file_tokio::FileTokioClient;
+pub use erly_fprof_tokio::FprofTokioClient;
+pub use erly_global_tokio::GlobalClient;
+pub use erly_instrument_tokio::InstrumentTokioClient;
+pub use erly_msacc_tokio::MsaccTokioClient;
+pub use erly_net_kernel_tokio::NetKernelClient;
+pub use erly_persistent_term_tokio::PersistentTermTokioClient;
+pub use erly_pg_tokio::PgClient;
+pub use erly_port_info_tokio::PortInfoTokioClient;
+pub use erly_process_info_tokio::ProcessInfoTokioClient;
+pub use erly_rpc::Rpc;
+pub use erly_supervisor_tokio::SupervisorClient;
+pub use erly_sys_tokio::SysTokioClient;
+pub use erly_system_info_tokio::SystemInfoTokioClient;
+pub use erly_trace_tokio::TraceTokioClient;
 pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 pub use substrate_impl::NodeSubstrateGuard;
