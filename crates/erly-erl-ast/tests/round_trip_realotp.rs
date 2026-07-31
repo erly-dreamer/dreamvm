@@ -123,11 +123,18 @@ const ROUND_TRIP_FLOATS: &[(&str, f64)] = &[
     ("one", 1.0),
     ("neg_two", -2.0),
     ("zero", 0.0),
+    // Negative zero: the one value where the unary-minus fold has to
+    // preserve a sign bit rather than a magnitude. Erlang has no negative
+    // literals, so `-0.0` scans as `'-'` applied to `{float, _, 0.0}`;
+    // both `erl_eval` and this test's fold have to give back `-0.0`, not
+    // `0.0`.
+    ("neg_zero", -0.0),
     // Exponent range: Debug would render "1e16" / "1e-10" / "5e-324".
     ("big", 1e16),
     ("small", 1e-10),
     ("denormal_min", 5e-324),
     ("f64_max", f64::MAX),
+    ("f64_min", f64::MIN),
     // Ordinary, already carrying a decimal point in every rendering.
     ("plain", 3.5),
     ("many_digits", 0.1 + 0.2),

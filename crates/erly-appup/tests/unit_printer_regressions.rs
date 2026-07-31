@@ -6,7 +6,7 @@
 
 use erly_appup::{Instruction, print_instruction};
 use erly_erl_term::parse_term;
-use erly_etf::{BigInt, Sign, Term};
+use erly_etf::{BigInt, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
 
 fn sym(s: &str) -> Atom {
@@ -56,4 +56,75 @@ fn render_apply_with_oversized_bignum_does_not_silently_truncate() {
             && parse_term(format!("{rendered}.").as_bytes()).is_err(),
         "oversized bignum placeholder must not round-trip; got:\n{rendered}"
     );
+}
+
+/// Every finite float must print to a literal that re-parses as the
+/// bit-identical `Term::Float`.
+///
+/// Two ways to get this wrong, both of which shipped in this workspace at
+/// some point. `Display` alone strips the fraction of a whole-number float,
+/// and Erlang scans `1` as an integer, so the re-parse yields
+/// `Term::SmallInteger`. `Debug` alone restores the point but switches to
+/// exponent notation at the extremes, and Erlang rejects a mantissa with no
+/// decimal point (`erl_scan:string("1e16.")` is `{illegal, integer}`), so the
+/// re-parse fails outright. The canonical renderer
+/// (`erly_etf::push_float_literal`) is `Display` plus a `.0` suffix; this
+/// test covers both failure ranges.
+#[test]
+fn render_float_round_trips_bit_exactly() {
+    fn collect_floats(term: &Term, out: &mut Vec<f64>) {
+        match term {
+            Term::Float(f) => out.push(f.value()),
+            Term::List { elements, tail } => {
+                for e in elements {
+                    collect_floats(e, out);
+                }
+                collect_floats(tail, out);
+            }
+            Term::Tuple(elems) => {
+                for e in elems {
+                    collect_floats(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for &v in &[
+        1.0_f64,
+        0.0_f64,
+        -0.0_f64,
+        -1.0_f64,
+        100.0_f64,
+        1.5_f64,
+        1e16_f64,
+        1e-10_f64,
+        5e-324_f64,
+        f64::MAX,
+        f64::MIN,
+    ] {
+        let instr = Instruction::Apply {
+            module: sym("m"),
+            function: sym("f"),
+            args: vec![Term::Float(EtfFloat::try_from(v).expect("finite float"))],
+        };
+        let rendered = print_instruction(&instr);
+        let reparsed = parse_term(format!("{rendered}.").as_bytes()).unwrap_or_else(|e| {
+            panic!("float {v:e} rendered as {rendered} does not re-parse: {e}")
+        });
+
+        let mut floats = Vec::new();
+        collect_floats(&reparsed, &mut floats);
+        assert_eq!(
+            floats.len(),
+            1,
+            "float {v:e} rendered as {rendered} re-parsed with no float term: {reparsed:?}"
+        );
+        assert_eq!(
+            floats[0].to_bits(),
+            v.to_bits(),
+            "float {v:e} rendered as {rendered} re-parsed to {}",
+            floats[0]
+        );
+    }
 }

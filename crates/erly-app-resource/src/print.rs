@@ -280,24 +280,6 @@ fn is_reserved_key(name: &str) -> bool {
     )
 }
 
-/// Render an `f64` as an Erlang float literal that round-trips through the
-/// Erlang scanner.
-///
-/// Rust's `f64::to_string` emits integer-valued floats without a fractional
-/// part (`1.0_f64` -> `"1"`), which Erlang would lex as an integer rather
-/// than a float. Append `.0` when the rendering carries no decimal point or
-/// exponent, preserving the float/integer identity through a re-parse.
-fn push_float(out: &mut String, v: f64) {
-    let s = v.to_string();
-    out.push_str(&s);
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        // Covers integer-valued finite floats (e.g. `1`, `-2`). Non-finite
-        // values (`inf`, `-inf`, `NaN`) are rejected by `EtfFloat`
-        // construction so they cannot reach this path.
-        out.push_str(".0");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // String (charlist) printing
 // ---------------------------------------------------------------------------
@@ -363,7 +345,7 @@ fn push_term(out: &mut String, term: &Term) {
                 }
             }
         }
-        Term::Float(f) => push_float(out, f.value()),
+        Term::Float(f) => erly_etf::push_float_literal(out, *f),
         Term::Nil => out.push_str("[]"),
         Term::List { elements, tail } => {
             out.push('[');

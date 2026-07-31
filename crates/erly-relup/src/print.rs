@@ -373,15 +373,7 @@ fn push_term(out: &mut String, term: &Term) -> Result<(), PrintError> {
             }
             out.push_str(&val.to_string());
         }
-        Term::Float(f) => {
-            // Rust's f64::Display strips the decimal point for whole numbers
-            // (e.g. `1.0` -> `"1"`), which is invalid Erlang source: Erlang
-            // floats must always contain a decimal point. The Debug format
-            // ("{:?}") always emits at least one decimal digit.
-            let v = f.value();
-            let s = format!("{v:?}");
-            out.push_str(&s);
-        }
+        Term::Float(f) => erly_etf::push_float_literal(out, *f),
         Term::Nil => out.push_str("[]"),
         Term::List { elements, tail } => {
             // ETF allows LIST_EXT with zero elements and a non-nil tail.

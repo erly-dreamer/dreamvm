@@ -708,28 +708,66 @@ fn test_print_code_change_exotic_extra_surfaces_print_error() {
 // improper list with empty elements
 // ---------------------------------------------------------------------------
 
-/// Float whole numbers must carry a decimal point in Erlang source (`1.0`,
-/// not `1`). Rust's f64::Display strips it; we use {:?} format instead.
+/// Every finite float must print to a literal that re-parses as the
+/// bit-identical `Term::Float`.
+///
+/// Two ways to get this wrong, both of which shipped here at some point.
+/// `Display` alone strips the fraction of a whole-number float, and Erlang
+/// scans `1` as an integer. `Debug` alone restores the point but switches
+/// to exponent notation at the extremes, and Erlang rejects a mantissa
+/// with no decimal point. The canonical renderer
+/// (`erly_etf::push_float_literal`) is `Display` plus a `.0` suffix; this
+/// test covers both failure ranges.
 #[test]
-fn test_print_float_whole_number_has_decimal_point() {
+fn test_print_float_round_trips_bit_exactly() {
+    use erly_erl_term::parse_term;
     use erly_etf::{EtfFloat, Term};
     use erly_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
     use erly_symbols::Atom;
 
     let mod_a = Atom::from_utf8(b"mod_a").unwrap();
 
-    for &v in &[1.0_f64, 0.0_f64, -1.0_f64, 100.0_f64] {
+    for &v in &[
+        1.0_f64,
+        0.0_f64,
+        -0.0_f64,
+        -1.0_f64,
+        100.0_f64,
+        1.5_f64,
+        1e16_f64,
+        1e-10_f64,
+        5e-324_f64,
+        f64::MAX,
+        f64::MIN,
+    ] {
         let float_extra = Term::Float(EtfFloat::try_from(v).expect("finite float"));
         let instr = LowLevelInstruction::CodeChange {
             mode: CodeChangeMode::Up,
             targets: vec![(mod_a.clone(), float_extra)],
         };
         let printed = print_low_level_instruction(&instr)
-            .unwrap_or_else(|e| panic!("print failed for {v}: {e}"));
-        assert!(
-            printed.contains('.'),
-            "float {v} printed as {printed:?} -- missing decimal point"
-        );
+            .unwrap_or_else(|e| panic!("print failed for {v:e}: {e}"));
+
+        let reparsed = parse_term(format!("{printed}.").as_bytes())
+            .unwrap_or_else(|e| panic!("float {v:e} printed as {printed} does not re-parse: {e}"));
+        let Term::Tuple(elems) = &reparsed else {
+            panic!("expected a tuple, got {reparsed:?}");
+        };
+        let Term::List { elements, .. } = &elems[1] else {
+            panic!("expected a target list, got {:?}", elems[1]);
+        };
+        let Term::Tuple(target) = &elements[0] else {
+            panic!("expected a target tuple, got {:?}", elements[0]);
+        };
+        match &target[1] {
+            Term::Float(got) => assert_eq!(
+                got.value().to_bits(),
+                v.to_bits(),
+                "float {v:e} printed as {printed} re-parsed to {}",
+                got.value()
+            ),
+            other => panic!("float {v:e} printed as {printed} re-parsed as {other:?}"),
+        }
     }
 }
 

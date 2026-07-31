@@ -310,6 +310,29 @@ sites `.map_err` to their own error type. Helpers:
   This is the canonical string decoder for BIF replies; `Nil` as the
   empty charlist is explicitly handled.
 
+### Erlang source rendering
+
+- `push_float_literal(&mut String, EtfFloat)` -- appends `EtfFloat` to
+  the buffer as an Erlang source float literal. The single canonical
+  renderer for every pretty-printer in the workspace that emits a float
+  (`erly-appup`, `erly-relup`, `erly-app-resource`, `erly-erl-ast`),
+  in the same spirit as `erly_symbols::push_atom_name` for atom quoting
+  (ADR 0004). ETF is a binary format, so this is the crate's one piece
+  of source syntax; it lives here because the rule leans on the
+  finiteness invariant only `EtfFloat` carries, and taking `EtfFloat`
+  rather than `f64` makes that invariant the caller's problem at
+  construction rather than the renderer's at print time.
+  The rule is `Display` plus a `.0` suffix when `Display` emitted no
+  decimal point. `Display` alone drops the fraction of an integer-valued
+  float (`1.0` -> `1`), and Erlang scans that back as an integer:
+  `erl_scan:string("1.")` is `{ok, [{integer, 1, 1}, {dot, 1}], 1}` on
+  OTP 29. `Debug` alone keeps the point but reaches for exponent
+  notation at the extremes, and Erlang rejects an exponent with no
+  decimal point: `erl_scan:string("1e16.")` is
+  `{error, {1, erl_scan, {illegal, integer}}}`. Rust's `Display` for
+  `f64` never emits exponent notation at any magnitude, so testing for
+  `'.'` alone is sufficient and an `'e'` arm would be dead code.
+
 ### Term ordering
 
 - `compare_terms(&Term, &Term) -> core::cmp::Ordering` -- the canonical

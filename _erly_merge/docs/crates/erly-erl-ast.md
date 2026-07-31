@@ -728,11 +728,12 @@ or carry explicit engineering-bounded deferral:
   an integer-valued float (`1.0` -> `1`, `1e16` ->
   `10000000000000000`), which `erl_scan` reads as an integer
   token, so the printer appends `.0` when its rendering carries
-  neither a `.` nor an exponent. `Debug` is not usable in its
-  place: it switches to exponent notation at the extremes, and
-  `erl_scan` rejects a decimal-point-less mantissa
-  (`erl_scan:string("1e16.")` is
-  `{error, {_, erl_scan, {illegal, integer}}}`).
+  no `.`. `Debug` is not usable in its place: it switches to
+  exponent notation at the extremes, and `erl_scan` rejects a
+  decimal-point-less mantissa (`erl_scan:string("1e16.")` is
+  `{error, {_, erl_scan, {illegal, integer}}}`). The rule itself
+  lives once, in `erly_etf::push_float_literal`; this crate calls
+  it rather than carrying a local copy.
 - **Printer unit tests** (`tests/printer_unit.rs`, 99 tests):
   per-form pretty-printer output assertions.
 - **Differential oracle (ADR 0008).** `tests/erl_ast_oracle.rs`.

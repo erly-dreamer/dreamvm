@@ -641,7 +641,7 @@ fn push_term(out: &mut String, term: &Term) {
                 out.push_str(&val.to_string());
             }
         }
-        Term::Float(f) => out.push_str(&f.value().to_string()),
+        Term::Float(f) => erly_etf::push_float_literal(out, *f),
         Term::Nil => out.push_str("[]"),
         Term::List { elements, tail } => {
             out.push('[');

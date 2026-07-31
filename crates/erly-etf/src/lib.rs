@@ -152,6 +152,7 @@
 mod decode;
 mod encode;
 mod error;
+mod float_literal;
 mod order;
 pub mod portable_hash;
 mod probe;
@@ -164,6 +165,7 @@ pub use encode::{
     encode_with_prefix_opts,
 };
 pub use error::DecodeError;
+pub use float_literal::push_float_literal;
 pub use order::compare_terms;
 pub use probe::probe;
 pub use term::{
