@@ -386,3 +386,78 @@ the entry; we keep ours byte-faithful until upstream changes it.
   The spec should widen `[mfa()]` to admit the three atoms, e.g.
   `[mfa() | send | 'receive' | timeout]`. Documentation-level
   fix; no behaviour change.
+
+---
+
+## `ei_format`: a float's exponent is folded into the value but left for the next term to rescan
+
+- **Project / module:** `erlang/otp`,
+  `lib/erl_interface/src/misc/ei_format.c`
+- **Found while:** building `erly-ei-term` (the `erl_call -a` term
+  dialect).
+- **Status:** noted
+- **Body:**
+
+  `pdigit` (`ei_format.c:161-189`) scans an optional sign, digits,
+  and at most one `.`, and stops at `e`. It then computes the value
+  with `sscanf(start, "%lf", &d)` reading from the mantissa start
+  over the whole remaining input. `sscanf` with `%lf` consumes a
+  trailing exponent, so the value is correct -- but the call passes
+  no `%n`, and `pdigit` never advances `*fmt` past the exponent it
+  just consumed. The value and the cursor disagree about how much
+  input the number occupied.
+
+  At top level this is invisible in practice: `ei_x_format_wo_ver`
+  returns after one term and `erl_call` ignores trailing bytes, so
+  `"1.0e5"` encodes `100000.0` and the leftover `"e5"` is simply
+  dropped.
+
+  Inside a collection it is not invisible. `plist` and `ptuple`
+  resume scanning at the cursor, so the exponent digits become a
+  sibling element. `ei_x_format_wo_ver(&x, "[1.0e5,2]")` produces a
+  `LIST_EXT` of **three** elements -- `100000.0`, `5`, `2` -- and
+  `"[1.0e-5,2]"` produces `1.0e-5`, `-5`, `2`. The caller wrote two
+  elements and gets three, with no error and no diagnostic. The
+  fabricated element is a plausible-looking integer, so it is
+  unlikely to be caught downstream.
+
+  A minimal fix would be to have `pdigit` measure what `sscanf`
+  consumed (`%n`, or a `strtod` with an end pointer) and advance the
+  cursor to match.
+
+---
+
+## `ei_format`: the term scanner recurses per nesting level with no depth guard
+
+- **Project / module:** `erlang/otp`,
+  `lib/erl_interface/src/misc/ei_format.c`
+- **Found while:** building `erly-ei-term`; the faithful Rust
+  transcription inherited the same stack-overflow shape.
+- **Status:** noted
+- **Body:**
+
+  `eiformat` (`ei_format.c:57`), `pformat` (`:60`), `plist` (`:61`),
+  `ptuple` (`:62`), and `pmap` (`:67`) are mutually recursive, and
+  none of them tracks nesting depth. `eiformat` dispatches to `plist`
+  at `:85`, `ptuple` at `:95`, and `pmap` at `:113`; each of those
+  calls back into `eiformat` (`:327`, `:374`, `:410`, `:421`) with
+  work still to do after the call returns, so the nesting recursion
+  is not in tail position and cannot be flattened by the compiler.
+
+  Nesting depth is therefore bounded only by the C stack. A term
+  string consisting of nothing but opening brackets -- for instance
+  40 000 `{` characters -- exhausts it, and the process dies with no
+  opportunity for the caller to recover. `ei_x_format` and
+  `ei_x_format_wo_ver` are public API with an `int` error return, so
+  a caller has every reason to expect a `-1` rather than a crash.
+
+  This matters because `ei_format` is the parser behind
+  `erl_call -a 'Mod Fun Args'`, so the input can arrive from a shell
+  argument, a script, or anything else outside the program that links
+  `libei`.
+
+  The natural fix is the shape the BEAM's own term decoder already
+  uses: `erts/emulator/beam/external.c`'s `dec_term` is iterative
+  over a `WSTACK` and has no depth ceiling. A fixed depth limit would
+  be the wrong fix here -- it would reject terms the rest of OTP
+  accepts.

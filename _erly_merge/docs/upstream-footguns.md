@@ -830,6 +830,64 @@ maintainer action, never an agent one.
   lists in practice; the behaviour is an artifact of a hand-rolled
   scanner and erl_call's "one term, rest ignored" contract.
 
+### A float's exponent is read into the value but not consumed by the cursor
+
+- **Audit:** Are you parsing the `ei_format` dialect and assuming a
+  float literal ends where its value ends? Does your corpus put an
+  exponent float inside a list, tuple, or map -- not just at top
+  level?
+- **What bit us:** `pdigit`
+  (`lib/erl_interface/src/misc/ei_format.c:161-189`) scans an optional
+  sign, digits, and at most one `.`, stopping at `e`. It then computes
+  the value with `sscanf(start, "%lf", &d)` over the whole remaining
+  input, which DOES consume a trailing exponent -- but `sscanf` is
+  called without `%n`, so the cursor is never advanced past it. Value
+  and cursor disagree. At top level that only shows up as trailing
+  bytes (`1.0e5` parses to `100000.0` with `consumed == 3`). Inside a
+  collection the leftover exponent digits are rescanned as the next
+  element, so `[1.0e5,2]` is a **three**-element list
+  `[100000.0, 5, 2]` and `[1.0e-5,2]` is `[1.0e-5, -5, 2]`. Nothing
+  in the input looks like it has three elements.
+- **Mitigation:** `crates/erly-ei-term/src/scan.rs::pdigit` reproduces
+  it exactly -- the value is computed from the mantissa start over the
+  full tail, the cursor stays at the mantissa end. Pinned by the
+  differential oracle against real `ei`
+  (`crates/xtask/oracles/ei-term/inputs.toml`, the two
+  "rescans as a sibling element" entries; `ei`'s own bytes carry
+  `LIST_EXT` with arity 3).
+- **Real upstream bug?** Yes -- recorded in `docs/upstream-issues.md`.
+  The scanner silently fabricates a list element out of bytes it
+  already folded into the previous one.
+
+### The scanner recurses per nesting level with no depth guard
+
+- **Audit:** Are you feeding `ei_x_format` / `ei_x_format_wo_ver` a
+  term string you did not write yourself? Is anything bounding its
+  nesting depth before it gets there?
+- **What bit us:** `eiformat` (`ei_format.c:57`), `pformat` (`:60`),
+  `plist` (`:61`), `ptuple` (`:62`), and `pmap` (`:67`) are mutually
+  recursive C functions, and none of them counts depth. `eiformat`
+  calls `plist` at `:85`, `ptuple` at `:95`, `pmap` at `:113`, and
+  each of those calls back into `eiformat` (`:327`, `:374`, `:410`,
+  `:421`) with work still pending afterwards -- so the nesting
+  recursion is not in tail position and no compiler can flatten it.
+  Depth therefore comes straight off the C stack: a string of nothing
+  but `{` overflows it and the process dies. Our faithful Rust
+  transcription inherited the same shape, and 40 000 bytes of `0x7B`
+  aborted the process with a stack overflow -- worse than a panic,
+  since `catch_unwind` cannot contain it.
+- **Mitigation:** `crates/erly-ei-term/src/scan.rs::scan_term` keeps
+  partially-built collections on an explicit heap frame stack instead
+  of the Rust call stack, preserving the C control flow but bounding
+  depth by memory. Pinned by
+  `crates/erly-ei-term/tests/unit.rs::deep_unterminated_nesting_is_a_typed_error`
+  and `deeply_nested_terms_fit_on_a_small_stack`. Note a fixed depth
+  cap would have been the wrong mitigation: OTP's own term decoder
+  (`erts/emulator/beam/external.c`, `dec_term`) is iterative over a
+  `WSTACK` and imposes no depth ceiling, so a constant would trade a
+  resilience bug for a parity bug.
+- **Real upstream bug?** Yes -- recorded in `docs/upstream-issues.md`.
+
 ### `>=128`-character atoms pick a different ETF tag than OTP's term encoder
 
 - **Audit:** Are you reproducing `ei_x_encode_atom_len`'s atom-tag
