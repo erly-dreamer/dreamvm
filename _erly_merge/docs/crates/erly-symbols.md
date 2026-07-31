@@ -254,9 +254,12 @@ implemented or classified as out-of-domain above.
   as Erlang. `ModuleRef::Elixir` parts invariant (always start with
   `"Elixir"`) enforced through the `ModuleRef::elixir(parts)` smart
   constructor; the variant cannot be constructed with a missing prefix
-  through the public API. The four conversion fns return
+  through the public API. The two encode fns
+  (`elixir_module_to_erlang_atom`, `gleam_module_to_erlang_atom`) return
   `Result<Atom, AtomError>` to surface length-cap violations explicitly
-  rather than panicking.
+  rather than panicking; the two decode fns return
+  `Option<Vec<&str>>`, borrowing the segments from the supplied
+  `&Atom` rather than allocating an owned `String` per segment.
 - Round-trip property tests pass for: latin-1 -> Atom -> latin-1
   encode; UTF-8 -> Atom -> UTF-8 by identity; ModuleRef across
   Erlang / Elixir / Gleam encode-decode; `Pid` / `Port` / `Ref`
@@ -314,7 +317,7 @@ implemented or classified as out-of-domain above.
 - `ModuleRef::from_atom(&Atom) -> Self` convenience constructor: three-way
   classification into `Elixir` (prefix `"Elixir."` or bare `"Elixir"`),
   `Gleam` (contains `@`), or `Erlang` (everything else). Eliminates
-  manual `Vec<String>` -> `&[&str]` conversion at call sites.
+  manual parts-slice conversion at call sites.
 - `erlang_atom_to_elixir_module` handles the bare `"Elixir"` atom, returning
   `Some(["Elixir"])`. Closes the `ModuleRef::elixir(&[])` -> `to_atom()` ->
   decode round-trip gap.

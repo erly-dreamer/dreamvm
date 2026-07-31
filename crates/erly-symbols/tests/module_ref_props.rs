@@ -73,10 +73,9 @@ proptest! {
         let decoded = erlang_atom_to_elixir_module(&atom)
             .expect("Elixir.X atom must decode back to Some");
         // Decoded always starts with "Elixir".
-        prop_assert_eq!(decoded[0].as_str(), "Elixir");
+        prop_assert_eq!(decoded[0], "Elixir");
         // Remaining parts equal the original segments.
-        let tail: Vec<&str> = decoded[1..].iter().map(String::as_str).collect();
-        prop_assert_eq!(tail, parts);
+        prop_assert_eq!(&decoded[1..], parts.as_slice());
     }
 }
 
@@ -245,10 +244,7 @@ fn elixir_bare_atom_decodes_to_single_part() {
     // it is what ModuleRef::elixir(&[]).to_atom() produces. The decoder returns
     // Some(["Elixir"]) to close the round-trip.
     let atom: Atom = "Elixir".parse().unwrap();
-    assert_eq!(
-        erlang_atom_to_elixir_module(&atom),
-        Some(vec!["Elixir".to_string()])
-    );
+    assert_eq!(erlang_atom_to_elixir_module(&atom), Some(vec!["Elixir"]));
 }
 
 #[test]

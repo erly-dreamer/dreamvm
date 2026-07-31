@@ -125,16 +125,11 @@ impl ModuleRef {
     /// helpers directly.
     pub fn from_atom(atom: &Atom) -> Self {
         let s = atom.as_str();
-        if s == "Elixir" || s.starts_with("Elixir.") {
-            // Atom already passes the 255-char cap; splitting on '.' and
-            // collecting cannot exceed that cap.
-            let parts: Vec<&str> = s.split('.').collect();
-            let arced: Vec<Arc<str>> = parts.iter().map(|&p| Arc::from(p)).collect();
-            return Self::Elixir(ModuleParts::new(arced));
+        if is_elixir_module_atom(s) {
+            return Self::Elixir(ModuleParts::new(s.split('.').map(Arc::from).collect()));
         }
         if s.contains('@') {
-            let arced: Vec<Arc<str>> = s.split('@').map(Arc::from).collect();
-            return Self::Gleam(ModuleParts::new(arced));
+            return Self::Gleam(ModuleParts::new(s.split('@').map(Arc::from).collect()));
         }
         Self::Erlang(atom.clone())
     }
@@ -155,25 +150,36 @@ impl ModuleRef {
     /// Returns `Err(AtomError::TooLong)` if the resulting atom string would
     /// exceed OTP's 255-character cap (rare in practice but possible with very
     /// long Gleam paths or deeply nested Elixir modules).
+    /// `Elixir` parts are already normalised by construction, so this joins
+    /// them verbatim rather than routing through
+    /// [`elixir_module_to_erlang_atom`]'s prefix check.
     pub fn to_atom(&self) -> Result<Atom, AtomError> {
         match self {
             Self::Erlang(atom) => Ok(atom.clone()),
-            Self::Elixir(parts) => elixir_module_to_erlang_atom(
-                &parts
-                    .as_slice()
-                    .iter()
-                    .map(|s| s.as_ref())
-                    .collect::<Vec<_>>(),
-            ),
-            Self::Gleam(parts) => gleam_module_to_erlang_atom(
-                &parts
-                    .as_slice()
-                    .iter()
-                    .map(|s| s.as_ref())
-                    .collect::<Vec<_>>(),
-            ),
+            Self::Elixir(parts) => join_parts(parts.as_slice(), '.').parse(),
+            Self::Gleam(parts) => join_parts(parts.as_slice(), '@').parse(),
         }
     }
+}
+
+/// Join `parts` with `separator` into a single exactly-sized `String`.
+fn join_parts(parts: &[Arc<str>], separator: char) -> String {
+    let separators = parts.len().saturating_sub(1) * separator.len_utf8();
+    let mut joined =
+        String::with_capacity(parts.iter().map(|part| part.len()).sum::<usize>() + separators);
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            joined.push(separator);
+        }
+        joined.push_str(part);
+    }
+    joined
+}
+
+/// Whether `s` is the BEAM atom of an Elixir module: the bare `Elixir`
+/// atom (the empty-parts module) or anything under the `Elixir.` prefix.
+fn is_elixir_module_atom(s: &str) -> bool {
+    s == "Elixir" || s.starts_with("Elixir.")
 }
 
 // ---------------------------------------------------------------------------
@@ -211,15 +217,23 @@ fn normalise_elixir_parts(parts: &[&str]) -> Vec<Arc<str>> {
 /// Returns `Err(AtomError::TooLong)` if the joined string exceeds OTP's
 /// 255-character cap.
 pub fn elixir_module_to_erlang_atom(parts: &[&str]) -> Result<Atom, AtomError> {
-    let normalised: Vec<&str> = if parts.first().copied() == Some("Elixir") {
-        parts.to_vec()
-    } else {
-        let mut v = Vec::with_capacity(parts.len() + 1);
-        v.push("Elixir");
-        v.extend_from_slice(parts);
-        v
-    };
-    let joined = normalised.join(".");
+    const PREFIX: &str = "Elixir";
+    let needs_prefix = parts.first().copied() != Some(PREFIX);
+
+    let mut capacity = parts.iter().map(|part| part.len() + 1).sum::<usize>();
+    if needs_prefix {
+        capacity += PREFIX.len() + 1;
+    }
+    let mut joined = String::with_capacity(capacity);
+    if needs_prefix {
+        joined.push_str(PREFIX);
+    }
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 || needs_prefix {
+            joined.push('.');
+        }
+        joined.push_str(part);
+    }
     joined.parse::<Atom>()
 }
 
@@ -231,16 +245,16 @@ pub fn elixir_module_to_erlang_atom(parts: &[&str]) -> Result<Atom, AtomError> {
 /// Returns `None` for any other atom.
 ///
 /// The returned vec always starts with `"Elixir"` when `Some`, consistent with
-/// the `ModuleRef::Elixir` invariant.
-pub fn erlang_atom_to_elixir_module(atom: &Atom) -> Option<Vec<String>> {
+/// the `ModuleRef::Elixir` invariant. Parts borrow from `atom`; callers that
+/// need owned segments map `str::to_string` over the result.
+pub fn erlang_atom_to_elixir_module(atom: &Atom) -> Option<Vec<&str>> {
     let s = atom.as_str();
-    if s == "Elixir" {
-        return Some(vec!["Elixir".to_string()]);
-    }
-    if !s.starts_with("Elixir.") {
+    if !is_elixir_module_atom(s) {
         return None;
     }
-    Some(s.split('.').map(|p| p.to_string()).collect())
+    // `"Elixir".split('.')` already yields the single part `["Elixir"]`,
+    // so the bare-atom case needs no separate arm.
+    Some(s.split('.').collect())
 }
 
 /// Encode Gleam module parts as the canonical BEAM atom (`mod@sub`).
@@ -262,10 +276,13 @@ pub fn gleam_module_to_erlang_atom(parts: &[&str]) -> Result<Atom, AtomError> {
 /// Splits on `@`. Returns `None` for atoms containing no `@` separator
 /// (e.g. `gleam_stdlib`, a single-segment Gleam module, or any plain Erlang
 /// atom). Returns `Some(parts)` when at least one `@` is present.
-pub fn erlang_atom_to_gleam_module(atom: &Atom) -> Option<Vec<String>> {
+///
+/// Parts borrow from `atom`; callers that need owned segments map
+/// `str::to_string` over the result.
+pub fn erlang_atom_to_gleam_module(atom: &Atom) -> Option<Vec<&str>> {
     let s = atom.as_str();
     if !s.contains('@') {
         return None;
     }
-    Some(s.split('@').map(|p| p.to_string()).collect())
+    Some(s.split('@').collect())
 }
