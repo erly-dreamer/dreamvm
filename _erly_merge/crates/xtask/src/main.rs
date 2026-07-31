@@ -330,12 +330,15 @@
 //!                              files into `crates/erly-crashdump/tests/fixtures/`.
 //!                              Requires OTP (`erl`) on PATH (pinned via `mise.toml`).
 //!   gen-gleam-cache-fixtures   Regenerate the erly-gleam-cache real-fixture corpus.
-//!                              Builds five fixture projects from the committed
+//!                              Builds each fixture project from the committed
 //!                              `.gleam` source files under `tests/fixtures/`
 //!                              via `gleam build` in /tmp and copies the resulting
 //!                              .cache files into
-//!                              `crates/erly-gleam-cache/tests/fixtures/`.
-//!                              Requires Gleam 1.15.x on PATH (mise-pinned).
+//!                              `crates/erly-gleam-cache/tests/fixtures/`, plus
+//!                              `gleam/result` out of `gleam_stdlib` (the only
+//!                              reachable source of inlinable function bodies).
+//!                              Requires Gleam on PATH at the mise-pinned version
+//!                              and network access for the stdlib fixture.
 //!   gen-core-erlang-oracle     Regenerate the erly-core-erlang differential oracle by
 //!                              driving `oracles/core-erlang/probe.erl` against every
 //!                              `.erl` input in `oracles/core-erlang/inputs/`

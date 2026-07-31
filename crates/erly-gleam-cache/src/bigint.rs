@@ -97,12 +97,24 @@ impl std::fmt::Display for BigInt {
             return f.write_str("0");
         }
 
+        // Both narrowing casts below are exact, not truncating:
+        //
+        // - `remainder` is a remainder mod CHUNK, so it is under 10^9.
+        // - `current` is at most `(CHUNK - 1) * 2^32 + (2^32 - 1)`, which
+        //   is `CHUNK * 2^32 - 1`, so `current / CHUNK` is at most
+        //   `2^32 - 1`. The bound is tight -- it is reached exactly when
+        //   every limb is `u32::MAX` -- which is why it is spelled out
+        //   rather than left to a saturating fallback that would silently
+        //   fabricate a digit if the reasoning were wrong.
         let mut chunks: Vec<u32> = Vec::new();
         while !digits.is_empty() {
             let mut remainder: u64 = 0;
             for digit in digits.iter_mut().rev() {
                 let current = (remainder << 32) | u64::from(*digit);
-                *digit = u32::try_from(current / CHUNK).unwrap_or(u32::MAX);
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *digit = (current / CHUNK) as u32;
+                }
                 remainder = current % CHUNK;
             }
             #[allow(clippy::cast_possible_truncation)]
@@ -115,8 +127,9 @@ impl std::fmt::Display for BigInt {
         if self.sign == Sign::Minus {
             f.write_str("-")?;
         }
+        // The most significant chunk is written without zero padding; the
+        // rest are exactly nine digits each.
         let mut chunks = chunks.into_iter().rev();
-        // The most significant chunk is written without zero padding.
         match chunks.next() {
             Some(first) => write!(f, "{first}")?,
             None => return f.write_str("0"),
