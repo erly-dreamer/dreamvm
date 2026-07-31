@@ -23,7 +23,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{
     MockAdapter, MockError, MockWaker, atom_term, charlist, mock_rpc, ok_reply,
 };
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use erly_anchor::{Anchor, AnchorError, CleanupAction, CompanionError, OrphanState};
 use erly_companion_beams::COMPANION_PROTOCOL_VSN;
@@ -781,4 +781,179 @@ fn mid_install_adapter_poll_error_surfaces_orphaned_install_disconnect_fired() {
          got {:?}",
         result.as_ref().err()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Coincident-deadline reply race (finalize_install_on_deadline)
+// ---------------------------------------------------------------------------
+
+/// Build an alias-tagged reply event addressed to `alias` / `from`,
+/// carrying `reply` as the payload. Matches the wire shape OTP's
+/// `gen:reply/2` produces (`{[alias | AliasRef], Reply}` via
+/// `AliasSend`) and the shape `MockAdapter::synthesise_alias_reply`
+/// builds.
+fn alias_reply_event(alias: Ref, from: Pid, reply: Term) -> DistEvent {
+    let tag = Term::List {
+        elements: vec![Term::Atom(Atom::known("alias"))],
+        tail: Box::new(Term::Reference(alias.clone())),
+    };
+    let message = Term::Tuple(vec![tag, reply]);
+    DistEvent::Message(Box::new(DistMessage::AliasSend {
+        from,
+        alias,
+        message,
+        trace_token: None,
+    }))
+}
+
+/// A reply that landed in the adapter's inbound queue while the install
+/// loop was draining an auto-reply (the `while let Some(out) =
+/// rpc.take_outbound()` loop) must be delivered even when the install
+/// deadline expired during that drain.
+///
+/// Pre-fix `drive_install_pending` went:
+///
+///   poll -> on_event (MonitorP) -> rpc.poll -> drain outbound (peer's
+///     install_anchor reply arrives in the OS buffer here) ->
+///     Instant::now() >= deadline -> rpc.cancel -> OrphanedInstall{Unknown}
+///
+/// throwing away the anchor pid. OTP's `gen:call` selects the reply arm
+/// in the same `receive` that observes the timeout (`gen.erl` do_call),
+/// so a reply the remote already computed is never lost to a coincident
+/// deadline. `finalize_install_on_deadline` does one non-blocking
+/// `poll(ZERO)` before declaring the timeout, closing the race. Mirrors
+/// `erly-rpc-blocking`'s `reply_wins_over_deadline_after_outbound_drain`.
+///
+/// Stub adapter that drives the race deterministically:
+///   - sends 1-2 (system_info, version): capture alias, queue reply for
+///     the next poll.
+///   - send 3 (install_anchor): capture alias; do NOT queue the reply
+///     yet (it arrives "during" the auto-reply drain).
+///   - poll 3 (first inside drive_install_pending): emit a MonitorP
+///     targeting self_pid so the Rpc queues an auto-MONITOR_P_EXIT.
+///   - send 4 (the auto-reply): sleep past the deadline, then queue the
+///     install_anchor reply for the next poll.
+///   - poll 4 (the `poll(ZERO)` in finalize_install_on_deadline):
+///     deliver the install_anchor reply -> Ready.
+#[test]
+fn install_reply_wins_over_coincident_deadline() {
+    use erly_erldist::MonitorTarget;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("stub: {0}")]
+    struct StubError(&'static str);
+
+    struct InstallDeadlineRaceStub {
+        self_pid: Pid,
+        // Reply queued for the next poll (system_info / version).
+        pending_reply: Option<(Ref, Pid, Term)>,
+        // install_anchor alias, captured on the 3rd send, held until the
+        // finalize poll(ZERO) delivers the reply.
+        install_alias: Option<(Ref, Pid)>,
+        install_reply: Term,
+        // Set on the auto-reply send (4th); the install reply lands in
+        // the inbound buffer "during" that send and is surfaced by the
+        // next poll.
+        install_reply_pending: bool,
+        // RPC sends observed so far (system_info, version,
+        // install_anchor, then the auto-MONITOR_P_EXIT).
+        sends_seen: u32,
+        // First poll inside drive_install_pending emits the MonitorP.
+        monitor_emitted: bool,
+        // Deadline-burning sleep on the auto-reply send.
+        burn_on_send: Duration,
+    }
+
+    impl Adapter for InstallDeadlineRaceStub {
+        type Error = StubError;
+        type Waker = MockWaker;
+        fn waker(&self) -> MockWaker {
+            MockWaker
+        }
+        fn negotiated_flags(&self) -> erly_erldist::DFlags {
+            erly_erldist::DFlags::default()
+        }
+        fn send(&mut self, msg: DistMessage) -> Result<(), StubError> {
+            self.sends_seen += 1;
+            match self.sends_seen {
+                1 | 2 => {
+                    let (alias, from) = erly_otp_harness::mock::extract_alias(&msg)
+                        .expect("RPC send carries a $gen_call alias");
+                    let reply = if self.sends_seen == 1 {
+                        charlist("27")
+                    } else {
+                        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8)
+                    };
+                    self.pending_reply = Some((alias, from, reply));
+                }
+                3 => {
+                    self.install_alias = erly_otp_harness::mock::extract_alias(&msg);
+                }
+                _ => {
+                    // The auto-MONITOR_P_EXIT send (4th): the peer's
+                    // install_anchor reply arrives in the OS buffer
+                    // "during" this send. Model the buffer by queueing
+                    // the reply for the next poll, then sleep past the
+                    // deadline so the in-Pending-arm check fires.
+                    std::thread::sleep(self.burn_on_send);
+                    self.install_reply_pending = true;
+                }
+            }
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, StubError> {
+            // install reply queued by the auto-reply send wins on the
+            // next poll (the finalize poll(ZERO)).
+            if self.install_reply_pending {
+                self.install_reply_pending = false;
+                let (alias, from) = self
+                    .install_alias
+                    .clone()
+                    .expect("install alias captured before reply is queued");
+                return Ok(vec![alias_reply_event(
+                    alias,
+                    from,
+                    self.install_reply.clone(),
+                )]);
+            }
+            // Normal reply (system_info / version) queued by send.
+            if let Some((alias, from, reply)) = self.pending_reply.take() {
+                return Ok(vec![alias_reply_event(alias, from, reply)]);
+            }
+            // First poll inside drive_install_pending: emit a MonitorP so
+            // the Rpc queues an auto-MONITOR_P_EXIT (the drain that burns
+            // the deadline).
+            if !self.monitor_emitted {
+                self.monitor_emitted = true;
+                let peer = Atom::known("peer@host");
+                let ref_ = Ref::new(peer.clone(), 1, &[1, 0, 0]).expect("valid Ref");
+                return Ok(vec![DistEvent::Message(Box::new(DistMessage::MonitorP {
+                    from: Pid::new(peer, 42, 0, 1),
+                    to: MonitorTarget::Pid(self.self_pid.clone()),
+                    ref_,
+                }))]);
+            }
+            Ok(vec![])
+        }
+    }
+
+    let anchor_pid = make_pid();
+    let mut rpc = mock_rpc();
+    let mut adapter = InstallDeadlineRaceStub {
+        self_pid: rpc.self_pid().clone(),
+        pending_reply: None,
+        install_alias: None,
+        install_reply: ok_reply(Term::Pid(anchor_pid.clone())),
+        install_reply_pending: false,
+        sends_seen: 0,
+        monitor_emitted: false,
+        // Budget (TIMEOUT) < the send-side sleep: the deadline is
+        // guaranteed to fire during the auto-reply drain, before the
+        // loop polls again.
+        burn_on_send: Duration::from_millis(120),
+    };
+
+    let anchor = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT)
+        .expect("a reply already in the inbound buffer must win over a coincident deadline");
+    assert_eq!(*anchor.anchor_pid(), anchor_pid);
 }

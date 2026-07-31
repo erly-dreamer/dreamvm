@@ -601,7 +601,14 @@ firing). `OrphanState::Unknown` is returned when the
 receive timed out with no signal from the connection --
 the anchor is most likely still alive on the peer and
 will run cleanup whenever the connection eventually
-drops.
+drops. The deadline is only declared after a final
+non-blocking drain of the adapter, so a reply the peer
+already sent that was still sitting in the inbound
+buffer wins over a coincident deadline rather than
+becoming a false `OrphanedInstall`; the same discipline
+`erly-rpc-blocking`'s drive loop applies, and the same
+one OTP's `gen:call` gets for free by selecting the
+reply arm in the `receive` that observes the timeout.
 
 ### Recovery strategies
 
