@@ -154,6 +154,13 @@ pub struct PgHost<M> {
     monitor_map: HashMap<Ref, Pid>,
     /// Pid -> monitor ref (deduplication; reuse existing monitor across multi-join).
     pid_to_ref: HashMap<Pid, Ref>,
+    /// Pid -> groups it belongs to (reverse index for `groups`). One entry
+    /// per join, so duplicate joins produce duplicate entries (multiset
+    /// semantics). Mirrors OTP's `Monitors` map
+    /// `#{Pid => {Ref, Groups}}` in `pg.erl::translate_message` (line 613):
+    /// a process exit resolves to exactly the groups it was in without
+    /// scanning every group.
+    pid_to_groups: HashMap<Pid, Vec<Term>>,
     /// Membership-change subscriptions keyed on the subscriber monitor `Ref`.
     /// OTP `pg`'s `data_publisher` subscription table (`pg.erl::notify/4`).
     subscriptions: HashMap<Ref, Subscription>,
@@ -206,6 +213,7 @@ impl<M> PgHost<M> {
             groups: HashMap::new(),
             monitor_map: HashMap::new(),
             pid_to_ref: HashMap::new(),
+            pid_to_groups: HashMap::new(),
             subscriptions: HashMap::new(),
             peers: HashMap::new(),
             peer_node_to_pid: HashMap::new(),
@@ -424,6 +432,11 @@ impl<M> PgHost<M> {
             .or_default()
             .members
             .push(pid.clone());
+        self.pid_to_groups
+            .entry(pid.clone())
+            .or_default()
+            .push(group.clone());
+        debug_assert!(self.index_mirrors_groups(), "pid_to_groups drifted");
         self.notify(substrate, &group, std::slice::from_ref(&pid), &[])?;
         self.broadcast_update(
             substrate,
@@ -468,7 +481,14 @@ impl<M> PgHost<M> {
                 .or_default()
                 .members
                 .extend(pids.iter().cloned());
+            for pid in &pids {
+                self.pid_to_groups
+                    .entry(pid.clone())
+                    .or_default()
+                    .push(group.clone());
+            }
         }
+        debug_assert!(self.index_mirrors_groups(), "pid_to_groups drifted");
         // OTP's pg:join/3 with a list issues a single data_publisher:update
         // carrying the full add set (pg.erl::join/3 lines 236-241), so we
         // notify once with all added pids rather than per-pid, and broadcast
@@ -547,13 +567,20 @@ impl<M> PgHost<M> {
         if entry.members.is_empty() {
             self.groups.remove(group);
         }
-        let still_member = self
-            .groups
-            .values()
-            .any(|e| e.members.iter().any(|p| p == pid));
+        // Remove one occurrence of this group from the reverse index.
+        let still_member = if let Some(groups) = self.pid_to_groups.get_mut(pid) {
+            if let Some(idx) = groups.iter().position(|g| g == group) {
+                groups.remove(idx);
+            }
+            !groups.is_empty()
+        } else {
+            false
+        };
         if !still_member {
+            self.pid_to_groups.remove(pid);
             self.remove_monitor(substrate, pid);
         }
+        debug_assert!(self.index_mirrors_groups(), "pid_to_groups drifted");
         true
     }
 
@@ -881,6 +908,30 @@ impl<M> PgHost<M> {
         Ok(())
     }
 
+    /// Whether `pid_to_groups` is still an exact multiset mirror of `groups`.
+    ///
+    /// The reverse index is only correct while every mutation of `groups`
+    /// mutates it too; drift would strand a dead pid in a group (the DOWN
+    /// handler would never visit it) or drop a live one. Every mutation path
+    /// asserts this under `debug_assert!`, so the workspace's own tests are
+    /// the guard. It costs `O(G * M)` -- precisely what the index exists to
+    /// avoid -- so it never runs in a release build.
+    fn index_mirrors_groups(&self) -> bool {
+        let mut forward: HashMap<(&Pid, &Term), usize> = HashMap::new();
+        for (group, entry) in &self.groups {
+            for pid in &entry.members {
+                *forward.entry((pid, group)).or_default() += 1;
+            }
+        }
+        let mut reverse: HashMap<(&Pid, &Term), usize> = HashMap::new();
+        for (pid, groups) in &self.pid_to_groups {
+            for group in groups {
+                *reverse.entry((pid, group)).or_default() += 1;
+            }
+        }
+        forward == reverse
+    }
+
     fn remove_monitor<S: NodeSubstrate<Mailbox = M>>(&mut self, substrate: &mut S, pid: &Pid) {
         if let Some(ref_) = self.pid_to_ref.remove(pid) {
             self.monitor_map.remove(&ref_);
@@ -933,20 +984,27 @@ impl<M> PgHost<M> {
         };
         self.pid_to_ref.remove(&pid);
 
-        // Collect the groups the pid leaves, with the per-group leave count,
-        // before mutating so we can notify subscribers afterwards. OTP's
-        // pg handle_down removes the pid from every group it was in and
-        // notifies each with the removed pids (pg.erl handle_info({DOWN, ...})).
+        // Use the reverse index to touch only the groups this pid belongs to,
+        // instead of scanning every group. Mirrors OTP's pg translate_message
+        // DOWN handler: `Monitors#{Pid := {Ref, Groups}}` resolves to exactly
+        // those groups (pg.erl line 613-617).
+        let groups_for_pid = self.pid_to_groups.remove(&pid).unwrap_or_default();
         let mut affected: Vec<(Term, Vec<Pid>)> = Vec::new();
-        self.groups.retain(|group, entry| {
+        for group in &groups_for_pid {
+            let Some(entry) = self.groups.get_mut(group) else {
+                continue;
+            };
             let before = entry.members.len();
             entry.members.retain(|p| p != &pid);
             let removed = before - entry.members.len();
             if removed > 0 {
                 affected.push((group.clone(), vec![pid.clone(); removed]));
             }
-            !entry.members.is_empty()
-        });
+            if entry.members.is_empty() {
+                self.groups.remove(group);
+            }
+        }
+        debug_assert!(self.index_mirrors_groups(), "pid_to_groups drifted");
 
         for (group, removed) in &affected {
             self.notify(substrate, group, &[], removed)?;

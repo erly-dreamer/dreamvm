@@ -376,6 +376,98 @@ fn monitor_down_removes_pid_from_all_groups() {
     assert!(pg.which_groups().is_empty());
 }
 
+/// Leaves interleaved across two groups, with a duplicate join in one of
+/// them, unwind one occurrence at a time. Exercises the reverse index that
+/// resolves a DOWN to the pid's groups through every intermediate state; the
+/// index's `debug_assert` invariant runs on each step.
+#[test]
+fn interleaved_leaves_unwind_one_occurrence_at_a_time() {
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
+
+    let pid = local_pid(&mut sub);
+    pg.join(&mut sub, group("alpha"), pid.clone())
+        .expect("join alpha");
+    pg.join(&mut sub, group("alpha"), pid.clone())
+        .expect("join alpha again");
+    pg.join(&mut sub, group("beta"), pid.clone())
+        .expect("join beta");
+    assert_eq!(pg.get_local_members(&group("alpha")).len(), 2);
+    assert_eq!(pg.get_local_members(&group("beta")).len(), 1);
+
+    pg.leave(&mut sub, &group("alpha"), &pid)
+        .expect("leave alpha once");
+    assert_eq!(pg.get_local_members(&group("alpha")).len(), 1);
+
+    pg.leave(&mut sub, &group("beta"), &pid)
+        .expect("leave beta");
+    assert!(
+        pg.get_local_members(&group("beta")).is_empty(),
+        "beta empties and is pruned"
+    );
+    assert_eq!(pg.which_groups(), vec![group("alpha")]);
+
+    pg.leave(&mut sub, &group("alpha"), &pid)
+        .expect("leave the last alpha occurrence");
+    assert!(pg.which_groups().is_empty());
+}
+
+/// A DOWN arriving after some memberships were already left cleans up exactly
+/// the ones that remain, and leaves an unrelated pid's group untouched.
+#[test]
+fn monitor_down_after_partial_leave_cleans_the_remaining_groups() {
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
+
+    let pid = local_pid(&mut sub);
+    let other = local_pid(&mut sub);
+    pg.join(&mut sub, group("alpha"), pid.clone())
+        .expect("join alpha");
+    pg.join(&mut sub, group("beta"), pid.clone())
+        .expect("join beta");
+    pg.join(&mut sub, group("beta"), other.clone())
+        .expect("other joins beta");
+
+    pg.leave(&mut sub, &group("alpha"), &pid)
+        .expect("leave alpha");
+
+    let ref_ = sub.monitor_ref(&pid).expect("still monitored via beta");
+    pg.handle_event(&mut sub, monitor_down_event(ref_, pid.clone()))
+        .expect("handle ok");
+
+    assert_eq!(
+        pg.get_local_members(&group("beta")),
+        vec![other],
+        "only the departed pid leaves beta"
+    );
+    assert!(pg.get_local_members(&group("alpha")).is_empty());
+}
+
+#[test]
+fn monitor_down_removes_duplicate_joins() {
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
+
+    let pid = local_pid(&mut sub);
+    pg.join(&mut sub, group("alpha"), pid.clone())
+        .expect("first join");
+    pg.join(&mut sub, group("alpha"), pid.clone())
+        .expect("second join");
+    assert_eq!(pg.get_local_members(&group("alpha")).len(), 2);
+
+    let ref_ = sub
+        .monitor_ref(&pid)
+        .expect("host must have monitored the pid");
+    pg.handle_event(&mut sub, monitor_down_event(ref_, pid))
+        .expect("handle ok");
+
+    assert!(
+        pg.get_local_members(&group("alpha")).is_empty(),
+        "alpha should be empty after monitor-down with duplicate joins"
+    );
+    assert!(pg.which_groups().is_empty());
+}
+
 #[test]
 fn stale_monitor_down_ref_is_silently_ignored() {
     let mut sub = stub();

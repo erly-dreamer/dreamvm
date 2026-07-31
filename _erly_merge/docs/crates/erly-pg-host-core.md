@@ -419,12 +419,16 @@ crate docs for the full drive-loop sketches.
 
 ## Test strategy
 
-- **`erly-pg-host-core/tests/membership.rs`** (17 tests): drive `PgHost`
+- **`erly-pg-host-core/tests/membership.rs`** (21 tests): drive `PgHost`
   through `StubSubstrate` (node-agnostic, keeping the core free of any
-  concrete-Node dependency even in tests). Covers join, leave, join_many,
-  leave_many (atomicity + batched notification), multi-join, monitor-down
-  removal, local-pid enforcement, scope accessor, group pruning, and
-  `leave`'s global-view `NotJoined` check.
+  concrete-Node dependency even in tests). Covers join, leave, join_many
+  (including the empty-batch no-op), leave_many (atomicity + batched
+  notification), multi-join, interleaved leaves across two groups,
+  monitor-down removal (including duplicate-join cleanup and a DOWN after a
+  partial leave), local-pid enforcement, scope accessor, group pruning, and
+  `leave`'s global-view `NotJoined` check. Every membership mutation
+  re-checks the `pid_to_groups` reverse index against `groups` under
+  `debug_assert!`, so these tests double as the index's drift guard.
 
 - **`erly-pg-host-core/tests/subscriptions.rs`** (10 tests): subscriber API --
   `monitor_scope` / `monitor` snapshot atomicity (including global view with
