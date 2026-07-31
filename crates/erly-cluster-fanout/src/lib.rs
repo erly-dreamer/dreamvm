@@ -11,11 +11,9 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use erly_cluster_fanout::FleetSession;
+//! use erly_cluster_fanout::{Adapter, FleetSession, Pool};
 //!
-//! # fn example<A: erly_erldist::Adapter + Send + 'static>(
-//! #     pool: &mut erly_dist_pool_blocking::Pool<A>,
-//! # ) {
+//! # fn example<A: Adapter + Send + 'static>(pool: &mut Pool<A>) {
 //! let mut fleet = FleetSession::new(pool);
 //!
 //! let result = fleet.process_count(Duration::from_secs(5));
@@ -104,6 +102,18 @@ pub use session::FleetSession;
 pub use erly_dist_pool_blocking::SkipReason;
 pub use erly_erldist::NodeDownReason;
 
+// `FleetSession<'a, A: Adapter>` borrows a `Pool<A>`: nobody can write
+// the session type down, store it, or wrap it without spelling both.
+pub use erly_dist_pool_blocking::Pool;
+pub use erly_erldist::Adapter;
+
+// The identity and term types every fan-out result is keyed and shaped
+// by: `NodeName` on all three `FleetResult` buckets and throughout
+// `PartitionView`, `Atom` taken by `whereis_locally` /
+// `registered_locally`, `Term` carried by `FleetError::BadRpc`.
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName};
+
 // Re-exports from erly-cluster (types in the public surface).
 pub use erly_cluster::app::ApplicationEntry;
 pub use erly_cluster::ets::EtsTableId;
@@ -111,3 +121,5 @@ pub use erly_cluster::process::{RegisteredEntry, WhereisTarget};
 pub use erly_cluster::system::{
     MemorySnapshot, StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue,
 };
+// `FleetError::Cluster` and `FleetError::BadReply { reason }` carry these.
+pub use erly_cluster::{ClusterError, ReplyParseError};

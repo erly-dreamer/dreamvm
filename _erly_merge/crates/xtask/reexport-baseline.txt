@@ -120,13 +120,6 @@ erly-cluster	erly_system_info::SystemFlagPrevious	todo:pre-dates-the-gate
 erly-cluster	erly_system_info::SystemInfo	todo:pre-dates-the-gate
 erly-cluster	erly_system_info::SystemInfoKey	todo:pre-dates-the-gate
 erly-cluster	erly_system_info::SystemInfoValue	todo:pre-dates-the-gate
-erly-cluster-fanout	erly_cluster::ClusterError	todo:pre-dates-the-gate
-erly-cluster-fanout	erly_cluster::ReplyParseError	todo:pre-dates-the-gate
-erly-cluster-fanout	erly_dist_pool_blocking::Pool	todo:pre-dates-the-gate
-erly-cluster-fanout	erly_erldist::Adapter	todo:pre-dates-the-gate
-erly-cluster-fanout	erly_etf::Term	todo:pre-dates-the-gate
-erly-cluster-fanout	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-cluster-fanout	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_code::CodeError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_code::PurgeResult	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_code::SoftPurgeResult	todo:pre-dates-the-gate

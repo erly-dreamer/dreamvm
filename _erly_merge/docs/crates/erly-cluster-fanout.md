@@ -59,6 +59,22 @@ fingerprints), and three result / error types.
 
 ### Public surface
 
+Everything the surface below spells is nameable from this crate's root:
+
+```rust
+pub use erly_dist_pool_blocking::{Pool, SkipReason};
+pub use erly_erldist::{Adapter, NodeDownReason};
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName};
+pub use erly_cluster::{ClusterError, ReplyParseError};
+// plus the typed reply shapes from erly_cluster::{app, ets, process, system}
+```
+
+`Pool` and `Adapter` are the load-bearing pair: `FleetSession<'a, A>`
+borrows a `Pool<A>` and bounds `A: Adapter`, so nobody can write the
+session type down, store it in a struct, or wrap it in a helper without
+spelling both.
+
 ```text
 pub struct FleetSession<'a, A: erly_erldist::Adapter + Send + 'static> {
     pool: &'a mut erly_dist_pool_blocking::Pool<A>,
