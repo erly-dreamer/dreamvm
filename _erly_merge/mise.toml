@@ -43,6 +43,12 @@ rebar = "3.25.1"
 # the Cap'n Proto schema with a bincode/serde encoding outright), so a
 # bump means regenerating that crate's fixtures and moving its
 # `gleam-core` differential-oracle dev-dependency to the same tag.
+#
+# It also fixes the module-name mangling erly-symbols reproduces. A
+# bump means re-running `cargo xtask gen-gleam-module-oracle` and
+# updating `GLEAM_VERSION` in `crates/xtask/src/oracle/gleam_module.rs`
+# alongside the sibling constant in `oracle/gleam_cache.rs`; the
+# regenerated fixture diff is what would show a changed rule.
 gleam = "1.16.0"
 
 # Rust-side task runner. `just gate` (fast pre-commit) and

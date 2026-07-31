@@ -1,0 +1,97 @@
+# inputs.toml -- curated gleam-module oracle inputs.
+#
+# Each entry names a Gleam module by its source path relative to `src/`,
+# with `/` separators and no `.gleam` extension -- exactly the form the
+# Gleam compiler calls a "module name". The generator writes a throwaway
+# Gleam project containing one module per entry plus an aggregator module
+# that imports and calls into all of them, runs `gleam build`, and reads
+# the module names back out of the Erlang the compiler emitted.
+#
+# Adding an input here, then running
+# `mise exec -- cargo xtask gen-gleam-module-oracle`, is the only
+# sanctioned way to grow the committed oracle. See ADR 0008.
+#
+# Constraint on what can go here: Gleam only loads a source file whose
+# path matches `^([a-z][_a-z0-9]*(/|\\))*[a-z][_a-z0-9]*\.gleam$`
+# (`compiler-core/src/build/package_loader.rs::is_gleam_path`, v1.16.0),
+# and rejects any module whose name contains a Gleam keyword segment
+# (`compiler-core/src/analyse.rs::validate_module_name`). So uppercase,
+# leading digits, and leading underscores cannot appear in the corpus --
+# not because we chose to skip them, but because no such Gleam module
+# exists.
+#
+# One further shape is unreachable: a *single-segment* module whose name
+# is an Erlang reserved word (`div`, `after`, `receive`, ...). Gleam
+# emits `-module(div).` unescaped for it, which erlc rejects, so the
+# project does not build. See the "Gleam emits an unescaped `-module`
+# attribute" entries in docs/upstream-footguns.md and
+# docs/upstream-issues.md. The reserved word *as a segment* of a
+# multi-segment name does build, and is covered below.
+
+# ---------------------------------------------------------------------------
+# Segment counts: the core of the `@` join rule
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "single segment"
+gleam_module = "alpha"
+
+[[input]]
+description = "two segments"
+gleam_module = "alpha/beta"
+
+[[input]]
+description = "three segments"
+gleam_module = "alpha/beta/gamma"
+
+[[input]]
+description = "four segments"
+gleam_module = "w/x/y/z"
+
+# ---------------------------------------------------------------------------
+# Segment spelling: underscores and digits, the two characters Gleam
+# permits beyond `[a-z]`. Underscores must survive the join untouched --
+# they are legal in a bare Erlang atom, so no quoting is triggered.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "underscores in every segment"
+gleam_module = "deep_a/b_2/c_3"
+
+[[input]]
+description = "digits in segments"
+gleam_module = "mod2/sub3"
+
+[[input]]
+description = "trailing underscores"
+gleam_module = "x_/y_"
+
+[[input]]
+description = "realistic nested application path"
+gleam_module = "my_app/web/router"
+
+# ---------------------------------------------------------------------------
+# Erlang reserved words as segments.
+#
+# These pin the rule that the quoting decision is made on the *joined*
+# atom, not per segment: `helper@div` is not a reserved word, so it is
+# written bare even though `div` alone would have to be quoted. A
+# per-segment implementation would emit `helper@'div'`, which is not an
+# atom at all.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "reserved word 'div' as final segment"
+gleam_module = "helper/div"
+
+[[input]]
+description = "reserved word 'receive' as final segment"
+gleam_module = "helper/receive"
+
+[[input]]
+description = "reserved word 'after' as leading segment"
+gleam_module = "after/helper"
+
+[[input]]
+description = "reserved words in both segments"
+gleam_module = "band/bsl"

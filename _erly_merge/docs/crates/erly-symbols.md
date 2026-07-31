@@ -251,8 +251,10 @@ implemented or classified as out-of-domain above.
   their error types (`AtomError`, `NodeNameError`, `ConstructionError`)
   implemented with the surface described above.
 - All four module conversion helpers implemented and verified
-  against the committed Elixir oracle: `elixir_module_to_erlang_atom`,
-  `erlang_atom_to_elixir_module`, `gleam_module_to_erlang_atom`,
+  against a committed oracle generated from the language's own
+  toolchain -- the Elixir oracle for `elixir_module_to_erlang_atom`
+  and `erlang_atom_to_elixir_module`, the Gleam oracle for
+  `gleam_module_to_erlang_atom` and
   `erlang_atom_to_gleam_module`. Edge cases landed: Elixir bare-alias
   normalisation, double-prefix treated as valid unusual module
   (`Elixir.Elixir.Foo`), Gleam single-segment fallible decode, Gleam
@@ -471,13 +473,48 @@ implemented or classified as out-of-domain above.
     struct ordering. `cargo xtask gen-identity-order-oracle`
     constructs external identity terms from ETF bytes under the
     pinned OTP and records their standard-order results.
-  - Gleam module-name encoding is currently anchored by the
-    realfixture test against the committed Gleam BEAM
-    (`cross_lang_calls_gleam.beam`); Gleam's encoding rule (parts
-    joined by `@`) is mechanically simple and fully documented. If a
-    future divergence is suspected, regenerating the realfixture or
-    adding a `gen-gleam-module-oracle` subcommand is the path.
+  - `tests/fixtures/gleam_module_oracle.toml` captures what the
+    Gleam compiler emits for a set of curated module names.
+    `mise exec -- cargo xtask gen-gleam-module-oracle` writes a
+    dependency-free Gleam project with one module per input plus
+    an aggregator that calls into all of them, runs `gleam build`,
+    and reads three independently-derived answers out of the
+    generated Erlang: the `-module` attribute, the artefact file
+    stem, and how a remote call in another module spells the
+    module. Asserted in `tests/gleam_module_oracle.rs`, which
+    pins `gleam_module_to_erlang_atom`, `ModuleRef::to_atom`,
+    `erlang_atom_to_gleam_module`, `ModuleRef::from_atom`, and
+    `ModuleRef::write_erlang_atom_form` against those three
+    columns. Regenerate deliberately when the `gleam` version in
+    `mise.toml` changes; the file diff is the audit trail.
+
+    The oracle is generated from the shipped compiler binary
+    rather than from a `gleam-core` dev-dependency (the pattern
+    `erly-gleam-cache` uses). There the fixture genuinely cannot
+    catch what the differential can: a positional bincode
+    encoding drifts by field order without changing the byte
+    count, so a committed fixture agrees with a wrong mirror.
+    Here the mangling rule is a total function of the segment
+    list, the fixture is a witness of it at all three of Gleam's
+    emission sites, and the only coverage `gleam-core` would add
+    is over `escape_atom_string` applied to a module name -- a
+    path Gleam cannot actually reach, because a module whose name
+    needs escaping does not compile (see the upstream-issues
+    entry below). That is not worth the whole compiler in the
+    dev-dependency graph of the workspace's most-depended-on
+    crate.
+
+    Corpus limit, not a gap we chose: a single-segment Gleam
+    module named after an Erlang reserved word (`div`, `after`,
+    `receive`) cannot be in the corpus, because Gleam emits
+    `-module(div).` unescaped and erlc rejects it. erly's own
+    rendering is correct for that shape (`'div'`), and it is
+    covered by the inline `atom_quoting` tests. Recorded in
+    `docs/upstream-issues.md` and `docs/upstream-footguns.md`.
 - **Additional integration test files:**
+  - `tests/gleam_module_oracle.rs` (3 tests): encode, decode, and
+    Erlang-source-form assertions against the committed
+    Gleam-module oracle described above.
   - `tests/monitor_target.rs` (7 tests): `MonitorTarget` variant
     construction, equality, and accessor correctness.
   - `tests/serde_roundtrip.rs` (11 tests): `Atom`, `NodeName`,

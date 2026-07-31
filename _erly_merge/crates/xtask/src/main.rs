@@ -352,6 +352,17 @@
 //!                              reachable source of inlinable function bodies).
 //!                              Requires Gleam on PATH at the mise-pinned version
 //!                              and network access for the stdlib fixture.
+//!   gen-gleam-module-oracle    Regenerate the erly-symbols Gleam-module oracle.
+//!                              Writes a dependency-free Gleam project in /tmp
+//!                              containing one module per curated input in
+//!                              `oracles/gleam-module/inputs.toml` plus an
+//!                              aggregator that calls into all of them, runs
+//!                              `gleam build`, and records the `-module`
+//!                              attribute, artefact file stem, and remote-call
+//!                              spelling the compiler emitted for each.
+//!                              Requires Gleam on PATH at the mise-pinned
+//!                              version and the pinned OTP (`gleam build`
+//!                              shells out to erlc). No network access.
 //!   gen-core-erlang-oracle     Regenerate the erly-core-erlang differential oracle by
 //!                              driving `oracles/core-erlang/probe.erl` against every
 //!                              `.erl` input in `oracles/core-erlang/inputs/`
@@ -779,6 +790,7 @@ fn main() {
         Some("gen-core-erlang-oracle") => exit_on_err(oracle::gen_core_erlang_oracle()),
         Some("gen-crashdump-oracle") => exit_on_err(oracle::gen_crashdump_oracle()),
         Some("gen-gleam-cache-fixtures") => exit_on_err(oracle::gen_gleam_cache_fixtures()),
+        Some("gen-gleam-module-oracle") => exit_on_err(oracle::gen_gleam_module_oracle()),
         Some("gen-trace-events-fixtures") => exit_on_err(oracle::gen_trace_events_fixtures()),
         Some("gen-trace-events-oracle") => exit_on_err(oracle::gen_trace_events_oracle()),
         Some("gen-dets-fixtures") => exit_on_err(oracle::gen_dets_fixtures()),
@@ -865,6 +877,7 @@ fn usage() {
          gen-boot-script-fixtures, \
          gen-app-resource-fixtures, gen-crashdump-fixtures, \
          gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures, \
+         gen-gleam-module-oracle, \
          gen-trace-events-fixtures, gen-trace-events-oracle, \
          gen-mnesia-fixtures, gen-mnesia-oracle, gen-ttb-fixtures, gen-ttb-oracle, \
          gen-fprof-fixtures, gen-fprof-oracle, gen-eprof-fixtures, gen-eprof-oracle, \
