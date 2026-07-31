@@ -41,8 +41,8 @@ use erly_erl_ast::{Anno, Expr, Module as ErlModule};
 use erly_erl_rewrite::{
     BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
 };
-use erly_etf::{Term, TermDescription};
-use erly_rpc::{PendingId, Rpc, is_badrpc};
+use erly_etf::{Term, TermDescription, into_binary, into_tuple};
+use erly_rpc::{PendingId, Rpc, take_badrpc_reason};
 use erly_symbols::Atom;
 
 use crate::error::CoverClientError;
@@ -170,7 +170,7 @@ pub(crate) fn extract_abstract_forms(beam_bytes: &[u8]) -> Result<Term, CoverCli
             reason: format!("Dbgi decode error: {e}"),
         })?;
 
-    let abstract_code = match dbgi {
+    let mut abstract_code = match dbgi {
         erly_beam_format::DebugInfo::Erlang { abstract_code, .. } => abstract_code,
         erly_beam_format::DebugInfo::Empty => {
             return Err(CoverClientError::InstrumentationFailed {
@@ -208,15 +208,21 @@ pub(crate) fn extract_abstract_forms(beam_bytes: &[u8]) -> Result<Term, CoverCli
     // envelope and hands us `AbstrCode` which should be a form list. If
     // it's wrapped as `{raw_abstract_v1, Forms}` (legacy beam_lib path),
     // unwrap it.
-    let forms = match &abstract_code {
-        Term::Tuple(elems) if elems.len() == 2 => {
-            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "raw_abstract_v1") {
-                elems[1].clone()
-            } else {
-                abstract_code
-            }
-        }
-        _ => abstract_code,
+    //
+    // `Forms` is the module's entire abstract syntax tree, so the unwrap
+    // pops it out of the tuple rather than cloning it. The shape check runs
+    // on a shared borrow first: the non-wrapper path hands the whole term
+    // back, so the `&mut` cannot span the decision.
+    let wrapped = matches!(&abstract_code, Term::Tuple(elems)
+        if elems.len() == 2
+            && matches!(&elems[0], Term::Atom(a) if a.as_str() == "raw_abstract_v1"));
+    let forms = if wrapped {
+        let Term::Tuple(elems) = &mut abstract_code else {
+            unreachable!("checked as a tuple above");
+        };
+        elems.pop().expect("checked as arity 2")
+    } else {
+        abstract_code
     };
 
     Ok(forms)
@@ -634,32 +640,33 @@ pub(crate) fn rpc_get_object_code<A: erly_erldist::Adapter>(
     adapter.send(msg).map_err(|e| CoverClientError::Adapter {
         source: Box::new(e),
     })?;
-    let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_object_code/1")?;
-    if let Some(reason) = is_badrpc(&reply) {
+    let mut reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_object_code/1")?;
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "code:get_object_code/1",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     // Expected: {Module, Binary, Filename} (3-tuple), or the atom `error`.
-    match &reply {
-        Term::Tuple(elems) if elems.len() == 3 => match &elems[1] {
-            Term::Binary(bytes) => Ok(bytes.clone()),
-            other => Err(CoverClientError::UnexpectedReply {
-                context: "code:get_object_code/1 binary field",
-                term: erly_etf::describe_term(other),
-            }),
-        },
-        Term::Atom(a) if a.as_str() == "error" => Err(CoverClientError::InstrumentationFailed {
+    if matches!(&reply, Term::Atom(a) if a.as_str() == "error") {
+        return Err(CoverClientError::InstrumentationFailed {
             module: module.clone(),
             reason: "code:get_object_code/1 returned error (module not loaded or no beam on disk)"
                 .to_owned(),
-        }),
-        other => Err(CoverClientError::UnexpectedReply {
-            context: "code:get_object_code/1",
-            term: erly_etf::describe_term(other),
-        }),
+        });
     }
+    let mut elems = into_tuple(reply, 3).map_err(|term| CoverClientError::UnexpectedReply {
+        context: "code:get_object_code/1",
+        term,
+    })?;
+    // {Module, Binary, Filename}: the filename is unused here.
+    elems.pop();
+    let binary = elems.pop().expect("checked as arity 3");
+    // A whole compiled BEAM module -- move the buffer, do not copy it.
+    into_binary(binary).map_err(|term| CoverClientError::UnexpectedReply {
+        context: "code:get_object_code/1 binary field",
+        term,
+    })
 }
 
 /// `erly_companion:cover_instrument(Module, SourceBinary, NumSites)` ->
@@ -684,17 +691,17 @@ pub(crate) fn rpc_cover_instrument<A: erly_erldist::Adapter>(
     adapter.send(msg).map_err(|e| CoverClientError::Adapter {
         source: Box::new(e),
     })?;
-    let reply = drive_pending(
+    let mut reply = drive_pending(
         adapter,
         rpc,
         pending_id,
         timeout,
         "erly_companion:cover_instrument/3",
     )?;
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "erly_companion:cover_instrument/3",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -742,34 +749,25 @@ pub(crate) fn rpc_cover_read<A: erly_erldist::Adapter>(
     adapter.send(msg).map_err(|e| CoverClientError::Adapter {
         source: Box::new(e),
     })?;
-    let reply = drive_pending(
+    let mut reply = drive_pending(
         adapter,
         rpc,
         pending_id,
         timeout,
         "erly_companion:cover_read/2",
     )?;
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "erly_companion:cover_read/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
-    let reply_shape = erly_etf::describe_term(&reply);
-    let mut reply = reply;
-    let Term::Tuple(elems) = &mut reply else {
-        return Err(CoverClientError::UnexpectedReply {
+    let mut elems = into_tuple(reply, 2)
+        .map_err(|term| CoverClientError::UnexpectedReply {
             context: "erly_companion:cover_read/2",
-            term: reply_shape,
-        });
-    };
-    if elems.len() != 2 {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cover_read/2",
-            term: reply_shape,
-        });
-    }
-    let mut elems = std::mem::take(elems).into_iter();
+            term,
+        })?
+        .into_iter();
     let status = elems.next().expect("two-element tuple has a status");
     let payload = elems.next().expect("two-element tuple has a payload");
 
@@ -786,9 +784,12 @@ pub(crate) fn rpc_cover_read<A: erly_erldist::Adapter>(
                 term: erly_etf::describe_term(reason),
             }),
         },
+        // Describes the status field rather than the enclosing tuple: the
+        // arity is already known from `into_tuple`, so `tuple/2` would say
+        // nothing, and the sibling error arm above describes its field too.
         _ => Err(CoverClientError::UnexpectedReply {
             context: "erly_companion:cover_read/2",
-            term: reply_shape,
+            term: erly_etf::describe_term(&status),
         }),
     }
 }
@@ -863,17 +864,17 @@ pub(crate) fn rpc_cover_uncover<A: erly_erldist::Adapter>(
     adapter.send(msg).map_err(|e| CoverClientError::Adapter {
         source: Box::new(e),
     })?;
-    let reply = drive_pending(
+    let mut reply = drive_pending(
         adapter,
         rpc,
         pending_id,
         timeout,
         "erly_companion:cover_uncover/2",
     )?;
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "erly_companion:cover_uncover/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -909,11 +910,11 @@ pub(crate) fn rpc_check_not_instrumented<A: erly_erldist::Adapter>(
     adapter.send(msg).map_err(|e| CoverClientError::Adapter {
         source: Box::new(e),
     })?;
-    let reply = drive_pending(adapter, rpc, pending_id, timeout, "persistent_term:get/2")?;
-    if let Some(reason) = is_badrpc(&reply) {
+    let mut reply = drive_pending(adapter, rpc, pending_id, timeout, "persistent_term:get/2")?;
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "persistent_term:get/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -962,13 +963,13 @@ pub(crate) fn rpc_elixir_debug_info<A: erly_erldist::Adapter>(
     adapter.send(msg).map_err(|e| CoverClientError::Adapter {
         source: Box::new(e),
     })?;
-    let reply = drive_pending(adapter, rpc, pending_id, timeout, "elixir_erl:debug_info/4")?;
+    let mut reply = drive_pending(adapter, rpc, pending_id, timeout, "elixir_erl:debug_info/4")?;
     // Handle {badrpc, Reason} before pattern-matching the success shape.
     // The {badrpc, {'EXIT', {undef, _}}} case gets a specific error message
     // (elixir_erl not loaded); all other badrpc shapes surface as the
     // top-level BadRpc variant so the reason term is preserved.
-    if let Some(reason) = is_badrpc(&reply) {
-        let is_undef = matches!(reason, Term::Tuple(exit_elems)
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
+        let is_undef = matches!(&reason, Term::Tuple(exit_elems)
             if exit_elems.len() == 2
                 && matches!(&exit_elems[0], Term::Atom(a) if a.as_str() == "EXIT")
                 && matches!(&exit_elems[1], Term::Tuple(inner)
@@ -982,7 +983,7 @@ pub(crate) fn rpc_elixir_debug_info<A: erly_erldist::Adapter>(
         } else {
             Err(CoverClientError::BadRpc {
                 call: "elixir_erl:debug_info/4",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             })
         };
     }

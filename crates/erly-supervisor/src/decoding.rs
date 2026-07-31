@@ -94,13 +94,13 @@ pub fn parse_which_child_reply(
             reason: Box::new(reason),
         });
     }
+    // `{ok, {Id, Child, Type, Modules}}`: the child tuple is a term subtree,
+    // so it moves out rather than being cloned.
+    let term = match take_tagged_value(term, "ok") {
+        Ok(child) => return decode_child_tuple(child, call).map(Some),
+        Err(term) => term,
+    };
     match &term {
-        Term::Tuple(fields)
-            if fields.len() == 2
-                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "ok") =>
-        {
-            decode_child_tuple(fields[1].clone(), call).map(Some)
-        }
         Term::Tuple(fields)
             if fields.len() == 2
                 && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error")
@@ -126,17 +126,14 @@ pub fn parse_check_childspecs_reply(
             reason: Box::new(reason),
         });
     }
-    match &term {
-        Term::Atom(atom) if atom.as_str() == "ok" => Ok(ChildSpecValidation::Valid),
-        Term::Tuple(fields)
-            if fields.len() == 2
-                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error") =>
-        {
-            Ok(ChildSpecValidation::Invalid {
-                reason: fields[1].clone(),
-            })
-        }
-        _ => Err(SupervisorError::UnexpectedReply {
+    if matches!(&term, Term::Atom(atom) if atom.as_str() == "ok") {
+        return Ok(ChildSpecValidation::Valid);
+    }
+    // `{error, Reason}`: `Reason` is an arbitrary term subtree describing the
+    // rejected childspec, so it moves out rather than being cloned.
+    match take_tagged_value(term, "error") {
+        Ok(reason) => Ok(ChildSpecValidation::Invalid { reason }),
+        Err(term) => Err(SupervisorError::UnexpectedReply {
             call,
             term: Box::new(term),
         }),
@@ -646,19 +643,15 @@ pub fn parse_terminate_child_reply(
             reason: Box::new(reason),
         });
     }
-    match &term {
-        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "error" => Err(SupervisorError::ChildMutationFailed {
-                call,
-                reason: decode_terminate_child_reason(&fields[1]),
-            }),
-            _ => Err(SupervisorError::UnexpectedReply {
-                call,
-                term: Box::new(term),
-            }),
-        },
-        _ => Err(SupervisorError::UnexpectedReply {
+    if matches!(&term, Term::Atom(a) if a.as_str() == "ok") {
+        return Ok(());
+    }
+    match take_tagged_value(term, "error") {
+        Ok(reason) => Err(SupervisorError::ChildMutationFailed {
+            call,
+            reason: decode_terminate_child_reason(reason),
+        }),
+        Err(term) => Err(SupervisorError::UnexpectedReply {
             call,
             term: Box::new(term),
         }),
@@ -678,19 +671,15 @@ pub fn parse_delete_child_reply(mut term: Term, call: &'static str) -> Result<()
             reason: Box::new(reason),
         });
     }
-    match &term {
-        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "error" => Err(SupervisorError::ChildMutationFailed {
-                call,
-                reason: decode_delete_child_reason(&fields[1]),
-            }),
-            _ => Err(SupervisorError::UnexpectedReply {
-                call,
-                term: Box::new(term),
-            }),
-        },
-        _ => Err(SupervisorError::UnexpectedReply {
+    if matches!(&term, Term::Atom(a) if a.as_str() == "ok") {
+        return Ok(());
+    }
+    match take_tagged_value(term, "error") {
+        Ok(reason) => Err(SupervisorError::ChildMutationFailed {
+            call,
+            reason: decode_delete_child_reason(reason),
+        }),
+        Err(term) => Err(SupervisorError::UnexpectedReply {
             call,
             term: Box::new(term),
         }),
@@ -761,26 +750,48 @@ fn decode_restart_child_reason(term: Term) -> ChildMutationReason {
     }
 }
 
-fn decode_terminate_child_reason(t: &Term) -> ChildMutationReason {
-    match t {
+fn decode_terminate_child_reason(term: Term) -> ChildMutationReason {
+    match &term {
         Term::Atom(a) => match a.as_str() {
             "not_found" => ChildMutationReason::NotFound,
             "simple_one_for_one" => ChildMutationReason::SimpleOneForOne,
-            _ => ChildMutationReason::Other(Box::new(t.clone())),
+            _ => ChildMutationReason::Other(Box::new(term)),
         },
-        _ => ChildMutationReason::Other(Box::new(t.clone())),
+        _ => ChildMutationReason::Other(Box::new(term)),
     }
 }
 
-fn decode_delete_child_reason(t: &Term) -> ChildMutationReason {
-    match t {
+fn decode_delete_child_reason(term: Term) -> ChildMutationReason {
+    match &term {
         Term::Atom(a) => match a.as_str() {
             "running" => ChildMutationReason::Running,
             "restarting" => ChildMutationReason::Restarting,
             "not_found" => ChildMutationReason::NotFound,
             "simple_one_for_one" => ChildMutationReason::SimpleOneForOne,
-            _ => ChildMutationReason::Other(Box::new(t.clone())),
+            _ => ChildMutationReason::Other(Box::new(term)),
         },
-        _ => ChildMutationReason::Other(Box::new(t.clone())),
+        _ => ChildMutationReason::Other(Box::new(term)),
     }
+}
+
+/// Take the value out of an owned `{Tag, Value}` reply tuple, or hand the
+/// whole term back when the shape does not match.
+///
+/// `Term`'s manual `Drop` blocks destructuring an owned term (E0509), so the
+/// value moves out via a field-level `pop` through `&mut`. `erly-etf`'s
+/// `into_tuple` is the wrong fit here: every caller's mismatch path needs the
+/// original term for `SupervisorError::UnexpectedReply`, not a
+/// `TermDescription`. Checking the shape on a shared borrow first keeps the
+/// `&mut` confined to the arm that actually moves something.
+fn take_tagged_value(mut term: Term, tag: &str) -> Result<Term, Term> {
+    let tagged = matches!(&term, Term::Tuple(fields)
+        if fields.len() == 2
+            && matches!(&fields[0], Term::Atom(a) if a.as_str() == tag));
+    if !tagged {
+        return Err(term);
+    }
+    let Term::Tuple(fields) = &mut term else {
+        unreachable!("checked as a tuple above");
+    };
+    Ok(fields.pop().expect("checked as arity 2"))
 }

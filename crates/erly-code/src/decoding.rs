@@ -50,7 +50,7 @@
 //! Any unexpected shape returns a typed error carrying a
 //! `TermDescription` of the bad term; no value is synthesised.
 
-use erly_etf::Term;
+use erly_etf::{Term, into_binary, into_list, into_tuple};
 use erly_rpc::take_badrpc_reason;
 
 use crate::error::{CodeError, describe_term};
@@ -276,29 +276,18 @@ pub fn parse_get_object_code_reply(mut term: Term) -> Result<Option<ObjectCode>,
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "error") {
         return Ok(None);
     }
-    let fields = match &mut term {
-        Term::Tuple(fields) if fields.len() == 3 => fields,
-        _ => {
-            return Err(CodeError::UnexpectedReply {
-                call,
-                got: describe_term(&term),
-            });
-        }
-    };
-    let filename = fields.pop().expect("len == 3");
-    let binary = fields.pop().expect("len == 2");
-    let module = fields.pop().expect("len == 1");
+    let mut fields = into_tuple(term, 3).map_err(|got| CodeError::UnexpectedReply { call, got })?;
+    let filename = fields.pop().expect("arity 3");
+    let binary = fields.pop().expect("arity 3");
+    let module = fields.pop().expect("arity 3");
     let module = expect_atom(module, call, "module")?;
-    let binary = match &binary {
-        Term::Binary(bytes) => bytes.clone(),
-        other => {
-            return Err(CodeError::WrongValueType {
-                key: "binary",
-                call,
-                got: describe_term(other),
-            });
-        }
-    };
+    // The binary is a whole compiled BEAM module, so this must move the
+    // buffer rather than copy it.
+    let binary = into_binary(binary).map_err(|got| CodeError::WrongValueType {
+        key: "binary",
+        call,
+        got,
+    })?;
     let filename = decode_charlist_path(filename, call, "filename")?;
     Ok(Some(ObjectCode {
         module,
@@ -1175,29 +1164,21 @@ fn expect_atom(
     }
 }
 
-fn take_proper_list(mut term: Term, call: &'static str) -> Result<Vec<Term>, CodeError> {
-    match &mut term {
-        Term::Nil => Ok(Vec::new()),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
-            Ok(std::mem::take(elements))
-        }
-        _ => Err(CodeError::UnexpectedReply {
-            call,
-            got: describe_term(&term),
-        }),
-    }
+fn take_proper_list(term: Term, call: &'static str) -> Result<Vec<Term>, CodeError> {
+    into_list(term).map_err(|got| CodeError::UnexpectedReply { call, got })
 }
 
 fn parse_optional_binary(mut term: Term, call: &'static str) -> Result<Option<Vec<u8>>, CodeError> {
     reject_badrpc(&mut term, call)?;
-    match &term {
-        Term::Atom(atom) if atom.as_str() == "undefined" => Ok(None),
-        Term::Binary(bytes) => Ok(Some(bytes.clone())),
-        other => Err(CodeError::UnexpectedReply {
-            call,
-            got: describe_term(other),
-        }),
+    if matches!(&term, Term::Atom(atom) if atom.as_str() == "undefined") {
+        return Ok(None);
     }
+    // `code:get_chunk/2` returns a whole BEAM chunk here -- Dbgi and Code
+    // chunks run to hundreds of kilobytes -- so this must move the buffer
+    // rather than copy it.
+    into_binary(term)
+        .map(Some)
+        .map_err(|got| CodeError::UnexpectedReply { call, got })
 }
 
 /// Decode a `[{module(), module_status()}]` list to a typed pair vec.
