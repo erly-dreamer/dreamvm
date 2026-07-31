@@ -632,17 +632,20 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     }
 
     // Sweep all wakers for closed receivers and cancel their Rpc entries.
+    //
+    // `retain` over the two fields borrowed separately, rather than
+    // collecting the ids first: the map is walked once instead of twice and
+    // the sweep no longer allocates on the step path it runs from.
     fn sweep_cancelled_wakers(&mut self) {
-        let cancelled: Vec<PendingId> = self
-            .wakers
-            .iter()
-            .filter(|(_, tx)| tx.is_closed())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in cancelled {
-            self.wakers.remove(&id);
-            self.rpc.cancel(id);
-        }
+        let Self { wakers, rpc, .. } = self;
+        wakers.retain(|id, tx| {
+            if tx.is_closed() {
+                rpc.cancel(*id);
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -668,6 +671,12 @@ pub async fn drive_loop<A: AsyncAdapter>(
     mut cmd_rx: mpsc::Receiver<DriverCmd>,
     events_tx: Option<mpsc::Sender<DriverEvent>>,
 ) {
+    // `try_send`, not an await: a host that has stopped draining `events_tx`
+    // would otherwise hold the driver task open indefinitely at the one point
+    // where it is trying to shut down. Dropping the event is safe because it
+    // is not the only close signal -- `drive_loop` returns immediately after,
+    // dropping `events_tx`, so a host awaiting `events_rx.recv()` observes
+    // `None`. `Closed` carries the reason; the channel closing is the fact.
     let emit_closed = |events_tx: &Option<mpsc::Sender<DriverEvent>>, reason: ClosedReason| {
         if let Some(tx) = events_tx {
             let _ = tx.try_send(DriverEvent::Closed { reason });

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use erly_erldist::AsyncAdapter;
 use erly_etf::Term;
-use erly_rpc::{ErpcOptions, Rpc, RpcEnvelope, Status};
+use erly_rpc::{ErpcOptions, PendingId, Rpc, RpcEnvelope, Status};
 use erly_symbols::Atom;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -88,6 +88,25 @@ where
     /// guard. On timeout, sends a `Cancel` command and returns
     /// [`DriveError::Timeout`].
     ///
+    /// Tell the driver to drop a pending call that this client has given up
+    /// on, awaiting queue capacity rather than dropping the command.
+    ///
+    /// `try_send` is not enough here. The command channel is bounded, and a
+    /// `Cancel` that does not land leaves the driver holding the pending
+    /// entry and its waker for the rest of the connection: no reply is coming
+    /// (the caller has stopped waiting), and the default
+    /// `ProactiveCancel::OnDispatch` only inspects a waker when its reply
+    /// arrives. A burst of concurrent timeouts is exactly when the channel is
+    /// full, so the drop would be systematic rather than incidental.
+    ///
+    /// Awaiting is bounded: the driver drains `cmd_rx` every loop iteration
+    /// and its outbound path cannot park, so capacity frees up promptly. If
+    /// the driver task is gone the send fails at once and there is nothing
+    /// left to cancel.
+    async fn cancel_pending(&self, pending_id: PendingId) {
+        let _ = self.cmd_tx.send(DriverCmd::Cancel { pending_id }).await;
+    }
+
     /// Returns the raw reply [`Term`]; the wrapper's query method decodes it.
     pub async fn run_rpc(&self, envelope: RpcEnvelope) -> Result<Term, E> {
         self.run_rpc_with_timeout(envelope, self.rpc_timeout).await
@@ -165,7 +184,7 @@ where
             }
             Err(_elapsed) => {
                 // Timeout: cancel the pending call and return Timeout.
-                let _ = self.cmd_tx.try_send(DriverCmd::Cancel { pending_id });
+                self.cancel_pending(pending_id).await;
                 Err(E::from(DriveError::Timeout { label, timeout }))
             }
         }
@@ -332,7 +351,7 @@ where
             }
             Ok(Err(_)) => Err(E::from(DriveError::DriverGone { label })),
             Err(_elapsed) => {
-                let _ = self.cmd_tx.try_send(DriverCmd::Cancel { pending_id });
+                self.cancel_pending(pending_id).await;
                 Err(E::from(DriveError::Timeout { label, timeout }))
             }
         }
