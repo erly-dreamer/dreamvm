@@ -482,6 +482,18 @@ path cannot fail.
    arbitrary atom flags. If OTP adds a new flag value, the enum
    gains a variant deliberately.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Atom`, `Pid` (from `erly-symbols`) -- the identity types this crate's
+  public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain

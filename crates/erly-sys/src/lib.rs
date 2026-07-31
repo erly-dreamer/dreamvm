@@ -126,3 +126,9 @@ pub use types::{
     DateTime, LogFlag, LogReply, Statistics, StatisticsFlag, StatisticsReply, SysState, SysStatus,
     SysTimeout, TraceFlag,
 };
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, Pid};
