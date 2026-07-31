@@ -110,3 +110,8 @@ pub use types::{
     Access, FileDateTime, FileInfo, FileInfoOptions, FileTime, FileTimeFormat, FileType,
     WriteFileOption,
 };
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;

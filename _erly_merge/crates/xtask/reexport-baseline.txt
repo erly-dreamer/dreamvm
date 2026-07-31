@@ -199,11 +199,6 @@ erly-ets-snapshot	erly_etf::DecodeError	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_etf::Term	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-exdoc	erly_source::ByteRange	todo:pre-dates-the-gate
-erly-file	erly_etf::Term	todo:pre-dates-the-gate
-erly-file-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-file-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-file-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-file-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-file-host-blocking	erly_file_host_core::FileHost	todo:pre-dates-the-gate
 erly-file-host-blocking	erly_node_blocking::Mailbox	todo:pre-dates-the-gate
 erly-file-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
@@ -222,9 +217,6 @@ erly-file-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
 erly-file-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
 erly-file-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
 erly-file-host-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-file-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-file-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-file-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-fprof	erly_trace_events::TraceError	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate

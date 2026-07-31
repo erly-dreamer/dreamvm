@@ -125,6 +125,22 @@ for callers who know their bound.
 **Cleanup story.** Calls retain no peer-side handle. Drop closes the
 dist connection via `DistConnection`'s `Drop`.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Adapter`, `ConnectOptions`, `DistBlockingError`, `DistConnection` (from
+  `erly-erldist-blocking`) -- `DistBlockingError` is the `Connect` error
+  payload; `DistConnection` is what the client's own generic parameter
+  defaults to; the rest is the connection vocabulary `connect` takes.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
+  argument; `ZeroCreation` is an error-variant payload.
+- `NodeName` (from `erly-symbols`) -- the identity type this crate's
+  public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain

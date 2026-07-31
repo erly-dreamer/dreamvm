@@ -44,6 +44,20 @@ All wire encoding and reply decoding remains in `erly-file`.
 erpc entry point was invoked against an `Rpc` built with
 `spawn_negotiated = false`) are distinct variants, not merged.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `ConnectOptions`, `DistTokioError` (from `erly-erldist-tokio`) --
+  `DistTokioError` is the `Connect` error payload; `ConnectOptions` is a
+  `connect` argument.
+- `Rpc` (from `erly-rpc`) -- `Rpc` is the `with_adapter` argument.
+- `NodeName` (from `erly-symbols`) -- the identity type this crate's
+  public signatures take and return.
+
 ## Out of scope
 
 - Stateful `file:open/2` handles and streaming I/O.

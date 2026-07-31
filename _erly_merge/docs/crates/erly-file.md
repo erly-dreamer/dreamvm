@@ -306,6 +306,16 @@ handing the typed value to the caller. The `FileTime` enum is honest:
 `Calendar` when the caller asked for a calendar representation, `Posix`
 when they asked for epoch seconds.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+
 ## Out of scope
 
 ### Out of domain
