@@ -369,22 +369,6 @@ erly-supervisor-host-blocking	erly_node_substrate::SubstrateEvent	todo:pre-dates
 erly-supervisor-host-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-supervisor-host-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	nameable at the root already: the crate's `pub type SupervisorHostError` alias binds this type under that exact name, pinned to erly_node_tokio::NodeError, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-system-info	erly_etf::Term	todo:pre-dates-the-gate
-erly-system-info	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-system-info	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-system-info	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-system-info	erly_symbols::Port	todo:pre-dates-the-gate
-erly-system-info-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-system-info-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-system-info-blocking	erly_etf::Term	todo:pre-dates-the-gate
-erly-system-info-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-system-info-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-system-info-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-system-info-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-system-info-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-system-info-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-system-info-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-system-info-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-trace-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-trace-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-trace-blocking	erly_etf::Term	todo:pre-dates-the-gate

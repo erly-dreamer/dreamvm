@@ -134,6 +134,23 @@ from `erly-rpc` so callers of `close()` / `NodeDown { reason, .. }` /
 `SpawnNotNegotiated(_)` can name the types without a direct `erly-rpc-tokio`
 / `erly-rpc` dep.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `ConnectOptions`, `DistTokioError` (from `erly-erldist-tokio`) --
+  `DistTokioError` is the `Connect` error payload; `ConnectOptions` is a
+  `connect` argument.
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
+  argument; `ZeroCreation` is an error-variant payload.
+- `NodeName` (from `erly-symbols`) -- the identity type this crate's
+  public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain

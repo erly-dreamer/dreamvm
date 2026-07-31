@@ -135,3 +135,9 @@ pub use types::{
     NodeInfo, NodeTypeInfo, OsFamily, OsType, OsVersion, SchedulerWallTime, SequentialTracer, Snif,
     StatisticsValue, SystemInfo, SystemInfoValue, SystemLogger, TimeOffset, TimeWarpMode,
 };
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName, Pid, Port};
