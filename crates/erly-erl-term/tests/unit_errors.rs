@@ -2,6 +2,13 @@
 //!
 //! Goal: every variant in `ParseErrorKind` must be reachable via at least
 //! one failing parse. This ensures the diagnostic surface is complete.
+//!
+//! This file is also the stated home of the shapes the differential
+//! oracle's `[[reject]]` corpus deliberately excludes -- the ones where
+//! erly and OTP both refuse the source but disagree about which position
+//! to blame, so the oracle's position assertion cannot cover them. See
+//! "The oracle's excluded shapes" below and the corpus rule at the top of
+//! `crates/xtask/oracles/erl-term/inputs.toml`.
 
 use erly_erl_term::{ParseErrorKind, parse_term, parse_terms};
 
@@ -499,4 +506,76 @@ fn empty_and_single_element_forms_still_parse() {
         parse_term(source)
             .unwrap_or_else(|e| panic!("{} should parse: {e:?}", String::from_utf8_lossy(source)));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The oracle's excluded shapes
+//
+// `crates/xtask/oracles/erl-term/inputs.toml` keeps three classes out of the
+// `[[reject]]` corpus, because the oracle test asserts our error *position*
+// against OTP's and these are the shapes where the two conventions differ.
+// The exclusions are only honest if the shapes are pinned somewhere, so
+// they are pinned here -- by error *kind*, without claiming OTP's position
+// convention is ours.
+//
+// Positions below are erly's, recorded so a silent drift shows up; they are
+// deliberately not compared against OTP, which reports (checked against
+// `erl_parse:parse_term/1` on the pinned OTP 29):
+//
+//   `1 + 2`      1:1 bad term          (erly 1:3, at the operator)
+//   `foo()`      1:1 bad term          (erly 1:5, at the paren)
+//   `#{a := 1}`  1:1 bad term          (erly 1:5, at the `:=`)
+//   `a,`         1:3 syntax error      (erly 1:2, at the comma)
+//
+// The first three are `bad term`: `erl_parse` parses the expression fine
+// and only refuses it in `normalise/1`, so it reports `first_location(Expr)`
+// -- the start of the whole expression -- rather than the offending token
+// (`lib/stdlib/src/erl_parse.yrl:1486-1499`, and the map clause at
+// :1965-1970 that raises for `map_field_exact`). The fourth is a genuine
+// yecc syntax error that stops one token later than ours: OTP consumes the
+// comma and blames the trailing `.`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_arithmetic_expression_is_not_a_term() {
+    let err = parse_term(b"1 + 2.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+    assert_eq!((err.line, err.col), (1, 3), "position drifted: {err:?}");
+}
+
+#[test]
+fn error_function_call_is_not_a_term() {
+    let err = parse_term(b"foo().").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+    assert_eq!((err.line, err.col), (1, 5), "position drifted: {err:?}");
+}
+
+#[test]
+fn error_map_update_arrow_is_not_a_term() {
+    // `:=` builds a `map_field_exact`, which `normalise/1` refuses: only
+    // `map_field_assoc` (`=>`) is a term literal.
+    let err = parse_term(b"#{a := 1}.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnsupportedSyntax { .. }),
+        "expected UnsupportedSyntax, got {err:?}"
+    );
+    assert_eq!((err.line, err.col), (1, 5), "position drifted: {err:?}");
+}
+
+#[test]
+fn error_trailing_comma_after_a_bare_term() {
+    // The counterexample the corpus rule names: both implementations report
+    // a syntax error, but OTP consumes the comma first and blames the `.`.
+    let err = parse_term(b"a,.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+    assert_eq!((err.line, err.col), (1, 2), "position drifted: {err:?}");
 }
