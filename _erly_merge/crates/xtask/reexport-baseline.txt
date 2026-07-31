@@ -76,17 +76,7 @@ erly-cprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-cprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-cprof-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-crashdump	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-crashdump	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-crashdump	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-crashdump	erly_symbols::Port	todo:pre-dates-the-gate
-erly-crashdump-encode	erly_crashdump::CrashDump	todo:pre-dates-the-gate
-erly-dets	erly_etf::DecodeError	todo:pre-dates-the-gate
-erly-dets	erly_etf::Term	todo:pre-dates-the-gate
-erly-dets	erly_term_hash::HashError	todo:pre-dates-the-gate
 erly-dialect	erly_symbols::ModuleRef	todo:pre-dates-the-gate
-erly-disk-log	erly_etf::DecodeError	todo:pre-dates-the-gate
-erly-disk-log	erly_etf::Term	todo:pre-dates-the-gate
 erly-elixir-dbgi	erly_etf::Term	todo:pre-dates-the-gate
 erly-elixir-dbgi	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-elixir-quoted	erly_source::ByteRange	todo:pre-dates-the-gate
@@ -130,10 +120,6 @@ erly-erldist-tls-tokio	erly_erldist::TrafficObserver	todo:pre-dates-the-gate
 erly-erldist-tls-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-erldist-tokio	erly_epmd_tokio::EpmdTokioError	todo:pre-dates-the-gate
 erly-erldist-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-ets-snapshot	erly_disk_log::DiskLogError	todo:pre-dates-the-gate
-erly-ets-snapshot	erly_etf::DecodeError	todo:pre-dates-the-gate
-erly-ets-snapshot	erly_etf::Term	todo:pre-dates-the-gate
-erly-ets-snapshot	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-exdoc	erly_source::ByteRange	todo:pre-dates-the-gate
 erly-file-host-blocking	erly_file_host_core::FileHost	nameable at the root already: the crate's `pub type FileHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-fprof	erly_trace_events::TraceError	todo:pre-dates-the-gate
@@ -173,11 +159,6 @@ erly-instrument-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-instrument-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-io-host-blocking	erly_io_host_core::IoHost	nameable at the root already: the crate's `pub type IoHost<S>` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-io-host-tokio	erly_io_host_core::IoHost	nameable at the root already: the crate's `pub type IoHost<S>` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-mnesia	erly_dets::DetsError	todo:pre-dates-the-gate
-erly-mnesia	erly_dets::DetsObject	todo:pre-dates-the-gate
-erly-mnesia	erly_disk_log::DiskLogError	todo:pre-dates-the-gate
-erly-mnesia	erly_etf::Term	todo:pre-dates-the-gate
-erly-mnesia	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-msacc-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-msacc-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-msacc-blocking	erly_msacc::MsaccError	todo:pre-dates-the-gate

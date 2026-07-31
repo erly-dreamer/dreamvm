@@ -87,10 +87,15 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use erly_crashdump::{
-    CrashDump, EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgs, MfaArgsKind, PortEntry,
-    PortFlag, PortState, ProcessEntry, ProcessState, SavedCall, VHeapUnused,
+    EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgs, MfaArgsKind, PortEntry, PortFlag,
+    PortState, ProcessEntry, ProcessState, SavedCall, VHeapUnused,
 };
 use erly_symbols::{MonitorTarget, Pid, Port};
+
+/// The parsed dump this crate renders. Re-exported from `erly-crashdump`
+/// because [`encode`] takes one: a caller should not need a direct
+/// dependency on the parser crate purely to spell the encoder's argument.
+pub use erly_crashdump::CrashDump;
 
 /// Encode a [`CrashDump`] to the OTP `erl_crash.dump` text format.
 ///

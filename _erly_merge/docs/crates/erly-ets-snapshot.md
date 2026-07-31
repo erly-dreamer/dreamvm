@@ -251,6 +251,19 @@ pub enum EtsSnapshotError {
 }
 ```
 
+### Re-exports
+
+```text
+pub use erly_disk_log::DiskLogError;
+pub use erly_etf::{DecodeError, Term};
+pub use erly_symbols::Atom;
+```
+
+`EtsSnapshot::objects` yields `Term`s, `EtsHeader::name` is an `Atom`,
+and `EtsSnapshotError::{DiskLog, Etf}` carry the framing and ETF
+failures underneath. All four are nameable from this crate's root so a
+caller needs no direct dependency on the crates that define them.
+
 ### Format details (precise)
 
 **File framing.** Inherited from `erly-disk-log` -- a halt-log

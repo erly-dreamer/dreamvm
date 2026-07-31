@@ -86,6 +86,14 @@ mod disc_only;
 mod error;
 mod schema;
 
+// The foreign vocabulary this crate hands back: `parse_disc_only`
+// returns `DetsObject`s, `Cstruct::extras` carries `(Atom, Term)` pairs,
+// and `MnesiaError::{Schema, Dcd}` source the DETS and disk-log errors.
+pub use erly_dets::{DetsError, DetsObject};
+pub use erly_disk_log::DiskLogError;
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+
 pub use cstruct::{AccessMode, Cstruct, IndexSpec, Schema, Storage, StorageLayout, TableType};
 pub use dcd::parse_dcd;
 pub use dcl::{DclOp, parse_dcl};

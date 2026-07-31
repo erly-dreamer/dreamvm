@@ -526,6 +526,20 @@ pub enum MnesiaError {
 }
 ```
 
+### Re-exports
+
+```text
+pub use erly_dets::{DetsError, DetsObject};
+pub use erly_disk_log::DiskLogError;
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+```
+
+`parse_disc_only` hands back `DetsObject`s, `Cstruct::extras` carries
+`(Atom, Term)` pairs, `MnesiaError::UnknownTable` names an `Atom`, and
+`MnesiaError::{Schema, Dcd}` source the DETS and disk-log errors. All
+are nameable from this crate's root.
+
 ### Format details (precise)
 
 **`schema.DAT` shape.** A DETS v9 file with `keypos = 2`. Each

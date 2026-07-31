@@ -105,6 +105,10 @@ mod segment;
 mod size;
 mod write;
 
+// `DiskLogEntry::term` is a `Term` and `DiskLogError::Etf` sources an
+// ETF `DecodeError`; both are handed to callers by this crate.
+pub use erly_etf::{DecodeError, Term};
+
 pub use entry::DiskLogEntry;
 pub use error::DiskLogError;
 pub use index::{DiskLogIndex, parse_index};

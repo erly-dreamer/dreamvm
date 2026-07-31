@@ -67,12 +67,18 @@ pub fn encode(dump: &erly_crashdump::CrashDump<'_>) -> String;
 pub fn encode_binary_body(bytes: &[u8]) -> String;
 ```
 
-The data model is `erly_crashdump`'s. This crate adds no new public
+The data model is `erly_crashdump`'s. This crate defines no new public
 types; it consumes `CrashDump`, `ProcessEntry`, `PortEntry`,
 `EtsTableEntry`, `MemoryInfo`, `LoadedModuleEntry`, `ProcessState`,
-`PortState`, `PortFlag`, and `MfaArgsKind` (all re-exported from
-`erly-crashdump`) plus the identity types `Pid`, `Port`, and
-`MonitorTarget` from `erly-symbols`.
+`PortState`, `PortFlag`, and `MfaArgsKind` from `erly-crashdump`, plus
+the identity types `Pid`, `Port`, and `MonitorTarget` from
+`erly-symbols`.
+
+`CrashDump` -- and only `CrashDump` -- is re-exported at this crate's
+root (`pub use erly_crashdump::CrashDump;`), because it is `encode`'s
+argument type: a caller should not need a direct dependency on the
+parser crate purely to spell the encoder's input. The rest stay where
+they are defined; nothing in this crate's own signatures names them.
 
 ### Sections covered
 

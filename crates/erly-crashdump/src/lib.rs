@@ -98,6 +98,11 @@ mod index;
 mod parse;
 mod types;
 
+// The identity types the parsed dump's own fields carry: process and
+// scheduler entries hold `Pid`s, port entries `Port`s, the distribution
+// summary `NodeName`s, and every module / function name is an `Atom`.
+pub use erly_symbols::{Atom, NodeName, Pid, Port};
+
 pub use build::CrashDumpBuilder;
 pub use error::CrashDumpError;
 pub use index::{AtomHints, SectionIndex, SectionRef};

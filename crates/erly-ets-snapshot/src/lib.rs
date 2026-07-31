@@ -100,6 +100,13 @@ mod probe;
 mod types;
 mod write;
 
+// The foreign vocabulary this crate hands back: `EtsSnapshot::objects`
+// yields `Term`s, `EtsHeader::name` is an `Atom`, and the error enum
+// carries the disk-log and ETF failures underneath it.
+pub use erly_disk_log::DiskLogError;
+pub use erly_etf::{DecodeError, Term};
+pub use erly_symbols::Atom;
+
 pub use error::EtsSnapshotError;
 pub use probe::probe;
 pub use types::{EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection, EtsSnapshot, EtsTrailer};

@@ -106,6 +106,11 @@ mod header;
 mod iter;
 mod probe;
 
+// The term vocabulary this crate hands back: `DetsObject::key` returns
+// a `&Term`, `DetsError::Etf` sources an ETF `DecodeError`, and
+// `DetsError::PortableHash` sources a `HashError`.
+pub use erly_etf::{DecodeError, HashError, Term};
+
 pub use error::DetsError;
 pub use file::{DetsFile, DetsObject, parse, parse_permissive};
 pub use header::{ClosedStatus, DetsHeader, HashMethod, TableType};

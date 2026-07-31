@@ -335,6 +335,17 @@ pub enum DetsError {
 }
 ```
 
+### Re-exports
+
+```text
+pub use erly_etf::{DecodeError, HashError, Term};
+```
+
+`DetsObject::key` / `value` hand back `Term`s, `DetsError::Etf` sources
+the ETF `DecodeError`, and `DetsError::PortableHash` sources the
+`HashError` (defined in `erly-term-hash`, re-exported by `erly-etf`).
+A caller matching those variants needs no direct `erly-etf` dependency.
+
 ### Format details (precise)
 
 **File header.** 312 bytes total, all big-endian unsigned

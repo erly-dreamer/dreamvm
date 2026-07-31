@@ -285,6 +285,16 @@ pub enum DiskLogError {
 }
 ```
 
+### Re-exports
+
+```text
+pub use erly_etf::{DecodeError, Term};
+```
+
+`DiskLogEntry::term` is a `Term` and `DiskLogError::Etf` sources the
+ETF `DecodeError`; both are handed to callers by this crate, so both are
+nameable from its root.
+
 ### Format details (precise)
 
 **Segment file header.** Eight bytes, per `disk_log.hrl:31`
