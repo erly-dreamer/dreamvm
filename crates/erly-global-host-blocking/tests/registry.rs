@@ -21,8 +21,15 @@
 //! - `send` returns `NotRegistered` for a dead local pid.
 //! - `send` routes stale-creation pids (same node name, different creation)
 //!   via RemotePid, confirmed via the substrate's `is_local_pid`.
-//! - dup-pid rejection by default; `new_allowing_multi_name` permits it.
+//! - dup-pid rejection by default;
+//!   `with_substrate_allowing_multi_name` permits it.
 //! - non-atom (tuple, integer) names round-trip through register/whereis.
+//! - a registered holder's exit deletes its registration once the drive loop
+//!   pumps the monitor down through `handle_mailbox_event`.
+//! - only local registrations take a monitor; `unregister_name` and the
+//!   overwrite path release it (read through
+//!   `Node::_test_monitor_registry_len`, which the stub substrate in
+//!   `erly-global-host-core` cannot model).
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -33,7 +40,7 @@ use erly_node_blocking::{
 };
 use erly_symbols::{Atom, NodeName, Pid};
 
-use erly_global_host_blocking::GlobalHost;
+use erly_global_host_blocking::{GlobalHost, handle_mailbox_event};
 
 /// Wrap an atom as an Erlang term name (the common case).
 fn atom_name(s: &str) -> Term {
@@ -71,11 +78,11 @@ fn register_and_whereis() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
     let name = atom_name("my_service");
 
     global
-        .register_name(name.clone(), pid.clone(), &node)
+        .register_name(&mut node, name.clone(), pid.clone())
         .expect("register");
 
     let found = global.whereis_name(&node, &name);
@@ -84,8 +91,8 @@ fn register_and_whereis() {
 
 #[test]
 fn whereis_unknown_returns_none() {
-    let node = test_node();
-    let global = GlobalHost::new();
+    let mut node = test_node();
+    let global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let result = global.whereis_name(&node, &atom_name("no_such_name"));
     assert!(result.is_none());
@@ -99,15 +106,15 @@ fn register_duplicate_live_name_fails() {
     let pid1 = node.local_pid();
     let _mb = node.subscribe(pid1.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name = atom_name("dup_name");
     let pid2 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 2, 0, 1);
 
     global
-        .register_name(name.clone(), pid1, &node)
+        .register_name(&mut node, name.clone(), pid1)
         .expect("first register");
-    let result = global.register_name(name.clone(), pid2, &node);
+    let result = global.register_name(&mut node, name.clone(), pid2);
     assert!(matches!(
         result,
         Err(erly_global_host_blocking::GlobalHostError::AlreadyRegistered { .. })
@@ -120,21 +127,21 @@ fn unregister_removes_name() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name = atom_name("removable");
 
     global
-        .register_name(name.clone(), pid, &node)
+        .register_name(&mut node, name.clone(), pid)
         .expect("register");
-    global.unregister_name(&name);
+    global.unregister_name(&mut node, &name);
     assert!(global.whereis_name(&node, &name).is_none());
 }
 
 #[test]
 fn registered_names_and_count() {
-    let node = test_node();
-    let mut global = GlobalHost::new();
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let names = ["alpha", "beta", "gamma"];
     for (i, n) in names.iter().enumerate() {
@@ -142,7 +149,7 @@ fn registered_names_and_count() {
         // registered under multiple names (check_dupname).
         let pid = Pid::new(Atom::known("globalhost_test@127.0.0.1"), i as u32 + 1, 0, 1);
         global
-            .register_name(atom_name(n), pid, &node)
+            .register_name(&mut node, atom_name(n), pid)
             .expect("register");
     }
 
@@ -164,10 +171,10 @@ fn send_to_local_pid_delivers_message() {
     let local_pid = node.local_pid();
     let mut mb = node.subscribe(local_pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
     let name = atom_name("receiver");
     global
-        .register_name(name.clone(), local_pid.clone(), &node)
+        .register_name(&mut node, name.clone(), local_pid.clone())
         .expect("register");
 
     let recipient = global
@@ -188,7 +195,7 @@ fn send_to_local_pid_delivers_message() {
 #[test]
 fn send_to_unknown_name_fails() {
     let mut node = test_node();
-    let global = GlobalHost::new();
+    let global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let result = global.send(&mut node, &atom_name("missing"), Term::Nil);
     assert!(matches!(
@@ -208,16 +215,16 @@ fn register_same_pid_under_second_name_fails_with_pid_already_registered() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name_a = atom_name("service_a");
     let name_b = atom_name("service_b");
 
     global
-        .register_name(name_a.clone(), pid.clone(), &node)
+        .register_name(&mut node, name_a.clone(), pid.clone())
         .expect("first register");
 
-    let result = global.register_name(name_b, pid.clone(), &node);
+    let result = global.register_name(&mut node, name_b, pid.clone());
     match result {
         Err(erly_global_host_blocking::GlobalHostError::PidAlreadyRegistered {
             pid: got_pid,
@@ -233,17 +240,17 @@ fn register_same_pid_under_second_name_fails_with_pid_already_registered() {
 #[test]
 fn register_two_different_pids_under_different_names_succeeds() {
     // Two distinct pids may each hold one name simultaneously.
-    let node = test_node();
-    let mut global = GlobalHost::new();
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let pid1 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 1, 0, 1);
     let pid2 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 2, 0, 1);
 
     global
-        .register_name(atom_name("name_one"), pid1, &node)
+        .register_name(&mut node, atom_name("name_one"), pid1)
         .expect("first register");
     global
-        .register_name(atom_name("name_two"), pid2, &node)
+        .register_name(&mut node, atom_name("name_two"), pid2)
         .expect("second register");
 
     assert_eq!(global.registered_count(), 2);
@@ -260,13 +267,13 @@ fn whereis_name_returns_none_for_dead_local_pid() {
     // OTP global:where/1 calls is_process_alive for local pids and returns
     // undefined for dead ones (global.erl:2070-2082).
     let mut node = test_node();
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name = atom_name("dead_service");
     // Allocate but do NOT subscribe: the pid has no mailbox.
     let pid = node.local_pid();
     global
-        .register_name(name.clone(), pid, &node)
+        .register_name(&mut node, name.clone(), pid)
         .expect("register");
 
     // Registry holds the entry, but the pid is not alive.
@@ -284,10 +291,10 @@ fn whereis_name_returns_pid_after_subscribe() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
     let name = atom_name("live_service");
     global
-        .register_name(name.clone(), pid.clone(), &node)
+        .register_name(&mut node, name.clone(), pid.clone())
         .expect("register");
 
     let found = global.whereis_name(&node, &name);
@@ -298,13 +305,13 @@ fn whereis_name_returns_pid_after_subscribe() {
 fn whereis_name_returns_remote_pid_without_liveness_check() {
     // A remote pid is returned as-is: liveness is the owning node's
     // responsibility (OTP global:where/1, global.erl:2070-2082).
-    let node = test_node();
-    let mut global = GlobalHost::new();
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name = atom_name("remote_service");
     let remote = Pid::new(Atom::known("other@host"), 1, 0, 1);
     global
-        .register_name(name.clone(), remote.clone(), &node)
+        .register_name(&mut node, name.clone(), remote.clone())
         .expect("register");
 
     let found = global.whereis_name(&node, &name);
@@ -353,21 +360,21 @@ fn register_name_overwrites_dead_local_pid() {
     // 2070-2082). A dead pid that never gets unregistered must NOT leak its
     // name slot forever.
     let mut node = test_node();
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name = atom_name("phoenix");
 
     // First registration to a local pid that is NOT subscribed -> dead.
     let dead = node.local_pid();
     global
-        .register_name(name.clone(), dead.clone(), &node)
+        .register_name(&mut node, name.clone(), dead.clone())
         .expect("first register to dead pid");
 
     // A live pid can now claim the same name (overwrite the stale entry).
     let live = node.local_pid();
     let _mb = node.subscribe(live.clone()).expect("subscribe");
     global
-        .register_name(name.clone(), live.clone(), &node)
+        .register_name(&mut node, name.clone(), live.clone())
         .expect("re-register over a dead pid must succeed");
 
     assert_eq!(
@@ -387,13 +394,13 @@ fn send_to_dead_local_pid_fails() {
     // send exits with {badarg, ...} rather than dropping the message
     // (global.erl:366-373). We surface NotRegistered.
     let mut node = test_node();
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name = atom_name("ghost_receiver");
     // Register an unsubscribed (dead) local pid.
     let dead = node.local_pid();
     global
-        .register_name(name.clone(), dead, &node)
+        .register_name(&mut node, name.clone(), dead)
         .expect("register");
 
     let result = global.send(&mut node, &name, Term::Atom(Atom::known("hi")));
@@ -417,11 +424,11 @@ fn tuple_name_round_trips() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name = Term::Tuple(vec![Term::Atom(Atom::known("shard")), Term::Integer(17)]);
     global
-        .register_name(name.clone(), pid.clone(), &node)
+        .register_name(&mut node, name.clone(), pid.clone())
         .expect("register tuple name");
 
     assert_eq!(global.whereis_name(&node, &name), Some(pid));
@@ -434,11 +441,11 @@ fn integer_name_round_trips() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let name = Term::Integer(42);
     global
-        .register_name(name.clone(), pid.clone(), &node)
+        .register_name(&mut node, name.clone(), pid.clone())
         .expect("register integer name");
 
     assert_eq!(global.whereis_name(&node, &name), Some(pid));
@@ -447,8 +454,8 @@ fn integer_name_round_trips() {
 #[test]
 fn distinct_term_names_do_not_collide() {
     // {shard, 17} and {shard, 18} are distinct keys; the integer 17 is a third.
-    let node = test_node();
-    let mut global = GlobalHost::new();
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     let n1 = Term::Tuple(vec![Term::Atom(Atom::known("shard")), Term::Integer(17)]);
     let n2 = Term::Tuple(vec![Term::Atom(Atom::known("shard")), Term::Integer(18)]);
@@ -458,9 +465,9 @@ fn distinct_term_names_do_not_collide() {
     let p2 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 2, 0, 1);
     let p3 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 3, 0, 1);
 
-    global.register_name(n1, p1, &node).expect("n1");
-    global.register_name(n2, p2, &node).expect("n2");
-    global.register_name(n3, p3, &node).expect("n3");
+    global.register_name(&mut node, n1, p1).expect("n1");
+    global.register_name(&mut node, n2, p2).expect("n2");
+    global.register_name(&mut node, n3, p3).expect("n3");
 
     assert_eq!(global.registered_count(), 3);
 }
@@ -477,13 +484,14 @@ fn multi_name_allowed_with_opt_in_constructor() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new_allowing_multi_name();
+    let mut global =
+        GlobalHost::with_substrate_allowing_multi_name(&mut node).expect("host spawns");
 
     global
-        .register_name(atom_name("first"), pid.clone(), &node)
+        .register_name(&mut node, atom_name("first"), pid.clone())
         .expect("first name");
     global
-        .register_name(atom_name("second"), pid.clone(), &node)
+        .register_name(&mut node, atom_name("second"), pid.clone())
         .expect("second name for same pid must succeed when allowed");
 
     assert_eq!(global.registered_count(), 2);
@@ -502,12 +510,12 @@ fn multi_name_rejected_by_default() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
     global
-        .register_name(atom_name("first"), pid.clone(), &node)
+        .register_name(&mut node, atom_name("first"), pid.clone())
         .expect("first name");
-    let result = global.register_name(atom_name("second"), pid, &node);
+    let result = global.register_name(&mut node, atom_name("second"), pid);
     assert!(matches!(
         result,
         Err(erly_global_host_blocking::GlobalHostError::PidAlreadyRegistered { .. })
@@ -523,9 +531,10 @@ fn unregister_unknown_name_is_ok() {
     // OTP unregister_name/1 returns ok for unknown names (global.erl:484-500);
     // the crate is idempotent to match -- unregistering an unknown name is a
     // no-op that leaves the registry untouched.
-    let mut global = GlobalHost::new();
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
 
-    global.unregister_name(&atom_name("ghost"));
+    global.unregister_name(&mut node, &atom_name("ghost"));
     assert_eq!(global.registered_count(), 0);
 }
 
@@ -535,14 +544,152 @@ fn unregister_is_idempotent_after_registration() {
     let pid = node.local_pid();
     let _mb = node.subscribe(pid.clone()).expect("subscribe");
 
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
     let name = atom_name("twice");
 
     global
-        .register_name(name.clone(), pid, &node)
+        .register_name(&mut node, name.clone(), pid)
         .expect("register");
-    global.unregister_name(&name);
+    global.unregister_name(&mut node, &name);
     // Second unregister is a no-op (idempotent), not a panic.
-    global.unregister_name(&name);
+    global.unregister_name(&mut node, &name);
     assert!(global.whereis_name(&node, &name).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Monitor-based cleanup over the real blocking Node
+// ---------------------------------------------------------------------------
+
+/// The leak fix, end to end on a real node: a registered process that exits
+/// without calling `unregister_name` frees its entry once the drive loop
+/// pumps its monitor down. OTP does this from `global`'s DOWN handler
+/// (`global.erl:1652-1656` -> `del_name/2`, `global.erl:2268-2279`).
+#[test]
+fn holder_exit_deletes_the_registration() {
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
+
+    let pid = node.local_pid();
+    let _mb = node.subscribe(pid.clone()).expect("subscribe");
+
+    let name = atom_name("crasher");
+    global
+        .register_name(&mut node, name.clone(), pid.clone())
+        .expect("register");
+    assert_eq!(global.registered_count(), 1);
+
+    // The holder dies without unregistering.
+    node.exit(pid, Term::Atom(Atom::known("boom")))
+        .expect("exit a live local pid");
+
+    let mut pumped = 0usize;
+    while let Ok(Some(event)) = global.mailbox().try_recv() {
+        handle_mailbox_event(&mut global, event);
+        pumped += 1;
+    }
+    assert!(
+        pumped > 0,
+        "the host's mailbox must carry the holder's monitor down"
+    );
+
+    assert_eq!(
+        global.registered_count(),
+        0,
+        "the DOWN deleted the entry; registered_count no longer reports it"
+    );
+    assert!(
+        global.whereis_name(&node, &name).is_none(),
+        "and the name resolves to nothing"
+    );
+}
+
+/// `register_name` takes exactly one monitor per LOCAL registration and none
+/// for a remote pid (`global.erl:2227` monitors the registered pid; remote
+/// liveness is the owning node's concern). Read through the node's monitor
+/// registry, which the stub substrate cannot model.
+#[test]
+fn only_local_registrations_take_a_monitor() {
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "sanity: constructing the host takes no monitor"
+    );
+
+    let local = node.local_pid();
+    let _mb = node.subscribe(local.clone()).expect("subscribe");
+    global
+        .register_name(&mut node, atom_name("local_svc"), local)
+        .expect("register a local pid");
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        1,
+        "a local registration takes one monitor"
+    );
+
+    let remote = Pid::new(Atom::known("other@host"), 7, 0, 1);
+    global
+        .register_name(&mut node, atom_name("remote_svc"), remote)
+        .expect("register a remote pid");
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        1,
+        "a remote registration takes no monitor"
+    );
+}
+
+/// `unregister_name` releases the monitor, not just the registry row. OTP's
+/// `delete_global_name2/4` calls `erlang:demonitor(Ref, [flush])` before
+/// dropping the ETS rows (`global.erl:2298-2312`); without the release, a
+/// long-lived host leaks a node-side monitor entry per registration churn --
+/// the same unbounded growth the entry deletion fixes, one layer down.
+#[test]
+fn unregister_name_releases_the_monitor() {
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
+
+    let pid = node.local_pid();
+    let _mb = node.subscribe(pid.clone()).expect("subscribe");
+
+    let name = atom_name("transient");
+    global
+        .register_name(&mut node, name.clone(), pid)
+        .expect("register");
+    assert_eq!(node._test_monitor_registry_len(), 1);
+
+    global.unregister_name(&mut node, &name);
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "unregister_name demonitored the holder"
+    );
+}
+
+/// Overwriting a name whose local holder died releases the stale monitor and
+/// takes a fresh one, rather than accumulating both.
+#[test]
+fn overwrite_releases_the_stale_monitor() {
+    let mut node = test_node();
+    let mut global = GlobalHost::with_substrate(&mut node).expect("host spawns");
+
+    let name = atom_name("phoenix");
+    let dead = node.local_pid(); // never subscribed -> dead
+    global
+        .register_name(&mut node, name.clone(), dead)
+        .expect("register the dead pid");
+    assert_eq!(node._test_monitor_registry_len(), 1);
+
+    let live = node.local_pid();
+    let _mb = node.subscribe(live.clone()).expect("subscribe");
+    global
+        .register_name(&mut node, name.clone(), live.clone())
+        .expect("overwrite the stale entry");
+
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        1,
+        "the stale monitor was released and exactly one fresh monitor taken"
+    );
+    assert_eq!(global.whereis_name(&node, &name), Some(live));
 }

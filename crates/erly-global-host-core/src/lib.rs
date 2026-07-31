@@ -3,16 +3,17 @@
 //!
 //! [`GlobalHost`] is a local name-to-pid registry in the style of OTP's
 //! `global` module: `register_name`, `unregister_name`, `whereis_name`,
-//! and `send`. The host is a pure data structure that queries the
-//! substrate per operation for pid liveness and local/remote routing;
-//! it holds no mailbox, no self pid, and no runtime of its own.
+//! and `send`. The host owns a local pid and a mailbox so it can monitor
+//! the processes it registers; everything else it needs -- pid liveness,
+//! local/remote routing, message delivery -- it asks the substrate for,
+//! per operation. It brings no runtime of its own.
 //!
 //! ## Quick start
 //!
-//! The host needs a concrete [`NodeSubstrate`] to query for liveness and
-//! to deliver messages. `erly-node-blocking` and `erly-node-tokio`
-//! implement it directly; a bring-your-own runtime implements the trait
-//! once.
+//! The host needs a concrete [`NodeSubstrate`] to spawn its own pid, to
+//! query for liveness, and to deliver messages. `erly-node-blocking` and
+//! `erly-node-tokio` implement it directly; a bring-your-own runtime
+//! implements the trait once.
 //!
 //! ```ignore
 //! use erly_etf::Term;
@@ -21,19 +22,24 @@
 //!
 //! // `substrate` is whatever runtime implements NodeSubstrate
 //! // (erly-node-blocking, erly-node-tokio, or a BYO substrate).
-//! let mut global = GlobalHost::new();
+//! let mut global = GlobalHost::with_substrate(&mut substrate)?;
 //!
 //! let name = Term::Atom(Atom::known("logger"));
 //!
 //! // Register a live local pid. The substrate is consulted so a name
-//! // previously held by a dead local pid is treated as free.
-//! global.register_name(name.clone(), logger_pid, &substrate)?;
+//! // previously held by a dead local pid is treated as free, and a
+//! // monitor is taken so the holder's exit frees the name.
+//! global.register_name(&mut substrate, name.clone(), logger_pid)?;
 //!
 //! // Resolve the name back to a pid (None if the holder has died).
 //! assert_eq!(global.whereis_name(&substrate, &name), Some(logger_pid));
 //!
 //! // Send a message to whichever pid holds the name.
 //! global.send(&mut substrate, &name, Term::Atom(Atom::known("rotate")))?;
+//!
+//! // Drive loop: feed the host's mailbox back in so a holder's exit
+//! // deletes its registration (OTP's del_name/2).
+//! global.handle_event(event);
 //! ```
 //!
 //! ## Background
@@ -65,9 +71,10 @@
 //! ## Main types
 //!
 //! - [`GlobalHost`] - the registry handle. Construct with
-//!   [`GlobalHost::new`] (OTP default: one pid holds at most one name)
-//!   or [`GlobalHost::new_allowing_multi_name`] (OTP
-//!   `global_multi_name_action = allow`).
+//!   [`GlobalHost::with_substrate`] (OTP default: one pid holds at most
+//!   one name) or [`GlobalHost::with_substrate_allowing_multi_name`]
+//!   (OTP `global_multi_name_action = allow`). Drive it by feeding
+//!   [`GlobalHost::mailbox`] events to [`GlobalHost::handle_event`].
 //! - [`GlobalHostError`] - typed errors from `register_name` and `send`.
 //!   Names are arbitrary [`erly_etf::Term`] values; the error carries
 //!   them boxed to keep `Result<_, GlobalHostError>` cheap.
@@ -94,11 +101,21 @@
 //! lock-set, name-collision resolution, `lock_set` / `async_del_name`)
 //! is out of scope for this crate.
 //!
-//! **Lazy cleanup.** The host does not monitor registered processes.
-//! A name held by a dead local pid is filtered out on the read path
-//! (`whereis_name` returns `None`, `send` returns `NotRegistered`) and
-//! overwritten on a subsequent `register_name`, but `registered_names`
-//! and `registered_count` still include the stale entry until then.
+//! **Driver-pumped cleanup.** The host monitors every local pid it
+//! registers, as OTP's `insert_global_name/6` does, and deletes the
+//! registration when the driver feeds the resulting `MonitorDown` to
+//! `handle_event` -- OTP's `del_name/2`. Cleanup is therefore only as
+//! prompt as the drive loop. Between the exit and the pumped event, and
+//! permanently for a pid that was already dead at registration time, the
+//! read path still applies OTP's lazy `where/1` gate: `whereis_name`
+//! returns `None`, `send` returns `NotRegistered`, and a subsequent
+//! `register_name` overwrites, while `registered_names` /
+//! `registered_count` report the raw entry.
+//!
+//! **Remote pids are not monitored.** Liveness of a pid on another node
+//! is that node's concern, matching the read path, which returns remote
+//! pids without a liveness check. A remote registration is released only
+//! by `unregister_name` or by being overwritten.
 //!
 //! [`NodeSubstrate`]: erly_node_substrate::NodeSubstrate
 

@@ -1,32 +1,36 @@
 //! Use the erly `global` name registry host with a blocking
 //! `erly-node-blocking` node.
 //!
-//! This crate re-exports [`GlobalHost`] and a blocking-specialised
-//! [`GlobalHostError`] from `erly-global-host-core`. The blocking `Node`
-//! implements the `NodeSubstrate` trait directly, so every `GlobalHost`
-//! method takes `&node` (or `&mut node`) with no wrapper in between. The
-//! crate exists as the discoverable name a caller pairing the registry
-//! with `erly-node-blocking` reaches for.
+//! This crate pins [`GlobalHost`] from `erly-global-host-core` to the
+//! blocking node's mailbox type, specialises [`GlobalHostError`] to the
+//! blocking node's substrate error, and supplies the one driver helper the
+//! host's drive loop needs. The blocking `Node` implements the
+//! `NodeSubstrate` trait directly, so every registry method takes `&node`
+//! (or `&mut node`) with no wrapper in between.
 //!
 //! ## Quick start
 //!
-//! The host needs a live local pid to register. `Node::local_pid` allocates
-//! one and `Node::subscribe` gives it a mailbox so the liveness check passes.
+//! The host allocates its own pid and mailbox from the node; a registered
+//! process needs a live local pid of its own (`Node::local_pid` allocates
+//! one and `Node::subscribe` gives it a mailbox so the liveness check
+//! passes). Drain the host's mailbox from the poll loop so a registered
+//! process's exit frees its name.
 //!
 //! ```ignore
+//! use std::time::Duration;
 //! use erly_etf::Term;
-//! use erly_global_host_blocking::GlobalHost;
+//! use erly_global_host_blocking::{GlobalHost, handle_mailbox_event};
 //! use erly_node_blocking::Node;
 //! use erly_symbols::Atom;
 //!
 //! let mut node = Node::start_no_epmd(config)?;
+//! let mut global = GlobalHost::with_substrate(&mut node)?;
 //!
 //! let pid = node.local_pid();
 //! let _mb = node.subscribe(pid.clone())?;
 //!
-//! let mut global = GlobalHost::new();
 //! let name = Term::Atom(Atom::known("my_service"));
-//! global.register_name(name.clone(), pid.clone(), &node)?;
+//! global.register_name(&mut node, name.clone(), pid.clone())?;
 //!
 //! // Resolve the name back to a pid (None once the holder is no longer alive).
 //! assert_eq!(global.whereis_name(&node, &name), Some(pid.clone()));
@@ -35,6 +39,15 @@
 //! // recipient pid comes back, as it does from OTP `global:send/2`.
 //! let recipient = global.send(&mut node, &name, Term::Atom(Atom::known("ping")))?;
 //! assert_eq!(recipient, pid);
+//!
+//! loop {
+//!     node.poll(Duration::from_millis(100));
+//!     // A registered process's exit arrives here as a monitor down; feeding
+//!     // it to the host deletes the registration.
+//!     while let Ok(Some(ev)) = global.mailbox().try_recv() {
+//!         handle_mailbox_event(&mut global, ev);
+//!     }
+//! }
 //! ```
 //!
 //! ## Background
@@ -48,10 +61,14 @@
 //!
 //! ## Main entry points
 //!
-//! - [`GlobalHost`] - the registry handle. Construct with [`GlobalHost::new`]
-//!   (OTP default: one pid holds at most one name) or
-//!   [`GlobalHost::new_allowing_multi_name`] (OTP
+//! - [`GlobalHost`] - the registry handle bound to the blocking `Node`'s
+//!   mailbox type. Construct with `GlobalHost::with_substrate` (OTP default:
+//!   one pid holds at most one name) or
+//!   `GlobalHost::with_substrate_allowing_multi_name` (OTP
 //!   `global_multi_name_action = allow`).
+//! - [`handle_mailbox_event`] - feeds one drained
+//!   [`MailboxEvent`] into the host, so a
+//!   registered process's exit deletes its registration.
 //! - [`GlobalHostError`] - typed errors from `register_name` and `send`,
 //!   specialised to `erly_node_blocking::NodeError` here.
 //!
@@ -67,19 +84,32 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Blocking. Pairs with `erly-node-blocking`; there is no wrapper, so the
-//! surface and limitations are exactly those of `erly-global-host-core`:
+//! Blocking. Pairs with `erly-node-blocking`; the registry surface is
+//! exactly `erly-global-host-core`'s, so the limitations are too:
 //! `whereis_name` resolves only names registered on this host and `send`
-//! delivers only to locally-registered pids. Names held by dead local pids
-//! are filtered on the read path and overwritten on a subsequent
-//! `register_name`, but `registered_names` still includes a stale entry
-//! until then.
+//! delivers only to locally-registered pids. A registered local process's
+//! exit deletes its registration only as promptly as the caller pumps
+//! [`handle_mailbox_event`]; until then -- and permanently for a pid that
+//! was already dead when registered -- the entry is filtered on the read
+//! path and overwritten on a subsequent `register_name`, while
+//! `registered_names` still reports it.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub use erly_global_host_core::GlobalHost;
+use erly_node_blocking::MailboxEvent;
+use erly_node_substrate::SubstrateEvent;
+
 pub use erly_global_host_core::GlobalHostError as CoreError;
+
+/// A local `global` name registry bound to the blocking `Node`'s mailbox
+/// type.
+///
+/// Concrete type alias over
+/// `erly_global_host_core::GlobalHost<erly_node_blocking::Mailbox>`. Callers
+/// use this alias rather than the generic form; the mailbox type parameter
+/// is hidden at the bridge tier.
+pub type GlobalHost = erly_global_host_core::GlobalHost<erly_node_blocking::Mailbox>;
 
 /// The substrate-generic [`CoreError`] specialised to the blocking node's
 /// substrate error.
@@ -89,3 +119,23 @@ pub use erly_global_host_core::GlobalHostError as CoreError;
 /// `erly_node_blocking::NodeError` directly; it appears only as the source
 /// of the `Substrate` variant.
 pub type GlobalHostError = CoreError<erly_node_blocking::NodeError>;
+
+/// Feed one drained [`MailboxEvent`] into the host.
+///
+/// The host's mailbox carries the monitor downs for the local pids it
+/// registered. Lifting the concrete event to a
+/// [`SubstrateEvent`] (via the `From<MailboxEvent>` impl in
+/// `erly-node-blocking`) and dispatching it to `GlobalHost::handle_event`
+/// is what turns a registered process's exit into a deleted registration --
+/// OTP's `del_name/2` (`global.erl:1652-1656`).
+///
+/// Takes no `Node`: deleting a registration in response to a fired monitor
+/// touches no substrate operation. Nothing is returned, and nothing can
+/// fail; events the host has no use for are ignored.
+///
+/// Peer connect/disconnect is not relevant to this host. The local-node
+/// registry holds no cross-node state, so there is no `handle_node_event`
+/// sibling here -- unlike the `pg` host, whose overlay tracks peers.
+pub fn handle_mailbox_event(host: &mut GlobalHost, event: MailboxEvent) {
+    host.handle_event(SubstrateEvent::from(event));
+}

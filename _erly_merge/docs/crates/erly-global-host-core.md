@@ -12,10 +12,19 @@ send on OTP `global:where/1` liveness and routes a `send` by
 local/remote classification over any `NodeSubstrate`.
 
 `GlobalHost` maintains a local name-to-pid registry in the style of OTP's
-`global` module. It is a pure registry: it owns no pid, no mailbox, and no
-self state beyond the name -> pid map. The substrate is passed per operation
-that needs it (`register_name`, `whereis_name`, `send`); `unregister_name`
-and the registry-inspection queries do not.
+`global` module, and monitors the local processes it registers so a holder
+that exits without unregistering frees its name -- OTP's
+`insert_global_name/6` / `del_name/2` pairing. The host therefore owns a
+local pid and a mailbox, allocated by `with_substrate`. The substrate is
+passed per operation that needs it (`register_name`, `unregister_name`,
+`whereis_name`, `send`); `handle_event` and the registry-inspection queries
+do not.
+
+**Scope, precisely.** This is one node's slice of `global`: a name
+registered here resolves here and nowhere else. Owning a mailbox does not
+make it a cluster participant -- the mailbox exists solely to receive the
+`DOWN`s for the host's own monitors. The cluster-wide lock-set protocol
+stays out of scope (see *Out of scope* below).
 
 **Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
 ADR 0034); depends additionally on `erly-symbols` (layer 1) and `erly-etf`
@@ -31,12 +40,14 @@ local-vs-remote routing classification). `thiserror` for the error derive.
 The `erly-global-host` family ships as **three** crates:
 
 - **`erly-global-host-core`** (this crate) -- the substrate-generic
-  `GlobalHost` plus `GlobalHostError`. No concrete-Node dependency. Pure
-  registry state (a `HashMap<Term, Pid>` plus an `allow_multi_name` flag);
+  `GlobalHost<M>` plus `GlobalHostError`. No concrete-Node dependency.
+  Registry state (the forward name -> registration map, its two reverse
+  indexes, an `allow_multi_name` flag) plus the host's own pid and mailbox;
   the substrate is queried per operation that needs it.
-- **`erly-global-host-blocking`** -- thin re-export for `erly-node-blocking`
-  callers (the blocking node implements `NodeSubstrate` directly, so the
-  bridge needs no helpers).
+- **`erly-global-host-blocking`** -- pins the mailbox type parameter to
+  `erly_node_blocking::Mailbox` and supplies the drive-loop helper
+  (`handle_mailbox_event`). The blocking node implements `NodeSubstrate`
+  directly, so the registry methods need no wrapper.
 - **`erly-global-host-tokio`** -- thin async bridge for `erly-node-tokio`:
   per-call methods acquire a `NodeSubstrateGuard` via
   `Node::substrate().await` and dispatch into this crate.
@@ -60,34 +71,50 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   on `erly_etf::Term`, so atoms, tuples (`{shard, 17}`), integers, binaries,
   and lists are all legal names, matching `global.erl:399-401`. Callers
   wrapping an atom write `Term::Atom(name)`.
-- `GlobalHost::new() -> Self`
+- `GlobalHost<M>` -- `M` is the substrate's mailbox type (`Mailbox`,
+  `AsyncMailbox`, `()` for a foreign stub). Every substrate-touching method
+  is generic over an `S: NodeSubstrate<Mailbox = M>` acquired transiently at
+  call time, so the host outlives a borrow-scoped guard while staying pinned
+  to the runtime whose mailbox receives its `DOWN`s.
+- `GlobalHost::with_substrate<S: NodeSubstrate<Mailbox = M>>(substrate: &mut S) -> Result<Self, GlobalHostError<S::Error>>`
   -- constructs the host with OTP-default duplicate-name behavior (reject a
-  pid holding a second name; `global_multi_name_action = error`); the
-  registry starts empty.
-- `GlobalHost::new_allowing_multi_name() -> Self`
-  -- constructs the host with the OTP `global_multi_name_action = allow`
-  escape hatch: one pid may hold multiple names; `register_name` skips the
-  dup-pid check (`global.erl:468-482`).
-- `register_name<S: NodeSubstrate>(name: Term, pid: Pid, substrate: &S) -> Result<(), GlobalHostError<S::Error>>`
+  pid holding a second name; `global_multi_name_action = error`). Spawns the
+  host's own local pid and mailbox; the registry starts empty. Returns
+  `Substrate` if `spawn_local` fails.
+- `GlobalHost::with_substrate_allowing_multi_name<S: NodeSubstrate<Mailbox = M>>(substrate: &mut S) -> Result<Self, GlobalHostError<S::Error>>`
+  -- same, with the OTP `global_multi_name_action = allow` escape hatch: one
+  pid may hold multiple names, each with its own monitor; `register_name`
+  skips the dup-pid check (`global.erl:468-482`).
+- `self_pid() -> &Pid` -- the host's own local pid, the `from` of every
+  monitor it takes.
+- `mailbox() -> &mut M` -- the host's mailbox handle. A driver drains it and
+  feeds each event to `handle_event`.
+- `register_name<S: NodeSubstrate<Mailbox = M>>(substrate: &mut S, name: Term, pid: Pid) -> Result<(), GlobalHostError<S::Error>>`
   -- add name -> pid to the local registry. Returns `AlreadyRegistered` only
   if the name is taken by a *live* pid; a name whose registered LOCAL pid
   has died is treated as free and overwritten, mirroring OTP's
   `where(Name) =:= undefined` gate (`global.erl:454-456`,
-  `global.erl:2070-2082`). Takes `&S` for the liveness check
-  (`is_process_alive`). The duplicate-pid check also ignores stale entries
-  for dead local pids, matching OTP's eager cleanup of `global_pid_names`.
-- `unregister_name(name: &Term)`
-  -- remove a name. **Idempotent**: a no-op whether or not the name was
-  registered, matching OTP `global:unregister_name/1`
-  (`global.erl:484-500`). Takes no substrate (pure registry mutation);
-  callers needing to distinguish "was it registered?" call `whereis_name`
-  first.
-- `whereis_name<S: NodeSubstrate>(&self, substrate: &S, name: &Term) -> Option<Pid>`
+  `global.erl:2070-2082`). A **local** pid is monitored
+  (`global.erl:2226-2232`); a **remote** pid is not (its liveness is the
+  owning node's concern). The overwrite path releases the stale entry's
+  monitor, as OTP's `delete_global_name2/4` does
+  (`global.erl:2298-2312`). Takes `&mut S` for the monitor and the liveness
+  check. The duplicate-pid check is an O(1) reverse-index lookup, as OTP's
+  `check_dupname/2` is an `ets:lookup` on `global_pid_names`
+  (`global.erl:468-482`), and ignores stale entries for dead local pids.
+  Returns `Substrate` if the `monitor` call fails.
+- `unregister_name<S: NodeSubstrate<Mailbox = M>>(substrate: &mut S, name: &Term)`
+  -- remove a name and release its monitor. **Idempotent**: a no-op whether
+  or not the name was registered, matching OTP `global:unregister_name/1`
+  (`global.erl:484-500`); the `demonitor` is best-effort, keeping the method
+  as total as OTP's. Callers needing to distinguish "was it registered?"
+  call `whereis_name` first.
+- `whereis_name<S: NodeSubstrate<Mailbox = M>>(&self, substrate: &S, name: &Term) -> Option<Pid>`
   -- local lookup with liveness check: local pids are checked via the
   substrate's `is_process_alive`; dead local pids return `None` even if
   still in the registry. Remote pids are returned as-is. Returns `None` if
   the name is not registered.
-- `send<S: NodeSubstrate>(substrate: &mut S, name: &Term, message: Term) -> Result<Pid, GlobalHostError<S::Error>>`
+- `send<S: NodeSubstrate<Mailbox = M>>(substrate: &mut S, name: &Term, message: Term) -> Result<Pid, GlobalHostError<S::Error>>`
   -- send a message to the pid registered under `name`, returning the pid it
   was delivered to. Routes local vs remote via the substrate's
   `is_local_pid`. The returned pid matches OTP `global:send/2`, which ends
@@ -96,9 +123,19 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   `NotRegistered` if the name is absent OR its registered local pid is dead,
   mirroring OTP `send/2` exiting `{badarg, ...}` when `whereis_name/1`
   returns `undefined`; we do not silently route to a dead pid.
+- `handle_event(event: SubstrateEvent)`
+  -- the drive-loop entry point. `MonitorDown` deletes the registration the
+  fired monitor guarded (OTP `handle_info({'DOWN', ...})` -> `del_name/2`,
+  `global.erl:1652-1656`, `global.erl:2268-2279`); a ref that matches no
+  current registration is ignored, as OTP's `del_name/2` `[]` branch is. All
+  other variants are ignored -- this host runs no protocol of its own. Takes
+  no substrate and cannot fail: deleting a registration touches nothing, and
+  a fired monitor needs no `demonitor`.
 - `registered_names() -> Vec<Term>` -- all locally-registered names (raw
-  keys, including any whose local pid has since died).
-- `registered_count() -> usize` -- number of registered names (raw count).
+  keys, including any whose local pid has died but whose `DOWN` the driver
+  has not yet pumped).
+- `registered_count() -> usize` -- number of registered names (raw count, on
+  the same terms).
 - `GlobalHostError<E>`: `Substrate(#[source] E)`, `AlreadyRegistered`,
   `NotRegistered` (send to an absent or dead name), `PidAlreadyRegistered`
   (returned when the pid is already registered under a different name and
@@ -135,25 +172,60 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   above (conflict resolution is only meaningful with cluster-wide state).
 - **`global:trans/3,4`**: the `trans` global lock primitive. Requires the
   lock-set protocol above.
-- **Monitor-based departure detection**: OTP's `global` monitors registered
-  processes and *eagerly* unregisters them on exit. The local-only surface
-  does not monitor processes, so a dead pid's entry is not eagerly removed.
-  It is, however, handled *lazily* on the read/write paths exactly as OTP's
-  `where/1` does: `whereis_name`/`send` skip a dead local pid (return
-  `None` / `NotRegistered`), and `register_name` overwrites a name held by
-  a dead local pid. The remaining gap versus OTP is purely the eager cleanup
-  (`registered_count`/`registered_names` may include a since-dead entry
-  until it is overwritten or unregistered). Blocked on the cluster-wide
-  protocol, which brings the monitoring infrastructure with it.
+- **Immediate `noproc` for a registration of an already-dead local pid**:
+  OTP's `erlang:monitor(process, DeadPid)` returns a ref and immediately
+  delivers `DOWN` with reason `noproc`, so such a registration is deleted on
+  the next drive-loop turn. Neither `erly-node-blocking` nor
+  `erly-node-tokio` fires that immediate `DOWN` for a `MonitorTarget::Pid`
+  (both do for the `MonitorTarget::Name` unresolved branch), so this host's
+  monitor never fires for a pid that was already dead when registered. The
+  read path still hides the entry (`whereis_name` -> `None`, `send` ->
+  `NotRegistered`) and a subsequent `register_name` overwrites it, so the
+  behaviour is correct but the raw entry lingers in
+  `registered_count` / `registered_names`. Closing it belongs in the node
+  crates' `monitor`, not here.
+- **Monitoring remote pids**: a registration whose pid lives on another node
+  takes no monitor. Cross-node process monitoring is a distribution-layer
+  operation whose `DOWN` depends on peer liveness the host does not track,
+  and the read path already declines to make liveness claims about remote
+  pids. Released by `unregister_name` or by being overwritten. This is not
+  a fidelity gap versus OTP's *local* slice: OTP's `global` registers a
+  remote pid only as part of the cluster-wide protocol, which is itself out
+  of scope above.
 
 ---
 
 ## Design notes
 
-`GlobalHost` uses a `HashMap<Term, Pid>` for O(1) lookup, keyed on the full
-Erlang term so non-atom names (tuples, integers, ...) round-trip faithfully.
-`erly_etf::Term` derives `Hash + Eq + Clone`, so it is a valid map key. No
-ETS equivalent is needed at local scope.
+`GlobalHost` uses a `HashMap<Term, Registration>` for O(1) lookup, keyed on
+the full Erlang term so non-atom names (tuples, integers, ...) round-trip
+faithfully. `erly_etf::Term` derives `Hash + Eq + Clone`, so it is a valid
+map key. No ETS equivalent is needed at local scope.
+
+### The three tables, and keeping them in step
+
+The state mirrors OTP's, one Rust map per ETS shape:
+
+| erly | OTP | purpose |
+| --- | --- | --- |
+| `registry: HashMap<Term, Registration>` | `global_names` row `{Name, Pid, Method, Ref}` (`global.erl:2229`) | the forward map; `Registration` carries the pid and the monitor `Ref` (`None` for a remote pid) |
+| `pid_to_names: HashMap<Pid, Vec<Term>>` | `global_pid_names` `{Pid, Name}` rows (`global.erl:2230`) | the duplicate-pid gate, an `ets:lookup` in OTP's `check_dupname/2` rather than a scan |
+| `ref_to_name: HashMap<Ref, Term>` | `global_pid_names` `{Ref, Name}` rows (`global.erl:2231`) | resolves a fired monitor to its registration, OTP's `del_name/2` |
+
+A reverse index that must stay consistent with the forward map at every
+mutation point is a real bug class: drift in `ref_to_name` strands a
+registration a `DOWN` can no longer reach -- the leak this design exists to
+close -- and drift in `pid_to_names` makes the duplicate-pid gate answer for
+a registration that is gone. Two disciplines guard it. First, exactly one
+private method (`take_registration`) removes a registration, so no removal
+path can update only some of the tables. Second, an
+`indexes_mirror_registry()` invariant checker runs under `debug_assert!` at
+every mutation site; it costs `O(N)`, so it never runs in a release build,
+and the workspace's own tests are the guard. The same pattern ships in
+`erly-pg-host-core` (`index_mirrors_groups`).
+
+The name is cloned into each reverse index it appears in -- the price of the
+indexes, and the same duplication OTP pays across its three ETS rows.
 
 ### Creation-aware local-pid identity (vs OTP's name-only `node/1`)
 
@@ -191,10 +263,27 @@ will need version negotiation.
 ## Test strategy
 
 `tests/cross_substrate.rs` runs register / whereis / dead-pid-overwrite /
-remote-pid / send over the spike's foreign `StubSubstrate` from
-`erly-node-substrate-conformance`. The same logic exercised here runs
-unchanged over a real `erly-node-blocking` / `erly-node-tokio` `Node` -- see
-the bridge crates' `tests/registry.rs`.
+remote-pid / send plus the monitor-cleanup path (monitor taken for a local
+pid and not for a remote one; `MonitorDown` deletes the registration and
+frees both reverse indexes; a stale or already-unregistered ref deletes
+nothing; the overwrite path re-points the monitor row) over the spike's
+foreign `StubSubstrate` from `erly-node-substrate-conformance`. The same
+logic exercised here runs unchanged over a real `erly-node-blocking` /
+`erly-node-tokio` `Node` -- see the bridge crates' `tests/registry.rs`.
+
+**Known stub gap.** `StubSubstrate::demonitor`
+(`erly-node-substrate-conformance/src/stub.rs`) is a no-op that neither
+clears the stub's `monitors` map nor records an op, so no test here can
+observe that `unregister_name` or the overwrite path released the monitor.
+Those assertions live in the bridge crates' `tests/registry.rs`, which read
+`Node::_test_monitor_registry_len` against a real node. Teaching the stub to
+model `demonitor` would let the assertion move down to the substrate-generic
+tier where it belongs.
+
+The reverse-index invariant checker is itself tested: seeding a one-line
+drift in `take_registration` (dropping either the `ref_to_name` removal or
+the `pid_to_names` shrink) makes six of these tests fail on the
+`debug_assert!`.
 
 Differential oracle (ADR 0008): N/A at v0.1 -- local registry is in-memory
 state with no wire format to differential against. The wire-format surface
@@ -208,17 +297,22 @@ there.
 ## Performance budget
 
 Workload: local name registration / lookup / unregister on a
-`HashMap<Term, Pid>`. Budget: cold-path "don't be embarrassing" -- HashMap
-operations; no allocation on the hot read path beyond what the key comparison
-requires. Benchmarks deferred per ADR 0015; trigger: a caller with a
-measured name-resolution latency concern.
+`HashMap<Term, Registration>` plus two reverse-index maps. Budget: cold-path
+"don't be embarrassing" -- HashMap operations throughout; every mutation and
+every gate is O(1) in the registry size, including the duplicate-pid check
+(a reverse-index lookup, not a scan). No allocation on the read path beyond
+what the key comparison requires; registration clones the name term into
+each reverse index it appears in. Benchmarks deferred per ADR 0015; trigger:
+a caller with a measured name-resolution latency concern.
 
 ---
 
 ## Runtime stance
 
 Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034). HashMap-backed
-local registry; no shared state, no thread-ownership model.
+local registry; no shared state, no thread-ownership model. The host owns a
+mailbox but never waits on it: draining it is the caller's drive loop's job,
+and `handle_event` is a synchronous, non-blocking state mutation.
 
 ---
 
@@ -235,10 +329,17 @@ local registry; no shared state, no thread-ownership model.
 - Local/remote `send` routing via `is_local_pid`, returning the recipient pid
   as OTP `global:send/2` does (`global.erl:362-373`).
 - `global_multi_name_action = allow` escape hatch via
-  `new_allowing_multi_name`.
+  `with_substrate_allowing_multi_name`.
+- Monitor-based cleanup: a monitor per local registration
+  (`global.erl:2226-2232`), released on unregister / overwrite
+  (`global.erl:2298-2312`), and a `handle_event` `MonitorDown` arm that
+  deletes the registration (`global.erl:1652-1656`, `global.erl:2268-2279`).
+  No cap: OTP has none, and the bound is the monitor.
+- Reverse indexes mirroring OTP's `global_pid_names` rows, with a
+  `debug_assert!`-checked drift invariant at every mutation site.
 - `GlobalHostError<E>` generic over substrate error.
-- 8-test cross-substrate suite over `StubSubstrate`
-  (`tests/cross_substrate.rs`).
+- Cross-substrate suite over `StubSubstrate` (`tests/cross_substrate.rs`)
+  covering the registry surface and the monitor-cleanup path.
 
 ---
 

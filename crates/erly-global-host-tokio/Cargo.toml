@@ -8,13 +8,15 @@ publish.workspace = true
 description = "Tokio-runtime bridge for the substrate-generic global name registry."
 
 # Layer 8: depends on erly-global-host-core (layer 8, same-layer DAG per
-# ADR 0009) + erly-node-tokio (layer 7). All registry logic lives in
-# erly-global-host-core (substrate-generic, sans-io); this crate adds the
+# ADR 0009) + erly-node-tokio (layer 7) + erly-node-substrate (layer 6, for
+# the SubstrateEvent lift in the drive-loop helper). All registry logic lives
+# in erly-global-host-core (substrate-generic, sans-io); this crate adds the
 # async surface and acquires the NodeSubstrateGuard. Surface declared in
 # `docs/crates/erly-global-host-tokio.md`.
 
 [dependencies]
 erly-global-host-core = { path = "../erly-global-host-core", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-etf = { path = "../erly-etf", version = "0.1.0" }

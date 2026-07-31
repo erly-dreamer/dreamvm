@@ -14,7 +14,8 @@ around the substrate-generic local global registry, dispatched via
 per ADR 0009; pairs with `erly-node-tokio` at layer 7).
 
 **Dependencies:** `erly-global-host-core` (the substrate-generic host),
-`erly-node-tokio`, `erly-symbols`, `erly-etf`. Test-only: `tokio`.
+`erly-node-tokio`, `erly-node-substrate` (`SubstrateEvent`, for the
+drive-loop event lift), `erly-symbols`, `erly-etf`. Test-only: `tokio`.
 
 ## Why a thin bridge
 
@@ -26,36 +27,71 @@ bridge owns:
 - The per-call shim: each operation that touches the substrate acquires the
   guard, dispatches to `erly_global_host_core::GlobalHost`, and drops the
   guard.
-- The async surface that callers see (`async fn register_name`,
-  `async fn whereis_name`, `async fn send`).
+- The async surface that callers see (`async fn with_node`,
+  `async fn register_name`, `async fn unregister_name`,
+  `async fn whereis_name`, `async fn send`), and the mailbox type parameter
+  pinned to `erly_node_tokio::AsyncMailbox`.
+- The drive-loop event lift: `handle_mailbox_event` maps the node's concrete
+  `MailboxEvent` to the substrate-neutral `SubstrateEvent` the core consumes.
 - The error type alias: `GlobalHostError = CoreError<NodeError>` so
   callers do not see the substrate-error type parameter.
 
-`unregister_name`, `registered_names`, and `registered_count` are pure
+`handle_mailbox_event`, `registered_names`, and `registered_count` are pure
 registry operations -- no node lock is acquired.
 
 ## Surface
 
 - `pub use erly_global_host_core::GlobalHostError as CoreError;` -- re-export of the substrate-generic error enum so callers can name variants without a direct `erly-global-host-core` dep.
 - `pub type GlobalHostError = CoreError<NodeError>;` -- concrete error alias projecting `CoreError` over the tokio NodeError.
-- `GlobalHost::new() -> Self` -- OTP-default duplicate-name behavior.
-- `GlobalHost::new_allowing_multi_name() -> Self` -- opt into
-  `global_multi_name_action = allow`.
-- `GlobalHost::default()` -- same as `new`.
+- `async fn GlobalHost::with_node(node: &Node) -> Result<Self, GlobalHostError>`
+  -- OTP-default duplicate-name behavior; spawns the host's own local pid
+  and mailbox on `node`.
+- `async fn GlobalHost::with_node_allowing_multi_name(node: &Node) -> Result<Self, GlobalHostError>`
+  -- same, opting into `global_multi_name_action = allow`.
+- `fn self_pid(&self) -> &Pid` -- the host's own pid, the `from` of every
+  monitor it takes.
+- `fn mailbox(&mut self) -> &mut AsyncMailbox` -- the host's mailbox, where
+  its monitor downs land.
+- `fn handle_mailbox_event(&mut self, event: MailboxEvent)` -- feeds one
+  drained mailbox event into the core, deleting the registration a fired
+  monitor guarded. Not `async` and takes no `Node`: it touches no substrate
+  operation and cannot fail.
 - `async fn register_name(&mut self, node: &Node, name: Term, pid: Pid) -> Result<(), GlobalHostError>`
-- `fn unregister_name(&mut self, name: &Term)` -- synchronous; idempotent.
+  -- monitors a local pid; a remote pid is left unmonitored.
+- `async fn unregister_name(&mut self, node: &Node, name: &Term)` --
+  idempotent; takes the guard only to release the monitor.
 - `async fn whereis_name(&self, node: &Node, name: &Term) -> Option<Pid>`
 - `async fn send(&self, node: &Node, name: &Term, message: Term) -> Result<Pid, GlobalHostError>`
   -- returns the recipient pid, delegated from the core.
 - `fn registered_names(&self) -> Vec<Term>` -- synchronous.
 - `fn registered_count(&self) -> usize` -- synchronous.
 
+### Drive loop
+
+A `global` host reads from one channel: its own mailbox, carrying the
+monitor downs for the local pids it registered. Drain it from the drive
+loop, alongside whatever else the application awaits:
+
+```rust,ignore
+let mut global = GlobalHost::with_node(&node).await?;
+loop {
+    match global.mailbox().recv().await {
+        Ok(event) => global.handle_mailbox_event(event),
+        Err(_closed) => break,
+    }
+}
+```
+
+There is no `handle_node_event` sibling: unlike the `pg` host, whose overlay
+tracks peers, this local-node registry holds no cross-node state, so peer
+connect/disconnect changes nothing about it.
+
 `GlobalHostError` is a type alias for
 `erly_global_host_core::GlobalHostError<erly_node_tokio::NodeError>`.
 
 See `docs/crates/erly-global-host-core.md` for full semantics (names,
 liveness-gated register / whereis, idempotent unregister, local/remote send
-routing, multi-name opt-in, OTP references).
+routing, multi-name opt-in, the monitor-cleanup design, OTP references).
 
 ## Out of scope
 
@@ -66,7 +102,8 @@ All deferred and out-of-domain items live on `erly-global-host-core`:
 - `global:send/3` with resolver (function-dispatch indirection layer, not
   local-registry state).
 - Thread ownership (async dispatch is the caller's responsibility via the
-  tokio runtime; this bridge owns only the substrate-guard shim).
+  tokio runtime; this bridge owns only the substrate-guard shim and the
+  event lift, and never waits on the host's mailbox itself).
 
 ### Deferred (with engineering reason)
 
@@ -75,8 +112,10 @@ All deferred and out-of-domain items live on `erly-global-host-core`:
 - `global:register_name/3` with resolve function (blocked on cluster-wide
   lock-set protocol).
 - `global:trans/3,4` (requires lock-set protocol).
-- Monitor-based departure detection (blocked on cluster-wide protocol,
-  which brings the monitoring infrastructure).
+- Immediate `noproc` `DOWN` when registering an already-dead local pid (an
+  `erly-node-tokio` `monitor` gap, not a host one).
+- Monitoring remote pids (distribution-layer concern; the read path makes no
+  liveness claim about remote pids either).
 
 This bridge declares no additional scope beyond the core.
 
@@ -84,11 +123,15 @@ This bridge declares no additional scope beyond the core.
 
 ## Test strategy
 
-`tests/registry.rs` (17 tests) covers the core registry semantics over
-a real `erly-node-tokio` `Node`: liveness gating, dead-pid overwrite,
-remote-pid routing, multi-name opt-in, non-atom term names, `send`
-semantics, `PidAlreadyRegistered`, idempotent unregister, and
-`NotRegistered` on dead-pid send.
+`tests/registry.rs` covers the core registry semantics over a real
+`erly-node-tokio` `Node`: liveness gating, dead-pid overwrite, remote-pid
+routing, multi-name opt-in, non-atom term names, `send` semantics,
+`PidAlreadyRegistered`, idempotent unregister, and `NotRegistered` on
+dead-pid send. It also covers the monitor lifecycle the stub substrate
+cannot model: a holder's `exit` delivers a real monitor down to the host's
+mailbox and `handle_mailbox_event` deletes the registration; only local
+registrations take a monitor, and `unregister_name` releases it, read
+through `Node::_test_monitor_registry_len`.
 
 Three blocking scenarios are not yet present in the tokio suite:
 `whereis_name_returns_pid_after_subscribe`,
@@ -124,21 +167,25 @@ concern.
 ## Runtime stance
 
 Tokio-runtime bridge. Per-call `Node::substrate().await` acquires the
-substrate guard; `unregister_name` / `registered_names` /
-`registered_count` are pure registry ops with no node lock.
+substrate guard; `handle_mailbox_event` / `registered_names` /
+`registered_count` are pure registry ops with no node lock. The bridge owns
+no task and never waits on the host's mailbox: draining it is the caller's
+drive loop's job.
 
 ---
 
 ## Definition of done
 
-- Async-shim bridge reaching blocking parity: `register_name`,
-  `whereis_name`, `send` acquire `NodeSubstrateGuard` per call;
-  `unregister_name`, `registered_names`, `registered_count` are pure
-  registry ops (no guard).
-- Core registry semantics tested in `tests/registry.rs` (17 tests):
-  liveness gating, dead-pid overwrite, remote routing, multi-name
-  opt-in, non-atom term names, `PidAlreadyRegistered`, idempotent
-  unregister, `NotRegistered` on dead-pid send.
+- Async-shim bridge reaching blocking parity: `with_node`,
+  `register_name`, `unregister_name`, `whereis_name`, `send` acquire
+  `NodeSubstrateGuard` per call; `handle_mailbox_event`,
+  `registered_names`, `registered_count` are pure registry ops (no guard).
+- `handle_mailbox_event` drive-loop helper plus the `self_pid` / `mailbox`
+  accessors it needs.
+- Core registry semantics tested in `tests/registry.rs`: liveness gating,
+  dead-pid overwrite, remote routing, multi-name opt-in, non-atom term
+  names, `PidAlreadyRegistered`, idempotent unregister, `NotRegistered` on
+  dead-pid send, and the monitor lifecycle.
 - Three blocking scenarios deferred (not yet in tokio suite): see
   Test strategy for the list.
 

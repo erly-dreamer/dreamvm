@@ -1742,6 +1742,7 @@ dependencies = [
  "erly-etf",
  "erly-global-host-core",
  "erly-node-blocking",
+ "erly-node-substrate",
  "erly-symbols",
 ]
 
@@ -1762,6 +1763,7 @@ version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-global-host-core",
+ "erly-node-substrate",
  "erly-node-tokio",
  "erly-symbols",
  "tokio",

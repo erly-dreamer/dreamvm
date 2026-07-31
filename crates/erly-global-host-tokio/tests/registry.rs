@@ -20,8 +20,13 @@
 //! - `registered_names` / `registered_count` return raw entries.
 //! - `send` to a live local pid delivers the message.
 //! - `send` returns `NotRegistered` for unknown names / dead local pids.
-//! - dup-pid rejection by default; `new_allowing_multi_name` permits it.
+//! - dup-pid rejection by default; `with_node_allowing_multi_name` permits it.
 //! - non-atom (tuple, integer) names round-trip through register/whereis.
+//! - a registered holder's exit deletes its registration once the drive loop
+//!   pumps the monitor down through `handle_mailbox_event`.
+//! - only local registrations take a monitor, and `unregister_name` releases
+//!   it (read through `Node::_test_monitor_registry_len`, which the stub
+//!   substrate in `erly-global-host-core` cannot model).
 
 use erly_etf::Term;
 use erly_node_tokio::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig};
@@ -56,7 +61,7 @@ async fn register_and_whereis() {
     // global.erl:2070-2082): a live local pid must have a subscribed mailbox.
     let node = test_node();
     let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = atom_name("my_service");
     global
         .register_name(&node, name.clone(), pid.clone())
@@ -68,7 +73,7 @@ async fn register_and_whereis() {
 #[tokio::test]
 async fn whereis_unknown_returns_none() {
     let node = test_node();
-    let global = GlobalHost::new();
+    let global = GlobalHost::with_node(&node).await.expect("host spawns");
     assert!(
         global
             .whereis_name(&node, &atom_name("no_such_name"))
@@ -88,7 +93,7 @@ async fn whereis_returns_none_for_dead_local_pid() {
         !node.is_process_alive(&dead).await,
         "sanity: an unsubscribed local pid is not alive"
     );
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = atom_name("dead_service");
     global
         .register_name(&node, name.clone(), dead)
@@ -107,7 +112,7 @@ async fn whereis_returns_remote_pid_without_liveness_check() {
     // A remote pid is returned as-is: liveness is the owning node's
     // responsibility (OTP global:where/1, global.erl:2070-2082).
     let node = test_node();
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = atom_name("remote_service");
     let remote = Pid::new(Atom::known("other@host"), 1, 0, 1);
     global
@@ -127,7 +132,7 @@ async fn register_duplicate_live_name_fails() {
     // whose local pid is dead reads as free (global.erl:454-466).
     let node = test_node();
     let (pid1, _mb) = node.spawn_local(unbounded_opts()).await;
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = atom_name("dup_name");
     let pid2 = Pid::new(Atom::known("globalhost_tokio_test@127.0.0.1"), 99, 0, 1);
     global
@@ -144,7 +149,7 @@ async fn register_overwrites_dead_local_pid() {
     // pid is dead reads as undefined and re-registration is allowed without an
     // explicit unregister (global.erl:454-456, 2070-2082).
     let node = test_node();
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = atom_name("phoenix");
     let dead = node.local_pid().await; // never subscribed -> dead
     global
@@ -163,29 +168,30 @@ async fn register_overwrites_dead_local_pid() {
 async fn unregister_removes_name() {
     let node = test_node();
     let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = atom_name("removable");
     global
         .register_name(&node, name.clone(), pid)
         .await
         .expect("register");
-    global.unregister_name(&name);
+    global.unregister_name(&node, &name).await;
     assert!(global.whereis_name(&node, &name).await.is_none());
 }
 
 #[tokio::test]
 async fn unregister_is_idempotent() {
     // OTP unregister_name/1 returns ok for unknown names (global.erl:484-500).
-    let mut global = GlobalHost::new();
-    global.unregister_name(&atom_name("ghost"));
-    global.unregister_name(&atom_name("ghost"));
+    let node = test_node();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
+    global.unregister_name(&node, &atom_name("ghost")).await;
+    global.unregister_name(&node, &atom_name("ghost")).await;
     assert_eq!(global.registered_count(), 0);
 }
 
 #[tokio::test]
 async fn registered_names_and_count() {
     let node = test_node();
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     // Each name needs a distinct pid: OTP rejects the same pid under
     // multiple names by default (check_dupname).
     for (i, n) in ["alpha", "beta", "gamma"].iter().enumerate() {
@@ -217,7 +223,7 @@ async fn registered_names_and_count() {
 async fn send_to_local_pid_delivers_message() {
     let node = test_node();
     let (local_pid, mut mb) = node.spawn_local(unbounded_opts()).await;
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = atom_name("receiver");
     global
         .register_name(&node, name.clone(), local_pid.clone())
@@ -238,7 +244,7 @@ async fn send_to_local_pid_delivers_message() {
 #[tokio::test]
 async fn send_to_unknown_name_fails() {
     let node = test_node();
-    let global = GlobalHost::new();
+    let global = GlobalHost::with_node(&node).await.expect("host spawns");
     let r = global.send(&node, &atom_name("missing"), Term::Nil).await;
     assert!(matches!(r, Err(GlobalHostError::NotRegistered { .. })));
 }
@@ -249,7 +255,7 @@ async fn send_to_dead_local_pid_fails() {
     // and send exits {badarg, ...} (global.erl:366-373). We surface NotRegistered.
     let node = test_node();
     let dead = node.local_pid().await;
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = atom_name("ghost_receiver");
     global
         .register_name(&node, name.clone(), dead)
@@ -270,7 +276,7 @@ async fn pid_already_registered_default() {
     // under two names fails (global.erl:468-482, check_dupname).
     let node = test_node();
     let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     global
         .register_name(&node, atom_name("first"), pid.clone())
         .await
@@ -288,7 +294,9 @@ async fn multi_name_allowed_with_opt_in() {
     // under several names. new_allowing_multi_name opts in.
     let node = test_node();
     let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
-    let mut global = GlobalHost::new_allowing_multi_name();
+    let mut global = GlobalHost::with_node_allowing_multi_name(&node)
+        .await
+        .expect("host spawns");
     global
         .register_name(&node, atom_name("first"), pid.clone())
         .await
@@ -313,7 +321,7 @@ async fn tuple_name_round_trips() {
     // OTP names are term(); a tuple like {shard, 17} is a legal global name.
     let node = test_node();
     let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = Term::Tuple(vec![Term::Atom(Atom::known("shard")), Term::Integer(17)]);
     global
         .register_name(&node, name.clone(), pid.clone())
@@ -327,7 +335,7 @@ async fn integer_name_round_trips() {
     // A bare integer is also a legal global name.
     let node = test_node();
     let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
-    let mut global = GlobalHost::new();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
     let name = Term::Integer(42);
     global
         .register_name(&node, name.clone(), pid.clone())
@@ -336,12 +344,94 @@ async fn integer_name_round_trips() {
     assert_eq!(global.whereis_name(&node, &name).await, Some(pid));
 }
 
-#[test]
-fn default_yields_empty_host() {
-    // `Default for GlobalHost` matches `GlobalHost::new()`: an empty
-    // registry with multi-name disabled. Guards against a future
-    // `derive(Default)` slip-up that would skip the `new()` invariants.
-    let host = GlobalHost::default();
-    assert_eq!(host.registered_count(), 0);
-    assert!(host.registered_names().is_empty());
+// ---------------------------------------------------------------------------
+// Monitor-based cleanup over the real tokio Node
+// ---------------------------------------------------------------------------
+
+/// The leak fix, end to end: a registered process that exits without calling
+/// `unregister_name` frees its entry once the drive loop pumps its monitor
+/// down through `handle_mailbox_event`. OTP does this from `global`'s DOWN
+/// handler (`global.erl:1652-1656` -> `del_name/2`, `global.erl:2268-2279`).
+#[tokio::test]
+async fn holder_exit_deletes_the_registration() {
+    let node = test_node();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
+
+    let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
+    let name = atom_name("crasher");
+    global
+        .register_name(&node, name.clone(), pid.clone())
+        .await
+        .expect("register");
+    assert_eq!(global.registered_count(), 1);
+
+    node.exit(pid, Term::Atom(Atom::known("boom")))
+        .await
+        .expect("exit a live local pid");
+
+    let mut pumped = 0usize;
+    while let Ok(Some(event)) = global.mailbox().try_recv() {
+        global.handle_mailbox_event(event);
+        pumped += 1;
+    }
+    assert!(
+        pumped > 0,
+        "the host's mailbox must carry the holder's monitor down"
+    );
+
+    assert_eq!(
+        global.registered_count(),
+        0,
+        "the DOWN deleted the entry; registered_count no longer reports it"
+    );
+    assert!(
+        global.whereis_name(&node, &name).await.is_none(),
+        "and the name resolves to nothing"
+    );
+}
+
+/// `register_name` takes exactly one monitor per LOCAL registration and none
+/// for a remote pid (`global.erl:2227`); `unregister_name` releases it, as
+/// OTP's `delete_global_name2/4` does with `erlang:demonitor(Ref, [flush])`
+/// (`global.erl:2298-2312`). Read through the node's monitor registry, which
+/// the stub substrate in `erly-global-host-core` cannot model.
+#[tokio::test]
+async fn monitors_are_taken_and_released_with_the_registration() {
+    let node = test_node();
+    let mut global = GlobalHost::with_node(&node).await.expect("host spawns");
+    assert_eq!(
+        node._test_monitor_registry_len().await,
+        0,
+        "sanity: constructing the host takes no monitor"
+    );
+
+    let (local, _mb) = node.spawn_local(unbounded_opts()).await;
+    let name = atom_name("local_svc");
+    global
+        .register_name(&node, name.clone(), local)
+        .await
+        .expect("register a local pid");
+    assert_eq!(
+        node._test_monitor_registry_len().await,
+        1,
+        "a local registration takes one monitor"
+    );
+
+    let remote = Pid::new(Atom::known("other@host"), 7, 0, 1);
+    global
+        .register_name(&node, atom_name("remote_svc"), remote)
+        .await
+        .expect("register a remote pid");
+    assert_eq!(
+        node._test_monitor_registry_len().await,
+        1,
+        "a remote registration takes no monitor"
+    );
+
+    global.unregister_name(&node, &name).await;
+    assert_eq!(
+        node._test_monitor_registry_len().await,
+        0,
+        "unregister_name demonitored the holder"
+    );
 }
