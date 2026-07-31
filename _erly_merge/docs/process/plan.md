@@ -89,6 +89,30 @@ sequenced later in the wave plan.
 
 ## Last completed
 
+**Audrey findings re-verification.** A prior triage pass over the audrey
+findings was re-done from scratch, treating its 89 proposed commits as a
+proposal rather than a baseline. Roughly a third were amended or
+re-implemented and several rejected outright; the recurring defect was a
+correct conclusion resting on a fabricated or drifted citation. Every
+findings file is resolved and deleted, all escalations closed, and the
+decline ledger lives at `~/audrey/erly/adjudicated.md`.
+
+Substantive outcomes beyond the findings themselves: a distributed
+deadlock in the RPC drive loop (fixed by adopting OTP's enqueue-then-
+flush model, `+zdbbl` semantics); three process-abort-on-untrusted-input
+defects; an atom-cache divergence that permanently desynchronises a peer;
+`ordered_set` key equality selected by table type as OTP does; monitor-
+based `global` registry cleanup replacing a rejected cap; `noproc` on
+monitoring a dead pid, and the accepted-spawn link that made the
+predicate honest. Four OTP-divergent recursion depth caps were removed in
+favour of heap frames, with the ~5% structure-dense cost measured and
+recorded rather than implied. `erly-gleam-cache` follows Gleam off Cap'n
+Proto, with a by-name differential against the compiler's own decoder
+after the round-trip form was shown blind to field transposition. An
+io_uring backend was declined on a measured margin (ADR 0037, amended by
+ADR 0038 after its central figure turned out to be benchmark-harness
+placement). New gates: `check-reexports` and `check-conflict-markers`.
+
 **Shared named-type arguments.** `erly-types` user-type and opaque atoms now
 retain immutable argument slices across arena and walker snapshots, while
 zero-arity atoms keep an allocation-free empty representation. Exact
