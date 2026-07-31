@@ -1641,8 +1641,10 @@ impl OtpFixture {
             loop {
                 match live.which_applications() {
                     Ok(apps) => {
-                        let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-                        if required.iter().all(|r| names.contains(r)) {
+                        if required
+                            .iter()
+                            .all(|r| apps.iter().any(|a| a.name.as_str() == *r))
+                        {
                             return true;
                         }
                     }
@@ -1706,6 +1708,22 @@ impl OtpFixture {
             tail: Box::new(Term::Nil),
         };
 
+        // Everything below is identical on every retry: the local identity
+        // (a `format!` + `NodeName::parse` per call), the peer name, the
+        // caller identity, and the two static atoms. Built once so the
+        // poll loop only does the work that actually varies.
+        let local_id = self.local_identity("harness_regwait");
+        let peer = self.peer_node_name();
+        // Canonical LocalCaller path per ADR 0022 -- the
+        // HandshakeIdentity built by `local_identity` always carries
+        // a non-zero creation, so this is infallible in practice.
+        let local_caller = match LocalCaller::try_from(&local_id) {
+            Ok(lc) => lc,
+            Err(_) => return false,
+        };
+        let erlang_atom = Atom::from_utf8(b"erlang").expect("static atom");
+        let whereis_atom = Atom::from_utf8(b"whereis").expect("static atom");
+
         // At-least-once semantic: every call performs one full lookup attempt
         // before consulting `deadline` for retries. `budget = Duration::ZERO`
         // means "one attempt, no retry" -- not "no attempts."
@@ -1715,8 +1733,6 @@ impl OtpFixture {
                 return false;
             }
             attempted = true;
-            let local_id = self.local_identity("harness_regwait");
-            let peer = self.peer_node_name();
             let mut conn =
                 match erly_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
                     Ok(c) => c,
@@ -1725,17 +1741,9 @@ impl OtpFixture {
                         continue;
                     }
                 };
-            // Canonical LocalCaller path per ADR 0022 -- the
-            // HandshakeIdentity built by `local_identity` always carries
-            // a non-zero creation, so this is infallible in practice.
-            let local_caller = match LocalCaller::try_from(&local_id) {
-                Ok(lc) => lc,
-                Err(_) => return false,
-            };
-            let mut rpc = Rpc::new(local_caller, false);
-            let erlang_atom = Atom::from_utf8(b"erlang").expect("static atom");
-            let whereis_atom = Atom::from_utf8(b"whereis").expect("static atom");
-            let (pending_id, msg) = rpc.call(erlang_atom, whereis_atom, args.clone());
+            let mut rpc = Rpc::new(local_caller.clone(), false);
+            let (pending_id, msg) =
+                rpc.call(erlang_atom.clone(), whereis_atom.clone(), args.clone());
             if DistConnection::send(&mut conn, msg).is_err() {
                 thread::sleep(READINESS_POLL_INTERVAL);
                 continue;

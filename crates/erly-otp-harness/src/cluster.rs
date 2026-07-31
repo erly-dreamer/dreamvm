@@ -440,6 +440,16 @@ fn connect_node_rpc(
         tail: Box::new(Term::Nil),
     };
 
+    // Loop-invariant: the local identity costs a `format!` +
+    // `NodeName::parse` per call, and none of these change across
+    // retries. Build them once outside the loop.
+    let local_id = from.local_identity("harness_cluster_ctrl");
+    let peer = from.peer_node_name();
+    let local_caller = match LocalCaller::try_from(&local_id) {
+        Ok(lc) => lc,
+        Err(_) => return false,
+    };
+
     let deadline = Instant::now() + timeout;
     let mut attempted = false;
     loop {
@@ -448,8 +458,6 @@ fn connect_node_rpc(
         }
         attempted = true;
 
-        let local_id = from.local_identity("harness_cluster_ctrl");
-        let peer = from.peer_node_name();
         let mut conn = match erly_erldist_blocking::connect(&local_id, &peer, cookie, &opts) {
             Ok(c) => c,
             Err(_) => {
@@ -457,11 +465,7 @@ fn connect_node_rpc(
                 continue;
             }
         };
-        let local_caller = match LocalCaller::try_from(&local_id) {
-            Ok(lc) => lc,
-            Err(_) => return false,
-        };
-        let mut rpc = Rpc::new(local_caller, false);
+        let mut rpc = Rpc::new(local_caller.clone(), false);
         let (pending_id, msg) = rpc.call(
             net_kernel_atom.clone(),
             connect_node_atom.clone(),
@@ -511,8 +515,8 @@ fn connect_all_via_rpc(nodes: &[OtpFixture], cookie: &str, timeout: Duration) ->
 
     // Pass 1: node[0] -> nodes[1..N-1].
     for j in 1..n {
-        let target = nodes[j].node_name().to_string();
-        if !connect_node_rpc(&nodes[0], &target, cookie, timeout) {
+        let target = nodes[j].node_name();
+        if !connect_node_rpc(&nodes[0], target, cookie, timeout) {
             eprintln!(
                 "erly-otp-harness: connect_node({target}) from {} returned false",
                 nodes[0].node_name(),
@@ -528,8 +532,8 @@ fn connect_all_via_rpc(nodes: &[OtpFixture], cookie: &str, timeout: Duration) ->
                 if i == j {
                     continue;
                 }
-                let target = nodes[j].node_name().to_string();
-                if !connect_node_rpc(&nodes[i], &target, cookie, timeout) {
+                let target = nodes[j].node_name();
+                if !connect_node_rpc(&nodes[i], target, cookie, timeout) {
                     eprintln!(
                         "erly-otp-harness: connect_node({target}) from {} \
                          returned false (pass 2)",
@@ -552,8 +556,9 @@ fn connect_all_via_rpc(nodes: &[OtpFixture], cookie: &str, timeout: Duration) ->
 /// nodes[i] itself (the Rust-side connector is hidden and does not
 /// appear, per the design doc's "Hidden vs visible" section).
 fn verify_mesh_on_all_nodes(nodes: &[OtpFixture], cookie: &str, timeout: Duration) -> bool {
-    // Collect all node names upfront.
-    let all_names: Vec<String> = nodes.iter().map(|f| f.node_name().to_string()).collect();
+    // Collect all node names upfront. `node_name()` already returns a
+    // borrow into the fixture, which outlives this function.
+    let all_names: Vec<&str> = nodes.iter().map(OtpFixture::node_name).collect();
 
     for (i, node) in nodes.iter().enumerate() {
         // Expected peers: all names except this node.
@@ -561,7 +566,7 @@ fn verify_mesh_on_all_nodes(nodes: &[OtpFixture], cookie: &str, timeout: Duratio
             .iter()
             .enumerate()
             .filter(|(j, _)| *j != i)
-            .map(|(_, name)| name.as_str())
+            .map(|(_, name)| *name)
             .collect();
 
         if !poll_nodes_until_peers_visible(node, cookie, &expected_peers, timeout) {
@@ -594,10 +599,17 @@ fn poll_nodes_until_peers_visible(
     // which is what we want since all cluster nodes are visible (-name).
     let args = Term::Nil;
 
+    // Loop-invariant: built once rather than re-parsed on every 50ms
+    // poll iteration for the whole mesh-convergence window.
+    let local_id = fixture.local_identity("harness_cluster_ctrl");
+    let peer = fixture.peer_node_name();
+    let local_caller = match LocalCaller::try_from(&local_id) {
+        Ok(lc) => lc,
+        Err(_) => return false,
+    };
+
     let deadline = Instant::now() + timeout;
     loop {
-        let local_id = fixture.local_identity("harness_cluster_ctrl");
-        let peer = fixture.peer_node_name();
         let mut conn = match erly_erldist_blocking::connect(&local_id, &peer, cookie, &opts) {
             Ok(c) => c,
             Err(_) => {
@@ -608,11 +620,7 @@ fn poll_nodes_until_peers_visible(
                 continue;
             }
         };
-        let local_caller = match LocalCaller::try_from(&local_id) {
-            Ok(lc) => lc,
-            Err(_) => return false,
-        };
-        let mut rpc = Rpc::new(local_caller, false);
+        let mut rpc = Rpc::new(local_caller.clone(), false);
         let (pending_id, msg) = rpc.call(erlang_atom.clone(), nodes_atom.clone(), args.clone());
         if DistConnection::send(&mut conn, msg).is_err() {
             if Instant::now() >= deadline {
@@ -645,22 +653,25 @@ fn poll_nodes_until_peers_visible(
 /// Return `true` when every name in `expected` appears in the
 /// `erlang:nodes()` reply term (a list of atoms).
 fn nodes_list_contains_all(reply: &Term, expected: &[&str]) -> bool {
-    // Collect atom names from the list.
-    let mut names: Vec<&[u8]> = Vec::new();
-    let mut cur = reply;
-    loop {
-        match cur {
-            Term::List { elements, tail } => {
-                for el in elements {
-                    if let Term::Atom(a) = el {
-                        names.push(a.as_bytes());
-                    }
-                }
-                cur = tail;
-            }
-            Term::Nil => break,
-            _ => break,
+    expected
+        .iter()
+        .all(|peer| list_contains_atom(reply, peer.as_bytes()))
+}
+
+/// Walk `term` as a (possibly improper) list, looking for the atom
+/// `name`. Non-atom elements and a non-`Nil` tail are ignored: this is
+/// a readiness probe, not a decoder, and the caller retries until the
+/// mesh converges or the deadline expires.
+fn list_contains_atom(term: &Term, name: &[u8]) -> bool {
+    let mut cur = term;
+    while let Term::List { elements, tail } = cur {
+        if elements
+            .iter()
+            .any(|el| matches!(el, Term::Atom(a) if a.as_bytes() == name))
+        {
+            return true;
         }
+        cur = tail;
     }
-    expected.iter().all(|peer| names.contains(&peer.as_bytes()))
+    false
 }
