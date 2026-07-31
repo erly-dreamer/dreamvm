@@ -574,6 +574,115 @@ the entry; we keep ours byte-faithful until upstream changes it.
 
 ---
 
+## Gleam `hexpm`: the version lexer tokenises `or` and `and` inside identifiers, so `1.0.0-orange` fails to parse
+
+- **Project / module:** `gleam-lang/gleam`, `hexpm` (vendored in
+  the Gleam repo), `hexpm/src/version/lexer.rs`
+- **Found while:** writing `erly-gleam-cache`'s wire-compatible
+  `Version` parser against hexpm's grammar.
+- **Status:** noted
+- **Body:**
+
+  `Lexer::next` (`hexpm/src/version/lexer.rs:209-258`) tries a
+  two-character lookahead *before* it reaches the branch that
+  scans an identifier component. Among the two-character forms it
+  recognises are the requirement connectives:
+
+  ```rust
+  ('o', 'r') => Some(Or),
+  ('a', 'n') => {
+      self.step_n(2);
+      return Some(self.and(start));
+  }
+  ```
+
+  Nothing anchors either pair to a token boundary. Any `or` or
+  `an` anywhere in the input is consumed as a connective, so a
+  pre-release identifier that merely starts with one is
+  mis-tokenised. `hexpm::Version::parse("1.0.0-orange")` returns
+  `UnexpectedToken("or")` rather than a version with the
+  pre-release identifier `orange`.
+
+  Semver's grammar admits any dot-separated alphanumeric-and-
+  hyphen identifier in the pre-release, and Hex's own version
+  documentation says the same, so this rejects strings the format
+  allows -- and, because the same lexer serves both `Version` and
+  `Range`, it rejects them in dependency requirements too. Any
+  package whose pre-release or build-metadata identifier starts
+  with `or` or `an` (`-orange`, `-android`, `-analysis`,
+  `-orion`) is unusable from Gleam.
+
+  The fix is for the connective branch to require a token
+  boundary -- scan the identifier first and match the completed
+  word, or check that the character after the pair is not a
+  component character.
+
+  `erly-gleam-cache` deliberately does *not* replicate this.
+  Replicating it would reject strings semver allows, which is the
+  opposite of the wire-compatibility the crate is after; the
+  divergence is written down in
+  `crates/erly-gleam-cache/src/version.rs` (module docs, "Two
+  deliberate divergences") and in
+  `docs/crates/erly-gleam-cache.md`.
+
+---
+
+## OTP `erl_scan`: `?NAMECHAR`'s Latin-1 half is unreachable, so `1ß` scans while `1a` is an error
+
+- **Project / module:** `erlang/otp`,
+  `lib/stdlib/src/erl_scan.erl`
+- **Found while:** matching `erly-erl-term`'s number-literal
+  termination rule to `erl_scan`.
+- **Status:** noted
+- **Body:**
+
+  `?NAMECHAR` (`erl_scan.erl:454-462`) decides where a number
+  literal is allowed to end -- `scan_number`, `scan_based_num`,
+  `scan_fraction` and `scan_based_fraction` each refuse a literal
+  that runs straight into one. The macro reads as a union of the
+  ASCII name characters and the Latin-1 letters:
+
+  ```erlang
+  -define(NAMECHAR(C),
+          (is_integer(C) andalso
+           (C >= $a andalso C =< $z orelse
+            C >= $A andalso C =< $Z orelse
+            C =:= $_ orelse
+            C >= $0 andalso C =< $9 orelse
+            C =:= $@ orelse
+            C >= $ß andalso C =< $ÿ andalso C =/= $÷ andalso
+            C >= $À andalso C =< $Þ andalso C =/= $×))).
+  ```
+
+  The last two lines are one `andalso` chain, not two
+  `orelse`-joined ranges. Satisfying it requires `C >= 223`
+  *and* `C =< 222`, so no character does, and the Latin-1 half of
+  the macro is dead code. The two ranges are also the wrong way
+  round for a reader scanning quickly: `$ß`..`$ÿ` is the
+  lowercase block and `$À`..`$Þ` the uppercase one, and the
+  exclusions (`$÷`, `$×`) belong to the range each is written
+  next to.
+
+  The observable effect is that number termination is ASCII-only
+  while atom and variable continuation is not. `1a` is
+  `{illegal,integer}`, but `1ß` scans as the integer `1` followed
+  by the atom `ß` -- even though `aß` is a single atom, so `ß` is
+  a name character everywhere else in the scanner. Verified
+  against OTP 29.0.1.
+
+  Whether the intended reading (Latin-1 letters terminate a
+  number too) can now be restored is a compatibility question for
+  OTP: `1ß` currently scans, and making it an error would reject
+  source that compiles today. At minimum the macro should say
+  which behaviour is intended rather than leaving a guard that
+  cannot fire.
+
+  `erly-erl-term` matches the behaviour, not the apparent intent:
+  `is_name_char` (`crates/erly-erl-term/src/tokenize.rs`) is
+  ASCII-only, with the reasoning recorded at the definition.
+
+---
+
 ## OTP `msacc`: `msacc_state()` declares `gc_fullsweep`, but the emulator emits `gc_full`
 
 - **Project / module:** `erlang/otp`,
