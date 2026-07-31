@@ -612,9 +612,11 @@ pub fn decode_dist_header(
         return Ok((Vec::new(), cur.pos));
     }
 
-    // Flag-byte field: floor(N/2) + 1 bytes.
+    // Flag-byte field: floor(N/2) + 1 bytes. `read_slice` returns a slice
+    // borrowed from the input `bytes` (lifetime `'a`), so this does not lock
+    // the cursor and the loop below can keep advancing it.
     let flag_bytes = n / 2 + 1;
-    let flags_slice = cur.read_slice(flag_bytes)?.to_vec();
+    let flags_slice = cur.read_slice(flag_bytes)?;
 
     // Read the LongAtoms flag from nibble at position N (the nibble after
     // the last ref nibble).
