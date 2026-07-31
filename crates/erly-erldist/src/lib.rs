@@ -56,7 +56,7 @@
 //! header (atom-cache references, fragmentation markers).
 //!
 //! Outbound encoding does not consume Rust call stack in proportion to
-//! [`Term`](erly_etf::Term) nesting depth. [`Connection::send`] uses explicit
+//! [`Term`] nesting depth. [`Connection::send`] uses explicit
 //! continuation frames for capability checks, atom-cache collection and
 //! substitution, and the pass-through ETF encoder. Auxiliary traversal state
 //! grows with nesting depth rather than sibling count, and flat compounds use

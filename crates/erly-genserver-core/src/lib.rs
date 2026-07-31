@@ -1,5 +1,5 @@
 //! Implement OTP's `gen_server` behaviour on the Rust side, over any
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate).
+//! [`NodeSubstrate`].
 //!
 //! Implement the [`GenServer`] callback trait, then drive it over a
 //! substrate with [`spawn_genserver`], [`dispatch_event`], and
@@ -74,7 +74,7 @@
 //!
 //! **Substrate-generic** means the callback shapes, event routing, and
 //! reply application depend on no specific runtime. The
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) trait supplies the
+//! [`NodeSubstrate`] trait supplies the
 //! primitives the model needs (spawn a named pid, deliver to a mailbox,
 //! reply to a `gen_call`, arm and cancel timers). The blocking and tokio
 //! crates provide concrete substrates; a bring-your-own-runtime caller
@@ -121,7 +121,7 @@
 //!
 //! The receive-timeout surface ([`Timeout`] / [`TimeoutTimer`]) requires a
 //! substrate that honours
-//! [`NodeSubstrate::start_timer`](erly_node_substrate::NodeSubstrate::start_timer);
+//! [`NodeSubstrate::start_timer`];
 //! the shipped erly node runtimes report timers as unsupported, so a
 //! callback that returns a timeout on them fails loud rather than silently
 //! dropping it.

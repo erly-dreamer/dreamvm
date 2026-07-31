@@ -69,7 +69,7 @@
 //!
 //! - [`erly_etf`] - decodes the ETF payloads carried by the `Attr`,
 //!   `CInf`, `Docs`, `Dbgi`, and `LitT` chunks.
-//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom) type used in
+//! - [`erly_symbols`] - the [`Atom`] type used in
 //!   the atom table, exports, imports, and locals.
 //!
 //! ## Runtime stance and limitations

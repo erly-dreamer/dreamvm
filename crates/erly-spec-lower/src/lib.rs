@@ -36,13 +36,13 @@
 //! function contracts (`-spec f(...) -> ...`, `-callback`) in a type-
 //! expression grammar: unions, ranges, tuples, maps, lists, function
 //! types, and calls to built-in or user-defined types. `erly-erl-ast`
-//! parses that grammar into a [`TypeExpr`](erly_erl_ast::TypeExpr) tree;
+//! parses that grammar into a [`TypeExpr`] tree;
 //! this crate walks the tree one variant at a time and produces the
 //! corresponding lattice node in the [`TypeCtx`].
 //!
 //! ## Main entry points
 //!
-//! - [`lower_type_expr`] walks a single [`TypeExpr`](erly_erl_ast::TypeExpr)
+//! - [`lower_type_expr`] walks a single [`TypeExpr`]
 //!   into a lattice [`Type`], resolving type variables through a
 //!   [`TypeParamScope`]. It has no enclosing-module context, so an
 //!   unresolved local user-type reference widens to `any()`.
@@ -51,7 +51,7 @@
 //!   `user_type` ref over its [`erly_symbols::TypeRef`]) rather than
 //!   widening to `any()`, so distinct user-types stay distinct. Use this
 //!   when comparing types nominally (e.g. signature diffing).
-//! - [`lower_spec_db`] lowers a whole module's [`SpecDb`](erly_spec::SpecDb):
+//! - [`lower_spec_db`] lowers a whole module's [`SpecDb`]:
 //!   it registers every `-type` / `-opaque` body into the ctx body table
 //!   (so `user_type` / `opaque` references resolve), then lowers each
 //!   `-spec` / `-callback` to a [`LoweredSpec`].
@@ -75,7 +75,7 @@
 //! ## Related crates
 //!
 //! - `erly-erl-ast` - the parsed type-expression grammar this crate walks.
-//! - `erly-spec` - the per-module [`SpecDb`](erly_spec::SpecDb) that
+//! - `erly-spec` - the per-module [`SpecDb`] that
 //!   [`lower_spec_db`] consumes.
 //! - `erly-types` - the lattice and [`TypeCtx`] this crate produces.
 //! - `erly-symbols` - identity types ([`erly_symbols::Atom`],

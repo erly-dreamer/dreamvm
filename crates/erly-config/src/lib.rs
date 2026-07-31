@@ -56,9 +56,9 @@
 //!
 //! ## Related crates
 //!
-//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom) type used for
+//! - [`erly_symbols`] - the [`Atom`] type used for
 //!   application names and proplist keys.
-//! - [`erly_etf`] - the [`Term`](erly_etf::Term) enum carrying env
+//! - [`erly_etf`] - the [`Term`] enum carrying env
 //!   values.
 //! - `erly-erl-term` - the Erlang-term scanner behind
 //!   [`parse_sys_config`]; the sys.config parser is a structural

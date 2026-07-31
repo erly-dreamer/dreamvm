@@ -1,6 +1,6 @@
 //! Look up type signatures for the Erlang/OTP standard library as
 //! lattice types, built into a caller-supplied
-//! [`TypeCtx`](erly_types::TypeCtx).
+//! [`TypeCtx`].
 //!
 //! For a tool builder this answers questions like "what is the
 //! signature of `lists:reverse/1`?" or "what does `maps:remove/2`
@@ -42,8 +42,8 @@
 //! `cargo xtask gen-types-stdlib` regenerates the source and a
 //! regenerate-and-diff round-trip is the regression gate.
 //!
-//! A lattice [`Type`](erly_types::Type) is an arena index into a
-//! [`TypeCtx`](erly_types::TypeCtx), not a serialisable value, and is
+//! A lattice [`Type`] is an arena index into a
+//! [`TypeCtx`], not a serialisable value, and is
 //! only meaningful against the ctx that minted it. The corpus
 //! therefore does not store `Type` values directly. It stores
 //! generated builder functions, one `fn(&TypeCtx) -> Signature` per
@@ -96,7 +96,7 @@
 //! ## Main entry points
 //!
 //! - [`signature`] - look up the builder for an
-//!   [`Mfa`](erly_symbols::Mfa).
+//!   [`Mfa`].
 //! - [`build_signature`] - look up and run the builder in one call.
 //! - [`register_stdlib_types`] - register transparent type bodies;
 //!   call once per ctx before resolving signatures.
