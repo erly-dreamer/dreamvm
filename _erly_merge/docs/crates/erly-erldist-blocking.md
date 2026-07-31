@@ -625,6 +625,18 @@ the surrendered stream directly from meeting an unannounced
 Documented as a footgun in the rustdoc; useful for callers
 that want to weave the connection into an event loop.
 
+### Re-exports
+
+In addition to the `erly-erldist` protocol types and
+`erly_epmd_blocking::AddressFamily`, the crate root re-exports
+`NodeDownReason` and `TrafficObserver` (from `erly-erldist`),
+`erly_symbols::NodeName`, and the two EPMD types this crate's own
+surface carries: `EpmdBlockingError` (sourced by
+`DistBlockingError::EpmdLookup`) and `ConnectOptions`, re-exported as
+`EpmdConnectOptions`. The alias is forced -- this crate binds
+`ConnectOptions` itself, so a bare re-export would be `E0255` -- and it
+reads better anyway: the name says which layer's options it is.
+
 ### `ConnectOptions`
 
 ```text

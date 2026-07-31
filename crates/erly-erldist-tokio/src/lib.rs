@@ -133,8 +133,13 @@ pub use erly_erldist::{
     NodeDownReason, PeerInfo, TrafficObserver,
 };
 
-// Re-export epmd types useful for configuration.
-pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration};
+// Re-export epmd types useful for configuration, plus the EPMD error
+// `DistTokioError::EpmdLookup` carries.
+pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration, EpmdTokioError};
+
+// `local_node_name` and the handshake entry points hand back / take a
+// `NodeName`.
+pub use erly_symbols::NodeName;
 
 // Re-export tokio stream / io traits so callers can name the bounds on `S`
 // without adding tokio as a direct dependency when they only need the trait

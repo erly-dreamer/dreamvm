@@ -872,8 +872,14 @@ deferred for concrete engineering reasons.
   `TlsDistBlockingError` implemented per the surface above.
   Re-exports of `DistConnectionEvent`, `CloseReason`,
   `TickConfig`, `TimeoutStage`, `AcceptDecision`,
-  `ClockSource`, and `AddressFamily` from
-  `erly-erldist-blocking`. No `unsafe`, no `panic!` on user
+  `ClockSource`, `SharedIfaceProvider`, and `AddressFamily`
+  from `erly-erldist-blocking`, `TrafficObserver` from
+  `erly-erldist`, `NodeName` from `erly-symbols`, and
+  `EpmdBlockingError` plus `ConnectOptions as EpmdConnectOptions`
+  from `erly-epmd-blocking` -- the EPMD error
+  `TlsDistBlockingError::EpmdLookup` sources and the options type
+  nested in `TlsConnectOptions::epmd`. The options alias matches
+  the plaintext sibling's. No `unsafe`, no `panic!` on user
   input, no `unwrap` in non-test code.
 - `connect` performs EPMD lookup, TCP connect, TLS handshake
   (with optional `additional_verifier`), and the dist

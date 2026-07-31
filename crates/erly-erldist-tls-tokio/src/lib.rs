@@ -125,8 +125,13 @@ mod verifier;
 pub use erly_erldist::{
     AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,
     DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget,
-    PeerInfo,
+    PeerInfo, TrafficObserver,
 };
+
+// `local_node_name` and the handshake entry points hand back / take a
+// `NodeName`; `TlsDistTokioError::EpmdLookup` carries the EPMD error.
+pub use erly_epmd_tokio::EpmdTokioError;
+pub use erly_symbols::NodeName;
 
 // Per-module public surface.
 pub use config::{

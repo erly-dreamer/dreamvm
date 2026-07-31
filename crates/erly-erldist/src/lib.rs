@@ -121,6 +121,15 @@ mod identity;
 mod message;
 mod observer;
 
+// The term and identity vocabulary this crate's own surface hands back:
+// `DistMessage::Send.message` is a `Term`, `DistError::EtfDecode`
+// sources a `DecodeError`, several error variants carry a
+// `TermDescription`, `Handshake::initiate` takes a `NodeName`, and the
+// spawn / alias messages carry `Atom`s, `Pid`s and `Ref`s.
+// `MonitorTarget` is already re-exported from `message` per ADR 0004.
+pub use erly_etf::{DecodeError, Term, TermDescription};
+pub use erly_symbols::{Atom, NodeName, Pid, Ref};
+
 pub use async_adapter::{AsyncAdapter, EnqueueError, LocalAsyncAdapter};
 pub use atom_cache::{AtomCache, AtomCacheError, AtomCacheStats, SeenBitset};
 pub use connection::{Adapter, AdapterWaker, Connection, DistEvent, FRAGMENT_SIZE, NodeDownReason};

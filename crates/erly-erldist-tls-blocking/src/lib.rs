@@ -128,8 +128,11 @@ mod verifier;
 pub use erly_erldist::{
     Adapter, AdapterWaker, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag,
     DFlags, DistError, DistEvent, DistMessage, Framing, HandshakeIdentity, HandshakeRole,
-    LocalAsyncAdapter, MonitorTarget, PeerInfo,
+    LocalAsyncAdapter, MonitorTarget, PeerInfo, TrafficObserver,
 };
+
+// `TlsConfig::verify` and the handshake entry points take a `NodeName`.
+pub use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
 // Re-exports from erly-erldist-blocking (shared types, no import noise)
@@ -137,10 +140,15 @@ pub use erly_erldist::{
 
 pub use erly_erldist_blocking::{
     AcceptDecision, ClockSource, DistConnectionEvent, DistConnectionStats, DynamicNameAssigner,
-    PipeWaker, TickConfig, TimeoutStage,
+    PipeWaker, SharedIfaceProvider, TickConfig, TimeoutStage,
 };
 
+// `TlsConnectOptions::epmd` nests the EPMD connect options and
+// `TlsDistBlockingError::EpmdLookup` sources the EPMD error. The options
+// type is aliased so the name says which layer's options it is, matching
+// `erly-erldist-blocking`.
 pub use erly_epmd_blocking::AddressFamily;
+pub use erly_epmd_blocking::{ConnectOptions as EpmdConnectOptions, EpmdBlockingError};
 
 // ---------------------------------------------------------------------------
 // This crate's public surface

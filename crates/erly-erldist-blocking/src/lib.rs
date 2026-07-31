@@ -107,11 +107,21 @@ pub mod waker;
 pub use erly_erldist::{
     Adapter, AdapterWaker, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag,
     DFlags, DistError, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter,
-    MonitorTarget, PeerInfo,
+    MonitorTarget, NodeDownReason, PeerInfo, TrafficObserver,
 };
 
-// Re-export AddressFamily from erly-epmd-blocking.
+// `local_node_name` and the handshake entry points hand back / take a
+// `NodeName`.
+pub use erly_symbols::NodeName;
+
+// Re-export AddressFamily from erly-epmd-blocking, along with the EPMD
+// connect options nested in this crate's own `ConnectOptions::epmd` and
+// the EPMD error `DistBlockingError::EpmdLookup` sources. The options
+// type is aliased because this crate binds `ConnectOptions` itself --
+// a bare re-export would be `E0255`, and `EpmdConnectOptions` says which
+// layer's options it is.
 pub use erly_epmd_blocking::AddressFamily;
+pub use erly_epmd_blocking::{ConnectOptions as EpmdConnectOptions, EpmdBlockingError};
 
 // Per-module public surface.
 pub use check_ip::{

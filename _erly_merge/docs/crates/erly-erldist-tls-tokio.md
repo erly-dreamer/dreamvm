@@ -355,6 +355,10 @@ directly.
 - `pub struct TlsDistConnection<S = TcpStream>` with the bounds on
   `S`; `pub type TcpTlsDistConnection = TlsDistConnection<TcpStream>;`
   for callers that prefer an explicit name.
+- Re-exports of `TrafficObserver` (from `erly-erldist`),
+  `erly_symbols::NodeName`, and `erly_epmd_tokio::EpmdTokioError`
+  -- respectively the argument of `set_traffic_observer`, the return of
+  `local_node_name`, and what `TlsDistTokioError::EpmdLookup` carries.
 - Re-exports of `tokio::io::{AsyncRead, AsyncWrite}`,
   `tokio::net::TcpStream`, and `tokio_rustls::TlsStream` so callers
   can name the bounds and the `TlsStream<S>` shape without adding

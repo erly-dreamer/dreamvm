@@ -358,6 +358,22 @@ faithfully than a sequence of free functions could.
   The 64-bit width matches the new-handshake `'N'` message
   format.
 
+### Re-exports
+
+```text
+pub use erly_etf::{DecodeError, Term, TermDescription};
+pub use erly_symbols::{Atom, NodeName, Pid, Ref};
+```
+
+All seven appear on this crate's own public surface -- `Term` as the
+`SEND` payload, the identity types on every control message,
+`NodeName` on `Handshake::initiate`, `DecodeError` as
+`DistError::EtfDecode`'s `#[source]`, and `TermDescription` on the
+malformed-shape error variants. `MonitorTarget` is already re-exported
+from `message` per ADR 0004. Nameable from this crate's root so an
+adapter author needs no direct `erly-etf` / `erly-symbols` dependency
+to spell what the protocol hands them.
+
 ### Handshake state shape
 
 ```text

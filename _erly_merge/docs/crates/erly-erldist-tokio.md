@@ -34,8 +34,12 @@ pub use erly_erldist::{
     TrafficObserver,
 };
 
-// Re-exports from erly-epmd-tokio.
-pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration};
+// Re-exports from erly-epmd-tokio. `EpmdTokioError` is what
+// `DistTokioError::EpmdLookup` carries.
+pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration, EpmdTokioError};
+
+// `local_node_name` and the handshake entry points hand back / take one.
+pub use erly_symbols::NodeName;
 
 // Re-exports of tokio io traits + the default stream type, so callers
 // can name `DistConnection<S>` bounds without adding tokio as a direct dep.
