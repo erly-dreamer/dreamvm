@@ -486,7 +486,9 @@ fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 ///
 /// The source codec's `TermDescription` carries list / map / binary
 /// counts (matching cluster's shape), so the mapping is information-
-/// preserving for those variants.
+/// preserving for those variants. `BitBinary` narrows: the canonical
+/// descriptor carries the byte and trailing-bit counts, cluster's local
+/// variant is a bare marker, so the counts are dropped here.
 fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
     use crate::error::TermDescription as Cluster;
     use erly_app_runtime::TermDescription as SrcTd;
@@ -502,6 +504,7 @@ fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
             SrcTd::Map { entries } => Cluster::Map { entries },
             SrcTd::NativeRecord { fields } => Cluster::NativeRecord { fields },
             SrcTd::Binary { bytes } => Cluster::Binary { bytes },
+            SrcTd::BitBinary { .. } => Cluster::BitBinary,
             SrcTd::OtherShape => Cluster::Other,
         }
     }

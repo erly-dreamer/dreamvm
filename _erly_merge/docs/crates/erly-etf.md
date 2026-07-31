@@ -229,17 +229,22 @@ introduced silent divergence (some local copies mis-described
 - `TermDescription` -- a small diagnostic enum that names the
   shape of a `Term` without cloning its sub-trees. Used in error
   messages by every codec crate that surfaces "I got this unexpected
-  shape." Variants cover Atom, Integer, Tuple { arity }, List { length },
-  Pid, Port, Map { size }, NativeRecord { fields }, Binary { size },
-  OtherShape (the catch-all for `BigInt`, `Float`, `BitBinary`,
-  `Reference`, `Export`, `NewFun`). `Term::Nil` maps to
-  `List { length: 0 }`, not `OtherShape`. Wider local
-  variants -- e.g. `erly-erl-ast` and `erly-cluster` distinguishing
-  `BitBinary`, `Reference`, etc. -- stay local to those crates because
-  their absform / cluster decoders need the discrimination.
+  shape." Variants cover `Atom(String)`, `Integer(i64)`,
+  `Tuple(usize)`, `List { length }`, `Pid`, `Port`, `Map { entries }`,
+  `NativeRecord { fields }`, `Binary { bytes }`,
+  `BitBinary { bytes, bits_in_last_byte }`, and `OtherShape` (the
+  catch-all for `BigInt`, `Float`, `Reference`, `Export`, `NewFun`).
+  `Term::Nil` maps to `List { length: 0 }`, not `OtherShape`. Wider
+  local variants -- e.g. `erly-erl-ast` and `erly-cluster`
+  distinguishing `Reference`, `Export`, `NewFun` -- stay local to
+  those crates because their absform / cluster decoders need the
+  discrimination.
 - `describe_term(&Term) -> TermDescription` -- the canonical
   conversion. Maps `BigInt` to `OtherShape` (never to `Integer(0)`,
-  which actively lies in error messages).
+  which actively lies in error messages), and `BitBinary` to its own
+  variant rather than to `Binary` (a bare byte count would hide the
+  bit alignment: a nine-bit value occupies two bytes, so `binary(2)`
+  would suggest a sixteen-bit payload).
 - `term_to_u64(&Term) -> Option<u64>` -- non-negative integer
   extraction across all three integer wire shapes:
   `SmallInteger(u8)` (always non-negative), `Integer(i32)` (rejects

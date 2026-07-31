@@ -57,6 +57,21 @@ pub enum TermDescription {
         /// Number of bytes in the binary.
         bytes: usize,
     },
+    /// A bit-shaped binary (bitstring), described by its buffer length and
+    /// the number of significant bits in the final byte.
+    ///
+    /// Distinct from [`TermDescription::Binary`]: a bitstring is a different
+    /// wire type, and a bare byte count would hide the bit alignment (a
+    /// nine-bit value occupies two bytes, so `binary(2)` would suggest a
+    /// sixteen-bit payload). Field shape and rendering match the local
+    /// `TermDescription::BitBinary` in `erly-erl-ast`.
+    #[error("bitbinary({bytes}+{bits_in_last_byte}b)")]
+    BitBinary {
+        /// Length of the byte buffer, including the partially-filled final byte.
+        bytes: usize,
+        /// Significant bits in the final byte (`1..=8`; `0` only for `<<>>`).
+        bits_in_last_byte: u8,
+    },
     /// Any other shape not categorised above.
     ///
     /// Includes `BigInt` values: they are out-of-range for the `Integer(i64)`
@@ -95,8 +110,9 @@ pub fn describe_term(t: &Term) -> TermDescription {
             fields: record.fields.len(),
         },
         Term::Binary(bytes) => TermDescription::Binary { bytes: bytes.len() },
-        Term::BitBinary(bb) => TermDescription::Binary {
+        Term::BitBinary(bb) => TermDescription::BitBinary {
             bytes: bb.bytes().len(),
+            bits_in_last_byte: bb.bits_in_last_byte(),
         },
         _ => TermDescription::OtherShape,
     }
@@ -489,6 +505,34 @@ mod tests {
     }
 
     #[test]
+    fn describe_bitbinary_is_not_binary() {
+        use crate::term::BitBinary;
+        // Nine significant bits occupy two bytes. Describing this as
+        // `binary(2)` would claim a sixteen-bit payload.
+        let t = Term::BitBinary(BitBinary::new(vec![0b1010_1010, 0b1000_0000], 1).unwrap());
+        assert_eq!(
+            describe_term(&t),
+            TermDescription::BitBinary {
+                bytes: 2,
+                bits_in_last_byte: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn describe_empty_bitbinary() {
+        use crate::term::BitBinary;
+        let t = Term::BitBinary(BitBinary::new(Vec::new(), 0).unwrap());
+        assert_eq!(
+            describe_term(&t),
+            TermDescription::BitBinary {
+                bytes: 0,
+                bits_in_last_byte: 0,
+            }
+        );
+    }
+
+    #[test]
     fn term_description_display_variants() {
         assert_eq!(
             TermDescription::Atom("foo".into()).to_string(),
@@ -505,6 +549,14 @@ mod tests {
         assert_eq!(
             TermDescription::Binary { bytes: 8 }.to_string(),
             "binary(8)"
+        );
+        assert_eq!(
+            TermDescription::BitBinary {
+                bytes: 2,
+                bits_in_last_byte: 1,
+            }
+            .to_string(),
+            "bitbinary(2+1b)"
         );
         assert_eq!(TermDescription::Pid.to_string(), "pid");
         assert_eq!(TermDescription::Port.to_string(), "port");
