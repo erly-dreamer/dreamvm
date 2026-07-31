@@ -110,10 +110,6 @@ pub enum ParseErrorKind {
     #[error("duplicate map key: {detail}")]
     BadMapKeyDuplicate { detail: String },
 
-    /// Compound term nesting exceeded the parser's stack-safety bound.
-    #[error("term nesting exceeds the supported limit of {limit}")]
-    NestingTooDeep { limit: usize },
-
     /// Syntax that is valid Erlang but outside the `file:consult/1` surface
     /// (records, variables, expressions, function calls).
     #[error("unsupported syntax: {shape}")]

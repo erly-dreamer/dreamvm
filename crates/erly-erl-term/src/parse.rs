@@ -1,4 +1,9 @@
-//! Recursive-descent parser: `Vec<Token>` -> `Vec<Term>`.
+//! Term parser: `Vec<Token>` -> `Vec<Term>`.
+//!
+//! The grammar is recursive descent; the *implementation* keeps the input's
+//! nesting on an explicit heap frame stack rather than on the native call
+//! stack, so nesting is bounded by memory rather than by a constant. See
+//! [`Parser::drive`].
 //!
 //! Entry points:
 //! - [`parse_terms`]: zero or more period-terminated terms.
@@ -20,8 +25,6 @@ use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
 
 use crate::error::{ParseError, ParseErrorKind};
 use crate::tokenize::{Token, TokenKind, tokenize};
-
-const MAX_NESTING_DEPTH: usize = 128;
 
 /// Maximum effective bit length of a single sized binary segment.
 ///
@@ -97,10 +100,67 @@ pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError> {
 // Parser internals
 // ---------------------------------------------------------------------------
 
+/// A partially-built compound term, parked on the parser's heap frame stack
+/// while its next child is parsed.
+///
+/// One variant per production that recursed into `parse_term_expr`:
+/// `parse_tuple`, `parse_list`, `parse_map`. Each carries exactly the locals
+/// that production held across its recursive call.
+enum Frame {
+    Tuple(Vec<Term>),
+    List(ListFrame),
+    /// Boxed: the map frame carries a duplicate-key fingerprint set, which is
+    /// several times the width of the other two variants and would otherwise
+    /// set the size of every entry in the frame stack.
+    Map(Box<MapFrame>),
+}
+
+/// `parse_list`'s state across its two `parse_term_expr` calls.
+///
+/// `expecting_tail` is the discriminator between the two recursion points:
+/// `false` while an element is being parsed, `true` while the improper tail
+/// after `|` is.
+#[derive(Default)]
+struct ListFrame {
+    elements: Vec<Term>,
+    expecting_tail: bool,
+}
+
+/// `parse_map`'s state across its two `parse_term_expr` calls. `pending_key`
+/// is the discriminator: `None` while the key is being parsed, `Some` while
+/// the value is.
+#[derive(Default)]
+struct MapFrame {
+    pairs: Vec<(Term, Term)>,
+    /// Fingerprints of the keys seen so far, for duplicate detection. A hit
+    /// is only a candidate; [`map_key_is_duplicate`] confirms it against
+    /// `pairs` by exact equality.
+    seen_key_hashes: HashSet<u64>,
+    pending_key: Option<Term>,
+}
+
+/// What [`Parser::parse_one`] produced: a finished term, or a compound that
+/// still wants children.
+enum ParseStep {
+    Complete(Term),
+    Descend(Frame),
+}
+
+/// What a frame did with the child term the driver just handed it.
+enum FrameStep {
+    Complete(Term),
+    Descend,
+}
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
-    depth: usize,
+    /// The frame stack's buffer, parked here between terms so `parse_terms`
+    /// reuses one allocation across every term in a multi-term file.
+    /// [`Parser::parse_term_expr`] moves it out for the duration of a term.
+    frames: Vec<Frame>,
+    /// Hash seed for map duplicate-key fingerprints, one per parser.
+    key_hash_state: RandomState,
 }
 
 impl<'a> Parser<'a> {
@@ -108,7 +168,8 @@ impl<'a> Parser<'a> {
         Parser {
             tokens,
             pos: 0,
-            depth: 0,
+            frames: Vec::new(),
+            key_hash_state: RandomState::new(),
         }
     }
 
@@ -183,35 +244,67 @@ impl<'a> Parser<'a> {
         Ok(terms)
     }
 
+    /// Parse one term at the cursor.
+    ///
+    /// Wraps [`Self::drive`] with the frame-stack buffer's lifecycle: the
+    /// buffer is moved out of `self` for the duration (which keeps the
+    /// driver's `&mut Frame` borrow disjoint from the `&mut self` its
+    /// per-production methods need) and moved back, emptied, afterwards.
     fn parse_term_expr(&mut self) -> Result<Term, ParseError> {
-        let enters_compound = matches!(
-            self.peek().map(|token| &token.kind),
-            Some(TokenKind::LBrace | TokenKind::LBracket | TokenKind::LtLt | TokenKind::Hash)
-        );
-        if enters_compound && self.depth >= MAX_NESTING_DEPTH {
-            let (line, col) = self
-                .peek()
-                .map(|token| (token.line, token.col))
-                .unwrap_or_else(|| (self.last_line(), self.last_col()));
-            return Err(ParseError {
-                line,
-                col,
-                kind: ParseErrorKind::NestingTooDeep {
-                    limit: MAX_NESTING_DEPTH,
-                },
-            });
-        }
-        if enters_compound {
-            self.depth += 1;
-        }
-        let result = self.parse_term_expr_inner();
-        if enters_compound {
-            self.depth -= 1;
-        }
+        let mut frames = std::mem::take(&mut self.frames);
+        let result = self.drive(&mut frames);
+        // On the error paths `frames` still holds the partial compounds. Drop
+        // them now rather than carrying them to the next term.
+        frames.clear();
+        self.frames = frames;
         result
     }
 
-    fn parse_term_expr_inner(&mut self) -> Result<Term, ParseError> {
+    /// Parse one term without putting its compound children on the native
+    /// call stack.
+    ///
+    /// OTP's `erl_parse` is a yecc LALR parser whose stack lives on the
+    /// process heap, so it accepts nesting up to the limit of memory. A
+    /// recursive-descent transcription cannot: it puts the *input's* nesting
+    /// on the native stack, which is why this parser used to carry a
+    /// `MAX_NESTING_DEPTH` cap -- and so reject terms OTP produces and
+    /// accepts. The grammar is unchanged (each production is still here,
+    /// split at the point where it recursed), but the parent state lives in
+    /// `frames` on the heap. Nesting is then bounded by memory, alongside the
+    /// size, count, and allocation bounds the parser already enforces
+    /// (`docs/stewardship/resilience.md`).
+    ///
+    /// Same shape as `erly_etf::decode` and `erly_ei_term::scan`: an outer
+    /// loop that parses one term, and an inner loop that hands finished terms
+    /// to parent frames until one asks for another child.
+    fn drive(&mut self, frames: &mut Vec<Frame>) -> Result<Term, ParseError> {
+        'parse: loop {
+            let mut term = match self.parse_one()? {
+                ParseStep::Complete(term) => term,
+                ParseStep::Descend(frame) => {
+                    frames.push(frame);
+                    continue;
+                }
+            };
+
+            loop {
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(term);
+                };
+                match self.frame_accept(frame, term)? {
+                    FrameStep::Complete(parent) => {
+                        frames.pop();
+                        term = parent;
+                    }
+                    FrameStep::Descend => continue 'parse,
+                }
+            }
+        }
+    }
+
+    /// The `term` production's dispatch. Leaf productions finish here; the
+    /// three compound openers hand a [`Frame`] back to the driver.
+    fn parse_one(&mut self) -> Result<ParseStep, ParseError> {
         let t = match self.peek() {
             Some(t) => t,
             None => {
@@ -226,7 +319,9 @@ impl<'a> Parser<'a> {
         match &t.kind {
             TokenKind::LBrace => self.parse_tuple(),
             TokenKind::LBracket => self.parse_list(),
-            TokenKind::LtLt => self.parse_binary(),
+            // Binary segments hold literal values only, so `<<...>>` never
+            // recurses into `term` and stays a leaf production.
+            TokenKind::LtLt => self.parse_binary().map(ParseStep::Complete),
             TokenKind::Hash => self.parse_map(),
             TokenKind::Fun => {
                 let (line, col) = (t.line, t.col);
@@ -238,19 +333,25 @@ impl<'a> Parser<'a> {
                     },
                 })
             }
-            TokenKind::Atom(_) | TokenKind::QuotedAtom(_) => self.parse_atom_term(),
-            TokenKind::Integer(_) => self.parse_integer_token(),
-            TokenKind::NegativeInteger(_) => self.parse_negative_integer_token(),
-            TokenKind::Float(_) => self.parse_float_token(),
-            TokenKind::NegativeFloat(_) => self.parse_negative_float_token(),
-            TokenKind::StringLit(_) => self.parse_string_token(),
-            TokenKind::CharLit(_) => self.parse_char_token(),
+            TokenKind::Atom(_) | TokenKind::QuotedAtom(_) => {
+                self.parse_atom_term().map(ParseStep::Complete)
+            }
+            TokenKind::Integer(_) => self.parse_integer_token().map(ParseStep::Complete),
+            TokenKind::NegativeInteger(_) => {
+                self.parse_negative_integer_token().map(ParseStep::Complete)
+            }
+            TokenKind::Float(_) => self.parse_float_token().map(ParseStep::Complete),
+            TokenKind::NegativeFloat(_) => {
+                self.parse_negative_float_token().map(ParseStep::Complete)
+            }
+            TokenKind::StringLit(_) => self.parse_string_token().map(ParseStep::Complete),
+            TokenKind::CharLit(_) => self.parse_char_token().map(ParseStep::Complete),
             // Unary `+`: OTP erl_parse.yrl:1974-1976 -- `+Expr` normalises to
             // the value itself for integer/float/char operands.
-            TokenKind::Plus => self.parse_prefix_plus(),
+            TokenKind::Plus => self.parse_prefix_plus().map(ParseStep::Complete),
             // Unary `-` with whitespace before operand (`- 42`, `-$a`).
             // OTP erl_parse.yrl:1977-1979 -- `-Expr` negates integer/float/char.
-            TokenKind::Minus => self.parse_prefix_minus(),
+            TokenKind::Minus => self.parse_prefix_minus().map(ParseStep::Complete),
             other => {
                 let (line, col) = (t.line, t.col);
                 let found = format!("{other:?}");
@@ -263,6 +364,18 @@ impl<'a> Parser<'a> {
                     },
                 })
             }
+        }
+    }
+
+    /// Hand a finished child term to the innermost open frame. Each arm is
+    /// the tail of the production that had just returned from its recursive
+    /// call, followed by that production's next iteration up to its next
+    /// recursion point.
+    fn frame_accept(&mut self, frame: &mut Frame, term: Term) -> Result<FrameStep, ParseError> {
+        match frame {
+            Frame::Tuple(elements) => self.tuple_accept(elements, term),
+            Frame::List(f) => self.list_accept(f, term),
+            Frame::Map(f) => self.map_accept(f, term),
         }
     }
 
@@ -396,17 +509,16 @@ impl<'a> Parser<'a> {
         let (op_line, op_col) = (op_tok.line, op_tok.col);
         // After a `+` there may be whitespace (already skipped by the
         // tokenizer between tokens); peek the next token.
+        //
+        // `+x == x` for numeric operands. Every accepted operand is a leaf,
+        // so each arm dispatches straight to its leaf production rather than
+        // re-entering the driver.
         match self.peek().map(|t| &t.kind) {
-            Some(
-                TokenKind::Integer(_)
-                | TokenKind::NegativeInteger(_)
-                | TokenKind::Float(_)
-                | TokenKind::NegativeFloat(_)
-                | TokenKind::CharLit(_),
-            ) => {
-                // `+x == x` for numeric operands.
-                self.parse_term_expr()
-            }
+            Some(TokenKind::Integer(_)) => self.parse_integer_token(),
+            Some(TokenKind::NegativeInteger(_)) => self.parse_negative_integer_token(),
+            Some(TokenKind::Float(_)) => self.parse_float_token(),
+            Some(TokenKind::NegativeFloat(_)) => self.parse_negative_float_token(),
+            Some(TokenKind::CharLit(_)) => self.parse_char_token(),
             Some(other) => {
                 let found = format!("{other:?}");
                 Err(ParseError {
@@ -503,71 +615,90 @@ impl<'a> Parser<'a> {
     // Tuples: {elem, ...}
     // -----------------------------------------------------------------------
 
-    fn parse_tuple(&mut self) -> Result<Term, ParseError> {
+    /// The `{` production, run up to its first recursion point.
+    fn parse_tuple(&mut self) -> Result<ParseStep, ParseError> {
         self.advance(); // consume '{'
         let mut elements = Vec::new();
-        loop {
-            match self.peek() {
-                None => {
-                    return Err(ParseError {
-                        line: self.last_line(),
-                        col: self.last_col(),
-                        kind: ParseErrorKind::UnexpectedEndOfInput {
-                            expected: "'}' or element",
-                        },
-                    });
-                }
-                Some(t) if matches!(t.kind, TokenKind::RBrace) => {
-                    self.advance();
-                    break;
-                }
-                _ => {}
+        match self.tuple_advance(&mut elements)? {
+            Some(done) => Ok(ParseStep::Complete(done)),
+            None => Ok(ParseStep::Descend(Frame::Tuple(elements))),
+        }
+    }
+
+    /// The tuple loop's head: close on `}`, otherwise ask for an element.
+    fn tuple_advance(&mut self, elements: &mut Vec<Term>) -> Result<Option<Term>, ParseError> {
+        match self.peek() {
+            None => Err(ParseError {
+                line: self.last_line(),
+                col: self.last_col(),
+                kind: ParseErrorKind::UnexpectedEndOfInput {
+                    expected: "'}' or element",
+                },
+            }),
+            Some(t) if matches!(t.kind, TokenKind::RBrace) => {
+                self.advance();
+                Ok(Some(Term::Tuple(std::mem::take(elements))))
             }
-            elements.push(self.parse_term_expr()?);
-            match self.peek() {
-                Some(t) if matches!(t.kind, TokenKind::Comma) => {
-                    self.advance();
-                }
-                Some(t) if matches!(t.kind, TokenKind::RBrace) => {
-                    self.advance();
-                    break;
-                }
-                Some(t) => {
-                    let (l, c) = (t.line, t.col);
-                    let found = format!("{:?}", t.kind);
-                    return Err(ParseError {
-                        line: l,
-                        col: c,
-                        kind: ParseErrorKind::UnexpectedToken {
-                            expected: "',' or '}'",
-                            found,
-                        },
-                    });
-                }
-                None => {
-                    return Err(ParseError {
-                        line: self.last_line(),
-                        col: self.last_col(),
-                        kind: ParseErrorKind::UnexpectedEndOfInput {
-                            expected: "',' or '}'",
-                        },
-                    });
-                }
+            Some(_) => Ok(None),
+        }
+    }
+
+    /// The tuple loop's tail: take the element the driver parsed, read the
+    /// `,` / `}` separator, then close or ask for the next element.
+    fn tuple_accept(
+        &mut self,
+        elements: &mut Vec<Term>,
+        term: Term,
+    ) -> Result<FrameStep, ParseError> {
+        elements.push(term);
+        match self.peek() {
+            Some(t) if matches!(t.kind, TokenKind::Comma) => {
+                self.advance();
+            }
+            Some(t) if matches!(t.kind, TokenKind::RBrace) => {
+                self.advance();
+                return Ok(FrameStep::Complete(Term::Tuple(std::mem::take(elements))));
+            }
+            Some(t) => {
+                let (l, c) = (t.line, t.col);
+                let found = format!("{:?}", t.kind);
+                return Err(ParseError {
+                    line: l,
+                    col: c,
+                    kind: ParseErrorKind::UnexpectedToken {
+                        expected: "',' or '}'",
+                        found,
+                    },
+                });
+            }
+            None => {
+                return Err(ParseError {
+                    line: self.last_line(),
+                    col: self.last_col(),
+                    kind: ParseErrorKind::UnexpectedEndOfInput {
+                        expected: "',' or '}'",
+                    },
+                });
             }
         }
-        Ok(Term::Tuple(elements))
+        match self.tuple_advance(elements)? {
+            Some(done) => Ok(FrameStep::Complete(done)),
+            None => Ok(FrameStep::Descend),
+        }
     }
 
     // -----------------------------------------------------------------------
     // Lists: [] | [elem, ...] | [elem, ... | tail]
     // -----------------------------------------------------------------------
 
-    fn parse_list(&mut self) -> Result<Term, ParseError> {
+    /// The `[` production, run up to its first recursion point. `[]` closes
+    /// here; anything else asks the driver for the first element.
+    fn parse_list(&mut self) -> Result<ParseStep, ParseError> {
         self.advance(); // consume '['
         match self.peek() {
             Some(t) if matches!(t.kind, TokenKind::RBracket) => {
                 self.advance();
-                return Ok(Term::Nil);
+                return Ok(ParseStep::Complete(Term::Nil));
             }
             None => {
                 return Err(ParseError {
@@ -580,55 +711,60 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
+        Ok(ParseStep::Descend(Frame::List(ListFrame::default())))
+    }
 
-        let mut elements = Vec::new();
-        let tail;
-
-        // Parse elements until ] or | or unexpected
-        elements.push(self.parse_term_expr()?);
-        loop {
-            match self.peek() {
-                Some(t) if matches!(t.kind, TokenKind::RBracket) => {
-                    self.advance();
-                    tail = Term::Nil;
-                    break;
-                }
-                Some(t) if matches!(t.kind, TokenKind::Pipe) => {
-                    self.advance();
-                    tail = self.parse_term_expr()?;
-                    // expect ']'
-                    self.expect_kind("']'", |k| matches!(k, TokenKind::RBracket))?;
-                    break;
-                }
-                Some(t) if matches!(t.kind, TokenKind::Comma) => {
-                    self.advance();
-                    elements.push(self.parse_term_expr()?);
-                }
-                Some(t) => {
-                    let (l, c) = (t.line, t.col);
-                    let found = format!("{:?}", t.kind);
-                    return Err(ParseError {
-                        line: l,
-                        col: c,
-                        kind: ParseErrorKind::UnexpectedToken {
-                            expected: "',', '|', or ']'",
-                            found,
-                        },
-                    });
-                }
-                None => {
-                    return Err(ParseError {
-                        line: self.last_line(),
-                        col: self.last_col(),
-                        kind: ParseErrorKind::UnexpectedEndOfInput {
-                            expected: "',', '|', or ']'",
-                        },
-                    });
-                }
-            }
+    /// The list loop's tail. `expecting_tail` says which of the two recursion
+    /// points just returned: `false` means `term` is an element, `true` means
+    /// it is the improper tail after `|`.
+    fn list_accept(&mut self, f: &mut ListFrame, term: Term) -> Result<FrameStep, ParseError> {
+        if f.expecting_tail {
+            // The improper tail closes the list on the `]` that must follow.
+            self.expect_kind("']'", |k| matches!(k, TokenKind::RBracket))?;
+            return Ok(FrameStep::Complete(cons_list(
+                std::mem::take(&mut f.elements),
+                term,
+            )));
         }
 
-        Ok(cons_list(elements, tail))
+        f.elements.push(term);
+        match self.peek() {
+            Some(t) if matches!(t.kind, TokenKind::RBracket) => {
+                self.advance();
+                Ok(FrameStep::Complete(cons_list(
+                    std::mem::take(&mut f.elements),
+                    Term::Nil,
+                )))
+            }
+            Some(t) if matches!(t.kind, TokenKind::Pipe) => {
+                self.advance();
+                f.expecting_tail = true;
+                Ok(FrameStep::Descend)
+            }
+            Some(t) if matches!(t.kind, TokenKind::Comma) => {
+                self.advance();
+                Ok(FrameStep::Descend)
+            }
+            Some(t) => {
+                let (l, c) = (t.line, t.col);
+                let found = format!("{:?}", t.kind);
+                Err(ParseError {
+                    line: l,
+                    col: c,
+                    kind: ParseErrorKind::UnexpectedToken {
+                        expected: "',', '|', or ']'",
+                        found,
+                    },
+                })
+            }
+            None => Err(ParseError {
+                line: self.last_line(),
+                col: self.last_col(),
+                kind: ParseErrorKind::UnexpectedEndOfInput {
+                    expected: "',', '|', or ']'",
+                },
+            }),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -950,24 +1086,32 @@ impl<'a> Parser<'a> {
     // Maps: #{key => value, ...}
     // -----------------------------------------------------------------------
 
-    fn parse_map(&mut self) -> Result<Term, ParseError> {
+    /// The `#{` production, run up to its first recursion point. `#{}` closes
+    /// here; anything else asks the driver for the first key.
+    fn parse_map(&mut self) -> Result<ParseStep, ParseError> {
         self.advance(); // consume '#'
         self.expect_kind("'{'", |k| matches!(k, TokenKind::LBrace))?;
 
         if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RBrace)) {
             self.advance();
-            return Ok(Term::Map(Vec::new()));
+            return Ok(ParseStep::Complete(Term::Map(Vec::new())));
         }
 
-        let mut pairs: Vec<(Term, Term)> = Vec::new();
-        let mut seen_key_hashes: HashSet<u64> = HashSet::new();
-        let key_hash_state = RandomState::new();
+        Ok(ParseStep::Descend(Frame::Map(Box::default())))
+    }
 
-        loop {
-            let key = self.parse_term_expr()?;
-
+    /// The map loop's body, split at its two recursion points. `pending_key`
+    /// says which one just returned: `None` means `term` is the key that was
+    /// parsed, `Some` means it is the value.
+    fn map_accept(&mut self, f: &mut MapFrame, term: Term) -> Result<FrameStep, ParseError> {
+        if f.pending_key.is_none() {
             // Detect duplicate keys.
-            if map_key_is_duplicate(&mut seen_key_hashes, &key_hash_state, &pairs, &key) {
+            if map_key_is_duplicate(
+                &mut f.seen_key_hashes,
+                &self.key_hash_state,
+                &f.pairs,
+                &term,
+            ) {
                 let (line, col) = match self.peek() {
                     Some(t) => (t.line, t.col),
                     None => (self.last_line(), self.last_col()),
@@ -976,7 +1120,7 @@ impl<'a> Parser<'a> {
                     line,
                     col,
                     kind: ParseErrorKind::BadMapKeyDuplicate {
-                        detail: format!("duplicate key {key:?}"),
+                        detail: format!("duplicate key {term:?}"),
                     },
                 });
             }
@@ -1017,42 +1161,42 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            let val = self.parse_term_expr()?;
-            pairs.push((key, val));
-
-            match self.peek() {
-                Some(t) if matches!(t.kind, TokenKind::Comma) => {
-                    self.advance();
-                }
-                Some(t) if matches!(t.kind, TokenKind::RBrace) => {
-                    self.advance();
-                    break;
-                }
-                Some(t) => {
-                    let (l, c) = (t.line, t.col);
-                    let found = format!("{:?}", t.kind);
-                    return Err(ParseError {
-                        line: l,
-                        col: c,
-                        kind: ParseErrorKind::UnexpectedToken {
-                            expected: "',' or '}'",
-                            found,
-                        },
-                    });
-                }
-                None => {
-                    return Err(ParseError {
-                        line: self.last_line(),
-                        col: self.last_col(),
-                        kind: ParseErrorKind::UnexpectedEndOfInput {
-                            expected: "',' or '}'",
-                        },
-                    });
-                }
-            }
+            f.pending_key = Some(term);
+            return Ok(FrameStep::Descend);
         }
 
-        Ok(Term::Map(pairs))
+        let key = f.pending_key.take().expect("pending_key checked above");
+        f.pairs.push((key, term));
+
+        match self.peek() {
+            Some(t) if matches!(t.kind, TokenKind::Comma) => {
+                self.advance();
+                Ok(FrameStep::Descend)
+            }
+            Some(t) if matches!(t.kind, TokenKind::RBrace) => {
+                self.advance();
+                Ok(FrameStep::Complete(Term::Map(std::mem::take(&mut f.pairs))))
+            }
+            Some(t) => {
+                let (l, c) = (t.line, t.col);
+                let found = format!("{:?}", t.kind);
+                Err(ParseError {
+                    line: l,
+                    col: c,
+                    kind: ParseErrorKind::UnexpectedToken {
+                        expected: "',' or '}'",
+                        found,
+                    },
+                })
+            }
+            None => Err(ParseError {
+                line: self.last_line(),
+                col: self.last_col(),
+                kind: ParseErrorKind::UnexpectedEndOfInput {
+                    expected: "',' or '}'",
+                },
+            }),
+        }
     }
 }
 

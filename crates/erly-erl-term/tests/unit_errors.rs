@@ -300,18 +300,14 @@ fn parse_terms_two_terms() {
 }
 
 #[test]
-fn term_nesting_at_limit_is_accepted() {
-    let depth = 128;
-    let source = format!("{}ok{}.", "{".repeat(depth), "}".repeat(depth));
-    parse_term(source.as_bytes()).expect("nesting at the cap is accepted");
-}
-
-#[test]
-fn term_nesting_beyond_limit_returns_typed_error() {
+fn deep_tuple_nesting_is_accepted() {
+    // The parser used to cap nesting at 128 levels. OTP's `erl_parse` is a
+    // yecc parser whose stack lives on the process heap and imposes no such
+    // limit, so the cap rejected input OTP accepts. See `deep_nesting.rs`
+    // for the far-past-the-old-cap regression tests.
     let depth = 129;
     let source = format!("{}ok{}.", "{".repeat(depth), "}".repeat(depth));
-    let error = parse_term(source.as_bytes()).expect_err("nesting beyond the cap is rejected");
-    assert_eq!(error.kind, ParseErrorKind::NestingTooDeep { limit: 128 });
+    parse_term(source.as_bytes()).expect("nesting past the old cap is accepted");
 }
 
 // ---------------------------------------------------------------------------
