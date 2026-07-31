@@ -62,9 +62,12 @@ pub enum GlobalHostError<E> {
     /// accepting a new registration (`global.erl:468-482`). The default
     /// `global_multi_name_action` is `error`, which causes registration to
     /// fail when the pid already owns a name. The `allow` escape hatch is
-    /// modelled via [`GlobalHost::with_substrate_allowing_multi_name`].
+    /// modelled via [`GlobalHost::with_substrate_allowing_multi_name`] and its
+    /// caller-supplied-identity counterpart
+    /// [`GlobalHost::with_pid_allowing_multi_name`].
     ///
     /// [`GlobalHost::with_substrate_allowing_multi_name`]: crate::GlobalHost::with_substrate_allowing_multi_name
+    /// [`GlobalHost::with_pid_allowing_multi_name`]: crate::GlobalHost::with_pid_allowing_multi_name
     ///
     /// Reference: `global.erl:468-482` (`check_dupname`).
     #[error("pid {pid:?} already registered under name {existing_name:?}")]
