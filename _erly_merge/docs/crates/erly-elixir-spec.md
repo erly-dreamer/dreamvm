@@ -108,7 +108,14 @@ pub enum ElixirSpecError {
 }
 ```
 
-`TermDescription` is `erly_etf::TermDescription` (`pub use`).
+`TermDescription` is `erly_etf::TermDescription` (`pub use`). The crate
+root likewise re-exports `erly_elixir_dbgi::ElixirDbgi` and
+`erly_spec::SpecDb` -- `parse`'s argument and result -- and
+`erly_erl_ast::ParseError`, the typed `#[source]` on `ParseFailed`.
+That last one is aliased to `ErlAstParseError`, following
+`erly-project-lock` and the release-artifact crates: a bare
+`ParseError` at this root would read as "the Elixir spec failed to
+parse", when what failed is the Erlang abstract format underneath it.
 
 ### Behavioural guarantees
 

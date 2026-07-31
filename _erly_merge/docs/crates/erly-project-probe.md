@@ -65,6 +65,10 @@ parsers are separate entry points so callers can run a wrapper
 end-to-end OR feed captured tool output into the parser without
 spawning a subprocess.
 
+The crate root re-exports `erly_project::Project`: `probe_deps` takes
+one, so a caller needs no direct `erly-project` dependency to build the
+argument.
+
 ### Input shape
 
 ```text

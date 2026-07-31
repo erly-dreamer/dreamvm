@@ -76,13 +76,6 @@ erly-cprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-cprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-cprof-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-dialect	erly_symbols::ModuleRef	todo:pre-dates-the-gate
-erly-elixir-dbgi	erly_etf::Term	todo:pre-dates-the-gate
-erly-elixir-dbgi	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-elixir-quoted	erly_source::ByteRange	todo:pre-dates-the-gate
-erly-elixir-spec	erly_elixir_dbgi::ElixirDbgi	todo:pre-dates-the-gate
-erly-elixir-spec	erly_erl_ast::ParseError	todo:pre-dates-the-gate
-erly-elixir-spec	erly_spec::SpecDb	todo:pre-dates-the-gate
 erly-epmd-blocking	erly_epmd::EpmdError	todo:pre-dates-the-gate
 erly-epmd-host-core	erly_epmd::NameLimitKind	todo:pre-dates-the-gate
 erly-epmd-host-core	erly_epmd::NodeType	todo:pre-dates-the-gate
@@ -120,7 +113,6 @@ erly-erldist-tls-tokio	erly_erldist::TrafficObserver	todo:pre-dates-the-gate
 erly-erldist-tls-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-erldist-tokio	erly_epmd_tokio::EpmdTokioError	todo:pre-dates-the-gate
 erly-erldist-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-exdoc	erly_source::ByteRange	todo:pre-dates-the-gate
 erly-file-host-blocking	erly_file_host_core::FileHost	nameable at the root already: the crate's `pub type FileHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-fprof	erly_trace_events::TraceError	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
@@ -213,5 +205,4 @@ erly-otp-harness	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-project-probe	erly_project::Project	todo:pre-dates-the-gate
 erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	nameable at the root already: the crate's `pub type SupervisorHostError` alias binds this type under that exact name, pinned to erly_node_tokio::NodeError, so a `pub use` of the generic form would collide with the alias rather than help anyone

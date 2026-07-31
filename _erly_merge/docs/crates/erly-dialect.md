@@ -85,7 +85,7 @@ do not need a separate dep to name the identity types they are formatting:
 
 ```text
 pub use erly_etf::Term;
-pub use erly_symbols::{Atom, FunctionRef, Mfa, NodeName, Pid, Port, Ref};
+pub use erly_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 ```
 
 These are additive conveniences; the canonical definitions remain in

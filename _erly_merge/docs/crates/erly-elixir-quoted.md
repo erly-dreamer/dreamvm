@@ -227,7 +227,9 @@ pub enum TopLevelForm {
 }
 ```
 
-`ByteRange` is `erly_source::ByteRange`.
+`ByteRange` is `erly_source::ByteRange`, re-exported at this crate's
+root (`pub use erly_source::ByteRange;`) so a caller reading a span
+needs no direct `erly-source` dependency to name it.
 
 ### Error type
 

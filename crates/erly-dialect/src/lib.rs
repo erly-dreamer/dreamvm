@@ -86,7 +86,7 @@ use std::fmt;
 use std::str::FromStr;
 
 pub use erly_etf::Term;
-pub use erly_symbols::{Atom, FunctionRef, Mfa, NodeName, Pid, Port, Ref};
+pub use erly_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 /// The target output language dialect for rendering BEAM identifiers.
 ///

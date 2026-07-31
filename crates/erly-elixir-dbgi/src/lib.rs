@@ -85,6 +85,12 @@ mod error;
 mod parse;
 mod types;
 
+// The term vocabulary this crate hands back: `ElixirDbgi::impls` and the
+// raw metadata fields carry `Term`s, and every function / behaviour name
+// is an `Atom`.
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+
 pub use error::{DbgiError, TermDescription};
 pub use parse::{parse_module, probe};
 pub use types::{

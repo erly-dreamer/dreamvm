@@ -233,6 +233,20 @@ pub enum DbgiError {
 `Utf8Error` source (resilience: never stringify a typed source
 at the format boundary).
 
+### Re-exports
+
+```text
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+```
+
+`ElixirDbgi::impls` and the sibling raw-metadata fields hand back
+`Term`s, and every function / behaviour name in the decoded metadata is
+an `Atom`. Both are nameable from this crate's root, alongside the
+`TermDescription` re-export already there, so a caller reading the
+decoded chunk needs no direct dependency on `erly-etf` or
+`erly-symbols`.
+
 ### Error handling
 
 Format-crate-tier resilience: malformed metadata surfaces typed

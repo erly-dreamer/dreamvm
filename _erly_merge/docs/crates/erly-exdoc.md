@@ -143,6 +143,11 @@ recognisable attribute calls were parsed and silently skips the
 malformed regions. Callers wanting parse-error diagnostics use
 `erly_source::parse(Language::Elixir, source).errors` directly.
 
+`DocAttribute::span` and the sibling span fields are
+`erly_source::ByteRange`s, re-exported at this crate's root
+(`pub use erly_source::ByteRange;`) so a caller reading a span needs no
+direct `erly-source` dependency to name it.
+
 No public error type at v0.1. If a `parse_bytes(&[u8])` entry point
 is added in a future release (to match the format-crate pattern), an
 `ExdocError::NotUtf8` variant would be added alongside it.

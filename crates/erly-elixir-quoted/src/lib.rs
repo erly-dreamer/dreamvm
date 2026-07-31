@@ -88,6 +88,11 @@
 mod scanner;
 mod types;
 
+// `FunctionDef::span` and the other span fields are `ByteRange`s into
+// the scanned source, so a caller reading a span needs to be able to
+// name the type without a direct `erly-source` dependency.
+pub use erly_source::ByteRange;
+
 pub use scanner::{extract, probe};
 pub use types::{
     AliasCall, ElixirSource, FunctionDef, FunctionKind, ImportCall, ModuleDef, ModuleName,

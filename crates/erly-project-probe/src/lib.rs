@@ -90,6 +90,10 @@ pub use types::{DepNode, DepTree, ResolvedDep, SourceTag, ToolKind, VersionSpec}
 // Public re-exports: error types.
 pub use error::{ParseError, ProbeError};
 
+// Public re-export: the project description `probe_deps` takes, so a
+// caller needs no direct `erly-project` dependency to build one.
+pub use erly_project::Project;
+
 // Public re-exports: subprocess wrappers.
 pub use gleam::{gleam_deps_list, gleam_deps_tree};
 pub use mix::mix_deps_tree;

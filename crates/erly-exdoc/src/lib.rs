@@ -85,5 +85,10 @@
 mod scanner;
 mod types;
 
+// `DocAttribute::span` and the sibling span fields are `ByteRange`s into
+// the scanned source, so a caller reading a span needs to be able to
+// name the type without a direct `erly-source` dependency.
+pub use erly_source::ByteRange;
+
 pub use scanner::{extract_docs, probe};
 pub use types::{AttributeBody, AttributeName, DocAttribute, DocAttributes};

@@ -87,3 +87,15 @@ pub use error::ElixirSpecError;
 // Re-export so callers do not need a separate erly-etf import for the
 // diagnostic type that appears in ElixirSpecError::UnexpectedShape.
 pub use erly_etf::TermDescription;
+
+// `parse` takes an `ElixirDbgi` and hands back a `SpecDb`, and
+// `ElixirSpecError::ParseFailed` sources the abstract-format parser's
+// error. All three are things this crate hands a caller.
+//
+// `ParseError` is aliased to the format it belongs to, following
+// `erly-project-lock` and the release-artifact crates: a bare
+// `ParseError` at this root would read as "the Elixir spec failed to
+// parse", when what failed is the Erlang abstract format underneath it.
+pub use erly_elixir_dbgi::ElixirDbgi;
+pub use erly_erl_ast::ParseError as ErlAstParseError;
+pub use erly_spec::SpecDb;
