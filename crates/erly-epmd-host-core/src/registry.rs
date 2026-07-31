@@ -195,16 +195,10 @@ impl<C: CreationClock> Registry<C> {
     /// Returns the names that were dropped (typically zero or one; a
     /// well-behaved node registers a single name per connection).
     pub fn drop_connection(&mut self, conn: ConnId) -> Vec<String> {
-        let dropped: Vec<String> = self
-            .nodes
-            .iter()
-            .filter(|(_, rec)| rec.conn == conn)
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in &dropped {
-            self.nodes.remove(name);
-        }
-        dropped
+        self.nodes
+            .extract_if(|_, rec| rec.conn == conn)
+            .map(|(name, _)| name)
+            .collect()
     }
 }
 
