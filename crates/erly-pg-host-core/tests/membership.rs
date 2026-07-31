@@ -109,7 +109,7 @@ fn which_groups_lists_non_empty_groups() {
     pg.join(&mut sub, group("beta"), p2).expect("join ok");
 
     let mut groups = pg.which_groups();
-    groups.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    groups.sort_by(erly_etf::compare_terms);
     assert_eq!(groups.len(), 2);
     assert!(groups.contains(&group("alpha")));
     assert!(groups.contains(&group("beta")));

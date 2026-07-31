@@ -190,7 +190,7 @@ fn monitor_scope_returns_current_local_snapshot() {
     let (_ref, mut snapshot) = pg
         .monitor_scope(&mut sub, subscriber)
         .expect("monitor scope");
-    snapshot.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+    snapshot.sort_by(|a, b| erly_etf::compare_terms(&a.0, &b.0));
     assert_eq!(
         snapshot,
         vec![(group("alpha"), vec![p1]), (group("beta"), vec![p2])]
