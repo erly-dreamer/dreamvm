@@ -1,8 +1,11 @@
 //! Error paths and the hand-written serde adaptors.
 
 use erly_gleam_cache::bigint::{BigInt, Sign};
+use erly_gleam_cache::bits::MSB0_ORDER;
 use erly_gleam_cache::version::{Identifier, Version};
-use erly_gleam_cache::{GleamCacheError, MAX_CACHE_BYTES, parse, probe};
+use erly_gleam_cache::{
+    BitIdx, BitSeq, BitSeqError, GleamCacheError, MAX_CACHE_BYTES, parse, probe,
+};
 
 mod common;
 
@@ -64,6 +67,27 @@ fn an_absurd_length_prefix_does_not_allocate() {
     // the limit has been dropped from `decode_config`.
     let mut bytes = (1u64 << 60).to_le_bytes().to_vec();
     bytes.extend_from_slice(b"short");
+    assert!(matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })));
+}
+
+/// The sibling of the test above, on the other allocation path. `String`
+/// fields reach `bincode`'s own `Vec::<u8>::decode`, which claims the length
+/// against the configured byte budget; a `BTreeMap` or a `Vec<T>` for `T`
+/// other than `u8` goes through the serde bridge's `deserialize_map` /
+/// `deserialize_seq`, which never claim, and is bounded instead by `serde`'s
+/// cautious pre-allocation. Both have to end in an error rather than an
+/// allocator abort, so both are pinned.
+#[test]
+fn an_absurd_map_length_does_not_allocate() {
+    // The first three fields of a module interface, then the `types` map's
+    // length claiming 2^60 entries. `TypeConstructor` is far larger than one
+    // byte, so an unbounded `Vec::with_capacity` here would ask for exabytes.
+    let mut bytes = 1u64.to_le_bytes().to_vec();
+    bytes.push(b'm');
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // Origin::Src
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.push(b'p');
+    bytes.extend_from_slice(&(1u64 << 60).to_le_bytes());
     assert!(matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })));
 }
 
@@ -252,6 +276,139 @@ fn version_rejects_malformed_strings() {
             "{case} should not have parsed"
         );
     }
+}
+
+/// Everything hexpm's own parser refuses. Accepting any of these would give
+/// erly a `Version` that renders into a string the Gleam compiler cannot read
+/// back, and `1.0.0-01` would additionally round-trip as `1.0.0-1`.
+#[test]
+fn version_rejects_what_hexpm_rejects() {
+    for case in [
+        // Leading zeros: hexpm's lexer splits these out as a `LeadingZero`
+        // token, which only build metadata accepts.
+        "01.0.0",
+        "1.02.0",
+        "1.0.03",
+        "1.0.0-01",
+        "1.0.0-alpha.007",
+        // Build metadata is alphanumerics and dots only; a hyphen or a
+        // second `+` is an `UnexpectedToken` in `plus_build_metadata`.
+        "1.0.0+has-hyphen",
+        "1.0.0+one+two",
+        // Pre-release identifiers are `[0-9A-Za-z-]`.
+        "1.0.0-under_score",
+        "1.0.0-a.b.",
+    ] {
+        assert!(
+            Version::parse(case).is_err(),
+            "{case} should not have parsed"
+        );
+    }
+
+    // The neighbours that must keep parsing.
+    for case in ["0.0.0", "1.0.0-0", "1.0.0-0a", "1.0.0-a-b", "1.0.0+0.1"] {
+        let parsed = Version::parse(case).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(parsed.to_string(), case, "{case} did not render back");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bits: the invariants `bitvec`'s own decoder enforces
+// ---------------------------------------------------------------------------
+
+/// `bitvec`'s `BitIdx` deserialiser rejects a width that is not the register's
+/// bit count and an index at or past it. A derived mirror would accept both
+/// and hand back a value no `BitVec` can represent.
+#[test]
+fn bit_idx_rejects_what_bitvec_rejects() {
+    assert!(matches!(
+        BitIdx::new(16, 0),
+        Err(BitSeqError::WrongWidth { width: 16 })
+    ));
+    assert!(matches!(
+        BitIdx::new(8, 8),
+        Err(BitSeqError::IndexOutOfRange { index: 8, width: 8 })
+    ));
+    let idx = BitIdx::new(8, 7).expect("index 7 fits a u8 store");
+    assert_eq!(idx.width(), 8);
+    assert_eq!(idx.index(), 7);
+}
+
+/// `bitvec`'s `BitSeq` deserialiser rejects an `order` string that is not its
+/// own `type_name`, and rejects live bits that run past the backing store.
+#[test]
+fn bit_seq_rejects_what_bitvec_rejects() {
+    let head = BitIdx::new(8, 3).expect("index 3 fits a u8 store");
+
+    match BitSeq::new("bitvec::order::Lsb0".to_string(), head, 1, vec![0]) {
+        Err(BitSeqError::UnknownOrder { order }) => assert_eq!(order, "bitvec::order::Lsb0"),
+        other => panic!("expected UnknownOrder, got {other:?}"),
+    }
+
+    // Three head bits plus fourteen live bits need seventeen, and two bytes
+    // hold sixteen.
+    match BitSeq::new(MSB0_ORDER.to_string(), head, 14, vec![0, 0]) {
+        Err(BitSeqError::TooLong {
+            index,
+            bits,
+            capacity,
+        }) => {
+            assert_eq!((index, bits, capacity), (3, 14, 16));
+        }
+        other => panic!("expected TooLong, got {other:?}"),
+    }
+
+    // A `bits` value that would overflow the addition rather than merely
+    // exceed the store.
+    assert!(matches!(
+        BitSeq::new(MSB0_ORDER.to_string(), head, u64::MAX, vec![0, 0]),
+        Err(BitSeqError::TooLong { .. })
+    ));
+
+    let seq = BitSeq::new(MSB0_ORDER.to_string(), head, 13, vec![0x1F, 0xFF])
+        .expect("3 + 13 bits fill two bytes exactly");
+    assert_eq!(seq.order(), MSB0_ORDER);
+    assert_eq!(seq.head(), head);
+    assert_eq!(seq.bits(), 13);
+    assert_eq!(seq.data(), &[0x1F, 0xFF]);
+}
+
+/// The validation has to hold on the decode path too, not only in the
+/// constructor: that is the format boundary.
+#[test]
+fn a_malformed_bit_seq_fails_to_decode() {
+    let config = bincode::config::legacy();
+
+    let good = BitSeq::new(
+        MSB0_ORDER.to_string(),
+        BitIdx::new(8, 0).expect("index 0 fits a u8 store"),
+        8,
+        vec![0xFF],
+    )
+    .expect("8 bits fill one byte");
+    let bytes = bincode::serde::encode_to_vec(&good, config).expect("encode");
+    let (decoded, _): (BitSeq, usize) =
+        bincode::serde::decode_from_slice(&bytes, config).expect("decode");
+    assert_eq!(decoded, good);
+
+    // The same bytes with the `bits` field raised past the backing store.
+    // The four fields are: order (8-byte length + 19 bytes), head (two
+    // bytes), bits (8 bytes), data (8-byte length + 1 byte).
+    let bits_offset = 8 + MSB0_ORDER.len() + 2;
+    let mut corrupt = bytes.clone();
+    corrupt[bits_offset..bits_offset + 8].copy_from_slice(&64u64.to_le_bytes());
+    assert!(
+        bincode::serde::decode_from_slice::<BitSeq, _>(&corrupt, config).is_err(),
+        "a BitSeq claiming 64 live bits over one byte of storage must not decode"
+    );
+
+    // And with the head width changed from 8 to 16.
+    let mut corrupt = bytes.clone();
+    corrupt[8 + MSB0_ORDER.len()] = 16;
+    assert!(
+        bincode::serde::decode_from_slice::<BitSeq, _>(&corrupt, config).is_err(),
+        "a BitSeq whose head claims a 16-bit register must not decode"
+    );
 }
 
 #[test]

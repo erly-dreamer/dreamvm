@@ -34,13 +34,24 @@ const fn encode_config() -> Configuration<LittleEndian, Fixint> {
 
 /// The decode configuration: [`encode_config`] plus a byte budget.
 ///
-/// `legacy()` alone is `NoLimit`, and `bincode`'s
-/// `claim_container_read` is a no-op when no limit is configured -- so a
-/// twenty-byte file whose first length prefix claims 2^60 elements makes
-/// `bincode` call `Vec::with_capacity(2^60)` and abort the process.
-/// `with_limit` makes the same claim checked. It affects only the
-/// decoder's accounting, never the bytes, so decoding and encoding stay on
-/// the same format.
+/// `legacy()` alone is `NoLimit`, and `bincode`'s `claim_container_read` is a
+/// no-op when no limit is configured -- so a twenty-byte file whose first
+/// string length prefix claims 2^60 bytes makes `bincode` reach
+/// `alloc::vec![0u8; 2^60]` and abort the process. `with_limit` makes the
+/// same claim checked. It affects only the decoder's accounting, never the
+/// bytes, so decoding and encoding stay on the same format.
+///
+/// The budget covers what `bincode`'s own `Decode` impls allocate, which
+/// through the serde bridge means every `String` field: `deserialize_string`
+/// calls `String::decode`, which is `Vec::<u8>::decode`, which claims the
+/// length before allocating. It does *not* cover `Vec<T>` for `T` other than
+/// `u8`, or `BTreeMap` -- the serde bridge's `deserialize_seq` and
+/// `deserialize_map` read the length and hand it to the visitor as a size
+/// hint without claiming it. Those are bounded instead by `serde`'s own
+/// cautious pre-allocation, which caps a size hint at one mebibyte's worth of
+/// elements, after which the decode runs out of input and fails. Both paths
+/// end in an error rather than an allocator abort, which is the property that
+/// matters; they get there by different routes.
 const fn decode_config() -> Configuration<LittleEndian, Fixint, Limit<MAX_CACHE_BYTES>> {
     encode_config().with_limit::<MAX_CACHE_BYTES>()
 }

@@ -110,6 +110,7 @@ pub(crate) mod parse;
 pub(crate) mod probe;
 
 pub use bigint::{BigInt, Sign};
+pub use bits::{BitIdx, BitSeq, BitSeqError};
 pub use error::GleamCacheError;
 pub use parse::{MAX_CACHE_BYTES, encode, parse};
 pub use probe::{MAX_PROBE_NAME_LEN, probe};

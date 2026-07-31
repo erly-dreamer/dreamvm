@@ -73,7 +73,10 @@ proptest! {
         patch in any::<u32>(),
         numeric in any::<u32>(),
         alpha in "[a-zA-Z][a-zA-Z0-9-]{0,8}",
-        build in proptest::option::of("[a-zA-Z0-9][a-zA-Z0-9.-]{0,8}"),
+        // Build metadata is alphanumerics and dots. hexpm's parser errors on
+        // a hyphen there, so a `Version` carrying one would render into a
+        // string the compiler could not read back.
+        build in proptest::option::of("[a-zA-Z0-9][a-zA-Z0-9.]{0,8}"),
     ) {
         let version = Version {
             major,

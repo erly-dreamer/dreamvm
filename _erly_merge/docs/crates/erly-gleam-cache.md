@@ -229,11 +229,51 @@ Modules:
   `hexpm`'s. Note that `hexpm::Version` serialises as a *string*,
   not a struct of integers, so `minimum_required_version` is a
   length-prefixed `"1.1.0"` on the wire.
-- `bits` -- `BitSeq` and `BitIdx`, wire-compatible with
-  `bitvec`'s `BitVec<u8, Msb0>`. This is the one corner of the
-  format whose bytes depend on a Rust type path: `bitvec`
-  serialises `core::any::type_name::<O>()` as its first field, so
-  the string `"bitvec::order::Msb0"` is literally in the cache.
+- `bits` -- `BitSeq`, `BitIdx`, and `BitSeqError`,
+  wire-compatible with `bitvec`'s `BitVec<u8, Msb0>`. This is the
+  one corner of the format whose bytes depend on a Rust type path:
+  `bitvec` serialises `core::any::type_name::<O>()` as its first
+  field, so the string `"bitvec::order::Msb0"` is literally in the
+  cache.
+
+  These two are the only mirrored types with private fields and
+  checked constructors, because `bitvec`'s decoder is not a plain
+  derive -- it rejects an `order` string that is not its own
+  `type_name`, a `width` that is not the register's bit count, an
+  `index` at or past that width, and a `head + bits` running past
+  the backing store. A derived mirror would accept all four, which
+  is both a decoder fabricating a value from bytes the format
+  refuses (`resilience.md`) and an encoder able to write a cache
+  the compiler cannot read.
+
+  ```text
+  impl BitIdx {
+      pub fn new(width: u8, index: u8) -> Result<Self, BitSeqError>;
+      pub fn width(self) -> u8;
+      pub fn index(self) -> u8;
+  }
+
+  impl BitSeq {
+      pub fn new(
+          order: String,
+          head: BitIdx,
+          bits: u64,
+          data: Vec<u8>,
+      ) -> Result<Self, BitSeqError>;
+      pub fn order(&self) -> &str;
+      pub fn head(&self) -> BitIdx;
+      pub fn bits(&self) -> u64;
+      pub fn data(&self) -> &[u8];
+  }
+  ```
+
+  One `bitvec` behaviour is deliberately not mirrored: `bitvec`
+  masks the dead bits of a partial edge element to zero when it
+  writes, but does not require them to be zero when it reads.
+  `BitSeq` surfaces `data` verbatim, so erly re-encodes a cache
+  byte-for-byte where `bitvec` would normalise it. Rejecting
+  nonzero dead bits would be narrower than the format; clearing
+  them would be a decoder rewriting its input.
 
 ### Error type
 
@@ -265,24 +305,70 @@ pub enum GleamCacheError {
 `version::VersionParseError` is a separate typed error for the
 standalone `Version::parse` entry point; inside `parse` it arrives
 wrapped in `Decode`, because that is where serde puts a custom
-deserialiser's error.
+deserialiser's error. `bits::BitSeqError` is the same arrangement
+for `BitSeq::new` and `BitIdx::new`:
+
+```text
+pub enum BitSeqError {
+    /// The `order` field is not `bitvec`'s `type_name` for `Msb0`.
+    UnknownOrder { order: String },
+
+    /// The `width` field is not the storage element's bit count.
+    WrongWidth { width: u8 },
+
+    /// The head index is at or past the storage element's width.
+    IndexOutOfRange { index: u8, width: u8 },
+
+    /// The live bits run past the end of the backing store.
+    TooLong { index: u8, bits: u64, capacity: u64 },
+}
+```
+
+`Version::parse` accepts hexpm's grammar and no more: no leading
+zeros in `major`, `minor`, `patch`, or a numeric pre-release
+identifier; pre-release identifiers over `[0-9A-Za-z-]`; build
+metadata over `[0-9A-Za-z.]`, non-empty, appearing once. Accepting
+anything wider would give erly a `Version` that renders into a
+string the Gleam compiler refuses to read back, and a leading-zero
+numeric identifier would additionally round-trip as a different
+string. erly is deliberately stricter than hexpm in two places,
+both documented in `src/version.rs`: it does not skip surrounding
+whitespace, and it does not reproduce hexpm's lexer treating `or`
+and `and` as keywords wherever they appear.
 
 ### Resource bounds
 
 `bincode::config::legacy()` alone is `NoLimit`, and `bincode`'s
 `claim_container_read` is a **no-op when no limit is configured**.
-A twenty-byte file whose first length prefix claims 2^60 elements
-therefore reaches `Vec::with_capacity(2^60)` and aborts the
+A twenty-byte file whose first string length prefix claims 2^60
+bytes therefore reaches `alloc::vec![0u8; 2^60]` and aborts the
 process. Two bounds close that:
 
 - `parse` rejects input over `MAX_CACHE_BYTES` (64 MiB) before
-  `bincode` sees anything.
+  `bincode` sees anything. This is a cheap up-front check on the
+  length of the *input*; on its own it does nothing about an
+  invented length prefix, since the twenty-byte file above passes
+  it.
 - The decode configuration is `legacy().with_limit::<MAX_CACHE_BYTES>()`,
   which makes the container claims checked. `with_limit` touches
   only the decoder's accounting, never the bytes, so decode and
   encode stay on one format.
 
-Both are correctness bounds in the sense of
+The second bound covers what `bincode`'s own `Decode` impls
+allocate, which through the serde bridge means every `String`
+field: `deserialize_string` calls `String::decode`, which is
+`Vec::<u8>::decode`, which claims the length before allocating.
+It does **not** cover `Vec<T>` for `T` other than `u8`, or
+`BTreeMap` -- the serde bridge's `deserialize_seq` and
+`deserialize_map` read the length and pass it to the visitor as a
+size hint without claiming it. Those are bounded instead by
+`serde`'s own cautious pre-allocation, which caps a size hint at
+one mebibyte's worth of elements, after which the decode runs out
+of input and fails. Both paths end in an error rather than an
+allocator abort, which is the property that matters; they get
+there by different routes, and a test pins each.
+
+Both bounds are correctness bounds in the sense of
 `docs/stewardship/resilience.md`, not security limits: real caches
 are single-digit kilobytes. Nesting depth is deliberately **not**
 bounded, per the same doc.
@@ -441,9 +527,13 @@ malformed framing, oversized input, and unmodelled fields. See
   round trip and a re-encoded-length check.
 
 - **Unit tests** (`tests/unit.rs`). Error paths, probe positives
-  and negatives, and the two hand-written serde adaptors
-  (`BigInt` decimal rendering and `i64` narrowing, `Version`
-  parsing, rendering, and ordering). Also the version boundary:
+  and negatives, the two allocation bounds (one test per path --
+  the claimed-length path and the size-hint path), and the three
+  hand-written serde adaptors: `BigInt` decimal rendering and `i64`
+  narrowing; `Version` parsing, rendering, and ordering, including
+  every string hexpm's own parser rejects; and `BitSeq` / `BitIdx`
+  validation, both through the constructors and through a decode of
+  deliberately corrupted bytes. Also the version boundary:
   `gleam_1_15_capnp.cache.legacy` is a real Cap'n Proto cache from
   Gleam 1.15.0, kept out of the corpus by its suffix, asserted to
   fail both `probe` and `parse`. It cannot be regenerated once 1.15

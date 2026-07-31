@@ -6,9 +6,12 @@
 pub enum GleamCacheError {
     /// The input is larger than [`crate::MAX_CACHE_BYTES`].
     ///
-    /// Checked before any allocation, so a corrupt or hostile file cannot
-    /// make the decoder reserve memory proportional to a length prefix it
-    /// invented.
+    /// A cheap up-front rejection on the length of the *input*, checked
+    /// before `bincode` sees anything. It is not what stops a corrupt file
+    /// from making the decoder reserve memory proportional to a length prefix
+    /// it invented -- a twenty-byte file claiming 2^60 elements passes this
+    /// check. That is the decode configuration's byte budget; see
+    /// [`crate::parse`].
     #[error("cache is {len} bytes, over the {limit} byte limit")]
     TooLarge {
         /// Length of the rejected input.

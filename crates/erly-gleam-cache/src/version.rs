@@ -7,6 +7,37 @@
 //! impl parses that string back (`hexpm/src/version.rs`). So on the wire the
 //! field is a plain length-prefixed string such as `"1.1.0"` or
 //! `"1.2.0-rc1+build"`, not a struct of three integers.
+//!
+//! ## The grammar [`Version::parse`] accepts
+//!
+//! `major.minor.patch` with optional `-pre` and `+build` tails, where:
+//!
+//! - each of `major`, `minor`, and `patch` is ASCII digits with no leading
+//!   zero (`01.0.0` is rejected),
+//! - each dot-separated pre-release identifier is `[0-9A-Za-z-]`, non-empty,
+//!   and numeric only when it has no leading zero -- `1.0.0-01` is rejected
+//!   rather than read as `1.0.0-1`,
+//! - build metadata is `[0-9A-Za-z.]`, non-empty, and appears at most once.
+//!
+//! Those are hexpm's rules, from `hexpm/src/version/lexer.rs` (`component`
+//! splits a leading-zero run out as its own token, which only build metadata
+//! accepts) and `parser.rs` (`plus_build_metadata` accumulates alphanumerics
+//! and dots and errors on anything else, including a hyphen or a second `+`).
+//! Matching them matters in both directions: a string erly accepts but hexpm
+//! does not is a [`Version`] that serialises into a cache the Gleam compiler
+//! then refuses to read, and a numeric identifier with a leading zero would
+//! additionally round-trip to a *different* string.
+//!
+//! Two deliberate divergences, both erly being stricter:
+//!
+//! - hexpm skips leading and trailing whitespace. erly does not; Gleam writes
+//!   `Version::to_string()` output, which never has any, and accepting padding
+//!   at a format boundary is coercion.
+//! - hexpm's lexer tokenises `or` and `and` wherever they appear, so it
+//!   rejects an otherwise-valid pre-release identifier that starts with either
+//!   (`1.0.0-orange`). That is an upstream defect, not a rule of the format,
+//!   and replicating it would reject strings semver and Hex's own
+//!   documentation allow. erly accepts them.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -58,19 +89,35 @@ impl Version {
 
     /// Parse a version string.
     ///
+    /// The accepted grammar is hexpm's; see the module docs for the exact
+    /// rules and the two places erly is deliberately stricter.
+    ///
     /// # Errors
     ///
     /// Returns the offending input when the string is not `major.minor.patch`
-    /// optionally followed by `-pre` and/or `+build`.
+    /// optionally followed by `-pre` and/or `+build`, when any of the three
+    /// numbers carries a leading zero, when a pre-release identifier is empty,
+    /// carries a leading zero on an otherwise-numeric identifier, or uses a
+    /// character outside `[0-9A-Za-z-]`, or when build metadata is empty or
+    /// uses a character outside `[0-9A-Za-z.]`.
     pub fn parse(input: &str) -> Result<Self, VersionParseError> {
         let malformed = || VersionParseError {
             input: input.to_string(),
         };
 
         // Split off build metadata first: `+` may appear only once and
-        // everything after it is opaque.
+        // everything after it is a run of alphanumerics and dots
+        // (`plus_build_metadata` in hexpm's parser accepts exactly those and
+        // errors on any other token, a second `+` and a hyphen included).
         let (rest, build) = match input.split_once('+') {
-            Some((rest, build)) if !build.is_empty() => (rest, Some(build.to_string())),
+            Some((rest, build))
+                if !build.is_empty()
+                    && build
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.') =>
+            {
+                (rest, Some(build.to_string()))
+            }
             Some(_) => return Err(malformed()),
             None => (input, None),
         };
@@ -87,7 +134,7 @@ impl Version {
         let mut parts = core.split('.');
         let mut number = || -> Result<u32, VersionParseError> {
             let part = parts.next().ok_or_else(malformed)?;
-            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            if !is_canonical_number(part) {
                 return Err(malformed());
             }
             part.parse::<u32>().map_err(|_| malformed())
@@ -104,10 +151,18 @@ impl Version {
             Some(pre) => {
                 let mut identifiers = Vec::new();
                 for part in pre.split('.') {
-                    if part.is_empty() {
+                    if part.is_empty()
+                        || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
                         return Err(malformed());
                     }
                     if part.bytes().all(|b| b.is_ascii_digit()) {
+                        // A numeric identifier with a leading zero is not
+                        // numeric to hexpm, and reading it as one here would
+                        // round-trip `-01` back out as `-1`.
+                        if !is_canonical_number(part) {
+                            return Err(malformed());
+                        }
                         identifiers
                             .push(Identifier::Numeric(part.parse().map_err(|_| malformed())?));
                     } else {
@@ -126,6 +181,16 @@ impl Version {
             build,
         })
     }
+}
+
+/// ASCII digits with no leading zero, which is hexpm's `Numeric` token.
+///
+/// A bare `0` is numeric; `01` is not (hexpm's lexer splits it out as a
+/// `LeadingZero` token, which only build metadata accepts).
+fn is_canonical_number(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && (part.len() == 1 || !part.starts_with('0'))
 }
 
 impl std::fmt::Display for Version {
