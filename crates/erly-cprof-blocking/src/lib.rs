@@ -128,6 +128,14 @@ pub use erly_etf::{DecodeError, Term};
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Mfa};
 
+// The connection machinery a caller composes with: `DistConnection` is
+// `CprofClient`'s default adapter, `with_adapter` takes an `Rpc`,
+// `connect` a `NodeName`, and `CprofClientError::Connect` carries the
+// dist error.
+pub use erly_erldist_blocking::{DistBlockingError, DistConnection};
+pub use erly_rpc::Rpc;
+pub use erly_symbols::NodeName;
+
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
 /// Production callers should not depend on this module: shape and

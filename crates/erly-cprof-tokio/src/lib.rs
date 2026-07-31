@@ -125,3 +125,10 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use erly_etf::{DecodeError, Term};
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Mfa};
+
+// The connection machinery a caller composes with: `with_adapter` takes
+// an `Rpc`, `connect` a `NodeName`, and
+// `CprofTokioClientError::Connect` carries the dist error.
+pub use erly_erldist_tokio::DistTokioError;
+pub use erly_rpc::Rpc;
+pub use erly_symbols::NodeName;

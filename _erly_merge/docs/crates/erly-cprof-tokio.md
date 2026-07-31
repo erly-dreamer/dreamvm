@@ -256,6 +256,11 @@ itself exits unexpectedly mid-call.
 
 ## Definition of done for v0.1
 
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`);
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`); `Atom`, `Mfa`
+  (from `erly-symbols`).
+  `Rpc` (from `erly-rpc`); `NodeName` (from `erly-symbols`);
+  `DistTokioError` (from `erly-erldist-tokio`, carried by `Connect`).
 - `CprofTokioClient::connect`, `with_adapter`, `start`, `pause`,
   `analyse`, `analyse_limit`, `analyse_module`, `stop`, `stop_scoped`,
   `restart`, `restart_scoped`, `sample`, `rpc_timeout`,

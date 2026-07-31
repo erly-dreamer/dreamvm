@@ -356,6 +356,10 @@ pub enum MsaccClientError {
 
 - Re-exports: `DecodeError`, `Term` (from `erly-etf`);
   `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`).
+  `Rpc` (from `erly-rpc`); `NodeName` (from `erly-symbols`);
+  `DistBlockingError`, `DistConnection` (from `erly-erldist-blocking`,
+  the default adapter and the error `Connect` carries).
+  `MsaccError` (from `erly-msacc`, sourced by `Decode`).
 - `MsaccClient::connect`, `MsaccClient::available`,
   `MsaccClient::sample`, `MsaccClient::stats`, `MsaccClient::peer`,
   `MsaccClient::close` implemented as documented.

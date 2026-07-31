@@ -128,6 +128,15 @@ pub use erly_etf::{DecodeError, Term};
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Pid, Port};
 
+// The connection machinery a caller composes with, plus the codec error
+// `InstrumentClientError::Decode` sources: `DistConnection` is
+// `InstrumentClient`'s default adapter, `with_adapter` takes an `Rpc`,
+// and `connect` a `NodeName`.
+pub use erly_erldist_blocking::{DistBlockingError, DistConnection};
+pub use erly_instrument::InstrumentError;
+pub use erly_rpc::Rpc;
+pub use erly_symbols::NodeName;
+
 /// Internal option-encoding helpers, exposed for tests only.
 ///
 /// Production callers should not depend on this module: shape and

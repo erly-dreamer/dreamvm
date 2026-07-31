@@ -330,6 +330,9 @@ completeness asymmetry with the `erly-eprof-blocking` sibling's
 
 - Re-exports: `DecodeError`, `Term` (from `erly-etf`);
   `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`).
+  `Rpc` (from `erly-rpc`); `NodeName` (from `erly-symbols`);
+  `DistBlockingError`, `DistConnection` (from `erly-erldist-blocking`,
+  the default adapter and the error `Connect` carries).
 - `FprofClient`, `FprofClientError`, `FprofProcs`, `FprofStartOutcome`
   implemented as documented.
 - Server lifecycle: `start` (typed `FprofStartOutcome`), `stop`.

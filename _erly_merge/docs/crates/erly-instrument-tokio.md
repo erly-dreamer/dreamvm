@@ -295,6 +295,9 @@ oracle file at this tier.
   `Pid`, `Port` (from `erly-symbols`), so callers pattern-matching
   the error variants and origin shapes need no direct dependency on
   those crates.
+  `Rpc` (from `erly-rpc`); `NodeName` (from `erly-symbols`);
+  `DistTokioError` (from `erly-erldist-tokio`, carried by `Connect`).
+  `InstrumentError` (from `erly-instrument`, sourced by `Decode`).
 - Layer 5 entry confirmed in `crates/xtask/src/main.rs::layer_map`
   with same-layer DAG edge to `erly-erldist-tokio` (ADR 0009).
 - 13 unit tests in `src/error.rs` covering per-variant

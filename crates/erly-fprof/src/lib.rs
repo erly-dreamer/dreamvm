@@ -115,6 +115,9 @@ pub use erly_symbols::{Atom, Mfa, Pid};
 // `FprofError::Etf`) so callers need no direct `erly-etf` dependency.
 pub use erly_etf::{DecodeError, Term};
 
+// `FprofError::Framing` sources the trace-file framing error.
+pub use erly_trace_events::TraceError;
+
 /// Test whether `bytes` look like an OTP fprof binary trace file.
 ///
 /// Returns `true` when the bytes are structurally consistent with a trace

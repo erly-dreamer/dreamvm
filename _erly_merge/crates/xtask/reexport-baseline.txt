@@ -48,58 +48,17 @@
 
 erly-code-host-blocking	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
 erly-code-host-tokio	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
-erly-cprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-cprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-cprof-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-cprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
-erly-cprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-cprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-cprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-cprof-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-eprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-eprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-eprof-blocking	erly_file::FileError	todo:pre-dates-the-gate
-erly-eprof-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-eprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
-erly-eprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-eprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-eprof-tokio	erly_file::FileError	todo:pre-dates-the-gate
-erly-eprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-eprof-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-file-host-blocking	erly_file_host_core::FileHost	nameable at the root already: the crate's `pub type FileHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-fprof	erly_trace_events::TraceError	todo:pre-dates-the-gate
-erly-fprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-fprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-fprof-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
 erly-fprof-blocking	erly_rpc_blocking::BlockingClient	todo:pre-dates-the-gate
-erly-fprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-fprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-fprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-fprof-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-global-host-blocking	erly_global_host_core::GlobalHost	nameable at the root already: the crate's `pub type GlobalHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-instrument-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-instrument-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-instrument-blocking	erly_instrument::InstrumentError	todo:pre-dates-the-gate
-erly-instrument-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
-erly-instrument-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-instrument-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-instrument-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-instrument-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-io-host-blocking	erly_io_host_core::IoHost	nameable at the root already: the crate's `pub type IoHost<S>` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-io-host-tokio	erly_io_host_core::IoHost	nameable at the root already: the crate's `pub type IoHost<S>` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-msacc-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-msacc-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-msacc-blocking	erly_msacc::MsaccError	todo:pre-dates-the-gate
-erly-msacc-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-msacc-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
-erly-msacc-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-msacc-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-msacc-tokio	erly_msacc::MsaccError	todo:pre-dates-the-gate
-erly-msacc-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-msacc-tokio	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
-erly-msacc-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	nameable at the root already: the crate's `pub type SupervisorHostError` alias binds this type under that exact name, pinned to erly_node_tokio::NodeError, so a `pub use` of the generic form would collide with the alias rather than help anyone

@@ -247,6 +247,9 @@ over unchanged:
 
 - Re-exports: `DecodeError`, `Term` (from `erly-etf`);
   `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`).
+  `Rpc` (from `erly-rpc`); `NodeName` (from `erly-symbols`);
+  `DistTokioError` (from `erly-erldist-tokio`, carried by `Connect`).
+  `MsaccError` (from `erly-msacc`, sourced by `Decode`).
 - `MsaccTokioClient::connect`, `available`, `sample`, `stats`,
   `rpc_timeout`, `set_rpc_timeout`, `peer`, `close` implemented
   as documented.

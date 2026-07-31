@@ -129,3 +129,8 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use erly_etf::{DecodeError, Term};
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Pid, Port};
+
+// The connection machinery a caller composes with.
+pub use erly_erldist_tokio::DistTokioError;
+pub use erly_rpc::Rpc;
+pub use erly_symbols::NodeName;

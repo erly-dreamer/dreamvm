@@ -340,6 +340,9 @@ pub enum CprofClientError {
 - Re-exports: `DecodeError`, `Term` (from `erly-etf`);
   `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`); `Atom`, `Mfa`
   (from `erly-symbols`).
+  `Rpc` (from `erly-rpc`); `NodeName` (from `erly-symbols`);
+  `DistBlockingError`, `DistConnection` (from `erly-erldist-blocking`,
+  the default adapter and the error `Connect` carries).
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:

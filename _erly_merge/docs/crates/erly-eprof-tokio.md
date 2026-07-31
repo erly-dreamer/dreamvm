@@ -271,6 +271,9 @@ async-specific notes:
 - Re-exports: `Term` (from `erly-etf`); `SpawnNotNegotiated`,
   `ZeroCreation` (from `erly-rpc`); `Atom`, `Mfa`, `Pid` (from
   `erly-symbols`).
+  `Rpc` (from `erly-rpc`); `NodeName` (from `erly-symbols`);
+  `DistTokioError` (from `erly-erldist-tokio`, carried by `Connect`).
+  `FileError` (from `erly-file`, carried by `FileRead`).
 - `EprofTokioClient::connect`, `with_adapter`, `start`, `log`,
   `start_profiling`, `stop_profiling`, `analyze`, `analyze_procs`,
   `stop`, `sample`, `probe`, `rpc_timeout`, `set_rpc_timeout`, `peer`,

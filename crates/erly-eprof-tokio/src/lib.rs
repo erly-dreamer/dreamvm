@@ -138,3 +138,10 @@ pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 // carries `Pid`; re-export both so callers need no direct `erly-symbols`
 // dependency.
 pub use erly_symbols::{Atom, Mfa, Pid};
+
+// The connection machinery a caller composes with, plus the file error
+// `EprofTokioClientError::FileRead` carries.
+pub use erly_erldist_tokio::DistTokioError;
+pub use erly_file::FileError;
+pub use erly_rpc::Rpc;
+pub use erly_symbols::NodeName;

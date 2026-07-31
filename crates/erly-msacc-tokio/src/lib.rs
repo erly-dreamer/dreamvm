@@ -126,6 +126,13 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use erly_etf::Term;
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 
+// The connection machinery a caller composes with, plus the codec error
+// `MsaccTokioClientError::Decode` sources.
+pub use erly_erldist_tokio::DistTokioError;
+pub use erly_msacc::MsaccError;
+pub use erly_rpc::Rpc;
+pub use erly_symbols::NodeName;
+
 // `MsaccError::Etf` carries `DecodeError`; the sibling re-exports match.
 pub use erly_etf::DecodeError;
 
