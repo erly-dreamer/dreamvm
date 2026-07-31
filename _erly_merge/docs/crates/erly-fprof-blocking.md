@@ -328,6 +328,8 @@ completeness asymmetry with the `erly-eprof-blocking` sibling's
 
 ## Definition of done for v0.1
 
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`);
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`).
 - `FprofClient`, `FprofClientError`, `FprofProcs`, `FprofStartOutcome`
   implemented as documented.
 - Server lifecycle: `start` (typed `FprofStartOutcome`), `stop`.

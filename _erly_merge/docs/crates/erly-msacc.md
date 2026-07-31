@@ -332,6 +332,7 @@ parser does not range-check them.
 
 ## Definition of done for v0.1
 
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`).
 - `parse_bytes`, `parse_term`, `MsaccData`, `MsaccThread`,
   `MsaccKind`, `MsaccThreadType`, `MsaccState`, `MsaccCounter`,
   `MsaccError` implemented as documented.

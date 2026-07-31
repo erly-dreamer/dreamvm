@@ -126,6 +126,9 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use erly_etf::Term;
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 
+// `MsaccError::Etf` carries `DecodeError`; the sibling re-exports match.
+pub use erly_etf::DecodeError;
+
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
 /// Production callers should not depend on this module: shape and

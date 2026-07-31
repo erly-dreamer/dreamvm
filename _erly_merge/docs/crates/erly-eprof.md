@@ -333,6 +333,7 @@ for integer columns (`calls`, `time_us`).
 
 ## Definition of done for v0.1
 
+- Re-exports: `Atom`, `Mfa`, `Pid` (from `erly-symbols`).
 - `open`, `parse`, `EprofAnalysis`, `EprofMode`,
   `EprofProcess`, `EprofRow`, `EprofTotalRow`,
   `EprofPid`, `EprofError` implemented as documented (MFA values

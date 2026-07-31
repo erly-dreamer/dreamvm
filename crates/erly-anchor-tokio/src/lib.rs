@@ -130,3 +130,7 @@ pub use erly_rpc::Status;
 // variants so callers can name them without adding direct deps.
 pub use erly_etf::Term;
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+
+// `AsyncAnchorClient::anchor_pid` returns `Option<&Pid>`; re-export the
+// identity type so callers need no direct `erly-symbols` dependency.
+pub use erly_symbols::{Atom, Pid};

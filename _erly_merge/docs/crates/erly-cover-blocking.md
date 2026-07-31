@@ -802,6 +802,8 @@ crate does.
 
 ## Definition of done for v0.1
 
+- Re-exports: `Term` (from `erly-etf`); `SpawnNotNegotiated` (from
+  `erly-rpc`); `Atom` (from `erly-symbols`).
 - The full public surface (`CoverSession` +
   `ClusterCoverSession` + `CoverageWatcher` + supporting
   types) implemented per the surface above. No `unsafe`, no

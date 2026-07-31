@@ -568,6 +568,8 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
 
 ## Definition of done for v0.1
 
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`); `Atom`, `Mfa`,
+  `Pid` (from `erly-symbols`).
 - `open`, `parse`, `FprofProfile`, `FprofEvent`, `Mfa`,
   `FprofMfaArgs`, `GcKind`, `FprofError` implemented as
   documented.

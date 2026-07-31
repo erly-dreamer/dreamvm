@@ -365,6 +365,9 @@ pub enum EprofClientError {
 
 ## Definition of done for v0.1
 
+- Re-exports: `Term` (from `erly-etf`); `SpawnNotNegotiated`,
+  `ZeroCreation` (from `erly-rpc`); `Atom`, `Mfa`, `Pid` (from
+  `erly-symbols`).
 - `EprofClient::connect`, `EprofClient::start`, `EprofClient::log`,
   `EprofClient::start_profiling`, `EprofClient::stop_profiling`,
   `EprofClient::analyze` (total mode), `EprofClient::analyze_procs`

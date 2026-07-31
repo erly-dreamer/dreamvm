@@ -143,3 +143,7 @@ pub use erly_erldist_tokio::ConnectOptions;
 // TermDescription is already re-exported via erly-cover-blocking above.
 pub use erly_etf::Term;
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+
+// `CoverTokioClientError::NotCovered { module }` and its siblings carry
+// `Atom`; re-export it so callers need no direct `erly-symbols` dep.
+pub use erly_symbols::Atom;

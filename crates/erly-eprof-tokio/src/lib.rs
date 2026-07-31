@@ -133,3 +133,8 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // variants so callers can name them without adding direct deps.
 pub use erly_etf::Term;
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+
+// `probe` returns `Atom` and `SetProcessTraceFailed { failed_pid }`
+// carries `Pid`; re-export both so callers need no direct `erly-symbols`
+// dependency.
+pub use erly_symbols::{Atom, Mfa, Pid};

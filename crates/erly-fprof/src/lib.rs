@@ -110,6 +110,11 @@ pub use erly_trace_events::{ExceptionClass, StreamItem, Timestamp};
 // them without a direct dep on erly-symbols.
 pub use erly_symbols::{Atom, Mfa, Pid};
 
+// Re-export the term types carried by public fields and variants
+// (`FprofEvent::{Gc, Exception, Exit, Unknown}`, `FprofMfaArgs::Args`,
+// `FprofError::Etf`) so callers need no direct `erly-etf` dependency.
+pub use erly_etf::{DecodeError, Term};
+
 /// Test whether `bytes` look like an OTP fprof binary trace file.
 ///
 /// Returns `true` when the bytes are structurally consistent with a trace

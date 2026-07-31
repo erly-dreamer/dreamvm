@@ -101,6 +101,11 @@ pub use error::MsaccError;
 pub use probe::probe;
 pub use types::{MsaccCounter, MsaccData, MsaccKind, MsaccState, MsaccThread, MsaccThreadType};
 
+// Re-export the term types carried by public parameters and error
+// variants (`parse_term`, `MsaccError::Etf`) so callers need no direct
+// `erly-etf` dependency.
+pub use erly_etf::{DecodeError, Term};
+
 /// Parse ETF-encoded bytes (with the leading 131 version prefix) of an
 /// msacc result term.
 ///

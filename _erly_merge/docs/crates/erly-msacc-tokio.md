@@ -245,6 +245,8 @@ over unchanged:
 
 ## Definition of done for v0.1
 
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`);
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`).
 - `MsaccTokioClient::connect`, `available`, `sample`, `stats`,
   `rpc_timeout`, `set_rpc_timeout`, `peer`, `close` implemented
   as documented.

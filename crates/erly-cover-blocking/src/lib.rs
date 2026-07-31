@@ -132,6 +132,14 @@ pub use cluster::ClusterCoverSession;
 pub use error::{CoverClientError, TermDescription};
 pub use recipe::CoverageWatcher;
 pub use session::CoverSession;
+
+// Re-export the term, identity, and rpc-marker types carried by public
+// error variants (`InstrumentationFailed { module }`, `AlreadyCovered`,
+// `NotCovered`, `BadRpc { reason }`, `SpawnNotNegotiated`) so callers
+// need no direct `erly-etf` / `erly-symbols` / `erly-rpc` dependency.
+pub use erly_etf::Term;
+pub use erly_rpc::SpawnNotNegotiated;
+pub use erly_symbols::Atom;
 pub use types::{
     AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverConfig, CoverPath,
     CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage, ModuleFilter,

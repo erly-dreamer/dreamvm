@@ -271,6 +271,8 @@ coverage mode on the peer is sufficient).
 
 ## Definition of done for v0.1
 
+- Re-exports: `Term` (from `erly-etf`); `SpawnNotNegotiated`,
+  `ZeroCreation` (from `erly-rpc`); `Atom` (from `erly-symbols`).
 - `CoverTokioClient<A>` with the full native-path session surface
   (`begin`, `snapshot`, `reset`, `snapshot_and_reset`, `end`, `between`,
   `coverage_support`, `rpc_timeout`/`set_rpc_timeout`, `peer`, `close`).

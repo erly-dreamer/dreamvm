@@ -112,6 +112,13 @@ pub use erly_erldist_blocking::ConnectOptions;
 // without adding a direct dep on erly-symbols.
 pub use erly_symbols::{Atom, Pid};
 
+// Re-export the term and rpc-marker types carried by public error
+// variants (`BadRpc { reason }`, `UnexpectedReply { term }`,
+// `FprofError::Etf`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
+// need no direct `erly-etf` / `erly-rpc` dependency.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
 /// Production callers should not depend on this module: shape and

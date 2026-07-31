@@ -354,6 +354,8 @@ pub enum MsaccClientError {
 
 ## Definition of done for v0.1
 
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`);
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`).
 - `MsaccClient::connect`, `MsaccClient::available`,
   `MsaccClient::sample`, `MsaccClient::stats`, `MsaccClient::peer`,
   `MsaccClient::close` implemented as documented.

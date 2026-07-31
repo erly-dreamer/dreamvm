@@ -844,6 +844,8 @@ Permanent, principled scope cuts.
 
 ## Definition of done for v0.1
 
+- Re-exports: `Term` (from `erly-etf`); `SpawnNotNegotiated` (from
+  `erly-rpc`); `Atom`, `Pid` (from `erly-symbols`).
 - The full public surface (`Anchor` + five methods,
   `CleanupAction` enum, `AnchorError` + `CompanionError`
   enums) implemented as documented. No `unsafe`, no

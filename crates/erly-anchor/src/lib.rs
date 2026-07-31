@@ -100,6 +100,15 @@ pub use error::{
 };
 pub use types::CleanupAction;
 
+// Re-export the term, identity, and rpc-marker types carried by public
+// fields, variants, and signatures (`CleanupAction::UncoverModule`,
+// `AnchorError::{UnexpectedReply, CleanupFailure, SpawnNotNegotiated}`,
+// `Anchor::anchor_pid`, `args_update_anchor`) so callers need no direct
+// `erly-etf` / `erly-symbols` / `erly-rpc` dependency.
+pub use erly_etf::Term;
+pub use erly_rpc::SpawnNotNegotiated;
+pub use erly_symbols::{Atom, Pid};
+
 /// Internal codec helpers re-exported for `erly-anchor-tokio`.
 ///
 /// Not part of the public API contract; prefixed with `_` per workspace

@@ -121,6 +121,16 @@ pub use erly_eprof::{
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 
+// Re-export the term, identity, and rpc-marker types carried by public
+// fields, variants, and signatures (`EprofScope::Pids`,
+// `SetProcessTraceFailed { failed_pid }`, `BadRpc { reason }`,
+// `UnexpectedReply { term }`, `probe` -> `Atom`, `SpawnNotNegotiated`,
+// `ZeroCreation`) so callers need no direct `erly-etf` / `erly-symbols` /
+// `erly-rpc` dependency.
+pub use erly_etf::Term;
+pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
+pub use erly_symbols::{Atom, Mfa, Pid};
+
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
 /// Production callers should not depend on this module: shape and

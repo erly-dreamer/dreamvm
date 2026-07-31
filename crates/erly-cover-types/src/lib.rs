@@ -98,9 +98,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use erly_symbols::Atom;
-
 pub use erly_erl_rewrite::{BranchKind, BranchLabel};
+
+// `ModuleCoverage::module` is an `Atom`; re-export it so callers need no
+// direct `erly-symbols` dependency.
+pub use erly_symbols::Atom;
 
 /// Which instrumentation path produced a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

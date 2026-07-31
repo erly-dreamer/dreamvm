@@ -223,6 +223,8 @@ with the blocking sibling. This closes the completeness asymmetry with
 
 ## Definition of done for v0.1
 
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`);
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`).
 - `FprofTokioClient`, `FprofTokioClientError`, `FprofProcs` (re-export),
   `FprofStartOutcome` (re-export) implemented as documented.
 - Server lifecycle: `start` (typed `FprofStartOutcome`), `stop`.

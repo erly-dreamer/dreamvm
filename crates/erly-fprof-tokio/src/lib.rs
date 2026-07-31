@@ -126,6 +126,9 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use erly_etf::Term;
 pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 
+// `FprofError::Etf` carries `DecodeError`; the sibling re-exports match.
+pub use erly_etf::DecodeError;
+
 /// Internal helpers, exposed for tests only.
 #[doc(hidden)]
 pub mod _internals {

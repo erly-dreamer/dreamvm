@@ -74,6 +74,7 @@ and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
 
 ## Definition of done for v0.1
 
+- Re-exports: `Atom` (from `erly-symbols`).
 - The snapshot model types compile with their fields and derives intact,
   moved verbatim from `erly-cover-blocking`.
 - `erly-cover-blocking` re-exports them; its tests pass unchanged.

@@ -93,6 +93,11 @@ mod types;
 pub use error::EprofError;
 pub use types::{EprofAnalysis, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow};
 
+// Re-export the identity types carried by public fields and signatures
+// (`EprofRow::mfa`, `EprofPidRef::with_node`) so callers need no direct
+// `erly-symbols` dependency.
+pub use erly_symbols::{Atom, Mfa, Pid};
+
 use std::path::Path;
 
 /// Return `true` if `bytes` looks like an OTP eprof analysis file.

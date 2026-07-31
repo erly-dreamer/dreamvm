@@ -268,6 +268,9 @@ async-specific notes:
 
 ## Definition of done for v0.1
 
+- Re-exports: `Term` (from `erly-etf`); `SpawnNotNegotiated`,
+  `ZeroCreation` (from `erly-rpc`); `Atom`, `Mfa`, `Pid` (from
+  `erly-symbols`).
 - `EprofTokioClient::connect`, `with_adapter`, `start`, `log`,
   `start_profiling`, `stop_profiling`, `analyze`, `analyze_procs`,
   `stop`, `sample`, `probe`, `rpc_timeout`, `set_rpc_timeout`, `peer`,

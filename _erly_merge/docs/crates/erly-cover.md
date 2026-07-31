@@ -410,6 +410,8 @@ produces an empty file. The parser yields an empty
 
 ## Definition of done for v0.1
 
+- Re-exports: `DecodeError` (from `erly-etf`); `Atom` (from
+  `erly-symbols`).
 - `open`, `parse`, `parse_iter`, `CoverData`, `CoverItem`,
   `Bump`, `CoverError`, `CoverItemIter` implemented as
   documented. Shipped.

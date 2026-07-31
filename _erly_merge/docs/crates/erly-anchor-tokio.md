@@ -236,6 +236,7 @@ inline rather than inherited by reference.
 
 ## Definition of done for v0.1
 
+- Re-exports: `Atom`, `Pid` (from `erly-symbols`).
 - `AsyncAnchorClient` + six async methods (`install`, `ping`, `update`,
   `cleanup_now`, `dismiss`, `close`) + `connect` + `with_adapter`
   implemented as documented.

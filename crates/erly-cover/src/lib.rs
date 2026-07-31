@@ -118,6 +118,12 @@ pub use error::CoverError;
 pub use parse::CoverItemIter;
 pub use types::{Bump, CoverData, CoverItem};
 
+// Re-export the types carried by public fields and error variants
+// (`CoverEvent::FileDecl { module }`, `CoverError::Etf`) so callers need
+// no direct `erly-etf` / `erly-symbols` dependency.
+pub use erly_etf::DecodeError;
+pub use erly_symbols::Atom;
+
 use std::path::Path;
 
 /// Open a `.coverdata` file. Reads bytes, parses every item, and
