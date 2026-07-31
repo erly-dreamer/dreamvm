@@ -37,6 +37,7 @@ Initiator-only: manages outbound connections. Inbound connections
 ```rust
 pub use erly_erldist::Adapter;
 pub use erly_rpc::LocalCaller;
+pub use erly_symbols::NodeName;      // peers are addressed by NodeName
 // Shared types from erly-dist-pool-types (sans-io).
 pub use erly_dist_pool_types::{
     PoolConfig, ReconnectPolicy, PoolEvent, PeerDownReason,

@@ -231,9 +231,6 @@ erly-dets	erly_term_hash::HashError	todo:pre-dates-the-gate
 erly-dialect	erly_symbols::ModuleRef	todo:pre-dates-the-gate
 erly-disk-log	erly_etf::DecodeError	todo:pre-dates-the-gate
 erly-disk-log	erly_etf::Term	todo:pre-dates-the-gate
-erly-dist-pool-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-dist-pool-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-dist-pool-types	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-elixir-dbgi	erly_etf::Term	todo:pre-dates-the-gate
 erly-elixir-dbgi	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-elixir-quoted	erly_source::ByteRange	todo:pre-dates-the-gate

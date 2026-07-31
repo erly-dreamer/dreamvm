@@ -159,3 +159,6 @@ pub use erly_dist_pool_types::{
 // Re-export the async adapter trait and LocalCaller for convenience.
 pub use erly_erldist::AsyncAdapter;
 pub use erly_rpc::LocalCaller;
+// Peers are addressed by `NodeName` throughout the pool API, so a
+// consumer must be able to spell it without depending on erly-symbols.
+pub use erly_symbols::NodeName;

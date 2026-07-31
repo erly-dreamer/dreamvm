@@ -118,6 +118,9 @@ pub mod types;
 
 pub use erly_erldist::Adapter;
 pub use erly_rpc::LocalCaller;
+// Peers are addressed by `NodeName` throughout the pool API, so a
+// consumer must be able to spell it without depending on erly-symbols.
+pub use erly_symbols::NodeName;
 pub use error::{ConnectError, PoolError};
 pub use pool::Pool;
 pub use types::{

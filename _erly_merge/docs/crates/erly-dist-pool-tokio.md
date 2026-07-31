@@ -56,6 +56,7 @@ differ in their I/O driver and async vs sync surface.
 ```rust
 pub use erly_erldist::AsyncAdapter;
 pub use erly_rpc::LocalCaller;
+pub use erly_symbols::NodeName;      // peers are addressed by NodeName
 
 pub use erly_dist_pool_types::{
     ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerFailure,

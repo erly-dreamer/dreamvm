@@ -71,6 +71,9 @@
 pub mod error;
 pub mod types;
 
+// `NodeName` keys every peer-addressed type below, so a consumer must
+// be able to spell it without depending on erly-symbols.
+pub use erly_symbols::NodeName;
 pub use error::{ConnectError, PoolError};
 pub use types::{
     FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerSnapshot, PeerState, PoolConfig,

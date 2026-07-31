@@ -36,6 +36,8 @@ live here. Both scope docs reference this crate as the home of
 the shared types:
 
 ```rust
+pub use erly_symbols::NodeName;      // keys every peer-addressed type
+
 pub struct PoolConfig {
     pub reconnect: ReconnectPolicy,
     pub tick_interval: Duration,
