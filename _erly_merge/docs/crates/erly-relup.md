@@ -195,10 +195,20 @@ pub struct PrintError {
 ```
 
 Returned by `print_relup` and `print_low_level_instruction` when a
-`Term` field contains a variant with no source-level Erlang literal
-form (Pid, Port, Reference, Map, BitBinary, Export, NewFun).
-The `type_name` field carries the lowercase variant name as emitted
-by `term_type_name` (e.g. `"pid"`, `"map"`, `"reference"`).
+`Term` field cannot be rendered as Erlang source that re-parses to the
+same `Term`. Two cases:
+
+- A variant with no source-level Erlang literal form (Pid, Port,
+  Reference, Map, BitBinary, Export, NewFun). `type_name` carries the
+  lowercase variant name as emitted by `term_type_name` (e.g. `"pid"`,
+  `"map"`, `"reference"`).
+- A `BigInt` whose decimal rendering re-parses as a different `Term`.
+  `type_name` is `"bigint_overflow"` when the magnitude exceeds the 16
+  base-256 digits a `u128` can reconstruct, and `"bigint_narrow"` when
+  it fits an `i32` (re-parsing as `SmallInteger` / `Integer`) or the
+  digit vector carries a non-canonical trailing zero (re-parsing
+  shorter). OTP's encoder never emits `SMALL_BIG_EXT` in the narrow
+  range, so the guard costs nothing on real input.
 
 `MalformedScriptEntry` covers a script-list element that is not
 a 3-tuple `{FromVsn, Descr, Instructions}` (this is the only
@@ -334,7 +344,7 @@ caveat applies.
 - **`tests/unit_term_shapes.rs`** (22 tests). Hand-constructed
   `Term` values for each low-level instruction tag; asserts the
   produced `LowLevelInstruction` shape.
-- **`tests/unit_errors.rs`** (39 tests). Per-`RelupError`-variant
+- **`tests/unit_errors.rs`** (41 tests). Per-`RelupError`-variant
   negative paths including high-level instruction tags that fire
   `HighLevelInstructionInRelup`.
 - **`tests/realfixture.rs`** (2 tests). Decode committed `.relup`

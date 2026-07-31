@@ -364,12 +364,29 @@ fn push_term(out: &mut String, term: &Term) -> Result<(), PrintError> {
                     type_name: "bigint_overflow",
                 });
             }
-            if big.sign == Sign::Negative {
-                out.push('-');
-            }
             let mut val: u128 = 0;
             for (i, &b) in big.digits.iter().enumerate() {
                 val |= (b as u128) << (8 * i);
+            }
+            // A `BigInt` small enough to fit an `i32`, or carrying a
+            // non-canonical trailing zero digit, re-parses as
+            // `SmallInteger` / `Integer` or as a shorter digit vector --
+            // either way a different `Term` than the one printed. OTP's
+            // encoder never emits `SMALL_BIG_EXT` in that range, so such a
+            // term came from our own construction; fail loud rather than
+            // let the round trip silently narrow it.
+            let reparses_as_small_or_integer = match big.sign {
+                Sign::Positive => val <= i32::MAX as u128,
+                Sign::Negative => val <= (i32::MAX as u128) + 1,
+            };
+            let has_noncanonical_digits = big.digits.last().copied() == Some(0);
+            if reparses_as_small_or_integer || has_noncanonical_digits {
+                return Err(PrintError {
+                    type_name: "bigint_narrow",
+                });
+            }
+            if big.sign == Sign::Negative {
+                out.push('-');
             }
             out.push_str(&val.to_string());
         }

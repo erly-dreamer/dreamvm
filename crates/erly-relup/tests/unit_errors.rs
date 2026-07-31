@@ -801,6 +801,68 @@ fn test_print_bigint_overflow_surfaces_print_error() {
     assert_eq!(err.type_name, "bigint_overflow");
 }
 
+/// A `BigInt` small enough to fit an `i32`, or carrying a non-canonical
+/// trailing zero digit, would render as a plain decimal and re-parse as a
+/// different `Term` -- `SmallInteger` / `Integer`, or a shorter digit
+/// vector. OTP's encoder never emits `SMALL_BIG_EXT` in that range, so
+/// `push_term` fails loud rather than narrow.
+#[test]
+fn test_print_narrow_bigint_surfaces_print_error() {
+    use erly_etf::{BigInt, Sign, Term};
+    use erly_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use erly_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+
+    for digits in [vec![1u8], vec![0xFF, 0xFF, 0xFF, 0x7F], vec![1, 0]] {
+        for sign in [Sign::Positive, Sign::Negative] {
+            let instr = LowLevelInstruction::CodeChange {
+                mode: CodeChangeMode::Up,
+                targets: vec![(
+                    mod_a.clone(),
+                    Term::BigInt(BigInt {
+                        sign,
+                        digits: digits.clone(),
+                    }),
+                )],
+            };
+            let err = print_low_level_instruction(&instr).expect_err(&format!(
+                "expected PrintError for narrow BigInt {digits:?}/{sign:?}"
+            ));
+            assert_eq!(err.type_name, "bigint_narrow");
+        }
+    }
+}
+
+/// The complement: a magnitude past `i32` with a canonical digit vector
+/// renders as a plain decimal and re-parses as a `BigInt`.
+#[test]
+fn test_print_wide_bigint_round_trips() {
+    use erly_erl_term::parse_term;
+    use erly_etf::{BigInt, Sign, Term};
+    use erly_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use erly_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+    let instr = LowLevelInstruction::CodeChange {
+        mode: CodeChangeMode::Up,
+        targets: vec![(
+            mod_a,
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits: vec![0x00, 0x00, 0x00, 0x80],
+            }),
+        )],
+    };
+    let printed = print_low_level_instruction(&instr).expect("wide BigInt prints");
+    assert!(
+        printed.contains("2147483648"),
+        "wide BigInt should render as a decimal; got {printed}"
+    );
+    parse_term(format!("{printed}.").as_bytes())
+        .unwrap_or_else(|e| panic!("wide BigInt rendering does not re-parse: {e}\n{printed}"));
+}
+
 /// An ETF LIST_EXT with zero elements and a non-nil tail would produce
 /// the invalid Erlang syntax `[ | foo]`. The printer must emit just the
 /// tail instead (empty list prepended to X is X).
