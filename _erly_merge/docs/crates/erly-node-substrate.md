@@ -359,6 +359,18 @@ API in `docs/crates/erly-node-blocking.md`):
     `Suspend`, etc.). `{debug, What}` envelopes route into a typed
     `DebugCmd` per `sys.erl:debug_cmd/2` (`sys.erl:1025-1070`). Available
     to callers that have already unpacked the outer envelope.
+  - `try_strip_gen_cast(message: Term) -> Result<Term, Term>` -- the
+    cast-side companion of `GenCallEnvelope::try_from_term`. Returns
+    `Ok(Msg)` for a `{'$gen_cast', Msg}` envelope (`gen.erl:240-340`,
+    `gen_server.erl:cast/2`) and `Err(message)` -- the term unchanged --
+    for anything else. The driver-side bridges in `erly-node-blocking`
+    and `erly-node-tokio` call it on plain `Message` events so
+    substrate-generic hosts see a typed `SubstrateEvent::Cast` rather
+    than the raw envelope. Consumes the term and moves the payload out:
+    every caller already owns the message and needs it back on the
+    non-cast path, which is why the return is `Result<Term, Term>`
+    rather than `Option<Term>` -- the borrowing shape deep-copied the
+    whole cast payload on every message.
   - `monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term`
     -- encodes a `MonitorTarget` to its dist wire-format `Term` (pid
     for `Process`, `{name, node}` 2-tuple for named targets). Used by

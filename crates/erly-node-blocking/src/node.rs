@@ -60,7 +60,7 @@ use crate::spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle, SpawnR
 use crate::system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
 use erly_node_substrate::{
     MonitorDownTarget, SystemMessageEnvelope, classify_system_message,
-    monitor_target_to_down_target, try_decode_system_message,
+    monitor_target_to_down_target, try_decode_system_message, try_strip_gen_cast,
 };
 
 /// Listener abstraction holding a plaintext or TLS dist listener.
@@ -3074,9 +3074,8 @@ impl NodeCore {
 
     fn dispatch_global(&mut self, from_peer: &NodeName, message: Term) {
         // Strip the '$gen_cast' wrapper.
-        let inner = match try_strip_gen_cast(&message) {
-            Some(t) => t,
-            None => return, // not a gen_cast; drop silently
+        let Ok(inner) = try_strip_gen_cast(message) else {
+            return; // not a gen_cast; drop silently
         };
 
         // Decode the phase.
@@ -4355,71 +4354,89 @@ fn system_message_kind(msg: &SystemMessage) -> SystemMessageKind {
 // Internal: global protocol helpers
 // ---------------------------------------------------------------------------
 
-fn try_strip_gen_cast(message: &Term) -> Option<&Term> {
-    let els = match message {
-        Term::Tuple(e) if e.len() == 2 => e,
+/// Decode a `global` protocol cast payload into a typed [`GlobalPhase`].
+///
+/// Consumes the term: the `exchange` and `resolved` phases carry the peer's
+/// whole name registry as list fields, so every field moves out of the tuple
+/// rather than being cloned.
+fn decode_global_phase(inner: Term) -> Option<GlobalPhase> {
+    // Read the tag and arity through a borrow first, so the shape is known
+    // before anything moves out.
+    let (tag, arity) = match &inner {
+        Term::Tuple(els) => match els.first() {
+            Some(Term::Atom(a)) => (a.clone(), els.len()),
+            _ => return None,
+        },
         _ => return None,
     };
-    match &els[0] {
-        Term::Atom(a) if a.as_str() == "$gen_cast" => Some(&els[1]),
-        _ => None,
-    }
-}
-
-fn decode_global_phase(inner: &Term) -> Option<GlobalPhase> {
-    let els = match inner {
-        Term::Tuple(e) if !e.is_empty() => e,
-        _ => return None,
-    };
-    let tag = match &els[0] {
-        Term::Atom(a) => a.as_str().to_string(),
-        _ => return None,
-    };
+    let mut els = erly_etf::into_tuple(inner, arity)
+        .ok()?
+        .into_iter()
+        // The tag, already read above.
+        .skip(1);
     match tag.as_str() {
-        "init_connect" if els.len() >= 2 => Some(GlobalPhase::InitConnect {
-            version_tag: els[1].clone(),
+        "init_connect" if arity >= 2 => Some(GlobalPhase::InitConnect {
+            version_tag: els.next().expect("arity >= 2"),
         }),
         // Wire: {lock_is_set, Node, MyTag, LockId} (global.erl:1192).
-        "lock_is_set" if els.len() >= 4 => Some(GlobalPhase::LockIsSet {
-            node: els[1].clone(),
-            my_tag: els[2].clone(),
-            lock_id: els[3].clone(),
-        }),
-        "exchange" if els.len() >= 4 => {
-            let name_list = match &els[1] {
-                Term::List { elements, .. } => elements.clone(),
-                Term::Nil => vec![],
-                other => vec![other.clone()],
-            };
-            let name_ext_list = match &els[2] {
-                Term::List { elements, .. } => elements.clone(),
-                Term::Nil => vec![],
-                other => vec![other.clone()],
-            };
+        "lock_is_set" if arity >= 4 => {
+            let node = els.next().expect("arity >= 4");
+            let my_tag = els.next().expect("arity >= 4");
+            let lock_id = els.next().expect("arity >= 4");
+            Some(GlobalPhase::LockIsSet {
+                node,
+                my_tag,
+                lock_id,
+            })
+        }
+        "exchange" if arity >= 4 => {
+            let name_list = global_list_field(els.next().expect("arity >= 4"));
+            let name_ext_list = global_list_field(els.next().expect("arity >= 4"));
+            let my_tag = els.next().expect("arity >= 4");
             Some(GlobalPhase::Exchange {
                 name_list,
                 name_ext_list,
-                my_tag: els[3].clone(),
+                my_tag,
             })
         }
         // Wire: {resolved, Node, HisResolved, HisKnown, _Unused, Names_ext, MyTag}
         // (global.erl:1256).  els[4] is `_Unused` and is skipped.
-        "resolved" if els.len() >= 7 => Some(GlobalPhase::Resolved {
-            node: els[1].clone(),
-            his_resolved: els[2].clone(),
-            his_known: els[3].clone(),
-            names_ext: match &els[5] {
-                Term::List { elements, .. } => elements.clone(),
-                Term::Nil => vec![],
-                other => vec![other.clone()],
-            },
-            my_tag: els[6].clone(),
-        }),
-        "in_sync" if els.len() >= 3 => {
-            let is_known = matches!(&els[2], Term::Atom(a) if a.as_str() == "true");
+        "resolved" if arity >= 7 => {
+            let node = els.next().expect("arity >= 7");
+            let his_resolved = els.next().expect("arity >= 7");
+            let his_known = els.next().expect("arity >= 7");
+            els.next().expect("arity >= 7"); // _Unused
+            let names_ext = global_list_field(els.next().expect("arity >= 7"));
+            let my_tag = els.next().expect("arity >= 7");
+            Some(GlobalPhase::Resolved {
+                node,
+                his_resolved,
+                his_known,
+                names_ext,
+                my_tag,
+            })
+        }
+        "in_sync" if arity >= 3 => {
+            els.next().expect("arity >= 3"); // Node
+            let is_known =
+                matches!(&els.next().expect("arity >= 3"), Term::Atom(a) if a.as_str() == "true");
             Some(GlobalPhase::InSync { is_known })
         }
         _ => None,
+    }
+}
+
+/// Take the elements of a `global` list field without copying them.
+///
+/// `Nil` is the empty list; a `List` yields its elements (improper tails are
+/// tolerated, matching what OTP peers actually put on the wire); anything
+/// else is wrapped as a single-element list rather than dropped, so a
+/// malformed field still reaches the handler intact.
+fn global_list_field(mut term: Term) -> Vec<Term> {
+    match &mut term {
+        Term::Nil => vec![],
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => vec![term],
     }
 }
 
@@ -4616,7 +4633,7 @@ mod global_phase_decode_tests {
             atom_term("lock_id_val"),
         ]);
         let phase =
-            decode_global_phase(&inner).expect("should decode a 4-element lock_is_set tuple");
+            decode_global_phase(inner).expect("should decode a 4-element lock_is_set tuple");
         match phase {
             GlobalPhase::LockIsSet {
                 node,
@@ -4650,7 +4667,7 @@ mod global_phase_decode_tests {
             // LockId missing
         ]);
         assert!(
-            decode_global_phase(&inner).is_none(),
+            decode_global_phase(inner).is_none(),
             "3-element lock_is_set should not decode"
         );
     }
@@ -4674,7 +4691,7 @@ mod global_phase_decode_tests {
             names_ext_list.clone(),
             atom_term("my_tag_val"),
         ]);
-        let phase = decode_global_phase(&inner).expect("should decode a 7-element resolved tuple");
+        let phase = decode_global_phase(inner).expect("should decode a 7-element resolved tuple");
         match phase {
             GlobalPhase::Resolved {
                 node,
@@ -4720,7 +4737,7 @@ mod global_phase_decode_tests {
                        // MyTag missing
         ]);
         assert!(
-            decode_global_phase(&inner).is_none(),
+            decode_global_phase(inner).is_none(),
             "6-element resolved should not decode"
         );
     }

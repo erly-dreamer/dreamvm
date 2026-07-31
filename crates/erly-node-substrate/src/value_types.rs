@@ -168,23 +168,34 @@ pub fn monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term {
 
 /// Try to decode `message` as a `'$gen_cast'` envelope.
 ///
-/// Returns the inner `Msg` if the term matches `{'$gen_cast', Msg}` per
-/// `gen.erl:240-340` and `gen_server.erl:cast/2`. Returns `None` otherwise.
+/// Returns `Ok(Msg)` if the term matches `{'$gen_cast', Msg}` per
+/// `gen.erl:240-340` and `gen_server.erl:cast/2`, and `Err(message)` --
+/// the term unchanged -- otherwise.
 ///
 /// The companion of [`GenCallEnvelope::try_from_term`]: the substrate's
 /// driver-side bridge calls this on plain `Message` events to surface
 /// `{'$gen_cast', _}` as the typed [`SubstrateEvent::Cast`](crate::SubstrateEvent::Cast)
 /// rather than dumping the raw envelope on hosts that already pre-decode
 /// `'$gen_call'`.
-pub fn try_strip_gen_cast(message: &Term) -> Option<Term> {
-    let elements = match message {
-        Term::Tuple(e) if e.len() == 2 => e,
-        _ => return None,
-    };
-    match &elements[0] {
-        Term::Atom(a) if a.as_str() == "$gen_cast" => Some(elements[1].clone()),
-        _ => None,
+///
+/// Consumes the term and hands the payload back by move. Every caller
+/// already owns the message and needs it back on the non-cast path, which
+/// is why this returns `Result<Term, Term>` rather than `Option<Term>`:
+/// the borrowing shape forced a deep copy of the whole cast payload on
+/// each message.
+pub fn try_strip_gen_cast(mut message: Term) -> Result<Term, Term> {
+    let is_cast = matches!(&message, Term::Tuple(elements)
+        if elements.len() == 2
+            && matches!(&elements[0], Term::Atom(a) if a.as_str() == "$gen_cast"));
+    if !is_cast {
+        return Err(message);
     }
+    // `Term`'s manual `Drop` blocks destructuring an owned term (E0509), so
+    // the payload moves out through a field-level pop on `&mut`.
+    let Term::Tuple(elements) = &mut message else {
+        unreachable!("checked as a tuple above");
+    };
+    Ok(elements.pop().expect("checked as arity 2"))
 }
 
 /// Decode the `Tag` field of a `'$gen_call'` envelope.
@@ -368,7 +379,7 @@ mod tests {
             Term::Atom(Atom::from_utf8(b"$gen_cast").unwrap()),
             inner.clone(),
         ]);
-        assert_eq!(try_strip_gen_cast(&term), Some(inner));
+        assert_eq!(try_strip_gen_cast(term), Ok(inner));
     }
 
     #[test]
@@ -382,14 +393,15 @@ mod tests {
             Term::Tuple(vec![Term::Pid(pid), Term::Reference(mref)]),
             Term::Atom(Atom::from_utf8(b"ping").unwrap()),
         ]);
-        assert!(try_strip_gen_cast(&term).is_none());
+        // The non-cast path hands the term back untouched.
+        assert_eq!(try_strip_gen_cast(term.clone()), Err(term));
     }
 
     #[test]
     fn strip_gen_cast_rejects_plain_message() {
         // A bare atom is a regular message, not a cast.
         let bare = Term::Atom(Atom::from_utf8(b"hello").unwrap());
-        assert!(try_strip_gen_cast(&bare).is_none());
+        assert_eq!(try_strip_gen_cast(bare.clone()), Err(bare));
     }
 
     #[test]
@@ -400,6 +412,6 @@ mod tests {
             Term::Atom(Atom::from_utf8(b"a").unwrap()),
             Term::Atom(Atom::from_utf8(b"b").unwrap()),
         ]);
-        assert!(try_strip_gen_cast(&term).is_none());
+        assert_eq!(try_strip_gen_cast(term.clone()), Err(term));
     }
 }

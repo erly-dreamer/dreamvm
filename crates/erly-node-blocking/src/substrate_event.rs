@@ -20,9 +20,9 @@ impl From<MailboxEvent> for SubstrateEvent {
             // for fire-and-forget sends; `'$gen_cast'` is a symmetric pre-decode
             // to `'$gen_call'` so substrate-generic hosts (`erly-genserver-*`)
             // see a typed `Cast` event instead of re-stripping the wrapper.
-            MailboxEvent::Message(term) => match try_strip_gen_cast(&term) {
-                Some(msg) => SubstrateEvent::Cast { msg },
-                None => SubstrateEvent::Message(term),
+            MailboxEvent::Message(term) => match try_strip_gen_cast(term) {
+                Ok(msg) => SubstrateEvent::Cast { msg },
+                Err(term) => SubstrateEvent::Message(term),
             },
             MailboxEvent::Exit { from, reason } => SubstrateEvent::Exit { from, reason },
             MailboxEvent::MonitorDown {
