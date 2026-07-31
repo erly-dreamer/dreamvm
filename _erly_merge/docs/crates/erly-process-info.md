@@ -285,6 +285,18 @@ methods `?`-propagate. The former `RpcEncode` variant is gone:
    by the `QueryForm` argument, not inferred from the reply
    (which is identical in both cases).
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Atom`, `Pid`, `Port` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain

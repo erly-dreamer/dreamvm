@@ -338,23 +338,6 @@ erly-otp-harness	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-process-info	erly_etf::Term	todo:pre-dates-the-gate
-erly-process-info	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-process-info	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-process-info	erly_symbols::Port	todo:pre-dates-the-gate
-erly-process-info-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-process-info-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-process-info-blocking	erly_etf::Term	todo:pre-dates-the-gate
-erly-process-info-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-process-info-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-process-info-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-process-info-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-process-info-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-process-info-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-process-info-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-process-info-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-process-info-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-process-info-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-project-probe	erly_project::Project	todo:pre-dates-the-gate
 erly-release	erly_app_resource::AppResourceError	todo:pre-dates-the-gate
 erly-release	erly_boot_script::BootScriptError	todo:pre-dates-the-gate
