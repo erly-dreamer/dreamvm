@@ -596,26 +596,63 @@ fn field_value_overflow_paths() {
     );
 }
 
-#[test]
-fn chardata_depth_exceeded() {
-    // Build a list nested 300 levels deep -- exceeds MAX_CHARDATA_DEPTH (256).
-    let mut nested: Term = Term::List {
-        elements: vec![Term::SmallInteger(b'a')],
-        tail: Box::new(Term::Nil),
-    };
-    for _ in 0..300 {
+/// Wrap `inner` in `levels` singleton lists: `[[[...inner...]]]`.
+fn nest_chardata(inner: Term, levels: usize) -> Term {
+    let mut nested = inner;
+    for _ in 0..levels {
         nested = Term::List {
             elements: vec![nested],
             tail: Box::new(Term::Nil),
         };
     }
-    assert!(
-        matches!(
-            format("~s", &[nested]),
-            Err(erly_io_lib::IoLibError::ChardataDepthExceeded { .. })
-        ),
-        "deeply nested chardata should be ChardataDepthExceeded"
-    );
+    nested
+}
+
+#[test]
+fn deeply_nested_chardata_flattens() {
+    // `~s` flattening used to cap nesting at 256 levels and reject anything
+    // deeper. OTP's `iolist_to_chars` / `cdata_to_chars` impose no depth
+    // limit, and nested `io_lib:format` calls produce deep iolists as a
+    // matter of course, so the cap rejected ordinary input. The walk now
+    // runs on a heap frame stack.
+    let deep = nest_chardata(Term::SmallInteger(b'a'), 50_000);
+
+    // A 128 KiB stack: recursion at this depth could not fit.
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            assert_eq!(format("~s", &[deep]).unwrap(), "a");
+        })
+        .expect("spawn small-stack formatter")
+        .join()
+        .expect("small-stack formatter completes");
+}
+
+#[test]
+fn deeply_nested_chardata_still_reports_a_bad_leaf() {
+    // Depth does not blunt the type check: a non-chardata leaf at the bottom
+    // of a deep nest is still rejected, and with the same error as at
+    // depth 1.
+    let shallow = nest_chardata(Term::Tuple(vec![]), 1);
+    let deep = nest_chardata(Term::Tuple(vec![]), 50_000);
+    let shallow_error = format("~s", &[shallow]).expect_err("a tuple is not chardata");
+    let deep_error = format("~s", &[deep]).expect_err("a tuple is not chardata at depth either");
+    assert_eq!(shallow_error.to_string(), deep_error.to_string());
+}
+
+#[test]
+fn a_long_improper_chardata_chain_flattens() {
+    // Right-nested improper tails (`[$a|[$b|[$c|...]]]`) are what an iolist
+    // built by repeated consing looks like. The tail is visited after its
+    // frame is popped, so this walks in constant frame-stack space.
+    let mut chain = Term::Nil;
+    for _ in 0..50_000 {
+        chain = Term::List {
+            elements: vec![Term::SmallInteger(b'a')],
+            tail: Box::new(chain),
+        };
+    }
+    assert_eq!(format("~s", &[chain]).unwrap(), "a".repeat(50_000));
 }
 
 #[test]

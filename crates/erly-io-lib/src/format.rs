@@ -801,12 +801,6 @@ fn string_arg(arg: &Term, unicode: bool) -> Result<String, IoLibError> {
     }
 }
 
-/// Maximum recursion depth for `flatten_chardata`. Deeply-nested iolists are
-/// rejected with `ChardataDepthExceeded` rather than risking a stack overflow.
-/// 256 layers covers any realistic chardata term; OTP itself does not document
-/// a depth limit but deeply nested iolists are unusual in practice.
-const MAX_CHARDATA_DEPTH: usize = 256;
-
 /// Decode a binary argument to `~s`/`~ts` into a String.
 ///
 /// Latin1 (plain `~s`): each byte becomes one char (`binary_to_list`).
@@ -833,22 +827,72 @@ fn charlist_to_string(term: &Term, unicode: bool) -> Result<String, IoLibError> 
     Ok(out)
 }
 
-fn flatten_chardata(term: &Term, out: &mut String, unicode: bool) -> Result<(), IoLibError> {
-    flatten_chardata_at_depth(term, out, unicode, 0)
+/// A partially-walked list, parked on [`flatten_chardata`]'s heap frame stack
+/// while one of its children is flattened. `next` indexes `elements`; when it
+/// runs off the end the tail is the frame's last child.
+struct ListCursor<'a> {
+    elements: &'a [Term],
+    tail: &'a Term,
+    next: usize,
 }
 
-fn flatten_chardata_at_depth(
-    term: &Term,
+/// Flatten chardata into `out`, walking nested lists through an explicit heap
+/// frame stack.
+///
+/// This used to recurse, capped at 256 levels with a `ChardataDepthExceeded`
+/// error. Nested `io_lib:format` calls produce ordinarily deep iolists --
+/// each nesting level of the caller adds one to the result -- and OTP's
+/// `iolist_to_chars` / `cdata_to_chars` impose no depth limit at all, so the
+/// cap rejected input OTP accepts. See `docs/stewardship/resilience.md`,
+/// "Input depth uses heap worklists too".
+///
+/// Improper tails do not consume a frame: a list's tail is visited after its
+/// frame is popped, so a right-nested `[1|[2|[3|...]]]` chain walks in
+/// constant frame-stack space.
+fn flatten_chardata(term: &Term, out: &mut String, unicode: bool) -> Result<(), IoLibError> {
+    let mut frames: Vec<ListCursor<'_>> = Vec::new();
+    let mut current = term;
+
+    loop {
+        if let Some(cursor) = flatten_chardata_one(current, out, unicode)? {
+            frames.push(cursor);
+        }
+        let Some(frame) = frames.last_mut() else {
+            return Ok(());
+        };
+        match frame.elements.get(frame.next) {
+            Some(element) => {
+                frame.next += 1;
+                current = element;
+            }
+            None => {
+                current = frame.tail;
+                frames.pop();
+            }
+        }
+    }
+}
+
+/// Flatten one chardata item. Leaves append to `out` and return `None`; a
+/// list returns the cursor its children are walked through.
+fn flatten_chardata_one<'a>(
+    term: &'a Term,
     out: &mut String,
     unicode: bool,
-    depth: usize,
-) -> Result<(), IoLibError> {
-    if depth > MAX_CHARDATA_DEPTH {
-        return Err(IoLibError::ChardataDepthExceeded {
-            depth,
-            cap: MAX_CHARDATA_DEPTH,
-        });
+) -> Result<Option<ListCursor<'a>>, IoLibError> {
+    if let Term::List { elements, tail } = term {
+        return Ok(Some(ListCursor {
+            elements,
+            tail: tail.as_ref(),
+            next: 0,
+        }));
     }
+    flatten_chardata_leaf(term, out, unicode)?;
+    Ok(None)
+}
+
+/// Append one non-list chardata item to `out`.
+fn flatten_chardata_leaf(term: &Term, out: &mut String, unicode: bool) -> Result<(), IoLibError> {
     match term {
         Term::Nil => Ok(()),
         Term::SmallInteger(v) => char::from_u32(u32::from(*v))
@@ -901,12 +945,8 @@ fn flatten_chardata_at_depth(
             out.push_str(&decode_string_binary(bytes, unicode));
             Ok(())
         }
-        Term::List { elements, tail } => {
-            for el in elements {
-                flatten_chardata_at_depth(el, out, unicode, depth + 1)?;
-            }
-            flatten_chardata_at_depth(tail, out, unicode, depth + 1)
-        }
+        // `Term::List` is handled by the caller, which walks it through a
+        // heap frame rather than descending here.
         _ => Err(IoLibError::wrong_type('s', "a string (chardata)", term)),
     }
 }

@@ -181,10 +181,10 @@ caller-supplied writer. There is therefore no fallible-writer state
 or partially committed external output to unwind. A malformed
 control or invalid depth argument is rejected before that control's
 term traversal; if a later control fails, the private partial
-`String` is dropped with the error. This is separate from the hard
-nesting cap on `~s` chardata flattening: that cap validates iolist
-input, while valid unlimited term rendering is stack-safe and
-uncapped.
+`String` is dropped with the error. Both term rendering and `~s`
+chardata flattening are stack-safe and uncapped: the unlimited write
+path walks continuation frames, and chardata flattening walks list
+cursors on the same kind of heap frame stack.
 
 ## Out of scope
 
@@ -253,14 +253,14 @@ uncapped.
 
 ## Test strategy
 
-**`tests/api.rs`** (28 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (30 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
 format strings, argument count/type mismatches, unsupported
 directives, `BadPrecision` variants (`~e`/`~f`/`~g`/`~b`),
 `BadModifierArgument` (`~*` with non-integer), rejected `Binary`
 prefix for `~x`/`~X`, `FieldValueOverflow` on out-of-range field
-widths, and `ChardataDepthExceeded` on deeply nested iolist args.
+widths.
 The two clause-shaped errors, `FieldWidthBelowPrecision` and
 `LeftAdjustedNewline`, are each tested alongside their valid
 neighbours -- `~5.3s` and `~-0n` render, `~3.5s` and `~-5n` do not --

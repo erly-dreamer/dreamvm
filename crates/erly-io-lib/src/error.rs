@@ -78,11 +78,6 @@ pub enum IoLibError {
     #[error("pad character value {value} is out of range (expected 0..=255)")]
     PadCharOutOfRange { value: i64 },
 
-    /// `flatten_chardata` recursion exceeded the hard cap. Deeply nested
-    /// iolist arguments are rejected to prevent stack overflows.
-    #[error("chardata list nesting depth {depth} exceeded the hard cap of {cap}")]
-    ChardataDepthExceeded { depth: usize, cap: usize },
-
     /// A `~s`, `~c` or `~~` directive carried a field width smaller than its
     /// precision. OTP's `io_lib_format:string/6` and `char/5` guard their
     /// last clause on `F >= P` and offer no clause below it, so the call
