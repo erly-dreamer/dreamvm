@@ -1944,6 +1944,7 @@ name = "erly-erldist-tokio"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "criterion 0.8.2",
  "erly-epmd-tokio",
  "erly-erldist",
  "erly-erldist-blocking",

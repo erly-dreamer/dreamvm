@@ -27,3 +27,11 @@ erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+# Small-message RTT benchmark plus the transport-floor decomposition that
+# bounds what an alternate socket backend (io_uring et al) could win. See
+# docs/crates/erly-erldist-tokio.md "Performance budget".
+[[bench]]
+name = "dist_rtt"
+harness = false
