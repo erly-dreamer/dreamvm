@@ -379,6 +379,32 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **Monitoring a remote pid without a distribution identity is dropped
+  silently.** `apply_process_monitor` in `dreamvm-sched` returns
+  `RemoteUnsupported` for an external target when the VM has no distribution
+  identity, before recording anything in `monitors_out`. Every substrate
+  monitor pushes `HostOp::Monitor` with no `ack`, and `apply_host_monitor`
+  discards the outcome, so the caller sees success and the reference never
+  fires. `erlang:monitor/2` delivers an immediate `noconnection` DOWN in the
+  equivalent situation. Newly reachable from the global registry host, which
+  now monitors remote registrations as well as local ones; the distributed
+  path itself is complete (`MONITOR_P` out, `MONITOR_P_EXIT` and nodedown
+  `noconnection` in). Either surface the refusal through an ack or synthesize
+  the `noconnection` DOWN the way the unreachable-peer path already does.
+- **Ejected example builds cache a vendored erly that nothing invalidates.**
+  `dreamvm build --eject` extracts `dreamvm-cli`'s embedded source zip into
+  `<eject>/.dreamvm/source/{dreamvm,erly}`, and the assembled workspace
+  compiles against that copy rather than the sibling checkouts. Both lower
+  layers are sound -- `embed_source` emits a per-file `cargo:rerun-if-changed`
+  for every packed erly file, and the extraction step prunes and rewrites the
+  tree byte-exactly on each run -- but nothing regenerates
+  `examples/*/build/assembled/` outside an explicit
+  `cargo xtask check-<example>` run, and no recipe cleans it. Between runs the
+  tree is a frozen snapshot with no relationship to erly, which has already
+  misled source searches. Decide whether the eject step should be cleaned by a
+  recipe, stamped against its inputs, or left uncached; separately,
+  `add_source_tree` emits no directory-level `rerun-if-changed`, so an erly
+  file that is *added* rather than modified does not repack the zip.
 - **Host eval entry ignores native BIF precedence.** `spawn_apply_trampoline`
   in `dreamvm-sched` resolves `module:function/arity` against the loaded module
   table only; it never consults `self.env.bifs`. Every route through that
