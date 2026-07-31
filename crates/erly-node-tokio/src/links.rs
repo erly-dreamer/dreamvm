@@ -59,9 +59,10 @@ impl LinkRegistry {
     /// Whether `pid` appears in the registry (has at least one link).
     ///
     /// Used by `NodeCore::knows_local_pid` to recognise pids that are real
-    /// OTP processes on this node but carry no subscribed mailbox (e.g.
-    /// erpc-hosted pids accepted via `SPAWN_REQUEST`). Such pids are known to
-    /// the node solely through their links and monitors.
+    /// OTP processes on this node but carry no subscribed mailbox (e.g. a
+    /// host-spawned pid accepted for a `SPAWN_REQUEST` that carried `link`).
+    /// Such pids are known to the node solely through their links and
+    /// monitors.
     pub(crate) fn has_pid(&self, pid: &Pid) -> bool {
         self.links.contains_key(pid)
     }

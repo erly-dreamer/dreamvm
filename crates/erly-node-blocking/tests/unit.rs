@@ -6244,6 +6244,108 @@ fn spawn_defer_timeout_fresh_stash_not_swept() {
 }
 
 // ---------------------------------------------------------------------------
+// A link-only accepted SPAWN_REQUEST leaves a trace the node can see
+// ---------------------------------------------------------------------------
+
+/// `spawn_opt(Node, M, F, A, [link])` -- link requested, monitor NOT -- is the
+/// shape that used to leave an accepted local pid with no mailbox, no link and
+/// no monitor. Monitoring it then fabricated a `noproc` for a live process.
+///
+/// OTP records the link on the SPAWNING side: `erts_parse_spawn_opts` turns the
+/// request's `link` option into `SPO_LINK` (`erl_process.c:12256-12259`) and
+/// `erl_create_process`'s `SPO_LINK` branch (`erl_process.c:13061-13069`)
+/// inserts a `ERTS_LNK_TYPE_DIST_PROC` link to `parent_id` before the reply
+/// goes out with `ERTS_DIST_SPAWN_FLAG_LINK` (`erl_process.c:13100-13106`).
+/// `send_spawn_reply` now does the same, so `knows_local_pid` sees the pid and
+/// the requester gets the exit signal it asked for.
+#[test]
+fn link_only_accepted_spawn_is_monitorable_without_a_fabricated_noproc() {
+    use erly_erldist::{MonitorTarget, SpawnOption};
+
+    let cookie = "link_only_spawn_cookie";
+    let node_name_str = "linkonlynode@127.0.0.1";
+    let peer_name_str = "linkonlypeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let req_ref = make_ref_for_peer(peer_name_str);
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: req_ref.clone(),
+            from: make_pid_for_peer(peer_name_str, 1),
+            group_leader: make_pid_for_peer(peer_name_str, 2),
+            module: Atom::known("some_module"),
+            function: Atom::known("some_fun"),
+            arity: 0,
+            // Link, deliberately without Monitor: the gap this covers.
+            options: vec![SpawnOption::Link],
+            arg_list: erly_etf::Term::Nil,
+            trace_token: None,
+        })
+        .expect("send spawn request");
+
+    let events = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::SpawnRequest { .. }),
+        500,
+    );
+    let surfaced_ref = events
+        .iter()
+        .find_map(|e| match e {
+            NodeEvent::SpawnRequest { request } => Some(request.ref_.clone()),
+            _ => None,
+        })
+        .expect("expected SpawnRequest event");
+
+    // Accept with a bare local pid and NO mailbox -- the host-spawned shape.
+    let spawned_pid = node.local_pid();
+    node.reply_spawn_request(
+        &surfaced_ref,
+        SpawnResponse::Accepted {
+            pid: spawned_pid.clone(),
+        },
+    )
+    .expect("reply_spawn_request");
+
+    assert!(
+        !node.is_process_alive(&spawned_pid),
+        "sanity: the accepted pid has no mailbox, so is_process_alive says no"
+    );
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "sanity: the request carried no `monitor`, so no monitor was recorded"
+    );
+
+    // Monitor it. The pid is a live process; no DOWN may be fabricated.
+    let watcher = node.local_pid();
+    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
+    node.monitor(watcher, MonitorTarget::Pid(spawned_pid))
+        .expect("monitor the accepted pid");
+
+    assert!(
+        matches!(watcher_mb.try_recv(), Ok(None)),
+        "a live link-only spawned pid must not produce a fabricated noproc DOWN"
+    );
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        1,
+        "the monitor is recorded and fires when the pid's exit arrives"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // Node::start_supervisor_blocking allocates a real local pid + mailbox
 // ---------------------------------------------------------------------------
 

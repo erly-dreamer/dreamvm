@@ -1240,9 +1240,9 @@ impl NodeCore {
                     // permanently unfireable row and hang any caller awaiting
                     // the DOWN. `knows_local_pid` -- not `is_process_alive` --
                     // is the process-table analogue here: it also counts pids
-                    // known only through links or monitors (erpc-hosted pids
-                    // accepted via SPAWN_REQUEST carry no mailbox but are real
-                    // processes), so a live one never gets a fabricated
+                    // known only through links or monitors (a host-spawned pid
+                    // accepted for a SPAWN_REQUEST carries no mailbox but is a
+                    // real process), so a live one never gets a fabricated
                     // `noproc`.
                     if !self.knows_local_pid(&to_pid) {
                         self.fire_local_monitor_down(
@@ -3066,6 +3066,24 @@ impl NodeCore {
                         MonitorTarget::Pid(pid.clone()),
                     );
                 }
+                // Record the accepted-spawn link. OTP establishes it on the
+                // SPAWNING side, inside `erl_create_process` itself: the
+                // inbound request's `link` option is parsed into `SPO_LINK`
+                // (`erl_process.c:12256-12259`, `erts_parse_spawn_opts`), and
+                // the `SPO_LINK` branch (`erl_process.c:13061-13069`) inserts
+                // a `ERTS_LNK_TYPE_DIST_PROC` link between the new process and
+                // `parent_id` -- the remote requester -- BEFORE the reply goes
+                // out with `ERTS_DIST_SPAWN_FLAG_LINK` set
+                // (`erl_process.c:13100-13106`). Link and monitor are
+                // independent: `spawn_opt(N, M, F, A, [link, monitor])`
+                // establishes both, and the requester then observes both an
+                // EXIT signal and a DOWN. Without this the accepted pid is a
+                // real process the node has no record of -- its exit never
+                // reaches the requester, and `knows_local_pid` would report it
+                // dead.
+                if link_requested {
+                    self.link_registry.add(to.clone(), pid.clone());
+                }
                 (
                     SpawnResult::Spawned(pid.clone()),
                     SpawnReplyFlags::from_raw(
@@ -3465,7 +3483,7 @@ impl NodeCore {
         // (erl_bif_info.c, `process_info_aux`). Erly's substrate has no
         // standalone "all local pids" registry; a pid is known if it has a
         // mailbox subscription OR appears in the link/monitor registries
-        // (the latter catches erpc-hosted pids accepted via SPAWN_REQUEST,
+        // (the latter catches host-spawned pids accepted for a SPAWN_REQUEST,
         // which are real OTP processes from the cluster's perspective but
         // never get a local mailbox slot).
         if !self.is_local_pid(pid) || !self.knows_local_pid(pid) {
@@ -3953,11 +3971,12 @@ impl NodeCore {
         // Find every local pid linked to a pid on the disconnected peer.
         //
         // We iterate the link_registry directly rather than scanning
-        // mailbox subscriptions, because erpc-hosted local pids (spawned
-        // via SPAWN_REQUEST with Linked flag) appear in the link registry
-        // without ever subscribing a mailbox -- scanning subscriptions
-        // alone would skip their link cleanup and leak the noconnection
-        // exit signal that their cluster-side counterparts expect.
+        // mailbox subscriptions, because host-spawned local pids (accepted
+        // for a SPAWN_REQUEST that carried `link`, whose link
+        // `send_spawn_reply` records) appear in the link registry without
+        // ever subscribing a mailbox -- scanning subscriptions alone would
+        // skip their link cleanup and leak the noconnection exit signal
+        // that their cluster-side counterparts expect.
         let down_reason = Atom::known("noconnection");
         let down_term = Term::Atom(down_reason);
 
@@ -4083,10 +4102,12 @@ impl NodeCore {
     /// monitor registries. The substrate has no standalone "all allocated
     /// pids" tracker, so this is the union of every place a real OTP
     /// process leaves a trace: subscribed mailbox (the usual case), link
-    /// (for erpc-hosted pids spawned via SPAWN_REQUEST that the substrate
-    /// learnt about via `Linked` flag on the accepted spawn), or monitor
+    /// (the accepted-spawn link `send_spawn_reply` records when the inbound
+    /// SPAWN_REQUEST carried `link`, plus any ordinary `link/1`), or monitor
     /// (the accepted-spawn monitor recorded under the spawn `request_id`
-    /// in `send_spawn_reply`).
+    /// in `send_spawn_reply`). A host-spawned pid answering a SPAWN_REQUEST
+    /// never subscribes a mailbox, so the latter two are what keep it from
+    /// reading as dead.
     ///
     /// Caller must check `is_local_pid(pid)` first; this helper does NOT
     /// validate the node atom or creation.

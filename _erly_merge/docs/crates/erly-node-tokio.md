@@ -147,12 +147,20 @@ loop.
   The liveness predicate for the pid case is `NodeCore::knows_local_pid`
   (mailbox subscription, client route, link registry, or monitor
   registry), not the narrower `is_process_alive` (mailbox or client
-  route). An erpc-hosted pid accepted via `SPAWN_REQUEST` carries no
+  route). A host-spawned pid accepted for a `SPAWN_REQUEST` carries no
   mailbox but is a real process, and giving it a fabricated `noproc`
-  would be worse than the stranded row this closes. A pid cannot die
-  between the check and the record: `monitor` runs under the `NodeCore`
-  mutex for its whole body, so no exit, peer event, or teardown can
-  interleave.
+  would be worse than the stranded row this closes. What keeps such a
+  pid visible is the accept-time bookkeeping in `send_spawn_reply`: the
+  monitor when the request carried `monitor`, and the link when it
+  carried `link`. OTP records the link on the spawning side too --
+  `erts_parse_spawn_opts` turns the option into `SPO_LINK`
+  (`erl_process.c:12256-12259`) and `erl_create_process`'s `SPO_LINK`
+  branch (`erl_process.c:13061-13069`) inserts a
+  `ERTS_LNK_TYPE_DIST_PROC` link to the requester before the reply goes
+  out with `ERTS_DIST_SPAWN_FLAG_LINK` (`erl_process.c:13100-13106`). A
+  pid cannot die between the check and the record: `monitor` runs under
+  the `NodeCore` mutex for its whole body, so no exit, peer event, or
+  teardown can interleave.
 
   Caller-visible consequence: a bare `Node::local_pid()` identity is not a
   process. Minting one and monitoring it without `spawn_local`-ing or
@@ -182,6 +190,16 @@ loop.
   the driver; no trait method is async.
 - `Node::reply_spawn_request(ref_, response)` -- answer a stashed
   inbound `SPAWN_REQUEST` by ref; async wrapper over the guard method.
+  On accept, the node records what the original request asked for,
+  mirroring OTP's `erl_create_process`: a monitor from the requester
+  keyed by the spawn `request_id` when the request carried `monitor`
+  (`erl_process.c:13071-13082`), and a link between the requester and
+  the accepted pid when it carried `link`
+  (`erl_process.c:13061-13069`). Both are independent;
+  `spawn_opt(N, M, F, A, [link, monitor])` establishes both, and the
+  requester then observes an EXIT signal and a DOWN. These entries are
+  also the node's only trace of an accepted pid that never subscribes a
+  mailbox -- see the `knows_local_pid` note under `Node::monitor`.
 - `Node::link(from, target)` / `Node::unlink(from, target)` --
   register / deregister a local link. Local link targets must be pids
   issued by this node. Mailbox-less issued pids are accepted for hosted

@@ -350,9 +350,12 @@ impl NodeCore {
     /// appears in the link or monitor registries. The node has no standalone
     /// "all allocated pids" tracker, so this is the union of every place a
     /// real OTP process leaves a trace: subscribed mailbox (the usual case),
-    /// client route (a node-bound capability client), link, or monitor (an
-    /// erpc-hosted pid accepted via `SPAWN_REQUEST` never gets a local
-    /// mailbox slot but is a real process from the cluster's perspective).
+    /// client route (a node-bound capability client), link, or monitor. A
+    /// host-spawned pid accepted for a `SPAWN_REQUEST` never gets a local
+    /// mailbox slot but is a real process from the cluster's perspective;
+    /// [`send_spawn_reply`](Self::send_spawn_reply) records its link when the
+    /// request carried `link` and its monitor when it carried `monitor`, and
+    /// those two entries are what keep it from reading as dead here.
     ///
     /// This is the node's process-table analogue, and the predicate
     /// [`monitor`](Self::monitor) uses to decide whether a local pid target
@@ -1121,6 +1124,10 @@ impl NodeCore {
             SpawnResponse::Accepted { pid } if handle.monitor => Some(pid.clone()),
             _ => None,
         };
+        let link_pid = match &response {
+            SpawnResponse::Accepted { pid } if handle.link => Some(pid.clone()),
+            _ => None,
+        };
         let (result, flags) = match response {
             SpawnResponse::Accepted { pid } => (
                 SpawnResult::Spawned(pid),
@@ -1146,6 +1153,22 @@ impl NodeCore {
                     target: MonitorTarget::Pid(pid),
                 },
             );
+        }
+        // Record the accepted-spawn link. OTP establishes it on the SPAWNING
+        // side, inside `erl_create_process` itself: the inbound request's
+        // `link` option is parsed into `SPO_LINK` (`erl_process.c:12256-12259`,
+        // `erts_parse_spawn_opts`), and the `SPO_LINK` branch
+        // (`erl_process.c:13061-13069`) inserts a `ERTS_LNK_TYPE_DIST_PROC`
+        // link between the new process and `parent_id` -- the remote requester
+        // -- before the reply goes out with `ERTS_DIST_SPAWN_FLAG_LINK` set
+        // (`erl_process.c:13100-13106`). Link and monitor are independent:
+        // `spawn_opt(N, M, F, A, [link, monitor])` establishes both, and the
+        // requester then observes both an EXIT signal and a DOWN. Without this
+        // the accepted pid is a real process the node has no record of -- its
+        // exit never reaches the requester, and `knows_local_pid` would report
+        // it dead.
+        if let Some(pid) = link_pid {
+            self.links.add(handle.to.clone(), pid);
         }
         Ok(())
     }
@@ -1369,9 +1392,10 @@ impl NodeCore {
                     // hang any caller awaiting the DOWN. `knows_local_pid` --
                     // not `is_process_alive` -- is the process-table analogue
                     // here: it also counts pids known only through links or
-                    // monitors (erpc-hosted pids accepted via SPAWN_REQUEST
-                    // carry no mailbox but are real processes), so a live one
-                    // never gets a fabricated `noproc`.
+                    // monitors (a host-spawned pid accepted for a
+                    // SPAWN_REQUEST carries no mailbox but is a real
+                    // process), so a live one never gets a fabricated
+                    // `noproc`.
                     if !self.knows_local_pid(&to) {
                         self.fire_local_monitor_down(
                             &from,
@@ -2931,6 +2955,76 @@ mod tests {
             core.monitor_registry_len(),
             1,
             "the monitor is recorded and will fire when the pid's exit arrives"
+        );
+    }
+
+    /// `spawn_opt(Node, M, F, A, [link])` -- link requested, monitor NOT -- is
+    /// the shape that used to leave an accepted local pid with no mailbox, no
+    /// link and no monitor. Monitoring it then fabricated a `noproc` for a live
+    /// process.
+    ///
+    /// OTP records the link on the SPAWNING side: `erts_parse_spawn_opts` turns
+    /// the request's `link` option into `SPO_LINK`
+    /// (`erl_process.c:12256-12259`) and `erl_create_process`'s `SPO_LINK`
+    /// branch (`erl_process.c:13061-13069`) inserts a `ERTS_LNK_TYPE_DIST_PROC`
+    /// link to `parent_id` before the reply goes out with
+    /// `ERTS_DIST_SPAWN_FLAG_LINK` (`erl_process.c:13100-13106`).
+    #[test]
+    fn link_only_accepted_spawn_is_monitorable_without_a_fabricated_noproc() {
+        let mut core = core();
+        let watcher = core.local_pid();
+        let mut mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+
+        let handle = SpawnRequestHandle {
+            peer: node_name("peer@127.0.0.1"),
+            request_id: core.local_ref(),
+            to: Pid::new(Atom::known("peer@127.0.0.1"), 7, 0, 2),
+            // Link, deliberately without monitor: the gap this covers.
+            link: true,
+            monitor: false,
+            stashed_at: Instant::now(),
+        };
+
+        // Accept with a bare local pid and NO mailbox -- the host-spawned
+        // shape. No peer is connected, so the reply itself drops silently
+        // (`send_to_peer_if_connected`); the accept-time bookkeeping still runs.
+        let spawned = core.local_pid();
+        core.send_spawn_reply(
+            &handle,
+            SpawnResponse::Accepted {
+                pid: spawned.clone(),
+            },
+        )
+        .expect("an absent peer is not an error on this path");
+
+        assert!(!core.is_process_alive(&spawned), "sanity: no mailbox");
+        assert_eq!(
+            core.monitor_registry_len(),
+            0,
+            "sanity: the request carried no `monitor`, so no monitor was recorded"
+        );
+        assert!(
+            core.knows_local_pid(&spawned),
+            "the accept-time link is the node's only trace of this live process"
+        );
+
+        core.monitor(watcher, MonitorTarget::Pid(spawned))
+            .expect("monitor the accepted pid");
+
+        assert!(
+            mailbox.try_recv().expect("try_recv").is_none(),
+            "a live link-only spawned pid must not produce a fabricated noproc DOWN"
+        );
+        assert_eq!(
+            core.monitor_registry_len(),
+            1,
+            "the monitor is recorded and fires when the pid's exit arrives"
         );
     }
 
