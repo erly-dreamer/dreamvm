@@ -5,12 +5,14 @@
 %% should be portable across the supported peer-OTP range; pin a specific
 %% major in the xtask command if a test ever needs to be version-sensitive.
 %%
-%% NOTE on the race fix: the F-0004 / F-0007 commit (847de884) added a
-%% receive-with-after-0 drain inside the `{nodedown, _}` arm of
-%% `anchor_loop/2`. The race test `nodedown_drains_pending_dismiss_test`
-%% below uses `erlang:suspend_process/1` to stage both messages in the
-%% mailbox before the anchor runs its first `receive`, then resumes the
-%% process and verifies the dismiss arm fires (no actions run).
+%% NOTE on the race fix: the `{nodedown, _}` arm of `anchor_loop/2`
+%% carries a receive-with-after-0 drain, so a `{dismiss, _}` or
+%% `{cleanup, _}` already sitting in the mailbox when nodedown arrives
+%% is honoured instead of losing to it. The race test
+%% `nodedown_drains_pending_dismiss_test` below uses
+%% `erlang:suspend_process/1` to stage both messages in the mailbox
+%% before the anchor runs its first `receive`, then resumes the process
+%% and verifies the dismiss arm fires (no actions run).
 
 -module(erly_companion_tests).
 

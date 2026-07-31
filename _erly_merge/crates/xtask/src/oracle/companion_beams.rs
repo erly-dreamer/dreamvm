@@ -327,12 +327,12 @@ const COMPANION_TEST_DIR_REL: &str = "../erly-companion-beams/companion/test";
 /// Compile the companion source AND the EUnit test source against the
 /// pinned test OTP major and run `eunit:test/2` over the test module.
 ///
-/// Race-coverage tests live here (the `{nodedown, _}` drain of
-/// `{dismiss, _}` / `{cleanup, _}` from commit 847de884, and the
-/// `monitor_node/2` notalive guard from the same commit) because they
-/// exercise message-ordering shapes that the Rust-side unit tests
-/// cannot reach. The EUnit runner is the smallest infrastructure that
-/// makes such tests possible.
+/// Race-coverage tests live here -- the `{nodedown, _}` arm's drain of
+/// an already-queued `{dismiss, _}` / `{cleanup, _}`, and the
+/// `monitor_node/2` notalive guard -- because they exercise
+/// message-ordering shapes that the Rust-side unit tests cannot reach.
+/// The EUnit runner is the smallest infrastructure that makes such
+/// tests possible.
 pub fn test_companion_beams() -> Result<(), String> {
     let dir = xtask_dir();
     let matrix = otp_matrix::load()?;
