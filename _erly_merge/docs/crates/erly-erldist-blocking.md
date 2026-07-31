@@ -627,6 +627,14 @@ that want to weave the connection into an event loop.
 
 ### Re-exports
 
+`EnqueueError` is re-exported alongside `Adapter` / `AsyncAdapter`:
+`AsyncAdapter::enqueue` returns `Result<(), EnqueueError<Self::Error>>`,
+so anyone implementing the re-exported trait has to be able to name it.
+The re-export gate cannot see that class -- it deliberately skips trait
+*method* signatures -- and a downstream consumer hit it by having to add
+`erly-erldist` as a direct dependency to implement an adapter reached
+through the dist client crates.
+
 In addition to the `erly-erldist` protocol types and
 `erly_epmd_blocking::AddressFamily`, the crate root re-exports
 `NodeDownReason` and `TrafficObserver` (from `erly-erldist`),

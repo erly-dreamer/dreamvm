@@ -870,6 +870,9 @@ deferred for concrete engineering reasons.
   and `ClientCertVerifier` traits, `VerifyError`, the four
   PEM helper functions, `ConfigError`, and
   `TlsDistBlockingError` implemented per the surface above.
+  Re-exports of `EnqueueError` from `erly-erldist` -- part of the
+  `AsyncAdapter::enqueue` contract, which the re-export gate cannot
+  see because it skips trait method signatures.
   Re-exports of `DistConnectionEvent`, `CloseReason`,
   `TickConfig`, `TimeoutStage`, `AcceptDecision`,
   `ClockSource`, `SharedIfaceProvider`, and `AddressFamily`

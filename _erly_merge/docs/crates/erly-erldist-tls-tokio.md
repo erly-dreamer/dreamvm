@@ -355,6 +355,10 @@ directly.
 - `pub struct TlsDistConnection<S = TcpStream>` with the bounds on
   `S`; `pub type TcpTlsDistConnection = TlsDistConnection<TcpStream>;`
   for callers that prefer an explicit name.
+- Re-export of `EnqueueError` (from `erly-erldist`): part of the
+  `AsyncAdapter::enqueue` contract, so anyone implementing the
+  re-exported trait can name it without a direct `erly-erldist` dep.
+  The gate does not see this class -- it skips trait method signatures.
 - Re-exports of `TrafficObserver` (from `erly-erldist`),
   `erly_symbols::NodeName`, and `erly_epmd_tokio::EpmdTokioError`
   -- respectively the argument of `set_traffic_observer`, the return of

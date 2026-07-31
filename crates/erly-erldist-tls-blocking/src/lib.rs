@@ -127,8 +127,8 @@ mod verifier;
 
 pub use erly_erldist::{
     Adapter, AdapterWaker, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag,
-    DFlags, DistError, DistEvent, DistMessage, Framing, HandshakeIdentity, HandshakeRole,
-    LocalAsyncAdapter, MonitorTarget, PeerInfo, TrafficObserver,
+    DFlags, DistError, DistEvent, DistMessage, EnqueueError, Framing, HandshakeIdentity,
+    HandshakeRole, LocalAsyncAdapter, MonitorTarget, PeerInfo, TrafficObserver,
 };
 
 // `TlsConfig::verify` and the handshake entry points take a `NodeName`.

@@ -29,10 +29,18 @@ I/O driver.
 // Re-exports from erly-erldist.
 pub use erly_erldist::{
     AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
-    DFlag, DFlags, DistError, DistEvent, DistMessage, HandshakeIdentity,
-    HandshakeRole, LocalAsyncAdapter, MonitorTarget, NodeDownReason, PeerInfo,
-    TrafficObserver,
+    DFlag, DFlags, DistError, DistEvent, DistMessage, EnqueueError,
+    HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget,
+    NodeDownReason, PeerInfo, TrafficObserver,
 };
+
+`EnqueueError` is part of the `AsyncAdapter` contract, not of this
+crate's own signatures: `enqueue` returns
+`Result<(), EnqueueError<Self::Error>>`, so anyone implementing the
+re-exported trait has to be able to name it. The re-export gate cannot
+see that class -- it deliberately skips trait *method* signatures --
+and a downstream consumer hit it by having to add `erly-erldist` as a
+direct dependency to implement `AsyncAdapter` reached through here.
 
 // Re-exports from erly-epmd-tokio. `EpmdTokioError` is what
 // `DistTokioError::EpmdLookup` carries.

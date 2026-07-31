@@ -106,8 +106,8 @@ pub mod waker;
 // dependency.
 pub use erly_erldist::{
     Adapter, AdapterWaker, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag,
-    DFlags, DistError, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter,
-    MonitorTarget, NodeDownReason, PeerInfo, TrafficObserver,
+    DFlags, DistError, DistEvent, DistMessage, EnqueueError, HandshakeIdentity, HandshakeRole,
+    LocalAsyncAdapter, MonitorTarget, NodeDownReason, PeerInfo, TrafficObserver,
 };
 
 // `local_node_name` and the handshake entry points hand back / take a
