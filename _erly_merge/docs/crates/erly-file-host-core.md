@@ -349,6 +349,21 @@ The two modules are intentional API surface; their evolution follows the
 same pre-1.0 rename-freely posture as the rest of the crate. See the
 `code-host-core` `code_ops` module for the sibling pattern.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands back or demands is
+nameable from the crate root, so a consumer needs no direct dependency on
+the defining crate:
+
+- `FileInfo`, `FileTimeFormat`, `PosixError` (from `erly-file`) -- the
+  vocabulary every `fs_ops` and `posix` signature speaks in.
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  substrate contract the drive methods are bounded on, and the event
+  `handle_event` / `handle_device_event` take.
+- `Term` (from `erly-etf`) -- `apply_result_message`'s argument and return.
+- `Pid` (from `erly-symbols`) -- the device pid `handle_device_event` routes
+  by.
+
 ### Runtime execution seam
 
 `FileHost::handle_event` remains the convenient synchronous entry
@@ -509,6 +524,10 @@ v0.1 ships:
   link itself. An unknown `{time, _}` atom round-trips to
   `FileError::BadArg`, and the stat-first ordering is pinned
   (missing path -> `enoent`, not `badarg`).
+- **Re-exports**: `FileInfo`, `FileTimeFormat`, `PosixError` (from
+  `erly-file`); `NodeSubstrate`, `SubstrateEvent` (from
+  `erly-node-substrate`); `Term` (from `erly-etf`); `Pid` (from
+  `erly-symbols`).
 - **Posix mapping coverage**: `std::io::Error` kinds -> `PosixError` ->
   atom round-trip (`PosixError::from_atom_str(to_atom_str(p)) == p`);
   asserted against the documented OTP posix set.
