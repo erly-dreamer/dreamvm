@@ -120,13 +120,6 @@ erly-cluster	erly_system_info::SystemFlagPrevious	todo:pre-dates-the-gate
 erly-cluster	erly_system_info::SystemInfo	todo:pre-dates-the-gate
 erly-cluster	erly_system_info::SystemInfoKey	todo:pre-dates-the-gate
 erly-cluster	erly_system_info::SystemInfoValue	todo:pre-dates-the-gate
-erly-cluster-blocking	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
-erly-cluster-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-cluster-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-cluster-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-cluster-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-cluster-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-cluster-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_cluster::ClusterError	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_cluster::ReplyParseError	todo:pre-dates-the-gate
 erly-cluster-fanout	erly_dist_pool_blocking::Pool	todo:pre-dates-the-gate
@@ -146,13 +139,6 @@ erly-cluster-mutate	erly_supervisor::SupervisorError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::AtomError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-cluster-tokio	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
-erly-cluster-tokio	erly_erldist_tokio::DistConnection	todo:pre-dates-the-gate
-erly-cluster-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-cluster-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-cluster-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-cluster-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-cluster-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-code	erly_etf::Term	todo:pre-dates-the-gate
 erly-code	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-code-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate

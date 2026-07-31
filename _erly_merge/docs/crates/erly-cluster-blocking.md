@@ -333,7 +333,13 @@ blocking-adapter shape).
   `erly-cluster` first.
 - **Re-export of typed shapes.** Like every other `-blocking`, this crate
   `pub use`s the relevant types from `erly-cluster` so callers
-  don't need a second dep for the typed reply shapes.
+  don't need a second dep for the typed reply shapes. The same applies
+  to the connection and identity vocabulary the client hands back:
+  `Adapter`, `DFlags`, `HandshakeIdentity`, `HandshakeRole`,
+  `NodeDownReason` and `PeerInfo` from `erly-erldist`; `ConnectOptions`,
+  `DistBlockingError` and `DistConnection` from `erly-erldist-blocking`;
+  `Rpc` and `ZeroCreation` from `erly-rpc`; `Atom`, `NodeName` and `Pid`
+  from `erly-symbols`; `Term` from `erly-etf`.
 - **`probe()` as a first-class method, not a hidden helper.** Matches
   the `TraceClient::probe` pattern. Useful both for the realotp test
   helper and for production callers that need a liveness check.

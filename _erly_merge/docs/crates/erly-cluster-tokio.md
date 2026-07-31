@@ -218,13 +218,18 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 - `erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription}`
 - `erly_etf::Term` (returned by `globally_registered_names` /
   `whereis_globally`)
-- `erly_symbols::NodeName` (canonical identity, returned by `nodes` /
-  `nodes_filtered`)
+- `erly_symbols::{Atom, NodeName, Pid}` (canonical identities: `NodeName`
+  from `nodes` / `nodes_filtered`, `Atom` from `probe` and taken by
+  `whereis` / `application_*`, `Pid` from `process_list` and taken by
+  `process_info` / `is_alive`)
 - `erly_net_kernel::{DistState, NameDomain, NameType, NetTicktime,
   NodeName as KernelNodeName, StartedKind}`
 - `erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole,
-  PeerInfo}`
-- `erly_erldist_tokio::ConnectOptions`
+  NodeDownReason, PeerInfo}`
+- `erly_erldist_tokio::{ConnectOptions, DistConnection, DistTokioError}`
+  (`DistConnection` is the default adapter of `ClusterTokioClient<A>`)
+- `erly_rpc::{Rpc, ZeroCreation}` (taken by `with_adapter`; returned by
+  `connect` on a `creation == 0` identity)
 
 ## Out of scope
 
