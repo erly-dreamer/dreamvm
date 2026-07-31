@@ -438,6 +438,14 @@ clock-skew correction (TTB does not do it either).
   as documented.
 - Per-node trace decode composes `erly_trace_events::events`
   verbatim.
+- Re-exports: the full `erly-trace-events` event vocabulary
+  (`TraceEvent`, `TraceEventKind`, `TraceMessage`, `Tracee`,
+  `Timestamp`, `TimestampUnit`, `SeqTraceMessage`, `SeqTraceInfo`,
+  `SeqEndpoint`, `SeqLabel`, `SeqSerial`, `GcInfo`, `SendTarget`,
+  `ReceiveMessage`, `ExceptionClass`, `PortRunningWhat`, `Mfa`,
+  `TraceError`), so destructuring `NodeTraceEvent::event` never
+  requires a direct dep; `DecodeError`, `Term` (from `erly-etf`);
+  `Atom`, `Pid` (from `erly-symbols`).
 - Merge ordering by timestamp matches `ttb:format/1`'s
   default behaviour.
 - Real-fixture corpus: at least one committed TTB session

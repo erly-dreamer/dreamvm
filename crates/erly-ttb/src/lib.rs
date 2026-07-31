@@ -117,6 +117,21 @@ pub use integrity::{
 pub use metadata::{PidInfo, TtbMetadata, parse_metadata};
 pub use session::{NodeEntry, NodeTraceEvent, TtbSession, open};
 
-// Re-export the core trace-event type so callers do not need to
-// pull in erly-trace-events directly.
-pub use erly_trace_events::TraceEvent;
+// Re-export the full trace-event vocabulary so callers do not need to
+// pull in erly-trace-events directly. `NodeTraceEvent::event` is a
+// `TraceEvent`, and destructuring it reaches `TraceMessage`,
+// `TraceEventKind`, `Tracee`, `Timestamp`, and the per-kind payload
+// types; re-exporting only `TraceEvent` left every one of those
+// unnameable. `TraceError` is the boxed source of `TtbError::Trace`.
+pub use erly_trace_events::{
+    ExceptionClass, GcInfo, Mfa, PortRunningWhat, ReceiveMessage, SendTarget, SeqEndpoint,
+    SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TimestampUnit, TraceError,
+    TraceEvent, TraceEventKind, TraceMessage, Tracee,
+};
+
+// Re-export the term and identity types carried by public fields and
+// error variants (`TtbMetadata::{config, pid_info}`, `PidInfo`,
+// `NodeTraceEvent::node`, `TtbError::{MetadataEtf, Trace, UnknownNode}`)
+// so callers need no direct `erly-etf` / `erly-symbols` dependency.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_symbols::{Atom, Pid};
