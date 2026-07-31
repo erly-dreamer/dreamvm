@@ -288,33 +288,38 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Ok(b)
     }
 
+    /// Read exactly `N` bytes as a fixed-size array, advancing the cursor.
+    ///
+    /// One bounds check covers all `N` bytes, and the array type feeds
+    /// `from_be_bytes` directly -- no fallible slice conversion, so there is
+    /// no unreachable-panic arm to justify.
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let arr = *self
+            .remaining()
+            .first_chunk::<N>()
+            .ok_or(DecodeError::Truncated)?;
+        self.pos += N;
+        Ok(arr)
+    }
+
     fn read_u16(&mut self) -> Result<u16, DecodeError> {
-        let hi = self.read_u8()? as u16;
-        let lo = self.read_u8()? as u16;
-        Ok((hi << 8) | lo)
+        Ok(u16::from_be_bytes(self.read_array()?))
     }
 
     fn read_u32(&mut self) -> Result<u32, DecodeError> {
-        let a = self.read_u8()? as u32;
-        let b = self.read_u8()? as u32;
-        let c = self.read_u8()? as u32;
-        let d = self.read_u8()? as u32;
-        Ok((a << 24) | (b << 16) | (c << 8) | d)
+        Ok(u32::from_be_bytes(self.read_array()?))
     }
 
     fn read_i32(&mut self) -> Result<i32, DecodeError> {
-        Ok(self.read_u32()? as i32)
+        Ok(i32::from_be_bytes(self.read_array()?))
     }
 
     fn read_u64(&mut self) -> Result<u64, DecodeError> {
-        let hi = self.read_u32()? as u64;
-        let lo = self.read_u32()? as u64;
-        Ok((hi << 32) | lo)
+        Ok(u64::from_be_bytes(self.read_array()?))
     }
 
     fn read_f64(&mut self) -> Result<f64, DecodeError> {
-        let bits = self.read_u64()?;
-        Ok(f64::from_bits(bits))
+        Ok(f64::from_be_bytes(self.read_array()?))
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&[u8], DecodeError> {
@@ -929,10 +934,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
     fn decode_new_fun(&mut self) -> Result<DecodeStep, DecodeError> {
         let size = self.read_u32()?;
         let arity = self.read_u8()?;
-        let uniq: [u8; 16] = self
-            .read_bytes(16)?
-            .try_into()
-            .expect("read_bytes(16) returned exactly 16 bytes");
+        let uniq: [u8; 16] = self.read_array()?;
         let index = self.read_u32()?;
         let num_free = self.read_u32()?;
         if num_free > 255 {

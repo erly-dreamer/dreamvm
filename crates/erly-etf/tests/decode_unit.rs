@@ -1231,6 +1231,98 @@ fn empty_input() {
     assert_eq!(decode_with_prefix(&[]).unwrap_err(), DecodeError::Truncated);
 }
 
+// ---------------------------------------------------------------------------
+// Multi-byte integer reads
+//
+// The decoder's read_u16 / read_u32 / read_i32 / read_u64 / read_f64 all go
+// through one `read_array::<N>` helper. These pin the two properties that
+// helper has to hold: big-endian byte order with the right signedness at the
+// extremes of each width, and a Truncated error when fewer than N bytes
+// remain (one byte short, the case a per-byte reader would get right by
+// accident).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn integer_ext_boundary_values() {
+    // INTEGER_EXT (tag 98) carries a signed 32-bit big-endian value.
+    // i32::MIN and -1 are the cases a u32 read without the signed
+    // reinterpretation would get wrong.
+    for n in [0i32, -1, 1, 255, i32::MIN, i32::MAX] {
+        let mut v = vec![98];
+        v.extend_from_slice(&n.to_be_bytes());
+        assert_eq!(
+            decode_with_prefix(&with_prefix(v)).unwrap(),
+            Term::Integer(n),
+            "INTEGER_EXT {n} did not decode"
+        );
+    }
+}
+
+#[test]
+fn small_integer_ext_boundary_values() {
+    // SMALL_INTEGER_EXT (tag 97) is an unsigned byte; 255 must not sign-extend.
+    for n in [0u8, 1, 127, 128, u8::MAX] {
+        assert_eq!(
+            decode_with_prefix(&with_prefix(vec![97, n])).unwrap(),
+            Term::SmallInteger(n),
+            "SMALL_INTEGER_EXT {n} did not decode"
+        );
+    }
+}
+
+#[test]
+fn new_float_ext_boundary_values() {
+    // NEW_FLOAT_EXT (tag 70) carries the IEEE-754 bit pattern big-endian.
+    for f in [
+        0.0f64,
+        -0.0,
+        1.0,
+        -1.0,
+        f64::MIN,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+    ] {
+        let mut v = vec![70];
+        v.extend_from_slice(&f.to_be_bytes());
+        let decoded = decode_with_prefix(&with_prefix(v)).unwrap();
+        let Term::Float(got) = decoded else {
+            panic!("NEW_FLOAT_EXT {f} decoded to {decoded:?}");
+        };
+        assert_eq!(
+            f64::from(got).to_bits(),
+            f.to_bits(),
+            "NEW_FLOAT_EXT {f} did not decode bit-exactly"
+        );
+    }
+}
+
+#[test]
+fn truncated_u16_width_read() {
+    // ATOM_UTF8_EXT (tag 118) reads a u16 length; one byte of the two.
+    assert_eq!(
+        decode_with_prefix(&with_prefix(vec![118, 0])).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+#[test]
+fn truncated_u32_width_read() {
+    // BINARY_EXT (tag 109) reads a u32 length; three bytes of the four.
+    assert_eq!(
+        decode_with_prefix(&with_prefix(vec![109, 0, 0, 0])).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+#[test]
+fn truncated_u64_width_read() {
+    // NEW_FLOAT_EXT (tag 70) reads eight bytes; seven of the eight.
+    assert_eq!(
+        decode_with_prefix(&with_prefix(vec![70, 0, 0, 0, 0, 0, 0, 0])).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
 #[test]
 fn only_version_byte() {
     // Just the version byte, no term follows.
