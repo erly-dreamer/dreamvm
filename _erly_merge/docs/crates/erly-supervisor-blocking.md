@@ -153,6 +153,25 @@ impl<A: Adapter> SupervisorClient<A> {
 }
 ```
 
+### Re-exports
+
+Everything the client's own surface hands a caller is nameable from this
+crate's root, so no caller needs a second dependency to spell a type it
+was given:
+
+- The `erly-supervisor` codec surface (typed shapes, encoders, parsers,
+  `SupervisorError`, `TermDescription`, `RpcEnvelope`) per ADR 0017's
+  API-stability commitment.
+- `Adapter`, `ConnectOptions`, `DistBlockingError`, `DistConnection`
+  (from `erly-erldist-blocking`) and `DFlags`, `HandshakeIdentity`,
+  `HandshakeRole`, `PeerInfo` (from `erly-erldist`) -- the connection
+  vocabulary `connect` takes and `SupervisorClient`'s generic parameter
+  defaults to.
+- `Rpc` and `ZeroCreation` (from `erly-rpc`) -- the `with_adapter`
+  argument and the `ZeroCreation` error payload.
+- `Term` (from `erly-etf`), `Atom`, `NodeName`, `Pid` (from
+  `erly-symbols`) -- the query surface's own argument and return types.
+
 ## Out of scope
 
 ### Out of domain

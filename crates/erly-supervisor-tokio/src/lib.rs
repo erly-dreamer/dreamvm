@@ -110,6 +110,18 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use erly_rpc::SpawnNotNegotiated;
 
 // Re-export dist / connection types callers compose with, matching the
-// blocking sibling's pattern.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+// blocking sibling's pattern. `AsyncAdapter` is the bound on
+// `SupervisorClient`'s own generic parameter, so a caller cannot spell the
+// type without it.
+pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
+
+// `Rpc` is an argument to `with_adapter`; `ZeroCreation` and `Term` are
+// payloads of `SupervisorClientError` variants. Re-exported so a caller
+// does not need `erly-rpc` / `erly-etf` as direct deps to name them.
+pub use erly_etf::Term;
+pub use erly_rpc::{Rpc, ZeroCreation};
+
+// The identity vocabulary the client's own methods speak: `connect` takes
+// a `NodeName`, `get_callback_module` takes a `Pid` and returns an `Atom`.
+pub use erly_symbols::{Atom, NodeName, Pid};

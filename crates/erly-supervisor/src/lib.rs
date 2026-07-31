@@ -125,3 +125,10 @@ pub use types::{
     AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpecValidation,
     ChildState, ChildType, RestartChildOk, StartChildResult, SupervisorTimeout,
 };
+
+// The wire vocabulary this codec's own surface hands back: `ChildSpec::id`
+// and every `sup_ref` / `id` argument is a `Term`, `Modules::List` carries
+// `Atom`s, and `sup_pid` takes a `Pid`. Re-exported so a caller does not
+// need `erly-etf` / `erly-symbols` as direct deps to name them.
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, Pid};

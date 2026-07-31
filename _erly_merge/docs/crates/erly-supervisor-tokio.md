@@ -194,6 +194,22 @@ implemented. `BadRpc` is lifted top-level by the `From<SupervisorError>`
 impl; all other codec variants pass through to their matching client
 variants. Explicit `match` arm (not `#[from]`) per the family convention.
 
+### Re-exports
+
+Matching the blocking sibling: everything the client's own surface hands
+a caller is nameable from this crate's root.
+
+- The `erly-supervisor` codec surface (typed shapes, `TermDescription`).
+- `AsyncAdapter`, `DFlags`, `HandshakeIdentity`, `HandshakeRole`,
+  `PeerInfo` (from `erly-erldist`) and `ConnectOptions`,
+  `DistTokioError` (from `erly-erldist-tokio`) -- `AsyncAdapter` is the
+  bound on `SupervisorClient`'s own generic parameter and
+  `DistTokioError` is the `Connect` error payload.
+- `ClosedReason`, `ShutdownResult` (from `erly-rpc-tokio`) and `Rpc`,
+  `SpawnNotNegotiated`, `ZeroCreation` (from `erly-rpc`).
+- `Term` (from `erly-etf`), `Atom`, `NodeName`, `Pid` (from
+  `erly-symbols`) -- the query surface's own argument and return types.
+
 ## Out of scope
 
 ### Out of domain

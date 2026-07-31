@@ -117,4 +117,14 @@ pub use erly_supervisor::{
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
+
+// `Rpc` is an argument to `with_adapter`; `ZeroCreation` and `Term` are
+// payloads of `SupervisorClientError` variants. Re-exported so a caller
+// does not need `erly-rpc` / `erly-etf` as direct deps to name them.
+pub use erly_etf::Term;
+pub use erly_rpc::{Rpc, ZeroCreation};
+
+// The identity vocabulary the client's own methods speak: `connect` takes
+// a `NodeName`, `get_callback_module` takes a `Pid` and returns an `Atom`.
+pub use erly_symbols::{Atom, NodeName, Pid};

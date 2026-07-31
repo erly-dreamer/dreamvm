@@ -421,6 +421,17 @@ cannot fail.
    the proper list in `{Module, Function, Args}`; non-empty start arguments
    are never replaced with `[]`.
 
+### Re-exports
+
+- `RpcEnvelope` (from `erly-rpc`) -- the return type of every encoder.
+- `TermDescription` (from `erly-etf`) -- carried by `SupervisorError`
+  decode variants.
+- `Term` (from `erly-etf`), `Atom` and `Pid` (from `erly-symbols`) -- the
+  wire vocabulary the encoders take and the typed shapes carry
+  (`ChildSpec::id`, `Modules::List`, `sup_pid`). Re-exported at the crate
+  root so a caller pattern-matching those shapes does not need
+  `erly-etf` / `erly-symbols` as direct dependencies.
+
 ## Out of scope
 
 ### Out of domain
