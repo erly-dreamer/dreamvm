@@ -298,9 +298,13 @@ state machine:
 ## Test coverage
 
 `tests/strategies.rs` -- integration tests against a real `erly-node-blocking`
-`Node` with real child pids. The `start_fn` subscribes a child mailbox so
+`Node` with real child pids. Every `start_fn` subscribes a child mailbox so
 `Node::exit` and `node.terminate_local` fire genuine DOWN signals to the
-supervisor.
+supervisor -- and so the child is a process the node has a trace of at all:
+`register_started_child` monitors the pid it is handed, and `Node::monitor`
+answers a monitor on an untraced local pid with an immediate `noproc` DOWN,
+so a bare `local_pid()` child models one that died the instant it was
+registered.
 
 - `one_for_one` start/count, duplicate-id rejection, permanent restarts on
   abnormal/normal exit.

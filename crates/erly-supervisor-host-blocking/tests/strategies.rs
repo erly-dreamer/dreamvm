@@ -88,11 +88,6 @@ fn with_dynamic_node(
         .expect("Node spawn is infallible")
 }
 
-/// A `start_fn` that allocates a local pid and returns it.
-fn simple_start_fn(node: &mut Node) -> Result<StartOutcome, StartError> {
-    Ok(StartOutcome::Started(node.local_pid()))
-}
-
 /// A `start_fn` that increments a shared counter, then allocates a local pid
 /// AND subscribes a mailbox for it.
 ///
@@ -118,6 +113,14 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn<Node> {
 /// `Node::exit` delivers real DOWN signals. The mailbox handle is dropped (the
 /// node's manager keeps the subscription alive), so the child stays a live,
 /// non-trapping process that dies on `shutdown` or `kill`.
+///
+/// The default child starter for this suite, and the subscription is why.
+/// `register_started_child` monitors the pid it is handed, and `Node::monitor`
+/// answers a monitor on a local pid the node has no trace of with an immediate
+/// `noproc` DOWN (OTP `bif.c`'s `monitor` BIF, `local_process:` label). A bare
+/// `local_pid()` child reports itself dead the moment it is registered; a test
+/// using one passes only for as long as it never drains the supervisor's own
+/// mailbox. `counting_start_fn` was fixed for exactly this reason.
 fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, StartError> {
     let pid = node.local_pid();
     let _mb = node
@@ -151,7 +154,7 @@ fn test_modules() -> Modules {
 fn permanent_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
         id: Atom::known(id),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
@@ -164,7 +167,7 @@ fn permanent_spec(id: &str) -> ChildSpec<Node> {
 fn temporary_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
         id: Atom::known(id),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Temporary,
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
@@ -681,7 +684,7 @@ fn intensity_exceeded_stops_supervisor() {
 
     let spec = ChildSpec {
         id: Atom::known("crashy"),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
@@ -761,7 +764,7 @@ fn terminate_child_removes_temporary_spec() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
     let tmp_spec = ChildSpec {
         id: Atom::known("tmp"),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Temporary,
         shutdown: Shutdown::BrutalKill,
         child_type: ChildType::Worker,
@@ -809,7 +812,7 @@ fn which_children_returns_full_snapshot() {
 
     let sup_spec = ChildSpec {
         id: Atom::known("nested_sup"),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Infinity,
         child_type: ChildType::Supervisor,
@@ -851,7 +854,7 @@ fn count_children_distinguishes_types() {
 
     let sup_spec = ChildSpec {
         id: Atom::known("nested_sup"),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Infinity,
         child_type: ChildType::Supervisor,
@@ -1036,7 +1039,7 @@ fn simple_one_for_one_terminate_child_by_id_rejected() {
     let mut node = test_node();
     let shared = ChildSpec {
         id: Atom::known("dyn_worker"),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
@@ -1069,7 +1072,7 @@ fn which_children_reports_modules() {
 
     let dyn_mods_spec = ChildSpec {
         id: Atom::known("evt_mgr"),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Infinity,
         child_type: ChildType::Worker,
@@ -1107,7 +1110,7 @@ fn closure_child_without_static_modules_reports_dynamic() {
     // Closure child: no MFA -> Dynamic is the OTP-faithful modules sentinel.
     let spec = ChildSpec {
         id: Atom::known("closure_worker"),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
         child_type: ChildType::Worker,
@@ -1135,7 +1138,7 @@ fn simple_one_for_one_which_children_id_is_undefined() {
     let mut node = test_node();
     let shared = ChildSpec {
         id: Atom::known("dyn_worker"),
-        start_fn: Arc::new(simple_start_fn),
+        start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
         child_type: ChildType::Worker,
