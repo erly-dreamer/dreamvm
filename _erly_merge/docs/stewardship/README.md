@@ -14,6 +14,20 @@ takes seriously, the disciplines that hold them up, and the
 directions that are explicitly out of scope. They should outlive
 any particular finding, proposal, or working pass.
 
+**Principles, not statute.** These steer; they are not set in
+stone. Their job is to make the default choice the good one so
+that most decisions do not need re-litigating -- which is most
+valuable early, when there is no precedent to reason from. A
+principle yields to a stronger reason, and the bar for that is
+evidence, not preference: a measurement, an OTP behaviour we
+verified, a case the principle's author did not have. When one
+does yield, revise the doc in the same change as the code, and
+say what moved -- so the next reader inherits the better rule
+rather than a contradiction between the doc and the tree. Two
+things to avoid in both directions: treating a principle as
+unchallengeable when the evidence has moved, and reading a
+narrowly-scoped rule more broadly than it is written.
+
 A dense summary of every doc in this directory lives in the
 project's top-level `AGENTS.md` "Stewardship" section. The files
 below are the authority on each axis when an axis is in play.

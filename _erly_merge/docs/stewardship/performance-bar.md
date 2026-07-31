@@ -55,6 +55,38 @@ periodic wakeups (timer-based liveness probes, periodic
 fan-out, etc.) implement them as on-demand triggers, not as
 constant ticks.
 
+**This bounds the idle state, not every form of spinning.**
+Every clause above is qualified: *idle* draw, activity *in the
+absence of real I/O*, *periodic* wakeups, *constant* ticks.
+Spinning briefly while an operation is genuinely outstanding is
+none of those, and reading this section as a blanket ban on
+busy-polling is a misreading that has already cost one design
+decision.
+
+OTP itself ships bounded busy-wait, on by default, as a tunable:
+`-sbwt` sets the scheduler busy-wait threshold, with `-sbwtdcpu`
+and `-sbwtdio` for the dirty schedulers
+(`erts/emulator/beam/erl_init.c`). The defaults are `medium` for
+normal schedulers and `short` for both dirty kinds
+(`erts/emulator/beam/erl_process.c`). A BEAM scheduler spins
+before it sleeps; matching that is parity, not deviation.
+
+So a spin-then-park design is permitted where it earns its
+place, provided all four hold:
+
+- **The steady idle state is still parked.** Nothing outstanding
+  means no spinning, and the Pi-class ~zero-idle budget above is
+  unchanged.
+- **The spin is bounded**, by a threshold rather than running
+  until work arrives. Prefer OTP's shape -- named tiers a
+  deployment can pick -- over a raw microsecond count.
+- **The default is conservative.** A Pi-class deployment must not
+  regress by upgrading; if in doubt, default it off and let the
+  latency-sensitive caller opt in.
+- **It is measured**, to the same standard as anything else here.
+  A spin that does not clear the measurement noise floor is
+  burning power for nothing.
+
 Per-`with_peer` latency at the blocking pool: target single-
 digit microseconds (channel send + pipe write + scheduler
 wakeup). At the tokio pool: similar (task wakeup + channel
