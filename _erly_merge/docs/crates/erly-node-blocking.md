@@ -292,6 +292,22 @@ ecosystem follows their lead):
   A watcher with no subscribed mailbox drops the DOWN -- it can
   observe nothing.
 
+- `monitor` / `monitor_named` across a peer this node has not
+  connected to: an immediate `noconnection` DOWN to the caller,
+  and nothing recorded. Nothing here connects on demand, and
+  `on_peer_disconnect` is the only thing that turns a recorded
+  remote monitor into `noconnection` -- so a row recorded for a
+  peer that never connected can never fire, and the caller waits
+  on the ref forever. OTP answers on the spot: `monitor/2`'s
+  `remote_process:` label runs `erts_dsig_prepare`, and on
+  `ERTS_DSIG_PREP_NOT_ALIVE` / `ERTS_DSIG_PREP_NOT_CONNECTED`
+  calls `erts_monitor_set_dead_dist` then
+  `erts_proc_sig_send_monitor_down(NULL, id, &mdp->u.target,
+  am_noconnection)`. The `{Name, Node}` tuple form reaches the
+  same label, so the named path is covered by the same clause.
+  The DOWN object for the named form carries the *target* node,
+  not this one.
+
   The liveness predicate for the pid case is `knows_local_pid`
   (mailbox subscription, link registry, or monitor registry),
   not the narrower `is_process_alive` (mailbox only). A

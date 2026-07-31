@@ -1431,7 +1431,28 @@ impl NodeCore {
                     );
                     return Ok(ref_);
                 } else if let Some(peer_node) = pid_node_name(&to) {
-                    // Remote pid: send MonitorP to the peer if connected.
+                    if !self.peer_senders.contains_key(&peer_node) {
+                        // Not connected, and nothing here connects on demand.
+                        // Recording the monitor would strand a row nothing can
+                        // fire: `on_peer_disconnect` is the only thing that
+                        // turns a remote monitor into `noconnection`, and no
+                        // disconnect can arrive for a peer that never
+                        // connected. OTP fires it on the spot -- `bif.c`'s
+                        // `remote_process:` label runs `erts_dsig_prepare`,
+                        // and on `ERTS_DSIG_PREP_NOT_ALIVE` /
+                        // `ERTS_DSIG_PREP_NOT_CONNECTED` calls
+                        // `erts_monitor_set_dead_dist` then
+                        // `erts_proc_sig_send_monitor_down(..., am_noconnection)`.
+                        self.fire_local_monitor_down(
+                            &from,
+                            ref_.clone(),
+                            MonitorTarget::Pid(to),
+                            None,
+                            Term::Atom(Atom::known("noconnection")),
+                        );
+                        return Ok(ref_);
+                    }
+                    // Remote pid on a connected peer: ask it to watch.
                     let msg = DistMessage::MonitorP {
                         from: from.clone(),
                         to: MonitorTarget::Pid(to.clone()),
@@ -1488,7 +1509,20 @@ impl NodeCore {
         target_node: NodeName,
     ) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
-        // Send MonitorP to the peer if connected; silently skip if absent.
+        if !self.peer_senders.contains_key(&target_node) {
+            // Same reasoning as the remote-pid arm of `monitor`: an
+            // unconnected peer can never produce the disconnect that would
+            // fire this row, and OTP's `{Name, Node}` form reaches the same
+            // `remote_process:` label, so it answers `noconnection` here too.
+            self.fire_local_monitor_down(
+                &from,
+                ref_.clone(),
+                MonitorTarget::Name(name),
+                Some(&target_node),
+                Term::Atom(Atom::known("noconnection")),
+            );
+            return Ok(ref_);
+        }
         let msg = DistMessage::MonitorP {
             from: from.clone(),
             to: MonitorTarget::Name(name.clone()),
@@ -2807,6 +2841,14 @@ mod tests {
                 trap_exit: false,
             },
         );
+        // The peer has to be connected: `monitor_named` against an
+        // unconnected node answers `noconnection` on the spot and records
+        // nothing, so there would be no side entry to clear.
+        let (peer_sender, _peer_rx) = sender(1, PeerDirection::Outbound);
+        assert!(matches!(
+            core.register_peer(peer.clone(), peer_sender),
+            RegisterPeer::Inserted
+        ));
         let name = Atom::known("some_service");
         let mref = core
             .monitor_named(watcher.clone(), name.clone(), peer.clone())
@@ -2978,6 +3020,117 @@ mod tests {
             core.monitor_registry_len(),
             1,
             "the monitor is recorded and will fire when the pid's exit arrives"
+        );
+    }
+
+    /// A pid on a node this core has never connected to must fire an
+    /// immediate `noconnection` and record nothing.
+    ///
+    /// Nothing here connects on demand, and `on_peer_disconnect` is the only
+    /// thing that turns a recorded remote monitor into `noconnection` -- so a
+    /// row recorded for a peer that never connected can never fire, and the
+    /// caller waits on the ref forever. OTP answers on the spot: `bif.c`'s
+    /// `remote_process:` label runs `erts_dsig_prepare`, and on
+    /// `ERTS_DSIG_PREP_NOT_ALIVE` / `ERTS_DSIG_PREP_NOT_CONNECTED` calls
+    /// `erts_monitor_set_dead_dist` then
+    /// `erts_proc_sig_send_monitor_down(..., am_noconnection)`.
+    #[test]
+    fn monitor_of_pid_on_unconnected_peer_fires_noconnection() {
+        let mut core = core();
+        let watcher = core.local_pid();
+        let mut mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+
+        let stranger = Pid::new(node_name("nowhere@127.0.0.1").as_atom().clone(), 7, 0, 3);
+        assert!(!core.is_local_pid(&stranger), "sanity: not ours");
+        assert_eq!(core.peer_count(), 0, "sanity: no peer is connected");
+
+        let ref_ = core
+            .monitor(watcher, MonitorTarget::Pid(stranger.clone()))
+            .expect("monitor returns a ref even for an unreachable target");
+
+        match mailbox
+            .try_recv()
+            .expect("try_recv")
+            .expect("noconnection DOWN must already be queued")
+        {
+            MailboxEvent::MonitorDown {
+                ref_: got_ref,
+                target,
+                reason,
+            } => {
+                assert_eq!(got_ref, ref_);
+                assert_eq!(
+                    target,
+                    erly_node_substrate::MonitorDownTarget::Pid(stranger),
+                    "a pid-target monitor reports the bare pid as the DOWN object"
+                );
+                assert_eq!(reason, Term::Atom(Atom::known("noconnection")));
+            }
+            other => panic!("expected MonitorDown, got {other:?}"),
+        }
+
+        assert_eq!(
+            core.monitor_registry_len(),
+            0,
+            "nothing could ever fire this row, so it must not be recorded"
+        );
+    }
+
+    /// `{Name, Node}` against an unconnected node is the same case: OTP's
+    /// tuple form falls through to the very same `remote_process:` label, so
+    /// it answers `noconnection` too. The DOWN object carries the *target*
+    /// node, not this one.
+    #[test]
+    fn monitor_named_on_unconnected_peer_fires_noconnection() {
+        let mut core = core();
+        let watcher = core.local_pid();
+        let mut mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+
+        let peer = node_name("nowhere@127.0.0.1");
+        let name = Atom::known("some_server");
+        assert_eq!(core.peer_count(), 0, "sanity: no peer is connected");
+
+        let ref_ = core
+            .monitor_named(watcher, name.clone(), peer.clone())
+            .expect("monitor_named returns a ref even for an unreachable node");
+
+        match mailbox
+            .try_recv()
+            .expect("try_recv")
+            .expect("noconnection DOWN must already be queued")
+        {
+            MailboxEvent::MonitorDown {
+                ref_: got_ref,
+                target,
+                reason,
+            } => {
+                assert_eq!(got_ref, ref_);
+                assert_eq!(
+                    target,
+                    erly_node_substrate::MonitorDownTarget::Name { name, node: peer },
+                    "the DOWN object names the target node, not the local one"
+                );
+                assert_eq!(reason, Term::Atom(Atom::known("noconnection")));
+            }
+            other => panic!("expected MonitorDown, got {other:?}"),
+        }
+
+        assert_eq!(
+            core.monitor_registry_len(),
+            0,
+            "nothing could ever fire this row, so it must not be recorded"
         );
     }
 

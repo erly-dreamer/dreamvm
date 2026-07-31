@@ -867,6 +867,114 @@ fn is_process_alive_true_for_stale_creation_pid() {
 /// `erts_proc_sig_send_monitor_down(NULL, target, &mdp->u.target, am_noproc)`
 /// without any wire traffic (`bif.c:802-816`). Without the special case the
 /// monitor falls to the remote branch, where our own node name is never in
+/// A pid on a node this node has never connected to must fire an immediate
+/// `noconnection` and record nothing.
+///
+/// Nothing here connects on demand, and `on_peer_disconnect` is the only thing
+/// that turns a recorded remote monitor into `noconnection` -- so a row
+/// recorded for a peer that never connected can never fire, and the caller
+/// waits on the ref forever. OTP answers on the spot: `bif.c`'s
+/// `remote_process:` label runs `erts_dsig_prepare`, and on
+/// `ERTS_DSIG_PREP_NOT_ALIVE` / `ERTS_DSIG_PREP_NOT_CONNECTED` calls
+/// `erts_monitor_set_dead_dist` then
+/// `erts_proc_sig_send_monitor_down(..., am_noconnection)`.
+#[test]
+fn monitor_of_pid_on_unconnected_peer_fires_noconnection() {
+    use erly_erldist::MonitorTarget;
+
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+
+    let watcher = node.local_pid();
+    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
+
+    let peer = erly_symbols::NodeName::parse("nowhere@127.0.0.1").expect("valid node name");
+    let stranger = Pid::new(peer.as_atom().clone(), 7, 0, 3);
+    assert!(!node.is_local_pid(&stranger), "sanity: not ours");
+
+    let ref_ = node
+        .monitor(watcher.clone(), MonitorTarget::Pid(stranger.clone()))
+        .expect("monitor returns a ref even for an unreachable target");
+
+    match watcher_mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("noconnection DOWN must already be queued")
+    {
+        MailboxEvent::MonitorDown {
+            ref_: got_ref,
+            target,
+            reason,
+        } => {
+            assert_eq!(got_ref, ref_);
+            assert_eq!(
+                target,
+                erly_node_substrate::MonitorDownTarget::Pid(stranger.clone()),
+                "a pid-target monitor reports the bare pid as the DOWN object"
+            );
+            assert_eq!(reason, Term::Atom(Atom::known("noconnection")));
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
+
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "nothing could ever fire this row, so it must not be recorded"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// `{Name, Node}` against an unconnected node is the same case: OTP's tuple
+/// form falls through to the very same `remote_process:` label, so it answers
+/// `noconnection` too. The DOWN object carries the *target* node, not this one.
+#[test]
+fn monitor_named_on_unconnected_peer_fires_noconnection() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+
+    let watcher = node.local_pid();
+    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
+
+    let peer = erly_symbols::NodeName::parse("nowhere@127.0.0.1").expect("valid node name");
+    let name = Atom::known("some_server");
+
+    let ref_ = node
+        .monitor_named(watcher.clone(), name.clone(), peer.clone())
+        .expect("monitor_named returns a ref even for an unreachable node");
+
+    match watcher_mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("noconnection DOWN must already be queued")
+    {
+        MailboxEvent::MonitorDown {
+            ref_: got_ref,
+            target,
+            reason,
+        } => {
+            assert_eq!(got_ref, ref_);
+            assert_eq!(
+                target,
+                erly_node_substrate::MonitorDownTarget::Name {
+                    name: name.clone(),
+                    node: peer.clone()
+                },
+                "the DOWN object names the target node, not the local one"
+            );
+            assert_eq!(reason, Term::Atom(Atom::known("noconnection")));
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
+
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "nothing could ever fire this row, so it must not be recorded"
+    );
+
+    node.shutdown().unwrap();
+}
+
 /// `peer_registry` -- no MONITOR_P goes out, and the recorded row can never
 /// fire.
 #[test]
@@ -2653,10 +2761,14 @@ fn process_info_monitors_remote_named_target_uses_remote_node() {
         .subscribe(watcher.clone())
         .expect("subscribe fresh pid");
 
-    // Monitor a registered name on a remote peer. The peer need not be
-    // connected for the monitor registry to record the target node.
+    // Monitor a registered name on a remote peer. The peer has to be
+    // connected: `monitor_named` against an unconnected node answers
+    // `noconnection` on the spot and records nothing, so there would be no
+    // registry entry to inspect.
+    let _peer_conn =
+        connect_peer_to_node(&mut node, "peer@127.0.0.1", "test@127.0.0.1", "test_cookie");
     let target_name = Atom::known("some_service");
-    let remote = node_name("other@127.0.0.1");
+    let remote = node_name("peer@127.0.0.1");
     node.monitor_named(watcher.clone(), target_name.clone(), remote.clone())
         .expect("monitor_named");
 
