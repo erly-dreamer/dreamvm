@@ -29,6 +29,7 @@ use dreamvm_bif_pg::term_conv::{
 use dreamvm_bif_pg::{PgBifDispatch, PgScope};
 use dreamvm_error::{Class, NativeOutcome};
 use dreamvm_term::{AtomIndex, ReprOwned, ReprView, Term};
+use erly_erldist::EnqueueError;
 use erly_erldist_tokio::{AsyncAdapter, DFlags, DistEvent, DistMessage};
 use erly_etf::Term as EtfTerm;
 use erly_otp_harness::mock::extract_alias;
@@ -100,6 +101,28 @@ impl AsyncAdapter for ControlledAdapter {
         self.requests
             .send(message)
             .map_err(|_| ControlledAdapterError)
+    }
+
+    /// The outbound seam is an unbounded channel, so queueing is the same
+    /// operation as sending minus the await. The only failure mode is a
+    /// dropped receiver, which is a dead connection rather than backpressure,
+    /// so it maps to `Fatal`; `BufferFull` is unreachable for an unbounded
+    /// queue.
+    fn enqueue(&mut self, message: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+        self.requests
+            .send(message)
+            .map_err(|_| EnqueueError::Fatal(ControlledAdapterError))
+    }
+
+    /// Nothing is ever buffered: `enqueue` hands the message straight to the
+    /// channel, so there is never a residual to push.
+    fn try_flush(&mut self) -> Result<usize, Self::Error> {
+        Ok(0)
+    }
+
+    /// Always zero, for the same reason `try_flush` always flushes nothing.
+    fn pending_write_bytes(&self) -> usize {
+        0
     }
 
     async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {

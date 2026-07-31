@@ -32,6 +32,10 @@ num-bigint = { workspace = true }
 
 [dev-dependencies]
 erly-otp-harness = { workspace = true, features = ["mock-tokio"] }
+# `EnqueueError` names the error half of `AsyncAdapter::enqueue`, which the
+# controlled test adapter implements. `erly-erldist-tokio` re-exports the
+# trait but not that type, so the test names it from the sans-io crate.
+erly-erldist = { workspace = true }
 erly-pg-tokio = { workspace = true }
 # Multi-thread runtime for the real host task and attributed native-trap
 # progress tests.
