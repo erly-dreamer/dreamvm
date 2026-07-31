@@ -308,6 +308,12 @@ the functional surface is complete without them.
 
 - IFF container parser with the surface above and typed errors
   for every malformed-input case.
+- Re-exports: `DecodeError`, `Term` (from `erly-etf`); `Atom`,
+  `AtomError` (from `erly-symbols`). `DebugInfo::Erlang.abstract_code`
+  is a `Term`, `BeamError::EtfDecode` sources a `DecodeError`, every
+  name in the chunk decoders is an `Atom`, and
+  `BeamError::BadAtomConstruction` sources an `AtomError` -- a consumer
+  can name all four without a direct dependency on the defining crate.
 - Atom table pre-decoded at parse time (`AtU8` preferred, `Atom`
   fallback). Construction goes through `Atom::from_utf8` /
   `Atom::from_latin1` in `erly-symbols` so atom-length and

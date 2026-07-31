@@ -111,8 +111,14 @@ pub use decode::{Disassembly, Function, Instruction, SourceLocation, disassemble
 pub use error::DisasmError;
 // `DisasmError::MalformedCompileInfo` carries a `TermDescription` in a
 // public field, so consumers pattern-matching the variant can name the
-// type without taking a direct `erly-etf` dependency.
-pub use erly_etf::TermDescription;
+// type without taking a direct `erly-etf` dependency. The same applies
+// to the rest of the foreign vocabulary this crate hands back:
+// `disassemble` takes a `ParsedBeam`, `DisasmError::ChunkDecode` sources
+// a `BeamError`, `Operand::{BigInteger, Literal}` carry `BigInt` /
+// `Term`, and `Disassembly::module` is an `Atom`.
+pub use erly_beam_format::{BeamError, ParsedBeam};
+pub use erly_etf::{BigInt, Term, TermDescription};
+pub use erly_symbols::Atom;
 pub use opcodes::Opcode;
 pub use operand::{Alloc, AllocKind, Lambda, Operand};
 pub use types::{BeamType, BeamTypeBound, BeamTypeKind, BeamTypeRange};

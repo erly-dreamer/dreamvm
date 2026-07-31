@@ -92,6 +92,13 @@ mod chunk;
 mod error;
 mod iff;
 
+// Foreign types this crate's own surface hands back:
+// `DebugInfo::Erlang.abstract_code` is a `Term`, `BeamError::EtfDecode`
+// sources a `DecodeError`, every function / module name is an `Atom`,
+// and `BeamError::BadAtomConstruction` sources an `AtomError`.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_symbols::{Atom, AtomError};
+
 pub use chunk::{DebugInfo, Export, Import, LineEntry, LineFile, LineTable, Local};
 pub use error::{BeamError, EncodeError};
 pub use iff::{AtomEncoding, ChunkId, ParsedBeam, RawChunk, module_md5_from_chunks};

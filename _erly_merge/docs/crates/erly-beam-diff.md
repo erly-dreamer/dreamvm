@@ -343,6 +343,14 @@ identifies which proplist atom failed.
 
 - `from_parsed_beam` and `diff_modules` implemented; total over
   the documented input shapes.
+- Re-exports: `BeamError`, `Export`, `Import`, `ParsedBeam` (from
+  `erly-beam-format`); `Anno`, `Form`, `ParseError` (from
+  `erly-erl-ast`); `Term`, `TermDescription` (from `erly-etf`);
+  `Atom`, `FunctionRef`, `ModuleRef` (from `erly-symbols`).
+  `from_parsed_beam` takes a `ParsedBeam`, `CompiledModule` carries
+  `Export` / `Import` / `Form` in public fields, and the diff and error
+  types carry the rest -- a consumer reading a `ModuleDiff` can name
+  every one of them from this crate's root.
 - Every diff axis has unit tests covering: same input -> empty
   diff; one-side-only addition; one-side-only removal; both
   changed.

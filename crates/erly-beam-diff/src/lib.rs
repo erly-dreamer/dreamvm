@@ -100,15 +100,23 @@ mod diff;
 mod error;
 mod types;
 
-pub use erly_etf::TermDescription;
+// The foreign vocabulary this crate's own surface hands back:
+// `from_parsed_beam` takes a `ParsedBeam`, `CompiledModule` carries
+// `Export` / `Import` / `Form` in public fields, and the diff and error
+// types carry `Term`, `Anno`, `ParseError` and the `erly-symbols`
+// identity types. Nameable from this root so a consumer reading a
+// `ModuleDiff` needs no direct dep on the crates that define them.
+pub use erly_beam_format::{BeamError, Export, Import, ParsedBeam};
+pub use erly_erl_ast::{Anno, Form, ParseError};
+pub use erly_etf::{Term, TermDescription};
+pub use erly_symbols::{Atom, FunctionRef, ModuleRef};
+
 pub use error::BeamDiffError;
 pub use types::{
     AbsformDiff, AttributeValueDiff, AttributesDiff, BehavioursDiff, CallbacksPresenceDiff,
     CompileInfoDiff, CompiledModule, ExportsDiff, FunctionsPresenceDiff, ImportsDiff, ModuleDiff,
     ModuleNameDiff, RecordFieldsDiff, RecordsDiff,
 };
-
-use erly_beam_format::ParsedBeam;
 
 /// Build a [`CompiledModule`] from a borrowed [`ParsedBeam`].
 ///

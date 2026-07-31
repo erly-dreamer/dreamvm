@@ -192,10 +192,15 @@ pub enum BeamTypeBound {
     PosInf,          // positive infinity
 }
 
-/// Re-exported because `DisasmError::MalformedCompileInfo` carries one
-/// in a public field: a consumer can match the variant without taking a
-/// direct `erly-etf` dependency.
-pub use erly_etf::TermDescription;
+/// Re-exports of the foreign vocabulary this crate hands back, so a
+/// consumer needs no direct dependency on the defining crates:
+/// `disassemble` takes a `ParsedBeam`, `DisasmError::ChunkDecode`
+/// sources a `BeamError`, `DisasmError::MalformedCompileInfo` carries a
+/// `TermDescription`, `Operand::{BigInteger, Literal}` carry `BigInt` /
+/// `Term`, and `Disassembly::module` is an `Atom`.
+pub use erly_beam_format::{BeamError, ParsedBeam};
+pub use erly_etf::{BigInt, Term, TermDescription};
+pub use erly_symbols::Atom;
 ```
 
 `probe()` is not provided: this crate does not detect a file format; it
