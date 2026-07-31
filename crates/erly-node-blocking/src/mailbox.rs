@@ -98,6 +98,11 @@ impl Mailbox {
     /// Returns `Ok(Some(event))` when a message arrives, `Ok(None)` when the
     /// timeout elapses with no message, or `Err(MailboxError::Killed)` if the
     /// subscription was terminated.
+    ///
+    /// Use this when the deadline is doing real work -- a shutdown grace
+    /// window to enforce, a caller-supplied `after`. When there is no
+    /// deadline and the wake would re-check nothing, use
+    /// [`recv_blocking`](Mailbox::recv_blocking) instead.
     pub fn recv(&mut self, timeout: Duration) -> Result<Option<MailboxEvent>, MailboxError> {
         let deadline = Instant::now() + timeout;
         let mut slot = self.slot.lock().expect("mailbox slot lock poisoned");
@@ -119,6 +124,51 @@ impl Mailbox {
                 .wait_timeout(slot, deadline - now)
                 .expect("mailbox slot lock poisoned");
             slot = guard;
+        }
+    }
+
+    /// Wait for a message with no deadline.
+    ///
+    /// Returns `Ok(event)` when one arrives, or `Err(MailboxError::Killed)`
+    /// if the subscription is torn down while waiting. There is no third
+    /// outcome: unlike [`recv`](Mailbox::recv) there is no timeout to elapse.
+    ///
+    /// This is OTP's `receive` with no `after` clause, and it is what a
+    /// caller with genuinely nothing else to do should use. A bounded
+    /// `recv(slice)` in a loop that re-checks nothing on each wake is a tick,
+    /// and `docs/stewardship/performance-bar.md` bounds the idle state to
+    /// ~zero CPU on Pi-class hardware: periodic wakeups are on-demand
+    /// triggers, not constant ticks. Parked on the slot's condvar, this
+    /// costs nothing until something actually happens.
+    ///
+    /// # Interruption
+    ///
+    /// The wait ends on either of the two things that can change the slot:
+    /// an enqueue, or the subscription dying (a `KillSubscription` overflow,
+    /// or a non-trapping EXIT), which surfaces as
+    /// `Err(MailboxError::Killed)`. Both notify the condvar, so neither can
+    /// be missed.
+    ///
+    /// What it will *not* do is wake because someone dropped a `Node`
+    /// handle. `Node` is `!Send`, so a mailbox waited on from the node's own
+    /// thread can only be fed by events already queued before the wait
+    /// began; a mailbox moved to another thread is fed by whichever thread
+    /// drives the node. Wait here only where the event you are waiting for
+    /// is already in flight, or where another thread drives the node.
+    pub fn recv_blocking(&mut self) -> Result<MailboxEvent, MailboxError> {
+        let mut slot = self.slot.lock().expect("mailbox slot lock poisoned");
+        loop {
+            if let Some(reason) = slot.killed_reason.clone() {
+                return Err(MailboxError::Killed { reason });
+            }
+            if let Some(event) = slot.queue.pop_front() {
+                return Ok(event);
+            }
+            slot = self
+                .slot
+                .ready
+                .wait(slot)
+                .expect("mailbox slot lock poisoned");
         }
     }
 
@@ -507,6 +557,96 @@ mod backpressure_tests {
 
         assert!(matches!(
             receiver.join().unwrap(),
+            Err(MailboxError::Killed { reason: observed }) if observed == reason
+        ));
+    }
+
+    /// `recv_blocking` parks with no deadline and still wakes on an enqueue.
+    /// This is the wake path a host with nothing else to do relies on instead
+    /// of a periodic `recv(slice)`.
+    #[test]
+    fn deadline_less_receiver_wakes_on_enqueue() {
+        let p = pid(3);
+        let mut mgr = MailboxManager::new();
+        let (_, mut mailbox) = mgr.subscribe(
+            p.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let receiver = thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            mailbox.recv_blocking()
+        });
+
+        waiting_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        mgr.enqueue(&p, msg(), None);
+
+        assert!(matches!(
+            receiver.join().unwrap(),
+            Ok(MailboxEvent::Message(_))
+        ));
+    }
+
+    /// The interruption half of the contract: a deadline-less wait must still
+    /// be breakable, or a host that parks forever cannot be told to stop.
+    /// Tearing the subscription down is what breaks it.
+    #[test]
+    fn deadline_less_receiver_wakes_when_mailbox_is_killed() {
+        let p = pid(4);
+        let mut mgr = MailboxManager::new();
+        let (_, mut mailbox) = mgr.subscribe(
+            p.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let receiver = thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            mailbox.recv_blocking()
+        });
+
+        waiting_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        let reason = Term::Atom(Atom::known("shutdown"));
+        mgr.kill_slot(&p, reason.clone());
+
+        assert!(matches!(
+            receiver.join().unwrap(),
+            Err(MailboxError::Killed { reason: observed }) if observed == reason
+        ));
+    }
+
+    /// An event queued before the wait began returns without ever parking,
+    /// and a slot already dead returns `Killed` the same way. Both matter for
+    /// the single-threaded case: on a `!Send` `Node` these are the only
+    /// outcomes available.
+    #[test]
+    fn deadline_less_recv_drains_what_is_already_there() {
+        let p = pid(5);
+        let mut mgr = MailboxManager::new();
+        let (_, mut mailbox) = mgr.subscribe(
+            p.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        mgr.enqueue(&p, msg(), None);
+        assert!(matches!(
+            mailbox.recv_blocking(),
+            Ok(MailboxEvent::Message(_))
+        ));
+
+        let reason = Term::Atom(Atom::known("shutdown"));
+        mgr.kill_slot(&p, reason.clone());
+        assert!(matches!(
+            mailbox.recv_blocking(),
             Err(MailboxError::Killed { reason: observed }) if observed == reason
         ));
     }

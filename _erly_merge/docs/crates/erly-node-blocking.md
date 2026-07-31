@@ -841,6 +841,13 @@ impl Mailbox {
     pub fn pid(&self) -> &Pid;
 
     pub fn recv(&mut self, timeout: Duration) -> Result<Option<MailboxEvent>, MailboxError>;
+    /// Wait for a message with no deadline -- OTP's `receive`
+    /// with no `after` clause. Returns when an event arrives or
+    /// `Err(MailboxError::Killed { .. })` when the subscription
+    /// is torn down; there is no timeout to elapse, so there is
+    /// no third outcome. For a caller with nothing to re-check
+    /// on each wake, this parks instead of ticking.
+    pub fn recv_blocking(&mut self) -> Result<MailboxEvent, MailboxError>;
     /// Non-blocking check. Returns
     /// `Err(MailboxError::Killed { .. })` if the subscription
     /// was terminated by a `KillSubscription` policy.
@@ -2431,7 +2438,10 @@ manufacturing a malformed `NodeConfig`) is out of scope.
   in place rather than allocating a second vector.
   An idle `Mailbox::recv` parks on its slot's condition variable;
   enqueue and kill transitions wake it directly, with no sleep-poll
-  loop or fixed latency floor.
+  loop or fixed latency floor. `Mailbox::recv_blocking` parks the
+  same way with no deadline at all, so a caller awaiting an event
+  with no grace window to enforce draws no CPU while it waits
+  rather than re-arming a timer that re-checks nothing.
   Per-peer poll cost is `erly-erldist-blocking::poll`'s cost
   (a single socket read per peer per `poll` slice).
 - **"Don't be embarrassing."** The node is not in any hot
