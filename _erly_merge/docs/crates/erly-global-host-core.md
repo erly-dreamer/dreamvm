@@ -293,20 +293,20 @@ spike's
 foreign `StubSubstrate` from `erly-node-substrate-conformance`. A
 `with_pid` section repeats the cleanup path on the caller-supplied
 construction path -- the host binds the pid it was handed and spawns
-nothing, a `MonitorDown` deletes the registration and frees the reverse
+nothing, the monitors it takes carry that pid as their `from`, a
+`MonitorDown` deletes the registration and frees the reverse
 indexes, and the multi-name opt-in behaves the same -- because that path is
 exactly where a silent "monitors go nowhere" regression would hide. The same
 logic exercised here runs unchanged over a real `erly-node-blocking` /
 `erly-node-tokio` `Node` -- see the bridge crates' `tests/registry.rs`.
 
-**Known stub gap.** `StubSubstrate::demonitor`
-(`erly-node-substrate-conformance/src/stub.rs`) is a no-op that neither
-clears the stub's `monitors` map nor records an op, so no test here can
-observe that `unregister_name` or the overwrite path released the monitor.
-Those assertions live in the bridge crates' `tests/registry.rs`, which read
-`Node::_test_monitor_registry_len` against a real node. Teaching the stub to
-model `demonitor` would let the assertion move down to the substrate-generic
-tier where it belongs.
+Monitor release is asserted at this tier: `StubSubstrate` records what
+`monitor` took (target and `from`) and drops the row on `demonitor`, so
+`unregister_name` and the overwrite path are held to freeing the
+substrate-side monitor, not merely the registry row. The bridge crates'
+`tests/registry.rs` assert the same property through
+`Node::_test_monitor_registry_len` against a real node -- a differential
+across two independent registries, not a stand-in for a missing assertion.
 
 The reverse-index invariant checker is itself tested: seeding a one-line
 drift in `take_registration` (dropping either the `ref_to_name` removal or

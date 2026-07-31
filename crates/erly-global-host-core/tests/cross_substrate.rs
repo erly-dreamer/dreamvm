@@ -13,11 +13,13 @@
 //! that the monitor-driven cleanup (OTP `insert_global_name/6` /
 //! `del_name/2`) works through the same seam.
 //!
-//! **Stub limitation.** `StubSubstrate::demonitor` is a no-op that neither
-//! clears the stub's `monitors` map nor records an op, so no test here can
-//! observe that `unregister_name` / the overwrite path released the monitor.
-//! That assertion lives in the bridge crates' `tests/registry.rs`, which run
-//! against real nodes and read `Node::_test_monitor_registry_len`.
+//! The monitor bookkeeping is observable here: `StubSubstrate` records what
+//! `monitor` took (including the `from` it was taken with) and releases the
+//! row on `demonitor`, so "`unregister_name` released the monitor" is a
+//! stub-tier assertion rather than one that has to be made against a real
+//! node. The bridge crates' `tests/registry.rs` still assert the same thing
+//! through `Node::_test_monitor_registry_len`; that is a differential across
+//! two independent registries, not a workaround.
 
 use erly_etf::Term;
 use erly_global_host_core::{GlobalHost, GlobalHostError};
@@ -362,10 +364,13 @@ fn register_name_monitors_a_remote_pid() {
 /// `erts_proc_sig_send_monitor` fails), so the entry is deleted on the
 /// driver's next turn rather than lingering in `registered_count` forever.
 ///
-/// `StubSubstrate::monitor` does not model the immediate `noproc` itself, so
-/// the DOWN a real node would deliver is synthesised here from the ref the
-/// host allocated. What this pins is the host half: the registration is
-/// monitored (so a `noproc` has a ref to arrive on) and the DOWN frees it.
+/// `StubSubstrate::monitor` models the rule's bookkeeping half -- a monitor on
+/// a target that is already gone records nothing -- but delivers no signals, so
+/// the DOWN a real node would send is synthesised here from
+/// `noproc_monitor_ref`, the ref the host was handed. What this pins is the
+/// host half: the registration is monitored (so a `noproc` has a ref to arrive
+/// on), the substrate leaves no unfireable monitor row behind, and the DOWN
+/// frees the entry.
 #[test]
 fn registering_a_dead_local_pid_is_freed_by_the_noproc_down() {
     let mut stub = StubSubstrate::new("global@stub");
@@ -384,8 +389,13 @@ fn registering_a_dead_local_pid_is_freed_by_the_noproc_down() {
     );
 
     let ref_ = stub
-        .monitor_ref(&pid)
-        .expect("a dead pid is monitored like any other; the noproc rides that ref");
+        .noproc_monitor_ref(&pid)
+        .expect("the host took a monitor; the substrate answered noproc on that ref");
+    assert_eq!(
+        stub.monitor_count(),
+        0,
+        "a noproc monitor records nothing: no unfireable row survives"
+    );
     global.handle_event(SubstrateEvent::MonitorDown {
         ref_,
         target: MonitorDownTarget::Pid(pid),
@@ -474,8 +484,9 @@ fn monitor_down_frees_the_duplicate_pid_gate() {
 
 /// `unregister_name` releases the monitor row, so a DOWN that overtakes it
 /// finds nothing to delete -- OTP's `del_name/2` `[]` branch
-/// (`global.erl:2276-2278`). The stub cannot observe the `demonitor` itself
-/// (its impl is a no-op); the bridge crates assert that against a real node.
+/// (`global.erl:2276-2278`), and OTP's `delete_global_name2/4` calls
+/// `erlang:demonitor(Ref, [flush])` on the way out
+/// (`global.erl:2298-2300`), so the substrate-side row goes too.
 #[test]
 fn down_after_unregister_is_ignored() {
     let mut stub = StubSubstrate::new("global@stub");
@@ -488,6 +499,16 @@ fn down_after_unregister_is_ignored() {
     let ref_ = stub.monitor_ref(&holder).expect("monitored");
 
     global.unregister_name(&mut stub, &name("svc"));
+    assert!(
+        !stub.is_monitored(&ref_),
+        "unregister_name released the substrate-side monitor row too \
+         (OTP delete_global_name2/4's demonitor)"
+    );
+    assert_eq!(
+        stub.monitor_count(),
+        0,
+        "no monitor outlives the registration it was taken for"
+    );
 
     let other = spawn_live(&mut stub);
     global
@@ -523,6 +544,16 @@ fn overwrite_repoints_the_monitor_row() {
     global
         .register_name(&mut stub, name("svc"), live.clone())
         .expect("overwrite the stale entry");
+
+    assert!(
+        !stub.is_monitored(&stale_ref),
+        "the overwrite released the old holder's monitor"
+    );
+    assert_eq!(
+        stub.monitor_refs(&live).len(),
+        1,
+        "and took exactly one for the new holder"
+    );
 
     global.handle_event(monitor_down(stale_ref, &dead));
 
@@ -590,17 +621,32 @@ fn with_pid_binds_the_caller_supplied_identity() {
     let caller = spawn_live(&mut stub);
     let live_before = stub.live_count();
 
-    let global: GlobalHost<()> = GlobalHost::with_pid(caller.clone(), ());
+    let mut global: GlobalHost<()> = GlobalHost::with_pid(caller.clone(), ());
 
     assert_eq!(
         global.self_pid(),
         &caller,
-        "the host's monitor `from` is the caller's pid, not a fresh one"
+        "the host binds the caller's pid, not a fresh one"
     );
     assert_eq!(
         stub.live_count(),
         live_before,
         "with_pid spawns nothing -- that is the whole difference from with_substrate"
+    );
+
+    // And the binding is load-bearing, not decorative: the monitors the host
+    // takes are addressed *from* the caller's pid, so their DOWNs land in the
+    // caller's mailbox. A host that monitored from some other identity would
+    // pass every registry assertion and never see a holder die.
+    let holder = spawn_live(&mut stub);
+    global
+        .register_name(&mut stub, name("svc"), holder.clone())
+        .expect("register over the caller-supplied identity");
+    let ref_ = stub.monitor_ref(&holder).expect("the holder is monitored");
+    assert_eq!(
+        stub.monitor_watcher(&ref_),
+        Some(caller),
+        "the monitor's `from` is the caller-supplied pid"
     );
 }
 

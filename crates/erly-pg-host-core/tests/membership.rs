@@ -410,6 +410,17 @@ fn interleaved_leaves_unwind_one_occurrence_at_a_time() {
     pg.leave(&mut sub, &group("alpha"), &pid)
         .expect("leave the last alpha occurrence");
     assert!(pg.which_groups().is_empty());
+    assert_eq!(
+        sub.monitor_ref(&pid),
+        None,
+        "leaving the last membership released the member monitor -- the \
+         one-monitor-per-pid rule the reverse index exists to make cheap"
+    );
+    assert_eq!(
+        sub.monitor_count(),
+        0,
+        "no monitor outlives the memberships it was taken for"
+    );
 }
 
 /// A DOWN arriving after some memberships were already left cleans up exactly
@@ -432,6 +443,12 @@ fn monitor_down_after_partial_leave_cleans_the_remaining_groups() {
         .expect("leave alpha");
 
     let ref_ = sub.monitor_ref(&pid).expect("still monitored via beta");
+    assert_eq!(
+        sub.monitor_refs(&pid).len(),
+        1,
+        "one monitor per pid, not one per membership: leaving alpha left the \
+         single monitor beta still needs"
+    );
     pg.handle_event(&mut sub, monitor_down_event(ref_, pid.clone()))
         .expect("handle ok");
 
