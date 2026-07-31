@@ -203,8 +203,11 @@ struct AppAccumulator {
     // Single-role entries: (path, offset, len) -- path retained for DuplicatePath reporting.
     app_file: Option<(String, usize, usize)>,
     appup_file: Option<(String, usize, usize)>,
-    beams: BTreeMap<String, (String, usize, usize)>, // module_name -> (path, offset, len)
-    extras: Vec<(String, usize, usize)>,             // (path, offset, len)
+    // module atom -> (offset, len). The module name is converted at classify
+    // time, where the real entry path is still in hand for the error, rather
+    // than held as a `String` per module until `assemble`.
+    beams: BTreeMap<Atom, (usize, usize)>,
+    extras: Vec<(String, usize, usize)>, // (path, offset, len)
 }
 
 impl TarWalker {
@@ -321,13 +324,21 @@ impl TarWalker {
                             detail: "empty module name".into(),
                         });
                     }
-                    let prev = acc
-                        .beams
-                        .insert(module_name.to_owned(), (full_path.to_owned(), offset, len));
-                    if let Some((prev_path, _, _)) = prev {
+                    let module = Atom::from_utf8(module_name.as_bytes()).map_err(|_| {
+                        ReleaseError::BadBeamPath {
+                            path: full_path.to_owned(),
+                            detail: format!(
+                                "module name {module_name:?} exceeds the 255-character atom length limit"
+                            ),
+                        }
+                    })?;
+                    if acc.beams.insert(module, (offset, len)).is_some() {
+                        // Two entries with the same module name under the same
+                        // application necessarily carry the same normalized
+                        // path, so both slots report it.
                         return Err(ReleaseError::DuplicatePath {
                             role: "beam",
-                            paths: vec![prev_path, full_path.to_owned()],
+                            paths: vec![full_path.to_owned(), full_path.to_owned()],
                         });
                     }
                 } else if filename.strip_suffix(".app") == Some(app_name) {
@@ -518,15 +529,7 @@ impl TarWalker {
                 .transpose()?;
 
             let mut beams: BTreeMap<Atom, &'a [u8]> = BTreeMap::new();
-            for (mod_name, (_, off, len)) in acc.beams {
-                let mod_atom = Atom::from_utf8(mod_name.as_bytes()).map_err(|_| {
-                    ReleaseError::BadBeamPath {
-                        path: format!("{}/{}.beam", acc.dir_path, mod_name),
-                        detail: format!(
-                            "module name {mod_name:?} exceeds the 255-character atom length limit"
-                        ),
-                    }
-                })?;
+            for (mod_atom, (off, len)) in acc.beams {
                 let beam_bytes = slice_of(bytes, off, len, &acc.dir_path)?;
                 beams.insert(mod_atom, beam_bytes);
             }
