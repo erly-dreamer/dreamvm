@@ -234,11 +234,14 @@ introduced silent divergence (some local copies mis-described
   `NativeRecord { fields }`, `Binary { bytes }`,
   `BitBinary { bytes, bits_in_last_byte }`, and `OtherShape` (the
   catch-all for `BigInt`, `Float`, `Reference`, `Export`, `NewFun`).
-  `Term::Nil` maps to `List { length: 0 }`, not `OtherShape`. Wider
-  local variants -- e.g. `erly-erl-ast` and `erly-cluster`
-  distinguishing `Reference`, `Export`, `NewFun` -- stay local to
-  those crates because their absform / cluster decoders need the
-  discrimination.
+  `Term::Nil` maps to `List { length: 0 }`, not `OtherShape`. The
+  two pre-consolidation local copies stay local because their
+  decoders need finer discrimination than this set, and they draw
+  the lines differently: `erly-erl-ast` splits out `Float`, `Nil`,
+  `Reference`, `Export`, and `NewFun`; `erly-cluster` splits out
+  `Float`, `Nil`, `Reference`, `BigInt`, `BitBinary`, and a single
+  `Fun` covering both fun shapes. New codec crates re-export this
+  type rather than adding a third dialect.
 - `describe_term(&Term) -> TermDescription` -- the canonical
   conversion. Maps `BigInt` to `OtherShape` (never to `Integer(0)`,
   which actively lies in error messages), and `BitBinary` to its own

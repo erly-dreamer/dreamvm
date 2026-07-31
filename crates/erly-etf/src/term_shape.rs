@@ -266,6 +266,16 @@ fn bigint_to_i64(b: &BigInt) -> Option<i64> {
 // call, key, got })`. This keeps the helpers free of any crate-specific
 // error type while still providing the diagnostic `TermDescription` that
 // those error types carry.
+//
+// `expect_atom` and `expect_pid` return owned clones, deliberately.
+// `erly_symbols::Atom` is an `Arc<str>` and `Pid` is `{ Atom, u32, u32,
+// u32 }`, so the clone is a relaxed refcount bump on one `Arc`, not an
+// allocation. A borrowing `_ref` variant would move that bump to the
+// caller rather than remove it, and would fork the canonical helper set
+// every crate is told to import. Where a borrow genuinely pays --
+// `expect_list_ref` and `expect_tuple_ref`, whose owned form would clone
+// a whole `Vec<Term>` -- the crate already returns `&[Term]`. That is
+// where the line belongs.
 
 /// Expect an `Atom` term; return the cloned atom or the term's shape.
 ///
