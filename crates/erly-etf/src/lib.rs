@@ -76,10 +76,9 @@
 //!
 //! `Term` has an iterative destructor so deeply nested values do not
 //! overflow the Rust call stack. Rust therefore does not allow moving
-//! one field out of an owned `Term`; borrow the field as above, or clone
-//! the value you need. When a parser truly needs to consume compound
-//! children without cloning them, match on `&mut term` and use
-//! [`std::mem::take`] on the child vector.
+//! one field out of an owned `Term`; borrow the field as above, or use
+//! one of the `into_*` helpers described below to consume the term and
+//! take its payload without copying it.
 //!
 //! Debug formatting is stack-safe too. It streams the complete term in
 //! the usual compact enum representation; alternate Debug (`{:#?}`)
@@ -96,6 +95,24 @@
 //! plus [`decode_string`] and [`term_to_u64`] / [`term_to_i64`]
 //! give you a `Result<T, TermDescription>` that surfaces "wrong shape"
 //! as a typed error rather than a silent fallback.
+//!
+//! When the caller already owns the term, the consuming `into_*` family
+//! ([`into_binary`], [`into_bit_binary`], [`into_tuple`], [`into_list`],
+//! [`into_map`], [`into_string`]) returns the same
+//! `Result<T, TermDescription>` but moves the payload out instead of
+//! copying it. Prefer them over `expect_*` plus `.clone()` wherever the
+//! payload is a byte buffer, an element vector, or a term subtree:
+//!
+//! ```
+//! # use erly_etf::{into_binary, Term};
+//! let term = Term::Binary(vec![1, 2, 3]);
+//! // No memcpy: the term's buffer becomes the returned Vec.
+//! assert_eq!(into_binary(term).unwrap(), vec![1, 2, 3]);
+//! ```
+//!
+//! There is deliberately no `into_atom` or `into_pid`: those payloads
+//! are `Arc`-backed identity values, so `expect_atom` / `expect_pid`
+//! already cost a refcount bump and nothing more.
 //!
 //! ## Related crates
 //!
@@ -174,6 +191,6 @@ pub use term::{
 };
 pub use term_shape::{
     TermDescription, decode_string, describe_term, etf_map_get_atom_strict, expect_atom,
-    expect_bool, expect_list_ref, expect_nonneg_integer, expect_pid, expect_tuple_ref, term_to_i64,
-    term_to_u64,
+    expect_bool, expect_list_ref, expect_nonneg_integer, expect_pid, expect_tuple_ref, into_binary,
+    into_bit_binary, into_list, into_map, into_string, into_tuple, term_to_i64, term_to_u64,
 };

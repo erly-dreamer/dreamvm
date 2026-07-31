@@ -79,6 +79,9 @@ covering the OTP-29 tag set we need:
   `BitBinary::new(bytes, bits_in_last_byte)` enforces OTP's
   bit-count rule: `bits_in_last_byte` must be in `1..=8` for
   non-empty bytes, or `0` only for the empty bitstring (`<<>>`).
+  `BitBinary::default()` is that empty bitstring; it exists so
+  `into_bit_binary` can move an owned `BitBinary` out of a `Term`
+  with `std::mem::take`.
 - **Maps.** `MAP_EXT` (116). `Term::Map(Vec<(Term, Term)>)`. Order-
   preserving; OTP rejects duplicate keys at decode time and so do
   we. Encoder preserves insertion order; the OTP guarantee about
@@ -310,6 +313,49 @@ sites `.map_err` to their own error type. Helpers:
   This is the canonical string decoder for BIF replies; `Nil` as the
   empty charlist is explicitly handled.
 
+### Owned-payload decode helpers
+
+The `into_*` family is the consuming counterpart to `expect_*`: same
+`Result<T, TermDescription>` return and the same `.map_err(|got| ...)`
+call-site idiom, but the payload is moved out of the term rather than
+copied out of a borrow. Callers that already own the `Term` should
+reach for these; the `expect_*` form then costs a full copy of the
+payload.
+
+`Term`'s manual `Drop` impl (the iterative destructor) makes
+`match owned { Term::Binary(b) => b }` an E0509 error. Field-level
+`std::mem::take` through `&mut` is the escape and copies nothing; each
+helper does that internally and consumes the `Term` at the seam, so no
+caller is left holding a hollowed-out husk. On mismatch the
+`TermDescription` is built before anything is moved, so the diagnostic
+`resilience.md` requires survives the optimisation.
+
+- `into_binary(Term) -> Result<Vec<u8>, TermDescription>` -- takes the
+  byte buffer out of a `Binary`.
+- `into_bit_binary(Term) -> Result<BitBinary, TermDescription>` -- takes
+  the `BitBinary` out of a `BitBinary` term. `BitBinary::default()` is
+  the empty bitstring `<<>>`, which is what makes the take legal.
+- `into_tuple(Term, usize) -> Result<Vec<Term>, TermDescription>` --
+  owned counterpart to `expect_tuple_ref`; same arity check.
+- `into_list(Term) -> Result<Vec<Term>, TermDescription>` -- owned
+  counterpart to `expect_list_ref`; same `Nil`-is-empty and
+  improper-list-is-a-mismatch rules.
+- `into_map(Term) -> Result<Vec<(Term, Term)>, TermDescription>` --
+  takes the key-value pairs out of a `Map`, in insertion order.
+- `into_string(Term) -> Result<String, TermDescription>` -- owned
+  counterpart to `decode_string`, accepting the same three shapes with
+  the same strict validation. The `Binary` arm reuses the term's byte
+  buffer as the `String`'s storage; the charlist arm builds a fresh
+  `String` either way and delegates to `decode_string`.
+
+Coverage stops at variants whose payload is an owned heap container.
+There is deliberately no `into_atom` / `into_pid` / `into_bool` /
+`into_nonneg_integer`: `Atom` is an `Arc<str>` and `Pid` is
+`{ Atom, u32, u32, u32 }`, so `expect_atom` / `expect_pid` cost one
+relaxed refcount bump with nothing to reclaim, and an owned variant
+would relocate the bump rather than remove it while forking the
+canonical helper set every crate is told to import.
+
 ### Erlang source rendering
 
 - `push_float_literal(&mut String, EtfFloat)` -- appends `EtfFloat` to
@@ -500,7 +546,9 @@ sites `.map_err` to their own error type. Helpers:
   three input sizes (small term, 1 KB, 1 MB) for both decode and
   encode, a maximum-size 64 KB `STRING_EXT` decode workload, plus an
   encode-only leaf term that guards the direct path against
-  continuation-machinery overhead.
+  continuation-machinery overhead, plus an `owned_extraction` group
+  comparing the `into_*` family against the `expect_*`-plus-clone shape
+  it replaces.
 
 Last measured on x86_64 (Linux 7.0.3-arch1-1, Rust 1.92.0, OTP 28):
 
@@ -518,6 +566,27 @@ element overhead of atom-interned terms is the correct accounting for
 this shape. The 1 KB and small-term numbers meet the budget
 comfortably. Bulk binary-blob decode throughput would be significantly
 higher since it skips atom allocation entirely.
+
+### Owned-payload extraction comparison
+
+The `into_*` family measured against the `expect_*`-plus-clone shape it
+replaces, on an Intel Core Ultra 9 285HX host (Linux 7.1.3), Criterion's
+optimized benchmark profile, 100 samples, setup excluded from the timing
+via `iter_batched`:
+
+| Workload | `expect_*` + clone | `into_*` |
+| -------- | ------------------ | -------- |
+| 1 MiB `Term::Binary` | 15.871 µs | 49.213 ns |
+| 64k-element `Term::List` | 1.5069 ms | 177.96 ns |
+
+Both `into_*` medians are the constant-time cost of moving a `Vec`
+header, so they do not scale with payload size while the clone arms do.
+The list gap is the wider one because cloning a list copies every
+element `Term` through the crate's continuation machinery, not just a
+byte buffer. These are adjacent comparison medians on one host, not a
+cross-platform performance contract; they are recorded because the
+difference is orders of magnitude clear of the ~5% run-to-run noise this
+workspace shows on identical binaries.
 
 ### Stack-safe encoder comparison
 

@@ -1384,7 +1384,11 @@ pub enum Sign {
 /// be in `1..=8` for non-empty byte buffers; 0 is valid only when
 /// `bytes` is empty (empty bitstring). Use [`BitBinary::new`] to
 /// construct.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The [`Default`] value is the empty bitstring `<<>>` (no bytes, zero
+/// significant bits), which satisfies the construction rule above. It
+/// exists so an owned bitstring can be moved out of a [`Term`] with
+/// [`std::mem::take`]; see [`crate::into_bit_binary`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(into = "BitBinaryParts"))]
 pub struct BitBinary {

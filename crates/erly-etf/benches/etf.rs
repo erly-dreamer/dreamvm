@@ -193,5 +193,74 @@ fn bench_decode(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_encode, bench_decode);
+// Owned-payload extraction: the `into_*` family against the
+// `expect_*`-plus-clone shape it replaces.
+//
+// Both arms are measured on the same owned term so the comparison is the
+// payload copy and nothing else. `iter_batched` rebuilds the term per
+// iteration -- `into_*` consumes it -- and excludes that setup from the
+// timing, so what is measured is the extraction alone.
+//
+// Workloads are the two real shapes the workspace was paying for: a
+// whole compiled BEAM module arriving as one `Term::Binary`, and an RPC
+// result list arriving as one `Term::List`.
+fn bench_owned_extraction(c: &mut Criterion) {
+    // A stand-in for a compiled BEAM module: 1 MiB of binary payload.
+    let beam_bytes: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    // A stand-in for an RPC result list: 64k small terms.
+    let elements: Vec<Term> = (0..65_536)
+        .map(|i| Term::SmallInteger((i % 256) as u8))
+        .collect();
+
+    let mut group = c.benchmark_group("owned_extraction");
+
+    group.throughput(Throughput::Bytes(beam_bytes.len() as u64));
+    group.bench_function(BenchmarkId::new("1mb_binary", "expect_then_clone"), |b| {
+        b.iter_batched(
+            || Term::Binary(beam_bytes.clone()),
+            |t| match criterion::black_box(&t) {
+                Term::Binary(bytes) => bytes.clone(),
+                _ => unreachable!(),
+            },
+            criterion::BatchSize::LargeInput,
+        );
+    });
+    group.bench_function(BenchmarkId::new("1mb_binary", "into_binary"), |b| {
+        b.iter_batched(
+            || Term::Binary(beam_bytes.clone()),
+            |t| erly_etf::into_binary(criterion::black_box(t)).unwrap(),
+            criterion::BatchSize::LargeInput,
+        );
+    });
+
+    group.throughput(Throughput::Elements(elements.len() as u64));
+    group.bench_function(BenchmarkId::new("64k_list", "expect_then_clone"), |b| {
+        b.iter_batched(
+            || Term::List {
+                elements: elements.clone(),
+                tail: Box::new(Term::Nil),
+            },
+            |t| {
+                erly_etf::expect_list_ref(criterion::black_box(&t))
+                    .unwrap()
+                    .to_vec()
+            },
+            criterion::BatchSize::LargeInput,
+        );
+    });
+    group.bench_function(BenchmarkId::new("64k_list", "into_list"), |b| {
+        b.iter_batched(
+            || Term::List {
+                elements: elements.clone(),
+                tail: Box::new(Term::Nil),
+            },
+            |t| erly_etf::into_list(criterion::black_box(t)).unwrap(),
+            criterion::BatchSize::LargeInput,
+        );
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_encode, bench_decode, bench_owned_extraction);
 criterion_main!(benches);

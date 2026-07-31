@@ -142,6 +142,28 @@ expensive mistakes.
   produce the crate-local error. Same discipline as the
   `TermDescription` and `MockAdapter` pitfalls above: import from the
   canonical location, do not copy.
+- **Cloning a payload out of a `Term` you already own -- or
+  hand-rolling `mem::take` to avoid it.** `erly_etf::Term` has a
+  manual `Drop` impl (the iterative destructor), so
+  `match owned { Term::Binary(b) => b }` is rejected with E0509.
+  That blocks one *syntax*, not the optimisation: field-level
+  `std::mem::take` through `&mut owned` is safe and copies
+  nothing. The workspace shipped whole-BEAM-module and
+  whole-RPC-result memcpys for a while because the E0509 error
+  was read as "impossible." It is not. The canonical fix is the
+  `into_*` family in `erly-etf` -- `into_binary`,
+  `into_bit_binary`, `into_tuple`, `into_list`, `into_map`,
+  `into_string` -- consuming counterparts to `expect_*` with the
+  same `Result<T, TermDescription>` shape and the same
+  `.map_err(|got| MyError::DecodeX { call, key, got })` call site.
+  Import them; do not re-derive the `&mut` + `mem::take` dance per
+  crate. A local hand-rolled take is justified only where the
+  fallback needs the *original term back* rather than a typed
+  error (`erly-rpc`'s `ErpcReply::parse` is the one in-tree
+  instance) -- write the reason in a comment when you do it.
+  There is deliberately no `into_atom` / `into_pid`: those
+  payloads are `Arc`-backed, so `expect_atom` / `expect_pid`
+  already cost a refcount bump and nothing more.
 - **Skipping `is_badrpc` detection in a new phase-9.5 BIF codec
   crate's `parse_*_reply`.** Every `parse_*_reply` must call
   `erly_rpc::is_badrpc(&reply)` BEFORE pattern-matching on the

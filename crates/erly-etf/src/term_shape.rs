@@ -4,7 +4,7 @@
 //! for error messages, and the `expect_*` helpers assert specific
 //! shapes with `Result<T, TermDescription>` returns.
 
-use crate::term::{BigInt, Sign, Term};
+use crate::term::{BigInt, BitBinary, Sign, Term};
 use erly_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
@@ -421,6 +421,152 @@ pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
         // Empty string can arrive as Nil (empty charlist).
         Term::Nil => Ok(String::new()),
         other => Err(describe_term(other)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned-payload decode helpers
+// ---------------------------------------------------------------------------
+//
+// The `into_*` family is the consuming counterpart to the `expect_*`
+// helpers above: same `Result<T, TermDescription>` return, same
+// `.map_err(|got| MyError::DecodeX { call, key, got })` call-site idiom,
+// but the payload is moved out of the term rather than copied out of a
+// borrow. Reach for these whenever the caller already owns the `Term`.
+//
+// Why a separate family rather than a method on `Term`: `Term` has a
+// manual `Drop` impl (the iterative destructor that keeps deeply nested
+// terms off the Rust call stack), so `match owned { Term::Binary(b) => b }`
+// is rejected with E0509. Field-level `mem::take` through `&mut` is the
+// escape, and it copies nothing. Each helper does that internally and
+// consumes the `Term` at the seam, so no caller is ever left holding a
+// hollowed-out husk.
+//
+// Coverage is deliberately limited to variants whose payload is an owned
+// heap container -- `Vec<u8>`, `Vec<Term>`, `Vec<(Term, Term)>`, `String`.
+// There is no `into_atom` / `into_pid` / `into_bool` /
+// `into_nonneg_integer`: `Atom` is an `Arc<str>` and `Pid` is
+// `{ Atom, u32, u32, u32 }`, so `expect_atom` / `expect_pid` cost one
+// relaxed refcount bump with nothing to reclaim, and an owned variant
+// would only relocate the bump while forking the canonical helper set.
+// The same reasoning is recorded above `expect_atom`.
+//
+// On mismatch every helper builds its `TermDescription` from the term
+// *before* anything is moved out, so the diagnostic
+// `docs/stewardship/resilience.md` requires is never traded away for the
+// allocation win.
+
+/// Expect a `Binary` term; return its bytes without copying them.
+///
+/// Consuming counterpart to matching `Term::Binary` and cloning the
+/// buffer. Use this whenever the caller owns the term -- a BEAM module
+/// or a file read arrives as one `Vec<u8>`, and the clone is a full
+/// memcpy of it.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(&t))` when `t` is not `Term::Binary`.
+pub fn into_binary(mut t: Term) -> Result<Vec<u8>, TermDescription> {
+    match &mut t {
+        Term::Binary(bytes) => Ok(std::mem::take(bytes)),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Expect a `BitBinary` term; return it without copying its buffer.
+///
+/// Use [`BitBinary::into_parts`] to split the result into its byte
+/// buffer and trailing-bit count.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(&t))` when `t` is not `Term::BitBinary`.
+pub fn into_bit_binary(mut t: Term) -> Result<BitBinary, TermDescription> {
+    match &mut t {
+        // BitBinary::default() is the empty bitstring `<<>>`, so the
+        // husk left behind is a valid term for the instant before it
+        // is dropped.
+        Term::BitBinary(bb) => Ok(std::mem::take(bb)),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Expect a tuple of a specific arity; return its elements without
+/// copying the subtrees.
+///
+/// Consuming counterpart to [`expect_tuple_ref`]. The returned `Vec` can
+/// be drained with `into_iter` or `pop` to hand each element on by
+/// value.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(&t))` when `t` is not a `Tuple` or when
+/// its arity does not match `arity`.
+pub fn into_tuple(mut t: Term, arity: usize) -> Result<Vec<Term>, TermDescription> {
+    match &mut t {
+        Term::Tuple(elems) if elems.len() == arity => Ok(std::mem::take(elems)),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Expect a proper list term; return its elements without copying the
+/// subtrees.
+///
+/// Consuming counterpart to [`expect_list_ref`], with the same shape
+/// rules: `Term::Nil` yields an empty `Vec`, and an improper list
+/// (non-`Nil` tail) is a shape mismatch that fails loud.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(&t))` when `t` is neither `Nil` nor a
+/// proper `List`.
+pub fn into_list(mut t: Term) -> Result<Vec<Term>, TermDescription> {
+    match &mut t {
+        Term::Nil => Ok(Vec::new()),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+            Ok(std::mem::take(elements))
+        }
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Expect a map term; return its key-value pairs in insertion order
+/// without copying the subtrees.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(&t))` when `t` is not `Term::Map`.
+pub fn into_map(mut t: Term) -> Result<Vec<(Term, Term)>, TermDescription> {
+    match &mut t {
+        Term::Map(pairs) => Ok(std::mem::take(pairs)),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Decode a string from an owned `Binary`, charlist, or `Nil` term.
+///
+/// Consuming counterpart to [`decode_string`], accepting exactly the
+/// same three shapes with the same strict validation. The `Binary` arm
+/// reuses the term's byte buffer as the `String`'s backing storage, so
+/// no copy is made; the charlist arm builds a fresh `String` either way
+/// and is identical to [`decode_string`].
+///
+/// # Errors
+///
+/// Returns `Err(TermDescription)` on any shape mismatch -- wrong outer
+/// term type, a `Binary` with invalid UTF-8, non-integer list element,
+/// out-of-range Unicode codepoint, or an improper charlist.
+pub fn into_string(mut t: Term) -> Result<String, TermDescription> {
+    match &mut t {
+        // On the error path `FromUtf8Error` hands the buffer back, so
+        // the byte count in the diagnostic is the real one rather than
+        // the emptied husk's zero.
+        Term::Binary(bytes) => {
+            String::from_utf8(std::mem::take(bytes)).map_err(|e| TermDescription::Binary {
+                bytes: e.as_bytes().len(),
+            })
+        }
+        _ => decode_string(&t),
     }
 }
 
@@ -1070,5 +1216,133 @@ mod tests {
     fn decode_string_wrong_outer_type_is_err() {
         let t = Term::SmallInteger(42);
         assert_eq!(decode_string(&t), Err(TermDescription::Integer(42)));
+    }
+
+    // ---- into_* (owned payload extraction) ----
+
+    #[test]
+    fn into_binary_moves_the_buffer() {
+        let bytes: Vec<u8> = (0u8..=255).collect();
+        let ptr = bytes.as_ptr();
+        let t = Term::Binary(bytes);
+        let taken = into_binary(t).unwrap();
+        // Same allocation: the helper moved the buffer rather than
+        // copying it. This is the whole point of the family.
+        assert_eq!(taken.as_ptr(), ptr);
+        assert_eq!(taken.len(), 256);
+    }
+
+    #[test]
+    fn into_binary_wrong_shape_keeps_the_diagnostic() {
+        let t = Term::Atom(Atom::known("nope"));
+        assert_eq!(
+            into_binary(t),
+            Err(TermDescription::Atom("nope".to_owned()))
+        );
+    }
+
+    #[test]
+    fn into_bit_binary_moves_the_buffer() {
+        let bb = BitBinary::new(vec![0xAB, 0x80], 3).unwrap();
+        let ptr = bb.bytes().as_ptr();
+        let taken = into_bit_binary(Term::BitBinary(bb)).unwrap();
+        assert_eq!(taken.bytes().as_ptr(), ptr);
+        assert_eq!(taken.bits_in_last_byte(), 3);
+    }
+
+    #[test]
+    fn into_bit_binary_rejects_a_plain_binary() {
+        let t = Term::Binary(vec![1, 2, 3]);
+        assert_eq!(
+            into_bit_binary(t),
+            Err(TermDescription::Binary { bytes: 3 })
+        );
+    }
+
+    #[test]
+    fn into_tuple_moves_the_elements() {
+        let t = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(7)]);
+        let elems = into_tuple(t, 2).unwrap();
+        assert_eq!(elems[1], Term::SmallInteger(7));
+    }
+
+    #[test]
+    fn into_tuple_arity_mismatch_reports_the_actual_arity() {
+        let t = Term::Tuple(vec![Term::SmallInteger(1)]);
+        assert_eq!(into_tuple(t, 2), Err(TermDescription::Tuple(1)));
+    }
+
+    #[test]
+    fn into_list_accepts_nil_and_proper_lists() {
+        assert_eq!(into_list(Term::Nil).unwrap(), vec![]);
+        let t = Term::List {
+            elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(
+            into_list(t).unwrap(),
+            vec![Term::SmallInteger(1), Term::SmallInteger(2)]
+        );
+    }
+
+    #[test]
+    fn into_list_rejects_an_improper_list() {
+        // Same shape rule as expect_list_ref: an improper tail is
+        // malformed data, not a list whose prefix we decode anyway.
+        let t = Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::SmallInteger(2)),
+        };
+        assert_eq!(into_list(t), Err(TermDescription::List { length: 1 }));
+    }
+
+    #[test]
+    fn into_map_moves_the_pairs() {
+        let t = Term::Map(vec![(Term::Atom(Atom::known("k")), Term::SmallInteger(1))]);
+        let pairs = into_map(t).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].1, Term::SmallInteger(1));
+    }
+
+    #[test]
+    fn into_map_wrong_shape_is_err() {
+        assert_eq!(
+            into_map(Term::Nil),
+            Err(TermDescription::List { length: 0 })
+        );
+    }
+
+    #[test]
+    fn into_string_reuses_the_binary_buffer() {
+        let bytes = b"hello world, this is a reasonably long string".to_vec();
+        let ptr = bytes.as_ptr();
+        let s = into_string(Term::Binary(bytes)).unwrap();
+        assert_eq!(s.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn into_string_invalid_utf8_reports_the_real_byte_count() {
+        // The husk left behind after mem::take is empty; the diagnostic
+        // must report the original length, not zero.
+        let t = Term::Binary(vec![0xFF, 0xFE, 0xFD]);
+        assert_eq!(into_string(t), Err(TermDescription::Binary { bytes: 3 }));
+    }
+
+    #[test]
+    fn into_string_matches_decode_string_on_charlists() {
+        let t = Term::List {
+            elements: vec![Term::SmallInteger(104), Term::SmallInteger(105)],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(into_string(t.clone()).unwrap(), decode_string(&t).unwrap());
+        assert_eq!(into_string(Term::Nil).unwrap(), String::new());
+    }
+
+    #[test]
+    fn into_string_wrong_outer_type_is_err() {
+        assert_eq!(
+            into_string(Term::SmallInteger(42)),
+            Err(TermDescription::Integer(42))
+        );
     }
 }
