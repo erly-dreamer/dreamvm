@@ -245,7 +245,7 @@ where
             // Capture the close reason before on_event purges the pending
             // entry (which is what turns the next poll into Status::Unknown).
             let close_reason = observe_close_reason(&events);
-            for event in &events {
+            for event in events {
                 pending.rpc.on_event(event);
             }
             while let Some(out) = pending.rpc.take_outbound() {
@@ -335,7 +335,7 @@ where
             // Capture the close reason before on_event purges the pending
             // entry (which is what turns the next poll into Status::Unknown).
             let close_reason = observe_close_reason(&events);
-            for event in &events {
+            for event in events {
                 pending.rpc.on_event(event);
             }
             while let Some(out) = pending.rpc.take_outbound() {

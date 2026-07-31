@@ -251,7 +251,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 .map_err(SessionError::Adapter)?;
 
             let close_reason = observe_close_reason(&events);
-            for event in &events {
+            for event in events {
                 self.rpc.on_event(event);
             }
             while let Some(out) = self.rpc.take_outbound() {
@@ -786,7 +786,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 .poll(remaining.min(Duration::from_millis(200)))
                 .map_err(SessionError::Adapter)?;
             let close_reason = observe_close_reason(&events);
-            for event in &events {
+            for event in events {
                 self.rpc.on_event(event);
             }
             while let Some(out) = self.rpc.take_outbound() {
@@ -884,7 +884,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 .poll(remaining.min(Duration::from_millis(200)))
                 .map_err(SessionError::Adapter)?;
             let close_reason = observe_close_reason(&events);
-            for event in &events {
+            for event in events {
                 self.rpc.on_event(event);
             }
             while let Some(out) = self.rpc.take_outbound() {

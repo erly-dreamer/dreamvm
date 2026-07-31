@@ -173,11 +173,15 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
 
         let mut closed_reason: Option<PeerDownReason> = None;
 
-        for ev in &events {
-            self.rpc.on_event(ev);
-            if let DistEvent::Closed { reason } = ev {
+        for ev in events {
+            // `on_event` takes the event by value so a reply term moves into
+            // the pending entry; read the close reason off the borrow first.
+            // `NodeDownReason` carries at most an `Arc`, so the clone is a
+            // refcount bump.
+            if let DistEvent::Closed { reason } = &ev {
                 closed_reason = Some(map_nodedown_reason(reason.clone()));
             }
+            self.rpc.on_event(ev);
         }
 
         if let Some(reason) = closed_reason {

@@ -116,7 +116,7 @@ fn load_companion_on_peer(
         let events = conn
             .poll(remaining.min(Duration::from_millis(200)))
             .expect("poll");
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
         if let Status::Ready(reply) = rpc.poll(id) {
@@ -521,7 +521,7 @@ fn ets_first_keys_against_real_otp_with_companion() {
             let events = conn
                 .poll(rem.min(Duration::from_millis(200)))
                 .expect("poll");
-            for event in &events {
+            for event in events {
                 rpc.on_event(event);
             }
             if let Status::Ready(reply) = rpc.poll(id) {

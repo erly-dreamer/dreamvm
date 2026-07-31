@@ -359,8 +359,20 @@ where
             }
         };
 
-        // Process adapter events via the Rpc state machine.
-        for ev in &events {
+        // Process adapter events via the Rpc state machine. `on_event` takes
+        // the event by value so a reply term moves into the pending entry
+        // instead of being copied out of a borrow, which means the close
+        // reason -- wanted below, after the outbound drain -- has to be read
+        // off the borrow here. `NodeDownReason` carries at most an `Arc`, so
+        // keeping it costs a refcount bump; keep the first one, matching the
+        // scan this replaces.
+        let mut closed: Option<PeerDownReason> = None;
+        for ev in events {
+            if closed.is_none()
+                && let DistEvent::Closed { reason } = &ev
+            {
+                closed = Some(map_nodedown_reason(reason.clone()));
+            }
             rpc.on_event(ev);
         }
 
@@ -389,27 +401,24 @@ where
         }
 
         // Check for Closed event.
-        for ev in &events {
-            if let DistEvent::Closed { reason } = ev {
-                let peer_reason = map_nodedown_reason(reason.clone());
-                let now = Instant::now();
-                *failure_count = failure_count.saturating_add(1);
-                let _ = event_tx.send(WorkerEvent::PeerDown {
+        if let Some(peer_reason) = closed {
+            let now = Instant::now();
+            *failure_count = failure_count.saturating_add(1);
+            let _ = event_tx.send(WorkerEvent::PeerDown {
+                node: node.clone(),
+                reason: peer_reason.clone(),
+                at: now,
+            });
+            let ns = make_reconnect_state(config, 1, PeerFailure::Down(peer_reason), now);
+            emit_snapshot(event_tx, node, &ns, *failure_count, None);
+            if matches!(ns, WorkerState::Failed { .. }) {
+                let _ = event_tx.send(WorkerEvent::ReconnectGaveUp {
                     node: node.clone(),
-                    reason: peer_reason.clone(),
+                    attempts: 1,
                     at: now,
                 });
-                let ns = make_reconnect_state(config, 1, PeerFailure::Down(peer_reason), now);
-                emit_snapshot(event_tx, node, &ns, *failure_count, None);
-                if matches!(ns, WorkerState::Failed { .. }) {
-                    let _ = event_tx.send(WorkerEvent::ReconnectGaveUp {
-                        node: node.clone(),
-                        attempts: 1,
-                        at: now,
-                    });
-                }
-                return ns;
             }
+            return ns;
         }
 
         // Drain pending commands non-blocking.

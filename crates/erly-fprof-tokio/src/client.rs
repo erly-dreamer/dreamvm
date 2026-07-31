@@ -509,12 +509,21 @@ async fn drive_one_rpc<A: AsyncAdapter>(
             .poll()
             .await
             .map_err(|e| FprofTokioClientError::Adapter(Box::new(e)))?;
-        for event in &events {
+        for event in events {
+            // `on_event` takes the event by value so a reply term moves into
+            // the pending entry; read the close reason off the borrow first.
+            // `NodeDownReason` carries at most an `Arc`, so the clone is a
+            // refcount bump. The event still goes through `on_event` before
+            // we bail, so the state machine drains its pending entries.
+            let closed = match &event {
+                DistEvent::Closed { reason } => Some(ClosedReason::from(reason.clone())),
+                _ => None,
+            };
             rpc.on_event(event);
-            if let DistEvent::Closed { reason } = event {
+            if let Some(reason) = closed {
                 return Err(FprofTokioClientError::NodeDown {
                     call: label,
-                    reason: ClosedReason::from(reason.clone()),
+                    reason,
                 });
             }
         }

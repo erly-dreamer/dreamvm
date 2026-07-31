@@ -75,7 +75,7 @@ fn spawn_sleeping_process(conn: &mut erly_erldist_blocking::DistConnection, rpc:
         let events = conn
             .poll(Duration::from_secs(5))
             .expect("poll for spawn reply");
-        for event in &events {
+        for event in events {
             rpc.on_event(event);
         }
         match rpc.poll(pending_id) {
@@ -228,7 +228,7 @@ fn register_and_unregister_name() {
 
     let fresh_pid = loop {
         let evs = conn.poll(Duration::from_secs(5)).expect("poll spawn");
-        for ev in &evs {
+        for ev in evs {
             rpc.on_event(ev);
         }
         match rpc.poll(spawn_id) {
