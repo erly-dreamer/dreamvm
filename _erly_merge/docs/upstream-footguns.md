@@ -573,6 +573,62 @@ maintainer action, never an agent one.
   building on Core Erlang must account for the same optimised-vs-
   unoptimised distinction.
 
+### Core Erlang atoms are *always* quoted -- an unquoted word is a keyword token, not an atom
+
+- **Audit:** emitting Core Erlang text? Does every atom you write
+  carry single quotes, including the ones Erlang would leave bare
+  (`ok`, `foo`, a module name, a function name)?
+- **What bit us:** `erly-core-erlang`'s renderer ported Erlang's
+  quoting rule (`io_lib:write_atom/1`: quote only when the name is
+  not a valid unquoted atom) into a Core Erlang printer, and its
+  doc comment cited `core_atom/1` as the authority while doing so.
+  Core Erlang has no unquoted-atom form: `core_pp.erl`'s
+  `core_atom/1` is `io_lib:write_string(atom_to_list(A), $')` with
+  no bare case, and `core_scan.erl` only enters an atom on a
+  leading `'` (its `scan1([$'|Cs0], ...)` clause is commented "Atom
+  (always quoted)"). A bare lowercase word scans as a keyword
+  token, so `core_parse` rejected every module we rendered, at the
+  first function name. Nothing caught it because nothing had ever
+  fed the renderer's output back to OTP.
+- **Mitigation:** `crates/erly-core-erlang/src/print.rs`
+  `push_atom_name` always quotes;
+  `crates/erly-core-erlang/tests/round_trip_realotp.rs` renders
+  every oracle fixture and requires OTP's `core_scan` /
+  `core_parse` / `from_core` pipeline to compile the result, so a
+  token-level divergence fails the gate rather than the next
+  reader.
+- **Real upstream bug?** No -- Core Erlang's grammar is
+  deliberately uniform; the surprise is purely "it does not work
+  like Erlang."
+
+### `float_to_list/1` is `%.20e`, not a shortest round-trippable decimal
+
+- **Audit:** reasoning about what `float_to_list/1` emits, or
+  matching a printer that uses it? Did you check, or assume it
+  behaves like `~p` / `float_to_list(F, [short])`?
+- **What bit us:** a scope-doc entry deferred byte-exact float
+  parity with `core_pp` on the grounds that `float_to_list/1`
+  "emits the shortest round-trippable decimal (e.g. `123.45`)" and
+  that matching it would need a Ryu / Grisu-style renderer in Rust.
+  It emits neither: `float_to_list(123.45)` is
+  `"1.23450000000000002842e+02"`. The BIF is
+  `sys_double_to_chars_ext` with `SYS_DEFAULT_FLOAT_DECIMALS`
+  (`erts/emulator/beam/sys.h`), which is C
+  `snprintf(buf, n, "%.20e", f)` plus a decimal-comma fix-up
+  (`erts/emulator/sys/unix/sys_float.c`). Shortest-decimal
+  rendering is the *other* entry points: `float_to_list(F,
+  [short])`, `io_lib:format("~p", [F])`. The mistaken premise made
+  a ten-line change look like a project.
+- **Mitigation:** `crates/erly-core-erlang/src/print.rs`
+  `push_core_float` renders `{:.20e}` and rewrites the exponent to
+  C's signed, two-digit-minimum form; checked byte-identical to
+  `float_to_list/1` over the curated set plus twenty thousand
+  random bit patterns. Note this is the Core Erlang target only --
+  Erlang source literals want the shortest decimal, which is what
+  `erly_etf::push_float_literal` produces.
+- **Real upstream bug?** No -- documented behaviour, and `[short]`
+  exists precisely for the other case.
+
 ### `beam_disasm` reverses each function's leading label/line run (after the first)
 
 - **Audit:** differentially comparing your disassembly against
