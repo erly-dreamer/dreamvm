@@ -1295,9 +1295,19 @@ impl BitBuf {
 
     /// Append a full byte, MSB-first. Works at any current bit offset.
     fn push_byte(&mut self, b: u8) {
-        for i in (0..8).rev() {
-            self.push_bit((b >> i) & 1);
+        let bit_in_byte = self.bit_len % 8;
+        if bit_in_byte == 0 {
+            self.bytes.push(b);
+        } else {
+            // The byte straddles a boundary. `bit_in_byte` bits of the last
+            // byte are already used, counting down from bit 7, so the top
+            // `8 - bit_in_byte` bits of `b` fill what is left of it and the
+            // remaining `bit_in_byte` bits open a new one.
+            let idx = self.bytes.len() - 1;
+            self.bytes[idx] |= b >> bit_in_byte;
+            self.bytes.push(b << (8 - bit_in_byte));
         }
+        self.bit_len += 8;
     }
 
     /// Append the low `nbits` bits of `value` (two's complement), MSB-first.
@@ -1365,44 +1375,27 @@ fn resolve_little(endian: Option<Endian>) -> bool {
     }
 }
 
-/// The `nbytes` big-endian bytes of `value` (two's complement).
-fn int_be_bytes(value: i128, nbytes: usize) -> Vec<u8> {
-    let uval = value as u128;
-    let sign = if value < 0 { 0xFFu8 } else { 0x00 };
-    (0..nbytes)
-        .rev()
-        .map(|i| {
-            if i < 16 {
-                ((uval >> (i * 8)) & 0xFF) as u8
-            } else {
-                sign
-            }
-        })
-        .collect()
-}
-
-/// Push a `u16` as two bytes in the requested byte order.
-fn push_u16(buf: &mut BitBuf, v: u16, little: bool) {
-    let b = v.to_be_bytes();
-    if little {
-        buf.push_byte(b[1]);
-        buf.push_byte(b[0]);
+/// The `i`-th least-significant byte of `value` in two's complement, sign-
+/// extended past the sixteen bytes an `i128` actually has.
+fn int_byte_le(value: i128, i: usize) -> u8 {
+    if i < 16 {
+        ((value as u128) >> (i * 8)) as u8
+    } else if value < 0 {
+        0xFF
     } else {
-        buf.push_byte(b[0]);
-        buf.push_byte(b[1]);
+        0x00
     }
 }
 
-/// Push a `u32` as four bytes in the requested byte order.
-fn push_u32(buf: &mut BitBuf, v: u32, little: bool) {
-    let b = v.to_be_bytes();
+/// Push big-endian `bytes`, reversed when `little`.
+fn push_be_bytes(buf: &mut BitBuf, bytes: &[u8], little: bool) {
     if little {
-        for x in b.iter().rev() {
-            buf.push_byte(*x);
+        for &b in bytes.iter().rev() {
+            buf.push_byte(b);
         }
     } else {
-        for x in &b {
-            buf.push_byte(*x);
+        for &b in bytes {
+            buf.push_byte(b);
         }
     }
 }
@@ -1534,8 +1527,8 @@ fn emit_int_bits(
     } else if nbits.is_multiple_of(8) {
         // Little-endian byte-multiple: reverse the big-endian bytes, then pack
         // them contiguously MSB-first (OTP `erts_bs_put_integer_le`).
-        for b in int_be_bytes(value, nbits / 8).into_iter().rev() {
-            buf.push_byte(b);
+        for i in 0..nbits / 8 {
+            buf.push_byte(int_byte_le(value, i));
         }
     } else {
         // Little/native endianness with a non-byte-multiple size greater than
@@ -1648,10 +1641,10 @@ fn emit_float_bits(
     line: u32,
     col: u32,
 ) -> Result<(), ParseError> {
-    let be: Vec<u8> = match effective {
-        16 => f64_to_f16_bits(f).to_be_bytes().to_vec(),
-        32 => (f as f32).to_bits().to_be_bytes().to_vec(),
-        64 => f.to_bits().to_be_bytes().to_vec(),
+    match effective {
+        16 => push_be_bytes(buf, &f64_to_f16_bits(f).to_be_bytes(), little),
+        32 => push_be_bytes(buf, &(f as f32).to_bits().to_be_bytes(), little),
+        64 => push_be_bytes(buf, &f.to_bits().to_be_bytes(), little),
         _ => {
             return Err(bad_seg(
                 line,
@@ -1660,15 +1653,6 @@ fn emit_float_bits(
                     "/float requires an effective size of 16, 32, or 64 bits (got {effective})"
                 ),
             ));
-        }
-    };
-    if little {
-        for b in be.iter().rev() {
-            buf.push_byte(*b);
-        }
-    } else {
-        for b in &be {
-            buf.push_byte(*b);
         }
     }
     Ok(())
@@ -1709,10 +1693,10 @@ fn emit_utf(
         SegType::Utf16 => {
             let mut u = [0u16; 2];
             for unit in c.encode_utf16(&mut u) {
-                push_u16(buf, *unit, little);
+                push_be_bytes(buf, &unit.to_be_bytes(), little);
             }
         }
-        SegType::Utf32 => push_u32(buf, value as u32, little),
+        SegType::Utf32 => push_be_bytes(buf, &(value as u32).to_be_bytes(), little),
         _ => unreachable!("emit_utf called with a non-utf type"),
     }
     Ok(())

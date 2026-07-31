@@ -485,6 +485,26 @@ fn binary_mixed_full_and_partial_bytes() {
 }
 
 #[test]
+fn binary_whole_bytes_after_a_partial_byte() {
+    // The reverse of binary_mixed_full_and_partial_bytes: a 3-bit segment
+    // first, so every following whole byte straddles a byte boundary.
+    // Bits: 101 | 00000001 | 00000010 -> 10100000 00100000 010 ->
+    // [0xA0, 0x20, 0x40] with 3 significant bits in the last byte.
+    let t = parse_term(b"<<5:3,1,2>>.").unwrap();
+    assert_eq!(bits(&t), (&[0xA0u8, 0x20, 0x40][..], 3));
+}
+
+#[test]
+fn binary_string_after_a_partial_byte() {
+    // Same straddling path reached through a string segment rather than
+    // integer segments. Bits: 1 | 'a' (0x61) | 'b' (0x62) ->
+    // 1 01100001 01100010 -> 10110000 10110001 0 -> [0xB0, 0xB1, 0x00]
+    // with 1 significant bit in the last byte.
+    let t = parse_term(br#"<<1:1,"ab">>."#).unwrap();
+    assert_eq!(bits(&t), (&[0xB0u8, 0xB1, 0x00][..], 1));
+}
+
+#[test]
 fn binary_unit_multiplies_size() {
     // <<300:8/unit:2>> -> effective 8*2 = 16 bits -> [0x01, 0x2C].
     assert_eq!(
