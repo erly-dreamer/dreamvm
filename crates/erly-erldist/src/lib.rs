@@ -105,9 +105,8 @@
 //! ## Runtime stance
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. The state
-//! machines are `!Send` by design (they borrow internal buffers across
-//! calls); move the whole machine between threads rather than sharing
-//! it.
+//! machines are `Send + Sync + 'static` value types; the caller owns one
+//! machine per connection and may move it between threads.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

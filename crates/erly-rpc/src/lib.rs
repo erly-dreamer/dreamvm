@@ -98,8 +98,8 @@
 //! ## Runtime stance
 //!
 //! Sans-io: no sockets, no timers, no threads, no logging. The state machine
-//! is `!Send` by design (it owns internal hash maps borrowed across calls);
-//! move the whole machine between threads rather than sharing it.
+//! is a `Send + Sync + 'static` value type; the caller owns one machine and
+//! may move it between threads.
 //!
 //! Timeouts are not enforced here. The state machine has no clock; the
 //! adapter or caller drives cancellation via [`Rpc::cancel`] when a
