@@ -306,6 +306,28 @@ maintainer action, never an agent one.
   `start.boot` + `no_dot_erlang.boot` only (`start_clean.boot`
   dropped); xtask source-list explains the rationale.
 
+### `CInf`'s `source` value is a list of code points, not UTF-8 bytes
+
+- **Audit:** decoding an Erlang `string()` out of a BEAM chunk (or any
+  ETF proplist)? Are you walking it as code points, or collecting the
+  elements as bytes and running `from_utf8` over the result?
+- **What bit us:** compiling `/tmp/caf\u{e9}.erl` puts the single
+  integer `233` in the `CInf` chunk's `source` charlist -- an Erlang
+  string is a list of code points, so a path with `\u{e9}` in it does
+  NOT arrive as the two UTF-8 bytes `0xC3 0xA9`. A byte-oriented
+  decoder collects `233` as a lone `0xE9`, which is not valid UTF-8,
+  so the *entire* path is discarded and the caller sees an empty
+  filename rather than an error. Verified with
+  `beam_lib:chunks(File, [compile_info])` on OTP 29.
+- **Mitigation:** `erly_etf::decode_string` is the canonical walk and
+  is code-point-based; `erly-beam-disasm`'s `cinf_source` and
+  `erly-beam-diff`'s `extract_compile_info_string` both route through
+  it. Regression coverage in `erly-beam-disasm`'s
+  `source_location_file_survives_non_ascii_codepoints`.
+- **Real upstream bug?** No -- Erlang strings are code-point lists by
+  definition. The trap is that ASCII paths make a byte-oriented
+  decoder look correct indefinitely.
+
 ### rebar3 lock has TWO top-level shapes
 
 - **Audit:** parsing `rebar.lock`? Handle both versioned `{Vsn,
@@ -426,6 +448,32 @@ maintainer action, never an agent one.
   OTP code reaches it.
 - **Mitigation:** `crates/erly-erl-ast/src/expr.rs` widened to
   `Option<Box<Expr>>` for all three positions.
+
+### An Erlang float literal needs a decimal point, even with an exponent
+
+- **Audit:** rendering a float back to Erlang source? Does every
+  rendering carry a `.`? A mantissa-only exponent literal (`1e16`) and
+  an integer-valued float without a fraction (`1`) are both invalid
+  float syntax.
+- **What bit us:** `erl_scan` has no clause that enters float scanning
+  from a digit run that never sees `$.`
+  (`lib/stdlib/src/erl_scan.erl` `scan_fraction/7` is only reachable
+  after the decimal point). So `erl_scan:string("1e16.")` is
+  `{error, {1, erl_scan, {illegal, integer}}}` and
+  `erl_scan:string("1.")` is `{ok, [{integer, 1, 1}, {dot, 1}], 1}` --
+  the latter silently, which is the dangerous half. Rust's `Display`
+  for `f64` renders `1.0` as `1` and `1e16` as
+  `10000000000000000`, and its `Debug` renders `1e16` as `1e16`;
+  neither is a valid Erlang float literal. A printer using either one
+  turns a `{float, Anno, V}` node into `{integer, Anno, V}` (or a
+  scan error) on reparse.
+- **Mitigation:** render via `Display`, then append `.0` when the
+  rendering carries neither `.` nor an exponent.
+  `crates/erly-erl-ast/src/print.rs::Printer::push_float` and
+  `crates/erly-app-resource/src/print.rs::push_float`; regression
+  coverage in `erly-erl-ast`'s `float_literals_round_trip`.
+- **Real upstream bug?** No -- the grammar is deliberate and
+  documented; the surprise is on the Rust-formatting side.
 
 ### OTP 27+ migrated stdlib doc comments from `%% @doc` to `-doc(...)` attributes
 
