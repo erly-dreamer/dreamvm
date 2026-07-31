@@ -710,6 +710,15 @@ owner-exit command can clean up a monitor even when its reply was abandoned.
 The cleanup mechanism is complete, but the current scheduler assembly does not
 yet invoke the pg-specific process-exit hook automatically.
 
+The global host monitors every pid it registers a name for, and its drive loop
+routes the resulting `{'DOWN', ...}` back into the registry so a holder that
+dies without unregistering releases its name. Lookup was already correct
+without that route -- `whereis_name` gates on authoritative liveness and
+reports a dead holder's name as free -- but the registry itself would
+otherwise retain the entry for the node's lifetime. The host binds its
+registry identity to the supervisor process's pid, so those monitors deliver
+into a mailbox the drive loop reads.
+
 The `Supervised*Host`, `*Inbound`, `SubstrateWiring`, and raw installer types
 are assembly seams. Normal services should use the facade's `Node`, service,
 and supervision APIs.
