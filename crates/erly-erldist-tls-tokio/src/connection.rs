@@ -318,15 +318,43 @@ impl TlsDistState {
         self.last_write_at.elapsed() >= self.tick_interval && self.write_buf.is_empty()
     }
 
+    /// Queue a tick frame, subject to the same watermark as
+    /// [`Self::enqueue_message`].
+    ///
+    /// The predicate is deliberately the identical pre-append one: refuse
+    /// when the *already-queued* length has reached the limit, not when the
+    /// post-append length would exceed it. Two reasons.
+    ///
+    /// The buffer then overshoots by at most one frame, which is what
+    /// `enqueue_message` documents and what OTP's `+zdbbl` accounting does
+    /// (`erts/emulator/beam/dist.c` raises `ERTS_DE_QFLG_BUSY` *after* the
+    /// enqueue, on `qsize >= erts_dist_buf_busy_limit`). The post-append
+    /// form was strictly the stricter of the two, refusing a four-byte tick
+    /// at three bytes below the cap, and reporting a `pending_bytes` count
+    /// that included bytes it had just declined to queue.
+    ///
+    /// And a tick is the frame least worth dropping. OTP does not
+    /// busy-gate ticks at all: `dist_util:need_to_tick/4` only ticks on an
+    /// empty send queue, and `send_aux_tick/2` returns `ok` without sending
+    /// when a write is pending -- the "is there room" question is answered
+    /// before the tick is composed, never by refusing one. `should_send_tick`
+    /// carries that rule here (it requires `write_buf` empty), so on the
+    /// periodic path this check cannot fire at all; it exists for
+    /// `health_check`, which ticks on demand regardless of queued data and
+    /// has no OTP analogue.
+    ///
+    /// Unlike `enqueue_message` there is no atom-cache hazard in checking
+    /// late -- `Connection::send_tick` returns a fixed four-byte frame and
+    /// never advances the outbound cache -- so ordering the check before the
+    /// call is about not reporting a tick to the observer that was then
+    /// dropped, not about cache divergence.
     pub(crate) fn enqueue_tick(&mut self) -> Result<(), TlsDistTokioError> {
         let conn = self.connection.as_mut().ok_or(TlsDistTokioError::Closed)?;
-        let tick_bytes = conn.send_tick();
-        let new_len = self.write_buf.len() + tick_bytes.len();
-        if new_len > self.max_pending_writes_bytes {
-            return Err(TlsDistTokioError::WriteBufferFull {
-                pending_bytes: new_len,
-            });
+        let pending_bytes = self.write_buf.len();
+        if pending_bytes >= self.max_pending_writes_bytes {
+            return Err(TlsDistTokioError::WriteBufferFull { pending_bytes });
         }
+        let tick_bytes = conn.send_tick();
         self.write_buf.extend_from_slice(&tick_bytes);
         self.last_write_at = Instant::now();
         self.ticks_sent += 1;

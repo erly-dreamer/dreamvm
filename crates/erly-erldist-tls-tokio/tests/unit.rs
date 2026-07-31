@@ -744,14 +744,21 @@ async fn listener_advertises_pre_accept_final_creation() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: enqueue_tick respects write-buffer cap
+// enqueue_tick respects the write-buffer cap, on the same predicate as
+// enqueue_message
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn enqueue_tick_rejected_when_buffer_full() {
-    // Use a tiny write-buffer cap so that even a tick frame fills it.
-    // The tick wire encoding is 4 bytes (Packet4 prefix 0x00000000); set cap
-    // to 3 so there is no room for any tick at all.
+    use erly_erldist::DistMessage;
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    // Cap of 3 bytes, against a 4-byte tick frame (Packet4 prefix
+    // 0x00000000). The watermark is the pre-append one -- refuse when the
+    // already-queued length has reached the cap -- so this cap does NOT by
+    // itself block a tick from an empty buffer; it makes the buffer
+    // non-empty after one frame, which is what the refusal needs.
     let certs = generate_test_certs();
     let acceptor_id = acceptor_identity("server@127.0.0.1");
     let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |addr| TlsAcceptOptions {
@@ -792,13 +799,50 @@ async fn enqueue_tick_rejected_when_buffer_full() {
 
     let _server_conn = server_handle.await.expect("server task panicked");
 
-    // The tick frame (4-byte Packet4 all-zeros) exceeds the 3-byte cap.
-    // enqueue_tick is called inside poll/health_check; health_check calls it
-    // directly, so we drive it through health_check.
-    let result = client_conn.health_check().await;
+    // Empty buffer: the tick is queued and flushed even though it is larger
+    // than the cap. That one-frame overshoot is the documented behaviour of
+    // the pre-append watermark, and it matches OTP, which never refuses a
+    // tick on buffer grounds. `health_check` is the entry point that ticks
+    // on demand, so it is what drives `enqueue_tick` here.
+    client_conn
+        .health_check()
+        .await
+        .expect("tick fits from an empty buffer");
+
+    // Now put a frame in the buffer without flushing it. `enqueue` applies
+    // the same pre-append predicate, so it passes on an empty buffer and
+    // leaves the queue over the cap.
+    let from_pid = Pid::new(
+        Atom::from_latin1(b"client@127.0.0.1").expect("valid"),
+        1,
+        0,
+        client_conn.local_creation(),
+    );
+    client_conn
+        .enqueue(DistMessage::RegSend {
+            from: from_pid,
+            to_name: Atom::from_latin1(b"target").expect("valid"),
+            message: Term::Atom(Atom::from_latin1(b"ping").expect("valid")),
+            trace_token: None,
+        })
+        .expect("first enqueue passes the pre-append watermark");
     assert!(
-        matches!(result, Err(TlsDistTokioError::WriteBufferFull { .. })),
-        "expected WriteBufferFull, got {result:?}"
+        client_conn.pending_write_bytes() >= 3,
+        "expected the queue to sit at or above the cap, got {}",
+        client_conn.pending_write_bytes()
+    );
+
+    // With the queue at or above the cap, the tick is refused, and the
+    // reported count is what is actually queued rather than a post-append
+    // projection.
+    let result = client_conn.health_check().await;
+    let Err(TlsDistTokioError::WriteBufferFull { pending_bytes }) = result else {
+        panic!("expected WriteBufferFull, got {result:?}");
+    };
+    assert_eq!(
+        pending_bytes,
+        client_conn.pending_write_bytes(),
+        "WriteBufferFull should report the queued length, not the post-append length"
     );
 }
 

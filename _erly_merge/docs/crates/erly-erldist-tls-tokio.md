@@ -174,7 +174,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsDistConnection<S> {
     /// does NOT read inbound data and therefore does NOT consume or
     /// discard application messages queued by the peer. OTP-faithful:
     /// the tick send path and the message read path are separate
-    /// (dist_util.erl::con_loop).
+    /// (dist_util.erl::con_loop). Subject to the same pre-append
+    /// `queued >= max_pending_writes_bytes` watermark as `enqueue`,
+    /// so a tick queued from an empty buffer always fits and
+    /// `WriteBufferFull` means the connection is genuinely saturated.
     pub async fn health_check(&mut self) -> Result<(), TlsDistTokioError>;
 
     pub async fn close(self) -> Result<(), TlsDistTokioError>;
