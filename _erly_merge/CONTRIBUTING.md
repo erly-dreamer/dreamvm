@@ -45,6 +45,19 @@ check-scope-docs`, `cargo xtask check-roadmap-status`). They catch
 drift between the internal scope docs and the code; fix what they
 report rather than silencing them.
 
+The re-export ledger (`crates/xtask/reexport-baseline.txt`) carries the
+gaps that existed when that gate was switched on. It is a ratchet, not a
+list of accepted designs: the gate fails on a gap that is not in it, and
+on a line that no longer describes a real gap, so the file can only
+shrink. Almost every line is unreviewed debt rather than a judgement.
+
+The way it shrinks is per-crate and opportunistic: **when you change a
+crate for any other reason, clear its ledger lines in the same change.**
+Each one is a consumer being forced to add a dependency purely to name a
+type your crate handed them, so the fix is usually a `pub use` at the
+root and a deleted line. Sweeping all of them at once is precisely what
+the ledger exists to avoid.
+
 `cargo xtask check-conflict-markers` sweeps `docs/` and `crates/` for
 committed merge-conflict markers. It needs no toolchain and no build, so
 unlike the re-export gate it runs in `just gate` as well as `preflight`.

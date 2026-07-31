@@ -2042,8 +2042,14 @@ target process does not exist, OTP executes:
 code = erts_dsig_send_exit(&ctx, to, from, am_noproc);
 ```
 
-The wire shape is `DOP_EXIT { from = dead_local_pid, to = remote_linker,
-reason = noproc }`. Recording nothing is also correct: an orphan link
+The wire shape depends on what the connection negotiated:
+`DOP_EXIT { from = dead_local_pid, to = remote_linker, reason = noproc }`
+as a 4-tuple, or `DOP_PAYLOAD_EXIT` as a 3-tuple with the reason carried
+as a payload when `DFLAG_EXIT_PAYLOAD` is in force -- which it is against
+a stock peer, since it sits in OTP's default flag set. `erts_dsig_send_exit`
+dispatches on the flag exactly as the rest of that family does. Both node
+crates honour this on the noproc reply; the choice of shape is not
+specific to this path. Recording nothing is also correct: an orphan link
 entry for a dead pid would never fire (no process to exit) and would
 leak memory. Silently dropping without the EXIT reply leaves the remote
 linker in a permanently-linked state -- it waits for an EXIT that never
