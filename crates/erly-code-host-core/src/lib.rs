@@ -5,7 +5,7 @@
 //! `code` module, this crate lets a Rust-side BEAM node *be* the thing
 //! that answers code-loading queries from its peers. It provides
 //! [`CodeHost<M>`] -- a `code_server` host generic over any
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) -- together with
+//! [`NodeSubstrate`] -- together with
 //! [`ModuleEntry`], [`CodeHostError`], and [`CodeHostEvent`].
 //!
 //! ## Quick start
