@@ -61,10 +61,23 @@ impl ProcessRegistry {
             .expect("ref construction from valid counter array never fails")
     }
 
-    /// Next unlink-id. Monotonically increasing; fails fast on exhaustion.
+    /// Next unlink-id (OTP-23 unlink protocol).
+    ///
+    /// Increasing but not strictly monotonic: the counter wraps, and zero is
+    /// skipped. OTP's `erts_proc_sig_new_unlink_id`
+    /// (`erl_proc_sig_queue.h:1908-1932`) is a plain post-increment on a
+    /// wrapping `Uint64` with exactly this skip
+    /// (`id = c_p->uniq++; if (id == 0) id = c_p->uniq++;`), because zero is
+    /// reserved on the wire: `dist.c:2293-2294` rejects a `DOP_UNLINK_ID`
+    /// carrying id 0 as an invalid message and tears the connection down.
+    /// Wrapping is therefore the OTP-faithful behaviour -- neither a panic
+    /// nor a silent zero.
     pub fn next_unlink_id(&mut self) -> u64 {
+        if self.unlink_id_counter == 0 {
+            self.unlink_id_counter = 1;
+        }
         let id = self.unlink_id_counter;
-        self.unlink_id_counter = id.checked_add(1).expect("unlink id counter exhausted");
+        self.unlink_id_counter = id.wrapping_add(1);
         id
     }
 
@@ -91,12 +104,18 @@ impl ProcessRegistry {
 mod tests {
     use super::*;
 
+    /// The unlink-id counter wraps rather than panicking, and never hands out
+    /// the reserved zero. OTP `erts_proc_sig_new_unlink_id`
+    /// (`erl_proc_sig_queue.h:1908-1932`) does the same skip; a `DOP_UNLINK_ID`
+    /// carrying id 0 is an invalid message that costs the connection
+    /// (`dist.c:2293-2294`).
     #[test]
-    #[should_panic(expected = "unlink id counter exhausted")]
-    fn next_unlink_id_fails_before_wrap() {
+    fn next_unlink_id_wraps_past_zero() {
         let mut registry = ProcessRegistry::new(Atom::known("node@host"), 1);
         registry.unlink_id_counter = u64::MAX;
 
-        let _ = registry.next_unlink_id();
+        assert_eq!(registry.next_unlink_id(), u64::MAX);
+        assert_eq!(registry.next_unlink_id(), 1, "zero must be skipped");
+        assert_eq!(registry.next_unlink_id(), 2);
     }
 }

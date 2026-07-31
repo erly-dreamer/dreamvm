@@ -71,17 +71,50 @@ impl ProcessRegistry {
         Pid::new(self.node.clone(), 0, 0, self.creation)
     }
 
-    /// Allocate a monotonically increasing unlink sequence ID (OTP-23 unlink
-    /// protocol). These are 64-bit counters; we track them in the registry
-    /// for consistency with the process identity it manages.
+    /// Allocate an unlink sequence ID (OTP-23 unlink protocol). These are
+    /// 64-bit counters; we track them in the registry for consistency with
+    /// the process identity it manages.
+    ///
+    /// Increasing but not strictly monotonic: the counter wraps, and zero is
+    /// skipped. OTP's `erts_proc_sig_new_unlink_id`
+    /// (`erl_proc_sig_queue.h:1908-1932`) is a plain post-increment on a
+    /// wrapping `Uint64` with exactly this skip
+    /// (`id = c_p->uniq++; if (id == 0) id = c_p->uniq++;`), because zero is
+    /// reserved on the wire: `dist.c:2293-2294` rejects a `DOP_UNLINK_ID`
+    /// carrying id 0 as an invalid message and tears the connection down.
+    /// Wrapping is therefore the OTP-faithful behaviour -- neither a panic
+    /// nor a silent zero.
     pub fn next_unlink_id(&mut self) -> u64 {
+        if self.unlink_id_counter == 0 {
+            self.unlink_id_counter = 1;
+        }
         let id = self.unlink_id_counter;
-        self.unlink_id_counter += 1;
+        self.unlink_id_counter = id.wrapping_add(1);
         id
     }
 
     #[doc(hidden)]
     pub fn set_next_id_for_test(&mut self, id: u32) {
         self.next_id = id;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The unlink-id counter wraps rather than panicking, and never hands out
+    /// the reserved zero. OTP `erts_proc_sig_new_unlink_id`
+    /// (`erl_proc_sig_queue.h:1908-1932`) does the same skip; a `DOP_UNLINK_ID`
+    /// carrying id 0 is an invalid message that costs the connection
+    /// (`dist.c:2293-2294`).
+    #[test]
+    fn next_unlink_id_wraps_past_zero() {
+        let mut registry = ProcessRegistry::new(Atom::known("node@host"), 1);
+        registry.unlink_id_counter = u64::MAX;
+
+        assert_eq!(registry.next_unlink_id(), u64::MAX);
+        assert_eq!(registry.next_unlink_id(), 1, "zero must be skipped");
+        assert_eq!(registry.next_unlink_id(), 2);
     }
 }
