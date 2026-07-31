@@ -188,7 +188,10 @@ pub enum InstrumentTokioClientError {
 sibling. It maps from `DriveError::DriverGone` when the background
 adapter task ends while an RPC is in flight (distinct from
 `NodeDown`, which is a dist-layer close, and `Adapter`, which is an
-adapter-side I/O error).
+adapter-side I/O error). `DriveError::SpawnNotNegotiated` maps to the
+`SpawnNotNegotiated` variant, not to `DriverGone`: the driver never
+started, so the condition is a `DFLAG_SPAWN` negotiation fault rather
+than a task that died.
 
 ### Behavioural guarantees
 
