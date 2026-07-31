@@ -341,15 +341,33 @@ impl TlsDistState {
     /// at three bytes below the cap, and reporting a `pending_bytes` count
     /// that included bytes it had just declined to queue.
     ///
-    /// And a tick is the frame least worth dropping. OTP does not
-    /// busy-gate ticks at all: `dist_util:need_to_tick/4` only ticks on an
-    /// empty send queue, and `send_aux_tick/2` returns `ok` without sending
-    /// when a write is pending -- the "is there room" question is answered
-    /// before the tick is composed, never by refusing one. `should_send_tick`
-    /// carries that rule here (it requires `write_buf` empty), so on the
-    /// periodic path this check cannot fire at all; it exists for
-    /// `health_check`, which ticks on demand regardless of queued data and
-    /// has no OTP analogue.
+    /// And a tick is the frame least worth dropping. OTP answers the "is
+    /// there room" question *before* composing a tick rather than by
+    /// refusing one -- but it does not answer it the same way for every
+    /// peer, and an earlier version of this comment claimed it did.
+    /// `dist_util:need_to_tick/4` (`dist_util.erl:1231-1238`) skips the
+    /// tick when the send queue is non-empty in clauses 1 and 2, and then
+    /// clause 3 -- `need_to_tick(hidden, 0, _, _) -> true`, lines
+    /// 1235-1236 -- ticks a hidden peer that we have read nothing from
+    /// *regardless* of the send queue. `send_aux_tick/2` splits the same
+    /// way: it returns `ok` without sending only for
+    /// `publish_type = normal`; for a hidden peer it sends unconditionally.
+    /// So OTP does busy-gate ticks, just not for hidden peers.
+    ///
+    /// `should_send_tick` carries only the normal-peer half of that rule
+    /// (it requires `write_buf` empty), so on the periodic path this check
+    /// cannot fire at all; it exists for `health_check`, which ticks on
+    /// demand regardless of queued data and has no OTP analogue.
+    ///
+    /// **That is a coupling, not a coincidence.** This watermark is safe
+    /// on the periodic path *because* `should_send_tick` requires an empty
+    /// buffer. Adding the missing `need_to_tick(hidden, 0, _, _)` clause
+    /// there -- the parity gap tracked in `docs/process/backlog.md` --
+    /// makes the periodic path reach a non-empty buffer, and this check
+    /// then returns `Err(WriteBufferFull)` before the flush that would
+    /// have drained it. That is a permanent wedge, not a transient error.
+    /// Whoever adds the clause moves the watermark to the `health_check`
+    /// call site in the same commit.
     ///
     /// That unreachability is load-bearing, not incidental. `poll_inner`
     /// calls `enqueue_tick()?`, so a `WriteBufferFull` here would leave
