@@ -20,6 +20,14 @@
 #   error_line   -- (error) line OTP reported, 1-based
 #   error_col    -- (error) column OTP reported, 1-based, counting the
 #                   trailing '.' the probe appends
+#   otp_error    -- (error) which of parse_term/1's three failure paths
+#                   OTP took: "syntax" (yecc refused the tokens),
+#                   "bad_term" (yecc parsed it, normalise/1 refused),
+#                   or "scan" (erl_scan refused first). Declared per
+#                   entry in inputs.toml and checked against OTP at
+#                   generation, because the path decides whether OTP
+#                   blames the offending token or the start of the
+#                   whole expression
 #   reason       -- (error) format_error/1 text; recorded for the reader,
 #                   not asserted (our diagnostics are our own wording)
 #
@@ -712,6 +720,7 @@ source = "{a,}"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: '}'"
 
 [[entry]]
@@ -720,6 +729,7 @@ source = "{a,b,}"
 outcome = "error"
 error_line = 1
 error_col = 6
+otp_error = "syntax"
 reason = "syntax error before: '}'"
 
 [[entry]]
@@ -728,6 +738,7 @@ source = "{a,{b,}}"
 outcome = "error"
 error_line = 1
 error_col = 7
+otp_error = "syntax"
 reason = "syntax error before: '}'"
 
 [[entry]]
@@ -736,6 +747,7 @@ source = "<<1,>>"
 outcome = "error"
 error_line = 1
 error_col = 5
+otp_error = "syntax"
 reason = "syntax error before: '>>'"
 
 [[entry]]
@@ -744,6 +756,7 @@ source = "<<1,2,>>"
 outcome = "error"
 error_line = 1
 error_col = 7
+otp_error = "syntax"
 reason = "syntax error before: '>>'"
 
 [[entry]]
@@ -752,6 +765,7 @@ source = "[1,]"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: ']'"
 
 [[entry]]
@@ -760,6 +774,7 @@ source = "#{a => 1,}"
 outcome = "error"
 error_line = 1
 error_col = 10
+otp_error = "syntax"
 reason = "syntax error before: '}'"
 
 [[entry]]
@@ -768,6 +783,7 @@ source = "{a,,b}"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: ','"
 
 [[entry]]
@@ -776,6 +792,7 @@ source = "[1,,2]"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: ','"
 
 [[entry]]
@@ -784,6 +801,7 @@ source = "<<1,,2>>"
 outcome = "error"
 error_line = 1
 error_col = 5
+otp_error = "syntax"
 reason = "syntax error before: ','"
 
 [[entry]]
@@ -792,6 +810,7 @@ source = "{,}"
 outcome = "error"
 error_line = 1
 error_col = 2
+otp_error = "syntax"
 reason = "syntax error before: ','"
 
 [[entry]]
@@ -800,6 +819,7 @@ source = "[,]"
 outcome = "error"
 error_line = 1
 error_col = 2
+otp_error = "syntax"
 reason = "syntax error before: ','"
 
 [[entry]]
@@ -808,6 +828,7 @@ source = "<<,>>"
 outcome = "error"
 error_line = 1
 error_col = 3
+otp_error = "syntax"
 reason = "syntax error before: ','"
 
 [[entry]]
@@ -816,6 +837,7 @@ source = "{a,"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -824,6 +846,7 @@ source = "{a,b"
 outcome = "error"
 error_line = 1
 error_col = 5
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -832,6 +855,7 @@ source = "{"
 outcome = "error"
 error_line = 1
 error_col = 2
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -840,6 +864,7 @@ source = "[1,"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -848,6 +873,7 @@ source = "[1"
 outcome = "error"
 error_line = 1
 error_col = 3
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -856,6 +882,7 @@ source = "["
 outcome = "error"
 error_line = 1
 error_col = 2
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -864,6 +891,7 @@ source = "#{a =>"
 outcome = "error"
 error_line = 1
 error_col = 7
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -872,6 +900,7 @@ source = "#{a => 1"
 outcome = "error"
 error_line = 1
 error_col = 9
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -880,6 +909,7 @@ source = "#{"
 outcome = "error"
 error_line = 1
 error_col = 3
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -888,6 +918,7 @@ source = "<<1,"
 outcome = "error"
 error_line = 1
 error_col = 5
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -896,6 +927,7 @@ source = "<<1"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: '.'"
 
 [[entry]]
@@ -904,6 +936,7 @@ source = "{a b}"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: b"
 
 [[entry]]
@@ -912,6 +945,7 @@ source = "[1 2]"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: 2"
 
 [[entry]]
@@ -920,6 +954,7 @@ source = "[1|2|3]"
 outcome = "error"
 error_line = 1
 error_col = 5
+otp_error = "syntax"
 reason = "syntax error before: '|'"
 
 [[entry]]
@@ -928,6 +963,7 @@ source = "[1|]"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: ']'"
 
 [[entry]]
@@ -936,6 +972,7 @@ source = "[|2]"
 outcome = "error"
 error_line = 1
 error_col = 2
+otp_error = "syntax"
 reason = "syntax error before: '|'"
 
 [[entry]]
@@ -944,6 +981,7 @@ source = "#{a}"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: '}'"
 
 [[entry]]
@@ -952,6 +990,7 @@ source = "#{=> 1}"
 outcome = "error"
 error_line = 1
 error_col = 3
+otp_error = "syntax"
 reason = "syntax error before: '=>'"
 
 [[entry]]
@@ -960,6 +999,7 @@ source = "#{a => 1, b}"
 outcome = "error"
 error_line = 1
 error_col = 12
+otp_error = "syntax"
 reason = "syntax error before: '}'"
 
 [[entry]]
@@ -968,6 +1008,7 @@ source = "<<1:>>"
 outcome = "error"
 error_line = 1
 error_col = 5
+otp_error = "syntax"
 reason = "syntax error before: '>>'"
 
 [[entry]]
@@ -976,6 +1017,7 @@ source = "{a}}"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: '}'"
 
 [[entry]]
@@ -984,6 +1026,7 @@ source = "[1]]"
 outcome = "error"
 error_line = 1
 error_col = 4
+otp_error = "syntax"
 reason = "syntax error before: ']'"
 
 [[entry]]
@@ -992,6 +1035,7 @@ source = "#{a => 1}}"
 outcome = "error"
 error_line = 1
 error_col = 10
+otp_error = "syntax"
 reason = "syntax error before: '}'"
 
 [[entry]]
@@ -1000,4 +1044,50 @@ source = "<<1>>>>"
 outcome = "error"
 error_line = 1
 error_col = 6
+otp_error = "syntax"
 reason = "syntax error before: '>>'"
+
+[[entry]]
+description = "reject integer: digit outside the declared base"
+source = "16#g"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject integer: base above 36"
+source = "37#z"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal base '37'"
+
+[[entry]]
+description = "reject variable: single uppercase letter"
+source = "A"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "bad_term"
+reason = "bad term"
+
+[[entry]]
+description = "reject variable: multi-character name"
+source = "Foo"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "bad_term"
+reason = "bad term"
+
+[[entry]]
+description = "reject variable: bare underscore"
+source = "_"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "bad_term"
+reason = "bad term"

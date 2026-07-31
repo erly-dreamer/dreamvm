@@ -17,24 +17,46 @@
 # the only sanctioned way to grow the committed oracle. See ADR 0008.
 #
 # What belongs under [[reject]]. The Rust test asserts our reported error
-# line and column against OTP's, so the corpus is limited to the class where
-# both implementations attribute the failure to the same token: structural
-# syntax errors, where yecc reports "syntax error before: <token>" and points
-# at that token. Three classes are deliberately out:
+# line and column against OTP's, so the corpus is limited to sources where
+# both implementations blame the same character.
 #
-#   - `bad term` (`A`, `1 + 2`, `foo()`, `#{a := 1}`): erl_parse parses these
-#     as expressions and only rejects during normalisation, so OTP's location
-#     is the start of the whole expression rather than an offending token.
-#   - erl_scan failures (`"abc`, `'abc`, `16#g`): OTP's convention points
-#     just past the opening delimiter, ours at it.
+# Which of erl_parse:parse_term/1's three failure paths a source takes is
+# most of what decides that, so every [[reject]] entry declares the path it
+# expects and generation fails if OTP took a different one:
+#
+#   otp_error = "syntax"    (the default, omitted below) yecc refused the
+#                           token stream: "syntax error before: <token>",
+#                           reported at that token.
+#   otp_error = "bad_term"  yecc parsed an expression and normalise/1 refused
+#                           it, so OTP reports first_location(Expr) --
+#                           erl_parse.yrl:1486-1499.
+#   otp_error = "scan"      erl_scan refused before the parser ran.
+#
+# The declaration is what makes the boundary below mechanical rather than
+# prose: a source that quietly changes path under a new OTP fails generation
+# instead of silently invalidating the position assertion.
+#
+# Three shapes stay out, and each is pinned by a kind-asserting unit test in
+# `crates/erly-erl-term/tests/unit_errors.rs` ("The oracle's excluded shapes")
+# rather than claiming OTP's position convention is ours:
+#
+#   - `bad term` over a *compound* expression (`1 + 2`, `foo()`,
+#     `#{a := 1}`). first_location(Expr) is the start of the whole
+#     expression, so OTP reports 1:1 while we blame the operator, the paren,
+#     or the `:=`. The degenerate case where the expression *is* the
+#     offending token -- a bare variable -- does agree, and is in the corpus
+#     below under `otp_error = "bad_term"`.
+#   - erl_scan failures over a *quoted literal* (`"abc`, `'abc`). OTP points
+#     just past the opening delimiter (incr_column(Col0, 1) at
+#     erl_scan.erl:1472 and :1636), ours at it. Not every scan failure does
+#     this: the based-number paths report at the token's own column, which is
+#     where we report too, so `16#g` and `37#z` are in the corpus below.
 #   - inputs where the two parsers stop at different tokens even though both
 #     report a syntax error. `a,` is the counterexample: OTP consumes the
 #     comma and reports before the trailing '.' (1:3), we report at the comma
-#     (1:2). Both are defensible; neither is a bug.
-#
-# Those shapes are still rejected by erly and still pinned -- by unit tests in
-# `crates/erly-erl-term/tests/unit_errors.rs`, which assert the error *kind*
-# without claiming OTP's position convention is ours.
+#     (1:2). Both are defensible; neither is a bug. Nothing in the probe
+#     output distinguishes this shape, so it is the one class the declaration
+#     cannot gate -- adding such an entry fails the Rust test, not generation.
 
 # ---------------------------------------------------------------------------
 # Atoms: bare and quoted
@@ -782,3 +804,52 @@ source = "#{a => 1}}"
 [[reject]]
 description = "reject binary: extra closing angle brackets"
 source = "<<1>>>>"
+
+# ---------------------------------------------------------------------------
+# erl_scan failures whose position we can assert.
+#
+# The based-number scanner reports at the *token's* first column
+# (`scan_error({illegal,integer}, Line, Col, ...)` at erl_scan.erl:1892, and
+# `scan_error({base,B}, ...)` at :1838, where `Col` is the column the number
+# started at). That is where erly reports too, so unlike the quoted-literal
+# scan failures these belong in the asserted corpus rather than in the
+# excluded set. `37#z` and `16#g` cover the two distinct scan_error sites.
+# ---------------------------------------------------------------------------
+
+[[reject]]
+description = "reject integer: digit outside the declared base"
+source = "16#g"
+otp_error = "scan"
+
+[[reject]]
+description = "reject integer: base above 36"
+source = "37#z"
+otp_error = "scan"
+
+# ---------------------------------------------------------------------------
+# `bad term` where the expression is a single token.
+#
+# erl_parse reports first_location(Expr) for a normalisation failure, which
+# for a bare variable is the variable itself -- the same character erly
+# blames. This is the sub-case the `bad term` exclusion over-covered: it is
+# only the compound expressions (`1 + 2`, `foo()`, `#{a := 1}`) where OTP's
+# location walks back to the start of something larger.
+#
+# These also pin the tokenizer's error position: it used to report one past
+# the end of the identifier, so `Foo` blamed column 4.
+# ---------------------------------------------------------------------------
+
+[[reject]]
+description = "reject variable: single uppercase letter"
+source = "A"
+otp_error = "bad_term"
+
+[[reject]]
+description = "reject variable: multi-character name"
+source = "Foo"
+otp_error = "bad_term"
+
+[[reject]]
+description = "reject variable: bare underscore"
+source = "_"
+otp_error = "bad_term"

@@ -558,6 +558,17 @@ boundary.
   position; the `reason` text is recorded for the reader but not
   asserted, since our diagnostics are our own wording.
 
+  Each rejection entry also declares, and records, which of
+  `parse_term/1`'s three failure paths OTP takes for it:
+  `syntax` (yecc refused the token stream), `bad_term` (yecc
+  parsed an expression and `normalise/1` refused it, so OTP
+  reports `first_location(Expr)`), or `scan` (`erl_scan` refused
+  first). The path is most of what decides whether the two
+  implementations blame the same character, so generation fails
+  if OTP takes a path the entry did not declare -- which keeps a
+  corpus entry from drifting out of the asserted class silently
+  when an OTP release moves where a diagnostic is raised.
+
   The rejection corpus covers trailing commas (`{a,}`, `{a,b,}`,
   `{a,{b,}}`, `<<1,>>`, `<<1,2,>>`, `[1,]`, `#{a=>1,}`), doubled
   and leading commas, truncated input in all four bracketed
@@ -567,18 +578,24 @@ boundary.
   `#{}`, `[1|2]`) under `[[input]]`, so a fix here cannot
   over-correct into rejecting valid syntax.
 
-  It is limited to structural syntax errors, where OTP and erly
-  attribute the failure to the same token and so agree on its
-  position. Three classes stay in unit tests instead, each for a
-  stated reason rather than for convenience: `bad term`
-  rejections (`A`, `1 + 2`, `foo()`, `#{a := 1}`), which OTP
-  locates at the start of the whole expression because it only
-  refuses them after parsing; `erl_scan` failures (`"abc`, `16#g`),
-  where OTP's location convention points past the opening
-  delimiter and ours at it; and the handful of inputs where both
-  parsers report a syntax error but stop at different tokens
-  (`a,` is the counterexample). `crates/xtask/oracles/erl-term/
-  inputs.toml` states this rule at the top of the file.
+  It is limited to sources where OTP and erly blame the same
+  character. Three shapes stay in unit tests instead, each for a
+  stated reason rather than for convenience, and each with a
+  kind-asserting test under "The oracle's excluded shapes" in
+  `tests/unit_errors.rs`: `bad term` over a *compound* expression
+  (`1 + 2`, `foo()`, `#{a := 1}`), which OTP locates at the start
+  of the whole expression because it only refuses it after
+  parsing; `erl_scan` failures over a *quoted literal* (`"abc`,
+  `'abc`), where OTP's location convention points past the
+  opening delimiter and ours at it; and the handful of inputs
+  where both parsers report a syntax error but stop at different
+  tokens (`a,` is the counterexample). The boundaries are the
+  narrow ones: a bare variable is a `bad term` whose expression
+  *is* the offending token, and the based-number scanner reports
+  at the token's own column, so `A` / `Foo` / `_` / `16#g` /
+  `37#z` are all in the asserted corpus rather than excluded.
+  `crates/xtask/oracles/erl-term/inputs.toml` states this rule at
+  the top of the file.
 
   One shape the oracle structurally cannot reach: true
   end-of-input mid-term. The probe protocol appends the
