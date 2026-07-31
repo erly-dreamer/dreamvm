@@ -121,3 +121,8 @@ pub use erly_genserver_core::{
     dispatch_event, outcome_from_call_reply, outcome_from_cast_reply, outcome_from_info_reply,
     outcome_from_sys_reply, spawn_genserver,
 };
+
+// The concrete substrate vocabulary the drive loop demands, re-exported so a
+// consumer needs no direct dependency on the crate that defines it.
+pub use erly_node_blocking::{Mailbox, Node, NodeEvent};
+pub use erly_symbols::Pid;

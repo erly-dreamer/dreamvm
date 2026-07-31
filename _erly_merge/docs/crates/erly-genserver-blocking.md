@@ -155,6 +155,14 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   a foreign substrate writes its own loop over `dispatch_event` +
   `apply_outcome` instead.
 
+### Re-exports of the concrete substrate vocabulary
+
+Alongside the full `erly-genserver-core` surface, the driver's own
+arguments are nameable from the crate root, so a consumer needs no direct
+dependency on the defining crate: `Node`, `Mailbox`, `NodeEvent` (from
+`erly-node-blocking`) and `Pid` (from `erly-symbols`) -- what
+`run_drive_loop` and `handle_node_event` take.
+
 ### Out of scope
 
 #### Out of domain
@@ -287,6 +295,8 @@ v0.1 ships:
   `continue_apply_from_reply`, `outcome_from_call_reply`,
   `outcome_from_cast_reply`, `outcome_from_info_reply`, `outcome_from_sys_reply`,
   `spawn_genserver`.
+- Re-exports of the driver's own arguments: `Node`, `Mailbox`, `NodeEvent`
+  (from `erly-node-blocking`); `Pid` (from `erly-symbols`).
 - Integration tests in `tests/drive_loop.rs` against a real
   `erly-node-blocking` `Node` covering the killed-mailbox path, sys reply
   shapes, init-failure teardown, and `handle_node_event` routing; and

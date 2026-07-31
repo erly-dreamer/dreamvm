@@ -191,10 +191,6 @@ erly-fprof-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-fprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-fprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-fprof-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-genserver-blocking	erly_node_blocking::Mailbox	todo:pre-dates-the-gate
-erly-genserver-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
-erly-genserver-blocking	erly_node_blocking::NodeEvent	todo:pre-dates-the-gate
-erly-genserver-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-genserver-core	erly_etf::Term	todo:pre-dates-the-gate
 erly-genserver-core	erly_node_substrate::GenCallEnvelope	todo:pre-dates-the-gate
 erly-genserver-core	erly_node_substrate::GenCallTag	todo:pre-dates-the-gate
