@@ -1,7 +1,7 @@
 //! Run an OTP supervisor tree on a Rust-side BEAM node.
 //!
 //! [`SupervisorHost`] tracks child processes over any
-//! [`NodeSubstrate`][erly_node_substrate::NodeSubstrate] and reacts to their
+//! [`NodeSubstrate`] and reacts to their
 //! failures with OTP's restart strategies (`OneForOne`, `OneForAll`,
 //! `RestForOne`, `SimpleOneForOne`), restart types (`Permanent`, `Transient`,
 //! `Temporary`), shutdown semantics (`BrutalKill`, `Timeout`, `Infinity`),
@@ -11,7 +11,7 @@
 //!
 //! ## Quick start
 //!
-//! The host is generic over [`NodeSubstrate`][erly_node_substrate::NodeSubstrate]:
+//! The host is generic over [`NodeSubstrate`]:
 //! construct it with your concrete substrate (blocking or tokio) and drive it
 //! from your event loop.
 //!
@@ -59,7 +59,7 @@
 //! the reaction logic, with the mailbox driven by the substrate.
 //!
 //! **Substrate-generic** means the supervisor logic does not depend on a
-//! runtime. The [`NodeSubstrate`][erly_node_substrate::NodeSubstrate] trait
+//! runtime. The [`NodeSubstrate`] trait
 //! supplies the primitives the host needs (spawn, monitor, deliver exit
 //! signals). The blocking and tokio crates provide concrete substrates; a
 //! bring-your-own-runtime caller implements the trait once and reuses the
@@ -102,7 +102,7 @@
 //!
 //! Substrate-generic. No direct runtime dependency; all substrate operations
 //! (spawn, monitor, exit, demonitor, register) go through the
-//! [`NodeSubstrate`][erly_node_substrate::NodeSubstrate] trait. The crate is
+//! [`NodeSubstrate`] trait. The crate is
 //! `forbid(unsafe_code)`.
 
 #![forbid(unsafe_code)]
