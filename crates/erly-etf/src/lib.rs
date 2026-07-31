@@ -176,6 +176,13 @@ mod probe;
 mod term;
 mod term_shape;
 
+// Identity types carried by `Term`'s own variants, and the hash types
+// `portable_hash` hands back. A consumer that matches `Term::Pid(p)` or
+// calls `portable_hash::make_hash2` is handed these by this crate and
+// has to be able to name them from this crate's root.
+pub use erly_symbols::{Atom, Pid, Port, Ref};
+pub use erly_term_hash::{HashError, HashOutcome};
+
 pub use decode::{decode_term, decode_term_resolving_cache_refs, decode_with_prefix};
 pub use encode::{
     EncodeOpts, MinorVersion, encode_term, encode_term_opts, encode_with_prefix,

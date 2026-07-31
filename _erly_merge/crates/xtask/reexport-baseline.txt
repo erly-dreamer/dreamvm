@@ -171,10 +171,6 @@ erly-erldist-tls-tokio	erly_erldist::TrafficObserver	todo:pre-dates-the-gate
 erly-erldist-tls-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-erldist-tokio	erly_epmd_tokio::EpmdTokioError	todo:pre-dates-the-gate
 erly-erldist-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-etf	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-etf	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-etf	erly_symbols::Port	todo:pre-dates-the-gate
-erly-etf	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_disk_log::DiskLogError	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_etf::DecodeError	todo:pre-dates-the-gate
 erly-ets-snapshot	erly_etf::Term	todo:pre-dates-the-gate

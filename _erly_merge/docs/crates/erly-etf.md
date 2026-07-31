@@ -493,6 +493,12 @@ canonical helper set every crate is told to import.
   extraction helpers (`TermDescription`, `describe_term`,
   `term_to_u64`) implemented per the surface above. No `panic!` on
   user input; no `unwrap` outside tests.
+- Re-exports: `Atom`, `Pid`, `Port`, `Ref` (from `erly-symbols`, the
+  identity types `Term`'s own variants carry); `HashError`,
+  `HashOutcome` (from `erly-term-hash`, returned by
+  `portable_hash::make_hash2`). Canonical definitions stay in the
+  defining crates; these exist so a consumer can name what `erly-etf`
+  hands it without taking a second dependency.
 - Round-trip property test: arbitrary `Term` -> encode -> decode
   -> equals original, for every variant in scope. Variant-local
   generators in proptest, composed at the top level.
