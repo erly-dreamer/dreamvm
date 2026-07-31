@@ -432,10 +432,11 @@ tuned to defeat attackers. Same-access caveat applies: a user
 parsing their own `.appup` files -- though the consuming crates
 also read `sys.config` and `rebar.lock`, which arrive alongside
 third-party code, so the parser's bounds carry more weight than
-the same-access framing alone suggests. Two bounds are load-
-bearing: term nesting at 128 levels (`NestingTooDeep`, the
-recursive-descent stack bound) and binary-segment output at one
-megabit (`BinarySegmentTooLarge`). Source positions in errors
+the same-access framing alone suggests. The allocation bound that
+matters is binary-segment output, capped at one megabit
+(`BinarySegmentTooLarge`): it is the one place where the source
+names its own output size rather than paying for it in input
+length. Source positions in errors
 trust the byte stream is consistent with the line / col
 counter (no terminal escape sequences, no exotic UTF-8 BOMs
 that would shift offsets); both are validated at the parser
