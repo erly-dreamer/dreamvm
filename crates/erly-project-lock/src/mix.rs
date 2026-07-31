@@ -272,17 +272,21 @@ fn parse_source_tuple(
     }
 }
 
-/// Parse `{:hex, :name, "version", "outer_hash", [:build_tools], [deps], "repo", "inner_hash"}`.
+/// Parse `{:hex, :name, "version", "inner_checksum", [:build_tools], [deps], "repo", "outer_checksum"}`.
 ///
 /// Positions (named children only, 0-indexed):
 /// - 0: `:hex`
 /// - 1: `:pkg_name` (atom)
 /// - 2: `"version"` (string)
-/// - 3: `"outer_hash"` (string)
+/// - 3: `"inner_checksum"` (string) -- checksum of the unpacked contents
 /// - 4: `[:build_tools]` (list of atoms)
 /// - 5: `[dep_tuples]` (list, intentionally skipped)
 /// - 6: `"repo"` (string)
-/// - 7: `"inner_hash"` (string)
+/// - 7: `"outer_checksum"` (string) -- checksum of the `.tar` archive
+///
+/// The position-to-field mapping is Hex's, not ours: `Hex.Utils.lock/1`
+/// destructures the tuple into a map with `inner_checksum` at position 3
+/// and `outer_checksum` at position 7.
 fn parse_hex_entry(
     elements: &[tree_sitter::Node<'_>],
     source: &str,
@@ -319,7 +323,7 @@ fn parse_hex_entry(
         });
     };
 
-    let checksum_outer = if elements[3].kind() == "string" {
+    let checksum_inner = if elements[3].kind() == "string" {
         let s = extract_string_text(elements[3], source);
         if s.is_empty() { None } else { Some(s) }
     } else {
@@ -337,7 +341,7 @@ fn parse_hex_entry(
         None
     };
 
-    let checksum_inner = if elements[7].kind() == "string" {
+    let checksum_outer = if elements[7].kind() == "string" {
         let s = extract_string_text(elements[7], source);
         if s.is_empty() { None } else { Some(s) }
     } else {

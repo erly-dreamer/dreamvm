@@ -102,8 +102,9 @@ pub use types::{LockedPackage, Lockfile, PackageSource};
 ///
 /// In both shapes each dep is `{Name, Source, Level}`. When an optional
 /// second top-level term (the `pkg_hash` / `pkg_hash_ext` list) is
-/// present and well-formed, `checksum_outer` and `checksum_inner` are
-/// populated from it. An absent or malformed second term leaves
+/// present and well-formed, `checksum_inner` (from `pkg_hash`) and
+/// `checksum_outer` (from `pkg_hash_ext`) are populated from it.
+/// An absent or malformed second term leaves
 /// checksums as `None`; the parse never fails due to a missing second
 /// term.
 ///
@@ -132,7 +133,7 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 /// (mix.lock carries no per-file version header).
 ///
 /// Hex entries (`{:hex, ...}`) decode into [`PackageSource::Hex`] with
-/// `checksum_outer` (position 3) and `checksum_inner` (position 7)
+/// `checksum_inner` (position 3) and `checksum_outer` (position 7)
 /// populated. Git entries (`{:git, ...}`) decode into
 /// [`PackageSource::Git`]. Entries with other source tags surface as
 /// [`PackageSource::Unrecognised`].

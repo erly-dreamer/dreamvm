@@ -86,12 +86,16 @@ pub struct LockedPackage {
     /// per package; populated as `None`.
     pub level: Option<u32>,
     /// SHA-256 checksum of the package archive (the "outer"
-    /// hash in hex parlance). Hex-encoded uppercase string
-    /// for rebar3, hex-encoded lowercase for mix; this crate
-    /// preserves the source-file casing without normalising.
+    /// hash in hex parlance). Sourced from `pkg_hash_ext`
+    /// (rebar.lock) and hex-tuple position 7 (mix.lock).
+    /// Hex-encoded uppercase string for rebar3, hex-encoded
+    /// lowercase for mix; this crate preserves the source-file
+    /// casing without normalising.
     pub checksum_outer: Option<String>,
     /// SHA-256 checksum of the package contents (the "inner"
-    /// hash). Same casing notes as `checksum_outer`.
+    /// hash). Sourced from `pkg_hash` (rebar.lock) and hex-tuple
+    /// position 3 (mix.lock). Same casing notes as
+    /// `checksum_outer`.
     pub checksum_inner: Option<String>,
 }
 
@@ -220,8 +224,8 @@ matching the closed-adapter per-variant typed-source pattern used by
 7. **rebar3 `pkg_hash` / `pkg_hash_ext` second-term parsed.**
    When a second top-level term is present and well-formed
    (`[{pkg_hash, [{Name, Hash}]}, {pkg_hash_ext, [{Name, Hash}]}]`),
-   `checksum_outer` and `checksum_inner` are populated for
-   each named package. An absent or malformed second term
+   `checksum_inner` (from `pkg_hash`) and `checksum_outer`
+   (from `pkg_hash_ext`) are populated for each named package. An absent or malformed second term
    leaves checksums as `None`; the parse never fails due to
    second-term issues (best-effort enrichment).
 

@@ -48,12 +48,14 @@ fn observer_cli_rebar_fixture() {
 
     // checksums populated from the pkg_hash / pkg_hash_ext second term.
     assert_eq!(
-        recon.checksum_outer.as_deref(),
-        Some("9052588E83BFEDFD9B72E1034532AEE2A5369D9D9343B61AEB7FBCE761010741")
+        recon.checksum_inner.as_deref(),
+        Some("9052588E83BFEDFD9B72E1034532AEE2A5369D9D9343B61AEB7FBCE761010741"),
+        "pkg_hash supplies the inner checksum"
     );
     assert_eq!(
-        recon.checksum_inner.as_deref(),
-        Some("96C6799792D735CC0F0FD0F86267E9D351E63339CBE03DF9D162010CEFC26BB0")
+        recon.checksum_outer.as_deref(),
+        Some("96C6799792D735CC0F0FD0F86267E9D351E63339CBE03DF9D162010CEFC26BB0"),
+        "pkg_hash_ext supplies the outer checksum"
     );
 }
 

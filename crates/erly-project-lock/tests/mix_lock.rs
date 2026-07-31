@@ -38,12 +38,14 @@ fn single_hex_entry() {
     assert_eq!(pkg.name, "decimal");
     assert!(pkg.level.is_none());
     assert_eq!(
-        pkg.checksum_outer.as_deref(),
-        Some("3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62")
+        pkg.checksum_inner.as_deref(),
+        Some("3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62"),
+        "position 3 is the inner checksum"
     );
     assert_eq!(
-        pkg.checksum_inner.as_deref(),
-        Some("a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac")
+        pkg.checksum_outer.as_deref(),
+        Some("a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac"),
+        "position 7 is the outer checksum"
     );
     match &pkg.source {
         PackageSource::Hex {
@@ -262,12 +264,14 @@ fn arrow_hex_entry_parses() {
         other => panic!("expected Hex, got {other:?}"),
     }
     assert_eq!(
-        pkg.checksum_outer.as_deref(),
-        Some("3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62")
+        pkg.checksum_inner.as_deref(),
+        Some("3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62"),
+        "position 3 is the inner checksum"
     );
     assert_eq!(
-        pkg.checksum_inner.as_deref(),
-        Some("a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac")
+        pkg.checksum_outer.as_deref(),
+        Some("a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac"),
+        "position 7 is the outer checksum"
     );
 }
 

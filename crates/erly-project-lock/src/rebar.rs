@@ -7,7 +7,7 @@
 //!   where each `DepEntry` is `{Name :: binary, Source :: tuple, Level :: integer}`.
 //! - Second (optional): hash tuples
 //!   `[{pkg_hash, [{Name, Hash}]}, {pkg_hash_ext, [{Name, HashExt}]}]`.
-//!   When present and well-formed, `checksum_outer` and `checksum_inner` are
+//!   When present and well-formed, `checksum_inner` and `checksum_outer` are
 //!   populated from `pkg_hash` and `pkg_hash_ext` respectively. Absent or
 //!   malformed second terms leave checksums as `None` (best-effort enrichment).
 //!
@@ -30,7 +30,7 @@ use crate::types::{LockedPackage, Lockfile, PackageSource};
 ///
 /// The input must be a `file:consult/1`-shaped byte sequence. When an optional
 /// second top-level term (the `pkg_hash` / `pkg_hash_ext` list) is present and
-/// well-formed, `checksum_outer` and `checksum_inner` are populated from it.
+/// well-formed, `checksum_inner` and `checksum_outer` are populated from it.
 /// An absent or malformed second term leaves checksums as `None` (best-effort
 /// enrichment, never fails the parse).
 ///
@@ -125,7 +125,9 @@ type HashPair = (Option<String>, Option<String>);
 ///  {pkg_hash_ext,[{<<"name">>, <<"HEX">>}, ...]}]
 /// ```
 ///
-/// Returns a map of package name -> (outer_hash, inner_hash). Any element
+/// Returns a map of package name -> (outer_hash, inner_hash), where the
+/// `pkg_hash` proplist supplies the INNER hash and `pkg_hash_ext` the OUTER
+/// one. Any element
 /// that does not match the expected shape is silently skipped; the function
 /// itself returns `None` only when the top-level shape is not a proper list.
 fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
@@ -145,11 +147,17 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
             _ => continue,
         };
         match key {
+            // rebar3's internal lock tuple is
+            // `{pkg, Name, Vsn, OldHash, Hash}` and `split_locks/4` routes
+            // `OldHash` to `pkg_hash`, `Hash` to `pkg_hash_ext`
+            // (`rebar_config.erl`). `update_source/3` then binds those to
+            // `inner_checksum` / `outer_checksum` respectively
+            // (`rebar_app_utils.erl`). So `pkg_hash` is the INNER hash.
             "pkg_hash" => {
-                outer = as_proper_list(&tuple[1]);
+                inner = as_proper_list(&tuple[1]);
             }
             "pkg_hash_ext" => {
-                inner = as_proper_list(&tuple[1]);
+                outer = as_proper_list(&tuple[1]);
             }
             _ => {}
         }

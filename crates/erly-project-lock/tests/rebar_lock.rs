@@ -201,12 +201,14 @@ fn second_term_checksums_populated() {
     let pkg = &lf.packages[0];
     assert_eq!(pkg.name, "recon");
     assert_eq!(
-        pkg.checksum_outer.as_deref(),
-        Some("9052588E83BFEDFD9B72E1034532AEE2A5369D9D9343B61AEB7FBCE761010741")
+        pkg.checksum_inner.as_deref(),
+        Some("9052588E83BFEDFD9B72E1034532AEE2A5369D9D9343B61AEB7FBCE761010741"),
+        "pkg_hash supplies the inner checksum"
     );
     assert_eq!(
-        pkg.checksum_inner.as_deref(),
-        Some("96C6799792D735CC0F0FD0F86267E9D351E63339CBE03DF9D162010CEFC26BB0")
+        pkg.checksum_outer.as_deref(),
+        Some("96C6799792D735CC0F0FD0F86267E9D351E63339CBE03DF9D162010CEFC26BB0"),
+        "pkg_hash_ext supplies the outer checksum"
     );
 }
 
