@@ -61,8 +61,8 @@ fn insecure_server_config(certs: &TestCerts) -> TlsServerConfig {
 /// Mirrors the `wake_interrupts_dist_connection_poll` test in
 /// `erly-erldist-blocking` but exercises the TLS adapter path.
 ///
-/// Fail-when-reverted: if `driver::poll` is reverted to `set_read_timeout`,
-/// `wake()` has no effect mid-poll and the assertion fails.
+/// Fail-when-reverted: drop `wakeup_rx` from `driver::poll`'s `select` set and
+/// `wake()` has no effect mid-poll, so the assertion fails.
 #[test]
 fn wake_interrupts_tls_dist_connection_poll() {
     let certs = generate_test_certs();

@@ -244,12 +244,13 @@ fn spawn_idle_harness() -> (SocketAddr, std::thread::JoinHandle<()>) {
 /// `DistConnection::poll` returns promptly after `waker.wake()`.
 ///
 /// ADR 0030 contract: a blocked `poll(LONG_TIMEOUT)` must return within
-/// a tight budget after `wake()` is called. With the `select(2)`-based poll
-/// this is guaranteed; with the old `set_read_timeout` path it was not.
+/// a tight budget after `wake()` is called. The `select(2)` wait watches the
+/// wakeup descriptor alongside the socket, so it does; a wait that watched
+/// only the socket would not.
 ///
-/// Fail-when-reverted: revert `driver::poll` to use `set_read_timeout` and
-/// the `wake()` call will be ignored mid-poll; the test asserts <200 ms but
-/// the poll returns after the full 10 s timeout, failing the assert.
+/// Fail-when-reverted: drop `wakeup_rx` from `driver::poll`'s `select` set and
+/// the `wake()` call is ignored mid-poll; the test asserts <200 ms but the
+/// poll returns after the full 10 s timeout, failing the assert.
 #[test]
 fn wake_interrupts_dist_connection_poll() {
     let (addr, _harness) = spawn_idle_harness();
