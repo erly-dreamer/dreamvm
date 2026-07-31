@@ -199,3 +199,28 @@ pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 pub use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
 pub use erly_erldist_blocking::DistBlockingError;
 pub use erly_erldist_tls_blocking::{TlsAcceptOptions, TlsConnectOptions, TlsDistBlockingError};
+
+// What the ADR 0025 `Node::start_X_blocking` constructors hand back. Each
+// returns `(XClient<NodePeerHandle>, Pid, Mailbox)`, and a caller that wants
+// to store one -- in a struct field, behind a helper, anywhere past the `let`
+// -- has to be able to spell the client type. Re-exporting the family here is
+// what makes a Node-hosted client reachable through one dependency, which is
+// the whole point of the Node-bound construction surface.
+pub use erly_app_runtime_blocking::AppRuntimeClient;
+pub use erly_code_blocking::CodeClient;
+pub use erly_cprof_blocking::CprofClient;
+pub use erly_eprof_blocking::EprofClient;
+pub use erly_file_blocking::FileClient;
+pub use erly_fprof_blocking::FprofClient;
+pub use erly_global_blocking::GlobalClient;
+pub use erly_instrument_blocking::InstrumentClient;
+pub use erly_msacc_blocking::MsaccClient;
+pub use erly_net_kernel_blocking::NetKernelClient;
+pub use erly_pg_blocking::PgClient;
+pub use erly_port_info_blocking::PortInfoClient;
+pub use erly_process_info_blocking::ProcessInfoClient;
+pub use erly_rpc::Rpc;
+pub use erly_supervisor_blocking::SupervisorClient;
+pub use erly_sys_blocking::SysClient;
+pub use erly_system_info_blocking::SystemInfoClient;
+pub use erly_trace_blocking::TraceClient;

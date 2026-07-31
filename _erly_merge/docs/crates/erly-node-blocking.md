@@ -1229,6 +1229,37 @@ client's (what `NodeConfig::epmd` holds) and `erly-erldist-blocking`'s (what
 `net_ticktime` is threaded into). Same disambiguation `erly-cluster-strategy`
 makes.
 
+The ADR 0025 `Node::start_X_blocking` constructors each hand back an
+`XClient<NodePeerHandle>`, so the shipped families' client types are
+re-exported too -- a caller that wants to store one past the `let` has to be
+able to spell it, and reaching a Node-hosted client through a single
+dependency is the point of the Node-bound construction surface:
+
+```text
+pub use erly_rpc::Rpc;
+pub use erly_app_runtime_blocking::AppRuntimeClient;
+pub use erly_code_blocking::CodeClient;
+pub use erly_cprof_blocking::CprofClient;
+pub use erly_eprof_blocking::EprofClient;
+pub use erly_file_blocking::FileClient;
+pub use erly_fprof_blocking::FprofClient;
+pub use erly_global_blocking::GlobalClient;
+pub use erly_instrument_blocking::InstrumentClient;
+pub use erly_msacc_blocking::MsaccClient;
+pub use erly_net_kernel_blocking::NetKernelClient;
+pub use erly_pg_blocking::PgClient;
+pub use erly_port_info_blocking::PortInfoClient;
+pub use erly_process_info_blocking::ProcessInfoClient;
+pub use erly_supervisor_blocking::SupervisorClient;
+pub use erly_sys_blocking::SysClient;
+pub use erly_system_info_blocking::SystemInfoClient;
+pub use erly_trace_blocking::TraceClient;
+```
+
+A family added to the `start_X_blocking` sweep adds its client re-export in
+the same commit. The client's *own* error and reply types stay behind that
+family's crate: this crate hands back the client, not its vocabulary.
+
 Plus `DistConnection` (from `erly-erldist-blocking`) and the
 `SpawnMfa` / `SpawnOpts` / `SpawnRequest` / `SpawnResponse` set (from
 `erly-node-substrate`), both already re-exported and documented above.
