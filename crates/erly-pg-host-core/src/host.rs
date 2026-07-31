@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use erly_etf::Term;
+use erly_etf::{Term, compare_terms};
 use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
 use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 
@@ -1273,8 +1273,15 @@ fn notification(ref_: Ref, action: &str, group: Term, pids: &[Pid]) -> Term {
 /// (`lists:subtract` semantics), so a pid that joined a group twice and left
 /// once nets a single occurrence.
 fn data_diff(old: &HashMap<Term, Vec<Pid>>, new: &HashMap<Term, Vec<Pid>>) -> Vec<GroupDelta> {
+    // Deltas are emitted in Erlang standard term order over the union of the
+    // two key sets, so a diff is reproducible regardless of `HashMap`
+    // iteration order. `compare_terms` is the canonical comparator
+    // (`erly_etf::compare_terms`); `dedup` then collapses a key present in
+    // both maps, which is safe because equal terms sort adjacent. Two keys
+    // that are distinct but numerically equal (`1` and `1.0`) compare
+    // `Equal` and stay distinct entries, matching the maps that hold them.
     let mut groups: Vec<&Term> = old.keys().chain(new.keys()).collect();
-    groups.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    groups.sort_by(|a, b| compare_terms(a, b));
     groups.dedup();
 
     let mut deltas = Vec::new();
