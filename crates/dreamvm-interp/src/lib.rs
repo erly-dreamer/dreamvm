@@ -5322,68 +5322,67 @@ enum EmbeddedConsultBytes {
 fn dispatch_file_consult<P: SchedulingPolicy>(
     filename_arg: &Term,
     bif_table: &dreamvm_bif_erlang::BifTable,
-    atom_table: &AtomTable,
+    atom_table: Arc<AtomTable>,
     embedded_bytes: EmbeddedConsultBytes,
     process: &mut ProcessImpl<P>,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
     // This native consult path bypasses normal external-call interception, so
     // it must consult the embedded code path before dispatching the host-backed
     // prim_file BIF. A missing archive entry must not fall through to a
     // coincident host path.
-    let read_result = match embedded_bytes {
+    let read_outcome = match embedded_bytes {
         EmbeddedConsultBytes::File(bytes) => {
-            Some(Term::tuple(vec![atom("ok"), Term::binary(bytes)]))
+            NativeOutcome::Return(Term::tuple(vec![atom("ok"), Term::binary(bytes)]))
         }
-        EmbeddedConsultBytes::Missing => Some(Term::tuple(vec![atom("error"), atom("enoent")])),
+        EmbeddedConsultBytes::Missing => {
+            NativeOutcome::Return(Term::tuple(vec![atom("error"), atom("enoent")]))
+        }
         EmbeddedConsultBytes::NotOwned => {
-            // prim_file BIFs are synchronous and do not trap.
-            bif_table
-                .lookup("prim_file", "read_file", 1)
-                .and_then(|bif_ref| {
-                    match process.dispatch_bif(
-                        bif_table,
-                        bif_ref,
-                        std::slice::from_ref(filename_arg),
-                    ) {
-                        NativeOutcome::Return(t) => Some(t),
-                        _ => None,
-                    }
-                })
+            bif_table.lookup("prim_file", "read_file", 1).map_or_else(
+                || NativeOutcome::Return(Term::tuple(vec![atom("error"), atom("enoent")])),
+                |bif_ref| {
+                    process.dispatch_bif(bif_table, bif_ref, std::slice::from_ref(filename_arg))
+                },
+            )
         }
     };
 
-    let bytes = match read_result.as_ref() {
-        None => {
-            // prim_file:read_file not registered -- fall back to {error, enoent}.
-            return Ok(Term::tuple(vec![atom("error"), atom("enoent")]));
+    Ok(match read_outcome {
+        NativeOutcome::Return(result) => {
+            NativeOutcome::Return(shape_file_consult_result(result, &atom_table))
         }
-        Some(t) => match t.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                match elems[0].view() {
-                    ReprView::Atom(a) if a.atom().as_str() == "ok" => {
-                        // {ok, Binary} -- extract the binary bytes.
-                        match elems[1].view() {
-                            ReprView::Binary(b) => b,
-                            _ => {
-                                return Ok(Term::tuple(vec![atom("error"), atom("badarg")]));
-                            }
-                        }
-                    }
-                    ReprView::Atom(a) if a.atom().as_str() == "error" => {
-                        // {error, Reason} -- propagate the reason verbatim.
-                        return Ok(t.clone());
-                    }
-                    _ => {
-                        return Ok(Term::tuple(vec![atom("error"), atom("badarg")]));
-                    }
-                }
-            }
-            _ => {
-                return Ok(Term::tuple(vec![atom("error"), atom("badarg")]));
-            }
+        NativeOutcome::Trap(future) => NativeOutcome::Trap(Box::pin(async move {
+            let result = future.await?;
+            Ok(shape_file_consult_result(result, &atom_table))
+        })),
+        NativeOutcome::Except(error) => NativeOutcome::Except(error),
+        NativeOutcome::Yielding(_) => {
+            unreachable!("prim_file:read_file/1 does not yield CPU continuations")
+        }
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("prim_file:read_file/1 does not await a mailbox")
+        }
+        NativeOutcome::ApplyFunCall { .. } => {
+            unreachable!("prim_file:read_file/1 is not higher-order")
+        }
+    })
+}
+
+fn shape_file_consult_result(read_result: Term, atom_table: &AtomTable) -> Term {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+    let bytes = match read_result.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+            ReprView::Atom(a) if a.atom().as_str() == "ok" => match elems[1].view() {
+                ReprView::Binary(bytes) => bytes,
+                _ => return Term::tuple(vec![atom("error"), atom("badarg")]),
+            },
+            ReprView::Atom(a) if a.atom().as_str() == "error" => return read_result,
+            _ => return Term::tuple(vec![atom("error"), atom("badarg")]),
         },
+        _ => return Term::tuple(vec![atom("error"), atom("badarg")]),
     };
 
     // Parse the Erlang terms from the file bytes using erly_erl_term.
@@ -5397,7 +5396,7 @@ fn dispatch_file_consult<P: SchedulingPolicy>(
             // {error, {Line, Mod, Term}} for parse failures.
             let reason = charlist_from_str(&format!("{e}"));
             let detail = Term::tuple(vec![atom("parse_error"), reason]);
-            return Ok(Term::tuple(vec![atom("error"), detail]));
+            return Term::tuple(vec![atom("error"), detail]);
         }
     };
 
@@ -5409,7 +5408,7 @@ fn dispatch_file_consult<P: SchedulingPolicy>(
             Err(e) => {
                 let reason = charlist_from_str(&format!("{e}"));
                 let detail = Term::tuple(vec![atom("parse_error"), reason]);
-                return Ok(Term::tuple(vec![atom("error"), detail]));
+                return Term::tuple(vec![atom("error"), detail]);
             }
         }
     }
@@ -5419,7 +5418,7 @@ fn dispatch_file_consult<P: SchedulingPolicy>(
     for t in dream_terms.into_iter().rev() {
         list = Term::cons(t, list);
     }
-    Ok(Term::tuple(vec![atom("ok"), list]))
+    Term::tuple(vec![atom("ok"), list])
 }
 
 /// Read a filename binary, string-shaped charlist, or atom into a Rust string.
@@ -18620,6 +18619,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // fall through to the generic dispatch which will raise noproc --
             // the same outcome as before this intercept was added.
             let ctx = self.proc_ctx.as_ref()?;
+            let atom_table = ctx.table.arc_atom_table();
             let embedded_bytes = term_to_path_string(&args[0])
                 .and_then(|path| {
                     let code_path = ctx.code_path.as_deref()?.read().unwrap();
@@ -18634,13 +18634,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let file_result = dispatch_file_consult(
                 &args[0],
                 bif_table,
-                ctx.atom_table,
+                atom_table,
                 embedded_bytes,
                 self.process,
             );
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(match file_result {
-                Ok(v) => self.finish_intercept_value(v, is_tail),
+                Ok(NativeOutcome::Return(value)) => self.finish_intercept_value(value, is_tail),
+                Ok(NativeOutcome::Trap(future)) => self.bif_trap_step(future, is_tail),
+                Ok(NativeOutcome::Except(error)) => Err(InterpError::Exception(error)),
+                Ok(NativeOutcome::Yielding(_)) => {
+                    unreachable!("prim_file:read_file/1 does not yield CPU continuations")
+                }
+                Ok(NativeOutcome::AwaitMailbox(_)) => {
+                    unreachable!("prim_file:read_file/1 does not await a mailbox")
+                }
+                Ok(NativeOutcome::ApplyFunCall { .. }) => {
+                    unreachable!("prim_file:read_file/1 is not higher-order")
+                }
                 Err(exc) => Err(InterpError::Exception(exc)),
             });
         }
@@ -32826,11 +32837,14 @@ mod tests {
         let result = dispatch_file_consult(
             &Term::nil(),
             &bif_table,
-            &atom_table,
+            Arc::new(atom_table),
             EmbeddedConsultBytes::File(b"{answer, 42}.\n".to_vec()),
             &mut process,
         )
         .expect("embedded consult");
+        let NativeOutcome::Return(result) = result else {
+            panic!("embedded consult returns synchronously");
+        };
 
         let ReprView::Tuple(result) = result.view() else {
             panic!("consult result must be a tuple");
@@ -32847,6 +32861,62 @@ mod tests {
             matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "answer")
         );
         assert!(matches!(fields[1].view(), ReprView::Int(42)));
+    }
+
+    #[test]
+    fn file_consult_carries_host_read_trap_through_parsing() {
+        let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
+        let _entered = runtime.enter();
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join("sys.config");
+        std::fs::write(&path, b"{answer, 42}.\n").expect("write consulted file");
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        dreamvm_resources::async_bif::set_current_pid(process.pid.clone());
+        let outcome = dispatch_file_consult(
+            &Term::binary(path.as_os_str().as_encoded_bytes().to_vec()),
+            &bif_table,
+            Arc::clone(&atom_table),
+            EmbeddedConsultBytes::NotOwned,
+            &mut process,
+        )
+        .expect("host consult dispatch");
+        dreamvm_resources::async_bif::clear_current_pid();
+        let NativeOutcome::Trap(mut future) = outcome else {
+            panic!("host consult must retain the whole-file read trap");
+        };
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let result = loop {
+            match std::future::Future::poll(future.as_mut(), &mut context) {
+                std::task::Poll::Ready(result) => {
+                    break result.expect("host consult trap completes");
+                }
+                std::task::Poll::Pending if std::time::Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                std::task::Poll::Pending => panic!("host consult trap did not complete"),
+            }
+        };
+
+        let ReprView::Tuple(fields) = result.view() else {
+            panic!("consult result must be a tuple");
+        };
+        assert!(matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
+        let ReprView::Cons(term, tail) = fields[1].view() else {
+            panic!("consult result must contain one term");
+        };
+        assert!(matches!(tail.view(), ReprView::Nil));
+        let ReprView::Tuple(term_fields) = term.view() else {
+            panic!("consulted term must be a tuple");
+        };
+        assert!(
+            matches!(term_fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "answer")
+        );
+        assert!(matches!(term_fields[1].view(), ReprView::Int(42)));
     }
 
     // -----------------------------------------------------------------------

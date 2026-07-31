@@ -63,6 +63,9 @@ Sibling tables in one VM share the state that must have node-wide meaning:
 Those values are supplied when the scheduler set is assembled. Separate VMs
 receive separate instances, so a pid, name, or alias from one VM does not become
 local state in another merely because both VMs live in the same host process.
+`ProcessTable` exposes both a borrowed atom table and a cloned `Arc` for work
+that can outlive one scheduler slot. Async completion paths must retain that VM
+handle rather than capturing a slot-local reference or consulting global state.
 
 Runtime assembly obtains the identity capability through the canonical hidden
 `identity_domain` accessor. The older `local_pid_domain` name remains only as

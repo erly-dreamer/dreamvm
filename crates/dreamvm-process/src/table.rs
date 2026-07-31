@@ -3604,6 +3604,12 @@ impl ProcessTable {
         &self.atom_table
     }
 
+    /// Clone the shared atom table for work that can outlive a scheduler slot.
+    #[must_use]
+    pub fn arc_atom_table(&self) -> Arc<AtomTable> {
+        Arc::clone(&self.atom_table)
+    }
+
     /// The VM-owned defaults used by subsequent spawns on this table.
     pub fn spawn_defaults(&self) -> &SpawnDefaultsStore {
         &self.spawn_defaults
