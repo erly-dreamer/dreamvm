@@ -1,10 +1,16 @@
 //! Pretty-printer for Core Erlang.
 //!
-//! The output matches OTP's `core_pp.erl` `format/1` in clean mode (which
+//! The layout matches OTP's `core_pp.erl` `format/1` in clean mode (which
 //! strips most line-number annotations from the output) best-effort, for
-//! human inspection. `render` is a diagnostic aid, not a machine-readable
-//! serialiser; textual byte-for-byte identity with `core_pp` output is
-//! not guaranteed across OTP versions.
+//! human inspection; textual byte-for-byte identity with `core_pp` output
+//! is not guaranteed across OTP versions.
+//!
+//! The tokens are held to OTP acceptance: a rendered module scans,
+//! parses and compiles through `core_scan` / `core_parse` /
+//! `compile:forms(_, [from_core, binary])`, which is what
+//! `tests/round_trip_realotp.rs` asserts over the oracle corpus. Atom
+//! quoting (`core_atom/1`) and float literals (`float_to_list/1`) are
+//! byte-exact for that reason.
 
 use std::fmt::Write as _;
 
@@ -61,12 +67,20 @@ fn nl_indent(out: &mut String, ctxt: Ctxt) {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Render a [`Module`] as Core Erlang source text for human inspection.
+/// Render a [`Module`] as Core Erlang source text.
 ///
-/// The output matches OTP's `core_pp.erl` clean-mode formatting
-/// best-effort. `render` is a diagnostic aid, not a machine-readable
-/// serialiser; byte-for-byte identity with `core_pp` output is not
-/// guaranteed across OTP versions.
+/// The layout matches OTP's `core_pp.erl` clean-mode formatting
+/// best-effort: indentation, `%% Line N` comments and string-literal
+/// rendering diverge, and byte-for-byte identity with `core_pp` output
+/// is not guaranteed across OTP versions.
+///
+/// The tokens are held to a stricter bar, because they decide whether
+/// the output is Core Erlang at all: every module in the crate's oracle
+/// corpus, rendered and pushed through `core_scan:string/1`,
+/// `core_parse:parse/1` and `compile:forms(_, [from_core, binary])`,
+/// compiles. Atom quoting and float literals are byte-exact against
+/// `core_atom/1` and `float_to_list/1`. See
+/// `tests/round_trip_realotp.rs`.
 pub fn render(module: &Module) -> String {
     let mut out = String::new();
     let ctxt = Ctxt::new();
@@ -477,13 +491,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
         Term::SmallInteger(i) => out.push_str(&i.to_string()),
         Term::Integer(i) => out.push_str(&i.to_string()),
         Term::BigInt(big) => push_bigint_decimal(out, big),
-        Term::Float(f) => {
-            // core_pp uses float_to_list/1 which Rust can approximate via {:?}
-            // The key property: the output must be parseable as a Core Erlang float.
-            let v = f.value();
-            // Use Erlang-style float_to_list: ~17 significant digits.
-            write!(out, "{v:.17e}").expect("String writes are infallible");
-        }
+        Term::Float(f) => push_core_float(out, f.value()),
         Term::Atom(a) => push_atom_name(out, a.as_str()),
         Term::List { elements, tail } => {
             // Render as c_cons chain (core_pp expands literal lists this way).
@@ -830,6 +838,58 @@ fn format_var(n: &CVar, out: &mut String) {
     }
 }
 
+/// Render a float as a Core Erlang literal, byte-for-byte as OTP's
+/// `float_to_list/1` renders it.
+///
+/// `core_pp.erl` prints a float literal with `float_to_list/1`
+/// (`format_1/2`, the `is_float(F)` clause). That BIF is
+/// `sys_double_to_chars_ext` with `SYS_DEFAULT_FLOAT_DECIMALS`
+/// (`erts/emulator/beam/sys.h`), which is C
+/// `snprintf(buf, n, "%.20e", f)` plus a decimal-comma fix-up for
+/// comma-radix locales (`erts/emulator/sys/unix/sys_float.c`). So the
+/// target shape is one leading digit, twenty fractional digits, and a
+/// signed exponent zero-padded to at least two digits:
+/// `1.23450000000000002842e+02`.
+///
+/// Rust's `{:.20e}` produces the same correctly-rounded mantissa but
+/// writes the exponent bare and unpadded (`e2`, `e-324`), so the
+/// exponent is the only part that needs patching.
+///
+/// Both shapes re-scan: `core_scan.erl`'s `scan_exponent/5` treats the
+/// exponent sign as optional and imposes no digit count, so the older
+/// `{:.17e}` rendering parsed too. Matching `float_to_list/1` exactly is
+/// a parity choice, not a correctness fix -- it makes `render` output
+/// diffable against `erlc +to_core` output. The round trip through
+/// OTP's own scanner, parser, and `from_core` compiler is pinned by
+/// `tests/round_trip_realotp.rs`, which also asserts the text equals
+/// `float_to_list/1` for every value in its curated set.
+///
+/// `erly_etf::push_float_literal` is deliberately not reused here: it
+/// renders *Erlang* source, where the parity target is `erl_pp`'s
+/// shortest round-tripping decimal (`1.0`, `10000000000000000.0`).
+/// Core Erlang's parity target is a different string for the same
+/// value, so sharing a helper would mean a mode flag whose two arms
+/// have no code in common.
+fn push_core_float(out: &mut String, value: f64) {
+    let rendered = format!("{value:.20e}");
+    let (mantissa, exponent) = rendered
+        .split_once('e')
+        .expect("`{:.20e}` always emits an exponent");
+    let (sign, digits) = match exponent.strip_prefix(['+', '-']) {
+        Some(digits) if exponent.starts_with('-') => ('-', digits),
+        Some(digits) => ('+', digits),
+        None => ('+', exponent),
+    };
+
+    out.push_str(mantissa);
+    out.push('e');
+    out.push(sign);
+    if digits.len() < 2 {
+        out.push('0');
+    }
+    out.push_str(digits);
+}
+
 /// Render a `erly_etf::BigInt` as a signed decimal string.
 fn push_bigint_decimal(out: &mut String, b: &erly_etf::BigInt) {
     use erly_etf::Sign;
@@ -1062,94 +1122,58 @@ fn format_anno_list_term(term: &Term, out: &mut String, ctxt: Ctxt) {
 // Atom quoting (core_pp: core_atom)
 // ---------------------------------------------------------------------------
 
-/// Push a Core Erlang atom, single-quoting if necessary.
+/// Push a Core Erlang atom: always single-quoted, with the escaping
+/// `io_lib:write_string/2` applies.
 ///
-/// core_pp uses `core_atom/1` which is `io_lib:write_atom/1`. We match that:
-/// quote if not a valid unquoted atom (starts lowercase, only alphanum and _).
+/// Core Erlang atoms are *always* quoted, unlike Erlang's. `core_pp`'s
+/// `core_atom/1` is `io_lib:write_string(atom_to_list(A), $')` with no
+/// unquoted case, and `core_scan.erl` only enters `scan_string/3` for an
+/// atom on a leading `'` (the `scan1([$'|Cs0], ...)` clause, commented
+/// "Atom (always quoted)"). A bare `foo` scans as a keyword token, so an
+/// unquoted rendering does not re-parse -- `core_parse` rejects the
+/// module at its first function name.
+///
+/// The escaping below is `io_lib.erl`'s `string_char/4` with `Q = $'`:
+/// the quote and backslash are escaped, the named control escapes are
+/// used where they exist, anything else below `0xA0` is octal-escaped,
+/// and the rest passes through raw.
 pub(crate) fn push_atom_name(out: &mut String, name: &str) {
-    if needs_quoting(name) {
-        out.push('\'');
-        for c in name.chars() {
-            match c {
-                '\'' => out.push_str("\\'"),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\x0B' => out.push_str("\\v"),
-                '\x08' => out.push_str("\\b"),
-                '\x0C' => out.push_str("\\f"),
-                '\x1B' => out.push_str("\\e"),
-                '\x7F' => out.push_str("\\d"),
-                // Octal escape for chars below 0xA0 that are not printable
-                // ASCII (0x20-0x7E) and not covered by a named escape above.
-                // Matches io_lib.erl string_char/4 `when C < $\240` fallthrough.
-                // Covers: 0x00-0x07, 0x0E-0x1A, 0x1C-0x1F (unnamed controls)
-                // and 0x80-0x9F (high-latin1 controls). Printable 0x20-0x7E
-                // and chars >= 0xA0 pass through raw.
-                other
-                    if (other as u32) < 0x20
-                        || ((other as u32) > 0x7E && (other as u32) < 0xA0) =>
-                {
-                    let n = other as u32;
-                    write!(out, "\\{n:03o}").expect("String writes are infallible");
-                }
-                other => out.push(other),
+    out.push('\'');
+    for c in name.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0B' => out.push_str("\\v"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            '\x1B' => out.push_str("\\e"),
+            '\x7F' => out.push_str("\\d"),
+            // Octal escape for chars below 0xA0 that are not printable
+            // ASCII (0x20-0x7E) and not covered by a named escape above.
+            // Matches io_lib.erl string_char/4 `when C < $\240` fallthrough.
+            // Covers: 0x00-0x07, 0x0E-0x1A, 0x1C-0x1F (unnamed controls)
+            // and 0x80-0x9F (high-latin1 controls). Printable 0x20-0x7E
+            // and chars >= 0xA0 pass through raw.
+            other if (other as u32) < 0x20 || ((other as u32) > 0x7E && (other as u32) < 0xA0) => {
+                let n = other as u32;
+                write!(out, "\\{n:03o}").expect("String writes are infallible");
             }
-        }
-        out.push('\'');
-    } else {
-        out.push_str(name);
-    }
-}
-
-fn needs_quoting(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        // Empty string must be quoted.
-        return true;
-    };
-    // Must start with lowercase ASCII letter.
-    if !first.is_ascii_lowercase() {
-        return true;
-    }
-    // Rest must be alphanumeric or underscore or @.
-    for c in chars {
-        if !c.is_ascii_alphanumeric() && c != '_' && c != '@' {
-            return true;
+            other => out.push(other),
         }
     }
-    // Must not be a keyword.
-    matches!(
-        name,
-        "module"
-            | "attributes"
-            | "do"
-            | "let"
-            | "in"
-            | "letrec"
-            | "apply"
-            | "call"
-            | "primop"
-            | "case"
-            | "of"
-            | "end"
-            | "when"
-            | "fun"
-            | "try"
-            | "catch"
-            | "receive"
-            | "after"
-    )
+    out.push('\'');
 }
 
 /// Approximate display length of an atom (for indentation tracking).
+///
+/// Approximate because escapes widen the rendering and this does not
+/// count them; the value only feeds `nl_indent`, so a wrong column on a
+/// module whose name needs escaping costs alignment, not validity.
 fn atom_display_len(name: &str) -> usize {
-    if needs_quoting(name) {
-        name.len() + 2
-    } else {
-        name.len()
-    }
+    name.chars().count() + 2
 }
 
 #[cfg(test)]
@@ -1179,10 +1203,62 @@ mod tests {
         assert!(out["prefix\n".len()..].bytes().all(|byte| byte == b' '));
     }
 
+    /// Pins the exact text `float_to_list/1` produces for each value, so
+    /// a change to the renderer has to be a deliberate one. The values
+    /// on the right are `float_to_list/1` output from the mise-pinned
+    /// OTP; `tests/round_trip_realotp.rs` re-derives them from a live
+    /// node rather than trusting this table.
     #[test]
-    fn float_literal_keeps_scientific_rendering() {
-        let value = EtfFloat::try_from(123.45).expect("finite float");
-        assert_eq!(render_literal(&Term::Float(value)), "1.23450000000000003e2");
+    fn float_literals_match_float_to_list() {
+        let render = |v: f64| {
+            let value = EtfFloat::try_from(v).expect("finite float");
+            render_literal(&Term::Float(value))
+        };
+
+        assert_eq!(render(123.45), "1.23450000000000002842e+02");
+        // Integer-valued and zero: the shapes that lost their float-ness
+        // in the sibling crates' renderings.
+        assert_eq!(render(1.0), "1.00000000000000000000e+00");
+        assert_eq!(render(-2.0), "-2.00000000000000000000e+00");
+        assert_eq!(render(0.0), "0.00000000000000000000e+00");
+        assert_eq!(render(-0.0), "-0.00000000000000000000e+00");
+        // Three-digit exponents take no padding; one-digit ones do.
+        assert_eq!(render(1e16), "1.00000000000000000000e+16");
+        assert_eq!(render(1e-10), "1.00000000000000003643e-10");
+        assert_eq!(render(5e-324), "4.94065645841246544177e-324");
+        assert_eq!(render(f64::MAX), "1.79769313486231570815e+308");
+        assert_eq!(render(f64::MIN), "-1.79769313486231570815e+308");
+    }
+
+    /// Every rendering parses back to the identical bit pattern. OTP's
+    /// scanner is the authority (`tests/round_trip_realotp.rs`); this is
+    /// the cheap always-on half, and Rust's `f64::from_str` and erts'
+    /// `sys_chars_to_double` are both correctly rounded, so they agree.
+    #[test]
+    fn float_literals_round_trip_bit_exactly() {
+        for v in [
+            1.0,
+            -2.0,
+            0.0,
+            -0.0,
+            123.45,
+            1e16,
+            1e-10,
+            5e-324,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            std::f64::consts::PI,
+        ] {
+            let value = EtfFloat::try_from(v).expect("finite float");
+            let rendered = render_literal(&Term::Float(value));
+            let back: f64 = rendered.parse().expect("rendering parses as f64");
+            assert_eq!(
+                back.to_bits(),
+                v.to_bits(),
+                "round trip changed bits for {v:e} (rendered {rendered})"
+            );
+        }
     }
 
     #[test]
@@ -1320,12 +1396,31 @@ mod tests {
 
     #[test]
     fn smoke_literal_atom_renders_quoted() {
-        let s = fmt(&atom_lit("ok"));
-        assert!(!s.is_empty(), "c_literal atom must render non-empty");
-        assert!(
-            s.contains("ok"),
-            "c_literal 'ok' must appear in output: {s}"
-        );
+        // Core Erlang atoms are always quoted, including the ones Erlang
+        // would leave bare. An unquoted `ok` scans as a keyword token and
+        // the module stops parsing; `tests/round_trip_realotp.rs` is the
+        // end-to-end proof.
+        assert_eq!(fmt(&atom_lit("ok")), "'ok'");
+    }
+
+    #[test]
+    fn atom_quoting_escapes_like_io_lib_write_string() {
+        let render = |name: &str| {
+            let mut out = String::new();
+            push_atom_name(&mut out, name);
+            out
+        };
+
+        assert_eq!(render(""), "''");
+        assert_eq!(render("Hello"), "'Hello'");
+        assert_eq!(render("a b"), "'a b'");
+        assert_eq!(render("it's"), "'it\\'s'");
+        assert_eq!(render("a\nb"), "'a\\nb'");
+        assert_eq!(render("a\x7fb"), "'a\\db'");
+        // 0x80-0x9F are octal-escaped; 0xA0 and above pass through raw.
+        assert_eq!(render("a\u{80}b"), "'a\\200b'");
+        assert_eq!(render("a\u{a0}b"), "'a\u{a0}b'");
+        assert_eq!(render("héllo"), "'héllo'");
     }
 
     #[test]

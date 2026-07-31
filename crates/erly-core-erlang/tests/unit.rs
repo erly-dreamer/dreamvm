@@ -823,9 +823,12 @@ fn render_format_anno_item_tuple() {
         defs: vec![],
     };
     let output = render(&module);
+    // Atoms inside an annotation are core_atom'd like any other:
+    // core_pp's `format_anno(Val) when is_atom(Val)` routes through
+    // `format_1(#c_literal{val=Val})`.
     assert!(
-        output.contains("{user_tag,"),
-        "tuple anno item must render as {{key,val}}; got: {output}"
+        output.contains("{'user_tag',"),
+        "tuple anno item must render as {{key,val}} with quoted atoms; got: {output}"
     );
     assert!(
         output.contains('}'),
@@ -853,10 +856,11 @@ fn render_format_anno_item_list() {
         defs: vec![],
     };
     let output = render(&module);
-    // The list item renders via format_anno_list_term which produces "[tag]".
+    // The list item renders via format_anno_list_term which produces
+    // "['tag']" -- annotation atoms are quoted like every other atom.
     assert!(
-        output.contains("[tag]"),
-        "list anno item must render as [tag]; got: {output}"
+        output.contains("['tag']"),
+        "list anno item must render as ['tag']; got: {output}"
     );
 }
 

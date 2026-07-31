@@ -66,10 +66,11 @@
 //! [`CoreErlangError`].
 //!
 //! The crate decodes the ETF representation of Core Erlang; it does
-//! not parse Core Erlang source text. [`render`] produces output for
-//! human inspection and matches `core_pp.erl`'s clean-mode formatting
-//! best-effort; byte-for-byte identity across OTP versions is not
-//! guaranteed.
+//! not parse Core Erlang source text. [`render`]'s layout matches
+//! `core_pp.erl`'s clean-mode formatting best-effort; byte-for-byte
+//! identity across OTP versions is not guaranteed. Its tokens are
+//! held to a stricter bar: a rendered module compiles through OTP's
+//! own `core_scan` / `core_parse` / `from_core` path.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

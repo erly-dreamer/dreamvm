@@ -30,9 +30,12 @@ The crate exposes:
   blob). Text parsing via `from_source_bytes` is deferred; see
   *Out of scope -> Deferred*.
 - A `render` function emitting Core Erlang source text matching
-  `core_pp.erl`'s output best-effort. `render` is for human
-  inspection; it is not part of a round-trip discipline at v0.1
-  (no text parser to round-trip with).
+  `core_pp.erl`'s output best-effort. Layout is for human
+  inspection and diverges from `core_pp`; the token-level
+  rendering is held to OTP acceptance -- the oracle corpus,
+  rendered, compiles through `core_scan` / `core_parse` /
+  `from_core`. There is no erly text parser at v0.1, so that
+  round trip runs against OTP's.
 
 This crate does **not** lift abstract-format forms (erly-erl-ast)
 into Core Erlang. The OTP compiler does that via `v3_core.erl`
@@ -80,8 +83,33 @@ pub fn render(module: &Module) -> String;
 shapes return `CoreErlangError::NotCoreModule`.
 
 `render` returns text matching `core_pp.erl`'s output best-effort.
-It is for human inspection, not for machine consumption at v0.1;
-no text parser exists to round-trip through.
+It is for human inspection: layout (indentation width, tabs,
+clean-mode `%% Line N` comments, string literals rendered as
+integer lists) diverges from `core_pp` and is not a stable
+contract.
+
+What *is* pinned, because it decides whether the output is Core
+Erlang at all, is that OTP reads the rendering back. Every module
+in the oracle corpus, rendered and pushed through
+`core_scan:string/1` -> `core_parse:parse/1` ->
+`compile:forms(_, [from_core, binary])`, compiles
+(`tests/round_trip_realotp.rs`). Two token-level rules carry that:
+
+- **Atoms are always single-quoted**, with `io_lib:write_string/2`
+  escaping. Core Erlang has no unquoted-atom form -- `core_pp`'s
+  `core_atom/1` is `io_lib:write_string(atom_to_list(A), $')` and
+  `core_scan` only enters an atom on a leading `'`; a bare `foo`
+  scans as a keyword token.
+- **Float literals are byte-for-byte `float_to_list/1`**, the BIF
+  `core_pp` itself uses: one leading digit, twenty fractional
+  digits, and a signed exponent zero-padded to at least two digits
+  (`1.23450000000000002842e+02`). `core_scan` is looser than that
+  (`scan_exponent/5` makes the sign optional and imposes no digit
+  count), so parity here buys diffability against `erlc +to_core`
+  output rather than parseability.
+
+There is still no *erly* text parser to round-trip through; the
+round trip above uses OTP's.
 
 ### Output shape
 
@@ -397,15 +425,16 @@ functional surface is complete without them.
   round-trip. Byte-for-byte round-trip is a formatter concern;
   `render` is documented as best-effort and no caller has
   surfaced a formatter workload.
-- **Byte-exact float rendering.** `render` emits floats via
-  Rust's `{:.17e}` (e.g. `1.2345e+02`); `core_pp.erl` uses
-  Erlang's `float_to_list/1`, which emits the shortest
-  round-trippable decimal (e.g. `123.45`). The two are
-  semantically equivalent but visually distinct. Closing the
-  gap requires a Ryu / Grisu-style shortest-decimal renderer
-  in Rust; the scope-doc "best-effort" framing for `render`
-  covers the gap, and a caller wanting byte-for-byte parity
-  with `core_pp` would anchor the shape.
+- **Byte-exact layout.** `render`'s indentation, its handling of
+  clean-mode `%% Line N` comments, and its rendering of string
+  literals as integer lists all differ from `core_pp`. Closing
+  those is the pretty-printer half of the deferred text-format
+  work above, and needs a caller with a diff-stable workload to
+  anchor the shape. Float and atom rendering are *not* on this
+  list: both are byte-exact against `float_to_list/1` and
+  `core_atom/1` and pinned by `tests/round_trip_realotp.rs`,
+  because token-level divergence there decides whether OTP can
+  read the output back at all.
 
 ## Definition of done for v0.1
 
@@ -422,9 +451,13 @@ functional surface is complete without them.
 - Per-fixture structural assertion test (`tests/oracle.rs`,
   20 tests): for each curated input, ETF-decoded `Module` passes
   module-name, exports, and structural sentinel checks.
-- `render` covered by `src/print.rs` (32 inline tests):
+- `render` covered by `src/print.rs` (37 inline tests):
   per-cerl-node rendering correctness; module-level `render`
   round-trip over a minimal constructed `Module`.
+- `render` output accepted by OTP's own Core Erlang front end for
+  every oracle fixture, and float literals round-tripping
+  bit-exactly through a loaded module
+  (`tests/round_trip_realotp.rs`, 2 tests).
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
 - All five gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and
@@ -482,11 +515,26 @@ but are not tuned to defeat attackers.
 - **Inline `render` tests** (`src/print.rs`):
   per-cerl-node rendering correctness; CVar / CAtom / CLit
   display; tuple and list rendering; fun / letrec / apply;
-  try/catch; module-level `render` round-trip over a minimal
-  constructed `Module`. These are the only tests that exercise
-  `render` directly.
-- **No round-trip property tests at v0.1.** Deferred with the
-  text parser; a round-trip requires a parser to round-trip with.
+  try/catch; atom quoting and escaping; float literals pinned
+  against `float_to_list/1` text and re-parsed for bit-exactness;
+  module-level `render` round-trip over a minimal constructed
+  `Module`.
+- **Round trip through OTP** (`tests/round_trip_realotp.rs`,
+  2 tests): renders each oracle fixture and requires OTP's own
+  `core_scan` / `core_parse` / `from_core` compiler to accept the
+  result, and renders a curated float set whose values are read
+  back off a loaded module and compared bit-for-bit, with the
+  rendered text compared against `float_to_list/1` from the same
+  node. The probe lives at
+  `crates/xtask/oracles/core-erlang/round_trip_probe.erl`;
+  availability-gated on `escript` rather than `#[ignore]`d, so it
+  runs in the standard gate wherever the BEAM toolchain is
+  present.
+- **No round-trip *property* test at v0.1.** The round trip above
+  is a curated corpus, not a generator: a property test would
+  want a `Module` generator, and the arbitrary-cerl-tree shapes it
+  would produce are not all well-formed enough for `core_lint` to
+  accept. Deferred with the text parser.
 - **No fuzz target at v0.1.** Input space is bounded by
   `erly-etf` (already fuzz-tested). A libfuzzer target here is
   speculative ergonomics until a real-world Core Erlang corpus
