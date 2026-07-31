@@ -522,6 +522,20 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   - *Mode 8: `with_panicking_handler`* -- needs a wrapper around event
     dispatch at the consumer-event level, beyond the `Adapter` trait.
 
+- **`monitor` on a dead pid belongs in the conformance battery.** OTP's
+  `monitor/2` delivers an immediate `DOWN … noproc` when the target does
+  not exist (`bif.c`'s `monitor`, `local_process:` label). Both nodes now
+  do, each pinned by its own crate-local test; the battery in
+  `erly-node-substrate-conformance` has
+  `monitor_by_unregistered_name_fires_noproc` but no pid-target sibling,
+  so the rule is asserted twice by hand instead of once as an executable
+  spec, and `StubSubstrate` is not held to it at all. Adding the scenario
+  means teaching `StubSubstrate::monitor` to answer a dead pid with the
+  immediate `noproc` -- adjacent to the already-recorded stub gap that
+  `StubSubstrate::demonitor` is a no-op (`erly-global-host-core`'s scope
+  doc, *Known stub gap*). **Trigger:** the next touch of the battery or
+  the stub; both gaps want the same pass.
+
 - **Multi-toolchain fixture regeneration.** Workspace pins one OTP
   version in `mise.toml`; per-row fixture regeneration is deferred
   consistently across `erly-beam-format` (Open Q5: pre-OTP-28 compressed
@@ -601,6 +615,40 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   `erly-node-blocking/tests/unit.rs::exit_kill_to_trapping_bypasses_trap`
   -- its liveness gate is implicitly coupled to the current
   lingering-slot behaviour.
+
+- **Monitoring a remote pid on a never-connected peer strands the
+  monitor.** `NodeCore::monitor` (both nodes) sends `MONITOR_P` only when
+  the peer is currently connected; when it is not, the monitor is recorded
+  and nothing ever fires it. `on_peer_disconnect` only runs for a peer that
+  *was* connected, so a monitor taken against a peer that never connects is
+  permanently unfireable -- the same shape as the dead-local-pid monitor
+  that the immediate-`noproc` fix closed, on the remote half.
+
+  OTP does not have the gap. `bif.c`'s `monitor` BIF, `remote_process:`
+  label: `erts_dsig_prepare` returning `ERTS_DSIG_PREP_NOT_ALIVE` or
+  `ERTS_DSIG_PREP_NOT_CONNECTED` leads to `erts_monitor_set_dead_dist`
+  plus an immediate `erts_proc_sig_send_monitor_down(NULL, id,
+  &mdp->u.target, am_noconnection)`.
+
+  Newly load-bearing: `erly-global-host-core` now monitors remote pids
+  (OTP's `insert_global_name/6` monitors unconditionally), so a
+  registration of a remote pid on an unconnected peer is exactly the
+  stranded-entry case the monitor work exists to prevent.
+
+  **Why it was not fixed alongside the `noproc` work.** It is not a
+  one-line mirror. OTP auto-connects on `monitor`; erly nodes do not, so
+  "not connected" is a state a caller can legitimately be in and then
+  leave. And `erly-node-tokio`'s Mode-A outbound capture explicitly does
+  not capture `MonitorP` (`capture_outbound`: "spawn replies, monitor /
+  exit signals ... are left to drop"), so firing `noconnection` there
+  would change Mode-A behaviour for callers running their own transport.
+  Deciding whether Mode A should capture `MonitorP`, fire `noconnection`,
+  or keep recording, is the real content of this item.
+
+  **Chunk shape:** decide the Mode-A question first; then, in both nodes'
+  `monitor`, fire `DOWN noconnection` and record nothing when the target's
+  peer has no live sender; sync both node scope docs' `monitor` entries;
+  test with a monitor taken before any peer connects.
 
 ## Wave buildout (concurrency waves, remaining)
 
