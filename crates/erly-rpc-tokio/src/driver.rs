@@ -504,12 +504,16 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
 
         // 2. Feed events through Rpc, fire wakers on resolution.
         let mut closed_reason: Option<ClosedReason> = None;
-        for ev in &events {
+        for ev in events {
+            // `on_event` takes the event by value so the reply term moves
+            // into the pending entry; read the close reason off the borrow
+            // first. `NodeDownReason` is a small enum whose only payload is
+            // an `Arc`, so this clone is a refcount bump.
+            if let DistEvent::Closed { reason } = &ev {
+                closed_reason = Some(ClosedReason::from(reason.clone()));
+            }
             if let Some(pending_id) = self.rpc.on_event(ev) {
                 self.dispatch_waker(pending_id);
-            }
-            if let DistEvent::Closed { reason } = ev {
-                closed_reason = Some(ClosedReason::from(reason.clone()));
             }
         }
 

@@ -68,7 +68,7 @@ pub fn drive<A: Adapter>(
         let events = adapter
             .poll(remaining.min(POLL_SLICE))
             .map_err(DriveError::Adapter)?;
-        for ev in &events {
+        for ev in events {
             rpc.on_event(ev);
         }
         // A reply that arrived wins over a connection close in the same event
@@ -127,7 +127,7 @@ fn finalize_on_deadline<A: Adapter>(
     pending_id: PendingId,
 ) -> Result<Term, DriveError<A::Error>> {
     let events = adapter.poll(Duration::ZERO).map_err(DriveError::Adapter)?;
-    for ev in &events {
+    for ev in events {
         rpc.on_event(ev);
     }
     match rpc.poll(pending_id) {
