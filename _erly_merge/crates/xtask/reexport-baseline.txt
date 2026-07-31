@@ -239,22 +239,8 @@ erly-instrument-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-instrument-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-instrument-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-instrument-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-io-host-blocking	erly_io_host_core::IoHost	todo:pre-dates-the-gate
-erly-io-host-blocking	erly_node_blocking::Mailbox	todo:pre-dates-the-gate
-erly-io-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
-erly-io-host-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
-erly-io-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
-erly-io-host-core	erly_etf::Term	todo:pre-dates-the-gate
-erly-io-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-io-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
-erly-io-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-io-host-tokio	erly_io_host_core::IoHost	todo:pre-dates-the-gate
-erly-io-host-tokio	erly_node_tokio::AsyncMailbox	todo:pre-dates-the-gate
-erly-io-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
-erly-io-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
-erly-io-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
-erly-io-lib	erly_etf::Term	todo:pre-dates-the-gate
-erly-io-lib	erly_etf::TermDescription	todo:pre-dates-the-gate
+erly-io-host-blocking	erly_io_host_core::IoHost	nameable at the root already: the crate's `pub type IoHost<S>` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
+erly-io-host-tokio	erly_io_host_core::IoHost	nameable at the root already: the crate's `pub type IoHost<S>` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-mnesia	erly_dets::DetsError	todo:pre-dates-the-gate
 erly-mnesia	erly_dets::DetsObject	todo:pre-dates-the-gate
 erly-mnesia	erly_disk_log::DiskLogError	todo:pre-dates-the-gate

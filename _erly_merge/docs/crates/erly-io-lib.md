@@ -186,6 +186,17 @@ chardata flattening are stack-safe and uncapped: the unlimited write
 path walks continuation frames, and chardata flattening walks list
 cursors on the same kind of heap frame stack.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term`, `TermDescription` (from `erly-etf`) -- the term type its
+  signatures speak and the decode-diagnostic shape its error variants
+  carry.
+
 ## Out of scope
 
 - **`~p`/`~P` multi-line indentation layout** (deferred,

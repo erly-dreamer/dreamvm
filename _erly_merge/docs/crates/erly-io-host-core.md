@@ -131,6 +131,21 @@ the pattern every mailbox-owning substrate-generic host must use; see
   failure or MFA render failure; carries the OTP-faithful error reason for the
   reply. Sink observes the failure variant before the host sends the reply.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  substrate trait and event types this crate's public methods are generic
+  over.
+- `Pid` (from `erly-symbols`) -- the identity type this crate's public
+  signatures take and return.
+
 ## Out of scope
 
 ### Out of domain

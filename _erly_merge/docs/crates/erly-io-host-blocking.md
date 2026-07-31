@@ -106,6 +106,17 @@ All functionality in `docs/crates/erly-io-host-core.md`. This crate adds
 only the concrete type alias, the `handle_mailbox_event` bridge helper, and
 the `erly-node-blocking` wiring.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Mailbox`, `MailboxEvent`, `Node`, `NodeError` (from
+  `erly-node-blocking`) -- the node, mailbox and event types this bridge's
+  public functions take and return.
+
 ## Out of scope
 
 ### Out of domain

@@ -87,7 +87,11 @@
 pub use erly_io_host_core::{IoHostError, IoRequest, IoSink};
 
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{MailboxEvent, Node, NodeError};
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError};
 
 /// An io_protocol group-leader host bound to the tokio `Node`'s async mailbox
 /// type.

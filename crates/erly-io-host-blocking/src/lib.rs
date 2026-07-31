@@ -82,7 +82,11 @@
 
 pub use erly_io_host_core::{IoHostError, IoRequest, IoSink};
 
-use erly_node_blocking::{MailboxEvent, Node, NodeError};
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_blocking::{Mailbox, MailboxEvent, Node, NodeError};
+
 use erly_node_substrate::SubstrateEvent;
 
 /// An io_protocol group-leader host bound to the blocking `Node`'s mailbox type.
