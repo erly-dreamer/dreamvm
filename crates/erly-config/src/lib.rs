@@ -82,6 +82,16 @@
 mod sys_config;
 mod vm_args;
 
+// The term vocabulary this crate parses over and hands back:
+// `SysConfigError::InvalidEntry.term` carries a `Term` and `merged_env`
+// keys by `Atom`. `ParseError` is aliased to the format it belongs to,
+// following `erly-project-lock` and the sibling release-artifact
+// crates: bare `ParseError` at this root would read as "the sys.config
+// failed to parse", when what failed is the Erlang term syntax under it.
+pub use erly_erl_term::ParseError as ErlTermParseError;
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+
 pub use sys_config::{
     ResolveError, SysConfig, SysConfigEntry, SysConfigError, parse_sys_config, render_sys_config,
 };

@@ -195,7 +195,12 @@ pub enum BootScriptError {
 ```
 
 `TermDescription` is re-exported from `erly-etf`; same idiom
-as `erly-supervisor` and the rest of the live-node codecs.
+as `erly-supervisor` and the rest of the live-node codecs. So are
+`Term` and `DecodeError` (`from_term` takes a `Term`,
+`Instruction::Progress` carries one, `DecodeBytes` carries the
+`DecodeError`), and `erly_symbols::Atom` for
+`UnknownInstruction::tag`. A caller matching those variants needs no
+direct dependency on `erly-etf` or `erly-symbols`.
 
 ### Behavioural guarantees
 

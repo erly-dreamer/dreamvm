@@ -332,6 +332,12 @@ pub use erly_app_resource::App;
 pub use erly_config::SysConfig;
 pub use erly_config::VmArgs;
 pub use erly_erl_term::ParseError as ErlTermParseError;
+pub use erly_app_resource::AppResourceError;
+pub use erly_boot_script::BootScriptError;
+pub use erly_config::{SysConfigError, VmArgsError};
+pub use erly_relup::RelupError;
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
 ```
 
 `ParsedBeam` and `BeamError` are re-exported so callers that want
@@ -352,6 +358,13 @@ It is aliased rather than re-exported under its own name, following
 `erly-project-lock`: a bare `ParseError` at this root would read as
 "the release failed to parse", when what failed is the Erlang term
 syntax underneath it.
+
+`AppResourceError`, `BootScriptError`, `SysConfigError`, `VmArgsError`
+and `RelupError` are the typed `#[source]`s carried by the matching
+`ReleaseError` variants; `Term` is what `from_releases_term` /
+`from_rel_term` take and `Atom` is the element type of
+`Release::applications`. All are surfaces this crate hands a caller, so
+all are nameable from its root.
 
 ### `ReleaseError`
 

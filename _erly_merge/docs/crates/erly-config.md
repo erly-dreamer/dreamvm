@@ -270,6 +270,22 @@ pub enum VmArgsError {
 }
 ```
 
+### Re-exports
+
+```text
+pub use erly_erl_term::ParseError as ErlTermParseError;
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+```
+
+`SysConfigError::Parse` carries the term parser's typed `ParseError`
+as its payload, `SysConfigError::InvalidEntry` carries the offending
+`Term`, and `merged_env` is keyed by `Atom`. `ParseError` is aliased to
+the format it belongs to, following `erly-project-lock` and the sibling
+release-artifact crates: a bare `ParseError` at this root would read as
+"the sys.config failed to parse", when what failed is the Erlang term
+syntax underneath it.
+
 ### Format details (precise)
 
 **sys.config / app.config.** The two files are structurally

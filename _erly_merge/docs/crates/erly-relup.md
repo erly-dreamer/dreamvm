@@ -75,6 +75,11 @@ is aliased rather than re-exported under its own name, following
 "the relup failed to parse", when what failed is the Erlang term
 syntax underneath it.
 
+The crate root also re-exports `erly_etf::Term` and
+`erly_symbols::Atom`: `from_term` takes a `Term`,
+`LowLevelInstruction::CodeChange.targets` carries one, and the
+application names on the instructions are `Atom`s.
+
 ### Output shape
 
 ```text

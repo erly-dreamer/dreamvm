@@ -205,3 +205,14 @@ pub use erly_config::SysConfig;
 
 /// Re-exported from `erly_config`. Returned by [`Release::vm_args`].
 pub use erly_config::VmArgs;
+
+// The sibling crates' error types are carried as typed `#[source]`s on
+// `ReleaseError`, and the term vocabulary appears on the registry entry
+// points and the `Release` fields. Both are things a consumer is handed
+// by this crate, so both are nameable from this root.
+pub use erly_app_resource::AppResourceError;
+pub use erly_boot_script::BootScriptError;
+pub use erly_config::{SysConfigError, VmArgsError};
+pub use erly_etf::Term;
+pub use erly_relup::RelupError;
+pub use erly_symbols::Atom;

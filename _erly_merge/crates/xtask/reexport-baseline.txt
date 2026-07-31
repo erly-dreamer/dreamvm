@@ -46,23 +46,13 @@
 # surface is still public surface, and measuring the default set made
 # coverage an accident of cargo's workspace feature unification.
 
-erly-app-resource	erly_etf::Term	todo:pre-dates-the-gate
-erly-app-resource	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-appup	erly_etf::Term	todo:pre-dates-the-gate
-erly-appup	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-behaviours	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-boot-script	erly_etf::DecodeError	todo:pre-dates-the-gate
-erly-boot-script	erly_etf::Term	todo:pre-dates-the-gate
-erly-boot-script	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-childspec	erly_core_erlang::Module	todo:pre-dates-the-gate
 erly-childspec	erly_etf::Term	todo:pre-dates-the-gate
 erly-childspec	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-code-host-blocking	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
 erly-code-host-tokio	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
 erly-companion-beams	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-config	erly_erl_term::ParseError	todo:pre-dates-the-gate
-erly-config	erly_etf::Term	todo:pre-dates-the-gate
-erly-config	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cookie	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cookie	erly_symbols::AtomError	todo:pre-dates-the-gate
 erly-core-erlang	erly_etf::BigInt	todo:pre-dates-the-gate
@@ -243,15 +233,6 @@ erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-project-probe	erly_project::Project	todo:pre-dates-the-gate
-erly-release	erly_app_resource::AppResourceError	todo:pre-dates-the-gate
-erly-release	erly_boot_script::BootScriptError	todo:pre-dates-the-gate
-erly-release	erly_config::SysConfigError	todo:pre-dates-the-gate
-erly-release	erly_config::VmArgsError	todo:pre-dates-the-gate
-erly-release	erly_etf::Term	todo:pre-dates-the-gate
-erly-release	erly_relup::RelupError	todo:pre-dates-the-gate
-erly-release	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-relup	erly_etf::Term	todo:pre-dates-the-gate
-erly-relup	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-spec	erly_erl_ast::Form	todo:pre-dates-the-gate
 erly-spec	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-spec	erly_symbols::FunctionRef	todo:pre-dates-the-gate

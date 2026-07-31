@@ -112,6 +112,12 @@ pub use error::{PrintError, RelupError, ToplevelDetail, VersionSide};
 // underneath it.
 pub use erly_erl_term::ParseError as ErlTermParseError;
 
+// The term vocabulary this crate parses over and hands back:
+// `from_term` takes a `Term`, `LowLevelInstruction::CodeChange.targets`
+// carries one, and the application names on the instructions are `Atom`s.
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+
 pub use print::{print_low_level_instruction, print_relup};
 pub use types::{LowLevelInstruction, Relup, Version, VersionedScript};
 

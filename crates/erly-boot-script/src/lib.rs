@@ -99,6 +99,13 @@ pub mod resolve;
 mod types;
 
 pub use error::{BootScriptError, TermDescription};
+
+// The term vocabulary this crate parses over and hands back:
+// `from_term` takes a `Term` and `Instruction::Progress` carries one,
+// `BootScriptError::DecodeBytes` carries the ETF `DecodeError`, and
+// `BootScriptError::UnknownInstruction.tag` is an `Atom`.
+pub use erly_etf::{DecodeError, Term};
+pub use erly_symbols::Atom;
 pub use probe::probe;
 pub use resolve::{ResolveError, resolve_path};
 pub use types::{ApplyMfa, BootScript, Instruction};

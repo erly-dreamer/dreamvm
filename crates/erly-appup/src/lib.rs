@@ -99,6 +99,12 @@ pub use error::{AppupError, ToplevelDetail, VersionSide};
 // underneath it.
 pub use erly_erl_term::ParseError as ErlTermParseError;
 
+// The term vocabulary this crate parses over and hands back:
+// `from_term` takes a `Term`, `Instruction::CodeChange.targets` carries
+// one, and the application / module names on the instructions are `Atom`s.
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+
 pub use print::{print_appup, print_instruction};
 pub use types::{
     AddApplicationInstruction, AddModuleInstruction, ApplicationStartType, Appup, Change,

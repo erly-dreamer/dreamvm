@@ -94,6 +94,12 @@ pub use error::{AppResourceError, TermDescription};
 // Erlang term syntax underneath it.
 pub use erly_erl_term::ParseError as ErlTermParseError;
 
+// The term vocabulary this crate parses over and hands back:
+// `from_term` takes a `Term`, `ModCallback::args` carries one, and
+// `App::modules` (and every other name in the resource) is an `Atom`.
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+
 pub use print::render;
 pub use types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 

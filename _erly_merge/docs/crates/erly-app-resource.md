@@ -260,6 +260,12 @@ is aliased rather than re-exported under its own name, following
 "the .app resource failed to parse", when what failed is the Erlang
 term syntax underneath it.
 
+The crate root also re-exports `erly_etf::Term` and
+`erly_symbols::Atom`: `from_term` takes a `Term`, `ModCallback::args`
+carries one, and `App::modules` (and every other name in the resource)
+is an `Atom`. Same reasoning -- a caller is handed them by this crate
+and should not need a second dependency to spell them.
+
 ### Pretty-printer
 
 ```text

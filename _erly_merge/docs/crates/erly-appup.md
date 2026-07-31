@@ -276,6 +276,11 @@ name, following `erly-project-lock`: a bare `ParseError` at this
 root would read as "the appup failed to parse", when what failed
 is the Erlang term syntax underneath it.
 
+The crate root also re-exports `erly_etf::Term` and
+`erly_symbols::Atom`: `from_term` takes a `Term`,
+`Instruction::CodeChange.targets` carries one, and the application
+and module names on the instructions are `Atom`s.
+
 `UnknownInstructionTag` covers a tag we do not recognise (e.g. a
 future OTP extension). It is a `Result::Err`, not a panic;
 callers can choose to skip-and-continue, log, or fail hard.
