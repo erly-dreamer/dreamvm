@@ -571,3 +571,90 @@ the entry; we keep ours byte-faithful until upstream changes it.
   cannot be carried in the `gen-gleam-module-oracle` corpus,
   because no such Gleam project builds. See
   `docs/crates/erly-symbols.md`.
+
+---
+
+## OTP `msacc`: `msacc_state()` declares `gc_fullsweep`, but the emulator emits `gc_full`
+
+- **Project / module:** `erlang/otp`,
+  `lib/runtime_tools/src/msacc.erl` and
+  `erts/emulator/beam/erl_msacc.h`
+- **Found while:** building `erly-msacc`'s state decoder.
+- **Status:** noted
+- **Body:**
+
+  `msacc.erl:141-143` declares
+
+  ```erlang
+  -type msacc_state() :: alloc | aux | bif | busy_wait | check_io |
+                         emulator | ets | gc | gc_fullsweep | nif |
+                         other | port | send | sleep | timers.
+  ```
+
+  The emulator's atom table has no `gc_fullsweep`. The
+  corresponding entry in `erts_msacc_states[]`
+  (`erts/emulator/beam/erl_msacc.h:119`, in the 15-entry static
+  table beginning at line 110) is `"gc_full"`, and that is the atom
+  that reaches a caller of
+  `erlang:statistics(microstate_accounting)`. Every other name in
+  the spec matches the table exactly; this is the only one that
+  does not.
+
+  So `gc_fullsweep` is a declared type member that no runtime value
+  can ever satisfy, and `gc_full` -- a value the runtime does
+  produce -- is outside the declared type. Dialyzer-visible in both
+  directions.
+
+  The fix is presumably to rename the spec member to `gc_full`,
+  since the emulator's atom is what crosses the boundary and
+  renaming that would be a breaking change for every existing
+  consumer.
+
+  erly decodes the wire atom and is unaffected:
+  `crates/erly-msacc/src/parse.rs:209-210` maps `"gc_full"` onto
+  `MsaccState::GcFullsweep` with the divergence recorded in a
+  comment.
+
+---
+
+## OTP `msacc`: `msacc:stats(type, Stats)` returns maps that violate its own declared return type
+
+- **Project / module:** `erlang/otp`,
+  `lib/runtime_tools/src/msacc.erl`
+- **Found while:** building `erly-msacc`'s thread-map decoder.
+- **Status:** noted
+- **Body:**
+
+  `msacc_data_thread()` (lines 100-102) and `msacc_stats_thread()`
+  (lines 111-115) both declare `id` as a **required** key --
+  `id := msacc_id()`, with `:=` rather than `=>`, so a map lacking
+  it does not match the type.
+
+  `msacc:stats(type, Stats)` (lines 361-362) folds threads by type
+  through `merge_threads/2`, and both of that function's
+  accumulate-new-type branches strip the key:
+  `maps:remove(id, M0#{ threads => 1 })` at line 443 for the
+  `msacc_stats` shape, and `maps:remove(id, M0)` at line 469 for
+  the `msacc_data` shape. Stripping it is the right behaviour --
+  the fold merges N threads of one type into one map, and no single
+  `id` describes the result -- but the return type says otherwise.
+
+  `stats/2`'s own spec is written in terms of `msacc_data()` /
+  `msacc_stats()`, i.e. lists of those thread maps, so an ordinary
+  documented call returns a value its declared return type rejects.
+  The module's own examples use this call: line 245 shows
+  `msacc:print(msacc:stats(type, msacc:stats(runtime,
+  msacc:stats())))`.
+
+  Either `id` should be optional (`id => msacc_id()`) in the two
+  thread-map types, or `stats/2` needs a distinct return type for
+  the `type` fold.
+
+  This is not merely cosmetic for a consumer outside Erlang. erly
+  models `id` as `Option<u32>`
+  (`crates/erly-msacc/src/types.rs:58`) precisely because the key
+  is absent on this path, and `erly-msacc`'s decoder rejects
+  unknown thread-map keys (`crates/erly-msacc/src/parse.rs:93`) on
+  the strength of the key set being closed and stable -- which it
+  is, but as measured against what the runtime emits, not against
+  what the spec declares.

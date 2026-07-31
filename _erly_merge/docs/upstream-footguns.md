@@ -1013,6 +1013,58 @@ maintainer action, never an agent one.
 - **Mitigation:** `crates/erly-sys/src/types.rs::LogFlag::OnLast`
   carries `NonZeroU32`. Pattern adopted as project idiom.
 
+### `msacc`'s type specs do not describe the maps `msacc` returns
+
+- **Audit:** are you deriving the msacc thread map's key set -- or any
+  msacc atom -- from `msacc.erl`'s type specs, or from what the runtime
+  actually emits? If a safety argument anywhere rests on "the spec says
+  these are the keys", it rests on nothing.
+- **What bit us (OTP 29.0.2, verified against the mirror):** two
+  independent divergences in one module.
+
+  **The `id` key is declared required and is then removed.**
+  `msacc_data_thread()` and `msacc_stats_thread()` both declare
+  `id := msacc_id()` -- `:=`, not `=>`, so a map without it does not
+  match the type (`lib/runtime_tools/src/msacc.erl:100-102` and
+  `111-115`). But `msacc:stats(type, Stats)` folds threads by type via
+  `merge_threads/2`, which calls `maps:remove(id, ...)` on both the
+  `msacc_stats` and the `msacc_data` branch (lines 443 and 469). The
+  documented, exported, ordinary call therefore returns a value that
+  violates its own declared return type.
+
+  **`msacc_state()` declares an atom the emulator never sends.** The
+  spec lists `gc_fullsweep` (line 141-143); the atom table in
+  `erts/emulator/beam/erl_msacc.h:119` is `gc_full`. The declared name
+  can never match a real value.
+
+  Both are why `erly-msacc` looks the way it does:
+  `crates/erly-msacc/src/types.rs:58` models `id` as `Option<u32>`, and
+  `crates/erly-msacc/src/parse.rs:209-210` maps the wire atom
+  `"gc_full"` onto `MsaccState::GcFullsweep` with a comment saying why.
+  Neither is a workaround for a bug in erly.
+
+  This is load-bearing rather than trivia. `erly-msacc`'s decoder was
+  tightened to reject unknown thread-map keys
+  (`parse.rs:93`), and the safety of that rests on the key set being
+  closed and stable. It is -- but only as measured against what the
+  emulator emits. Someone re-deriving the argument from `msacc.erl`'s
+  specs alone would conclude that `id` is always present and that
+  `gc_fullsweep` is a state to handle, and would be wrong on both.
+- **Real upstream bug?** Yes, both. Recorded in
+  `docs/upstream-issues.md` at status `noted`. They are Dialyzer-visible:
+  a declared type that no runtime value can satisfy, and an exported
+  function returning a value its own spec rejects.
+- **Mitigation:** the key set and the atom set come from
+  `erts/emulator/beam/erl_msacc.h` and from a live node, never from the
+  spec. The closed set is stable across every OTP this workspace
+  supports, checked rather than assumed: the
+  `TUPLE3(hp,am_counters,am_id,am_type)` / `map->size = 3` /
+  `map->keys = key` block in `erl_msacc.c` is identical at `OTP-26.0`,
+  `OTP-27.0` and `OTP-28.0`, and differs at `OTP-29.0.2` only by an
+  added `ASSERT(is_map(state_map))`; the `erts_msacc_states[]` table in
+  `erl_msacc.h` is byte-identical at all four. So there is no
+  forward-compat hazard to guard -- only the record to make.
+
 ---
 
 ## Distribution and connection lifecycle
