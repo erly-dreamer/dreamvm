@@ -1396,7 +1396,7 @@ impl Handshake {
 
         // Initiator knows who it connected to; verify name matches.
         if let Some(ref expected) = self.peer_name
-            && expected.to_string() != peer_name_str
+            && expected.as_str() != peer_name_str
         {
             let expected_clone = expected.clone();
             let got_clone = peer_name_str.clone();
@@ -1660,13 +1660,13 @@ impl Handshake {
         let our_challenge = self
             .challenge_sent
             .expect("challenge_sent set in accept_with_challenge");
-        let local_name = self.local.node_name.to_string();
-        let challenge_bytes = self.framed(&encode_send_challenge_body(
+        let challenge_body = encode_send_challenge_body(
             self.local.dflags.bits(),
             our_challenge,
             self.local.creation(),
-            &local_name,
-        ));
+            self.local.node_name.as_str(),
+        );
+        let challenge_bytes = self.framed(&challenge_body);
         self.state = HandshakeState::AwaitingChallengeReply;
         events.push(HandshakeEvent::WriteBytes(status_bytes));
         events.push(HandshakeEvent::WriteBytes(challenge_bytes));
@@ -1799,13 +1799,13 @@ impl Handshake {
                 let our_challenge = self
                     .challenge_sent
                     .expect("challenge_sent set in accept_with_challenge");
-                let local_name = self.local.node_name.to_string();
-                let challenge_bytes = self.framed(&encode_send_challenge_body(
+                let challenge_body = encode_send_challenge_body(
                     self.local.dflags.bits(),
                     our_challenge,
                     self.local.creation(),
-                    &local_name,
-                ));
+                    self.local.node_name.as_str(),
+                );
+                let challenge_bytes = self.framed(&challenge_body);
                 self.state = HandshakeState::AwaitingChallengeReply;
                 vec![HandshakeEvent::WriteBytes(challenge_bytes)]
             }
