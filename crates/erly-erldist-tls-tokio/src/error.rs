@@ -79,6 +79,30 @@ pub enum TlsDistTokioError {
     #[error("TCP accept failed: {0}")]
     Accept(#[source] std::io::Error),
 
+    /// Applying a mandatory socket option to a distribution socket failed.
+    ///
+    /// `{nodelay, true}` is in OTP's forced option set for distribution
+    /// sockets (`inet_tcp_dist.erl:143`) and is re-applied per connection by
+    /// `f_setopts_pre_nodeup` (`inet_tcp_dist.erl:110-116`); OTP shuts the
+    /// connection down with `{f_setopts_pre_nodeup_failed, Error}` when it
+    /// fails (`dist_util.erl:542`). Without it Nagle's algorithm adds up to
+    /// 200 ms of latency to every tick and short control frame.
+    ///
+    /// Per-connection, not per-listener: on the acceptor path this leaves
+    /// `accept` the way `PeerOutsideLocalSubnet` already does and the caller
+    /// keeps accepting, which is OTP's scope too -- `?shutdown2` ends only
+    /// the spawned `do_accept` process while `accept_loop` carries on
+    /// (`inet_tcp_dist.erl:297-302,339`).
+    #[error("set_{option} failed on the distribution socket: {source}")]
+    SocketOption {
+        /// The option that could not be applied, currently always
+        /// `"nodelay"`.
+        option: &'static str,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// A socket write failed.
     #[error("socket write failed: {0}")]
     Write(#[source] std::io::Error),

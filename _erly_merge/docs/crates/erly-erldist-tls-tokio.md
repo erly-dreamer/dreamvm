@@ -178,6 +178,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsDistConnection<S> {
     /// `queued >= max_pending_writes_bytes` watermark as `enqueue`,
     /// so a tick queued from an empty buffer always fits and
     /// `WriteBufferFull` means the connection is genuinely saturated.
+    /// The watermark lives at this call site, not inside
+    /// `enqueue_tick`: the periodic tick path must never be refused
+    /// (see the tick section below).
     pub async fn health_check(&mut self) -> Result<(), TlsDistTokioError>;
 
     pub async fn close(self) -> Result<(), TlsDistTokioError>;
@@ -256,6 +259,7 @@ pub enum TlsDistTokioError {
     Connect { addr: SocketAddr, source: io::Error },
     Bind { addr: SocketAddr, source: io::Error },
     Accept(#[source] io::Error),
+    SocketOption { option: &'static str, source: io::Error },
     Write(#[source] io::Error),
     Read(#[source] io::Error),
     Timeout { stage: TimeoutStage },
@@ -429,32 +433,34 @@ from a dedicated task.
   sibling-equivalence DoD), tracked as a dedicated task rather than a
   one-sided tokio addition.
 
-- **`should_send_tick` implements only the first of OTP's three
-  `need_to_tick/4` clauses -- and the `enqueue_tick` watermark is safe
-  only because of that.** OTP (`dist_util.erl:1231-1238`) ticks when
-  nothing was written and the send queue is empty (clauses 1-2), and
-  also when the peer is *hidden* and nothing has been read since the
-  last tick -- `need_to_tick(hidden, 0, _, _) -> true` at line 1235 --
-  which fires *even with pending writes*, because a hidden node only
-  ticks reactively and will otherwise declare us dead mid-write. This
-  crate implements clauses 1-2 only:
-  `last_write_at.elapsed() >= tick_interval && write_buf.is_empty()`.
-  The plaintext sibling `erly-erldist-tokio` implements all three
-  (`transport.rs`, `should_send_tick` + `peer_is_hidden`). Impact: a
-  hidden TLS peer under a sustained write backlog can time us out where
-  OTP and the plaintext sibling would have ticked.
+## Tick policy
 
-  **Coupled, and the coupling has to be respected.** `enqueue_tick`
-  here carries a pre-append
-  `pending_bytes >= max_pending_writes_bytes` watermark that the
-  plaintext `enqueue_tick` does not. It is currently unreachable from
-  the periodic path *because* `should_send_tick` requires an empty
-  buffer; the only caller that can hit it is `health_check`, which
-  ticks on demand. Adding the hidden clause on its own makes it
-  reachable from `poll`, where `enqueue_tick()?` propagates
-  `WriteBufferFull` out and discards the inbound events collected on
-  that turn. Whoever adds the clause must move the watermark to the
-  `health_check` call site in the same commit.
+`should_send_tick` implements all three of OTP's `need_to_tick/4`
+clauses (`dist_util.erl:1231-1238`):
+
+- clauses 1 and 2 (lines 1231-1234) -- nothing written and an empty
+  send queue;
+- clause 3 (line 1235), `need_to_tick(hidden, 0, _, _) -> true` -- a
+  *hidden* peer we have read nothing from since the last tick, which
+  fires **even with pending writes**, because a hidden node only ticks
+  reactively and would otherwise declare us dead mid-write.
+  `send_aux_tick/2` (line 1240) splits the same way: it returns `ok`
+  without sending only for `publish_type = normal`.
+
+`publish_type` derives from `DFLAG_PUBLISHED` the way OTP's does
+(`dist_util.erl:~915-921`); `bytes_received_at_last_tick` is the
+`RDiff == 0` baseline (`dist_util.erl:1200`), re-based by every
+`enqueue_tick`.
+
+`enqueue_tick` carries **no** watermark, matching the plaintext sibling
+`erly-erldist-tokio`. Clause 3 ticks a backpressured peer on purpose,
+and `poll_inner` propagates `enqueue_tick()?` before it reads, so a
+watermark there would turn a backpressured hidden peer's `poll` into
+`Err(WriteBufferFull)` and discard that turn's inbound events --
+permanently, since the flush that would drain the buffer never runs.
+The check lives at the `health_check` call site instead: the on-demand
+tick with no OTP analogue is the one that can genuinely overrun the
+buffer, and refusing it costs only that call.
 
 ## Definition of done
 

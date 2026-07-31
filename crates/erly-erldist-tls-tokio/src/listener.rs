@@ -224,7 +224,17 @@ impl TlsDistListener {
             });
         }
 
-        tcp.set_nodelay(true).ok();
+        // See `connect` in handshake.rs for why this is fatal rather than
+        // best-effort. Fatal to *this connection* only: the error leaves
+        // `accept` the way `PeerOutsideLocalSubnet` above already does, and
+        // the caller keeps accepting -- OTP's `?shutdown2` likewise ends only
+        // the spawned `do_accept` process while `accept_loop` carries on
+        // (`inet_tcp_dist.erl:297-302,339`).
+        tcp.set_nodelay(true)
+            .map_err(|source| TlsDistTokioError::SocketOption {
+                option: "nodelay",
+                source,
+            })?;
 
         self.run_tls_accept(tcp).await
     }
@@ -343,7 +353,17 @@ impl TlsDistListenerNoEpmd {
             });
         }
 
-        tcp.set_nodelay(true).ok();
+        // See `connect` in handshake.rs for why this is fatal rather than
+        // best-effort. Fatal to *this connection* only: the error leaves
+        // `accept` the way `PeerOutsideLocalSubnet` above already does, and
+        // the caller keeps accepting -- OTP's `?shutdown2` likewise ends only
+        // the spawned `do_accept` process while `accept_loop` carries on
+        // (`inet_tcp_dist.erl:297-302,339`).
+        tcp.set_nodelay(true)
+            .map_err(|source| TlsDistTokioError::SocketOption {
+                option: "nodelay",
+                source,
+            })?;
 
         self.run_tls_accept(tcp).await
     }

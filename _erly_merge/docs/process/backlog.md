@@ -113,53 +113,6 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   produced instead is guidance, in the crate's Runtime stance:
   spawn the driver, never `block_on` it.
 
-- **`set_nodelay` failures still swallowed on three dist paths.**
-  The commit that gave `erly-erldist-tokio` a typed
-  `DistTokioError::SocketOption` named this as deferred and it was
-  queued nowhere. Nagle left on a dist socket costs up to 40 ms per
-  small message -- the exact latency the ADR 0037 / 0038 work was
-  measuring in microseconds -- and `.ok()` discards the reason
-  silently. Remaining sites: `erly-erldist-tls-tokio`
-  (`handshake.rs:137`, `handshake.rs:162`, `listener.rs:227`,
-  `listener.rs:346`) and `erly-erldist-blocking`
-  (`handshake.rs:82`, `handshake.rs:118`, `handshake.rs:400`,
-  `listener.rs:151`). The pattern to copy is already in the tree
-  twice: `erly-erldist-tokio` maps to `DistTokioError::SocketOption
-  { value, source }`, and `erly-erldist-tls-blocking` already maps
-  to `TlsDistBlockingError::SocketOption` at all three of its sites
-  -- so the original deferral's third crate is already done and
-  only the two above remain. Each new variant is public surface:
-  scope-doc error table in the same commit.
-
-- **`erly-erldist-tls-tokio::should_send_tick` is missing OTP's
-  hidden-peer clause.** `connection.rs:317` returns true only when
-  the tick interval has elapsed *and* the write buffer is empty,
-  which is `dist_util:need_to_tick/4` clauses 1 and 2
-  (`lib/kernel/src/dist_util.erl:1231-1234`). Clause 3 --
-  `need_to_tick(hidden, 0, _, _) -> true`, lines 1235-1236 -- ticks
-  a hidden peer we have read nothing from *regardless* of the send
-  queue, and `send_aux_tick/2` splits the same way (it declines to
-  send on a pending write only for `publish_type = normal`). The
-  plaintext sibling already has the clause:
-  `erly-erldist-tokio/src/transport.rs:367`, with
-  `should_send_tick_true_for_hidden_peer_with_no_read_even_with_pending_write`
-  covering it. Porting it needs a read counter and the peer's
-  publish type at the adapter level.
-
-  **This is coupled to `enqueue_tick`'s watermark and the coupling
-  is a trap.** `enqueue_tick` (`connection.rs:351`) refuses when
-  the already-queued length has reached
-  `max_pending_writes_bytes`, and that is safe on the periodic path
-  *only because* `should_send_tick` requires an empty buffer, so the
-  check cannot fire there. Add the hidden clause without moving the
-  watermark and the periodic path starts reaching a non-empty
-  buffer, `poll` returns `Err(WriteBufferFull)` before the flush
-  that would have drained it, and the connection wedges
-  permanently rather than erroring transiently. Move the watermark
-  to the `health_check` call site (`connection.rs:606`) in the same
-  commit; `health_check` is the only caller that ticks on demand
-  regardless of queued data, and it has no OTP analogue.
-
 ### Other cross-cutting
 
 - **`erly-erldist-tls-tokio` API parity fills (from the dreamvm
@@ -705,40 +658,6 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   carrying this node's own name with an older creation. That one is
   fixed: both nodes' `monitor` now fires an immediate `noproc` for it,
   mirroring `bif.c:802-816`.
-
-- **`erly-erldist-tls-tokio::should_send_tick` is missing OTP's
-  hidden-peer clause, and its `enqueue_tick` watermark is safe only
-  because of that.** OTP's `need_to_tick/4` has three true-clauses
-  (`dist_util.erl:1231-1238`): nothing-written-and-empty-queue (two
-  arities), and `need_to_tick(hidden, 0, _, _) -> true` at line 1235 --
-  a hidden peer with nothing read since the last tick ticks *even with
-  pending writes*, because a hidden node only ticks reactively and will
-  otherwise declare us dead mid-write. The plaintext sibling implements
-  all three (`erly-erldist-tokio/src/transport.rs`, `should_send_tick`
-  plus `peer_is_hidden`); the TLS one implements only the first:
-  `last_write_at.elapsed() >= tick_interval && write_buf.is_empty()`
-  (`erly-erldist-tls-tokio/src/connection.rs`).
-
-  **The coupling, which is the point of this entry.** TLS
-  `enqueue_tick` carries a `pending_bytes >= max_pending_writes_bytes`
-  watermark that the plaintext `enqueue_tick` does not have. It is
-  currently unreachable from the periodic path *precisely because*
-  `should_send_tick` requires an empty buffer -- the only caller that
-  can hit it is `health_check`, which ticks on demand. Add the hidden
-  clause on its own and the watermark becomes reachable from
-  `poll_inner`, where `self.state.enqueue_tick()?` propagates
-  `WriteBufferFull` out of `poll` and discards the inbound events
-  collected on that turn. That is exactly the failure the plaintext
-  sibling avoids by not gating ticks at all.
-
-  **Chunk shape:** in one commit -- add `peer_is_hidden` +
-  the hidden clause to TLS `should_send_tick`, and move the watermark
-  check out of `enqueue_tick` to the `health_check` call site (the only
-  caller for which refusing a tick is the right answer). Sync
-  `docs/crates/erly-erldist-tls-tokio.md`, and pin the hidden clause
-  with the plaintext sibling's
-  `should_send_tick_true_for_hidden_peer_with_no_read_even_with_pending_write`
-  test shape.
 
 ## Wave buildout (concurrency waves, remaining)
 

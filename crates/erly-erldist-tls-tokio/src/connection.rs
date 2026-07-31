@@ -67,6 +67,12 @@ pub(crate) struct TlsDistState {
     pub(crate) messages_received: u64,
     pub(crate) ticks_sent: u64,
     pub(crate) ticks_received: u64,
+    /// `bytes_received` as of the last tick we sent. OTP's `send_tick`
+    /// compares the OS-level read count against its previous value
+    /// (`RDiff = R - Read`, `dist_util.erl:1200`) to decide whether anything
+    /// arrived from the peer since; `need_to_tick`'s hidden-peer clause keys
+    /// off `RDiff == 0`.
+    pub(crate) bytes_received_at_last_tick: u64,
     last_event_at: Option<Instant>,
     connected_at: Instant,
     backpressure_warned: bool,
@@ -122,6 +128,7 @@ impl TlsDistState {
             messages_received: 0,
             ticks_sent: 0,
             ticks_received: 0,
+            bytes_received_at_last_tick: 0,
             last_event_at: None,
             connected_at: now,
             backpressure_warned: false,
@@ -305,91 +312,81 @@ impl TlsDistState {
         self.last_read_at.elapsed() > self.net_ticktime
     }
 
-    /// Whether a tick should be sent at this moment.
+    /// Whether the peer is hidden, i.e. `publish_type = hidden`.
     ///
-    /// Returns `true` only when the tick interval has elapsed AND there is no
-    /// pending data in the send queue. That is OTP `dist_util.erl:1231-1238`
-    /// `need_to_tick/4` clauses 1 and 2: when the send queue has bytes, the
-    /// peer is already receiving data from us and a tick would be redundant.
-    ///
-    /// Clause 3 -- `need_to_tick(hidden, 0, _, _) -> true`
-    /// (`dist_util.erl:1235`), a hidden peer with nothing read since the last
-    /// tick, which fires even with pending writes -- is NOT implemented here.
-    /// It is not a higher-layer concern: the plaintext sibling implements it
-    /// at exactly this level (`erly_erldist_tokio`'s `should_send_tick` plus
-    /// `peer_is_hidden`). It is a known gap, queued in
-    /// `docs/process/backlog.md` and this crate's scope doc, and it is
-    /// coupled: adding it makes [`Self::enqueue_tick`]'s watermark reachable
-    /// from `poll`, so the watermark has to move to the `health_check` call
-    /// site in the same commit. See the `enqueue_tick` note below.
-    pub(crate) fn should_send_tick(&self) -> bool {
-        self.last_write_at.elapsed() >= self.tick_interval && self.write_buf.is_empty()
+    /// Derives from `DFLAG_PUBLISHED` the way OTP's does
+    /// (`dist_util.erl:~915-921`): a peer that did not set the flag is hidden.
+    pub(crate) fn peer_is_hidden(&self) -> bool {
+        !self
+            .negotiated_flags
+            .contains(erly_erldist::DFlag::Published)
     }
 
-    /// Queue a tick frame, subject to the same watermark as
-    /// [`Self::enqueue_message`].
+    /// Whether a tick should be sent at this moment.
     ///
-    /// The predicate is deliberately the identical pre-append one: refuse
-    /// when the *already-queued* length has reached the limit, not when the
-    /// post-append length would exceed it. Two reasons.
+    /// Implements OTP `dist_util:need_to_tick/4` (`dist_util.erl:1231-1238`)
+    /// in full:
     ///
-    /// The buffer then overshoots by at most one frame, which is what
-    /// `enqueue_message` documents and what OTP's `+zdbbl` accounting does
-    /// (`erts/emulator/beam/dist.c` raises `ERTS_DE_QFLG_BUSY` *after* the
-    /// enqueue, on `qsize >= erts_dist_buf_busy_limit`). The post-append
-    /// form was strictly the stricter of the two, refusing a four-byte tick
-    /// at three bytes below the cap, and reporting a `pending_bytes` count
-    /// that included bytes it had just declined to queue.
+    /// - Clauses 1 and 2 (`need_to_tick(_, _, 0, 0)` /
+    ///   `need_to_tick(_, _, 0, false)`, lines 1231-1234): nothing written and
+    ///   an empty send queue -> tick. When the send queue has bytes the peer is
+    ///   already receiving data from us and a tick would be redundant.
+    /// - Clause 3 (`need_to_tick(hidden, 0, _, _) -> true`, line 1235): a
+    ///   hidden peer we have read nothing from since the last tick gets one
+    ///   *regardless* of the send queue. A hidden node only generates ticks
+    ///   when it receives one, so skipping the tick while our writes are in
+    ///   flight risks it declaring us dead before they land.
+    pub(crate) fn should_send_tick(&self) -> bool {
+        if self.last_write_at.elapsed() < self.tick_interval {
+            return false;
+        }
+        // Clauses 1 and 2: nothing pending -> tick unconditionally.
+        if self.write_buf.is_empty() {
+            return true;
+        }
+        // Clause 3: hidden peer with no new data read since the last tick.
+        if self.peer_is_hidden() && self.bytes_received == self.bytes_received_at_last_tick {
+            return true;
+        }
+        false
+    }
+
+    /// Encode a tick frame and queue it.
     ///
-    /// And a tick is the frame least worth dropping. OTP answers the "is
-    /// there room" question *before* composing a tick rather than by
-    /// refusing one -- but it does not answer it the same way for every
-    /// peer, and an earlier version of this comment claimed it did.
-    /// `dist_util:need_to_tick/4` (`dist_util.erl:1231-1238`) skips the
-    /// tick when the send queue is non-empty in clauses 1 and 2, and then
-    /// clause 3 -- `need_to_tick(hidden, 0, _, _) -> true`, lines
-    /// 1235-1236 -- ticks a hidden peer that we have read nothing from
-    /// *regardless* of the send queue. `send_aux_tick/2` splits the same
-    /// way: it returns `ok` without sending only for
-    /// `publish_type = normal`; for a hidden peer it sends unconditionally.
-    /// So OTP does busy-gate ticks, just not for hidden peers.
+    /// **No watermark here.** The check used to live in this function and was
+    /// safe only because [`Self::should_send_tick`] required an empty write
+    /// buffer, so the periodic path could never reach it. Now that
+    /// `should_send_tick` implements OTP's hidden-peer clause
+    /// (`need_to_tick(hidden, 0, _, _) -> true`, `dist_util.erl:1235`), which
+    /// ticks *with* pending writes, the periodic path reaches a non-empty
+    /// buffer routinely. A watermark here would then return
+    /// `Err(WriteBufferFull)` out of `poll_inner`'s `enqueue_tick()?` --
+    /// before the flush that would have drained the buffer, and discarding
+    /// the inbound events that call was about to deliver. That is a permanent
+    /// wedge, not a transient error.
     ///
-    /// `should_send_tick` carries only the normal-peer half of that rule
-    /// (it requires `write_buf` empty), so on the periodic path this check
-    /// cannot fire at all; it exists for `health_check`, which ticks on
-    /// demand regardless of queued data and has no OTP analogue.
+    /// The check therefore lives at the `health_check` call site, which is the
+    /// only caller that ticks on demand regardless of queued data and has no
+    /// OTP analogue. This mirrors the plaintext sibling
+    /// (`erly_erldist_tokio`), which has always placed it there for the same
+    /// reason.
     ///
-    /// **That is a coupling, not a coincidence.** This watermark is safe
-    /// on the periodic path *because* `should_send_tick` requires an empty
-    /// buffer. Adding the missing `need_to_tick(hidden, 0, _, _)` clause
-    /// there -- the parity gap tracked in `docs/process/backlog.md` --
-    /// makes the periodic path reach a non-empty buffer, and this check
-    /// then returns `Err(WriteBufferFull)` before the flush that would
-    /// have drained it. That is a permanent wedge, not a transient error.
-    /// Whoever adds the clause moves the watermark to the `health_check`
-    /// call site in the same commit.
+    /// OTP itself answers "is there room" before composing a tick rather than
+    /// by refusing one, and it does not answer it the same way for every peer:
+    /// `need_to_tick/4` skips the tick when the send queue is non-empty in
+    /// clauses 1 and 2, and clause 3 ticks a hidden peer regardless.
+    /// `send_aux_tick/2` (`dist_util.erl:1240`) splits the same way -- it
+    /// returns `ok` without sending only for `publish_type = normal`.
     ///
-    /// That unreachability is load-bearing, not incidental. `poll_inner`
-    /// calls `enqueue_tick()?`, so a `WriteBufferFull` here would leave
-    /// `poll` returning `Err` and discarding the inbound events collected on
-    /// that turn. Whoever adds [`Self::should_send_tick`]'s missing
-    /// hidden-peer clause (which ticks *with* pending writes) must move this
-    /// check to the `health_check` call site in the same commit.
-    ///
-    /// Unlike `enqueue_message` there is no atom-cache hazard in checking
-    /// late -- `Connection::send_tick` returns a fixed four-byte frame and
-    /// never advances the outbound cache -- so ordering the check before the
-    /// call is about not reporting a tick to the observer that was then
-    /// dropped, not about cache divergence.
+    /// There is no atom-cache hazard in either placement:
+    /// `Connection::send_tick` returns a fixed four-byte frame and never
+    /// advances the outbound cache.
     pub(crate) fn enqueue_tick(&mut self) -> Result<(), TlsDistTokioError> {
         let conn = self.connection.as_mut().ok_or(TlsDistTokioError::Closed)?;
-        let pending_bytes = self.write_buf.len();
-        if pending_bytes >= self.max_pending_writes_bytes {
-            return Err(TlsDistTokioError::WriteBufferFull { pending_bytes });
-        }
         let tick_bytes = conn.send_tick();
         self.write_buf.extend_from_slice(&tick_bytes);
         self.last_write_at = Instant::now();
+        self.bytes_received_at_last_tick = self.bytes_received;
         self.ticks_sent += 1;
         self.push_lifecycle(DistConnectionEvent::TickSent);
         Ok(())
@@ -639,6 +636,19 @@ where
     pub async fn health_check(&mut self) -> Result<(), TlsDistTokioError> {
         if self.state.closed_signaled {
             return Err(TlsDistTokioError::Closed);
+        }
+        // The watermark lives here, not inside `enqueue_tick`. `health_check`
+        // is the on-demand tick with no OTP analogue: it ticks regardless of
+        // queued data, so it is the caller that can genuinely overrun the
+        // buffer, and refusing it costs only this call. The periodic path in
+        // `poll_inner` must never be refused -- `should_send_tick`'s
+        // hidden-peer clause ticks a backpressured peer on purpose, and an
+        // error out of `enqueue_tick()?` there would discard that turn's
+        // inbound events. Same placement, and the same reasoning, as the
+        // plaintext sibling's `health_check`.
+        let pending_bytes = self.state.write_buf.len();
+        if pending_bytes >= self.state.max_pending_writes_bytes {
+            return Err(TlsDistTokioError::WriteBufferFull { pending_bytes });
         }
         // A health check is a dedicated tick send. Capture idleness BEFORE
         // enqueueing so a flush failure on an otherwise-idle connection is
@@ -1153,6 +1163,16 @@ mod tests {
     }
 
     fn make_state(connection: erly_erldist::Connection) -> TlsDistState {
+        make_state_with_flags(connection, DFlags::default())
+    }
+
+    /// `DFlags::default()` does NOT include `Published`, so the default state
+    /// models a *hidden* peer. Tests that mean "visible" must set the flag
+    /// explicitly.
+    fn make_state_with_flags(
+        connection: erly_erldist::Connection,
+        negotiated_flags: DFlags,
+    ) -> TlsDistState {
         let peer_info = PeerInfo {
             name: NodeName::parse("acceptor@127.0.0.1").expect("valid"),
             creation: 2,
@@ -1160,7 +1180,7 @@ mod tests {
         TlsDistState::new(
             connection,
             peer_info,
-            DFlags::default(),
+            negotiated_flags,
             Duration::from_secs(60),
             Duration::from_secs(15),
             16 * 1024 * 1024,
@@ -1210,16 +1230,18 @@ mod tests {
         );
     }
 
-    /// `should_send_tick` must return false when the send queue has pending
-    /// bytes, even if the tick interval has elapsed.
+    /// `should_send_tick` must return false when a *visible* peer's send
+    /// queue has pending bytes, even if the tick interval has elapsed.
     ///
-    /// Mirrors OTP `dist_util.erl:1231-1238` `need_to_tick/4` clauses 1 and 2:
+    /// Mirrors OTP `dist_util.erl:1231-1234` `need_to_tick/4` clauses 1 and 2:
     /// when there is pending data in the send queue, the peer is already
-    /// receiving data; the tick is redundant.
+    /// receiving data; the tick is redundant. Clause 3 does not apply because
+    /// the peer set `DFLAG_PUBLISHED`.
     #[test]
     fn should_send_tick_false_when_pending_data_in_write_buf() {
         let (conn, _) = make_connection_pair();
-        let mut state = make_state(conn);
+        let mut state =
+            make_state_with_flags(conn, DFlags::default().set(erly_erldist::DFlag::Published));
 
         // Wind last_write_at back past tick_interval so the timer alone would
         // fire, then verify it fires on an empty buffer.
@@ -1247,6 +1269,78 @@ mod tests {
             state.should_send_tick(),
             "should_send_tick must return true after write buffer is drained"
         );
+    }
+
+    /// `should_send_tick` must return true for a HIDDEN peer with pending
+    /// writes when nothing has been read since the last tick.
+    ///
+    /// OTP `dist_util.erl:1235`, `need_to_tick(hidden, 0, _, _) -> true`:
+    /// the pending-write argument is ignored for a hidden peer. A hidden node
+    /// only generates ticks when it receives one, so suppressing ours while
+    /// writes are in flight risks it declaring us dead before they land.
+    /// `send_aux_tick/2` (`dist_util.erl:1240`) splits the same way -- it
+    /// returns `ok` without sending only for `publish_type = normal`.
+    ///
+    /// Fail-when-reverted: with only clauses 1 and 2 implemented, a hidden
+    /// peer with a non-empty write buffer never ticks.
+    #[test]
+    fn should_send_tick_true_for_hidden_peer_with_pending_writes() {
+        let (conn, _) = make_connection_pair();
+        // `DFlags::default()` omits `Published`, i.e. a hidden peer.
+        let mut state = make_state(conn);
+        assert!(state.peer_is_hidden(), "precondition: peer must be hidden");
+
+        state.last_write_at =
+            std::time::Instant::now() - state.tick_interval - std::time::Duration::from_millis(1);
+        state.write_buf.extend_from_slice(&[0xff]);
+
+        assert!(
+            state.should_send_tick(),
+            "clause 3 must tick a hidden peer regardless of the send queue"
+        );
+
+        // Reading from the peer since the last tick withdraws clause 3: the
+        // hidden node is evidently alive and generating its own traffic.
+        state.bytes_received += 1;
+        assert!(
+            !state.should_send_tick(),
+            "clause 3 requires RDiff == 0 (dist_util.erl:1200,1235)"
+        );
+
+        // Enqueueing a tick re-baselines the read counter, so a subsequent
+        // idle interval qualifies again.
+        state.enqueue_tick().expect("enqueue_tick");
+        state.last_write_at =
+            std::time::Instant::now() - state.tick_interval - std::time::Duration::from_millis(1);
+        assert!(
+            state.should_send_tick(),
+            "the read baseline must advance with each tick"
+        );
+    }
+
+    /// The periodic tick path must not be refused by the outbound watermark.
+    ///
+    /// `should_send_tick`'s hidden-peer clause ticks a backpressured peer on
+    /// purpose, and `poll_inner` propagates `enqueue_tick()?` BEFORE it reads.
+    /// A watermark inside `enqueue_tick` would therefore turn a backpressured
+    /// hidden peer's `poll` into `Err(WriteBufferFull)` and discard that
+    /// turn's inbound events -- permanently, since the flush that would drain
+    /// the buffer never runs.
+    ///
+    /// Fail-when-reverted: restore the watermark inside `enqueue_tick` and
+    /// this returns `Err(WriteBufferFull)`.
+    #[test]
+    fn enqueue_tick_is_not_refused_by_the_outbound_watermark() {
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+
+        // Push the buffer past the cap, as a stalled peer would.
+        let over = vec![0u8; state.max_pending_writes_bytes + 1];
+        state.write_buf.extend_from_slice(&over);
+
+        state
+            .enqueue_tick()
+            .expect("the periodic tick must never be refused by the watermark");
     }
 
     /// F-0003: non-tick events in `event_queue` are surfaced to the caller

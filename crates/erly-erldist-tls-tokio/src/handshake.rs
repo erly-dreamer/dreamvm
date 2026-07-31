@@ -134,7 +134,18 @@ pub async fn connect(
             source: e,
         })?;
 
-    tcp.set_nodelay(true).ok();
+    // OTP sets TCP_NODELAY on all distribution sockets: `{nodelay, true}` is
+    // in the forced option set (`inet_tcp_dist.erl:143`) and is re-applied
+    // per connection by `f_setopts_pre_nodeup` (`inet_tcp_dist.erl:110-116`).
+    // A failure shuts the connection down there with
+    // `{f_setopts_pre_nodeup_failed, Error2}` (`dist_util.erl:542`), so it
+    // surfaces here rather than being discarded into a silently slow link
+    // where Nagle adds up to 200 ms per tick.
+    tcp.set_nodelay(true)
+        .map_err(|source| TlsDistTokioError::SocketOption {
+            option: "nodelay",
+            source,
+        })?;
 
     connect_over_tcp(tcp, local, peer, cookie, options).await
 }
@@ -159,7 +170,18 @@ pub async fn connect_at(
         })?
         .map_err(|e| TlsDistTokioError::Connect { addr, source: e })?;
 
-    tcp.set_nodelay(true).ok();
+    // OTP sets TCP_NODELAY on all distribution sockets: `{nodelay, true}` is
+    // in the forced option set (`inet_tcp_dist.erl:143`) and is re-applied
+    // per connection by `f_setopts_pre_nodeup` (`inet_tcp_dist.erl:110-116`).
+    // A failure shuts the connection down there with
+    // `{f_setopts_pre_nodeup_failed, Error2}` (`dist_util.erl:542`), so it
+    // surfaces here rather than being discarded into a silently slow link
+    // where Nagle adds up to 200 ms per tick.
+    tcp.set_nodelay(true)
+        .map_err(|source| TlsDistTokioError::SocketOption {
+            option: "nodelay",
+            source,
+        })?;
     connect_over_tcp(tcp, local, peer, cookie, options).await
 }
 
