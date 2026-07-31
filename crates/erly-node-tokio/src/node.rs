@@ -402,8 +402,10 @@ impl Node {
     /// `MailboxEvent::Exit`; otherwise delivers `MailboxEvent::Killed` and
     /// fires `MonitorDown` to all watchers of that pid.
     ///
-    /// For a remote pid: sends `DistMessage::Exit2` if the peer is connected.
-    /// Remote exits are silently dropped if no peer is live.
+    /// For a remote pid: sends the EXIT2-family signal if the peer is
+    /// connected -- `DistMessage::PayloadExit2` (op 26) when the peer
+    /// negotiated `DFLAG_EXIT_PAYLOAD`, otherwise `DistMessage::Exit2`
+    /// (op 8). Remote exits are silently dropped if no peer is live.
     pub async fn exit(&self, to: Pid, reason: Term) -> Result<(), NodeError> {
         self.core.lock().await.exit(to, reason)
     }

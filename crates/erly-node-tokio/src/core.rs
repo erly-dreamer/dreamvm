@@ -1442,8 +1442,13 @@ impl NodeCore {
     /// `terminate_local`, never `exit`. We therefore model `normal`-to-non-
     /// trapping as ALWAYS ignored, with no self-exit branch.
     ///
-    /// For a remote pid: deferred at v0.1 (Mode A has no outbound `Exit2` path
-    /// without a peer connection; silently dropped if not connected).
+    /// For a remote pid: sends the EXIT2 signal, honouring the negotiated
+    /// distribution flag. Mirrors `erly-node-blocking::NodeCore::exit` and
+    /// OTP `erts_dsig_send_exit2` (`dist.c:1786-1802`):
+    /// `DOP_PAYLOAD_EXIT2` (op 26) when the peer
+    /// negotiated `DFLAG_EXIT_PAYLOAD`, otherwise the legacy `DOP_EXIT2`
+    /// (op 8). Silently dropped if the peer is not connected (the
+    /// `send_to_peer_if_connected` fire-and-forget contract).
     pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
             let from = self.process_registry.peek_or_synthetic_pid();
@@ -1453,11 +1458,24 @@ impl NodeCore {
             self.dispatch_exit_to_local_pid(&to, from, reason, false);
         } else if let Ok(node) = NodeName::parse(to.node().as_str()) {
             let from_pid = self.process_registry.peek_or_synthetic_pid();
-            let msg = DistMessage::Exit2 {
-                from: from_pid,
-                to,
-                reason,
-                trace_token: None,
+            let exit_payload = self
+                .peer_senders
+                .get(&node)
+                .is_some_and(|entry| entry.dflags.contains(DFlag::ExitPayload));
+            let msg = if exit_payload {
+                DistMessage::PayloadExit2 {
+                    from: from_pid,
+                    to,
+                    reason,
+                    trace_token: None,
+                }
+            } else {
+                DistMessage::Exit2 {
+                    from: from_pid,
+                    to,
+                    reason,
+                    trace_token: None,
+                }
             };
             self.send_to_peer_if_connected(&node, msg)?;
         }
@@ -3230,6 +3248,92 @@ mod tests {
                 "expected plain Exit (op 3) for non-ExitPayload peer; got PayloadExit (op 24)"
             ),
             other => panic!("expected Exit, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Dflag-aware direct EXIT2 outbound
+    // -----------------------------------------------------------------------
+    //
+    // When `exit/2` targets a remote pid directly (the EXIT2 family, distinct
+    // from the link-death EXIT family above), the signal must use
+    // DistMessage::PayloadExit2 (op 26) for peers that negotiated
+    // DFlag::ExitPayload, and plain DistMessage::Exit2 (op 8) for those that
+    // did not. Mirrors erly-node-blocking::NodeCore::exit and OTP
+    // erts_dsig_send_exit2 (dist.c:1786-1802).
+
+    /// F-DFLAG-EXIT2-1 (tokio): peer with DFlag::ExitPayload set receives
+    /// DistMessage::PayloadExit2 (op 26) on a direct `exit` to a remote pid.
+    #[test]
+    fn direct_exit_to_remote_uses_payload_exit2_when_dflag_set() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+
+        let (sender, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(
+            sender.dflags.contains(DFlag::ExitPayload),
+            "default dflags must include ExitPayload"
+        );
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+
+        let peer_atom = Atom::known("peer@127.0.0.1");
+        let remote_pid = Pid::new(peer_atom, 77, 0, 1);
+        let reason = Term::Atom(Atom::known("crash"));
+        core.exit(remote_pid.clone(), reason.clone()).expect("exit");
+
+        let expected_from = Pid::new(Atom::known("local@127.0.0.1"), 0, 0, 1);
+        match rx.try_recv().expect("outbound exit2 queued") {
+            DistMessage::PayloadExit2 {
+                from,
+                to,
+                reason: r,
+                ..
+            } if from == expected_from && to == remote_pid => {
+                assert_eq!(r, reason);
+            }
+            DistMessage::Exit2 { .. } => {
+                panic!("expected PayloadExit2 (op 26) for ExitPayload peer; got plain Exit2 (op 8)")
+            }
+            other => panic!("expected PayloadExit2, got {other:?}"),
+        }
+    }
+
+    /// F-DFLAG-EXIT2-2 (tokio): peer WITHOUT DFlag::ExitPayload receives plain
+    /// DistMessage::Exit2 (op 8) on a direct `exit` to a remote pid.
+    #[test]
+    fn direct_exit_to_remote_uses_plain_exit2_when_dflag_unset() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+
+        let (mut sender, mut rx) = sender(1, PeerDirection::Inbound);
+        sender.dflags = DFlags::default().clear(DFlag::ExitPayload);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+
+        let peer_atom = Atom::known("peer@127.0.0.1");
+        let remote_pid = Pid::new(peer_atom, 77, 0, 1);
+        let reason = Term::Atom(Atom::known("crash"));
+        core.exit(remote_pid.clone(), reason.clone()).expect("exit");
+
+        let expected_from = Pid::new(Atom::known("local@127.0.0.1"), 0, 0, 1);
+        match rx.try_recv().expect("outbound exit2 queued") {
+            DistMessage::Exit2 {
+                from,
+                to,
+                reason: r,
+                ..
+            } if from == expected_from && to == remote_pid => {
+                assert_eq!(r, reason);
+            }
+            DistMessage::PayloadExit2 { .. } => panic!(
+                "expected plain Exit2 (op 8) for non-ExitPayload peer; got PayloadExit2 (op 26)"
+            ),
+            other => panic!("expected Exit2, got {other:?}"),
         }
     }
 }

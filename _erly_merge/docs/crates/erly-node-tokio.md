@@ -107,9 +107,16 @@ loop.
   target sends an immediate `noproc` `MonitorPExit` / `PayloadMonitorPExit`
   back to the peer and records nothing. `DemonitorP` (op 20) removes the entry
   via `remove_inbound_monitor`.
-- Outbound EXIT on local pid death: `propagate_links_on_death` now sends
-  `DistMessage::Exit` (op 3) to the peer for each remote linked pid. Mirrors
-  `erly-node-blocking`'s `propagate_exit_from_kill` remote branch.
+- Outbound EXIT on local pid death: `propagate_links_on_death` sends the
+  EXIT family signal to the peer for each remote linked pid, honouring the
+  negotiated flag (`PayloadExit` op 24 when `DFlag::ExitPayload` is set,
+  otherwise plain `Exit` op 3). Mirrors `erly-node-blocking`'s
+  `propagate_exit_from_kill` remote branch.
+- Outbound EXIT2 (`exit/2` to a remote pid): `NodeCore::exit` sends the
+  EXIT2 family signal, honouring the negotiated flag (`PayloadExit2` op 26
+  when `DFlag::ExitPayload` is set, otherwise plain `Exit2` op 8). Mirrors
+  `erly-node-blocking::NodeCore::exit` and OTP `erts_dsig_send_exit2`
+  (`dist.c:1786-1802`).
 - `From<MailboxEvent> for SubstrateEvent` (`substrate_event.rs`) -- the
   driver-supplied bridge lifting a drained `MailboxEvent` into the
   substrate-neutral `SubstrateEvent` a generic host consumes. `Killed` maps to
