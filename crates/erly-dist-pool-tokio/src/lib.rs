@@ -1,5 +1,5 @@
 //! Async connection pool for BEAM distribution adapters, keyed by
-//! [`NodeName`](erly_symbols::NodeName).
+//! [`NodeName`].
 //!
 //! Hold many peer connections open at once and let the pool own each peer's
 //! lifecycle: background connect, reconnect on drop according to a

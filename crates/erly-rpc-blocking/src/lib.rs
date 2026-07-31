@@ -90,7 +90,7 @@
 //!   `ZeroCreation`).
 //! - [`drive`] / [`DriveError`] - the underlying poll / drain / send /
 //!   poll-status loop and its error type, for callers that need to drive
-//!   a [`Rpc`](erly_rpc::Rpc) directly rather than going through
+//!   a [`Rpc`] directly rather than going through
 //!   [`BlockingClient`].
 //! - [`RunRpcError`] - error wrapper returned by the
 //!   `run_rpc_*_observing_send` variants, recording whether the initial
