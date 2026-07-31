@@ -1793,7 +1793,7 @@ fn erpc_call_monitor_p_exit_with_return_resolves_to_ready() {
 
     match r.poll(id) {
         Status::Ready(t) => {
-            let erpc_reply = ErpcReply::parse(&t);
+            let erpc_reply = ErpcReply::parse(t);
             assert!(
                 matches!(erpc_reply, ErpcReply::Return(_)),
                 "must parse to Return, got {erpc_reply:?}"
@@ -2389,7 +2389,7 @@ fn erpc_reply_parse_return() {
         Term::Atom(Atom::known("return")),
         value.clone(),
     ]);
-    assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Return(v) if v == value));
+    assert!(matches!(ErpcReply::parse(reason), ErpcReply::Return(v) if v == value));
 }
 
 #[test]
@@ -2401,7 +2401,7 @@ fn erpc_reply_parse_throw() {
         Term::Atom(Atom::known("throw")),
         value.clone(),
     ]);
-    assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Throw(v) if v == value));
+    assert!(matches!(ErpcReply::parse(reason), ErpcReply::Throw(v) if v == value));
 }
 
 #[test]
@@ -2413,7 +2413,7 @@ fn erpc_reply_parse_exit() {
         Term::Atom(Atom::known("exit")),
         value.clone(),
     ]);
-    assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Exit(v) if v == value));
+    assert!(matches!(ErpcReply::parse(reason), ErpcReply::Exit(v) if v == value));
 }
 
 #[test]
@@ -2425,7 +2425,7 @@ fn erpc_reply_parse_error() {
         Term::Atom(Atom::known("error")),
         value.clone(),
     ]);
-    assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Error(v) if v == value));
+    assert!(matches!(ErpcReply::parse(reason), ErpcReply::Error(v) if v == value));
 }
 
 #[test]
@@ -2439,7 +2439,7 @@ fn erpc_reply_parse_error4() {
         err_reason.clone(),
         stack.clone(),
     ]);
-    match ErpcReply::parse(&reason) {
+    match ErpcReply::parse(reason) {
         ErpcReply::Error4 {
             reason: r,
             stack: s,
@@ -2454,7 +2454,7 @@ fn erpc_reply_parse_error4() {
 #[test]
 fn erpc_reply_parse_noconnection_is_down() {
     let reason = Term::Atom(Atom::known("noconnection"));
-    match ErpcReply::parse(&reason) {
+    match ErpcReply::parse(reason.clone()) {
         ErpcReply::Down(r) => assert_eq!(r, reason),
         other => panic!("expected Down, got {other:?}"),
     }

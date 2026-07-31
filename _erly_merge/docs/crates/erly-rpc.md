@@ -561,6 +561,16 @@ on which constructor was used.
   reasons that are *not* a tagged result tuple -- chiefly
   `noconnection` when the dist channel broke between spawn and
   reply.
+  `ErpcReply::parse(Term) -> ErpcReply` consumes the raw
+  worker-exit-reason term the state machine stored in
+  `Status::Ready`. It moves the payload into the returned
+  variant and hands an unrecognised shape back whole as
+  `Down(Term)`; every erpc call funnels its result through
+  here, so a borrowing signature would deep-copy the entire
+  result and stack trace on each one. The mismatch arms need
+  the original term back rather than a typed error, which is
+  why the extraction is local rather than one of `erly-etf`'s
+  `into_*` helpers.
 
 ### Pending-state shape
 

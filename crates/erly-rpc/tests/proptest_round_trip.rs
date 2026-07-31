@@ -480,7 +480,7 @@ proptest! {
             Term::Atom(Atom::from_utf8(b"return").expect("atom")),
             value.clone(),
         ]);
-        match ErpcReply::parse(&reason) {
+        match ErpcReply::parse(reason) {
             ErpcReply::Return(got) => prop_assert_eq!(got, value),
             other => return Err(TestCaseError::fail(
                 format!("expected Return, got {other:?}")
@@ -500,7 +500,7 @@ proptest! {
             Term::Atom(Atom::from_utf8(b"throw").expect("atom")),
             value.clone(),
         ]);
-        match ErpcReply::parse(&reason) {
+        match ErpcReply::parse(reason) {
             ErpcReply::Throw(got) => prop_assert_eq!(got, value),
             other => return Err(TestCaseError::fail(
                 format!("expected Throw, got {other:?}")
@@ -520,7 +520,7 @@ proptest! {
             Term::Atom(Atom::from_utf8(b"exit").expect("atom")),
             value.clone(),
         ]);
-        match ErpcReply::parse(&reason) {
+        match ErpcReply::parse(reason) {
             ErpcReply::Exit(got) => prop_assert_eq!(got, value),
             other => return Err(TestCaseError::fail(
                 format!("expected Exit, got {other:?}")
@@ -540,7 +540,7 @@ proptest! {
             Term::Atom(Atom::from_utf8(b"error").expect("atom")),
             value.clone(),
         ]);
-        match ErpcReply::parse(&reason) {
+        match ErpcReply::parse(reason) {
             ErpcReply::Error(got) => prop_assert_eq!(got, value),
             other => return Err(TestCaseError::fail(
                 format!("expected Error, got {other:?}")
@@ -563,7 +563,7 @@ proptest! {
             err_reason.clone(),
             stack.clone(),
         ]);
-        match ErpcReply::parse(&reason_term) {
+        match ErpcReply::parse(reason_term) {
             ErpcReply::Error4 { reason: got_reason, stack: got_stack } => {
                 prop_assert_eq!(got_reason, err_reason);
                 prop_assert_eq!(got_stack, stack);
@@ -581,7 +581,7 @@ proptest! {
         "must not be a tuple",
         |t| !matches!(t, Term::Tuple(_)),
     )) {
-        match ErpcReply::parse(&non_tuple) {
+        match ErpcReply::parse(non_tuple.clone()) {
             ErpcReply::Down(got) => prop_assert_eq!(got, non_tuple),
             other => return Err(TestCaseError::fail(
                 format!("expected Down for non-tuple, got {other:?}")

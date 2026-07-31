@@ -105,27 +105,70 @@ impl ErpcReply {
     /// Validation happens inside [`Rpc::on_event`] when the pending entry is
     /// resolved; by the time the caller calls `parse`, the ref has already
     /// been verified.
-    pub fn parse(reason: &Term) -> ErpcReply {
-        let Term::Tuple(elems) = reason else {
-            return ErpcReply::Down(reason.clone());
+    ///
+    /// Consumes the term. The payload -- the user's return value, thrown
+    /// value, exit reason, or stack trace -- is moved into the returned
+    /// variant rather than copied, and an unrecognised shape is handed back
+    /// whole as [`ErpcReply::Down`]. Every erpc call funnels its result
+    /// through here, so a borrowing signature would deep-copy the entire
+    /// result and stack trace on each one.
+    pub fn parse(mut reason: Term) -> ErpcReply {
+        // Classify on a shared borrow first: the mismatch arms need the
+        // original term back rather than a typed error, so `erly-etf`'s
+        // `into_*` family does not fit and the take has to be local. Doing
+        // the shape check up front keeps the `&mut` borrow below confined to
+        // the arms that actually move a payload out.
+        let Some(shape) = ErpcShape::classify(&reason) else {
+            return ErpcReply::Down(reason);
         };
-        // Expect at least {result_ref, tag, ...}
-        if elems.len() < 3 {
-            return ErpcReply::Down(reason.clone());
+        let Term::Tuple(elems) = &mut reason else {
+            unreachable!("classify returns Some only for a tuple");
+        };
+        match shape {
+            // Popped in reverse: the stack is the last element.
+            ErpcShape::ErrorWithStack => {
+                let stack = elems.pop().expect("classified as arity 4");
+                let reason = elems.pop().expect("classified as arity 4");
+                ErpcReply::Error4 { reason, stack }
+            }
+            ErpcShape::Return => ErpcReply::Return(elems.pop().expect("classified as arity 3")),
+            ErpcShape::Throw => ErpcReply::Throw(elems.pop().expect("classified as arity 3")),
+            ErpcShape::Exit => ErpcReply::Exit(elems.pop().expect("classified as arity 3")),
+            ErpcShape::Error => ErpcReply::Error(elems.pop().expect("classified as arity 3")),
         }
-        let Term::Atom(tag) = &elems[1] else {
-            return ErpcReply::Down(reason.clone());
+    }
+}
+
+/// The tag / arity combinations `erpc:execute_call/4` produces, as a
+/// borrow-free classification of a reply term.
+///
+/// Exists so [`ErpcReply::parse`] can decide what to extract before it takes
+/// the `&mut` borrow it needs to move the payload out.
+#[derive(Debug, Clone, Copy)]
+enum ErpcShape {
+    Return,
+    Throw,
+    Exit,
+    Error,
+    ErrorWithStack,
+}
+
+impl ErpcShape {
+    fn classify(reason: &Term) -> Option<ErpcShape> {
+        let Term::Tuple(elems) = reason else {
+            return None;
         };
-        match tag.as_bytes() {
-            b"return" if elems.len() == 3 => ErpcReply::Return(elems[2].clone()),
-            b"throw" if elems.len() == 3 => ErpcReply::Throw(elems[2].clone()),
-            b"exit" if elems.len() == 3 => ErpcReply::Exit(elems[2].clone()),
-            b"error" if elems.len() == 3 => ErpcReply::Error(elems[2].clone()),
-            b"error" if elems.len() == 4 => ErpcReply::Error4 {
-                reason: elems[2].clone(),
-                stack: elems[3].clone(),
-            },
-            _ => ErpcReply::Down(reason.clone()),
+        // Expect at least {result_ref, tag, ...}; `get` covers shorter tuples.
+        let Some(Term::Atom(tag)) = elems.get(1) else {
+            return None;
+        };
+        match (tag.as_bytes(), elems.len()) {
+            (b"return", 3) => Some(ErpcShape::Return),
+            (b"throw", 3) => Some(ErpcShape::Throw),
+            (b"exit", 3) => Some(ErpcShape::Exit),
+            (b"error", 3) => Some(ErpcShape::Error),
+            (b"error", 4) => Some(ErpcShape::ErrorWithStack),
+            _ => None,
         }
     }
 }

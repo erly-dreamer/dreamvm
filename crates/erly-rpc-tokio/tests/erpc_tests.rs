@@ -145,7 +145,7 @@ async fn erpc_call_returns_reply_term() {
     client.shutdown().await;
 
     let term = result.expect("expected Ok(reply), got Err");
-    let parsed = ErpcReply::parse(&term);
+    let parsed = ErpcReply::parse(term);
     match parsed {
         ErpcReply::Return(v) => assert_eq!(v, reply_value),
         other => panic!("expected ErpcReply::Return, got {other:?}"),
