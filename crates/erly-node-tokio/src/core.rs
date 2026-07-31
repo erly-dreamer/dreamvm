@@ -1372,6 +1372,12 @@ impl NodeCore {
     /// torn down when the caller processes the DOWN, so "record nothing" is
     /// the same observable end state.
     ///
+    /// A pid carrying this node's name with a *different* creation -- one
+    /// issued by a previous incarnation of this node -- takes the same
+    /// immediate-`noproc` path. OTP reaches it through a separate branch
+    /// (`bif.c:802-816`: an external pid whose dist entry is
+    /// `erts_this_dist_entry`), and the observable result is identical.
+    ///
     /// For `MonitorTarget::Name`: the name is always a LOCAL registered name
     /// here (remote-named monitoring is the off-trait `monitor_named` path).
     /// If registered, the monitor is indexed by the resolved pid so a
@@ -1407,6 +1413,23 @@ impl NodeCore {
                         return Ok(ref_);
                     }
                     // Live local pid: record only, no dist message needed.
+                } else if to.node() == self.process_registry.node_atom() {
+                    // This node's name, a different creation: a pid from a
+                    // previous incarnation of this node. OTP sees an external
+                    // pid whose dist entry is `erts_this_dist_entry` and fires
+                    // `noproc` on the spot without any wire traffic
+                    // (`bif.c:802-816`). Erly must special-case it too: the
+                    // remote branch below resolves our own name, which is
+                    // never a connected peer, so `send_to_peer_if_connected`
+                    // is a silent `Ok` and the recorded row could never fire.
+                    self.fire_local_monitor_down(
+                        &from,
+                        ref_.clone(),
+                        MonitorTarget::Pid(to),
+                        None,
+                        Term::Atom(Atom::known("noproc")),
+                    );
+                    return Ok(ref_);
                 } else if let Some(peer_node) = pid_node_name(&to) {
                     // Remote pid: send MonitorP to the peer if connected.
                     let msg = DistMessage::MonitorP {
@@ -2955,6 +2978,67 @@ mod tests {
             core.monitor_registry_len(),
             1,
             "the monitor is recorded and will fire when the pid's exit arrives"
+        );
+    }
+
+    /// A pid carrying this node's name with a stale creation must fire an
+    /// immediate `noproc` and record nothing.
+    ///
+    /// OTP handles it explicitly: `monitor/2` sees an external pid whose dist
+    /// entry is `erts_this_dist_entry` and calls
+    /// `erts_proc_sig_send_monitor_down(NULL, target, &mdp->u.target,
+    /// am_noproc)` without any wire traffic (`bif.c:802-816`). Without the
+    /// special case the monitor falls to the remote branch, where our own node
+    /// name is never a connected peer -- `send_to_peer_if_connected` is a
+    /// silent `Ok`, and the recorded row can never fire.
+    #[test]
+    fn monitor_of_stale_creation_self_pid_fires_noproc() {
+        let mut core = core();
+        let watcher = core.local_pid();
+        let mut mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+
+        let live = core.local_pid();
+        let stale = Pid::new(live.node().clone(), live.id(), live.serial(), 99);
+        assert!(
+            !core.is_local_pid(&stale),
+            "sanity: a different creation is not this incarnation"
+        );
+
+        let ref_ = core
+            .monitor(watcher, MonitorTarget::Pid(stale.clone()))
+            .expect("monitor returns a ref even for a stale-creation target");
+
+        match mailbox
+            .try_recv()
+            .expect("try_recv")
+            .expect("noproc DOWN must already be queued")
+        {
+            MailboxEvent::MonitorDown {
+                ref_: got,
+                target,
+                reason,
+            } => {
+                assert_eq!(got, ref_, "the DOWN carries the returned monitor ref");
+                assert_eq!(
+                    target,
+                    erly_node_substrate::MonitorDownTarget::Pid(stale),
+                    "a pid-target monitor reports the bare pid as the DOWN object"
+                );
+                assert_eq!(reason, Term::Atom(Atom::known("noproc")));
+            }
+            other => panic!("expected MonitorDown, got {other:?}"),
+        }
+
+        assert_eq!(
+            core.monitor_registry_len(),
+            0,
+            "a noproc monitor records nothing; the registry must not grow"
         );
     }
 

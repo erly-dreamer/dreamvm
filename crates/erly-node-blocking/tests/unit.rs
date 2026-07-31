@@ -839,9 +839,12 @@ fn is_process_alive_true_for_remote_pid() {
 }
 
 #[test]
-fn is_process_alive_false_for_stale_creation_pid() {
-    // A pid with this node's name but a DIFFERENT creation is treated as
-    // remote; is_local_pid returns false and is_process_alive returns true.
+fn is_process_alive_true_for_stale_creation_pid() {
+    // A pid with this node's name but a DIFFERENT creation is not local
+    // (`is_local_pid` compares node atom AND creation), so it takes the
+    // remote convention: alive, because liveness is the owning node's
+    // business. `monitor` does NOT follow that convention -- see
+    // `monitor_of_stale_creation_self_pid_fires_noproc`.
     let mut node = Node::start_no_epmd(make_config(5)).unwrap();
     let pid = node.local_pid();
     let stale = Pid::new(pid.node().clone(), pid.id(), pid.serial(), 99);
@@ -853,6 +856,61 @@ fn is_process_alive_false_for_stale_creation_pid() {
         node.is_process_alive(&stale),
         "stale-creation pid routes remote; alive by convention"
     );
+    node.shutdown().unwrap();
+}
+
+/// A pid carrying this node's name with a stale creation must fire an
+/// immediate `noproc` and record nothing.
+///
+/// OTP handles it explicitly: `monitor/2` sees an external pid whose dist
+/// entry is `erts_this_dist_entry` and calls
+/// `erts_proc_sig_send_monitor_down(NULL, target, &mdp->u.target, am_noproc)`
+/// without any wire traffic (`bif.c:802-816`). Without the special case the
+/// monitor falls to the remote branch, where our own node name is never in
+/// `peer_registry` -- no MONITOR_P goes out, and the recorded row can never
+/// fire.
+#[test]
+fn monitor_of_stale_creation_self_pid_fires_noproc() {
+    use erly_erldist::MonitorTarget;
+
+    let mut node = Node::start_no_epmd(make_config(5)).unwrap();
+    let watcher = node.local_pid();
+    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
+
+    let pid = node.local_pid();
+    let stale = Pid::new(pid.node().clone(), pid.id(), pid.serial(), 99);
+    assert!(
+        !node.is_local_pid(&stale),
+        "sanity: a different creation is not this incarnation"
+    );
+
+    let ref_ = node
+        .monitor(watcher, MonitorTarget::Pid(stale.clone()))
+        .expect("monitor returns a ref even for a stale-creation target");
+
+    match watcher_mb.try_recv().expect("try_recv") {
+        Some(MailboxEvent::MonitorDown {
+            ref_: got,
+            target,
+            reason,
+        }) => {
+            assert_eq!(got, ref_, "the DOWN carries the returned monitor ref");
+            assert_eq!(
+                target,
+                erly_node_substrate::MonitorDownTarget::Pid(stale),
+                "a pid-target monitor reports the bare pid as the DOWN object"
+            );
+            assert_eq!(reason, Term::Atom(Atom::known("noproc")));
+        }
+        other => panic!("expected an immediate noproc MonitorDown, got {other:?}"),
+    }
+
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        0,
+        "a noproc monitor records nothing; the registry must not grow"
+    );
+
     node.shutdown().unwrap();
 }
 

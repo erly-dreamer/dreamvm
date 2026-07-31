@@ -162,6 +162,20 @@ loop.
   the `NodeCore` mutex for its whole body, so no exit, peer event, or
   teardown can interleave.
 
+  A pid carrying this node's name with a *different* creation -- one
+  issued by a previous incarnation of this node -- takes the same
+  immediate-`noproc` path. `is_local_pid` compares node atom AND
+  creation, so such a pid is not local; without the special case it
+  would fall to the remote branch, where our own name is never a
+  connected peer, `send_to_peer_if_connected` is a silent `Ok`, and the
+  recorded row could never fire. OTP reaches the same end state through
+  a separate branch (`bif.c:802-816`: an external pid whose dist entry
+  is `erts_this_dist_entry` gets
+  `erts_proc_sig_send_monitor_down(..., am_noproc)` with no wire
+  traffic). Note `is_process_alive` does *not* follow suit: it keeps the
+  remote convention and reports such a pid alive, because liveness of a
+  non-local pid is the owning node's business.
+
   Caller-visible consequence: a bare `Node::local_pid()` identity is not a
   process. Minting one and monitoring it without `spawn_local`-ing or
   linking it now yields `noproc` rather than a silent unfireable monitor. A

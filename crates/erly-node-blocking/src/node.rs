@@ -1229,6 +1229,12 @@ impl NodeCore {
     /// returning `undefined`, which is not an internal pid. OTP's own
     /// origin-side entry is torn down when the caller processes the DOWN, so
     /// "record nothing" is the same observable end state.
+    ///
+    /// A pid carrying this node's name with a *different* creation -- one
+    /// issued by a previous incarnation of this node -- takes the same
+    /// immediate-`noproc` path. OTP reaches it through a separate branch
+    /// (`bif.c:802-816`: an external pid whose dist entry is
+    /// `erts_this_dist_entry`), and the observable result is identical.
     pub(crate) fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
         match target {
@@ -1254,6 +1260,22 @@ impl NodeCore {
                         return Ok(ref_);
                     }
                     // Live local pid: record only, no dist message needed.
+                } else if to_pid.node() == &self.name_atom {
+                    // This node's name, a different creation: a pid from a
+                    // previous incarnation of this node. OTP sees an external
+                    // pid whose dist entry is `erts_this_dist_entry` and fires
+                    // `noproc` on the spot without any wire traffic
+                    // (`bif.c:802-816`). Erly must special-case it too: the
+                    // remote branch below would find nothing (our own name is
+                    // never in `peer_registry`), send no MONITOR_P, and still
+                    // record a row that nothing can ever fire.
+                    self.fire_local_monitor_down(
+                        &from,
+                        ref_.clone(),
+                        MonitorTarget::Pid(to_pid),
+                        Term::Atom(Atom::known("noproc")),
+                    );
+                    return Ok(ref_);
                 } else if let Some(entry) = self.peer_registry.get_mut_by_atom(to_pid.node()) {
                     let msg = DistMessage::MonitorP {
                         from: from.clone(),
