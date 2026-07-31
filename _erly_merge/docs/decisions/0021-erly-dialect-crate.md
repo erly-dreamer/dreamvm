@@ -106,7 +106,8 @@ Storing the local node on `Dialect` would require a struct with a
 format identifiers from multiple nodes in the same output. A tool
 that always passes the same node can trivially wrap the call site.
 
-**Term depth cap is 10.**
+**Term depth cap is 10.** *(Reversed 2026-07-31 -- see the amendment
+at the end of this ADR. `MAX_TERM_DEPTH` no longer exists.)*
 
 `erly-etf::Term` is a recursive enum. A `dialect.term(&term)` call
 recurses into `List`, `Tuple`, and `Map` children. An adversarially
@@ -234,3 +235,47 @@ prefix) is borrowed from `erly-crashdump-engine`'s
 `ElixirDialect::format_module`. The bare-`Elixir` module atom (no
 dot suffix) displays as `Elixir` in the Elixir dialect, consistent
 with how Elixir source spells the module.
+
+## Amended 2026-07-31: the term depth cap is removed
+
+The **Term depth cap is 10** decision above is reversed.
+`MAX_TERM_DEPTH` and the depth argument threaded through `fmt_term`
+are gone; `Dialect::term` renders to unbounded depth, and a new
+`Dialect::term_limited(term, max_depth)` carries the bounded case for
+callers that want it.
+
+Two things were wrong with the original reasoning.
+
+**The cap diverged from OTP.** `Dialect::term`'s counterpart is
+`io_lib:format`'s `~p`, which has no depth limit. `~P` and `~W` take a
+depth *from the caller* and truncate to `...`; they do not hardcode
+one. So a fixed cap of 10 rendered `...` where OTP would have printed
+the term, which is silent data loss in a `Display` impl rather than a
+safety property. `term_limited` is the `~P` shape, and it is the
+right home for a bound.
+
+**A cap was the wrong instrument for the hazard it named.** The
+concern -- unbounded stack growth on a deep term -- is real, but the
+fix is to not put the input's nesting on the call stack at all.
+`fmt_term` is now driven by an explicit frame stack, so unbounded
+depth is safe and the cap has nothing left to protect. This matches
+what `erly-etf` already did in both directions (`decode.rs` decodes
+without recursing into compound children; `Term`'s `Drop` drains
+through frames), and it is now the workspace rule --
+`docs/stewardship/resilience.md`, "Input depth uses heap worklists too
+-- never a depth cap".
+
+The conversion is not free: measured on the `erly-erl-term` sibling
+conversion, realistic input is indistinguishable from the recursive
+form and structure-dense input costs ~5%. That number is recorded in
+`resilience.md` rather than repeated here.
+
+**A note on the precedent this ADR cited.** The value 10 was
+justified as "matching the established value in
+`erly-crashdump-engine::display::MAX_TERM_DEPTH`". That crate lives in
+the companion operator-toolkit repo, as the Context section above says
+-- it is not in this workspace, so a reader here cannot check the
+claim, and this amendment does not either. That is not a defect in the
+original ADR; it is a note that the number's only stated grounding was
+unverifiable from this repo, which is worth knowing when a
+cross-repo value is cited as a reason.

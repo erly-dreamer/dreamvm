@@ -104,7 +104,9 @@ one that links the old.
   at layer 3 consolidates language-dialect rendering (Erlang,
   Elixir, Gleam). `Dialect` is a `Copy` enum; formatter methods
   live on the enum and return `impl Display + '_` wrappers; per-call
-  `local_node` for Pid / Port / Ref; term depth cap 10; foundation
+  `local_node` for Pid / Port / Ref; term depth cap 10 (**reversed
+  2026-07-31** -- unbounded via heap frames, `term_limited` for the
+  `~P` case); foundation
   types unchanged.
 - [0022](0022-client-crate-identity-fabricated-vs-node-bound.md) --
   Client-style crates that synthesise caller identity expose two
