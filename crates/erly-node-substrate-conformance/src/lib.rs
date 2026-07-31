@@ -1,5 +1,5 @@
 //! Conformance battery and reference test double for the
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) trait.
+//! [`NodeSubstrate`] trait.
 //!
 //! Consumable by any `NodeSubstrate` implementor to prove its
 //! implementation conforms to the OTP-faithful process semantics the
@@ -39,7 +39,7 @@
 //!
 //! ## Background
 //!
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) lifts OTP
+//! [`NodeSubstrate`] lifts OTP
 //! process operations (spawn, send, monitor, link, register, reply)
 //! into a single trait so host logic can be generic over the runtime.
 //! The blocking and tokio node crates each implement it with their

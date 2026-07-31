@@ -62,7 +62,7 @@ impl LocalCaller {
 /// pub use erly_rpc::{Rpc, ZeroCreation};
 /// ```
 ///
-/// [`Rpc`] rides along because the wrappers' `with_adapter` constructor
+/// [`Rpc`](crate::Rpc) rides along because the wrappers' `with_adapter` constructor
 /// takes it. Without the re-exports a consumer who matches the variant
 /// has to take `erly-rpc` as a direct dependency purely to spell a type
 /// the wrapper handed them, which `cargo xtask check-reexports` fails
