@@ -20,8 +20,8 @@ dependency on a system OTP install for a drop-in BEAM
 replacement.
 
 **Dependencies:** `erly-epmd-host-core` (the sans-io daemon), `tokio`
-(net / io-util / rt / sync / macros), `thiserror` (the bind/accept error
-derive).
+(net / io-util / rt / sync / macros / time -- `time` for the per-read idle
+deadline), `thiserror` (the bind/accept error derive).
 
 ## Scope
 
@@ -36,6 +36,11 @@ A single entry type plus its accept loop.
     port is echoed in `NAMES_RESP`.
   - `EpmdHost::local_addr() -> Result<SocketAddr, EpmdHostError>` -- the
     bound address (resolves the ephemeral port when binding port 0).
+  - `EpmdHost::with_packet_timeout(self, Duration) -> EpmdHost` -- override
+    how long a connection the daemon has not asked to keep may sit idle
+    before it is dropped. Defaults to `erly-epmd-host-core`'s
+    `PACKET_TIMEOUT`; the equivalent of OTP's `epmd -packet_timeout
+    Seconds`.
   - `EpmdHost::serve(self) -> Result<(), EpmdHostError>` -- run the accept
     loop until an honoured `KILL_REQ` stops the server (or the future is
     dropped). Each connection is handled on its own task.
@@ -53,13 +58,21 @@ The daemon state is shared across connection tasks behind a
    declared length against its fixed input buffer and closes the connection
    before reading a body it will not hold (`epmd_srv.c:673-682`); doing the
    same here keeps a 16-bit prefix from turning into a 64 KiB allocation per
-   frame.
+   frame. Every read carries an idle deadline of `PACKET_TIMEOUT` until the
+   daemon asks for the connection to be kept, so a peer that declares a body
+   and then goes silent cannot hold its task and its buffer indefinitely.
+   The deadline restarts on each byte received, mirroring the
+   `s->mod_time = current_time(g)` OTP performs on every pass through
+   `do_read`: it bounds silence, not slowness.
 2. `decode_request` the body. A malformed frame drops the connection
    without replying, mirroring OTP's `do_request` (`epmd_srv.c` `return`s
    on every malformed input).
 3. `EpmdDaemon::handle` produces a `RequestOutcome`; write the reply and
    honour the `ConnDirective`:
-   - `Keep` -- hold the connection open; loop to detect its close.
+   - `Keep` -- hold the connection open; loop to detect its close. This is
+     OTP's `s->keep = EPMD_TRUE` (`epmd_srv.c:841`): from here on the
+     connection is exempt from the idle deadline, since staying silent is
+     what the registration means.
    - `Close` -- close after replying (one-shot transactions, refused
      registration).
    - `CloseAlso(conn)` -- close the stopped node's connection too (a
@@ -93,6 +106,14 @@ duplicate-name refusal surfaces as the client's `RegistrationRejected`. A
 third drives a raw socket that declares an over-long frame and confirms the
 daemon closes that connection without reading a body, while continuing to
 serve other clients.
+
+Three more pin the idle deadline, each with the packet timeout shortened so
+the test does not wait out OTP's 60 seconds: a client that declares a body
+and then goes silent is still connected well inside the timeout and swept
+once it elapses; a client that dribbles one frame across gaps shorter than
+the timeout (total elapsed longer than it) is served, proving the deadline
+bounds silence rather than slowness; and a registered node's connection
+survives several timeouts of silence, proving `Keep` exempts it.
 
 Per ADR 0036, the `-host-{core,tokio}` pair is a thin bridge over the
 already-oracle-pinned `erly-epmd` codec and does not need its own

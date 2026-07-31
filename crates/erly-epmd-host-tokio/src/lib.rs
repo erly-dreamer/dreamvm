@@ -59,7 +59,8 @@
 //! - [`EpmdHost`] - a bound, ready-to-serve EPMD host. Construct with
 //!   [`EpmdHost::bind`], resolve the bound address with
 //!   [`EpmdHost::local_addr`], then run the accept loop with
-//!   [`EpmdHost::serve`].
+//!   [`EpmdHost::serve`]. [`EpmdHost::with_packet_timeout`] adjusts how
+//!   long an unregistered connection may sit idle before it is dropped.
 //! - [`WallClock`] - the wall-clock seed for a new node's creation
 //!   counter, matching OTP's use of the current time.
 //! - [`EpmdHostError`] - typed errors for bind and accept failures.
@@ -79,6 +80,13 @@
 //! Dropping the [`EpmdHost::serve`] future stops accepting and leaves the
 //! daemon state consistent.
 //!
+//! A connection the daemon has not asked to keep is dropped once it goes
+//! `PACKET_TIMEOUT` (60 seconds, OTP's `CLOSE_TIMEOUT`) without sending a
+//! byte, so a peer that opens a socket and stalls -- before or midway
+//! through a frame -- cannot hold a task and its read buffer
+//! indefinitely. A registered node's connection is exempt, since staying
+//! idle is exactly what its registration means.
+//!
 //! This crate is purely the I/O driver: it adds no protocol of its own.
 //! It inherits `erly-epmd-host-core`'s out-of-scope set, so it does not
 //! serve `DUMP_REQ`, does not support TLS, and does not implement OTP's
@@ -93,15 +101,15 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use erly_epmd_host_core::{
-    ConnDirective, ConnId, CreationClock, EPMD_PORT, EpmdDaemon, MAX_REQUEST_BODY, Request,
-    decode_request,
+    ConnDirective, ConnId, CreationClock, EPMD_PORT, EpmdDaemon, MAX_REQUEST_BODY, PACKET_TIMEOUT,
+    Request, decode_request,
 };
 
 pub use error::EpmdHostError;
@@ -141,6 +149,7 @@ pub struct EpmdHost {
     listener: TcpListener,
     shared: Arc<Shared>,
     next_conn: u64,
+    packet_timeout: Duration,
 }
 
 impl EpmdHost {
@@ -162,7 +171,24 @@ impl EpmdHost {
             listener,
             shared,
             next_conn: 1,
+            packet_timeout: PACKET_TIMEOUT,
         })
+    }
+
+    /// Override how long a connection the daemon has not asked to keep may
+    /// sit idle before it is closed. Defaults to
+    /// [`erly_epmd_host_core::PACKET_TIMEOUT`], OTP's 60-second
+    /// `CLOSE_TIMEOUT`; this is the equivalent of OTP's
+    /// `epmd -packet_timeout Seconds`.
+    ///
+    /// The clock restarts on every byte received, so the timeout bounds
+    /// *silence*, not the time a slow peer is allowed to spend delivering a
+    /// frame. A registered node's connection is exempt: staying idle is what
+    /// its registration means.
+    #[must_use]
+    pub fn with_packet_timeout(mut self, timeout: Duration) -> Self {
+        self.packet_timeout = timeout;
+        self
     }
 
     /// The address the host is actually bound to (useful when binding port
@@ -189,7 +215,13 @@ impl EpmdHost {
                     self.next_conn += 1;
                     let shared = Arc::clone(&self.shared);
                     let local_peer = peer.ip().is_loopback();
-                    tokio::spawn(handle_connection(stream, conn, local_peer, shared));
+                    tokio::spawn(handle_connection(
+                        stream,
+                        conn,
+                        local_peer,
+                        shared,
+                        self.packet_timeout,
+                    ));
                 }
             }
         }
@@ -203,16 +235,22 @@ async fn handle_connection(
     conn: ConnId,
     local_peer: bool,
     shared: Arc<Shared>,
+    packet_timeout: Duration,
 ) {
     // Register a close channel so a STOP_REQ from elsewhere can evict us.
     let (close_tx, mut close_rx) = mpsc::channel::<()>(1);
     shared.closers.lock().await.insert(conn, close_tx);
 
+    // OTP's `s->keep`: false until the daemon asks us to hold the connection
+    // open. While it is false the idle timeout applies, because a connection
+    // that has not registered anything has no reason to be silent.
+    let mut keep = false;
+
     loop {
         tokio::select! {
             // A STOP_REQ targeting our node closes this connection.
             _ = close_rx.recv() => break,
-            frame = read_frame(&mut stream) => {
+            frame = read_frame(&mut stream, (!keep).then_some(packet_timeout)) => {
                 let body = match frame {
                     Ok(Some(body)) => body,
                     Ok(None) => break, // Clean EOF: connection closed.
@@ -259,6 +297,9 @@ async fn handle_connection(
                 match outcome.directive {
                     ConnDirective::Keep => {
                         // Hold the connection open; loop to detect its close.
+                        // OTP's `s->keep = EPMD_TRUE` after a successful
+                        // ALIVE2 reply -- the idle sweep skips it from here on.
+                        keep = true;
                     }
                     ConnDirective::Close => break,
                     ConnDirective::CloseAlso(other) => {
@@ -286,17 +327,29 @@ async fn handle_connection(
 /// Read one length-prefixed EPMD request frame: a 2-byte big-endian
 /// length, then that many body bytes (tag + payload).
 ///
-/// Returns `Ok(None)` on clean EOF before a full frame is available, and
-/// also when the declared length is one OTP would refuse: its epmd gates
-/// the length against its fixed input buffer before reading the body and
-/// closes the connection on a bad size (`epmd_srv.c:673-682`; see
-/// [`MAX_REQUEST_BODY`]). Both outcomes close the connection, which is what
-/// OTP's `epmd_conn_close` does. Gating here rather than after the read is
-/// what keeps a 16-bit length prefix from turning into a 64 KiB allocation
-/// per frame for any client that can complete a TCP handshake.
-async fn read_frame(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+/// `idle_timeout` bounds how long the peer may go silent mid-frame;
+/// `None` waits indefinitely, which is what a kept (registered)
+/// connection wants.
+///
+/// Returns `Ok(None)` in the three cases that all mean "close this
+/// connection", which is what OTP's `epmd_conn_close` does:
+///
+/// - clean EOF before a full frame is available;
+/// - a declared length OTP would refuse -- its epmd gates the length
+///   against its fixed input buffer before reading the body and closes the
+///   connection on a bad size (`epmd_srv.c:673-682`; see
+///   [`MAX_REQUEST_BODY`]). Gating here rather than after the read is what
+///   keeps a 16-bit length prefix from turning into a 64 KiB allocation
+///   per frame for any client that can complete a TCP handshake;
+/// - the peer falling silent past `idle_timeout`, so a client that sends a
+///   length prefix and then nothing cannot hold this task and its buffer
+///   forever.
+async fn read_frame(
+    stream: &mut TcpStream,
+    idle_timeout: Option<Duration>,
+) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
-    if !read_exact_or_eof(stream, &mut len_buf).await? {
+    if !read_exact_or_close(stream, &mut len_buf, idle_timeout).await? {
         return Ok(None);
     }
     let len = u16::from_be_bytes(len_buf) as usize;
@@ -304,17 +357,36 @@ async fn read_frame(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let mut body = vec![0u8; len];
-    if !read_exact_or_eof(stream, &mut body).await? {
+    if !read_exact_or_close(stream, &mut body, idle_timeout).await? {
         return Ok(None);
     }
     Ok(Some(body))
 }
 
-/// Fill `buf` exactly, returning `Ok(false)` on EOF before it is full.
-async fn read_exact_or_eof(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<bool> {
+/// Fill `buf` exactly. Returns `Ok(false)` when the peer closes, or goes
+/// `idle_timeout` without sending anything, before the buffer is full --
+/// both leave the caller with no frame to serve.
+///
+/// The deadline is per read, not per frame: every byte received restarts
+/// it, mirroring the `s->mod_time = current_time(g); /* Note activity */`
+/// that OTP's `do_read` performs on each pass. A slow peer that keeps
+/// sending is therefore never dropped; only a silent one is.
+async fn read_exact_or_close(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    idle_timeout: Option<Duration>,
+) -> io::Result<bool> {
     let mut filled = 0;
     while filled < buf.len() {
-        match stream.read(&mut buf[filled..]).await {
+        let read = match idle_timeout {
+            Some(limit) => match tokio::time::timeout(limit, stream.read(&mut buf[filled..])).await
+            {
+                Ok(read) => read,
+                Err(_elapsed) => return Ok(false),
+            },
+            None => stream.read(&mut buf[filled..]).await,
+        };
+        match read {
             Ok(0) => return Ok(false),
             Ok(n) => filled += n,
             Err(source) => return Err(source),

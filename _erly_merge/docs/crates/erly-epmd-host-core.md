@@ -100,6 +100,14 @@ plus a connection directive.
   same point, so the 16-bit prefix cannot make the daemon allocate 64 KiB
   for a frame the decoder would reject.
 - `EPMD_PORT` -- 4369 (`epmd.h:ERLANG_EPMD_PORT`).
+- `PACKET_TIMEOUT` -- 60 seconds, how long a connection the daemon has not
+  asked to keep may sit idle before a driver closes it. OTP sweeps every
+  connection whose `keep` flag is false once its last activity is older
+  than `g->packet_timeout` (`epmd_srv.c::main_loop`), which defaults to
+  `CLOSE_TIMEOUT` (`epmd_int.h`) and is overridable with
+  `epmd -packet_timeout Seconds`. The daemon owns no timers; this is the
+  value drivers honour, and `ConnDirective::Keep` is the `keep` flag that
+  exempts a registration connection from it.
 
 ### The connection-liveness model
 

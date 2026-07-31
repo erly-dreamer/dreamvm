@@ -103,7 +103,7 @@ mod registry;
 mod request;
 mod response;
 
-pub use daemon::{ConnDirective, EPMD_PORT, EpmdDaemon, RequestOutcome};
+pub use daemon::{ConnDirective, EPMD_PORT, EpmdDaemon, PACKET_TIMEOUT, RequestOutcome};
 pub use error::RequestError;
 pub use registry::{ConnId, CreationClock, NodeRecord, RegisterOutcome, Registry};
 pub use request::{Alive2Req, MAX_REQUEST_BODY, Request, decode_request};

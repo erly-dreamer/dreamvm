@@ -19,9 +19,19 @@ use erly_epmd_tokio::{EpmdClient, EpmdTokioError};
 
 /// Bind the host on an ephemeral loopback port and spawn its accept loop.
 async fn spawn_host() -> SocketAddr {
+    spawn_host_with_packet_timeout(None).await
+}
+
+/// As [`spawn_host`], optionally shortening the idle timeout so a test does
+/// not have to wait out OTP's 60-second default.
+async fn spawn_host_with_packet_timeout(packet_timeout: Option<Duration>) -> SocketAddr {
     let host = EpmdHost::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
         .expect("bind ephemeral EPMD host");
+    let host = match packet_timeout {
+        Some(timeout) => host.with_packet_timeout(timeout),
+        None => host,
+    };
     let addr = host.local_addr().expect("host local addr");
     tokio::spawn(async move {
         let _ = host.serve().await;
@@ -143,4 +153,106 @@ async fn oversized_frame_length_closes_the_connection_without_reading_a_body() {
         .register(&RegisterRequest::new("survivor".to_owned(), 4712))
         .await
         .expect("daemon still accepts registrations");
+}
+
+/// A client that declares a body and then goes silent must not own its
+/// connection task forever. OTP closes any connection without `keep` whose
+/// last activity is older than `g->packet_timeout` (`epmd_srv.c::main_loop`
+/// connection sweep, default `CLOSE_TIMEOUT` = 60s in `epmd_int.h`).
+#[tokio::test]
+async fn a_silent_client_is_dropped_once_the_packet_timeout_elapses() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = spawn_host_with_packet_timeout(Some(Duration::from_millis(200))).await;
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to daemon");
+
+    // A length prefix the daemon will happily accept, then nothing at all.
+    stream
+        .write_all(&5u16.to_be_bytes())
+        .await
+        .expect("write length prefix");
+
+    let mut buf = [0u8; 1];
+
+    // Well inside the timeout the connection is still ours.
+    tokio::time::timeout(Duration::from_millis(50), stream.read(&mut buf))
+        .await
+        .expect_err("the daemon must not drop a connection before it falls idle");
+
+    // Past it, the daemon closes with no reply, as `epmd_conn_close` does.
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("the stalled connection must be swept, not held forever");
+    assert_eq!(
+        read.expect("read outcome"),
+        0,
+        "daemon closes the stalled connection with no reply"
+    );
+
+    // Only the offending connection went.
+    let client = EpmdClient::new(addr);
+    let _ok = client
+        .register(&RegisterRequest::new("survivor".to_owned(), 4713))
+        .await
+        .expect("daemon still accepts registrations");
+}
+
+/// The timeout bounds silence, not slowness: OTP notes activity on every
+/// pass through `do_read` (`s->mod_time = current_time(g)`), so a peer that
+/// keeps sending is never swept even when the whole frame takes longer than
+/// the timeout to arrive.
+#[tokio::test]
+async fn a_slow_but_talking_client_is_served() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = spawn_host_with_packet_timeout(Some(Duration::from_millis(300))).await;
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to daemon");
+
+    let frame = erly_epmd::encode_port_please("ghost").expect("encode PORT_PLEASE2");
+    let (prefix, body) = frame.split_at(2);
+    let (body_head, body_tail) = body.split_at(body.len() / 2);
+
+    // Three writes, each gap shorter than the timeout, together longer.
+    for chunk in [prefix, body_head, body_tail] {
+        stream.write_all(chunk).await.expect("write frame chunk");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let mut reply = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+        .await
+        .expect("the daemon must answer a slow client")
+        .expect("read PORT2_RESP");
+    match erly_epmd::decode_port_response(&reply).expect("decode PORT2_RESP") {
+        PortResponse::NotFound { .. } => {}
+        PortResponse::Found(reg) => panic!("no node was registered, got {reg:?}"),
+    }
+}
+
+/// A registered node's connection carries OTP's `keep` flag
+/// (`s->keep = EPMD_TRUE` after a successful `ALIVE2_RESP`) and is exempt
+/// from the sweep -- staying silent is exactly what the registration means.
+#[tokio::test]
+async fn a_registered_connection_is_exempt_from_the_packet_timeout() {
+    let addr = spawn_host_with_packet_timeout(Some(Duration::from_millis(100))).await;
+    let client = EpmdClient::new(addr);
+
+    let _registration = client
+        .register(&RegisterRequest::new("patient".to_owned(), 4714))
+        .await
+        .expect("daemon accepts the registration");
+
+    // Several timeouts' worth of silence on the registration connection.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    match client.port_please("patient").await.expect("port_please") {
+        PortResponse::Found(reg) => assert_eq!(reg.port, 4714),
+        PortResponse::NotFound { .. } => {
+            panic!("a kept connection must not be swept for being idle")
+        }
+    }
 }

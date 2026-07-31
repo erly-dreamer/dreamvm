@@ -12,7 +12,7 @@ description = "Tokio TCP listener driving the EPMD host daemon."
 
 [dependencies]
 erly-epmd-host-core = { path = "../erly-epmd-host-core", version = "0.1.0" }
-tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros", "time"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]

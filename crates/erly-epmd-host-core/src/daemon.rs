@@ -18,6 +18,8 @@
 //! - `STOP_REQ` -> reply, plus drop the named node and close its
 //!   connection (`:1060-1073`).
 
+use std::time::Duration;
+
 use crate::registry::{ConnId, CreationClock, RegisterOutcome, Registry};
 use crate::request::{Alive2Req, Request};
 use crate::response;
@@ -197,3 +199,19 @@ impl<C: CreationClock> EpmdDaemon<C> {
 /// The TCP port a stock EPMD daemon listens on (`epmd.h:ERLANG_EPMD_PORT`
 /// = 4369).
 pub const EPMD_PORT: u16 = 4369;
+
+/// How long a connection the daemon has *not* asked to keep may sit idle
+/// before the driver closes it.
+///
+/// OTP's epmd closes any connection whose `keep` flag is false once its
+/// last activity is older than `g->packet_timeout`
+/// (`epmd_srv.c::main_loop`, the `keep == EPMD_FALSE` arm of the
+/// connection sweep). `packet_timeout` defaults to `CLOSE_TIMEOUT`, 60
+/// seconds (`epmd_int.h`), and is overridable with
+/// `epmd -packet_timeout Seconds`. A registered node's connection carries
+/// `keep` and is never swept -- staying idle *is* the registration.
+///
+/// The sans-io daemon owns no timers; this is the value drivers honour.
+/// [`ConnDirective::Keep`] is the `keep` flag: a connection that has been
+/// kept is exempt.
+pub const PACKET_TIMEOUT: Duration = Duration::from_secs(60);
