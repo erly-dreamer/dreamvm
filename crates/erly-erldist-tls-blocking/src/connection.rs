@@ -383,8 +383,11 @@ impl TlsDistConnection {
     /// Attempts a best-effort flush immediately. Bytes that the OS / TLS
     /// record layer does not accept stay queued for the next `poll` call.
     ///
-    /// Returns `Err(WriteBufferFull)` if the total queued bytes would exceed
-    /// `TickConfig::max_pending_writes_bytes` after appending the encoded message.
+    /// Returns `Err(WriteBufferFull)` if bytes are already queued up to
+    /// `TickConfig::max_pending_writes_bytes`. The watermark is decided before
+    /// the message is encoded -- `Connection::send` advances the outbound atom
+    /// cache as it encodes, and that mutation has no rollback -- so the buffer
+    /// may overshoot the limit by at most one message, as OTP's does.
     pub fn send(&mut self, msg: DistMessage) -> Result<(), TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
         erly_erldist_blocking::driver::send(&mut self.state, stream, msg).map_err(Into::into)

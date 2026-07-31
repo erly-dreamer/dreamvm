@@ -78,9 +78,10 @@ pub enum DriverError {
         /// The underlying state-machine error.
         source: erly_erldist::DistError,
     },
-    /// The write buffer would exceed `TickConfig::max_pending_writes_bytes`.
+    /// Bytes were already queued up to `TickConfig::max_pending_writes_bytes`
+    /// when another message was offered.
     WriteBufferFull {
-        /// Bytes that would be pending after the rejected enqueue.
+        /// Bytes queued in the write buffer when the message was refused.
         pending_bytes: usize,
     },
     /// No inbound data within `net_ticktime`; peer is declared dead.
@@ -855,12 +856,38 @@ pub fn poll<T: BlockingTransport>(
     }
 }
 
+/// Decide whether the outbound watermark refuses another message.
+///
+/// The decision has to be taken BEFORE the message reaches the codec.
+/// `Connection::send` assigns atom-cache slots and rewrites atoms as
+/// `ATOM_CACHE_REF` while it encodes, mutating the outbound `AtomCache` in
+/// place with no rollback. Refusing after that point would leave our cache
+/// claiming the peer has been taught atoms whose frame we then dropped, and
+/// every later `ATOM_CACHE_REF` on the connection would resolve against a
+/// table the peer does not have. The peer cannot recover from that; the
+/// invariant is that the cache never advances for a frame we will not send.
+///
+/// Comparing the already-queued length against the limit (rather than the
+/// post-append length) also matches OTP. `erts_dsig_prepare`
+/// (`erts/emulator/beam/dist.c:3273-3284`) refuses a `nosuspend` send with
+/// `ERTS_DSIG_PREP_WOULD_SUSPEND` on the `ERTS_DE_QFLG_BUSY` flag before the
+/// term is encoded, and that flag is raised post-enqueue by
+/// `qsize >= erts_dist_buf_busy_limit` (`dist.c:3649-3652`, cleared again at
+/// `dist.c:4171`). So OTP's queue, like ours, may overshoot the limit by at
+/// most one message.
+fn watermark_refusal(state: &BlockingDistState) -> Option<DriverError> {
+    let pending_bytes = state.write_buf.len();
+    (pending_bytes >= state.tick.max_pending_writes_bytes)
+        .then_some(DriverError::WriteBufferFull { pending_bytes })
+}
+
 /// Encode `msg` and queue the resulting bytes for transmission.
 ///
 /// Attempts a best-effort non-blocking flush immediately. Bytes the OS does
 /// not accept stay queued for the next `poll` call. Returns
-/// `Err(WriteBufferFull)` if the total queued bytes would exceed
-/// `TickConfig::max_pending_writes_bytes` after appending the encoded message.
+/// `Err(WriteBufferFull)` if bytes are already queued up to
+/// `TickConfig::max_pending_writes_bytes`; the buffer may overshoot that
+/// limit by at most one message.
 ///
 /// Returns `Err(Closed)` if `state.closed_signaled` is set (defense-in-depth;
 /// `DistConnection::send` checks first, but callers that hold a raw
@@ -873,6 +900,11 @@ pub fn send<T: BlockingTransport>(
     if state.closed_signaled {
         return Err(DriverError::Closed);
     }
+
+    if let Some(err) = watermark_refusal(state) {
+        return Err(err);
+    }
+
     let conn = state.connection.as_mut().ok_or(DriverError::Closed)?;
 
     let bytes = conn
@@ -881,14 +913,6 @@ pub fn send<T: BlockingTransport>(
 
     maybe_hexdump_send(&bytes);
 
-    // Enforce the cap before extending so an overflow does not corrupt
-    // write_buf state for subsequent calls.
-    let projected = state.write_buf.len() + bytes.len();
-    if projected > state.tick.max_pending_writes_bytes {
-        return Err(DriverError::WriteBufferFull {
-            pending_bytes: projected,
-        });
-    }
     state.write_buf.extend_from_slice(&bytes);
     state.messages_sent += 1;
     state.bytes_sent += bytes.len() as u64;
@@ -931,6 +955,12 @@ pub fn send_blocking<T: BlockingTransport>(
     msg: DistMessage,
     deadline: Instant,
 ) -> Result<(), DriverError> {
+    // Decide the watermark before the codec is touched; see
+    // `watermark_refusal` for why the order matters.
+    if let Some(err) = watermark_refusal(state) {
+        return Err(err);
+    }
+
     // Encode once.
     let conn = state.connection.as_mut().ok_or(DriverError::Closed)?;
     let bytes = conn
@@ -939,13 +969,6 @@ pub fn send_blocking<T: BlockingTransport>(
 
     maybe_hexdump_send(&bytes);
 
-    // Check cap before queuing.
-    let projected = state.write_buf.len() + bytes.len();
-    if projected > state.tick.max_pending_writes_bytes {
-        return Err(DriverError::WriteBufferFull {
-            pending_bytes: projected,
-        });
-    }
     state.write_buf.extend_from_slice(&bytes);
     state.messages_sent += 1;
     state.bytes_sent += bytes.len() as u64;
@@ -1390,8 +1413,8 @@ pub fn close<T: BlockingTransport>(
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockingDistState, close, health_reply_term, poll, probe_identity, send_blocking,
-        try_flush_write_buf,
+        BlockingDistState, DriverError, close, health_reply_term, poll, probe_identity, send,
+        send_blocking, try_flush_write_buf,
     };
     use crate::clock::ClockSource;
     use crate::tick::TickConfig;
@@ -1567,6 +1590,15 @@ mod tests {
                 ..Self::idle()
             }
         }
+
+        /// Every write times out, so queued bytes never drain. Models a peer
+        /// that has stopped reading.
+        fn write_stalled() -> Self {
+            Self {
+                write_timeout_all: true,
+                ..Self::idle()
+            }
+        }
     }
 
     impl io::Read for ScriptedTransport {
@@ -1691,6 +1723,164 @@ mod tests {
         }
 
         assert_eq!(&*transport.written.borrow(), &payload);
+    }
+
+    // -----------------------------------------------------------------------
+    // Outbound watermark vs. the outbound atom cache
+    //
+    // Before the fix: both `send` and `send_blocking` called
+    // `Connection::send` first and compared the post-append length against
+    // `max_pending_writes_bytes` afterwards. `Connection::send` assigns atom-
+    // cache slots as it encodes and has no rollback, so a refusal advanced
+    // the outbound cache for a frame the peer never received -- every later
+    // `ATOM_CACHE_REF` on the connection then resolved against a table the
+    // peer does not have.
+    //
+    // After the fix: the watermark is decided before the codec is touched.
+    // -----------------------------------------------------------------------
+
+    /// A `RegSend` carrying `payload_len` filler bytes to `to_name`.
+    ///
+    /// `to_name` is the lever the atom-cache assertions pull: a name the
+    /// connection has not sent before is a cache *miss*, so encoding it
+    /// allocates a slot and bumps `outbound_entries` / `outbound_misses`.
+    fn watermark_reg_send(to_name: &str, payload_len: usize) -> DistMessage {
+        DistMessage::RegSend {
+            from: Pid::new(local(), 0, 0, 1),
+            to_name: to_name.parse::<Atom>().expect("atom"),
+            message: Term::Binary(vec![0u8; payload_len]),
+            trace_token: None,
+        }
+    }
+
+    fn outbound_cache_stats(state: &BlockingDistState) -> erly_erldist::AtomCacheStats {
+        state
+            .connection
+            .as_ref()
+            .expect("connection is live")
+            .atom_cache_stats()
+            .expect("DistHdrAtomCache negotiated, so the cache exists")
+    }
+
+    /// Offer `RegSend`s with distinct target atoms until one is refused.
+    ///
+    /// Returns the messages that were accepted, the message that was refused,
+    /// and the outbound cache stats as of the last acceptance -- i.e. the
+    /// state the refusal must leave untouched. Deliberately does not assume
+    /// *which* offer gets refused, so the assertions hold for a post-append
+    /// predicate as well as the pre-append one, and the test measures the
+    /// cache rather than the arithmetic.
+    fn fill_until_refused(
+        state: &mut BlockingDistState,
+        transport: &mut ScriptedTransport,
+    ) -> (Vec<DistMessage>, DistMessage, erly_erldist::AtomCacheStats) {
+        let mut accepted = Vec::new();
+        let mut before = outbound_cache_stats(state);
+        for n in 0..64 {
+            let msg = watermark_reg_send(&format!("target_{n}"), 200);
+            match send(state, transport, msg.clone()) {
+                Ok(()) => {
+                    accepted.push(msg);
+                    before = outbound_cache_stats(state);
+                }
+                Err(DriverError::WriteBufferFull { .. }) => return (accepted, msg, before),
+                Err(other) => panic!("expected WriteBufferFull, got: {other:?}"),
+            }
+        }
+        panic!("the write buffer never crossed its watermark");
+    }
+
+    /// A send refused at the write watermark does not advance the outbound
+    /// atom cache: the next frame encodes exactly as it would have if the
+    /// refused send had never been attempted.
+    ///
+    /// Fail-when-reverted: with the cap enforced after `Connection::send`,
+    /// the refused message still teaches its target atom to the cache, so
+    /// `outbound_entries` / `outbound_misses` move and the re-sent frame
+    /// carries an `ATOM_CACHE_REF` where the reference connection emits the
+    /// atom in full -- both asserts fail.
+    #[test]
+    fn a_refused_send_leaves_the_outbound_atom_cache_untouched() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        assert!(
+            flags.contains(DFlag::DistHdrAtomCache),
+            "the default flag set must negotiate the atom cache for this test to mean anything"
+        );
+        let mut state = make_state(flags, clock, t0);
+        state.tick.max_pending_writes_bytes = 512;
+        // Nothing the driver writes is ever accepted, so queued bytes stay
+        // queued and the buffer climbs to its watermark.
+        let mut transport = ScriptedTransport::write_stalled();
+
+        let (accepted, refused, before) = fill_until_refused(&mut state, &mut transport);
+
+        assert_eq!(
+            before,
+            outbound_cache_stats(&state),
+            "the refused frame must not have been encoded, so the cache cannot have moved"
+        );
+
+        // End-to-end: a reference connection fed only the accepted messages
+        // must encode the refused one byte-identically to ours.
+        let mut reference = Connection::establish(flags, 1, 7);
+        for msg in accepted {
+            reference
+                .send(msg)
+                .expect("reference encodes an accepted message");
+        }
+        let expected = reference
+            .send(refused.clone())
+            .expect("reference encodes the refused message");
+
+        state.write_buf.clear();
+        send(&mut state, &mut transport, refused).expect("send once the buffer has drained");
+        assert_eq!(
+            &state.write_buf[..],
+            &expected[..],
+            "our cache diverged from a connection that never saw the refused frame"
+        );
+    }
+
+    /// `send_blocking` refuses at the same watermark, and likewise without
+    /// letting the codec touch the outbound atom cache.
+    ///
+    /// Fail-when-reverted: encoding before the cap check bumps
+    /// `outbound_entries` / `outbound_misses` for the refused target atom, so
+    /// the stats comparison fails.
+    #[test]
+    fn a_refused_send_blocking_leaves_the_outbound_atom_cache_untouched() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        state.tick.max_pending_writes_bytes = 512;
+        let mut transport = ScriptedTransport::write_stalled();
+        let wakeup = test_wakeup_pipe();
+
+        let _ = fill_until_refused(&mut state, &mut transport);
+        let before = outbound_cache_stats(&state);
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let err = send_blocking(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            watermark_reg_send("blocking_target", 200),
+            deadline,
+        )
+        .expect_err("send_blocking is refused at the watermark");
+        assert!(
+            matches!(err, DriverError::WriteBufferFull { .. }),
+            "expected WriteBufferFull, got: {err:?}"
+        );
+
+        assert_eq!(
+            before,
+            outbound_cache_stats(&state),
+            "the refused frame must not have been encoded, so the cache cannot have moved"
+        );
     }
 
     // -----------------------------------------------------------------------

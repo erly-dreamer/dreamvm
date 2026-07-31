@@ -595,38 +595,15 @@ fn write_buffer_full() {
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    // Build a message large enough to overflow 512 bytes.
-    // A Tick is just 4 bytes; use a reg_send with a large binary payload.
     use erly_etf::Term;
     use erly_symbols::{Atom, Pid};
 
-    let from_pid = Pid::new(
-        "local@127.0.0.1".parse::<Atom>().expect("valid atom"),
-        0,
-        0,
-        1,
-    );
-    let to_name = "rex".parse::<Atom>().expect("atom");
-    let big_payload = Term::Binary(vec![0u8; 600]);
-    let msg = DistMessage::RegSend {
-        from: from_pid,
-        to_name,
-        message: big_payload,
-        trace_token: None,
-    };
-
-    let err = conn.send(msg).expect_err("should get WriteBufferFull");
-    assert!(
-        matches!(err, DistBlockingError::WriteBufferFull { .. }),
-        "expected WriteBufferFull, got: {err}"
-    );
-
-    // Buffer must NOT be corrupted by the rejection. A second send for a
-    // small message should still be able to succeed (or to fail with the
-    // same WriteBufferFull when the small message itself would push past
-    // the cap -- but never with a different error).
-    let small_payload = Term::Binary(vec![0u8; 4]);
-    let small_msg = DistMessage::RegSend {
+    // The watermark is decided against the bytes already queued, so a refusal
+    // needs the socket to stop accepting first: the peer never reads, its
+    // receive window closes, our send buffer fills, and `send`'s best-effort
+    // flush starts leaving bytes behind. Large messages get there in a few
+    // iterations.
+    let make_msg = || DistMessage::RegSend {
         from: Pid::new(
             "local@127.0.0.1".parse::<Atom>().expect("valid atom"),
             0,
@@ -634,11 +611,28 @@ fn write_buffer_full() {
             1,
         ),
         to_name: "rex".parse::<Atom>().expect("atom"),
-        message: small_payload,
+        message: Term::Binary(vec![0u8; 256 * 1024]),
         trace_token: None,
     };
-    match conn.send(small_msg) {
-        Ok(()) => { /* buffer was preserved and has room for the small msg */ }
+
+    let mut refusal = None;
+    for _ in 0..512 {
+        if let Err(e) = conn.send(make_msg()) {
+            refusal = Some(e);
+            break;
+        }
+    }
+    let err = refusal.expect("a peer that never reads must eventually fill the write buffer");
+    assert!(
+        matches!(err, DistBlockingError::WriteBufferFull { .. }),
+        "expected WriteBufferFull, got: {err}"
+    );
+
+    // The rejection must not corrupt the buffer: the connection stays usable
+    // and any further send either fails the same way or succeeds once the
+    // socket has drained -- never with a different error.
+    match conn.send(make_msg()) {
+        Ok(()) => { /* the socket drained and the buffer had room again */ }
         Err(DistBlockingError::WriteBufferFull { .. }) => { /* same error, ok */ }
         Err(other) => panic!("buffer state was corrupted; got unexpected error {other}"),
     }
@@ -989,18 +983,26 @@ fn send_blocking_timeout_when_peer_never_reads() {
 
     use erly_etf::Term;
     use erly_symbols::{Atom, Pid};
-    // First send fills the buffer (may or may not error depending on how much
-    // the OS has already flushed). Try a few sends until the buffer is full.
+    // Prime until the socket stops accepting and bytes start accumulating.
+    // `send` refuses once the queued bytes reach the cap, which is the signal
+    // that the buffer is genuinely full rather than merely large.
     let make_msg = || DistMessage::RegSend {
         from: Pid::new("local@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1),
         to_name: "rex".parse::<Atom>().expect("atom"),
-        message: Term::Binary(vec![0u8; 200]),
+        message: Term::Binary(vec![0u8; 256 * 1024]),
         trace_token: None,
     };
-    // Prime the buffer -- ignore errors until it's full.
-    for _ in 0..10 {
-        let _ = conn.send(make_msg());
+    let mut filled = false;
+    for _ in 0..512 {
+        if conn.send(make_msg()).is_err() {
+            filled = true;
+            break;
+        }
     }
+    assert!(
+        filled,
+        "a peer that never reads must eventually fill the write buffer"
+    );
 
     // Now send_blocking with a short deadline should time out.
     let short_deadline = std::time::Instant::now() + Duration::from_millis(100);

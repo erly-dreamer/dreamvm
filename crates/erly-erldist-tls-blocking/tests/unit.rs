@@ -1749,15 +1749,25 @@ fn send_blocking_timeout_when_peer_never_reads() {
     let make_msg = || DistMessage::RegSend {
         from: Pid::new("client@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1),
         to_name: "rex".parse::<Atom>().expect("atom"),
-        message: Term::Binary(vec![0u8; 200]),
+        message: Term::Binary(vec![0u8; 256 * 1024]),
         trace_token: None,
     };
 
-    // Prime the buffer past the 64-byte cap. Ignore individual errors --
-    // we are just filling the pipe.
-    for _ in 0..32 {
-        let _ = client_conn.send(make_msg());
+    // The watermark is decided against the bytes already queued, so priming
+    // has to make the socket stop accepting: the server never polls, so its
+    // receive window closes and our queue starts growing. `send` refusing is
+    // the signal that the queue has reached the cap.
+    let mut filled = false;
+    for _ in 0..512 {
+        if client_conn.send(make_msg()).is_err() {
+            filled = true;
+            break;
+        }
     }
+    assert!(
+        filled,
+        "a peer that never reads must eventually fill the write buffer"
+    );
 
     let short_deadline = std::time::Instant::now() + Duration::from_millis(100);
     match client_conn.send_blocking(make_msg(), short_deadline) {

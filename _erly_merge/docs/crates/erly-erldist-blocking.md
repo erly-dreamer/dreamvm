@@ -421,10 +421,27 @@ write (write timeout fires), the bytes stay queued and
 `poll` call.
 
 The internal write buffer is bounded by
-`options.tick.max_pending_writes_bytes` (default 16 MiB).
-Exceeding it returns
-`DistBlockingError::WriteBufferFull { pending_bytes }`. This
+`options.tick.max_pending_writes_bytes` (default 16 MiB). A
+message offered while that many bytes are already queued is
+refused with
+`DistBlockingError::WriteBufferFull { pending_bytes }`, which
 prevents an unconstrained queue when a peer slows down.
+
+The watermark is decided *before* the message reaches the
+codec, and compares the already-queued length against the
+limit rather than the post-append length. `Connection::send`
+assigns atom-cache slots as it encodes and that mutation has
+no rollback, so refusing afterwards would advance the outbound
+cache for a frame the peer never receives -- an unrecoverable
+divergence, since every later `ATOM_CACHE_REF` would resolve
+against a table the peer does not have. The consequence of the
+pre-append predicate is that the buffer may overshoot the limit
+by at most one message, which is also what OTP does:
+`erts_dsig_prepare` refuses a `nosuspend` send on the
+`ERTS_DE_QFLG_BUSY` flag before the term is encoded, and that
+flag is raised post-enqueue by
+`qsize >= erts_dist_buf_busy_limit`
+(`erts/emulator/beam/dist.c`).
 
 Proactive backpressure surfaces ride on the lifecycle event
 stream (see *Lifecycle event stream* below). When the pending-
@@ -447,9 +464,10 @@ its audience reaches for. They share encoding and framing; they
 differ only in how they treat a full outbound buffer.
 
 - **`send` (non-blocking).** Encodes, queues, and best-effort
-  flushes. When the internal write buffer would exceed
-  `max_pending_writes_bytes`, returns
-  `Err(WriteBufferFull { pending_bytes })`. Suitable for
+  flushes. When the internal write buffer has already reached
+  `max_pending_writes_bytes`, refuses the message with
+  `Err(WriteBufferFull { pending_bytes })` before encoding it.
+  Suitable for
   event-loop-style callers who want to observe backpressure
   as a typed error and decide their own policy (drop, retry,
   surface to caller). Pairs with the lifecycle stream's
@@ -1025,8 +1043,9 @@ deferred for concrete engineering reasons.
 - Write coalescing: bytes from `Connection::send` queue
   in an internal buffer; `poll` flushes opportunistically.
   The buffer is bounded by
-  `TickConfig::max_pending_writes_bytes`; overflow
-  surfaces as `WriteBufferFull`.
+  `TickConfig::max_pending_writes_bytes`; a message offered
+  once that many bytes are queued is refused, before it is
+  encoded, with `WriteBufferFull`.
 - `Drop` calls `close`; errors are swallowed.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`
   (depends on `erly-symbols`, `erly-erldist`,
@@ -1072,6 +1091,10 @@ deferred for concrete engineering reasons.
     `PeerNotResponding`.
   - `WriteBufferFull` when the harness pauses reads
     and the caller keeps queueing.
+  - A refused `send` / `send_blocking` leaves the outbound
+    atom cache untouched: the cache stats do not move, and the
+    refused message re-encodes byte-identically to what a
+    connection that never saw the refusal would emit.
   - `send_blocking` succeeds within a short deadline
     when the buffer is empty (harness drains promptly;
     the call returns `Ok(())` well before the deadline).

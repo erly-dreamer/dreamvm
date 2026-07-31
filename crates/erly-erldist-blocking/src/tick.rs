@@ -27,10 +27,13 @@ pub struct TickConfig {
     ///
     /// Default: 1 s. Caps how long one `poll` iteration waits for bytes.
     pub poll_interval: Duration,
-    /// Maximum bytes allowed to accumulate in the write buffer.
+    /// Watermark, in bytes, above which the write buffer refuses more
+    /// messages.
     ///
-    /// Default: 16 MiB. Exceeding this causes
-    /// [`crate::DistBlockingError::WriteBufferFull`].
+    /// Default: 16 MiB. A message offered while this many bytes are already
+    /// queued is refused with
+    /// [`crate::DistBlockingError::WriteBufferFull`], so the buffer may hold
+    /// up to this many bytes plus one message.
     pub max_pending_writes_bytes: usize,
     /// Backpressure warning threshold as a percentage of `max_pending_writes_bytes`.
     ///

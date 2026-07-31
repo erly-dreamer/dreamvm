@@ -330,9 +330,10 @@ pub enum TlsDistBlockingError {
         /// Underlying state-machine error.
         source: DistError,
     },
-    /// The internal write buffer exceeded `TickConfig::max_pending_writes_bytes`.
+    /// The internal write buffer had already reached
+    /// `TickConfig::max_pending_writes_bytes` when another message was offered.
     WriteBufferFull {
-        /// Current number of bytes queued.
+        /// Bytes queued in the write buffer when the message was refused.
         pending_bytes: usize,
     },
     /// No inbound data was received within `TickConfig::net_ticktime`.

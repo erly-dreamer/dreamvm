@@ -881,8 +881,11 @@ deferred for concrete engineering reasons.
   `Insecure`) exercised by unit tests against in-process
   test certs.
 - Tick keepalive and `WriteBufferFull` behaviour identical
-  to the plaintext sibling, exercised by unit tests against
-  the in-process TLS harness.
+  to the plaintext sibling -- `send` / `send_blocking` route
+  through the shared `erly_erldist_blocking::driver`, so the
+  watermark is likewise decided before the codec is touched and
+  the buffer may overshoot by at most one message. Exercised by
+  unit tests against the in-process TLS harness.
 - Same `Adapter` trait impl as the plaintext sibling --
   callers using the trait abstract over both.
 - `Drop` calls `close`; errors swallowed.

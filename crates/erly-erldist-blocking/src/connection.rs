@@ -134,8 +134,11 @@ impl DistConnection {
     /// accept (write would block) stay queued for the next [`DistConnection::poll`]
     /// call.
     ///
-    /// Returns `Err(WriteBufferFull)` if the total queued bytes would exceed
-    /// `TickConfig::max_pending_writes_bytes` after appending the encoded message.
+    /// Returns `Err(WriteBufferFull)` if bytes are already queued up to
+    /// `TickConfig::max_pending_writes_bytes`. The watermark is decided before
+    /// the message is encoded -- `Connection::send` advances the outbound atom
+    /// cache as it encodes, and that mutation has no rollback -- so the buffer
+    /// may overshoot the limit by at most one message, as OTP's does.
     ///
     /// Returns `Err(Closed)` immediately if the connection has already emitted
     /// a `DistEvent::Closed` (i.e. the peer sent a TCP FIN or the dead-peer
