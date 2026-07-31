@@ -228,16 +228,6 @@ erly-genserver-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
 erly-genserver-tokio	erly_node_tokio::NodeEvent	todo:pre-dates-the-gate
 erly-genserver-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-genserver-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-global	erly_etf::Term	todo:pre-dates-the-gate
-erly-global	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-global	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-global-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-global-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-global-blocking	erly_etf::Term	todo:pre-dates-the-gate
-erly-global-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-global-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-global-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-global-blocking	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-global-host-blocking	erly_global_host_core::GlobalHost	nameable at the root already: the crate's `pub type GlobalHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-global-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
 erly-global-host-core	erly_etf::Term	todo:pre-dates-the-gate
@@ -247,13 +237,6 @@ erly-global-host-tokio	erly_etf::Term	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_node_tokio::NodeError	todo:pre-dates-the-gate
 erly-global-host-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-global-tokio	erly_erldist::AsyncAdapter	todo:pre-dates-the-gate
-erly-global-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-global-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-global-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-global-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-global-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-global-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-inet-opts	erly_etf::Term	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate

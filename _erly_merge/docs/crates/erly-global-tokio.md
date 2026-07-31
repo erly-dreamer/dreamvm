@@ -153,6 +153,28 @@ Ten variants:
 implemented; `BadRpc`, `SyncFailed`, and `UnexpectedReply` are lifted top-level by
 the `From<GlobalError>` impl.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `AsyncAdapter`, `DFlags`, `HandshakeIdentity`, `HandshakeRole`,
+  `PeerInfo` (from `erly-erldist`) -- `AsyncAdapter` is the bound on the
+  client's own generic parameter, so a caller who cannot spell it cannot
+  write the client type down at all; the rest is the handshake vocabulary
+  `connect` takes.
+- `ConnectOptions`, `DistTokioError` (from `erly-erldist-tokio`) --
+  `DistTokioError` is the `Connect` error payload; `ConnectOptions` is a
+  `connect` argument.
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
+  argument; `ZeroCreation` is an error-variant payload.
+- `NodeName`, `Pid` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+
 ## Out of scope
 
 See `docs/crates/erly-global.md` *Out of scope*; the codec's

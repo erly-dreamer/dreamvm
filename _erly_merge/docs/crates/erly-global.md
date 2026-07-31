@@ -281,6 +281,18 @@ deletes. Dropped before ship.
    the full `u64` range and encode as ETF bignums above `i32::MAX`.
    The decoder honours both `true` and `false`.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `NodeName`, `Pid` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain

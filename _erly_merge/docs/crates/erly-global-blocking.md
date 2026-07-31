@@ -131,6 +131,24 @@ and can hit `set_rpc_timeout`. `set_lock_retries` accepts
 `LockRetries::Finite(0)` for one immediate attempt, a positive
 finite retry bound, or `LockRetries::Infinity`.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `ConnectOptions`, `DistBlockingError`, `DistConnection` (from
+  `erly-erldist-blocking`) -- `DistBlockingError` is the `Connect` error
+  payload; `DistConnection` is what the client's own generic parameter
+  defaults to; the rest is the connection vocabulary `connect` takes.
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
+  argument; `ZeroCreation` is an error-variant payload.
+- `NodeName`, `Pid` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain
