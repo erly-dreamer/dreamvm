@@ -60,6 +60,27 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 - `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling's
   `reply_unwrapping.rs` test file.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `ConnectOptions`, `DistTokioError` (from `erly-erldist-tokio`) --
+  `DistTokioError` is the `Connect` error payload; `ConnectOptions` is a
+  `connect` argument.
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
+  argument; `ZeroCreation` is an error-variant payload.
+- `Atom`, `NodeName` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+- The codec's `NodeName` (the `net_kernel:nodename/0` reply enum) is
+  re-exported as `NetKernelNodeName`, matching the alias `client.rs` already
+  uses internally, so the root's plain `NodeName` is the dist identity type
+  every sibling client crate means by it.
+
 ## Out of scope
 
 ### Out of domain

@@ -65,7 +65,9 @@
 //! - `close` - async shutdown.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
-//! The codec types ([`NodeName`], [`DistState`], [`AllowedNodes`],
+//! The codec types ([`NetKernelNodeName`] -- the `nodename/0` reply enum,
+//! aliased so the root's plain `NodeName` stays the dist identity type --
+//! [`DistState`], [`AllowedNodes`],
 //! [`NetTicktime`], [`NetTicktimeChange`], [`AllowOutcome`],
 //! [`SetoptsOutcome`], the [`InetOpt`] argument model, etc.) are
 //! re-exported so you do not need a separate `erly-net-kernel` dependency
@@ -98,18 +100,25 @@ pub use error::NetKernelClientError;
 // API-stability commitment.
 pub use erly_net_kernel::{
     Active, AllowOutcome, AllowedNodes, Deliver, DistState, InetOpt, Linger, Mode, NameDomain,
-    NameType, NetKernelError, NetTicktime, NetTicktimeChange, NodeName, Packet, Pid, RpcEnvelope,
-    SendTimeout, SetoptsOutcome, StartedKind, TermDescription, encode_allow_call,
-    encode_allowed_call, encode_dflag_unicode_io_call, encode_get_net_ticktime_call,
-    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call, encode_setopts_call,
-    parse_allow_reply, parse_allowed_reply, parse_dflag_unicode_io_reply,
-    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
-    parse_set_net_ticktime_reply, parse_setopts_reply,
+    NameType, NetKernelError, NetTicktime, NetTicktimeChange, NodeName as NetKernelNodeName,
+    Packet, Pid, RpcEnvelope, SendTimeout, SetoptsOutcome, StartedKind, TermDescription,
+    encode_allow_call, encode_allowed_call, encode_dflag_unicode_io_call,
+    encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
+    encode_set_net_ticktime_call, encode_setopts_call, parse_allow_reply, parse_allowed_reply,
+    parse_dflag_unicode_io_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
+    parse_nodename_reply, parse_set_net_ticktime_reply, parse_setopts_reply,
 };
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
+
+// Re-export the workspace types this crate's own public surface hands
+// back, so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_rpc::{Rpc, ZeroCreation};
+pub use erly_symbols::{Atom, NodeName};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`

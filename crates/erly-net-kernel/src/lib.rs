@@ -131,3 +131,9 @@ pub use erly_inet_opts::{Active, Deliver, InetOpt, Linger, Mode, Packet, SendTim
 // `erly-symbols` as a direct dep. The `net_kernel:dflag_unicode_io/1` codec
 // takes a `Pid`.
 pub use erly_symbols::Pid;
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;

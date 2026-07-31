@@ -481,6 +481,18 @@ cannot fail.
    to hide or soften this; it is documented on the encoder and the reply
    type.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Atom` (from `erly-symbols`) -- the identity type this crate's public
+  signatures take and return.
+
 ## Out of scope
 
 ### Out of domain
