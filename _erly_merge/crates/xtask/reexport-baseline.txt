@@ -46,22 +46,6 @@
 
 erly-app-resource	erly_etf::Term	todo:pre-dates-the-gate
 erly-app-resource	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-app-runtime	erly_etf::Term	todo:pre-dates-the-gate
-erly-app-runtime	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-app-runtime	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-app-runtime-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
-erly-app-runtime-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
-erly-app-runtime-blocking	erly_etf::Term	todo:pre-dates-the-gate
-erly-app-runtime-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-app-runtime-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-app-runtime-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-app-runtime-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-app-runtime-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-app-runtime-tokio	erly_etf::Term	todo:pre-dates-the-gate
-erly-app-runtime-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-app-runtime-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
-erly-app-runtime-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-app-runtime-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-appup	erly_etf::Term	todo:pre-dates-the-gate
 erly-appup	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-beam-diff	erly_beam_format::BeamError	todo:pre-dates-the-gate

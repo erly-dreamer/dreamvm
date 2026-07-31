@@ -135,3 +135,9 @@ pub use types::{
     AppEnv, AppKeys, AppTimeout, ApplicationEntry, ApplicationKeyValue, AppsArg, IntegerOrInfinity,
     ModCallback, PidOrModule, RestartType, SetEnvOpts, StartMode, StartPhase,
 };
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, Pid};

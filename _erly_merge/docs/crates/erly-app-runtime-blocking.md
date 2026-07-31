@@ -140,6 +140,24 @@ What this crate adds on top of the codec:
   propagation, including the two mutation-only variants
   (`MutationFailed`, `EnsureAllStartedFailed`).
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `ConnectOptions`, `DistBlockingError`, `DistConnection` (from
+  `erly-erldist-blocking`) -- `DistBlockingError` is the `Connect` error
+  payload; `DistConnection` is what the client's own generic parameter
+  defaults to; the rest is the connection vocabulary `connect` takes.
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
+  argument; `ZeroCreation` is an error-variant payload.
+- `Atom`, `NodeName` (from `erly-symbols`) -- the identity types this
+  crate's public signatures take and return.
+
 ## Out of scope
 
 ### Deferred (mirrors the codec)
