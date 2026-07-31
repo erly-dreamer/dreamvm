@@ -77,6 +77,29 @@ pub enum DistTokioError {
     #[error("TCP accept failed: {0}")]
     Accept(#[source] std::io::Error),
 
+    /// Setting a socket option on the distribution socket failed.
+    ///
+    /// Today the only such option is `TCP_NODELAY`, which OTP forces on every
+    /// distribution socket (`inet_tcp_dist.erl:110-115`,
+    /// `f_setopts_pre_nodeup`) and treats as fatal when it fails:
+    /// `dist_util.erl:542` shuts the connection down with
+    /// `{f_setopts_pre_nodeup_failed, Error}`. Nagle on a dist socket coalesces
+    /// small frames into the 40 ms ACK window, which is a latency regression of
+    /// three orders of magnitude on the small-message round trip -- not a
+    /// degradation worth proceeding into silently.
+    ///
+    /// Distinct from [`Self::Connect`] and [`Self::Accept`]: the connection
+    /// itself was established, only its configuration failed. Mirrors
+    /// `erly-erldist-tls-blocking`'s variant of the same name.
+    #[error("set_nodelay({value}) failed on TCP socket: {source}")]
+    SocketOption {
+        /// The value passed to `set_nodelay`.
+        value: bool,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// A socket write failed.
     #[error("socket write failed: {0}")]
     Write(#[source] std::io::Error),

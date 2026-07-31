@@ -159,12 +159,21 @@ pub async fn connect(
             source: e,
         })?;
 
-    // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
-    // f_setopts_pre_nodeup). Best-effort; connection still works if ignored.
+    // OTP forces TCP_NODELAY on every distribution socket
+    // (`inet_tcp_dist.erl:110-115`, `f_setopts_pre_nodeup`) and treats the
+    // failure as fatal -- `dist_util.erl:542` shuts the connection down with
+    // `{f_setopts_pre_nodeup_failed, Error}`. We do the same: a dist socket
+    // left under Nagle coalesces small frames into the delayed-ACK window,
+    // which is exactly the latency this adapter exists to avoid.
     // TCP-specific: applied here before the stream enters the generic
     // handshake driver, which is parameterised over `S: AsyncRead +
     // AsyncWrite + Unpin + Send`.
-    stream.set_nodelay(true).ok();
+    stream
+        .set_nodelay(true)
+        .map_err(|source| DistTokioError::SocketOption {
+            value: true,
+            source,
+        })?;
 
     // Step 3: async handshake.
     run_handshake(stream, local, peer, cookie, options, 0).await
@@ -237,7 +246,13 @@ pub async fn connect_at(
         })?
         .map_err(|e| DistTokioError::Connect { addr, source: e })?;
 
-    stream.set_nodelay(true).ok();
+    // TCP_NODELAY, fatal on failure; see `connect` above.
+    stream
+        .set_nodelay(true)
+        .map_err(|source| DistTokioError::SocketOption {
+            value: true,
+            source,
+        })?;
     run_handshake(stream, local, peer, cookie, options, 0).await
 }
 

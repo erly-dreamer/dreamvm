@@ -189,6 +189,13 @@ where
     /// to the caller via the subsequent `NodeDown` event on the next
     /// `poll` call.
     ///
+    /// Returns [`DistTokioError::WriteBufferFull`] without sending when the
+    /// write buffer has already reached `max_pending_writes_bytes`. Unlike
+    /// the periodic tick in [`AsyncAdapter::poll`], a health check has no OTP
+    /// analogue and ticks on demand regardless of queued data, so it is the
+    /// one path that could otherwise grow the buffer without bound against a
+    /// peer that has stopped reading.
+    ///
     /// This method does NOT read inbound data and therefore does NOT
     /// consume or discard application messages (monitor DOWN, RPC
     /// replies, gen_server calls, etc.) that the peer may have
@@ -202,6 +209,39 @@ where
     pub async fn health_check(&mut self) -> Result<(), DistTokioError> {
         if self.state.closed_signaled {
             return Err(DistTokioError::Closed);
+        }
+        // The same pre-append watermark `enqueue_message` applies: refuse when
+        // the ALREADY-queued length has reached the limit, so the buffer
+        // overshoots by at most one frame. OTP's `+zdbbl` accounting works the
+        // same way (`erts/emulator/beam/dist.c` raises `ERTS_DE_QFLG_BUSY`
+        // after the enqueue, on `qsize >= erts_dist_buf_busy_limit`).
+        //
+        // The check lives HERE and not inside `enqueue_tick`, which the
+        // periodic path in `poll_inner` also calls. Two reasons, and they both
+        // point the same way:
+        //
+        // - `health_check` ticks on demand regardless of what is queued, so it
+        //   is the only path that can grow the write buffer past the cap
+        //   `enqueue_message` enforces -- four bytes per call, without bound,
+        //   against a peer that has stopped reading. It has no OTP analogue;
+        //   OTP only ticks from `dist_util:need_to_tick/4`.
+        // - The periodic path must not refuse. `should_send_tick` clause 3
+        //   ticks a HIDDEN peer that has pending writes, which is OTP's rule
+        //   verbatim (`dist_util.erl:1235-1236`,
+        //   `need_to_tick(hidden, 0, _, _) -> true`, ignoring the pending-write
+        //   argument; `send_aux_tick/2` at `dist_util.erl:1240-1244` skips the
+        //   tick only for `publish_type = normal`). `poll_inner` propagates the
+        //   enqueue error with `?` BEFORE it reads, so a watermark inside
+        //   `enqueue_tick` would turn a backpressured hidden peer's `poll` into
+        //   `Err(WriteBufferFull)` and discard the inbound events that call was
+        //   about to deliver.
+        //
+        // The TLS sibling can afford the check inside its own `enqueue_tick`
+        // only because its `should_send_tick` requires an empty write buffer
+        // and therefore never reaches it from the periodic path.
+        let pending_bytes = self.state.write_buf.len();
+        if pending_bytes >= self.state.max_pending_writes_bytes {
+            return Err(DistTokioError::WriteBufferFull { pending_bytes });
         }
         // A health check is a dedicated tick send. Capture idleness BEFORE
         // enqueueing so a flush failure on an otherwise-idle connection is
@@ -368,9 +408,10 @@ where
             return Ok(events);
         }
 
-        // Feed bytes into the codec.
-        let bytes = self.state.read_buf.split_to(n);
-        let raw_events = self.state.feed_bytes(&bytes);
+        // Feed bytes into the codec. `feed_read_buf` borrows the prefix
+        // instead of splitting it off, so the scratch buffer's window stays
+        // put and the next read gets the full capacity back.
+        let raw_events = self.state.feed_read_buf(n);
 
         let mut out = Vec::with_capacity(raw_events.len());
         for event in raw_events {

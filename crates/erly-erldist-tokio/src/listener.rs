@@ -159,10 +159,18 @@ impl DistListener {
             .accept()
             .await
             .map_err(DistTokioError::Accept)?;
-        // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
-        // f_setopts_pre_nodeup). TCP-specific: applied here at the listener
-        // boundary before the stream enters the generic handshake driver.
-        stream.set_nodelay(true).ok();
+        // OTP forces TCP_NODELAY on every distribution socket
+        // (`inet_tcp_dist.erl:110-115`, `f_setopts_pre_nodeup`) and treats
+        // the failure as fatal (`dist_util.erl:542`,
+        // `{f_setopts_pre_nodeup_failed, Error}`). TCP-specific: applied here
+        // at the listener boundary before the stream enters the generic
+        // handshake driver.
+        stream
+            .set_nodelay(true)
+            .map_err(|source| DistTokioError::SocketOption {
+                value: true,
+                source,
+            })?;
         Ok(AcceptedDistHandshake {
             stream,
             local: self.local.clone(),
@@ -192,7 +200,12 @@ impl DistListener {
             .await
             .map_err(DistTokioError::Accept)?;
         // TCP_NODELAY at the listener boundary; see `accept_with_permit`.
-        stream.set_nodelay(true).ok();
+        stream
+            .set_nodelay(true)
+            .map_err(|source| DistTokioError::SocketOption {
+                value: true,
+                source,
+            })?;
 
         Ok(AcceptedDistHandshake {
             stream,
@@ -440,7 +453,12 @@ impl DistListenerNoEpmd {
             .await
             .map_err(DistTokioError::Accept)?;
         // TCP_NODELAY at the listener boundary; see DistListener counterpart.
-        stream.set_nodelay(true).ok();
+        stream
+            .set_nodelay(true)
+            .map_err(|source| DistTokioError::SocketOption {
+                value: true,
+                source,
+            })?;
         Ok(AcceptedDistHandshake {
             stream,
             local: self.local.clone(),
@@ -467,7 +485,12 @@ impl DistListenerNoEpmd {
             .await
             .map_err(DistTokioError::Accept)?;
         // TCP_NODELAY at the listener boundary; see DistListener counterpart.
-        stream.set_nodelay(true).ok();
+        stream
+            .set_nodelay(true)
+            .map_err(|source| DistTokioError::SocketOption {
+                value: true,
+                source,
+            })?;
 
         Ok(AcceptedDistHandshake {
             stream,

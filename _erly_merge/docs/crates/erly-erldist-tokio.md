@@ -154,6 +154,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DistConnection<S> {
 
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> DistConnectionStats;
+    // Err(WriteBufferFull) when queued >= max_pending_writes_bytes.
     pub async fn health_check(&mut self) -> Result<(), DistTokioError>;
     // Short-timeout poll for multi-peer drivers; the inbound read is clamped
     // to `min(read_timeout, tick_interval)` so a quiet peer returns promptly.
@@ -270,6 +271,7 @@ pub enum DistTokioError {
     Connect { addr: SocketAddr, source: io::Error },
     Bind { addr: SocketAddr, source: io::Error },
     Accept(io::Error),
+    SocketOption { value: bool, source: io::Error },
     Write(io::Error),
     Read(io::Error),
     Timeout { stage: TimeoutStage },
@@ -341,7 +343,16 @@ so the type is defined locally rather than re-exported.
   `named:` validation and before a challenge reply. `None`
   auto-accepts for compatibility; callback errors retain their
   typed source in `DistTokioError::DynamicNameRejected`.
-- `health_check` for liveness probing.
+- `health_check` for liveness probing. It ticks on demand
+  regardless of what is already queued and has no OTP analogue
+  (OTP ticks only from `dist_util:need_to_tick/4`, which requires
+  an empty send queue), so it carries the same pre-append
+  watermark as `enqueue` and returns `WriteBufferFull` rather than
+  growing the buffer four bytes per call against a peer that
+  stopped reading. The periodic tick inside `poll` deliberately
+  does *not*: `dist_util.erl:1235-1236` ticks a hidden peer that
+  has pending writes, and refusing there would turn backpressure
+  into a poll error that discards inbound events.
 - `stats` for per-connection counters (bytes in/out, ticks,
   rpcs, backpressure waterline).
 
@@ -407,9 +418,14 @@ in this crate (transport.rs's `flush_write_buf` and
 - **TLS.** Handled by sibling `erly-erldist-tls-tokio`.
 - **Blocking I/O.** Handled by `erly-erldist-blocking`.
 - **`LocalAsyncAdapter` (non-`Send`) impl.** This crate
-  implements only `AsyncAdapter` (Send-bounded). A future
-  `erly-erldist-tokio-local` would slot in for thread-per-
-  core / `LocalSet` callers.
+  implements only `AsyncAdapter` (Send-bounded). A
+  `erly-erldist-tokio-local` sibling would slot in for
+  thread-per-core / `LocalSet` callers whose *stream* or
+  surrounding state is non-`Send`. It is not needed to run this
+  crate on a current-thread runtime -- `DistConnection<S>` bounds
+  the stream, not the future, and drives unchanged under
+  `Builder::new_current_thread()`. See the Measured-and-declined
+  entry below for why the performance case for it did not hold.
 
 #### Measured and declined
 
@@ -418,32 +434,61 @@ that a measurement decided against. A future release does not
 pick it up unless the evidence changes.
 
 - **io_uring socket backend.** Measured and declined; see ADR
-  0037. The proposal was a Linux-only, default-off Cargo feature
-  collapsing the per-round-trip read+write syscall pair via
-  `io_uring` submission queues, gated by the >=20% improvement
-  criterion in dreamvm's ADR 0009. `benches/dist_rtt.rs`
-  decomposes the small-message round trip and finds the residual
-  is not syscalls: ~1.6 us is codec and state machine, ~1.9 us is
-  the kernel moving the bytes, and ~58% of the total is the two
-  tokio multi-thread scheduler parks that the same code does not
-  pay on a current-thread runtime (~1.95 voluntary context
-  switches per round trip versus zero). A socket backend cannot
-  reach the scheduler share -- an `io_uring` completion wakes a
-  parked tokio task through the same path an epoll readiness
-  event does -- so the addressable share is under 10% and the
-  criterion is unreachable. Inline ring busy-polling, the one
-  mode that would bypass the wake path, is independently
-  foreclosed by the pool-tier idle-CPU budget in
-  `docs/stewardship/performance-bar.md`. Both implementation
-  routes also break the `AsyncRead + AsyncWrite` transport seam:
+  0037, as amended by ADR 0038. The proposal was a Linux-only,
+  default-off Cargo feature collapsing the per-round-trip
+  read+write syscall pair via `io_uring` submission queues, gated
+  by the >=20% improvement criterion in dreamvm's ADR 0009. Two
+  things foreclose it, and the load-bearing one is not a number.
+  `benches/dist_rtt.rs` decomposes the small-message round trip:
+  ~1.6 us is codec and state machine, ~1.8 us is the kernel
+  moving the bytes. The widest defensible reading of what a
+  backend could reach -- the whole
+  `transport_floor/blocking_tcp` to `transport_floor/tokio_tcp`
+  gap, ~1.1 us -- is 19-21% of a production-shape round trip,
+  which straddles the bar rather than clearing it, and ADR 0037's
+  "under 10%" does not survive the corrected baseline. But that
+  gap is futures and waker machinery that an `io_uring`
+  completion still pays; what the ring actually removes is
+  syscall entry and exit, a few hundred nanoseconds against a
+  1.8 us kernel floor that is mostly copy and TCP state -- under
+  5%. `IORING_SETUP_SQPOLL` would do better by busy-polling the
+  ring inline, and is independently foreclosed by the pool-tier
+  idle-CPU budget in `docs/stewardship/performance-bar.md`. The
+  argument that does not depend on a measurement at all: both
+  implementation routes break the `AsyncRead + AsyncWrite`
+  transport seam this crate's pluggable-stream shape rests on.
   `tokio-uring`'s stream is ownership-passing (`BufResult`) by
   necessity and needs its own runtime, and the low-level
-  `io-uring` bindings put the unsafe here, where a mid-read drop
-  of `poll` would leave the kernel writing into freed memory.
-  Reopening needs a workload whose codec and scheduler shares are
-  small and whose syscall share is large; bulk large-frame
-  transfer is the plausible candidate, and it is not this
-  workload.
+  `io-uring` bindings put the unsafe here, in a workspace that is
+  `#![forbid(unsafe_code)]`, where a mid-read drop of `poll` --
+  which the trait documents as legal -- would leave the kernel
+  writing into freed memory. Reopening needs a workload whose
+  codec and scheduler shares are small and whose syscall share is
+  large; bulk large-frame transfer is the plausible candidate,
+  and it is not this workload.
+- **`erly-erldist-tokio-local` as a latency optimisation.**
+  Measured and declined; see ADR 0038. ADR 0037 promoted the
+  deferred current-thread sibling from an ergonomic item to one
+  with a measured ~58% payoff. That number was the cost of
+  `Runtime::block_on` placement, not of the multi-thread
+  scheduler. Once the driver is a spawned task, the current-thread
+  runtime is worth ~10% on loopback, ~18% over a veth pair, and
+  under 1% once netem adds 50 us of wire latency. A caller who
+  wants a current-thread runtime also does not need a new crate
+  to have one: every current-thread measurement in ADR 0038
+  drives the shipped `DistConnection<TcpStream>` unchanged. The
+  crate remains justified only by a caller with a non-`Send`
+  stream or non-`Send` surrounding state, which is the
+  out-of-domain entry above, not a performance claim.
+- **Bounded spin before parking.** Declined; see ADR 0038.
+  `docs/stewardship/performance-bar.md` permits bounded
+  spin-then-park where it earns its place, so the lever was open.
+  It has nothing to recover here. Under netem the current-thread
+  runtime pays 2.13 voluntary parks per round trip and is
+  *faster* than the multi-thread shape that pays 0.001, so a park
+  prices at approximately zero; and in the production shape there
+  are no parks to elide. Spinning would trade idle CPU for a term
+  that is already absent.
 
 ## Definition of done for v0.1
 
@@ -506,57 +551,102 @@ nothing to cover here that isn't already covered there.
   deferral was waiting for. Connection setup is a separate,
   cold-path concern: connect latency is dominated by the TCP
   round-trips and the handshake, not by this adapter.
-- Budget: under 15 us per small-message round trip over loopback
-  on a multi-thread tokio runtime, and under 7 us on a
-  current-thread runtime; under 2.5 us with the socket removed
-  (the codec and state-machine floor). Partial writes advance
-  through the reusable write buffer without shifting the queued
-  suffix. Idle: zero CPU (parked at the read future).
+- Budget: under 8 us per small-message round trip over loopback
+  on a multi-thread tokio runtime **with the driver on a spawned
+  task**, under 7 us on a current-thread runtime, and under
+  2.5 us with the socket removed (the codec and state-machine
+  floor). The multi-thread figure is stated against the spawned
+  shape deliberately: driving the same connection from
+  `Runtime::block_on` costs roughly 2.4x that and is a caller
+  mistake, not a budget this crate accepts. Partial writes
+  advance through the reusable write buffer without shifting the
+  queued suffix. Idle: zero CPU (parked at the read future).
 - Benchmarks: `crates/erly-erldist-tokio/benches/dist_rtt.rs`
   (Criterion, `cargo bench -p erly-erldist-tokio`). It does not
   just time the round trip -- it decomposes it against a codec
   floor (`tokio::io::duplex`, no socket), a kernel floor
-  (blocking `std::net`), and the same async bytes with and
-  without a real park per direction.
-- Measured, 8 repetitions in fresh processes on an idle 24-core
-  x86_64 Linux 7.1 host: `dist_rtt/duplex` 1.65 us,
-  `transport_floor/blocking_tcp` 1.93 us,
-  `transport_floor/tokio_tcp` 2.94 us,
-  `transport_floor/tokio_tcp_tasked` 8.61 us,
-  `dist_rtt/tcp_current_thread` 5.17 us, `dist_rtt/tcp` 12.52 us.
+  (blocking `std::net`), and the same async bytes under four
+  driver placements.
+- Measured on an idle 24-core x86_64 Linux 7.1 host, one
+  Criterion run: `dist_rtt/duplex` 1.62 us,
+  `transport_floor/blocking_tcp` 1.82 us,
+  `transport_floor/tokio_tcp` 2.92 us,
+  `transport_floor/tokio_tcp_tasked` 8.44 us,
+  `dist_rtt/tcp_current_thread` 4.65 us,
+  `dist_rtt/tcp_current_thread_two_tasks` 4.85 us,
+  `dist_rtt/tcp_spawned` 5.23 us, `dist_rtt/tcp_two_tasks`
+  5.76 us, and `dist_rtt/tcp` (the `block_on` shape) 11.85 us.
   Absolute point estimates move 12-49% run to run on this host,
-  so read the paired comparisons, not the absolute deltas.
-- What that decomposition says: of a 12.5 us multi-thread round
-  trip, ~1.6 us is codec and state machine, ~1.9 us is the kernel
-  moving the bytes, and ~58% is the two tokio multi-thread
-  scheduler parks (~1.95 voluntary context switches per round
-  trip; zero on a current-thread runtime, for byte-identical
-  work). The runtime flavour is the lever, not the socket
-  backend. ADR 0037 carries the full evidence and closes the
-  io_uring proposal on it.
+  so read the paired comparisons, not the absolute deltas: this
+  run puts `tcp` -> `tcp_spawned` at 55.8% and `tcp_two_tasks` ->
+  `tcp_current_thread_two_tasks` at 15.7%, against 58.8% and
+  10.4% for ADR 0038's six independent repetitions.
+- What that decomposition says. **Driver placement is the largest
+  term.** `tcp` and `tcp_spawned` run the identical future on the
+  identical runtime and differ by 58.8%, because `Runtime::block_on`
+  polls the future on the calling thread -- not a worker, never
+  the owner of the I/O driver -- so every readiness event is a
+  cross-thread handoff: 1.93 voluntary context switches per round
+  trip against 0.000 for the spawned shape. Runtime *flavour* is
+  a second-order term once placement is right: 10.4% on loopback,
+  18.1% over a veth pair, and 0.2-0.7% once netem adds wire
+  latency. Neither term is reachable by a socket backend.
+  ADR 0038 carries the evidence, including the loaded-runtime and
+  non-loopback cases; ADR 0037 carries the io_uring decline that
+  rests on it.
 
 ## Runtime stance
 
 Tokio multi-thread runtime. `AsyncAdapter` futures are
-`Send`-bounded. Callers wanting single-threaded async use a
-future `erly-erldist-tokio-local` sibling: the trait machinery
-(`LocalAsyncAdapter` in `erly-erldist`) supports an `Rc`-based
-impl, which would be a separate crate with a different `Send`
-bound and runtime model.
+`Send`-bounded. Note that this bounds the *futures*, not the
+runtime: `DistConnection<S>` requires only `S: AsyncRead +
+AsyncWrite + Unpin + Send`, and drives unchanged on a
+`Builder::new_current_thread()` runtime. A caller needs the
+`LocalAsyncAdapter` sibling (`erly-erldist-tokio-local`, not
+built) only for a non-`Send` stream or non-`Send` surrounding
+state, not to use a single-threaded runtime.
 
-That sibling now has a measured payoff rather than an
-ergonomic one. `benches/dist_rtt.rs` runs the same
-`DistConnection<TcpStream>` on both runtime flavours: the
-current-thread runtime completes a small-message round trip
-54-63% faster across paired repetitions (median ~58%), because
-the multi-thread scheduler parks the worker thread twice per
-round trip and the current-thread runtime parks it not at all.
-Varying `worker_threads` across 1, 2 and 24 does not move the
-number, so this is the multi-thread park path itself, not
-cross-core handoff. Callers driving latency-sensitive dist
-traffic today can already get most of this by running the
-connection's driver task on a dedicated current-thread runtime.
-See ADR 0037.
+### Drive the connection from a spawned task
+
+The single most expensive thing a caller can do to this crate's
+latency is drive a connection from `Runtime::block_on` on a
+multi-thread runtime:
+
+```rust
+// ~2.4x the round-trip latency, for no reason.
+runtime.block_on(async { conn.poll().await })
+
+// What to do instead.
+runtime.block_on(async {
+    tokio::spawn(async move { conn.poll().await }).await
+})
+```
+
+`block_on` polls the future on the **calling** thread. That
+thread is not a worker and never owns the tokio I/O driver, so
+every socket readiness event has to cross threads: a worker
+blocks in `epoll_wait`, wakes, and futex-wakes the blocked
+`block_on` thread. Measured at 1.93 voluntary context switches
+per round trip, against 0.000 for the identical future reached
+through `tokio::spawn` on the identical runtime -- and 58.8%
+slower for it. The effect does not depend on `worker_threads`
+(53-59% at 1, 2, 4 and 24), because the `block_on` thread is not
+a worker at any of them.
+
+This is easy to do by accident. It is the natural shape for a
+benchmark harness, for a synchronous `main` that owns a runtime,
+and for a test; ADR 0037's own benchmark measured it and drew a
+conclusion about the multi-thread scheduler from it.
+
+Runtime flavour is a much smaller, second-order choice once the
+driver is spawned: a current-thread runtime is ~10% faster on
+loopback, ~18% over a veth pair, and within noise once there is
+real wire latency. It is worth reaching for in one specific case
+-- a runtime whose workers are saturated with CPU-bound work,
+where a dedicated current-thread runtime on its own OS thread
+keeps the dist driver out of the queue (~40% at an equal
+OS-thread budget). That is latency isolation, not scheduler
+overhead. See ADR 0038.
 
 MSRV per the workspace pin (1.75+ per ADR 0028).
 
@@ -582,7 +672,12 @@ Dev-only:
    with `Rc` instead of `Arc`. The trait exists in
    `erly-erldist`; a concrete `Rc`-based impl is speculative
    ergonomics whose shape depends on the thread-per-core
-   caller's ownership model.
+   caller's ownership model. ADR 0038 settled the part that
+   was not speculative: there is no latency case for it (see
+   Measured and declined), so the open question is purely
+   whether a caller turns up whose stream or surrounding state
+   is genuinely non-`Send`. Nothing about running on a
+   current-thread runtime requires it.
 
 ## Notes on shape
 

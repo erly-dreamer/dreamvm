@@ -79,6 +79,12 @@ pub(crate) struct AsyncDistState {
     /// `BytesMut::advance` consumes successfully written prefixes without
     /// shifting the remaining bytes on every partial socket write.
     pub(crate) write_buf: BytesMut,
+    /// Read scratch, reused across polls.
+    ///
+    /// Invariant: empty on entry to every read, and its window never
+    /// advances -- `poll_inner` clears it before each read and
+    /// [`Self::feed_read_buf`] hands the codec a borrowed slice rather than
+    /// splitting a prefix off. See `feed_read_buf` for why that matters.
     pub(crate) read_buf: BytesMut,
 }
 
@@ -252,6 +258,29 @@ impl AsyncDistState {
         self.last_read_at = Instant::now();
         self.last_event_at = Some(self.last_read_at);
         conn.feed_bytes(data)
+    }
+
+    /// Feed the first `n` bytes of [`Self::read_buf`] into the codec.
+    ///
+    /// Exists so the read path never has to split a prefix off the buffer.
+    /// `BytesMut::split_to` advances the buffer's window rather than
+    /// rewinding it, and `clear` only resets the length -- so a
+    /// `clear` / read / `split_to(n)` cycle loses `n` bytes of spare
+    /// capacity per poll. Over a run of same-sized frames the 4 KiB scratch
+    /// walks down to nothing, issues one degenerate short read against the
+    /// last byte or two of capacity, and only then does `BytesMut` reclaim
+    /// the allocation and start again. The streaming decoder handles the
+    /// resulting fragment, so this was never a correctness fault -- it was
+    /// a syscall and a poll round nothing asked for, on a periodic cycle.
+    ///
+    /// Taking the buffer out for the call is what lets the codec borrow
+    /// `&mut self` while the bytes are borrowed; `BytesMut` is three words,
+    /// so the move is free and no allocation is involved.
+    pub(crate) fn feed_read_buf(&mut self, n: usize) -> Vec<DistEvent> {
+        let buf = std::mem::take(&mut self.read_buf);
+        let events = self.feed_bytes(&buf[..n]);
+        self.read_buf = buf;
+        events
     }
 
     /// Signal closure: set `closed_signaled`, emit `DistEvent::Closed`, push
@@ -901,5 +930,107 @@ mod tests {
             !conn.state.write_buf.is_empty(),
             "the residual must stay queued after a non-blocking poll (backpressure, not loss)"
         );
+    }
+
+    /// `health_check` refuses once the write buffer has reached the cap, and
+    /// the periodic tick path does not.
+    ///
+    /// The two halves are the whole point. `health_check` ticks on demand and
+    /// has no OTP analogue, so without a watermark it grows the buffer four
+    /// bytes at a time, without bound, against a peer that stopped reading.
+    /// The periodic path must NOT refuse: `should_send_tick` clause 3 ticks a
+    /// hidden peer that has pending writes (`dist_util.erl:1235-1236`,
+    /// `need_to_tick(hidden, 0, _, _) -> true`), and `poll_inner` propagates
+    /// an enqueue error before it reads -- so a watermark inside
+    /// `enqueue_tick` would convert backpressure into a `poll` error and
+    /// discard inbound events.
+    ///
+    /// Fail-when-reverted: drop the check in `health_check` and the first
+    /// assertion fails; move it into `enqueue_tick` and the second does.
+    #[tokio::test]
+    async fn health_check_honours_the_watermark_but_the_periodic_tick_does_not() {
+        use tokio::io::duplex;
+
+        use crate::connection::DistConnection;
+
+        let (near, _far) = duplex(64 * 1024);
+        let mut state = make_state_with_flags(DFlags::default().set(DFlag::Published));
+        state.max_pending_writes_bytes = 128;
+        // At the cap, not over it: the pre-append predicate is `>=`.
+        state
+            .write_buf
+            .extend(std::iter::repeat_n(0xA5u8, state.max_pending_writes_bytes));
+
+        let mut conn = DistConnection {
+            socket: Some(near),
+            state,
+        };
+
+        let err = conn
+            .health_check()
+            .await
+            .expect_err("health_check must refuse once the buffer has reached the cap");
+        assert!(
+            matches!(
+                err,
+                crate::error::DistTokioError::WriteBufferFull { pending_bytes } if pending_bytes == 128
+            ),
+            "expected WriteBufferFull reporting the actually-queued count, got {err:?}"
+        );
+
+        // The periodic path still ticks a hidden peer over the cap. Clause 3
+        // requires a hidden peer with nothing read since the last tick.
+        let mut hidden = make_state_with_flags(DFlags::default());
+        hidden.max_pending_writes_bytes = 128;
+        hidden
+            .write_buf
+            .extend(std::iter::repeat_n(0xA5u8, hidden.max_pending_writes_bytes));
+        assert!(
+            hidden.should_send_tick(),
+            "precondition: a hidden peer with pending writes and no reads must want a tick"
+        );
+        let before = hidden.write_buf.len();
+        hidden
+            .enqueue_tick()
+            .expect("the periodic tick must not be refused by the watermark");
+        assert!(
+            hidden.write_buf.len() > before,
+            "the tick must actually be queued"
+        );
+    }
+
+    /// The read scratch keeps its full capacity across a long run of
+    /// same-sized frames.
+    ///
+    /// Fail-when-reverted: replace `feed_read_buf(n)` with the old
+    /// `read_buf.split_to(n)` + `feed_bytes(&bytes)` pair and the window
+    /// advances 35 bytes per cycle, so capacity walks 4096 -> 1 over ~117
+    /// cycles before `BytesMut` reclaims the allocation. The read against
+    /// that last byte of spare capacity is the degenerate short read this
+    /// guards against: a syscall and a poll round for one byte.
+    #[test]
+    fn read_buf_capacity_survives_a_long_run_of_frames() {
+        let mut state = make_state_with_flags(DFlags::default());
+        let initial = state.read_buf.capacity();
+        assert!(
+            initial >= 4096,
+            "precondition: the read scratch starts at its configured capacity, got {initial}"
+        );
+
+        // A 35-byte frame is the steady-state small-message size the RTT
+        // benchmark measures; the exact bytes do not matter here, only that
+        // the same length is consumed on every cycle. Run well past
+        // `initial / 35` cycles so a drifting window would have to reclaim.
+        const FRAME: usize = 35;
+        for cycle in 0..(initial / FRAME * 3) {
+            state.read_buf.clear();
+            state.read_buf.extend_from_slice(&[0u8; FRAME]);
+            let _ = state.feed_read_buf(FRAME);
+            assert_eq!(
+                state.read_buf.capacity(),
+                initial,
+                "read scratch lost capacity on cycle {cycle}: the buffer window advanced"
+            );
+        }
     }
 }
