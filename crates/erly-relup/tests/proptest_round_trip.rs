@@ -347,7 +347,7 @@ proptest! {
         let relup_term = wrap_in_relup(term);
 
         // Step 3: parse back through from_term.
-        let relup = from_term(&relup_term)
+        let relup = from_term(relup_term)
             .expect("from_term should succeed for a well-formed low-level instruction term");
 
         let parsed = &relup.upgrades[0].instructions[0];

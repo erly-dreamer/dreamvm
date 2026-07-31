@@ -65,7 +65,7 @@ fn minimal_relup(instr: Term) -> Term {
 
 #[test]
 fn test_toplevel_not_a_tuple() {
-    let err = from_term(&atom("not_a_tuple")).unwrap_err();
+    let err = from_term(atom("not_a_tuple")).unwrap_err();
     assert_eq!(
         err,
         RelupError::MalformedToplevel {
@@ -76,7 +76,7 @@ fn test_toplevel_not_a_tuple() {
 
 #[test]
 fn test_toplevel_bad_arity() {
-    let err = from_term(&tuple(vec![charlist("1.0"), Term::Nil])).unwrap_err();
+    let err = from_term(tuple(vec![charlist("1.0"), Term::Nil])).unwrap_err();
     assert_eq!(
         err,
         RelupError::MalformedToplevel {
@@ -88,7 +88,7 @@ fn test_toplevel_bad_arity() {
 #[test]
 fn test_toplevel_current_vsn_not_string() {
     // Integer at position 0 instead of a charlist
-    let err = from_term(&tuple(vec![Term::SmallInteger(42), Term::Nil, Term::Nil])).unwrap_err();
+    let err = from_term(tuple(vec![Term::SmallInteger(42), Term::Nil, Term::Nil])).unwrap_err();
     assert_eq!(
         err,
         RelupError::MalformedToplevel {
@@ -99,7 +99,7 @@ fn test_toplevel_current_vsn_not_string() {
 
 #[test]
 fn test_toplevel_upgrades_not_list() {
-    let err = from_term(&tuple(vec![charlist("1.0"), atom("not_a_list"), Term::Nil])).unwrap_err();
+    let err = from_term(tuple(vec![charlist("1.0"), atom("not_a_list"), Term::Nil])).unwrap_err();
     assert_eq!(
         err,
         RelupError::MalformedToplevel {
@@ -110,7 +110,7 @@ fn test_toplevel_upgrades_not_list() {
 
 #[test]
 fn test_toplevel_downgrades_not_list() {
-    let err = from_term(&tuple(vec![charlist("1.0"), Term::Nil, atom("not_a_list")])).unwrap_err();
+    let err = from_term(tuple(vec![charlist("1.0"), Term::Nil, atom("not_a_list")])).unwrap_err();
     assert_eq!(
         err,
         RelupError::MalformedToplevel {
@@ -135,7 +135,7 @@ fn test_malformed_version_binary_not_allowed() {
         ])]),
         Term::Nil,
     ]);
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -159,7 +159,7 @@ fn test_malformed_version_integer() {
         ])]),
         Term::Nil,
     ]);
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -183,7 +183,7 @@ fn test_malformed_version_down_side() {
             Term::Nil,
         ])]),
     ]);
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -208,7 +208,7 @@ fn test_malformed_script_entry_not_tuple() {
         proper_list(vec![atom("not_a_tuple")]),
         Term::Nil,
     ]);
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -232,7 +232,7 @@ fn test_malformed_script_entry_two_tuple() {
         ])]),
         Term::Nil,
     ]);
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -252,7 +252,7 @@ fn test_malformed_script_entry_two_tuple() {
 #[test]
 fn test_unknown_instruction_tag_tuple() {
     let t = minimal_relup(tuple(vec![atom("no_such_instruction"), atom("arg")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::UnknownInstructionTag {
@@ -264,7 +264,7 @@ fn test_unknown_instruction_tag_tuple() {
 #[test]
 fn test_unknown_instruction_tag_bare_atom() {
     let t = minimal_relup(atom("no_such_atom"));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::UnknownInstructionTag {
@@ -283,7 +283,7 @@ fn test_unknown_instruction_tag_bare_atom() {
 #[test]
 fn restart_tag_in_script_returns_unsupported_in_script_error() {
     let t = minimal_relup(atom("restart"));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(&err, RelupError::UnsupportedInScript { tag, .. } if tag == "restart"),
         "expected UnsupportedInScript {{ tag: \"restart\", .. }}, got {err:?}"
@@ -294,7 +294,7 @@ fn restart_tag_in_script_returns_unsupported_in_script_error() {
 #[test]
 fn reboot_tag_in_script_returns_unsupported_in_script_error() {
     let t = minimal_relup(atom("reboot"));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(&err, RelupError::UnsupportedInScript { tag, .. } if tag == "reboot"),
         "expected UnsupportedInScript {{ tag: \"reboot\", .. }}, got {err:?}"
@@ -306,7 +306,7 @@ fn reboot_tag_in_script_returns_unsupported_in_script_error() {
 #[test]
 fn truly_unknown_tag_still_returns_unknown_instruction_tag() {
     let t = minimal_relup(tuple(vec![atom("frobulate"), atom("arg")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::UnknownInstructionTag {
@@ -327,7 +327,7 @@ fn test_unsupported_shape_load_object_code() {
         atom("extra_arg_1"),
         atom("extra_arg_2"),
     ]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(err, RelupError::UnsupportedInstructionShape { ref tag, .. } if tag == "load_object_code"),
         "expected UnsupportedInstructionShape for load_object_code, got {err:?}"
@@ -337,7 +337,7 @@ fn test_unsupported_shape_load_object_code() {
 #[test]
 fn test_unsupported_shape_purge() {
     let t = minimal_relup(tuple(vec![atom("purge"), Term::Nil, atom("extra")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(err, RelupError::UnsupportedInstructionShape { ref tag, .. } if tag == "purge"),
         "expected UnsupportedInstructionShape for purge, got {err:?}"
@@ -354,7 +354,7 @@ fn test_bad_instruction_field_purge_kind() {
         atom("load"),
         tuple(vec![atom("mod_a"), atom("bad_purge"), atom("brutal_purge")]),
     ]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -376,7 +376,7 @@ fn test_bad_instruction_field_suspend_timeout_negative_smallint() {
         atom("suspend"),
         proper_list(vec![tuple(vec![atom("mod_a"), Term::Integer(-1)])]),
     ]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -407,7 +407,7 @@ fn test_bad_instruction_field_suspend_timeout_negative_bigint() {
         atom("suspend"),
         proper_list(vec![tuple(vec![atom("mod_a"), neg_big])]),
     ]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -442,7 +442,7 @@ fn test_unsupported_shape_code_change_four_tuple() {
         atom("extra_1"), // extra arg 2 -- makes it 4-element total
         atom("extra_2"), // extra arg 3 -- 5-element
     ]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     match &err {
         RelupError::UnsupportedInstructionShape {
             tag,
@@ -475,7 +475,7 @@ fn test_bad_instruction_field_code_change_unknown_mode() {
         atom("sideways"),
         Term::Nil,
     ]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     let detail = match &err {
         RelupError::BadInstructionField {
             tag: "code_change",
@@ -511,7 +511,7 @@ const HIGH_LEVEL_TAGS: &[&str] = &[
 #[test]
 fn test_high_level_instruction_update() {
     let t = minimal_relup(tuple(vec![atom("update"), atom("my_mod")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::HighLevelInstructionInRelup {
@@ -523,7 +523,7 @@ fn test_high_level_instruction_update() {
 #[test]
 fn test_high_level_instruction_load_module() {
     let t = minimal_relup(tuple(vec![atom("load_module"), atom("my_mod")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::HighLevelInstructionInRelup {
@@ -535,7 +535,7 @@ fn test_high_level_instruction_load_module() {
 #[test]
 fn test_high_level_instruction_add_module() {
     let t = minimal_relup(tuple(vec![atom("add_module"), atom("my_mod")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::HighLevelInstructionInRelup {
@@ -547,7 +547,7 @@ fn test_high_level_instruction_add_module() {
 #[test]
 fn test_high_level_instruction_delete_module() {
     let t = minimal_relup(tuple(vec![atom("delete_module"), atom("my_mod")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::HighLevelInstructionInRelup {
@@ -559,7 +559,7 @@ fn test_high_level_instruction_delete_module() {
 #[test]
 fn test_high_level_instruction_add_application() {
     let t = minimal_relup(tuple(vec![atom("add_application"), atom("myapp")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::HighLevelInstructionInRelup {
@@ -571,7 +571,7 @@ fn test_high_level_instruction_add_application() {
 #[test]
 fn test_high_level_instruction_remove_application() {
     let t = minimal_relup(tuple(vec![atom("remove_application"), atom("myapp")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::HighLevelInstructionInRelup {
@@ -583,7 +583,7 @@ fn test_high_level_instruction_remove_application() {
 #[test]
 fn test_high_level_instruction_restart_application() {
     let t = minimal_relup(tuple(vec![atom("restart_application"), atom("myapp")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert_eq!(
         err,
         RelupError::HighLevelInstructionInRelup {
@@ -598,7 +598,7 @@ fn test_all_seven_high_level_tags_covered() {
     assert_eq!(HIGH_LEVEL_TAGS.len(), 7);
     for &tag in HIGH_LEVEL_TAGS {
         let t = minimal_relup(tuple(vec![atom(tag), atom("arg")]));
-        let err = from_term(&t).unwrap_err();
+        let err = from_term(t).unwrap_err();
         assert!(
             matches!(&err, RelupError::HighLevelInstructionInRelup { tag: t } if t == tag),
             "tag {tag:?} did not fire HighLevelInstructionInRelup, got {err:?}"
@@ -614,7 +614,7 @@ fn test_all_seven_high_level_tags_covered() {
 fn test_etf_shape_mismatch_non_atom_tag() {
     // A tuple whose first element is an integer, not an atom
     let t = minimal_relup(tuple(vec![Term::SmallInteger(42), atom("arg")]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(err, RelupError::EtfShapeMismatch { .. }),
         "expected EtfShapeMismatch, got {err:?}"
@@ -624,7 +624,7 @@ fn test_etf_shape_mismatch_non_atom_tag() {
 #[test]
 fn test_etf_shape_mismatch_empty_tuple() {
     let t = minimal_relup(Term::Tuple(vec![]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(err, RelupError::EtfShapeMismatch { .. }),
         "expected EtfShapeMismatch for empty tuple, got {err:?}"
@@ -634,7 +634,7 @@ fn test_etf_shape_mismatch_empty_tuple() {
 #[test]
 fn test_etf_shape_mismatch_integer_instruction() {
     let t = minimal_relup(Term::SmallInteger(99));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(err, RelupError::EtfShapeMismatch { .. }),
         "expected EtfShapeMismatch for integer instruction, got {err:?}"

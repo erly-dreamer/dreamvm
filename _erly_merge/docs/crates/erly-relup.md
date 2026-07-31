@@ -45,7 +45,7 @@ the test-release plumbing settles -- see Definition of done.
 ## Scope
 
 A single crate exposing a typed `Relup` value, a `from_term`
-entry point that accepts `&erly_etf::Term`, a pretty-printer
+entry point that consumes an `erly_etf::Term`, a pretty-printer
 that emits source-level Erlang, and a typed `RelupError` for
 malformed input. Per-variant instruction types are re-used
 from `erly-appup` (no parallel definitions).
@@ -53,12 +53,17 @@ from `erly-appup` (no parallel definitions).
 ### Input shape
 
 ```text
-pub fn from_term(term: &erly_etf::Term) -> Result<Relup, RelupError>;
+pub fn from_term(term: erly_etf::Term) -> Result<Relup, RelupError>;
 pub fn from_source_bytes(bytes: &[u8]) -> Result<Relup, RelupError>;
 ```
 
 Two input paths, mirroring `erly-appup`. `from_term` accepts
-a parsed [`erly_etf::Term`]; `from_source_bytes` composes
+a parsed [`erly_etf::Term`] by value, so the subterms it keeps --
+each script entry's `Descr`, `code_change` extras, `sync_nodes`
+ids, and `sync_nodes` / `apply` argument lists are all arbitrary
+user terms -- are moved out rather than deep-copied; callers who
+need the input term afterwards clone before calling. The contract
+matches `erly_erl_ast::parse_forms`. `from_source_bytes` composes
 `erly_erl_term::parse_term` with `from_term`. Source-position
 errors from the term parser surface as `RelupError::SourceParse`,
 carrying `erly-erl-term`'s typed `ParseError` as their `#[source]`.
@@ -342,7 +347,9 @@ caveat applies.
   digit instructions per version, since the cores upgrade via
   `restart_new_emulator`).
 - Budget: under 500 microseconds per relup on a warm cache.
-  `from_term` walks the term once; `O(n)` in node count.
+  `from_term` walks the term once, moving the arbitrary-term
+  payloads out of the input rather than copying them; `O(n)` in
+  node count.
 - Benchmarks: not earned. Same reasoning as `erly-appup` --
   not in any hot loop, callers parse one relup per analysis
   pass.

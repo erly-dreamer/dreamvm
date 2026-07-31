@@ -34,26 +34,34 @@ use crate::types::{
 /// [{DownToVsn, Descr, Instructions}]}` as produced by OTP's `file:consult/1`
 /// on a `.relup` file (typically re-encoded as ETF for offline consumption).
 ///
+/// Takes ownership so the parser can move the subterms it keeps rather
+/// than deep-copying them: each script entry's `Descr`, `code_change`
+/// extras, `sync_nodes` ids, and `sync_nodes` / `apply` argument lists
+/// are all arbitrary user terms. Callers who need the input term
+/// afterwards clone before calling.
+///
 /// Errors carry no source positions -- `.relup` terms have none.
-pub fn from_term(term: &Term) -> Result<Relup, RelupError> {
-    let tuple = as_tuple(term).ok_or(RelupError::MalformedToplevel {
-        detail: ToplevelDetail::NotATuple,
-    })?;
-
-    if tuple.len() != 3 {
-        return Err(RelupError::MalformedToplevel {
-            detail: ToplevelDetail::BadArity {
-                actual_arity: tuple.len(),
+pub fn from_term(term: Term) -> Result<Relup, RelupError> {
+    let mut tuple = erly_etf::into_tuple(term, 3)
+        .map_err(|got| RelupError::MalformedToplevel {
+            detail: match got {
+                erly_etf::TermDescription::Tuple(actual_arity) => {
+                    ToplevelDetail::BadArity { actual_arity }
+                }
+                _ => ToplevelDetail::NotATuple,
             },
-        });
-    }
+        })?
+        .into_iter();
+    let vsn_term = take_next(&mut tuple);
+    let upgrades_term = take_next(&mut tuple);
+    let downgrades_term = take_next(&mut tuple);
 
-    let current_vsn = parse_version_string(&tuple[0]).ok_or(RelupError::MalformedToplevel {
+    let current_vsn = parse_version_string(&vsn_term).ok_or(RelupError::MalformedToplevel {
         detail: ToplevelDetail::CurrentVsnNotString,
     })?;
 
-    let upgrades = parse_script_list(&tuple[1], VersionSide::Up)?;
-    let downgrades = parse_script_list(&tuple[2], VersionSide::Down)?;
+    let upgrades = parse_script_list(upgrades_term, VersionSide::Up)?;
+    let downgrades = parse_script_list(downgrades_term, VersionSide::Down)?;
 
     Ok(Relup {
         current_vsn,
@@ -87,41 +95,41 @@ fn parse_version_string(term: &Term) -> Option<Version> {
 // Script list
 // ---------------------------------------------------------------------------
 
-fn parse_script_list(term: &Term, side: VersionSide) -> Result<Vec<VersionedScript>, RelupError> {
-    match term {
-        Term::Nil => Ok(Vec::new()),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements
-            .iter()
-            .map(|entry| parse_script_entry(entry, side))
-            .collect(),
-        _ => {
-            let detail = match side {
-                VersionSide::Up => ToplevelDetail::UpgradesNotList,
-                VersionSide::Down => ToplevelDetail::DowngradesNotList,
-            };
-            Err(RelupError::MalformedToplevel { detail })
-        }
-    }
-}
-
-fn parse_script_entry(term: &Term, side: VersionSide) -> Result<VersionedScript, RelupError> {
-    let tuple = as_tuple(term).ok_or_else(|| RelupError::MalformedScriptEntry {
-        side,
-        detail: "each entry must be a 3-tuple {Vsn, Descr, Instructions}".to_string(),
+fn parse_script_list(term: Term, side: VersionSide) -> Result<Vec<VersionedScript>, RelupError> {
+    let entries = erly_etf::into_list(term).map_err(|_| {
+        let detail = match side {
+            VersionSide::Up => ToplevelDetail::UpgradesNotList,
+            VersionSide::Down => ToplevelDetail::DowngradesNotList,
+        };
+        RelupError::MalformedToplevel { detail }
     })?;
 
-    if tuple.len() != 3 {
-        return Err(RelupError::MalformedScriptEntry {
+    entries
+        .into_iter()
+        .map(|entry| parse_script_entry(entry, side))
+        .collect()
+}
+
+fn parse_script_entry(term: Term, side: VersionSide) -> Result<VersionedScript, RelupError> {
+    let mut tuple = erly_etf::into_tuple(term, 3)
+        .map_err(|got| RelupError::MalformedScriptEntry {
             side,
-            detail: format!(
-                "entry must be a 3-tuple {{Vsn, Descr, Instructions}}, got {}-tuple",
-                tuple.len()
-            ),
-        });
-    }
+            detail: match got {
+                erly_etf::TermDescription::Tuple(arity) => format!(
+                    "entry must be a 3-tuple {{Vsn, Descr, Instructions}}, got {arity}-tuple"
+                ),
+                _ => "each entry must be a 3-tuple {Vsn, Descr, Instructions}".to_string(),
+            },
+        })?
+        .into_iter();
+    let vsn_term = take_next(&mut tuple);
+    // Position 1 is `Descr` -- opaque, carried through unchanged, which is
+    // why the entry is consumed rather than borrowed.
+    let descr = take_next(&mut tuple);
+    let instructions_term = take_next(&mut tuple);
 
     // Version at position 0 must be a string (not a binary).
-    let from_or_to = match &tuple[0] {
+    let from_or_to = match &vsn_term {
         Term::Binary(_) => {
             return Err(RelupError::MalformedVersion {
                 side,
@@ -137,23 +145,16 @@ fn parse_script_entry(term: &Term, side: VersionSide) -> Result<VersionedScript,
         })?,
     };
 
-    // Position 1 is `Descr` -- opaque, carry through unchanged.
-    let descr = tuple[1].clone();
-
     // Position 2 is the instruction list.
-    let instructions = match &tuple[2] {
-        Term::Nil => Vec::new(),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements
-            .iter()
-            .map(parse_instruction)
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => {
-            return Err(RelupError::MalformedScriptEntry {
-                side,
-                detail: "instruction list must be a proper list".to_string(),
-            });
-        }
-    };
+    let instructions =
+        erly_etf::into_list(instructions_term).map_err(|_| RelupError::MalformedScriptEntry {
+            side,
+            detail: "instruction list must be a proper list".to_string(),
+        })?;
+    let instructions = instructions
+        .into_iter()
+        .map(parse_instruction)
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(VersionedScript {
         from_or_to,
@@ -166,27 +167,34 @@ fn parse_script_entry(term: &Term, side: VersionSide) -> Result<VersionedScript,
 // Instruction dispatch
 // ---------------------------------------------------------------------------
 
-fn parse_instruction(term: &Term) -> Result<LowLevelInstruction, RelupError> {
-    match term {
+fn parse_instruction(mut term: Term) -> Result<LowLevelInstruction, RelupError> {
+    // Multi-way dispatch where only the non-empty-tuple arm consumes, so
+    // no single `erly_etf::into_*` helper covers it: take the tuple's
+    // elements in place and leave the other arms their borrow.
+    let elems = match &mut term {
         // Bare atoms
-        Term::Atom(a) => parse_bare_atom_instruction(a),
+        Term::Atom(a) => return parse_bare_atom_instruction(a),
         // Tuples: dispatch on tag
-        Term::Tuple(elems) if !elems.is_empty() => {
-            let tag = as_atom(&elems[0]).ok_or_else(|| RelupError::EtfShapeMismatch {
-                expected: "atom tag at tuple position 0",
-                found: term_type_name(&elems[0]),
-            })?;
-            dispatch_tuple_instruction(tag.as_str(), elems)
+        Term::Tuple(elems) if !elems.is_empty() => std::mem::take(elems),
+        Term::Tuple(_) => {
+            return Err(RelupError::EtfShapeMismatch {
+                expected: "non-empty tuple instruction",
+                found: "empty tuple",
+            });
         }
-        Term::Tuple(_) => Err(RelupError::EtfShapeMismatch {
-            expected: "non-empty tuple instruction",
-            found: "empty tuple",
-        }),
-        other => Err(RelupError::EtfShapeMismatch {
-            expected: "instruction (atom or tuple)",
-            found: term_type_name(other),
-        }),
-    }
+        other => {
+            return Err(RelupError::EtfShapeMismatch {
+                expected: "instruction (atom or tuple)",
+                found: term_type_name(other),
+            });
+        }
+    };
+
+    let tag = as_atom(&elems[0]).ok_or_else(|| RelupError::EtfShapeMismatch {
+        expected: "atom tag at tuple position 0",
+        found: term_type_name(&elems[0]),
+    })?;
+    dispatch_tuple_instruction(tag.as_str(), elems)
 }
 
 fn parse_bare_atom_instruction(atom: &Atom) -> Result<LowLevelInstruction, RelupError> {
@@ -221,9 +229,16 @@ fn is_high_level_tag(tag: &str) -> bool {
     )
 }
 
+/// Dispatch on the instruction tag.
+///
+/// The per-instruction parsers take the element vector by value when the
+/// instruction carries an arbitrary user term through into the typed value
+/// (`code_change` extras, `sync_nodes`, `apply`) and by reference when
+/// everything it keeps is an `Atom` or an enum. A function that only reads
+/// should not demand ownership.
 fn dispatch_tuple_instruction(
     tag: &str,
-    elems: &[Term],
+    elems: Vec<Term>,
 ) -> Result<LowLevelInstruction, RelupError> {
     if is_high_level_tag(tag) {
         return Err(RelupError::HighLevelInstructionInRelup {
@@ -231,15 +246,15 @@ fn dispatch_tuple_instruction(
         });
     }
     match tag {
-        "load_object_code" => parse_load_object_code(elems),
-        "load" => parse_load_low(elems),
-        "remove" => parse_remove_low(elems),
-        "purge" => parse_purge(elems),
-        "suspend" => parse_suspend(elems),
-        "resume" => parse_resume(elems),
+        "load_object_code" => parse_load_object_code(&elems),
+        "load" => parse_load_low(&elems),
+        "remove" => parse_remove_low(&elems),
+        "purge" => parse_purge(&elems),
+        "suspend" => parse_suspend(&elems),
+        "resume" => parse_resume(&elems),
         "code_change" => parse_code_change(elems),
-        "stop" => parse_stop(elems),
-        "start" => parse_start(elems),
+        "stop" => parse_stop(&elems),
+        "start" => parse_start(&elems),
         "sync_nodes" => parse_sync_nodes(elems),
         "apply" => parse_apply(elems),
         other => Err(RelupError::UnknownInstructionTag {
@@ -476,28 +491,26 @@ fn parse_suspend_target(term: &Term) -> Result<SuspendTarget, RelupError> {
 // code_change
 // ---------------------------------------------------------------------------
 
-fn parse_code_change(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
-    match elems.len() {
-        2 => {
-            // {code_change, [{Mod, Extra}]}  -- mode defaults to up
-            let targets = parse_code_change_targets(&elems[1])?;
-            Ok(LowLevelInstruction::CodeChange {
-                mode: CodeChangeMode::Up,
-                targets,
-            })
-        }
-        3 => {
-            // {code_change, Mode, [{Mod, Extra}]}
-            let mode = parse_code_change_mode(&elems[1])?;
-            let targets = parse_code_change_targets(&elems[2])?;
-            Ok(LowLevelInstruction::CodeChange { mode, targets })
-        }
-        n => Err(RelupError::UnsupportedInstructionShape {
+fn parse_code_change(elems: Vec<Term>) -> Result<LowLevelInstruction, RelupError> {
+    let arity = elems.len();
+    if arity != 2 && arity != 3 {
+        return Err(RelupError::UnsupportedInstructionShape {
             tag: "code_change".to_string(),
             expected_arities: &[2, 3],
-            actual_arity: n,
-        }),
+            actual_arity: arity,
+        });
     }
+    // Each target's `Extra` is an arbitrary user term, moved out below.
+    let mut rest = elems.into_iter().skip(1);
+    let mode = if arity == 3 {
+        // {code_change, Mode, [{Mod, Extra}]}
+        parse_code_change_mode(&take_next(&mut rest))?
+    } else {
+        // {code_change, [{Mod, Extra}]} -- mode defaults to up
+        CodeChangeMode::Up
+    };
+    let targets = parse_code_change_targets(take_next(&mut rest))?;
+    Ok(LowLevelInstruction::CodeChange { mode, targets })
 }
 
 fn parse_code_change_mode(term: &Term) -> Result<CodeChangeMode, RelupError> {
@@ -523,39 +536,39 @@ fn parse_code_change_mode(term: &Term) -> Result<CodeChangeMode, RelupError> {
     }
 }
 
-fn parse_code_change_targets(term: &Term) -> Result<Vec<(Atom, Term)>, RelupError> {
-    let elements: &[Term] = match term {
-        Term::Nil => &[],
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
-        _ => {
-            return Err(RelupError::BadInstructionField {
-                tag: "code_change",
-                field: "targets",
-                detail: "expected proper list".to_string(),
-            });
-        }
-    };
+/// Parse the `[{Mod, Extra}]` target list.
+///
+/// Consumes the term: each `Extra` is an arbitrary user term passed
+/// straight to the module's `code_change/3`, and is moved into the result.
+fn parse_code_change_targets(term: Term) -> Result<Vec<(Atom, Term)>, RelupError> {
+    let elements = erly_etf::into_list(term).map_err(|_| RelupError::BadInstructionField {
+        tag: "code_change",
+        field: "targets",
+        detail: "expected proper list".to_string(),
+    })?;
     elements
-        .iter()
+        .into_iter()
         .map(|entry| {
-            let inner = as_tuple(entry).ok_or_else(|| RelupError::BadInstructionField {
-                tag: "code_change",
-                field: "target",
-                detail: "each target must be a 2-tuple {Mod, Extra}".to_string(),
-            })?;
-            if inner.len() != 2 {
-                return Err(RelupError::BadInstructionField {
+            let mut inner = erly_etf::into_tuple(entry, 2)
+                .map_err(|got| RelupError::BadInstructionField {
                     tag: "code_change",
                     field: "target",
-                    detail: format!("expected 2-tuple, got {}-tuple", inner.len()),
-                });
-            }
-            let module = as_atom(&inner[0]).ok_or_else(|| RelupError::BadInstructionField {
+                    detail: match got {
+                        erly_etf::TermDescription::Tuple(arity) => {
+                            format!("expected 2-tuple, got {arity}-tuple")
+                        }
+                        _ => "each target must be a 2-tuple {Mod, Extra}".to_string(),
+                    },
+                })?
+                .into_iter();
+            let module_term = take_next(&mut inner);
+            let extra = take_next(&mut inner);
+            let module = as_atom(&module_term).ok_or_else(|| RelupError::BadInstructionField {
                 tag: "code_change",
                 field: "module",
-                detail: format!("expected atom, found {:?}", term_type_name(&inner[0])),
+                detail: format!("expected atom, found {:?}", term_type_name(&module_term)),
             })?;
-            Ok((module, inner[1].clone()))
+            Ok((module, extra))
         })
         .collect()
 }
@@ -564,7 +577,7 @@ fn parse_code_change_targets(term: &Term) -> Result<Vec<(Atom, Term)>, RelupErro
 // sync_nodes
 // ---------------------------------------------------------------------------
 
-fn parse_sync_nodes(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
+fn parse_sync_nodes(elems: Vec<Term>) -> Result<LowLevelInstruction, RelupError> {
     if elems.len() != 3 {
         return Err(RelupError::UnsupportedInstructionShape {
             tag: "sync_nodes".to_string(),
@@ -572,53 +585,58 @@ fn parse_sync_nodes(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
             actual_arity: elems.len(),
         });
     }
-    let id = elems[1].clone();
-    let nodes = parse_sync_nodes_source(&elems[2])?;
+    // `Id` is an arbitrary user term and the MFA form's argument list is
+    // arbitrary too, so both are moved out rather than copied.
+    let mut rest = elems.into_iter().skip(1);
+    let id = take_next(&mut rest);
+    let nodes = parse_sync_nodes_source(take_next(&mut rest))?;
     Ok(LowLevelInstruction::SyncNodes { id, nodes })
 }
 
-fn parse_sync_nodes_source(term: &Term) -> Result<SyncNodesSource, RelupError> {
-    if matches!(term, Term::Nil) || is_proper_list(term) {
-        let nodes = parse_atom_list(term, "sync_nodes", "nodes")?;
+fn parse_sync_nodes_source(mut term: Term) -> Result<SyncNodesSource, RelupError> {
+    if is_proper_list(&term) {
+        let nodes = parse_atom_list(&term, "sync_nodes", "nodes")?;
         return Ok(SyncNodesSource::Explicit(nodes));
     }
-    if let Some(inner) = as_tuple(term)
-        && inner.len() == 3
-    {
-        let module = as_atom(&inner[0]).ok_or_else(|| RelupError::BadInstructionField {
-            tag: "sync_nodes",
-            field: "mfa_module",
-            detail: format!("expected atom, found {:?}", term_type_name(&inner[0])),
-        })?;
-        let function = as_atom(&inner[1]).ok_or_else(|| RelupError::BadInstructionField {
-            tag: "sync_nodes",
-            field: "mfa_function",
-            detail: format!("expected atom, found {:?}", term_type_name(&inner[1])),
-        })?;
-        let args: Vec<Term> = match &inner[2] {
-            Term::Nil => Vec::new(),
-            Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
-            _ => {
-                return Err(RelupError::BadInstructionField {
-                    tag: "sync_nodes",
-                    field: "mfa_args",
-                    detail: "expected proper list".to_string(),
-                });
-            }
-        };
-        return Ok(SyncNodesSource::Mfa {
-            module,
-            function,
-            args,
-        });
-    }
-    Err(RelupError::BadInstructionField {
+    // Only the `{M, F, A}` arm consumes, so take its elements in place
+    // rather than routing the whole term through `into_tuple`.
+    let inner = match &mut term {
+        Term::Tuple(inner) if inner.len() == 3 => std::mem::take(inner),
+        other => {
+            return Err(RelupError::BadInstructionField {
+                tag: "sync_nodes",
+                field: "nodes",
+                detail: format!(
+                    "expected [Node] or {{M, F, A}}, found {:?}",
+                    term_type_name(other)
+                ),
+            });
+        }
+    };
+    let mut inner = inner.into_iter();
+    let module_term = take_next(&mut inner);
+    let function_term = take_next(&mut inner);
+    let args_term = take_next(&mut inner);
+
+    let module = as_atom(&module_term).ok_or_else(|| RelupError::BadInstructionField {
         tag: "sync_nodes",
-        field: "nodes",
-        detail: format!(
-            "expected [Node] or {{M, F, A}}, found {:?}",
-            term_type_name(term)
-        ),
+        field: "mfa_module",
+        detail: format!("expected atom, found {:?}", term_type_name(&module_term)),
+    })?;
+    let function = as_atom(&function_term).ok_or_else(|| RelupError::BadInstructionField {
+        tag: "sync_nodes",
+        field: "mfa_function",
+        detail: format!("expected atom, found {:?}", term_type_name(&function_term)),
+    })?;
+    let args = erly_etf::into_list(args_term).map_err(|_| RelupError::BadInstructionField {
+        tag: "sync_nodes",
+        field: "mfa_args",
+        detail: "expected proper list".to_string(),
+    })?;
+    Ok(SyncNodesSource::Mfa {
+        module,
+        function,
+        args,
     })
 }
 
@@ -626,7 +644,7 @@ fn parse_sync_nodes_source(term: &Term) -> Result<SyncNodesSource, RelupError> {
 // apply
 // ---------------------------------------------------------------------------
 
-fn parse_apply(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
+fn parse_apply(elems: Vec<Term>) -> Result<LowLevelInstruction, RelupError> {
     // {apply, {M, F, A}}
     if elems.len() != 2 {
         return Err(RelupError::UnsupportedInstructionShape {
@@ -635,39 +653,39 @@ fn parse_apply(elems: &[Term]) -> Result<LowLevelInstruction, RelupError> {
             actual_arity: elems.len(),
         });
     }
-    let inner = as_tuple(&elems[1]).ok_or_else(|| RelupError::BadInstructionField {
-        tag: "apply",
-        field: "mfa",
-        detail: "expected 3-tuple {M, F, A}".to_string(),
-    })?;
-    if inner.len() != 3 {
-        return Err(RelupError::BadInstructionField {
+    // `A` is an arbitrary argument list, moved out rather than copied.
+    let mfa_term = take_next(&mut elems.into_iter().skip(1));
+    let mut inner = erly_etf::into_tuple(mfa_term, 3)
+        .map_err(|got| RelupError::BadInstructionField {
             tag: "apply",
             field: "mfa",
-            detail: format!("expected 3-tuple, got {}-tuple", inner.len()),
-        });
-    }
-    let module = as_atom(&inner[0]).ok_or_else(|| RelupError::BadInstructionField {
+            detail: match got {
+                erly_etf::TermDescription::Tuple(arity) => {
+                    format!("expected 3-tuple, got {arity}-tuple")
+                }
+                _ => "expected 3-tuple {M, F, A}".to_string(),
+            },
+        })?
+        .into_iter();
+    let module_term = take_next(&mut inner);
+    let function_term = take_next(&mut inner);
+    let args_term = take_next(&mut inner);
+
+    let module = as_atom(&module_term).ok_or_else(|| RelupError::BadInstructionField {
         tag: "apply",
         field: "module",
-        detail: format!("expected atom, found {:?}", term_type_name(&inner[0])),
+        detail: format!("expected atom, found {:?}", term_type_name(&module_term)),
     })?;
-    let function = as_atom(&inner[1]).ok_or_else(|| RelupError::BadInstructionField {
+    let function = as_atom(&function_term).ok_or_else(|| RelupError::BadInstructionField {
         tag: "apply",
         field: "function",
-        detail: format!("expected atom, found {:?}", term_type_name(&inner[1])),
+        detail: format!("expected atom, found {:?}", term_type_name(&function_term)),
     })?;
-    let args: Vec<Term> = match &inner[2] {
-        Term::Nil => Vec::new(),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
-        _ => {
-            return Err(RelupError::BadInstructionField {
-                tag: "apply",
-                field: "args",
-                detail: "expected proper list".to_string(),
-            });
-        }
-    };
+    let args = erly_etf::into_list(args_term).map_err(|_| RelupError::BadInstructionField {
+        tag: "apply",
+        field: "args",
+        detail: "expected proper list".to_string(),
+    })?;
     Ok(LowLevelInstruction::Apply {
         module,
         function,
@@ -776,6 +794,16 @@ fn parse_suspend_timeout(
 // Term shape helpers
 // Mirrors erly_appup::parse::{as_tuple, as_atom, is_proper_list, ...}
 // ---------------------------------------------------------------------------
+
+/// Pull the next element out of an already-arity-checked tuple.
+///
+/// Every call site checks the element count first -- either through
+/// `erly_etf::into_tuple`, which only yields a `Vec` of the requested
+/// arity, or through an explicit `len()` guard -- so the iterator cannot
+/// run dry.
+fn take_next(it: &mut impl Iterator<Item = Term>) -> Term {
+    it.next().expect("element count checked by the caller")
+}
 
 fn as_tuple(term: &Term) -> Option<&Vec<Term>> {
     match term {

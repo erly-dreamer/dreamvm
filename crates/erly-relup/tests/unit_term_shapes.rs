@@ -64,7 +64,7 @@ fn relup_with_upgrade(instr: Term) -> Term {
     ])
 }
 
-fn first_upgrade(term: &Term) -> LowLevelInstruction {
+fn first_upgrade(term: Term) -> LowLevelInstruction {
     let relup = from_term(term).expect("parse failed");
     relup.upgrades[0].instructions[0].clone()
 }
@@ -76,19 +76,19 @@ fn first_upgrade(term: &Term) -> LowLevelInstruction {
 #[test]
 fn test_point_of_no_return() {
     let t = relup_with_upgrade(atom("point_of_no_return"));
-    assert_eq!(first_upgrade(&t), LowLevelInstruction::PointOfNoReturn);
+    assert_eq!(first_upgrade(t), LowLevelInstruction::PointOfNoReturn);
 }
 
 #[test]
 fn test_restart_new_emulator() {
     let t = relup_with_upgrade(atom("restart_new_emulator"));
-    assert_eq!(first_upgrade(&t), LowLevelInstruction::RestartNewEmulator);
+    assert_eq!(first_upgrade(t), LowLevelInstruction::RestartNewEmulator);
 }
 
 #[test]
 fn test_restart_emulator() {
     let t = relup_with_upgrade(atom("restart_emulator"));
-    assert_eq!(first_upgrade(&t), LowLevelInstruction::RestartEmulator);
+    assert_eq!(first_upgrade(t), LowLevelInstruction::RestartEmulator);
 }
 
 // ---------------------------------------------------------------------------
@@ -106,7 +106,7 @@ fn test_load_object_code() {
         ]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::LoadObjectCode {
             application: sym("myapp"),
             vsn: erly_relup::Version("1.0".to_string()),
@@ -130,7 +130,7 @@ fn test_load_brutal_purge() {
         ]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Load(LoadLowInstruction {
             module: sym("mod_a"),
             pre_purge: PurgeKind::BrutalPurge,
@@ -146,7 +146,7 @@ fn test_load_soft_purge() {
         tuple(vec![atom("mod_b"), atom("soft_purge"), atom("soft_purge")]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Load(LoadLowInstruction {
             module: sym("mod_b"),
             pre_purge: PurgeKind::SoftPurge,
@@ -166,7 +166,7 @@ fn test_remove() {
         ]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Remove(RemoveLowInstruction {
             module: sym("old_mod"),
             pre_purge: PurgeKind::BrutalPurge,
@@ -186,7 +186,7 @@ fn test_purge() {
         proper_list(vec![atom("old_mod")]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Purge(vec![sym("old_mod")])
     );
 }
@@ -194,7 +194,7 @@ fn test_purge() {
 #[test]
 fn test_purge_empty() {
     let t = relup_with_upgrade(tuple(vec![atom("purge"), Term::Nil]));
-    assert_eq!(first_upgrade(&t), LowLevelInstruction::Purge(vec![]));
+    assert_eq!(first_upgrade(t), LowLevelInstruction::Purge(vec![]));
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +208,7 @@ fn test_suspend_bare_modules() {
         proper_list(vec![atom("mod_a"), atom("mod_b")]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Suspend(vec![
             SuspendTarget::Module(sym("mod_a")),
             SuspendTarget::Module(sym("mod_b")),
@@ -228,7 +228,7 @@ fn test_suspend_with_timeout() {
         ]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Suspend(vec![
             SuspendTarget::Module(sym("mod_a")),
             SuspendTarget::WithTimeout {
@@ -257,7 +257,7 @@ fn test_suspend_zero_timeout_rejected() {
         atom("suspend"),
         proper_list(vec![tuple(vec![atom("mymod"), Term::SmallInteger(0)])]),
     ]));
-    let err = from_term(&t).unwrap_err();
+    let err = from_term(t).unwrap_err();
     assert!(
         matches!(
             err,
@@ -281,7 +281,7 @@ fn test_resume() {
         proper_list(vec![atom("mod_a"), atom("mod_b")]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Resume(vec![sym("mod_a"), sym("mod_b")])
     );
 }
@@ -293,7 +293,7 @@ fn test_stop() {
         proper_list(vec![atom("obsolete_proc")]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Stop(vec![sym("obsolete_proc")])
     );
 }
@@ -305,7 +305,7 @@ fn test_start() {
         proper_list(vec![atom("new_proc")]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Start(vec![sym("new_proc")])
     );
 }
@@ -321,7 +321,7 @@ fn test_code_change_default_mode() {
         atom("code_change"),
         proper_list(vec![tuple(vec![atom("mod_a"), atom("state_v2")])]),
     ]));
-    let instr = first_upgrade(&t);
+    let instr = first_upgrade(t);
     assert_eq!(
         instr,
         LowLevelInstruction::CodeChange {
@@ -338,7 +338,7 @@ fn test_code_change_explicit_up() {
         atom("up"),
         proper_list(vec![tuple(vec![atom("mod_b"), atom("new_state")])]),
     ]));
-    let instr = first_upgrade(&t);
+    let instr = first_upgrade(t);
     assert_eq!(
         instr,
         LowLevelInstruction::CodeChange {
@@ -355,7 +355,7 @@ fn test_code_change_down() {
         atom("down"),
         proper_list(vec![tuple(vec![atom("mod_c"), atom("old_state")])]),
     ]));
-    let instr = first_upgrade(&t);
+    let instr = first_upgrade(t);
     assert_eq!(
         instr,
         LowLevelInstruction::CodeChange {
@@ -377,7 +377,7 @@ fn test_sync_nodes_explicit() {
         proper_list(vec![atom("node_a"), atom("node_b")]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::SyncNodes {
             id: atom("sync_id_1"),
             nodes: SyncNodesSource::Explicit(vec![sym("node_a"), sym("node_b")]),
@@ -397,7 +397,7 @@ fn test_sync_nodes_mfa() {
         ]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::SyncNodes {
             id: atom("sync_id_2"),
             nodes: SyncNodesSource::Mfa {
@@ -424,7 +424,7 @@ fn test_apply() {
         ]),
     ]));
     assert_eq!(
-        first_upgrade(&t),
+        first_upgrade(t),
         LowLevelInstruction::Apply {
             module: sym("my_mod"),
             function: sym("my_migration"),
@@ -450,6 +450,6 @@ fn test_descr_is_opaque() {
         ])]),
         Term::Nil,
     ]);
-    let relup = from_term(&t).expect("parse failed");
+    let relup = from_term(t).expect("parse failed");
     assert_eq!(relup.upgrades[0].descr, descr_term);
 }

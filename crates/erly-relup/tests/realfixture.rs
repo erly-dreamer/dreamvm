@@ -58,7 +58,7 @@ fn test_all_fixtures_parse_and_print() {
         let term = decode_with_prefix(&bytes)
             .unwrap_or_else(|e| panic!("ETF decode failed for {:?}: {e}", entry.description));
 
-        let relup = from_term(&term)
+        let relup = from_term(term)
             .unwrap_or_else(|e| panic!("from_term failed for {:?}: {e}", entry.description));
 
         let printed = print_relup(&relup)
@@ -176,7 +176,7 @@ fn test_fixture_coverage() {
     for entry in &entries {
         let bytes = hex_decode(&entry.etf_hex);
         let term = decode_with_prefix(&bytes).expect("ETF decode");
-        let relup = from_term(&term).expect("from_term");
+        let relup = from_term(term).expect("from_term");
 
         match entry.description.as_str() {
             "minimal" => {

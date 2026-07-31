@@ -59,7 +59,8 @@
 //!
 //! ## Main entry points
 //!
-//! - [`from_term`] - parse an [`erly_etf::Term`] into a [`Relup`].
+//! - [`from_term`] - parse an [`erly_etf::Term`] into a [`Relup`],
+//!   consuming the term.
 //! - [`from_source_bytes`] - parse `.relup` source bytes directly
 //!   (composes `erly-erl-term`'s source parser with [`from_term`]).
 //! - [`print_relup`] / [`print_low_level_instruction`] - render a [`Relup`]
@@ -127,8 +128,15 @@ pub use erly_appup::{
 /// consumption). Only low-level instructions are accepted; high-level
 /// appup tags surface as [`RelupError::HighLevelInstructionInRelup`].
 ///
+/// Takes the term by value so the parser can move the subterms it keeps
+/// -- each script entry's `Descr`, `code_change` extras, `sync_nodes`
+/// ids, and `sync_nodes` / `apply` argument lists are all arbitrary user
+/// terms -- rather than deep-copying each one. Callers who need the input
+/// term afterwards clone before calling. Same contract as
+/// `erly_erl_ast::parse_forms`.
+///
 /// Errors carry no source positions -- `.relup` terms have none.
-pub fn from_term(term: &erly_etf::Term) -> Result<Relup, RelupError> {
+pub fn from_term(term: erly_etf::Term) -> Result<Relup, RelupError> {
     parse::from_term(term)
 }
 
@@ -140,5 +148,5 @@ pub fn from_term(term: &erly_etf::Term) -> Result<Relup, RelupError> {
 pub fn from_source_bytes(bytes: &[u8]) -> Result<Relup, RelupError> {
     let term =
         erly_erl_term::parse_term(bytes).map_err(|source| RelupError::SourceParse { source })?;
-    from_term(&term)
+    from_term(term)
 }
