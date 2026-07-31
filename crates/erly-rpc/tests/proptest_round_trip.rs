@@ -221,7 +221,7 @@ proptest! {
         let alias = extract_alias_from_reg_send(&msg);
         let event = alias_send_event(&alias, reply.clone());
 
-        let matched = rpc.on_event(&event);
+        let matched = rpc.on_event(event);
         prop_assert_eq!(matched, Some(id));
 
         match rpc.poll(id) {
@@ -248,7 +248,7 @@ proptest! {
         let alias = extract_alias_from_reg_send(&msg);
         let event = alias_send_event(&alias, reply.clone());
 
-        let matched = rpc.on_event(&event);
+        let matched = rpc.on_event(event);
         prop_assert_eq!(matched, Some(id));
 
         match rpc.poll(id) {
@@ -275,7 +275,7 @@ proptest! {
         let alias = extract_alias_from_reg_send(&msg);
         let event = altact_alias_send_event(&alias, reply.clone());
 
-        let matched = rpc.on_event(&event);
+        let matched = rpc.on_event(event);
         prop_assert_eq!(matched, Some(id));
 
         match rpc.poll(id) {
@@ -301,7 +301,7 @@ proptest! {
         let alias = extract_alias_from_reg_send(&msg);
         let event = alias_send_event(&alias, reply.clone());
 
-        let matched = rpc.on_event(&event);
+        let matched = rpc.on_event(event);
         prop_assert_eq!(matched, Some(id));
 
         match rpc.poll(id) {
@@ -325,7 +325,7 @@ proptest! {
         let alias = extract_alias_from_send(&msg)?;
 
         let event = alias_send_event(&alias, reply.clone());
-        let matched = rpc.on_event(&event);
+        let matched = rpc.on_event(event);
         prop_assert_eq!(matched, Some(id));
 
         match rpc.poll(id) {
@@ -350,7 +350,7 @@ proptest! {
         let alias = extract_alias_from_send(&msg)?;
 
         let event = altact_alias_send_event(&alias, reply.clone());
-        let matched = rpc.on_event(&event);
+        let matched = rpc.on_event(event);
         prop_assert_eq!(matched, Some(id));
 
         match rpc.poll(id) {
@@ -392,7 +392,7 @@ proptest! {
             trace_token: None,
         }));
 
-        let matched = rpc.on_event(&reply_event);
+        let matched = rpc.on_event(reply_event);
         prop_assert_eq!(matched, Some(id));
 
         match rpc.poll(id) {
@@ -435,7 +435,7 @@ proptest! {
         prop_assert_ne!(alias_a.clone(), alias_b.clone(), "aliases must be distinct across calls");
 
         // Reply b first.
-        rpc.on_event(&alias_send_event(&alias_b, reply_b.clone()));
+        rpc.on_event(alias_send_event(&alias_b, reply_b.clone()));
         // a is still pending.
         prop_assert_eq!(rpc.poll(id_a), Status::Pending);
         // b is ready with its own reply.
@@ -447,7 +447,7 @@ proptest! {
         }
 
         // Now reply a.
-        rpc.on_event(&alias_send_event(&alias_a, reply_a.clone()));
+        rpc.on_event(alias_send_event(&alias_a, reply_a.clone()));
         match rpc.poll(id_a) {
             Status::Ready(got) => prop_assert_eq!(got, reply_a),
             other => return Err(TestCaseError::fail(
@@ -629,7 +629,7 @@ proptest! {
             trace_token: None,
         }));
 
-        let matched = rpc.on_event(&spawn_reply_event);
+        let matched = rpc.on_event(spawn_reply_event);
         prop_assert_eq!(matched, Some(id));
 
         match rpc.poll(id) {

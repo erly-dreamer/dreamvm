@@ -499,7 +499,7 @@ fn on_event_matches_alias_send_reply() {
     // The remote rex's pid -- arbitrary; on_event ignores AliasSend.from.
     let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
     let event = alias_send_reply_event(&rex_pid, &alias, Term::Atom(Atom::known("erly@host")));
-    assert_eq!(r.on_event(&event), Some(id));
+    assert_eq!(r.on_event(event), Some(id));
 }
 
 #[test]
@@ -509,7 +509,7 @@ fn on_event_alias_send_transitions_to_ready_with_reply() {
     let alias = extract_alias(&msg).clone();
     let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
     let reply = Term::Atom(Atom::known("erly@host"));
-    r.on_event(&alias_send_reply_event(&rex_pid, &alias, reply.clone()));
+    r.on_event(alias_send_reply_event(&rex_pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
         other => panic!("expected Ready, got {other:?}"),
@@ -523,7 +523,7 @@ fn on_event_alias_send_ignores_unknown_alias() {
     let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
     let stranger = Ref::new(Atom::known("erly@host"), 7, &[999, 0, 1]).unwrap();
     let event = alias_send_reply_event(&rex_pid, &stranger, Term::Nil);
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
 }
 
 /// Build the inbound reply event a modern OTP-28+ peer delivers via
@@ -554,7 +554,7 @@ fn on_event_matches_altact_alias_reply() {
     let alias = extract_alias(&msg).clone();
     let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
     let event = altact_alias_reply_event(&rex_pid, &alias, Term::Atom(Atom::known("erly@host")));
-    assert_eq!(r.on_event(&event), Some(id));
+    assert_eq!(r.on_event(event), Some(id));
 }
 
 #[test]
@@ -564,7 +564,7 @@ fn on_event_altact_alias_reply_transitions_to_ready_with_reply() {
     let alias = extract_alias(&msg).clone();
     let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
     let reply = Term::Atom(Atom::known("erly@host"));
-    r.on_event(&altact_alias_reply_event(&rex_pid, &alias, reply.clone()));
+    r.on_event(altact_alias_reply_event(&rex_pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
         other => panic!("expected Ready, got {other:?}"),
@@ -590,7 +590,7 @@ fn on_event_altact_exit_signal_is_not_a_reply() {
         payload: Term::Tuple(vec![alias_tag, Term::Atom(Atom::known("killed"))]),
         trace_token: None,
     }));
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
     assert!(matches!(r.poll(id), Status::Pending));
 }
 
@@ -611,7 +611,7 @@ fn on_event_alias_send_ignores_message_with_wrong_alias_atom() {
         message: Term::Tuple(vec![bad_tag, Term::Nil]),
         trace_token: None,
     }));
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
 }
 
 #[test]
@@ -637,7 +637,7 @@ fn on_event_alias_send_rejects_inner_ref_mismatched_with_wire_alias() {
         message: Term::Tuple(vec![bad_envelope, Term::Atom(Atom::known("reply"))]),
         trace_token: None,
     }));
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
     // Pending must remain unmatched.
     assert_eq!(r.poll(id), Status::Pending);
 }
@@ -653,7 +653,7 @@ fn on_event_matches_pending_alias_and_returns_the_pending_id() {
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
     let event = reply_event(&pid, &alias, Term::Atom(Atom::known("erly@host")));
-    let matched = r.on_event(&event);
+    let matched = r.on_event(event);
     assert_eq!(matched, Some(id));
 }
 
@@ -664,7 +664,7 @@ fn on_event_transitions_pending_to_ready_with_reply_term() {
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
     let reply = Term::Atom(Atom::known("erly@host"));
-    r.on_event(&reply_event(&pid, &alias, reply.clone()));
+    r.on_event(reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
         other => panic!("expected Status::Ready, got {other:?}"),
@@ -678,7 +678,7 @@ fn on_event_ignores_send_to_a_different_pid() {
     let alias = extract_alias(&msg).clone();
     let other_pid = Pid::new(Atom::known("other@host"), 0, 0, 7);
     let event = reply_event(&other_pid, &alias, Term::Nil);
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
 }
 
 #[test]
@@ -697,7 +697,7 @@ fn on_event_ignores_send_with_proper_list_first_element() {
         message: Term::Tuple(vec![proper_list, Term::Nil]),
         trace_token: None,
     }));
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
 }
 
 #[test]
@@ -707,7 +707,7 @@ fn on_event_ignores_send_with_unknown_alias() {
     let pid = r.self_pid().clone();
     let stranger = Ref::new(Atom::known("erly@host"), 7, &[999, 0, 1]).unwrap();
     let event = reply_event(&pid, &stranger, Term::Nil);
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
 }
 
 #[test]
@@ -715,7 +715,7 @@ fn on_event_ignores_non_send_dist_event() {
     let mut r = rpc();
     let _ = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let event = DistEvent::Tick;
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
 }
 
 #[test]
@@ -729,13 +729,9 @@ fn on_event_silently_drops_a_duplicate_reply_for_the_same_alias() {
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    let first = r.on_event(&reply_event(&pid, &alias, Term::Atom(Atom::known("first"))));
+    let first = r.on_event(reply_event(&pid, &alias, Term::Atom(Atom::known("first"))));
     assert_eq!(first, Some(id));
-    let second = r.on_event(&reply_event(
-        &pid,
-        &alias,
-        Term::Atom(Atom::known("second")),
-    ));
+    let second = r.on_event(reply_event(&pid, &alias, Term::Atom(Atom::known("second"))));
     assert_eq!(second, None);
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, Term::Atom(Atom::known("first"))),
@@ -759,7 +755,7 @@ fn on_event_ignores_message_whose_first_alias_atom_is_wrong() {
         message: Term::Tuple(vec![bad_tag, Term::Nil]),
         trace_token: None,
     }));
-    assert_eq!(r.on_event(&event), None);
+    assert_eq!(r.on_event(event), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -779,7 +775,7 @@ fn poll_returns_ready_then_unknown_after_one_read() {
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    r.on_event(&reply_event(
+    r.on_event(reply_event(
         &pid,
         &alias,
         Term::Atom(Atom::known("erly@host")),
@@ -801,7 +797,7 @@ fn poll_returns_unknown_for_never_issued_id() {
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    r.on_event(&reply_event(&pid, &alias, Term::Nil));
+    r.on_event(reply_event(&pid, &alias, Term::Nil));
     assert!(matches!(r.poll(id), Status::Ready(_)));
     assert_eq!(r.poll(id), Status::Unknown);
 }
@@ -820,12 +816,12 @@ fn two_concurrent_calls_match_independently_in_either_order() {
     let pid = r.self_pid().clone();
 
     // Reply to b first.
-    r.on_event(&reply_event(&pid, &alias_b, Term::Nil));
+    r.on_event(reply_event(&pid, &alias_b, Term::Nil));
     assert_eq!(r.poll(id_a), Status::Pending);
     assert!(matches!(r.poll(id_b), Status::Ready(_)));
 
     // Then a.
-    r.on_event(&reply_event(
+    r.on_event(reply_event(
         &pid,
         &alias_a,
         Term::Atom(Atom::known("erly@host")),
@@ -904,7 +900,7 @@ fn block_call_registers_pending_state_and_polls_correctly() {
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
     let reply = Term::Atom(Atom::known("reply_value"));
-    r.on_event(&reply_event(&pid, &alias, reply.clone()));
+    r.on_event(reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
         other => panic!("expected Ready after reply, got {other:?}"),
@@ -962,7 +958,7 @@ fn call_with_gleader_registers_pending_and_polls_correctly() {
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
     let reply = Term::Atom(Atom::known("ok"));
-    r.on_event(&reply_event(&pid, &alias, reply.clone()));
+    r.on_event(reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
         other => panic!("expected Ready, got {other:?}"),
@@ -1020,7 +1016,7 @@ fn block_call_with_gleader_registers_pending_and_polls_correctly() {
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
     let reply = Term::Atom(Atom::known("ok"));
-    r.on_event(&reply_event(&pid, &alias, reply.clone()));
+    r.on_event(reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
         other => panic!("expected Ready, got {other:?}"),
@@ -1182,7 +1178,7 @@ fn on_disconnect_drains_awaiting_but_preserves_ready_replies() {
     // disconnect, WITHOUT polling it (polling would consume it).
     let alias = extract_alias(&msg_ready).clone();
     let pid = r.self_pid().clone();
-    r.on_event(&reply_event(&pid, &alias, Term::Nil));
+    r.on_event(reply_event(&pid, &alias, Term::Nil));
     // Now: id_awaiting is Awaiting, id_ready is Ready (reply already arrived).
 
     let drained = r.on_disconnect();
@@ -1231,7 +1227,7 @@ fn on_event_closed_drains_pending_state_and_polls_return_unknown() {
     let (id_a, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let (id_b, _) = r.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
 
-    let pending = r.on_event(&DistEvent::Closed {
+    let pending = r.on_event(DistEvent::Closed {
         reason: NodeDownReason::ConnectionClosed,
     });
     assert!(
@@ -1249,7 +1245,7 @@ fn on_event_closed_drains_pending_state_and_polls_return_unknown() {
 #[test]
 fn on_event_closed_on_empty_state_is_a_noop_with_unknown_for_unknown_ids() {
     let mut r = rpc();
-    let pending = r.on_event(&DistEvent::Closed {
+    let pending = r.on_event(DistEvent::Closed {
         reason: NodeDownReason::ConnectionClosed,
     });
     assert!(pending.is_none());
@@ -1264,7 +1260,7 @@ fn close_reason_is_none_until_closed_event_observed() {
 #[test]
 fn close_reason_is_set_after_closed_event_and_carries_reason() {
     let mut r = rpc();
-    let _ = r.on_event(&DistEvent::Closed {
+    let _ = r.on_event(DistEvent::Closed {
         reason: NodeDownReason::NetTickTimeout,
     });
     assert_eq!(r.close_reason(), Some(&NodeDownReason::NetTickTimeout));
@@ -1276,10 +1272,10 @@ fn close_reason_keeps_first_reason_when_multiple_close_events_observed() {
     // against a misbehaving adapter is cheap and the first reason is the
     // genuine cause -- subsequent ones are noise.
     let mut r = rpc();
-    let _ = r.on_event(&DistEvent::Closed {
+    let _ = r.on_event(DistEvent::Closed {
         reason: NodeDownReason::NetTickTimeout,
     });
-    let _ = r.on_event(&DistEvent::Closed {
+    let _ = r.on_event(DistEvent::Closed {
         reason: NodeDownReason::ConnectionClosed,
     });
     assert_eq!(r.close_reason(), Some(&NodeDownReason::NetTickTimeout));
@@ -1340,7 +1336,7 @@ fn server_call_reply_matched_by_reply_wrapper_in_three_tuple() {
         message: Term::Tuple(vec![reply_wrapper, node, pong.clone()]),
         trace_token: None,
     }));
-    let matched = r.on_event(&reply_event);
+    let matched = r.on_event(reply_event);
     assert_eq!(
         matched,
         Some(id),
@@ -1365,7 +1361,7 @@ fn server_call_ignores_reply_with_wrong_wrapper() {
         message: Term::Tuple(vec![wrong_wrapper, Term::Nil, Term::Nil]),
         trace_token: None,
     }));
-    assert_eq!(r.on_event(&event), None, "wrong wrapper must not match");
+    assert_eq!(r.on_event(event), None, "wrong wrapper must not match");
     assert_eq!(r.poll(id), Status::Pending, "pending still waiting");
 }
 
@@ -1450,7 +1446,7 @@ fn gen_server_call_reply_matched_via_alias_mref() {
 
     let pid = r.self_pid().clone();
     let reply = Term::Atom(Atom::known("ok"));
-    r.on_event(&reply_event(&pid, &gen_alias, reply.clone()));
+    r.on_event(reply_event(&pid, &gen_alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
         other => panic!("expected Ready, got {other:?}"),
@@ -1788,7 +1784,7 @@ fn erpc_call_monitor_p_exit_with_return_resolves_to_ready() {
         reason: reason.clone(),
     }));
 
-    let matched = r.on_event(&event);
+    let matched = r.on_event(event);
     assert_eq!(matched, Some(id), "MonitorPExit must resolve the pending");
 
     match r.poll(id) {
@@ -1823,7 +1819,7 @@ fn erpc_call_spawn_reply_error_resolves_to_ready() {
         trace_token: None,
     }));
 
-    let matched = r.on_event(&event);
+    let matched = r.on_event(event);
     assert_eq!(
         matched,
         Some(id),
@@ -1854,7 +1850,7 @@ fn erpc_call_spawn_reply_spawned_advances_to_awaiting_execute() {
     }));
 
     // SpawnReply::Spawned should NOT resolve the pending.
-    let matched = r.on_event(&event);
+    let matched = r.on_event(event);
     assert_eq!(matched, None, "SpawnReply::Spawned must not resolve yet");
     assert_eq!(r.poll(id), Status::Pending, "still pending after Spawned");
 
@@ -1903,11 +1899,11 @@ fn erpc_call_duplicate_spawned_does_not_destroy_pending() {
     };
 
     // First Spawned: advances to AwaitingExecute.
-    let _ = r.on_event(&make_spawned());
+    let _ = r.on_event(make_spawned());
     assert_eq!(r.debug_pending_variant(id), Some("AwaitingExecute"));
 
     // Second Spawned (duplicate / late): must NOT destroy the entry.
-    let _ = r.on_event(&make_spawned());
+    let _ = r.on_event(make_spawned());
     assert_eq!(
         r.debug_pending_variant(id),
         Some("AwaitingExecute"),
@@ -1949,7 +1945,7 @@ fn erpc_call_payload_monitor_p_exit_resolves_like_monitor_p_exit() {
         reason,
     }));
 
-    let matched = r.on_event(&event);
+    let matched = r.on_event(event);
     assert_eq!(matched, Some(id));
     assert!(matches!(r.poll(id), Status::Ready(_)));
 }
@@ -2050,7 +2046,7 @@ fn cancel_ready_returns_ready_and_entry_is_gone() {
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    r.on_event(&reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
+    r.on_event(reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
     // Reply arrived but not yet polled.
     let status = r.cancel(id);
     assert!(
@@ -2087,7 +2083,7 @@ fn double_cancel_legacy_then_late_reply_is_dropped_not_resurrected() {
     r.cancel(id);
 
     // Late reply must be silently dropped (alias_index has no entry for alias).
-    let matched = r.on_event(&reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
+    let matched = r.on_event(reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
     assert_eq!(
         matched, None,
         "late reply after cancel must be dropped (alias index cleaned)"
@@ -2132,7 +2128,7 @@ fn double_cancel_erpc_then_late_monitor_exit_is_dropped_not_resurrected() {
         ref_: request_id.clone(),
         reason,
     }));
-    let matched = r.on_event(&event);
+    let matched = r.on_event(event);
     assert_eq!(
         matched, None,
         "late MonitorPExit after double-cancel must be dropped"
@@ -2171,7 +2167,7 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
         ref_: request_id.clone(),
         reason,
     }));
-    let matched = r.on_event(&event);
+    let matched = r.on_event(event);
     assert_eq!(
         matched, None,
         "MonitorPExit with mismatched result_ref must be dropped"
@@ -2194,7 +2190,7 @@ fn cancel_cleans_alias_index_so_inbound_reply_is_silently_dropped() {
     r.cancel(id);
 
     // A reply arriving after cancel must be silently dropped (no PendingId returned).
-    let result = r.on_event(&reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
+    let result = r.on_event(reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
     assert_eq!(result, None, "reply after cancel must be silently dropped");
 
     // Entry is gone; poll returns Unknown.
@@ -2238,7 +2234,7 @@ fn cancel_erpc_pending_is_silently_dropped_on_monitor_p_exit() {
         ref_: request_id.clone(),
         reason,
     }));
-    let matched = r.on_event(&event);
+    let matched = r.on_event(event);
     assert_eq!(matched, None, "cancelled erpc reply must be dropped");
     assert_eq!(r.poll(id), Status::Unknown);
 }
@@ -2284,7 +2280,7 @@ fn cancelled_erpc_spawned_and_monitor_exit_are_both_dropped() {
         result: SpawnResult::Spawned(worker_pid.clone()),
         trace_token: None,
     }));
-    let matched = r.on_event(&spawned_event);
+    let matched = r.on_event(spawned_event);
     assert_eq!(
         matched, None,
         "SpawnReply::Spawned for cancelled erpc must not resolve"
@@ -2303,7 +2299,7 @@ fn cancelled_erpc_spawned_and_monitor_exit_are_both_dropped() {
         ref_: request_id.clone(),
         reason,
     }));
-    let matched = r.on_event(&monitor_event);
+    let matched = r.on_event(monitor_event);
     assert_eq!(
         matched, None,
         "MonitorPExit for cancelled erpc must not resolve"
@@ -2509,7 +2505,7 @@ fn monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc() {
     }));
 
     // No pending family matches; the event yields no PendingId.
-    assert!(r.on_event(&event).is_none());
+    assert!(r.on_event(event).is_none());
 
     // But it must have enqueued a MONITOR_P_EXIT auto-reply.
     let out = r
@@ -2562,7 +2558,7 @@ fn monitor_p_targeting_unrelated_pid_does_not_enqueue_auto_reply() {
         ref_: mref,
     }));
 
-    assert!(r.on_event(&event).is_none());
+    assert!(r.on_event(event).is_none());
     assert!(
         r.take_outbound().is_none(),
         "MONITOR_P against an unrelated pid is not our concern"
@@ -2583,7 +2579,7 @@ fn monitor_p_with_atom_target_does_not_enqueue_auto_reply() {
         ref_: mref,
     }));
 
-    assert!(r.on_event(&event).is_none());
+    assert!(r.on_event(event).is_none());
     assert!(r.take_outbound().is_none());
 }
 
@@ -2598,7 +2594,7 @@ fn on_disconnect_drains_pending_outbound_auto_replies() {
         to: MonitorTarget::Pid(r.self_pid().clone()),
         ref_: mref,
     }));
-    let _ = r.on_event(&event);
+    let _ = r.on_event(event);
 
     // Consumer disconnects before draining the auto-reply; the queue is
     // cleared so a reconnected Rpc does not resurrect stale messages.

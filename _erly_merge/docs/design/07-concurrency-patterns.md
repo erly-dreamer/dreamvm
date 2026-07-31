@@ -211,7 +211,7 @@ impl AsyncAdapter for SmolAdapter {
 async fn drive_rpc<A: AsyncAdapter>(adapter: &mut A, rpc: &mut Rpc) {
     loop {
         let ev = adapter.poll().await?;
-        if let Some(id) = rpc.on_event(&ev) {
+        if let Some(id) = rpc.on_event(ev) {
             // signal the appropriate waker
         }
         while let Some(out) = rpc.take_outbound() {

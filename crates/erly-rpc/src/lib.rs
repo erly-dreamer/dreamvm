@@ -33,7 +33,7 @@
 //! // Hand `outbound` to your dist adapter, then feed each inbound
 //! // DistEvent to the state machine until it reports a match.
 //! while let Some(event) = next_peer_event() {
-//!     if rpc.on_event(&event).is_some() {
+//!     if rpc.on_event(event).is_some() {
 //!         break;
 //!     }
 //! }

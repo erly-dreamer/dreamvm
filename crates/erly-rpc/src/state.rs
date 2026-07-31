@@ -11,7 +11,7 @@ use std::time::Duration;
 use erly_erldist::{
     AltactTarget, DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnOption, SpawnResult,
 };
-use erly_etf::Term;
+use erly_etf::{Term, into_tuple};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::{LocalCaller, SpawnNotNegotiated};
@@ -977,19 +977,21 @@ impl Rpc {
     /// match the alias tag, confirm the inner reference equals the signal's
     /// alias, and resolve the pending entry. Returns `None` (ignore) on any
     /// shape mismatch or if the alias is not pending.
-    fn correlate_alias_reply(&mut self, alias: &Ref, message: &Term) -> Option<PendingId> {
-        let Term::Tuple(elements) = message else {
-            return None;
-        };
-        if elements.len() != 2 {
-            return None;
-        }
+    ///
+    /// `message` is taken by value: the reply slot is the caller's RPC result
+    /// and is moved out rather than deep-copied. A shape mismatch drops the
+    /// term, which is what "ignore" means here -- there is no diagnostic to
+    /// build, because an unrecognised inbound signal is not an error.
+    fn correlate_alias_reply(&mut self, alias: &Ref, message: Term) -> Option<PendingId> {
+        let mut elements = into_tuple(message, 2).ok()?;
         let inner_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
         if inner_ref != alias {
             return None;
         }
-        let reply = elements[1].clone();
         let pending_id = self.alias_index.remove(alias)?;
+        let reply = elements
+            .pop()
+            .expect("into_tuple(_, 2) yields two elements");
         self.resolve_if_not_cancelled(pending_id, reply)
     }
 
@@ -1019,26 +1021,37 @@ impl Rpc {
     /// On a reply match the pending entry transitions to `Ready(reply)`
     /// and the [`PendingId`] is returned. All other shapes are ignored;
     /// returns `None`.
-    pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
-        if let DistEvent::Closed { reason } = event {
-            // Remember the close so subsequent driver-loop calls short-circuit
-            // to `NodeDown` instead of routing through an adapter-error path.
-            // Keep the first reason if we somehow see multiple closes -- the
-            // first one is the genuine cause.
-            if self.close_reason.is_none() {
-                self.close_reason = Some(reason.clone());
+    ///
+    /// The event is taken **by value**. Every reply shape above carries the
+    /// caller's RPC result -- an arbitrary term of arbitrary size -- and
+    /// ownership lets the state machine move it into the pending entry
+    /// instead of deep-copying it out of a borrow on every reply. Adapters
+    /// hand out `Vec<DistEvent>` from `poll`, so drive loops already own
+    /// what they feed here; iterate `for ev in events`, not `&events`.
+    /// A caller that also needs to inspect the event (for
+    /// [`DistEvent::Closed`], typically) reads what it needs before the
+    /// call, or uses [`Rpc::close_reason`] after it.
+    pub fn on_event(&mut self, event: DistEvent) -> Option<PendingId> {
+        let msg = match event {
+            DistEvent::Closed { reason } => {
+                // Remember the close so subsequent driver-loop calls
+                // short-circuit to `NodeDown` instead of routing through an
+                // adapter-error path. Keep the first reason if we somehow see
+                // multiple closes -- the first one is the genuine cause.
+                if self.close_reason.is_none() {
+                    self.close_reason = Some(reason);
+                }
+                let _ = self.on_disconnect();
+                return None;
             }
-            let _ = self.on_disconnect();
-            return None;
-        }
-        let DistEvent::Message(msg) = event else {
-            return None;
+            DistEvent::Message(msg) => msg,
+            _ => return None,
         };
 
-        match msg.as_ref() {
+        match *msg {
             // --- canonical OTP alias-send reply (DOP_ALIAS_SEND, op 33) ---
             DistMessage::AliasSend { alias, message, .. } => {
-                self.correlate_alias_reply(alias, message)
+                self.correlate_alias_reply(&alias, message)
             }
 
             // --- modern alias-send reply (DOP_ALTACT_SIG_SEND, op 37) ---
@@ -1055,24 +1068,32 @@ impl Rpc {
                 is_exit: false,
                 payload,
                 ..
-            } => self.correlate_alias_reply(alias, payload),
+            } => self.correlate_alias_reply(&alias, payload),
 
             // --- legacy Send reply (alias-mref) and server_call reply ---
-            DistMessage::Send { to, message, .. } if to == &self.self_pid => {
-                // First, try alias-mref shape: {[alias|Mref], Reply}
-                if let Term::Tuple(elements) = message {
+            DistMessage::Send {
+                to, mut message, ..
+            } if to == self.self_pid => {
+                // Two accepted shapes with different arities share this arm, so
+                // the term cannot go to `into_tuple` (which consumes on an
+                // arity mismatch and would destroy the 3-tuple candidate while
+                // testing for the 2-tuple one). Inspect through `&mut` and pop
+                // the reply slot -- the last element in both shapes -- out of
+                // the tuple in place. Nothing is deep-copied either way.
+                if let Term::Tuple(elements) = &mut message {
+                    // First, try alias-mref shape: {[alias|Mref], Reply}
                     if elements.len() == 2
                         && let Some(alias_ref) = match_alias_tag(&elements[0], &self.alias_atom)
                     {
-                        let reply = elements[1].clone();
                         let pending_id = self.alias_index.remove(alias_ref)?;
+                        let reply = elements.pop().expect("2-tuple has a second element");
                         return self.resolve_if_not_cancelled(pending_id, reply);
                     }
                     // server_call shape: {reply_wrapper, Node, Reply} (3-tuple)
                     if elements.len() == 3
                         && let Some(pending_id) = self.find_server_call_pending(&elements[0])
                     {
-                        let reply = elements[2].clone();
+                        let reply = elements.pop().expect("3-tuple has a third element");
                         return self.resolve_if_not_cancelled(pending_id, reply);
                     }
                 }
@@ -1084,11 +1105,11 @@ impl Rpc {
             DistMessage::SpawnReply {
                 request_id, result, ..
             } => {
-                let pending_id = *self.spawn_index.get(request_id)?;
+                let pending_id = *self.spawn_index.get(&request_id)?;
                 match result {
                     SpawnResult::Error(reason) => {
-                        self.spawn_index.remove(request_id);
-                        let reply = Term::Atom(reason.clone());
+                        self.spawn_index.remove(&request_id);
+                        let reply = Term::Atom(reason);
                         match self.pending.remove(&pending_id) {
                             None => {
                                 // Pending vanished (cancelled and index already
@@ -1124,7 +1145,7 @@ impl Rpc {
                                     PendingEntry::AwaitingExecute {
                                         request_id: req,
                                         result_ref,
-                                        worker: worker_pid.clone(),
+                                        worker: worker_pid,
                                     },
                                 );
                             }
@@ -1159,11 +1180,11 @@ impl Rpc {
                 from,
                 to: MonitorTarget::Pid(target),
                 ref_,
-            } if target == &self.self_pid => {
+            } if target == self.self_pid => {
                 self.outbound.push_back(DistMessage::MonitorPExit {
                     from: MonitorTarget::Pid(self.self_pid.clone()),
-                    to: from.clone(),
-                    ref_: ref_.clone(),
+                    to: from,
+                    ref_,
                     reason: Term::Atom(self.noproc_atom.clone()),
                 });
                 None
@@ -1171,12 +1192,12 @@ impl Rpc {
 
             // --- erpc MonitorPExit (worker exited) ---
             DistMessage::MonitorPExit { ref_, reason, .. } => {
-                self.handle_monitor_exit(ref_, reason)
+                self.handle_monitor_exit(&ref_, reason)
             }
 
             // --- erpc PayloadMonitorPExit (worker exited, payload variant) ---
             DistMessage::PayloadMonitorPExit { ref_, reason, .. } => {
-                self.handle_monitor_exit(ref_, reason)
+                self.handle_monitor_exit(&ref_, reason)
             }
 
             _ => None,
@@ -1519,7 +1540,12 @@ impl Rpc {
     }
 
     /// Handle `MonitorPExit` or `PayloadMonitorPExit` events for the erpc path.
-    fn handle_monitor_exit(&mut self, ref_: &Ref, reason: &Term) -> Option<PendingId> {
+    ///
+    /// `reason` is the erpc worker's exit reason, which carries the caller's
+    /// result term; it is taken by value and moved into the pending entry.
+    /// The result-ref validation below runs against a borrow first, so a
+    /// rejected event is dropped intact rather than half-consumed.
+    fn handle_monitor_exit(&mut self, ref_: &Ref, reason: Term) -> Option<PendingId> {
         let pending_id = *self.spawn_index.get(ref_)?;
 
         // Result-ref validation. The spawn ref correlates the monitor event to
@@ -1530,7 +1556,7 @@ impl Rpc {
         // either way, drop it and leave the pending state intact so a real
         // reply can still resolve it.
         if let Some(stored) = self.stored_result_ref_for(pending_id)
-            && let Term::Tuple(elems) = reason
+            && let Term::Tuple(elems) = &reason
             && elems.len() >= 3
             && let Term::Reference(embedded) = &elems[0]
             && embedded != &stored
@@ -1540,7 +1566,6 @@ impl Rpc {
 
         self.spawn_index.remove(ref_);
 
-        let reply = reason.clone();
         match self.pending.remove(&pending_id) {
             None => {
                 // Pending entry vanished: either cancelled (cancel cleaned
@@ -1551,7 +1576,7 @@ impl Rpc {
             }
             Some(_) => {
                 self.pending
-                    .insert(pending_id, PendingEntry::Ready { reply });
+                    .insert(pending_id, PendingEntry::Ready { reply: reason });
                 Some(pending_id)
             }
         }

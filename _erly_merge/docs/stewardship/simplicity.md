@@ -215,10 +215,10 @@ struct Rpc {
 }
 
 impl Rpc {
-    pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
+    pub fn on_event(&mut self, event: DistEvent) -> Option<PendingId> {
         // ... existing handling ...
-        if needs_auto_reply(event, &self.self_pid) {
-            self.outbound.push_back(build_auto_reply(event));
+        if needs_auto_reply(&event, &self.self_pid) {
+            self.outbound.push_back(build_auto_reply(&event));
         }
         // ...
     }

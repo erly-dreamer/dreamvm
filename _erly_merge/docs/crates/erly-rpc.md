@@ -383,9 +383,18 @@ on which constructor was used.
   were cleaned at cancel time) and is silently dropped at the
   index-miss arm. There is no race window because there is no
   concurrent observer.
-- `pub fn Rpc::on_event(&mut self, event: &DistEvent) -> Option<PendingId>`
+- `pub fn Rpc::on_event(&mut self, event: DistEvent) -> Option<PendingId>`
   -- inspects an inbound event from `Connection::feed_bytes`
-  and matches against pending calls. Seven event shapes are
+  and matches against pending calls. The event is taken **by
+  value**: every reply shape carries the caller's result term,
+  and ownership lets the state machine move that term into the
+  pending entry rather than deep-copy it out of a borrow on
+  every reply. Adapters hand out `Vec<DistEvent>` from `poll`,
+  so drive loops already own what they feed here -- iterate
+  `for ev in events`, not `&events`. A loop that also needs to
+  inspect the event (for `DistEvent::Closed`, typically) reads
+  what it needs before the call, or uses `close_reason()`
+  after it. Seven event shapes are
   recognised (see `state.rs` `Rpc::on_event`):
   1. `DistEvent::Closed` -- the dist channel has closed. The
      handler calls `self.on_disconnect()` internally, draining
@@ -999,20 +1008,33 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
     `self_pid` whose first message element is an improper
     list `[alias | Mref]`?". Budget: under 1 microsecond per
     non-matching event, under 3 microseconds per matching
-    event including the `HashMap::remove`.
+    event including the `HashMap::remove`. The budget is
+    independent of reply size: `on_event` takes its
+    `DistEvent` by value and moves the reply term into the
+    pending entry, so a 1 MiB binary result costs the same as
+    an atom.
 - **Allocation posture.** Each call allocates one `Reference`
   (in `erly-symbols`) plus one `HashMap` entry plus a
   `Vec<u8>` for the encoded `DistMessage` (allocated by
   `Connection::send`, not us). The pending map's capacity
   grows with outstanding calls; callers hold the
   high-water-mark.
-- **Benchmarks.** Deferred for v0.1 per the same posture as
-  `erly-erldist`. Lands alongside the first explorer-driven
-  workload that defines the cost model.
-  A Criterion target at
-  `crates/erly-rpc/benches/rpc_throughput.rs` would compare
-  encode-of-call against decode-of-reply for a thousand-call
-  steady-state loop.
+- **Benchmarks.** `benches/reply_path.rs` (Criterion) covers
+  the match path: one `call` -> `on_event` -> `poll` round trip
+  at three reply sizes (an atom, a 1 MiB binary, a
+  65536-element list). The rows sit in the same
+  few-hundred-nanosecond band, which is the observable form of
+  the "independent of reply size" claim above; a reintroduced
+  copy separates the large rows from the small one by three
+  orders of magnitude.
+
+  The encode path has no benchmark yet. *Engineering reason:*
+  its cost model is dominated by `erly-etf` encode, which
+  `erly-etf`'s own `benches/etf.rs` already measures across
+  four payload shapes; a second target here would re-measure
+  that plus a `HashMap::insert`. It lands alongside the first
+  explorer-driven workload that makes per-call encode a
+  bottleneck worth attributing.
 
 ## Test strategy
 
