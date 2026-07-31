@@ -124,11 +124,21 @@ pub use battery::{
     stale_incarnation_classifies_not_local, terminate_local_marks_pid_dead,
     timer_ops_report_support_consistently, trap_exit_delivers_signal, unlink_stops_propagation,
 };
-/// The monitor-target identity type, re-exported so a caller matching on
-/// [`StubSubstrate::monitor_target`]'s answer can name it without adding
-/// `erly-symbols` as a direct dependency.
-pub use erly_symbols::MonitorTarget;
 pub use host::{EchoHost, EchoObservation};
 pub use observe::{DownTarget, Observed};
 pub use stub::{StubError, StubOpLog, StubSubstrate, StubSubstrateOp};
 pub use subject::ConformanceSubject;
+
+// Types this crate's public surface hands back or demands, re-exported so a
+// caller writing a `ConformanceSubject` impl or asserting on the stub's op
+// log needs no direct dependency on the crate that defines them.
+//
+// `NodeSubstrate` and `SubstrateEvent` are the contract `EchoHost` is bounded
+// on and the event `handle_event` takes; `MonitorDownTarget` and `Term` are
+// what `EchoObservation` / `Observed` carry; the `erly-symbols` four are the
+// identity vocabulary of `EchoHost::start` / `pid`, `StubSubstrateOp`, and
+// `StubSubstrate`'s monitor model (`monitor_watcher`, `monitor_target`,
+// `is_monitored`).
+pub use erly_etf::Term;
+pub use erly_node_substrate::{MonitorDownTarget, NodeSubstrate, SubstrateEvent};
+pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};

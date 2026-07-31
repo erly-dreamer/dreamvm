@@ -250,6 +250,24 @@ both substrates observe the recorded reply op; the record-only
 shapes (`Message`, `Cast`, `Exit`, `MonitorDown`, `NodeUp`,
 `NodeDown`) assert the same observation lands on both.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands back or
+demands is nameable from the crate root, so a caller writing a
+`ConformanceSubject` impl or asserting on the stub's op log needs
+no direct dependency on the defining crate:
+
+- `NodeSubstrate`, `SubstrateEvent`, `MonitorDownTarget` (from
+  `erly-node-substrate`) -- the contract `EchoHost` is bounded on,
+  the event `handle_event` takes, and the target carried by
+  `EchoObservation::MonitorDown`.
+- `Term` (from `erly-etf`) -- the payload of `Observed::Message`
+  and the reasons the battery asserts on.
+- `Atom`, `MonitorTarget`, `NodeName`, `Pid`, `Ref` (from
+  `erly-symbols`) -- the identity vocabulary of `EchoHost::start` /
+  `EchoHost::pid`, `EchoObservation::NodeUp`, `StubSubstrateOp`,
+  and the stub's monitor accessors.
+
 ## Out of scope
 
 ### Out of domain (permanent)
@@ -291,10 +309,12 @@ signal-tier table above.
   double and the `EchoHost` worked example.
 - `Observed`, `DownTarget`, `ConformanceSubject`, `StubSubstrate`,
   `StubError`, `StubOpLog`, `StubSubstrateOp`, and `EchoHost` are the
-  public surface, re-exported from the crate root, along with
-  `erly_symbols::MonitorTarget` (answered by
-  `StubSubstrate::monitor_target`, so a caller matching on it need not
-  add `erly-symbols` as a direct dependency). `DownTarget` is the
+  public surface, re-exported from the crate root, along with the
+  foreign types those signatures speak in: `NodeSubstrate`,
+  `SubstrateEvent`, `MonitorDownTarget` (from `erly-node-substrate`);
+  `Term` (from `erly-etf`); `Atom`, `MonitorTarget`, `NodeName`, `Pid`,
+  `Ref` (from `erly-symbols`) -- so no caller adds a direct dependency
+  purely to name what it was handed. `DownTarget` is the
   enum carried by `Observed::Down { target: DownTarget }` to distinguish
   a monitored `Pid` from a monitored `Name`; callers matching
   `Observed::Down` need it to pattern-match on the target.

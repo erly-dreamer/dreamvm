@@ -271,14 +271,6 @@ erly-node-substrate	erly_symbols::MonitorTarget	todo:pre-dates-the-gate
 erly-node-substrate	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-node-substrate	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-node-substrate	erly_symbols::Ref	todo:pre-dates-the-gate
-erly-node-substrate-conformance	erly_etf::Term	todo:pre-dates-the-gate
-erly-node-substrate-conformance	erly_node_substrate::MonitorDownTarget	todo:pre-dates-the-gate
-erly-node-substrate-conformance	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-node-substrate-conformance	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
-erly-node-substrate-conformance	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-node-substrate-conformance	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-node-substrate-conformance	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-node-substrate-conformance	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-node-tokio	erly_anchor_tokio::AsyncAnchorClient	todo:pre-dates-the-gate
 erly-node-tokio	erly_app_runtime_tokio::AppRuntimeClient	todo:pre-dates-the-gate
 erly-node-tokio	erly_cluster_tokio::ClusterTokioClient	todo:pre-dates-the-gate
