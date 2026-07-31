@@ -37,6 +37,7 @@ const MNESIA_FIXTURE_NAMES: &[&str] = &[
     "disc-only-typical",
     "bag-typical",
     "cstruct-fields",
+    "ordered-set-numeric-keys",
 ];
 
 /// Erlang escript that produces one mnesia fixture directory per
@@ -72,6 +73,7 @@ pub fn gen_mnesia_fixtures() -> Result<(), String> {
         ("disc_only_typical", "disc-only-typical"),
         ("bag_typical", "bag-typical"),
         ("cstruct_fields", "cstruct-fields"),
+        ("ordered_set_numeric_keys", "ordered-set-numeric-keys"),
     ];
 
     for (scenario, dirname) in scenarios {

@@ -2,7 +2,8 @@
 //! [`std::fs`], parses the schema, classifies tables, and surfaces
 //! a per-table reader.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -190,6 +191,16 @@ impl TableView {
     /// objects per key. The record key is the tuple element at slot 2
     /// (0-based index 1), mnesia's fixed `keypos`.
     ///
+    /// *Same key* means different things per table type, because OTP
+    /// selects the key-comparison operator by table type
+    /// (`stdlib/src/ets.erl:3761-3764`): `ordered_set` identifies keys
+    /// with `==`, `set` and `bag` with `=:=`. So in an `ordered_set` the
+    /// integer `1` and the float `1.0` are one key -- a write of `1.0`
+    /// replaces the record stored under `1`, and a delete of `1` removes
+    /// a record stored under `1.0` -- while in a `set` or `bag` they are
+    /// two independent keys. Whole *objects* (`delete_object`, and the
+    /// `bag` write dedup) are compared with `=:=` in every table type.
+    ///
     /// `disc_only_copies` returns the stored objects directly (a DETS
     /// table has no DCL, so the objects are already the committed
     /// snapshot). `ram_copies` and `external_copies` hold no on-disk
@@ -228,22 +239,217 @@ fn record_key(record: &Term) -> &Term {
     }
 }
 
+/// Two keys are the same key, under the equality OTP selects for
+/// `table_type`.
+///
+/// OTP picks the key-comparison operator by table type
+/// (`stdlib/src/ets.erl:3761-3764`):
+///
+/// ```erlang
+/// KeyEquality = case ets:info(Table, type) of
+///                   ordered_set -> '==';
+///                   _ -> '=:='
+///               end,
+/// ```
+///
+/// and `ets.erl:690-698` words the same split for `insert/2`: a `set` or
+/// `bag` key "matches" (`=:=`) while an `ordered_set` key "compares equal"
+/// (`==`). So in an `ordered_set` the integer `1` and the float `1.0` are
+/// one key -- writing `1.0` over `1` replaces the row, and deleting `1`
+/// removes a row stored under `1.0` -- while in a `set` or `bag` they are
+/// two distinct keys. `==` is exactly the relation
+/// [`erly_etf::compare_terms`] reports as [`Ordering::Equal`], which is
+/// also the comparator the `ordered_set` traversal sort uses, so key
+/// identity and key order stay consistent.
+///
+/// Whole *objects* are compared with `=:=` in every table type (see
+/// [`ReplayTable::remove_object`]); this split governs keys only.
+fn same_key(table_type: TableType, left: &Term, right: &Term) -> bool {
+    match table_type {
+        TableType::OrderedSet => erly_etf::compare_terms(left, right) == Ordering::Equal,
+        TableType::Set | TableType::Bag => left == right,
+    }
+}
+
+/// An `ordered_set` key, ordered (and therefore identified) by
+/// [`erly_etf::compare_terms`] rather than structurally.
+///
+/// `compare_terms` is a total order that reports [`Ordering::Equal`]
+/// exactly for terms occupying one position in Erlang standard term order,
+/// which for numbers means equal *value*. Keying a [`BTreeMap`] on this
+/// wrapper therefore collapses `1` and `1.0` into a single entry, matching
+/// OTP's `==` key equality without a linear scan.
+#[derive(Debug, Clone)]
+struct OrderedKey(Term);
+
+impl PartialEq for OrderedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for OrderedKey {}
+
+impl PartialOrd for OrderedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        erly_etf::compare_terms(&self.0, &other.0)
+    }
+}
+
+/// Slot index keyed by mnesia's fixed key position, under the key equality
+/// its table type selects (see [`same_key`]).
+///
+/// `set` / `bag` keep the O(1) hash index -- their `=:=` key equality is
+/// exactly `Term`'s structural `Eq` / `Hash`. `ordered_set` needs `==`,
+/// which no `Hash` impl can express (`1` and `1.0` are one key but hash
+/// differently, and the same holds inside compound keys -- `{1}` and
+/// `{1.0}` compare equal too), so it indexes into a [`BTreeMap`] ordered
+/// by [`OrderedKey`]. Each entry owns one representative key term for its
+/// equivalence class.
+///
+/// The `Comparing` lookups clone the probe key. Borrowed [`BTreeMap`]
+/// lookup needs `OrderedKey: Borrow<Q>` with `Q: Ord`, and the only `Q`
+/// on offer is `Term`, whose own `Ord` is the structural one this index
+/// exists to override -- the borrowed search would take the wrong
+/// branches. A `#[repr(transparent)]` view type would need `unsafe`,
+/// which the workspace forbids. One key clone per op is the price, and it
+/// falls only on `ordered_set`; the `set` / `bag` hash path is unchanged.
+#[derive(Debug)]
+enum KeyIndex {
+    /// `set` / `bag`: keys identified with `=:=`.
+    Matching(HashMap<Term, BTreeSet<usize>>),
+    /// `ordered_set`: keys identified with `==`.
+    Comparing(BTreeMap<OrderedKey, BTreeSet<usize>>),
+}
+
+impl KeyIndex {
+    fn with_capacity(table_type: TableType, capacity: usize) -> Self {
+        match table_type {
+            TableType::OrderedSet => Self::Comparing(BTreeMap::new()),
+            TableType::Set | TableType::Bag => Self::Matching(HashMap::with_capacity(capacity)),
+        }
+    }
+
+    fn table_type(&self) -> TableType {
+        match self {
+            // `Bag` and `Set` share the index representation because they
+            // share `=:=` key equality; the caller only ever asks this to
+            // pick an equality, never to recover the exact table type.
+            Self::Matching(_) => TableType::Set,
+            Self::Comparing(_) => TableType::OrderedSet,
+        }
+    }
+
+    fn same_key(&self, left: &Term, right: &Term) -> bool {
+        same_key(self.table_type(), left, right)
+    }
+
+    fn insert(&mut self, key: &Term, slot: usize) {
+        match self {
+            Self::Matching(map) => {
+                if let Some(indices) = map.get_mut(key) {
+                    indices.insert(slot);
+                } else {
+                    map.insert(key.clone(), BTreeSet::from([slot]));
+                }
+            }
+            Self::Comparing(map) => {
+                // A present entry keeps its existing representative key
+                // term: any key that compares equal names the same class,
+                // so the first-seen representative is as good as any.
+                if let Some(indices) = map.get_mut(&OrderedKey(key.clone())) {
+                    indices.insert(slot);
+                } else {
+                    map.insert(OrderedKey(key.clone()), BTreeSet::from([slot]));
+                }
+            }
+        }
+    }
+
+    fn get(&self, key: &Term) -> Option<&BTreeSet<usize>> {
+        match self {
+            Self::Matching(map) => map.get(key),
+            Self::Comparing(map) => map.get(&OrderedKey(key.clone())),
+        }
+    }
+
+    fn get_mut(&mut self, key: &Term) -> Option<&mut BTreeSet<usize>> {
+        match self {
+            Self::Matching(map) => map.get_mut(key),
+            Self::Comparing(map) => map.get_mut(&OrderedKey(key.clone())),
+        }
+    }
+
+    fn remove(&mut self, key: &Term) -> Option<BTreeSet<usize>> {
+        match self {
+            Self::Matching(map) => map.remove(key),
+            Self::Comparing(map) => map.remove(&OrderedKey(key.clone())),
+        }
+    }
+
+    /// Remove an entry, returning its representative key term alongside its
+    /// slots so a caller that puts survivors back does not re-clone a key.
+    fn remove_entry(&mut self, key: &Term) -> Option<(Term, BTreeSet<usize>)> {
+        match self {
+            Self::Matching(map) => map.remove_entry(key),
+            Self::Comparing(map) => map
+                .remove_entry(&OrderedKey(key.clone()))
+                .map(|(owned, indices)| (owned.0, indices)),
+        }
+    }
+
+    /// Re-insert an entry under a key term the caller already owns.
+    fn reinsert(&mut self, key: Term, slots: BTreeSet<usize>) {
+        match self {
+            Self::Matching(map) => {
+                map.insert(key, slots);
+            }
+            Self::Comparing(map) => {
+                map.insert(OrderedKey(key), slots);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Matching(map) => map.clear(),
+            Self::Comparing(map) => map.clear(),
+        }
+    }
+
+    #[cfg(test)]
+    fn entries(&self) -> Box<dyn Iterator<Item = (&Term, &BTreeSet<usize>)> + '_> {
+        match self {
+            Self::Matching(map) => Box::new(map.iter()),
+            Self::Comparing(map) => Box::new(map.iter().map(|(key, slots)| (&key.0, slots))),
+        }
+    }
+}
+
 /// Replay storage preserving first-seen record slots while indexing mnesia's
 /// fixed key position.
 ///
 /// Tombstones let delete followed by write append at the end, while set writes
 /// can replace their first same-key record in place. The index owns one copy
-/// of each distinct key rather than cloning a key for every comparison.
+/// of each distinct key rather than cloning a key for every comparison, and
+/// identifies keys under the equality the table type selects (see
+/// [`same_key`]).
 struct ReplayTable {
     slots: Vec<Option<Term>>,
-    by_key: HashMap<Term, BTreeSet<usize>>,
+    by_key: KeyIndex,
 }
 
 impl ReplayTable {
-    fn from_records(records: &[Term]) -> Self {
+    fn from_records(table_type: TableType, records: &[Term]) -> Self {
         let mut table = Self {
             slots: Vec::with_capacity(records.len()),
-            by_key: HashMap::with_capacity(records.len()),
+            by_key: KeyIndex::with_capacity(table_type, records.len()),
         };
         for record in records {
             table.append(record.clone());
@@ -252,11 +458,7 @@ impl ReplayTable {
     }
 
     fn insert_index(&mut self, key: &Term, slot: usize) {
-        if let Some(indices) = self.by_key.get_mut(key) {
-            indices.insert(slot);
-        } else {
-            self.by_key.insert(key.clone(), BTreeSet::from([slot]));
-        }
+        self.by_key.insert(key, slot);
     }
 
     fn append(&mut self, record: Term) {
@@ -278,7 +480,12 @@ impl ReplayTable {
                 .expect("replay index only contains live slots"),
         );
         let new_key = record_key(&record);
-        if old_key != new_key {
+        // Keys that are the *same key* under this table's equality keep
+        // their index entry even when the terms differ structurally: an
+        // `ordered_set` write of `1.0` over `1` replaces the record (key
+        // included) but leaves the equivalence class -- and so the entry --
+        // untouched.
+        if !self.by_key.same_key(old_key, new_key) {
             let old_key_is_empty = {
                 let indices = self
                     .by_key
@@ -304,6 +511,17 @@ impl ReplayTable {
         }
     }
 
+    /// Remove every record `=:=` to `object`.
+    ///
+    /// Objects are compared structurally in *every* table type: OTP's
+    /// `delete_object/2` matches a whole object with `=:=` regardless of
+    /// the table's key equality, so an `ordered_set` holding `{t, 3.0, x}`
+    /// is untouched by `delete_object({t, 3, x})` even though the keys
+    /// compare equal (probed against OTP 29; pinned by the
+    /// `ordered-set-numeric-keys` oracle fixture). Only the *candidate
+    /// lookup* honours the table's key equality -- an `=:=` object
+    /// necessarily has an `=:=` key, but the index entry it lives under may
+    /// be named by a numerically-equal representative.
     fn remove_object(&mut self, object: &Term) {
         let key = record_key(object);
         let Some((owned_key, indices)) = self.by_key.remove_entry(key) else {
@@ -318,22 +536,25 @@ impl ReplayTable {
             }
         }
         if !survivors.is_empty() {
-            self.by_key.insert(owned_key, survivors);
+            self.by_key.reinsert(owned_key, survivors);
         }
     }
 
     #[cfg(test)]
     fn assert_consistent(&self) {
-        for (key, indices) in &self.by_key {
+        for (key, indices) in self.by_key.entries() {
             assert!(!indices.is_empty(), "index must not retain empty keys");
             for slot in indices {
                 let record = self.slots[*slot]
                     .as_ref()
                     .expect("every indexed slot must be live");
-                assert_eq!(
-                    record_key(record),
-                    key,
-                    "indexed slot must live under its embedded record key"
+                // The entry's key term is a representative of its
+                // equivalence class, not necessarily `=:=` to the record's
+                // own key: an `ordered_set` entry first seen as `1` still
+                // holds the record whose key is `1.0`.
+                assert!(
+                    self.by_key.same_key(record_key(record), key),
+                    "indexed slot must live under a key equal to its embedded record key"
                 );
             }
         }
@@ -364,7 +585,7 @@ impl ReplayTable {
 /// `disc_copies` table's committed records. See
 /// [`TableView::current_state`] for the OTP precedent and semantics.
 fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> Vec<Term> {
-    let mut working = ReplayTable::from_records(records);
+    let mut working = ReplayTable::from_records(table_type, records);
     for op in ops {
         match op {
             DclOp::Write { key, value, .. } => match table_type {
@@ -372,7 +593,9 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
                     // Replace a same-key record in place (preserving its
                     // position); append when the key is new. A
                     // well-formed set/ordered_set holds at most one
-                    // record per key.
+                    // record per key. "Same key" is the table type's own
+                    // equality (see `same_key`), so an `ordered_set` write
+                    // of `1.0` replaces the row stored under `1`.
                     match working.first_with_key(key) {
                         Some(slot) => working.replace(slot, value.clone()),
                         None => working.append(value.clone()),
@@ -604,6 +827,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>, MnesiaError> {
 
 #[cfg(test)]
 mod tests {
+    use erly_etf::EtfFloat;
     use proptest::prelude::*;
 
     use super::*;
@@ -616,8 +840,24 @@ mod tests {
         Term::SmallInteger(n)
     }
 
-    fn record(key: u8, value: u8) -> Term {
-        Term::Tuple(vec![Term::Atom(atom("t")), int(key), int(value)])
+    /// Half the raw key range maps to integers and half to floats of the
+    /// same value, so `key(k)` and `key(k + KEY_SPAN)` are numerically
+    /// equal but not `=:=`. That pair is exactly what distinguishes
+    /// `ordered_set` key equality (`==`) from `set` / `bag` (`=:=`), and
+    /// without it the generator could never reach the split.
+    const KEY_SPAN: u8 = 12;
+
+    fn key(raw: u8) -> Term {
+        let n = raw % (KEY_SPAN * 2);
+        if n < KEY_SPAN {
+            Term::SmallInteger(n)
+        } else {
+            Term::Float(EtfFloat::try_from(f64::from(n - KEY_SPAN)).expect("finite test float"))
+        }
+    }
+
+    fn record(raw_key: u8, value: u8) -> Term {
+        Term::Tuple(vec![Term::Atom(atom("t")), key(raw_key), int(value)])
     }
 
     fn table_type(raw: u8) -> TableType {
@@ -629,12 +869,13 @@ mod tests {
     }
 
     fn op(raw: (u8, u8, u8, i8)) -> DclOp {
-        let (kind, key, value_key, payload) = raw;
+        let (kind, raw_key, value_key, payload) = raw;
         let tab = atom("t");
+        let key_term = key(raw_key);
         match kind % 5 {
             0 => DclOp::Write {
                 tab,
-                key: int(key),
+                key: key_term,
                 // Keep the DCL key independent from the record's key. Real
                 // logs agree, but the public typed op permits disagreement
                 // and the indexed fold must retain the simple fold's behavior.
@@ -642,17 +883,17 @@ mod tests {
             },
             1 => DclOp::Delete {
                 tab,
-                key: int(key),
+                key: key_term,
                 value: Term::Nil,
             },
             2 => DclOp::DeleteObject {
                 tab,
-                key: int(key),
+                key: key_term,
                 value: record(value_key, payload.cast_unsigned()),
             },
             3 => DclOp::UpdateCounter {
                 tab,
-                key: int(key),
+                key: key_term,
                 record_name: atom("t"),
                 increment: i64::from(payload),
             },
@@ -667,22 +908,22 @@ mod tests {
         fn indexed_replay_matches_simple_ordered_fold(
             raw_table_type in any::<u8>(),
             raw_records in prop::collection::vec(
-                (any::<bool>(), 0u8..12, any::<u8>()),
+                (any::<bool>(), 0u8..(KEY_SPAN * 2), any::<u8>()),
                 0..40,
             ),
             raw_ops in prop::collection::vec(
-                (0u8..5, 0u8..12, 0u8..12, any::<i8>()),
+                (0u8..5, 0u8..(KEY_SPAN * 2), 0u8..(KEY_SPAN * 2), any::<i8>()),
                 0..80,
             ),
         ) {
             let table_type = table_type(raw_table_type);
             let records: Vec<Term> = raw_records
                 .into_iter()
-                .map(|(malformed, key, value)| {
+                .map(|(malformed, raw_key, value)| {
                     if malformed {
-                        int(key)
+                        key(raw_key)
                     } else {
-                        record(key, value)
+                        record(raw_key, value)
                     }
                 })
                 .collect();
@@ -707,18 +948,22 @@ mod tests {
             match op {
                 DclOp::Write { key, value, .. } => match table_type {
                     TableType::Set | TableType::OrderedSet => {
-                        match working.iter().position(|record| record_key(record) == key) {
+                        match working
+                            .iter()
+                            .position(|record| same_key(table_type, record_key(record), key))
+                        {
                             Some(index) => working[index] = value.clone(),
                             None => working.push(value.clone()),
                         }
                     }
                     TableType::Bag => {
+                        // Whole-object `=:=`, in every table type.
                         working.retain(|record| record != value);
                         working.push(value.clone());
                     }
                 },
                 DclOp::Delete { key, .. } => {
-                    working.retain(|record| record_key(record) != key);
+                    working.retain(|record| !same_key(table_type, record_key(record), key));
                 }
                 DclOp::DeleteObject { value, .. } => {
                     working.retain(|record| record != value);
@@ -730,7 +975,13 @@ mod tests {
                     increment,
                     ..
                 } => {
-                    apply_update_counter_reference(&mut working, key, record_name, *increment);
+                    apply_update_counter_reference(
+                        table_type,
+                        &mut working,
+                        key,
+                        record_name,
+                        *increment,
+                    );
                 }
             }
         }
@@ -743,6 +994,7 @@ mod tests {
     }
 
     fn apply_update_counter_reference(
+        table_type: TableType,
         working: &mut Vec<Term>,
         key: &Term,
         record_name: &Atom,
@@ -750,7 +1002,7 @@ mod tests {
     ) {
         let existing = working
             .iter()
-            .position(|record| record_key(record) == key)
+            .position(|record| same_key(table_type, record_key(record), key))
             .and_then(|index| match &working[index] {
                 Term::Tuple(fields) if fields.len() >= 3 => {
                     term_to_i64(&fields[2]).map(|current| (index, current))
@@ -765,7 +1017,7 @@ mod tests {
                 }
             }
             None => {
-                working.retain(|record| record_key(record) != key);
+                working.retain(|record| !same_key(table_type, record_key(record), key));
                 working.push(Term::Tuple(vec![
                     Term::Atom(record_name.clone()),
                     key.clone(),

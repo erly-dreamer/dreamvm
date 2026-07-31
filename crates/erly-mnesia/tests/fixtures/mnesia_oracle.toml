@@ -492,3 +492,129 @@ kind = "dir"
 fixture = "cstruct-fields"
 table_count = 9
 files = ["LATEST.LOG", "hetero.DCD", "localc.DCD", "props.DCD", "schema.DAT"]
+
+[[entry]]
+kind = "table"
+fixture = "ordered-set-numeric-keys"
+table = "schema"
+table_type = "set"
+storage = "disc_copies"
+records_hex = []
+
+[[entry]]
+kind = "table"
+fixture = "ordered-set-numeric-keys"
+table = "setkeys"
+table_type = "set"
+storage = "disc_copies"
+records_hex = ["83680377077365746b657973463ff00000000000007705666c6f6174", "83680377077365746b65797346400800000000000077057468726565", "83680377077365746b65797361017703696e74", "83680377077365746b6579736102770374776f"]
+
+[[entry]]
+kind = "table"
+fixture = "ordered-set-numeric-keys"
+table = "bagkeys"
+table_type = "bag"
+storage = "disc_copies"
+records_hex = ["83680377076261676b657973463ff00000000000007705666c6f6174", "83680377076261676b65797346400800000000000077057468726565", "83680377076261676b65797361017703696e74", "83680377076261676b6579736102770374776f"]
+
+[[entry]]
+kind = "table"
+fixture = "ordered-set-numeric-keys"
+table = "oskeys"
+table_type = "ordered_set"
+storage = "disc_copies"
+records_hex = ["83680377066f736b657973463ff00000000000007705666c6f6174", "83680377066f736b65797346400800000000000077057468726565"]
+
+[[entry]]
+kind = "table"
+fixture = "ordered-set-numeric-keys"
+table = "oscount"
+table_type = "ordered_set"
+storage = "disc_copies"
+records_hex = ["83680377076f73636f756e746101610f"]
+
+[[entry]]
+kind = "cstruct"
+fixture = "ordered-set-numeric-keys"
+table = "setkeys"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "ordered-set-numeric-keys"
+table = "setkeys"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "ordered-set-numeric-keys"
+table = "bagkeys"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "ordered-set-numeric-keys"
+table = "bagkeys"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "ordered-set-numeric-keys"
+table = "oskeys"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "ordered-set-numeric-keys"
+table = "oskeys"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
+kind = "cstruct"
+fixture = "ordered-set-numeric-keys"
+table = "oscount"
+access_mode = "read_write"
+load_order = 0
+majority = false
+local_content = false
+snmp_hex = "836a"
+user_properties_hex = "836a"
+frag_properties_hex = "836a"
+storage_properties_hex = "836a"
+
+[[entry]]
+kind = "node"
+fixture = "ordered-set-numeric-keys"
+table = "oscount"
+node = "nonode@nohost"
+storage = "disc_copies"
+
+[[entry]]
+kind = "dir"
+fixture = "ordered-set-numeric-keys"
+table_count = 4
+files = ["DECISION_TAB.LOG", "LATEST.LOG", "bagkeys.DCD", "bagkeys.DCL", "oscount.DCD", "oscount.DCL", "oskeys.DCD", "oskeys.DCL", "schema.DAT", "setkeys.DCD", "setkeys.DCL"]

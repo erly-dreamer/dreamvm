@@ -410,6 +410,67 @@ maintainer action, never an agent one.
 
 ---
 
+## ETS and mnesia table semantics
+
+### The key-comparison operator depends on the table type: `ordered_set` uses `==`, `set` / `bag` use `=:=`
+
+- **Audit:** are you matching, looking up, deleting, or de-duplicating
+  by *key* in anything that models an ETS or mnesia table? Does the
+  comparison branch on the table type? A single structural-equality
+  path across all table types is the bug -- it is silently correct for
+  `set` and `bag` and silently wrong for `ordered_set`.
+- **What bit us:** the obvious mental model is that a key either is or
+  is not the same key, and that Rust's `==` on a term expresses it.
+  OTP instead selects the operator from `ets:info(Table, type)` --
+  `lib/stdlib/src/ets.erl:3761-3764`:
+
+  ```erlang
+  KeyEquality = case ets:info(Table, type) of
+                    ordered_set -> '==';
+                    _ -> '=:='
+                end,
+  ```
+
+  `ets.erl:690-698` words the same split for `insert/2`: a `set` or
+  `bag` key "matches" while an `ordered_set` key "compares equal". The
+  consequence is that in an `ordered_set` the integer `1` and the float
+  `1.0` are **one key** -- writing `1.0` replaces the row stored under
+  `1` (key included), deleting `1` removes a row stored under `1.0`,
+  and `update_counter` with `1.0` finds and increments the row keyed
+  `1` while leaving that stored key an integer. In a `set` or `bag`
+  they are two independent keys and every one of those operations
+  misses. It recurses into compound keys too: `{1}` and `{1.0}` are one
+  `ordered_set` key. Probed against OTP 29; mnesia inherits the rule
+  wholesale for its `disc_copies` replay.
+
+  The half that does *not* branch is whole-object comparison:
+  `delete_object/2` and the `bag` insert dedup use `=:=` in **every**
+  table type, so an `ordered_set` holding `{t, 3.0, x}` is untouched by
+  `delete_object({t, 3, x})` even though the keys compare equal. The
+  natural over-correction -- routing objects through the same
+  type-dependent comparison as keys -- is therefore also wrong.
+
+  The trap has a second edge for Rust: `==`-equality cannot be a `Hash`
+  key, because `1` and `1.0` must collide but hash differently. Any
+  `HashMap<Term, _>` key index is structurally committed to `=:=` and
+  cannot be retrofitted; the `ordered_set` side needs an ordered map
+  under the standard-term-order comparator instead.
+- **Mitigation:** `crates/erly-mnesia/src/directory.rs` selects the
+  relation in one `same_key(table_type, ..)` helper and splits the
+  replay key index into a `Matching` (hash, `=:=`) and a `Comparing`
+  (ordered map under `erly_etf::compare_terms`, `==`) variant.
+  `erly_etf::compare_terms` already reports `Ordering::Equal` for
+  numerically equal terms, so key identity and the `ordered_set`
+  traversal sort stay consistent. Pinned differentially by the
+  `ordered-set-numeric-keys` fixture, which runs one DCL op sequence
+  across `ordered_set` / `set` / `bag` tables and records the
+  divergence.
+- **Real upstream bug?** No -- documented in `ets.erl` and consistent
+  with `erl_db_tree.c::cmp_key_eq`. Genuinely unintuitive, though: the
+  operator is a property of the *table*, not of the terms.
+
+---
+
 ## Documentation attributes
 
 ### Elixir 1.x rejects charlist values for `@doc` / `@moduledoc` / `@typedoc`
