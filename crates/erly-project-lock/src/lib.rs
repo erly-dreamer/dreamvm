@@ -88,6 +88,14 @@ mod types;
 pub use error::{LockfileError, TermDescription};
 pub use types::{LockedPackage, Lockfile, PackageSource};
 
+// Re-export the typed `#[source]` types carried by the parse-failure
+// variants so callers can name them without adding `erly-erl-term` or
+// `erly-source` as direct dependencies. Both upstream types are named
+// `ParseError`, so each is aliased to the format it belongs to;
+// `LockfileError::{RebarParse, MixSyntax}` name them in that order.
+pub use erly_erl_term::ParseError as ErlTermParseError;
+pub use erly_source::ParseError as SourceParseError;
+
 /// Parse raw `rebar.lock` bytes into a typed [`Lockfile`].
 ///
 /// Accepts the `file:consult/1`-shaped byte sequence that `rebar3`

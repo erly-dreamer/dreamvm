@@ -188,6 +188,15 @@ variants carry typed `#[source]` fields rather than a flattened `String`,
 matching the closed-adapter per-variant typed-source pattern used by
 `erly-appup`, `erly-relup`, `erly-release`, and `erly-app-resource`.
 
+The two typed parse errors are re-exported under aliases, because both
+upstream types are spelled `ParseError` and cannot share a name at the
+crate root:
+
+```text
+pub use erly_erl_term::ParseError as ErlTermParseError;  // RebarParse
+pub use erly_source::ParseError as SourceParseError;     // MixSyntax
+```
+
 ### Behavioural guarantees
 
 1. **Order preservation.** `packages` preserves source order
