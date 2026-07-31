@@ -273,24 +273,25 @@ fn extract_count(term: Term, field: &'static str) -> Result<u64, CprofError> {
     }
 }
 
-/// Convert a non-negative [`BigInt`] to `u64`, or return `InvalidCount`
-/// if the value overflows.
+/// Convert a [`BigInt`] to `u64`, or return `InvalidCount` if it is
+/// negative or overflows.
 ///
-/// `field` names the slot in the cprof term being decoded (e.g.
-/// `"AllCallCount"`) and is included in the error message.
+/// The conversion itself is [`erly_etf::bigint_to_u64`]; this wrapper only
+/// attaches the cprof diagnostic -- `field` names the slot in the term
+/// being decoded (e.g. `"AllCallCount"`), and the detail reports the digit
+/// count, which is what tells a reader how far past `u64::MAX` the value
+/// was. Call sites reject a negative `BigInt` with a slot-specific message
+/// before reaching here, so the negative branch below is the backstop that
+/// keeps this helper total rather than the message a caller normally sees.
 fn bigint_to_u64(b: &BigInt, field: &'static str) -> Result<u64, CprofError> {
-    // digits are little-endian base-256. Anything beyond 8 bytes overflows u64.
-    if b.digits.len() > 8 {
-        return Err(CprofError::InvalidCount {
-            field,
-            detail: format!("BigInt too large to fit in u64 ({} digits)", b.digits.len()),
-        });
-    }
-    let mut result: u64 = 0;
-    for (i, &byte) in b.digits.iter().enumerate() {
-        result |= (byte as u64) << (8 * i);
-    }
-    Ok(result)
+    erly_etf::bigint_to_u64(b).ok_or_else(|| CprofError::InvalidCount {
+        field,
+        detail: if b.sign == Sign::Negative {
+            format!("negative BigInt: {b:?}")
+        } else {
+            format!("BigInt too large to fit in u64 ({} digits)", b.digits.len())
+        },
+    })
 }
 
 /// Extract an atom from a term. Returns `InvalidShape` on non-atom input.

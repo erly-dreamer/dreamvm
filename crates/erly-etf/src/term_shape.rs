@@ -184,7 +184,15 @@ pub fn term_to_u64(t: &Term) -> Option<u64> {
 }
 
 /// Convert a [`BigInt`] to `u64` if it is non-negative and fits.
-fn bigint_to_u64(b: &BigInt) -> Option<u64> {
+///
+/// `None` for a negative sign byte, for a digit list wider than eight
+/// bytes (the value exceeds `u64::MAX`), or both. Digits are little-endian
+/// base-256, matching `BIG_EXT` / `SMALL_BIG_EXT` on the wire.
+///
+/// Prefer [`term_to_u64`] when you hold a whole [`Term`]; this entry point
+/// exists for decoders that have already matched the `BigInt` variant and
+/// want to attach their own typed error to the `None`.
+pub fn bigint_to_u64(b: &BigInt) -> Option<u64> {
     if b.sign == Sign::Negative {
         return None;
     }
@@ -852,6 +860,50 @@ mod tests {
     fn term_to_u64_non_integer_is_none() {
         assert_eq!(term_to_u64(&Term::Nil), None);
         assert_eq!(term_to_u64(&Term::Atom(Atom::known("foo"))), None);
+    }
+
+    // ---- bigint_to_u64 ----
+
+    #[test]
+    fn bigint_to_u64_accepts_zero_and_max() {
+        assert_eq!(
+            bigint_to_u64(&BigInt {
+                sign: Sign::Positive,
+                digits: vec![],
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            bigint_to_u64(&BigInt {
+                sign: Sign::Positive,
+                digits: vec![0xff; 8],
+            }),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn bigint_to_u64_rejects_negative_without_a_caller_side_guard() {
+        // The sign check lives in the helper, not at the call site: a
+        // negative value's digits must not come back as a positive u64.
+        assert_eq!(
+            bigint_to_u64(&BigInt {
+                sign: Sign::Negative,
+                digits: vec![1],
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn bigint_to_u64_rejects_overflow() {
+        assert_eq!(
+            bigint_to_u64(&BigInt {
+                sign: Sign::Positive,
+                digits: vec![1, 0, 0, 0, 0, 0, 0, 0, 1],
+            }),
+            None
+        );
     }
 
     // ---- term_to_i64 ----

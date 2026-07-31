@@ -268,6 +268,14 @@ introduced silent divergence (some local copies mis-described
   accumulation otherwise). Returns `None` for any non-integer
   variant. Decoders that need a typed error wrap the `None` at
   the call site.
+- `bigint_to_u64(&BigInt) -> Option<u64>` -- the `BigInt` arm of
+  `term_to_u64`, exposed on its own for decoders that have already
+  matched the variant and want to attach a typed error to the
+  `None`. Rejects a negative sign byte and digit lists wider than
+  eight bytes; accumulates little-endian base-256 otherwise. The
+  sign check lives here rather than at the call site so a caller
+  that forgets to guard `Sign::Negative` gets `None` rather than a
+  positive `u64` reconstructed from a negative value's digits.
 - `term_to_i64(&Term) -> Option<i64>` -- signed integer extraction.
   Covers the same three wire shapes as `term_to_u64` but accepts
   negative `Integer(i32)` values and negative `BigInt`s (sign byte

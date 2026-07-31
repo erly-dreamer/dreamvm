@@ -1335,13 +1335,16 @@ fn token_to_term(token: u64) -> Term {
 
 /// Decode a token term produced by [`token_to_term`] (or any non-negative
 /// integer term a substrate re-delivers).
+///
+/// `erly_etf::term_to_u64` covers the same three integer shapes with the
+/// same rejections: negative `Integer`, negative-signed `BigInt`, and any
+/// `BigInt` wider than eight digits all yield `None`, as does a non-integer
+/// term. `Sign` has exactly the two variants `Positive` and `Negative`, so
+/// the guard this used to spell as `b.sign == Sign::Positive` and the
+/// canonical helper's `b.sign != Sign::Negative` accept the same set --
+/// including a zero-valued `BigInt`.
 fn term_to_token(term: &Term) -> Option<u64> {
-    match term {
-        Term::SmallInteger(n) => Some(u64::from(*n)),
-        Term::Integer(n) if *n >= 0 => Some(*n as u64),
-        Term::BigInt(b) if b.sign == Sign::Positive => bigint_to_u64(b),
-        _ => None,
-    }
+    erly_etf::term_to_u64(term)
 }
 
 /// Little-endian base-256 [`BigInt`] of a `u64` (positive).
@@ -1355,19 +1358,6 @@ fn u64_to_bigint(mut n: u64) -> BigInt {
         sign: Sign::Positive,
         digits,
     }
-}
-
-/// Reconstruct a `u64` from a positive [`BigInt`]; `None` if it overflows 8
-/// bytes.
-fn bigint_to_u64(b: &BigInt) -> Option<u64> {
-    if b.digits.len() > 8 {
-        return None;
-    }
-    let mut n: u64 = 0;
-    for (i, &d) in b.digits.iter().enumerate() {
-        n |= u64::from(d) << (8 * i);
-    }
-    Some(n)
 }
 
 // ---------------------------------------------------------------------------

@@ -190,7 +190,8 @@ pub use term::{
     NonFiniteFloatError, Sign, Term,
 };
 pub use term_shape::{
-    TermDescription, decode_string, describe_term, etf_map_get_atom_strict, expect_atom,
-    expect_bool, expect_list_ref, expect_nonneg_integer, expect_pid, expect_tuple_ref, into_binary,
-    into_bit_binary, into_list, into_map, into_string, into_tuple, term_to_i64, term_to_u64,
+    TermDescription, bigint_to_u64, decode_string, describe_term, etf_map_get_atom_strict,
+    expect_atom, expect_bool, expect_list_ref, expect_nonneg_integer, expect_pid, expect_tuple_ref,
+    into_binary, into_bit_binary, into_list, into_map, into_string, into_tuple, term_to_i64,
+    term_to_u64,
 };
