@@ -45,6 +45,12 @@ check-scope-docs`, `cargo xtask check-roadmap-status`). They catch
 drift between the internal scope docs and the code; fix what they
 report rather than silencing them.
 
+`cargo xtask check-conflict-markers` sweeps `docs/` and `crates/` for
+committed merge-conflict markers. It needs no toolchain and no build, so
+unlike the re-export gate it runs in `just gate` as well as `preflight`.
+It exists because markers did reach `main` once: the doc stages cover
+`docs/crates/` only, and nothing else looked.
+
 `cargo xtask check-reexports` also runs under `preflight`. It verifies
 that a crate whose public surface hands you a type from another
 workspace crate also makes that type nameable from its own root, so

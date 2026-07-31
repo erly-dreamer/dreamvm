@@ -33,6 +33,7 @@ gate:
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
     cargo xtask check-layers
+    cargo xtask check-conflict-markers
 
 # Full local CI sweep: fmt-check, build, clippy, test, check-layers.
 preflight:
@@ -64,6 +65,13 @@ check-layers:
 # nightly other than plain `nightly`.
 check-reexports:
     cargo xtask check-reexports
+
+# Conflict-marker sweep over docs/ and crates/. Unlike check-reexports this
+# needs no toolchain and no build -- it is a text scan, so it belongs in the
+# per-commit gate. Markers reached main once and no gate noticed, because the
+# doc stages cover docs/crates/ only.
+check-conflict-markers:
+    cargo xtask check-conflict-markers
 
 # Regenerate the accepted-gap ledger, preserving reasons already on file.
 # Newly measured gaps land as `todo:unreviewed` so they stand out in the
