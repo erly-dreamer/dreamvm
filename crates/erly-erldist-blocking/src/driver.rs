@@ -944,10 +944,15 @@ pub fn send<T: BlockingTransport>(
 
 /// Block until `msg` is fully written to the transport or `deadline` passes.
 ///
-/// Encodes the message once, queues it, then loops flushing until the write
-/// buffer drains or the deadline is reached. Returns
-/// `Err(Timeout { stage: Write })` if the deadline expires before the buffer
-/// drains.
+/// Waits for room under `TickConfig::max_pending_writes_bytes`, encodes the
+/// message once, queues it, then loops flushing until the write buffer drains
+/// or the deadline is reached. Returns `Err(Timeout { stage: Write })` if the
+/// deadline expires -- either while waiting for room or while flushing.
+///
+/// A full write buffer is backpressure here, not a failure: unlike `send`,
+/// this never returns `Err(WriteBufferFull)`. That mirrors OTP, where a
+/// sender past `+zdbbl` is suspended and later resumed rather than failed;
+/// only an explicit `nosuspend` send is refused outright.
 pub fn send_blocking<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,
@@ -955,10 +960,36 @@ pub fn send_blocking<T: BlockingTransport>(
     msg: DistMessage,
     deadline: Instant,
 ) -> Result<(), DriverError> {
-    // Decide the watermark before the codec is touched; see
-    // `watermark_refusal` for why the order matters.
-    if let Some(err) = watermark_refusal(state) {
-        return Err(err);
+    // Wait out the watermark rather than failing on it. OTP suspends a sender
+    // whose distribution queue is over `+zdbbl` instead of returning an error
+    // to it: `erts_dsig_send` calls `erts_suspend` on the `ERTS_DE_QFLG_BUSY`
+    // flag (`erts/emulator/beam/dist.c:3684-3697`) and the process is resumed
+    // once the queue drops back below the limit (`dist.c:4165-4177`). Only the
+    // explicit `nosuspend` send refuses outright, which is what plain `send`
+    // does here. `poll` flushes the write buffer opportunistically, so this
+    // loop is what makes room.
+    //
+    // The check must also precede the encode for the reason in
+    // `watermark_refusal`: `Connection::send` advances the outbound atom cache
+    // with no rollback.
+    while watermark_refusal(state).is_some() {
+        if Instant::now() >= deadline {
+            return Err(DriverError::Timeout {
+                stage: TimeoutStage::Write,
+            });
+        }
+        let poll_dur = state
+            .tick
+            .poll_interval
+            .min(deadline.saturating_duration_since(Instant::now()));
+        match poll(state, transport, wakeup_rx, poll_dur) {
+            Ok(events) => {
+                if requeue_poll_events(state, events) {
+                    return Err(DriverError::Closed);
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     // Encode once.
@@ -1417,6 +1448,7 @@ mod tests {
         send_blocking, try_flush_write_buf,
     };
     use crate::clock::ClockSource;
+    use crate::events::TimeoutStage;
     use crate::tick::TickConfig;
     use crate::transport::BlockingTransport;
     use bytes::BytesMut;
@@ -1843,14 +1875,16 @@ mod tests {
         );
     }
 
-    /// `send_blocking` refuses at the same watermark, and likewise without
-    /// letting the codec touch the outbound atom cache.
+    /// `send_blocking` waits out a full write buffer and times out rather
+    /// than returning `WriteBufferFull`, and it does not let the codec touch
+    /// the outbound atom cache while it waits.
     ///
     /// Fail-when-reverted: encoding before the cap check bumps
-    /// `outbound_entries` / `outbound_misses` for the refused target atom, so
-    /// the stats comparison fails.
+    /// `outbound_entries` / `outbound_misses` for the target atom, so the
+    /// stats comparison fails; refusing instead of waiting fails the
+    /// `Timeout { stage: Write }` assertion.
     #[test]
-    fn a_refused_send_blocking_leaves_the_outbound_atom_cache_untouched() {
+    fn a_stalled_send_blocking_waits_without_touching_the_outbound_atom_cache() {
         let t0 = Instant::now();
         let (clock, _shared) = FakeClock::new(t0);
         let flags = DFlags::default();
@@ -1870,16 +1904,21 @@ mod tests {
             watermark_reg_send("blocking_target", 200),
             deadline,
         )
-        .expect_err("send_blocking is refused at the watermark");
+        .expect_err("the transport never drains, so the deadline must fire");
         assert!(
-            matches!(err, DriverError::WriteBufferFull { .. }),
-            "expected WriteBufferFull, got: {err:?}"
+            matches!(
+                err,
+                DriverError::Timeout {
+                    stage: TimeoutStage::Write
+                }
+            ),
+            "expected Timeout(Write), got: {err:?}"
         );
 
         assert_eq!(
             before,
             outbound_cache_stats(&state),
-            "the refused frame must not have been encoded, so the cache cannot have moved"
+            "the message was never encoded, so the cache cannot have moved"
         );
     }
 

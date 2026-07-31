@@ -473,11 +473,15 @@ differ only in how they treat a full outbound buffer.
   surface to caller). Pairs with the lifecycle stream's
   `BackpressureWarning` / `BackpressureRecovered` events for
   proactive throttling.
-- **`send_blocking` (blocking).** Same encoding path, but on
-  `WriteBufferFull` the call loops on a short internal
-  `poll` (flushing queued bytes) until the buffer drains or
-  the supplied `deadline` expires. On expiry, returns
-  `Err(Timeout { stage: Write })`. Other I/O failures surface
+- **`send_blocking` (blocking).** Same encoding path, but a
+  full buffer is backpressure to wait out rather than an error
+  to report: the call loops on a short internal `poll`
+  (flushing queued bytes) until the buffer is back under the
+  watermark, encodes and queues, then loops again until the
+  buffer drains or the supplied `deadline` expires. On expiry
+  -- from either loop -- returns
+  `Err(Timeout { stage: Write })`; `WriteBufferFull` never
+  reaches a `send_blocking` caller. Other I/O failures surface
   through the same variants `send` uses. Suitable for service
   callers who want OTP-faithful "block until peer can
   receive" semantics -- the Rust analogue of `Pid ! Msg`
@@ -513,11 +517,18 @@ TimeoutStage::Write })` if `deadline` expired before flush
 completed. Other I/O failures surface through the same variants
 `send` uses (`Write { source }`, `Closed`, ...).
 
-Internally, the call loops on the existing `send` + a short
+Internally, the call waits for room under
+`max_pending_writes_bytes`, encodes once, then loops on a short
 internal `poll` (capped by `options.tick.poll_interval`) until
-the write buffer drains. `WriteBufferFull` is treated as
-backpressure -- the loop continues until the buffer has room or
-the deadline fires -- rather than as a permanent failure. Tick
+the write buffer drains. A full buffer is treated as
+backpressure -- the wait continues until there is room or the
+deadline fires -- rather than as a permanent failure, so
+`WriteBufferFull` is not among the errors this call returns.
+That mirrors OTP: `erts_dsig_send` suspends a sender whose
+distribution queue is over `+zdbbl` on the `ERTS_DE_QFLG_BUSY`
+flag and resumes it once the queue drains
+(`erts/emulator/beam/dist.c`); only an explicit `nosuspend`
+send is refused outright, which is what `send` does here. Tick
 keepalive and inbound event accumulation continue during the
 blocking wait; lifecycle events fire as normal and are drained
 via `lifecycle_events()` after the call returns.
@@ -1091,10 +1102,13 @@ deferred for concrete engineering reasons.
     `PeerNotResponding`.
   - `WriteBufferFull` when the harness pauses reads
     and the caller keeps queueing.
-  - A refused `send` / `send_blocking` leaves the outbound
-    atom cache untouched: the cache stats do not move, and the
-    refused message re-encodes byte-identically to what a
-    connection that never saw the refusal would emit.
+  - A refused `send` leaves the outbound atom cache
+    untouched: the cache stats do not move, and the refused
+    message re-encodes byte-identically to what a connection
+    that never saw the refusal would emit.
+  - A `send_blocking` held at the watermark by a transport
+    that never drains times out without touching the outbound
+    atom cache.
   - `send_blocking` succeeds within a short deadline
     when the buffer is empty (harness drains promptly;
     the call returns `Ok(())` well before the deadline).

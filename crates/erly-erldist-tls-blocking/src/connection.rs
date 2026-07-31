@@ -395,10 +395,16 @@ impl TlsDistConnection {
 
     /// Block until `msg` is fully written to the socket or `deadline` passes.
     ///
-    /// Encodes the message once, queues it, then loops flushing until the
-    /// write buffer drains or the deadline is reached. Returns
-    /// `Err(Timeout { stage: Write })` if the deadline expires before the
-    /// buffer drains.
+    /// Waits for room under `TickConfig::max_pending_writes_bytes`, encodes
+    /// the message once, queues it, then loops flushing until the write
+    /// buffer drains or the deadline is reached. Returns
+    /// `Err(Timeout { stage: Write })` if the deadline expires -- either
+    /// while waiting for room or while flushing.
+    ///
+    /// A full write buffer is backpressure here, not a failure: unlike
+    /// [`Self::send`], this never returns `Err(WriteBufferFull)`. That
+    /// mirrors OTP, where a sender past `+zdbbl` is suspended and later
+    /// resumed rather than failed.
     pub fn send_blocking(
         &mut self,
         msg: DistMessage,
