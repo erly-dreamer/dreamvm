@@ -85,6 +85,13 @@
 //! - **Multi-term parsing.** The dialect parses one term and stops;
 //!   trailing bytes are reported via [`Parsed::trailing`], not
 //!   consumed.
+//!
+//! Nesting depth is not limited. The scanner keeps partially-built
+//! collections on an explicit heap frame stack rather than the Rust call
+//! stack, so `[[[...]]]` is bounded by memory the way OTP's own term
+//! decoder is. `ei`'s C scanner recurses and overflows its stack on such
+//! input; that is a divergence in erly's favour, not a grammar
+//! difference -- the accepted surface is unchanged.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

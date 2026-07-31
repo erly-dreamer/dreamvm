@@ -49,10 +49,6 @@ pub struct Parsed {
     pub trailing: usize,
 }
 
-/// Outcome of `plist` / `ptuple` recursion: either a result code
-/// (mirroring the C `int res`) or a structural rejection.
-type ScanResult = Result<i32, ParseError>;
-
 /// List-walk accumulator. `elements` collects each parsed element term
 /// in order; for the eager-`|` improper form the improper tail is the
 /// last entry. `emitted_nil` mirrors the C `ei_x_encode_empty_list`
@@ -62,6 +58,53 @@ type ScanResult = Result<i32, ParseError>;
 struct ListAcc {
     elements: Vec<Term>,
     emitted_nil: bool,
+}
+
+/// A partially-built collection, held on the scanner's heap frame stack
+/// while its next child term is scanned.
+///
+/// One variant per C function that recurses into `eiformat`: `plist`,
+/// `ptuple`, `pmap`. Each carries exactly the locals that function held
+/// across its recursive call.
+enum Frame {
+    List(ListFrame),
+    Tuple(Vec<Term>),
+    Map(MapFrame),
+}
+
+/// `plist`'s state across its `eiformat` call.
+#[derive(Default)]
+struct ListFrame {
+    acc: ListAcc,
+    /// The C `res` counter. Not `acc.elements.len()`: the eager-`|` path
+    /// returns 0 no matter how many elements it collected, and
+    /// [`finish_list`] keys off that.
+    size: i32,
+    /// The byte `plist` read as `after` in the iteration that descended.
+    /// Only meaningful between [`Scanner::list_advance`] returning
+    /// "needs an element" and the matching [`Scanner::list_accept`].
+    after: u8,
+}
+
+/// `pmap`'s state across its two `eiformat` calls. `pending_key` is
+/// `None` while the key is being scanned and `Some` while the value is.
+#[derive(Default)]
+struct MapFrame {
+    pairs: Vec<(Term, Term)>,
+    pending_key: Option<Term>,
+}
+
+/// What [`Scanner::scan_one`] produced: a finished term, or a collection
+/// that still wants children.
+enum ScanStep {
+    Complete(Term),
+    Descend(Frame),
+}
+
+/// What a frame did with the child term the loop just handed it.
+enum FrameStep {
+    Complete(Term),
+    Descend,
 }
 
 /// The scanner: a byte cursor over the input.
@@ -167,7 +210,7 @@ pub fn is_term_starter_after_space(bytes: &[u8]) -> bool {
 /// trailing byte counts). Trailing bytes are not an error.
 pub fn parse(bytes: &[u8]) -> Result<Parsed, ParseError> {
     let mut s = Scanner::new(bytes);
-    let term = s.eiformat()?;
+    let term = s.scan_term()?;
     let consumed = s.pos.min(bytes.len());
     Ok(Parsed {
         term,
@@ -177,8 +220,53 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, ParseError> {
 }
 
 impl Scanner<'_> {
-    /// Port of `eiformat`: parse one term at the cursor.
-    fn eiformat(&mut self) -> Result<Term, ParseError> {
+    /// Scan one term at the cursor, without putting collection children
+    /// on the Rust stack.
+    ///
+    /// `eiformat`, `plist`, `ptuple`, and `pmap` are mutually recursive in
+    /// C, so a faithful transcription made nesting depth a function of the
+    /// native stack: 40 000 bytes of `{` overflowed it and aborted the
+    /// process, which no caller can catch. The control flow is preserved
+    /// exactly -- each C function is still here, split at the point where
+    /// it called `eiformat` -- but the parent state lives in `frames` on
+    /// the heap instead of in a stack frame. Nesting is then bounded by
+    /// memory, which is where OTP's own term decoder bounds it
+    /// (`erts/emulator/beam/external.c`'s `dec_term` walks a `WSTACK`).
+    ///
+    /// Same shape as `erly_etf::decode`'s `read_requested_term` and
+    /// `Term`'s `drain_term`: an outer loop that scans one term, and an
+    /// inner loop that hands finished terms to parent frames until one
+    /// asks for another child.
+    fn scan_term(&mut self) -> Result<Term, ParseError> {
+        let mut frames: Vec<Frame> = Vec::new();
+
+        'scan: loop {
+            let mut term = match self.scan_one()? {
+                ScanStep::Complete(term) => term,
+                ScanStep::Descend(frame) => {
+                    frames.push(frame);
+                    continue;
+                }
+            };
+
+            loop {
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(term);
+                };
+                match self.frame_accept(frame, term)? {
+                    FrameStep::Complete(parent) => {
+                        frames.pop();
+                        term = parent;
+                    }
+                    FrameStep::Descend => continue 'scan,
+                }
+            }
+        }
+    }
+
+    /// Port of `eiformat`'s dispatch switch. Leaf constructs finish here;
+    /// the three collection openers hand a [`Frame`] back to the loop.
+    fn scan_one(&mut self) -> Result<ScanStep, ParseError> {
         self.skip_space();
         // End-of-input after skipping whitespace: `eiformat` reaches the
         // NUL terminator and falls to its error arm. We surface this as
@@ -189,18 +277,43 @@ impl Scanner<'_> {
         }
         match self.cur() {
             b'~' => Err(self.err(ParseErrorKind::UnexpectedByte)),
-            b'[' => self.plist_entry(),
-            b'{' => self.ptuple_entry(),
-            b'"' => self.pstring(),
-            b'\'' => self.pquotedatom(),
-            b'#' if self.peek1() == b'{' => {
-                self.pos += 2;
-                self.pmap()
+            b'[' => self.list_open(),
+            b'{' => self.tuple_open(),
+            b'"' => Ok(ScanStep::Complete(self.pstring()?)),
+            b'\'' => Ok(ScanStep::Complete(self.pquotedatom()?)),
+            b'#' if self.peek1() == b'{' => self.map_open(),
+            c if is_digit(c) => Ok(ScanStep::Complete(self.pdigit()?)),
+            c if (c == b'-' || c == b'+') && is_digit(self.peek1()) => {
+                Ok(ScanStep::Complete(self.pdigit()?))
             }
-            c if is_digit(c) => self.pdigit(),
-            c if (c == b'-' || c == b'+') && is_digit(self.peek1()) => self.pdigit(),
-            c if is_lower(c) => Ok(self.patom()),
+            c if is_lower(c) => Ok(ScanStep::Complete(self.patom())),
             _ => Err(self.err(ParseErrorKind::UnexpectedByte)),
+        }
+    }
+
+    /// Hand a finished child term to the innermost open frame. Each arm
+    /// is the tail of the C function that had just returned from its
+    /// recursive `eiformat` call, followed by that function's next loop
+    /// iteration up to its next recursion point.
+    fn frame_accept(&mut self, frame: &mut Frame, term: Term) -> Result<FrameStep, ParseError> {
+        match frame {
+            Frame::List(f) => {
+                if let Some(done) = self.list_accept(f, term)? {
+                    return Ok(FrameStep::Complete(done));
+                }
+                match self.list_advance(f)? {
+                    Some(done) => Ok(FrameStep::Complete(done)),
+                    None => Ok(FrameStep::Descend),
+                }
+            }
+            Frame::Tuple(elements) => {
+                elements.push(term);
+                match self.tuple_advance(elements)? {
+                    Some(done) => Ok(FrameStep::Complete(done)),
+                    None => Ok(FrameStep::Descend),
+                }
+            }
+            Frame::Map(f) => self.map_accept(f, term),
         }
     }
 
@@ -355,64 +468,23 @@ impl Scanner<'_> {
 
     // -- lists --------------------------------------------------------
 
-    /// `eiformat`'s `[` arm. `plist` walks the list, appending each
-    /// element term to `acc.elements` and recording whether the C code
-    /// appended an empty-list terminator (`acc.emitted_nil`, the
-    /// `after != '|'` branch at `]`). The list header is encoded only
-    /// when `plist` returns `res > 0`, mirroring
-    /// `if (res > 0) ei_x_encode_list_header(x, res)`.
-    ///
-    /// Three resulting `Term` shapes:
-    /// - `res > 0` (proper list, >= 1 element): `List { elements, Nil }`.
-    /// - `res == 0` with the nil terminator emitted and no elements:
-    ///   the empty list `[]` -> `Nil` (`ei`: just `NIL_EXT`, no header).
-    /// - `res == 0` without the nil terminator (the eager-`|` improper
-    ///   form `[H|T]`): the semantically-correct improper cons. `ei`
-    ///   emits the raw element bytes with NO header here (a degenerate
-    ///   encoding that no single ETF term reproduces); we return the
-    ///   correct improper-list `Term` and mark these as value-divergent
-    ///   in the oracle.
-    fn plist_entry(&mut self) -> Result<Term, ParseError> {
-        let mut acc = ListAcc::default();
-        let res = self.plist(0, &mut acc)?;
-        if res > 0 {
-            // Proper list. The nil-terminator branch always runs for a
-            // proper list (it ends at `]` with `after != '|'`).
-            Ok(Term::List {
-                elements: acc.elements,
-                tail: Box::new(Term::Nil),
-            })
-        } else if acc.emitted_nil {
-            // res == 0 and the empty-list terminator was emitted: the
-            // empty list `[]`. (No elements -- a non-empty list always
-            // returns res > 0 via the proper path.)
-            debug_assert!(acc.elements.is_empty());
-            Ok(Term::Nil)
-        } else if let Some(tail) = acc.elements.pop() {
-            // Eager-`|` improper form with a body. acc.elements held the
-            // leading elements followed by the improper tail as the last
-            // entry; pop it as the tail.
-            Ok(Term::List {
-                elements: acc.elements,
-                tail: Box::new(tail),
-            })
-        } else {
-            // Degenerate empty eager-`|` form: `[||]`, `[,|]`. `ei`
-            // accepts these (res == 0, no nil emitted, no bytes appended)
-            // and emits an EMPTY ei_x_buff. There is no single ETF term
-            // for zero bytes; collapse to `Term::Nil` (the natural empty
-            // value). Excluded from the oracle with the other eager-`|`
-            // degenerate forms.
-            Ok(Term::Nil)
+    /// `eiformat`'s `[` arm. The cursor stays on the `[`: `plist` reads it
+    /// as its first `after` byte, which is what makes `[,1]` a `BadList`.
+    fn list_open(&mut self) -> Result<ScanStep, ParseError> {
+        let mut f = ListFrame::default();
+        match self.list_advance(&mut f)? {
+            Some(done) => Ok(ScanStep::Complete(done)),
+            None => Ok(ScanStep::Descend(Frame::List(f))),
         }
     }
 
-    /// Port of `plist`. Returns the C `res` code; element terms and the
-    /// nil-terminator flag accumulate in `acc`.
+    /// `plist`'s loop up to its recursion point.
     ///
-    /// The cursor on entry points at the byte the C `p` reads as
-    /// `after = *p++`; we mirror that by reading `after` via `bump`.
-    fn plist(&mut self, mut size: i32, acc: &mut ListAcc) -> ScanResult {
+    /// Returns `Some(term)` when the list closed and `None` when the loop
+    /// reached the `_` arm and wants an element; in the latter case
+    /// `f.after` records the `after` byte the matching
+    /// [`Self::list_accept`] needs.
+    fn list_advance(&mut self, f: &mut ListFrame) -> Result<Option<Term>, ParseError> {
         loop {
             let after = self.bump();
             if after == b']' {
@@ -428,9 +500,9 @@ impl Scanner<'_> {
                     // C appends the empty-list terminator only when
                     // `after != '|'`.
                     if after != b'|' {
-                        acc.emitted_nil = true;
+                        f.acc.emitted_nil = true;
                     }
-                    return Ok(size);
+                    return Ok(Some(finish_list(std::mem::take(&mut f.acc), f.size)));
                 }
                 b'|' | b',' => {
                     if after == b'|' || after == b',' {
@@ -439,48 +511,58 @@ impl Scanner<'_> {
                 }
                 _ => {
                     self.back();
-                    let elem = self.eiformat()?;
-                    size += 1;
-                    if after == b'|' {
-                        // Improper tail (eager `|`): require the next
-                        // non-space byte to be `]`. `eiformat` returned 0
-                        // for the element (ei_x_encode_* returns 0 on
-                        // success), so `res` becomes 0 and the header is
-                        // skipped. The element is the improper tail.
-                        self.skip_space();
-                        if self.cur() != b']' {
-                            return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList));
-                        }
-                        acc.elements.push(elem);
-                        return Ok(0);
-                    } else {
-                        acc.elements.push(elem);
-                    }
+                    f.after = after;
+                    return Ok(None);
                 }
             }
         }
     }
 
-    // -- tuples -------------------------------------------------------
-
-    /// `eiformat`'s `{` arm: `ptuple` collects elements, then encodes
-    /// a tuple header of the returned arity (`res >= 0`).
-    fn ptuple_entry(&mut self) -> Result<Term, ParseError> {
-        let mut elements: Vec<Term> = Vec::new();
-        let arity = self.ptuple(0, &mut elements)?;
-        // `eiformat` encodes the tuple header for any `res >= 0`
-        // (including arity 0). `ptuple` only returns Ok on res >= 0;
-        // errors propagate above.
-        debug_assert_eq!(arity as usize, elements.len());
-        Ok(Term::Tuple(elements))
+    /// `plist`'s tail after its recursive `eiformat` call returned
+    /// `elem`. `Some(term)` closes the list (the eager-`|` improper
+    /// form); `None` means the loop continues.
+    fn list_accept(&mut self, f: &mut ListFrame, elem: Term) -> Result<Option<Term>, ParseError> {
+        f.size += 1;
+        if f.after == b'|' {
+            // Improper tail (eager `|`): require the next non-space byte
+            // to be `]`. `eiformat` returned 0 for the element
+            // (ei_x_encode_* returns 0 on success), so `res` becomes 0 and
+            // the header is skipped. The element is the improper tail.
+            self.skip_space();
+            if self.cur() != b']' {
+                return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList));
+            }
+            f.acc.elements.push(elem);
+            return Ok(Some(finish_list(std::mem::take(&mut f.acc), 0)));
+        }
+        f.acc.elements.push(elem);
+        Ok(None)
     }
 
-    /// Port of `ptuple`. Returns the arity (C `res`).
-    fn ptuple(&mut self, mut size: i32, elements: &mut Vec<Term>) -> ScanResult {
+    // -- tuples -------------------------------------------------------
+
+    /// `eiformat`'s `{` arm. As with `[`, the cursor stays on the opener:
+    /// `ptuple` reads `{` as its first `after`, which is what makes
+    /// `{,}` a `BadTuple`.
+    fn tuple_open(&mut self) -> Result<ScanStep, ParseError> {
+        let mut elements: Vec<Term> = Vec::new();
+        match self.tuple_advance(&mut elements)? {
+            Some(done) => Ok(ScanStep::Complete(done)),
+            None => Ok(ScanStep::Descend(Frame::Tuple(elements))),
+        }
+    }
+
+    /// `ptuple`'s loop up to its recursion point. `Some(term)` closes the
+    /// tuple, `None` asks for another element.
+    ///
+    /// `ptuple`'s `size` counter is dropped: it only ever tracked
+    /// `elements.len()`, and `eiformat` encodes the header for any
+    /// `res >= 0`, including arity 0.
+    fn tuple_advance(&mut self, elements: &mut Vec<Term>) -> Result<Option<Term>, ParseError> {
         loop {
             let after = self.bump();
             if after == b'}' {
-                return Ok(size);
+                return Ok(Some(Term::Tuple(std::mem::take(elements))));
             }
             self.skip_space();
             let dispatch = self.bump();
@@ -489,7 +571,7 @@ impl Scanner<'_> {
                     if after == b',' {
                         return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadTuple));
                     }
-                    return Ok(size);
+                    return Ok(Some(Term::Tuple(std::mem::take(elements))));
                 }
                 b',' => {
                     if after == b',' || after == b'{' {
@@ -498,9 +580,7 @@ impl Scanner<'_> {
                 }
                 _ => {
                     self.back();
-                    let elem = self.eiformat()?;
-                    elements.push(elem);
-                    size += 1;
+                    return Ok(None);
                 }
             }
         }
@@ -508,36 +588,44 @@ impl Scanner<'_> {
 
     // -- maps ---------------------------------------------------------
 
-    /// Port of `pmap`. The cursor is positioned just after `#{`.
-    fn pmap(&mut self) -> Result<Term, ParseError> {
-        let mut pairs: Vec<(Term, Term)> = Vec::new();
+    /// `eiformat`'s `#{` arm: consume the opener, then run `pmap`'s
+    /// preamble, which closes `#{}` without ever asking for a child.
+    fn map_open(&mut self) -> Result<ScanStep, ParseError> {
+        self.pos += 2;
         self.skip_space();
         if self.cur() == b'}' {
             self.pos += 1;
-            return Ok(Term::Map(pairs));
+            return Ok(ScanStep::Complete(Term::Map(Vec::new())));
         }
-        loop {
-            // Key.
-            let key = self.eiformat()?;
+        Ok(ScanStep::Descend(Frame::Map(MapFrame::default())))
+    }
+
+    /// `pmap`'s body, split at its two recursion points. `pending_key`
+    /// says which of the two just returned: `None` means `term` is the
+    /// key that was scanned, `Some` means it is the value.
+    fn map_accept(&mut self, f: &mut MapFrame, term: Term) -> Result<FrameStep, ParseError> {
+        if f.pending_key.is_none() {
             self.skip_space();
             if !(self.cur() == b'=' && self.peek1() == b'>') {
                 return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadMap));
             }
             self.pos += 2;
-            // Value.
-            let value = self.eiformat()?;
-            self.skip_space();
-            pairs.push((key, value));
-            if self.cur() == b'}' {
-                self.pos += 1;
-                return Ok(Term::Map(pairs));
-            }
-            let c = self.bump();
-            if c != b',' {
-                return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadMap));
-            }
-            self.skip_space();
+            f.pending_key = Some(term);
+            return Ok(FrameStep::Descend);
         }
+        let key = f.pending_key.take().expect("pending_key checked above");
+        self.skip_space();
+        f.pairs.push((key, term));
+        if self.cur() == b'}' {
+            self.pos += 1;
+            return Ok(FrameStep::Complete(Term::Map(std::mem::take(&mut f.pairs))));
+        }
+        let c = self.bump();
+        if c != b',' {
+            return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadMap));
+        }
+        self.skip_space();
+        Ok(FrameStep::Descend)
     }
 
     /// Offset for an error raised mid-dispatch (cursor sits just past
@@ -551,6 +639,52 @@ impl Scanner<'_> {
 // ---------------------------------------------------------------------------
 // Term builders
 // ---------------------------------------------------------------------------
+
+/// Turn a finished `plist` walk into the `Term` `eiformat`'s `[` arm
+/// would have built. `res` is the C result code, not the element count:
+/// the list header is encoded only when `plist` returns `res > 0`,
+/// mirroring `if (res > 0) ei_x_encode_list_header(x, res)`.
+///
+/// Three resulting `Term` shapes:
+/// - `res > 0` (proper list, >= 1 element): `List { elements, Nil }`.
+/// - `res == 0` with the nil terminator emitted and no elements: the
+///   empty list `[]` -> `Nil` (`ei`: just `NIL_EXT`, no header).
+/// - `res == 0` without the nil terminator (the eager-`|` improper form
+///   `[H|T]`): the semantically-correct improper cons. `ei` emits the raw
+///   element bytes with NO header here (a degenerate encoding that no
+///   single ETF term reproduces); we return the correct improper-list
+///   `Term` and mark these as value-divergent in the oracle.
+fn finish_list(mut acc: ListAcc, res: i32) -> Term {
+    if res > 0 {
+        // Proper list. The nil-terminator branch always runs for a proper
+        // list (it ends at `]` with `after != '|'`).
+        Term::List {
+            elements: acc.elements,
+            tail: Box::new(Term::Nil),
+        }
+    } else if acc.emitted_nil {
+        // res == 0 and the empty-list terminator was emitted: the empty
+        // list `[]`. (No elements -- a non-empty list always returns
+        // res > 0 via the proper path.)
+        debug_assert!(acc.elements.is_empty());
+        Term::Nil
+    } else if let Some(tail) = acc.elements.pop() {
+        // Eager-`|` improper form with a body. acc.elements held the
+        // leading elements followed by the improper tail as the last
+        // entry; pop it as the tail.
+        Term::List {
+            elements: acc.elements,
+            tail: Box::new(tail),
+        }
+    } else {
+        // Degenerate empty eager-`|` form: `[||]`, `[,|]`. `ei` accepts
+        // these (res == 0, no nil emitted, no bytes appended) and emits an
+        // EMPTY ei_x_buff. There is no single ETF term for zero bytes;
+        // collapse to `Term::Nil` (the natural empty value). Excluded from
+        // the oracle with the other eager-`|` degenerate forms.
+        Term::Nil
+    }
+}
 
 /// Build an atom from raw bytes read as latin-1, matching `ei`'s
 /// `ERLANG_LATIN1` encoding path. The input is already clamped to

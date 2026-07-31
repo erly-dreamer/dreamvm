@@ -650,3 +650,64 @@ fn err_carries_offset() {
     let e = parse_term_only(b"<<1>>").expect_err("rejected");
     assert_eq!(e.offset, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Nesting depth: bounded by memory, not by the Rust call stack
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deep_unterminated_nesting_is_a_typed_error() {
+    // The scan functions used to be mutually recursive, so 40 000 bytes of
+    // `{` drove one recursion per byte and overflowed the stack in a
+    // release build -- an abort, not a panic, so no caller could catch it.
+    // Partially-built collections live on a heap frame stack now, and
+    // unterminated input surfaces the ordinary end-of-input error. Drive
+    // all three openers: `[`, `{`, and `#{` are separate frame paths.
+    for open in ["[", "{", "#{"] {
+        let src = open.repeat(40_000);
+        assert_eq!(err(&src), ParseErrorKind::Empty, "{open} repeated");
+    }
+
+    // Depth is bounded by memory rather than by a constant, so more than
+    // an order of magnitude deeper behaves the same way.
+    assert_eq!(err(&"{".repeat(1_000_000)), ParseErrorKind::Empty);
+}
+
+#[test]
+fn deeply_nested_terms_fit_on_a_small_stack() {
+    // The sibling of `wide_flat_lists_and_tuples_fit_on_a_small_stack`:
+    // real nesting, thousands of levels past what a 128 KiB stack could
+    // carry under the old mutually-recursive scanner. Parsing, walking,
+    // and dropping the result all avoid the native stack -- `erly-etf`'s
+    // `Term` uses heap worklists for `Drop`, `PartialEq`, and `Debug`, and
+    // the scanner now matches.
+    const DEPTH: usize = 50_000;
+
+    let src = format!("{}{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let term = parse_term_only(src.as_bytes()).expect("deeply nested list parses");
+
+            // Walk every level; the innermost `[]` is `Nil`.
+            let mut cursor = &term;
+            let mut levels = 0usize;
+            loop {
+                match cursor {
+                    Term::List { elements, tail } => {
+                        assert_eq!(**tail, Term::Nil, "level {levels} tail");
+                        assert_eq!(elements.len(), 1, "level {levels} arity");
+                        levels += 1;
+                        cursor = &elements[0];
+                    }
+                    Term::Nil => break,
+                    other => panic!("level {levels}: expected a list or nil, got {other:?}"),
+                }
+            }
+            assert_eq!(levels, DEPTH - 1);
+        })
+        .expect("spawn small-stack parser")
+        .join()
+        .expect("small-stack parser completes");
+}

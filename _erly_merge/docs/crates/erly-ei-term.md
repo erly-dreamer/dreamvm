@@ -202,6 +202,25 @@ parsing the value `}` and surfaces `UnexpectedByte`, which is more
 precise than a blanket `BadMap`). Both still map to the single
 generic `erl_call` message at the caller.
 
+There is no nesting-depth rejection, because there is no
+nesting-depth limit. `eiformat`, `plist`, `ptuple`, and `pmap` are
+mutually recursive C functions, and a faithful transcription made
+nesting depth a function of the Rust call stack: 40 000 bytes of
+`{` overflowed it and aborted the process, which is worse than a
+panic because no caller can catch it. The scanner keeps
+partially-built collections on an explicit heap frame stack
+instead, one frame variant per C function that recurses. Depth is
+then bounded by memory, which is where OTP bounds it -- the BEAM's
+own term decoder (`erts/emulator/beam/external.c`, `dec_term`) is
+iterative over a `WSTACK` with no depth ceiling. A fixed cap would
+have traded a resilience bug for a parity bug.
+
+The accepted surface is unchanged: the same control flow, split at
+each recursion point rather than restructured. `ei`'s C scanner is
+still unguarded and will overflow its own stack on the same input,
+so this is a divergence in erly's favour, not a grammar
+difference.
+
 `ei_format` collapses every failure to a single `-1`, and
 `erl_call` maps that to one generic message regardless of cause.
 The parser keeps a *small, honest* set of typed variants
@@ -330,14 +349,21 @@ Format-crate trust model. Inputs are user-supplied text bytes
 malformed input but are not tuned to defeat attackers;
 same-access caveat applies (a user parsing their own apply
 string). No panics on user input; `unwrap` only after a
-preceding length/match guard.
+preceding length/match guard, and no stack overflow on user
+input either: the scanner descends into nested collections through
+a heap frame stack, so deep input costs memory rather than call
+frames. A stack overflow is a process abort, not a catchable
+panic, so it is squarely inside what "no panics on user input"
+has to mean.
 
 ## Performance budget
 
 - Workload: per-invocation. An `erl_call -a` argument is a
-  handful to a few hundred bytes. Single linear scan; flat list
-  and tuple elements iterate without growing the call stack, while
-  recursive-descent depth remains bounded by actual term nesting.
+  handful to a few hundred bytes. Single linear scan; neither flat
+  element runs nor nested collections grow the call stack, since
+  partially-built collections are held on a heap frame stack. Peak
+  memory is proportional to nesting depth, and nothing is
+  proportional to native stack size.
 - Budget: "don't be embarrassing" for a CLI-argument parse --
   well under a millisecond on any realistic input. The crate is
   never in a hot loop (one parse per `erl_call` invocation).
