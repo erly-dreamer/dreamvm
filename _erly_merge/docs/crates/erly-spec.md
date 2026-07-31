@@ -59,6 +59,19 @@ even though they look identical because functions and types
 share neither namespace nor lookup semantics in OTP; collapsing
 them into a single shared type would invite caller bugs.
 
+### Re-exports
+
+```text
+pub use erly_erl_ast::{Anno, Form, FunctionType, TypeConstraint, TypeExpr};
+pub use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
+```
+
+`from_forms` takes `Vec<Form>` and a `ModuleRef`, `SpecDb` is keyed by
+`FunctionRef` / `TypeRef`, `TypeDecl::params` are `Atom`s, and
+`Spec` / `TypeDecl` / `Callback` carry the `erly-erl-ast` type forms.
+Callers should not have to add `erly-erl-ast` or `erly-symbols` as
+direct dependencies just to name what this crate hands them.
+
 ### Entry points
 
 ```text

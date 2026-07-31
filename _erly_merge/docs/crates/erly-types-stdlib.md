@@ -131,6 +131,18 @@ contain free `Param`s; the caller instantiates them at the call site
 opaque placeholder, not a wildcard (`integer()` is not a subtype of a bare
 `param(N)`), so a caller that wants "accepts anything" must instantiate.
 
+### Re-exports
+
+```text
+pub use erly_symbols::Mfa;
+pub use erly_types::{Type, TypeCtx, WideningParams};
+```
+
+`signature` is keyed by `Mfa`, `SigClause::args` / `ret` are `Type`s,
+and `fresh_ctx` / `fresh_ctx_with_widening` hand back a `TypeCtx` built
+with `WideningParams`. Nameable from this crate's root so a caller
+reading a signature needs no direct dependency on the defining crates.
+
 ### Performance helpers: `fresh_ctx` / `fresh_ctx_with_widening`
 
 `register_stdlib_types` costs ~2ms on a cold call (it registers every

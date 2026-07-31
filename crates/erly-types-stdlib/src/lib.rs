@@ -132,6 +132,13 @@ mod generated;
 mod signature;
 mod template;
 
+// The lattice and identity vocabulary this crate's surface takes and
+// hands back: `signature` is keyed by `Mfa`, `SigClause::args` are
+// `Type`s, and `fresh_ctx` / `fresh_ctx_with_widening` hand back a
+// `TypeCtx` built with `WideningParams`.
+pub use erly_symbols::Mfa;
+pub use erly_types::{Type, TypeCtx, WideningParams};
+
 pub use generated::{build_signature, register_stdlib_types, signature};
 pub use signature::{SigBuilder, SigClause, Signature};
 pub use template::{fresh_ctx, fresh_ctx_with_widening};

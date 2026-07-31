@@ -94,10 +94,12 @@ pub use types::{Callback, Spec, SpecDb, TypeDecl, TypeDeclKind};
 // `Callback`, and the public printer surface. Callers should not have
 // to add a separate `erly-erl-ast` dependency just to name a
 // `FunctionType` or `TypeExpr` returned by this crate.
-pub use erly_erl_ast::{Anno, FunctionType, TypeConstraint, TypeExpr};
+pub use erly_erl_ast::{Anno, Form, FunctionType, TypeConstraint, TypeExpr};
 
-use erly_erl_ast::Form;
-use erly_symbols::ModuleRef;
+// The identity types this crate keys and reports by: `SpecDb` is keyed
+// by `FunctionRef` / `TypeRef`, `TypeDecl::params` are `Atom`s, and the
+// module-qualified printers take a `ModuleRef`.
+pub use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 
 /// Build a [`SpecDb`] by consuming a parsed module's form list.
 ///

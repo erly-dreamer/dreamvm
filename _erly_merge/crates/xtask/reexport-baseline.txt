@@ -214,23 +214,4 @@ erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-project-probe	erly_project::Project	todo:pre-dates-the-gate
-erly-spec	erly_erl_ast::Form	todo:pre-dates-the-gate
-erly-spec	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-spec	erly_symbols::FunctionRef	todo:pre-dates-the-gate
-erly-spec	erly_symbols::ModuleRef	todo:pre-dates-the-gate
-erly-spec	erly_symbols::TypeRef	todo:pre-dates-the-gate
-erly-spec-lower	erly_erl_ast::TypeExpr	todo:pre-dates-the-gate
-erly-spec-lower	erly_spec::SpecDb	todo:pre-dates-the-gate
-erly-spec-lower	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-spec-lower	erly_symbols::FunctionRef	todo:pre-dates-the-gate
-erly-spec-lower	erly_symbols::ModuleRef	todo:pre-dates-the-gate
-erly-spec-lower	erly_symbols::TypeRef	todo:pre-dates-the-gate
-erly-spec-lower	erly_types::ParamId	todo:pre-dates-the-gate
 erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	nameable at the root already: the crate's `pub type SupervisorHostError` alias binds this type under that exact name, pinned to erly_node_tokio::NodeError, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-types	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-types	erly_symbols::ModuleRef	todo:pre-dates-the-gate
-erly-types	erly_symbols::TypeRef	todo:pre-dates-the-gate
-erly-types-stdlib	erly_symbols::Mfa	todo:pre-dates-the-gate
-erly-types-stdlib	erly_types::Type	todo:pre-dates-the-gate
-erly-types-stdlib	erly_types::TypeCtx	todo:pre-dates-the-gate
-erly-types-stdlib	erly_types::WideningParams	todo:pre-dates-the-gate

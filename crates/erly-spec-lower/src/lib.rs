@@ -102,4 +102,12 @@ pub use spec_db::{LoweredClause, LoweredSpec, LoweredSpecs, LoweredTypeBody, low
 // Re-export the lattice types that appear on this crate's public surface
 // so callers naming a `Type` returned here do not need a separate
 // `erly-types` dependency just for the name.
-pub use erly_types::{Type, TypeCtx};
+pub use erly_types::{ParamId, Type, TypeCtx};
+
+// The input and identity vocabulary this crate's entry points take and
+// hand back: `lower_type_expr` takes a `TypeExpr`, `lower_spec_db` a
+// `SpecDb`, `TypeParamScope::bind` an `Atom` and a `ParamId`, and the
+// lowered tables are keyed by `FunctionRef` / `TypeRef`.
+pub use erly_erl_ast::TypeExpr;
+pub use erly_spec::SpecDb;
+pub use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};

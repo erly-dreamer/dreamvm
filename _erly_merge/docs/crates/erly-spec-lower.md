@@ -37,6 +37,21 @@ The algorithm is borrowed from the sister analyzer's Erlang spec lifter
 
 ## Scope
 
+### Re-exports
+
+```text
+pub use erly_erl_ast::TypeExpr;
+pub use erly_spec::SpecDb;
+pub use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
+pub use erly_types::{ParamId, Type, TypeCtx};
+```
+
+`lower_type_expr` takes a `TypeExpr`, `lower_spec_db` a `SpecDb`,
+`TypeParamScope::bind` an `Atom` and a `ParamId`, the module-qualified
+entry points a `ModuleRef`, and the lowered tables are keyed by
+`FunctionRef` / `TypeRef` with `Type` values. All are nameable from
+this crate's root.
+
 ### Public API (shape; finalized at implementation)
 
 ```rust

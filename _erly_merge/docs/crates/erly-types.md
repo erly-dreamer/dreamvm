@@ -75,6 +75,16 @@ minted after a fork are meaningful only in the context that minted them.
   with the D-OPAQUE-VIEW rule (a module sees its own opaques
   transparently; outside, they are nominal).
 
+### Re-exports
+
+```text
+pub use erly_symbols::{Atom, ModuleRef, TypeRef};
+```
+
+`TypeCtx::atom_lit` takes an `Atom`, `define_body` a `TypeRef`, and
+`substitute_in_module_opaques` a `ModuleRef`. A caller building types
+needs no direct `erly-symbols` dependency to spell them.
+
 ### Public API (as shipped)
 
 ```rust

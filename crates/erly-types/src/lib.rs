@@ -103,6 +103,11 @@ pub mod ops;
 pub mod pretty;
 pub mod widening;
 
+// The identity types this crate's own surface takes and hands back:
+// `TypeCtx::atom_lit` takes an `Atom`, `define_body` a `TypeRef`, and
+// `substitute_in_module_opaques` a `ModuleRef`.
+pub use erly_symbols::{Atom, ModuleRef, TypeRef};
+
 pub use bdd::substitute::{
     substitute_in_module_opaques, substitute_params, substitute_params_at_indices,
 };
