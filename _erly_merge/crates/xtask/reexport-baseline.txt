@@ -48,16 +48,6 @@
 
 erly-code-host-blocking	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
 erly-code-host-tokio	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
-erly-cover-blocking	erly_anchor::ActionCountOverflow	todo:pre-dates-the-gate
-erly-cover-blocking	erly_cluster_fanout::FleetResult	todo:pre-dates-the-gate
-erly-cover-blocking	erly_dist_pool_blocking::Pool	todo:pre-dates-the-gate
-erly-cover-blocking	erly_erldist::Adapter	todo:pre-dates-the-gate
-erly-cover-blocking	erly_rpc::LocalCaller	todo:pre-dates-the-gate
-erly-cover-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-cover-tokio	erly_erldist::AsyncAdapter	todo:pre-dates-the-gate
-erly-cover-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
-erly-cover-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-cover-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cprof-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-cprof-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-cprof-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate

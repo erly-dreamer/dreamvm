@@ -813,8 +813,14 @@ crate does.
 
 ## Definition of done for v0.1
 
-- Re-exports: `Term` (from `erly-etf`); `SpawnNotNegotiated` (from
-  `erly-rpc`); `Atom` (from `erly-symbols`).
+- Re-exports: `Term` (from `erly-etf`); `SpawnNotNegotiated`,
+  `LocalCaller`, `Rpc` (from `erly-rpc`); `Atom` (from `erly-symbols`);
+  `Adapter` (from `erly-erldist`, the bound on `CoverSession<A>`);
+  `Pool` (from `erly-dist-pool-blocking`) and `FleetResult` (from
+  `erly-cluster-fanout`), the cluster-survey vocabulary
+  `ClusterCoverSession::begin` / `::survey` take and return; and
+  `ActionCountOverflow` (from `erly-anchor`), carried by
+  `CoverClientError::ActionCountOverflow`.
 - The full public surface (`CoverSession` +
   `ClusterCoverSession` + `CoverageWatcher` + supporting
   types) implemented per the surface above. No `unsafe`, no

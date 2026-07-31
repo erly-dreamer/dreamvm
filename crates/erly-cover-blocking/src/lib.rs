@@ -140,6 +140,17 @@ pub use session::CoverSession;
 pub use erly_etf::Term;
 pub use erly_rpc::SpawnNotNegotiated;
 pub use erly_symbols::Atom;
+
+// The adapter bound on `CoverSession`, the RPC handle its recipes take,
+// and the cluster-survey vocabulary `ClusterCoverSession` is built over:
+// `begin` takes a `Pool` and a `LocalCaller`, `survey` hands back a
+// `FleetResult`, and `CoverClientError::ActionCountOverflow` carries the
+// anchor's overflow marker.
+pub use erly_anchor::ActionCountOverflow;
+pub use erly_cluster_fanout::FleetResult;
+pub use erly_dist_pool_blocking::Pool;
+pub use erly_erldist::Adapter;
+pub use erly_rpc::{LocalCaller, Rpc};
 pub use types::{
     AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverConfig, CoverPath,
     CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage, ModuleFilter,

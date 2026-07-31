@@ -147,3 +147,11 @@ pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 // `CoverTokioClientError::NotCovered { module }` and its siblings carry
 // `Atom`; re-export it so callers need no direct `erly-symbols` dep.
 pub use erly_symbols::Atom;
+
+// The adapter bound on `CoverTokioClient`, the RPC handle `with_adapter`
+// takes, the peer name `connect` takes, and the dist error
+// `CoverTokioClientError::Connect` carries.
+pub use erly_erldist::AsyncAdapter;
+pub use erly_erldist_tokio::DistTokioError;
+pub use erly_rpc::Rpc;
+pub use erly_symbols::NodeName;
