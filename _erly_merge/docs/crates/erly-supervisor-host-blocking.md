@@ -144,10 +144,18 @@ via `Arc` requires the closure to be re-callable without `&mut self`).
   pattern applies uniformly across all blocking host crates.
 - `drive_pending(&mut Node) -> Result<(), _>` (private) -- the blocking pump:
   - While `pending_await()` returns `Some(info)`:
-    - Arms a deadline when `info.shutdown == Timeout(ms) && !info.escalated`.
-    - Calls `self.mailbox().recv(duration)`.
+    - Arms a deadline when `info.shutdown == Timeout(ms) && !info.escalated`
+      and calls `self.mailbox().recv(remaining)`.
+    - Otherwise -- `BrutalKill`, `Infinity`, or an already-escalated child,
+      none of which carry a deadline -- calls
+      `self.mailbox().recv_blocking()`: the awaited DOWN or the supervisor's
+      own death is the only thing that can advance the sequence, so the pump
+      parks rather than ticking. Matches OTP, whose `shutdown/1` waits on a
+      bare `receive {'DOWN', ...}` with no `after` for `brutal_kill`
+      (`supervisor.erl:1609-1626`) and for the post-escalation wait after
+      `exit(Pid, kill)` (`supervisor.erl:1642-1655`).
     - On `Ok(Some(event))`: dispatches via `handle_event`.
-    - On `Ok(None)` (slice elapsed): loops to re-check the deadline.
+    - On `Ok(None)` (the bounded wait elapsed): loops to re-check the deadline.
     - On `Err(MailboxError::Killed { reason })`: drains the in-flight
       termination cleanly (synthesises the awaited DOWN as `killed`, then
       replays buffered events) and surfaces
@@ -256,8 +264,17 @@ tests), `erly-epmd-blocking` (test `NodeConfig` construction).
 
 ## Performance budget
 
-Inherits `erly-supervisor-host-core`'s budget; bridge dispatch is
-`recv_with_timeout` + sync core; benchmarks deferred per ADR 0015.
+Inherits `erly-supervisor-host-core`'s budget; bridge dispatch is a
+mailbox wait plus the sync core; benchmarks deferred per ADR 0015.
+
+A supervisor with a termination in flight and no deadline to enforce
+draws no CPU: `drive_pending` parks on `Mailbox::recv_blocking` rather
+than re-arming a slice. That is `performance-bar.md`'s "idle CPU draw at
+the pool tier" constraint -- ~zero idle draw on Pi-class hardware, with
+periodic wakeups implemented as on-demand triggers rather than constant
+ticks -- applied to a host that is otherwise idle. The bounded `recv`
+survives only where the deadline is doing real work: the `Timeout(ms)`
+grace window before kill escalation.
 
 ---
 

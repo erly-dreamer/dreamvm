@@ -659,10 +659,6 @@ fn invoke_starter<S: NodeSubstrate>(
 // Concrete blocking driver (the `run_drive_loop` analogue, ADR 0034).
 // ---------------------------------------------------------------------------
 
-/// How long the blocking driver blocks per `recv` slice while awaiting a DOWN
-/// with no bounded deadline (brutal_kill / infinity, or after escalation).
-const DRIVE_SLICE: Duration = Duration::from_millis(50);
-
 impl SupervisorHost<Node> {
     /// Synchronously terminate a child by id.
     ///
@@ -751,7 +747,19 @@ impl SupervisorHost<Node> {
                             }
                             self.mailbox().recv(deadline - elapsed)
                         }
-                        _ => self.mailbox().recv(DRIVE_SLICE),
+                        // BrutalKill, Infinity, and post-escalation children
+                        // carry no shutdown deadline: the awaited MonitorDown,
+                        // or the supervisor's own death, is the only thing that
+                        // can advance the sequence. Park on the mailbox rather
+                        // than re-arming a slice that would re-check nothing.
+                        // OTP does the same -- `shutdown/1` waits on a bare
+                        // `receive {'DOWN', ...}` with no `after` for
+                        // `brutal_kill` (`supervisor.erl:1609-1626`) and for
+                        // the post-escalation wait that follows
+                        // `exit(Pid, kill)` (`supervisor.erl:1642-1655`); only
+                        // the timed clause has an `after`, and `infinity`
+                        // never fires it.
+                        _ => self.mailbox().recv_blocking().map(Some),
                     };
                     match recv_result {
                         Ok(Some(event)) => {
