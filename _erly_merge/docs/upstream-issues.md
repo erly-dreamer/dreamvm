@@ -504,3 +504,70 @@ the entry; we keep ours byte-faithful until upstream changes it.
   the ambiguous comparisons should be annotated. erly works around
   it by pinning `ecow` to 0.2.6 in the workspace lockfile; see
   `docs/crates/erly-gleam-cache.md`.
+
+---
+
+## Gleam emits an unescaped `-module` attribute, so a module named after an Erlang reserved word generates uncompilable Erlang
+
+- **Project / module:** `gleam-lang/gleam`, `compiler-core`
+- **Found while:** building the `gen-gleam-module-oracle`
+  differential for `erly-symbols`' Gleam module-name mangling.
+- **Status:** noted
+- **Body:**
+
+  Gleam derives a module's Erlang name with
+  `module_erlang_name/1` (`compiler-core/src/build.rs:414`), which
+  is `gleam_name.replace("/", "@")` and nothing else. The Erlang
+  code generator writes the module attribute straight from it:
+  `module_document/3` builds `"-module(" ++ module.erlang_name()
+  ++ ")."` at `compiler-core/src/erlang.rs:162-165`, where
+  `erlang_name` is `Module::erlang_name`
+  (`compiler-core/src/ast.rs:67`).
+
+  That path never reaches `escape_atom_string/1`
+  (`compiler-core/src/erlang.rs:668`), which every *other* atom in
+  the generated source goes through and which quotes anything in
+  `is_erlang_reserved_word/1`
+  (`compiler-core/src/erlang.rs:3154`). Remote calls do escape --
+  `module_fn_with_arguments/4`
+  (`compiler-core/src/erlang.rs:2136`) wraps the same string in
+  `atom_string` -- so the two sites disagree.
+
+  A Gleam module whose name is a single segment that happens to be
+  an Erlang reserved word therefore compiles to Erlang that erlc
+  refuses. `src/div.gleam` in a project produces:
+
+  ```erlang
+  -module(div).
+  ```
+
+  and `gleam build` fails with
+
+  ```text
+  div.erl:1:9: syntax error before: 'div'
+  div.erl:4:2: no module definition
+  ```
+
+  Reproduced on Gleam 1.16.0 / OTP 29 with `div`, `after`,
+  `receive`, `cond`, `rem`, `band`, and `query`. None of these is a
+  Gleam keyword, so `validate_module_name/1`
+  (`compiler-core/src/analyse.rs:1741`) -- which rejects *Gleam*
+  keyword segments -- lets them through, and
+  `is_gleam_path/2` (`compiler-core/src/build/package_loader.rs:1780`)
+  accepts the file name. Multi-segment names are unaffected:
+  `helper/div` mangles to `helper@div`, which is not a reserved
+  word.
+
+  This is a genuine defect rather than surprising-but-correct
+  behaviour: the compiler accepts the module, reports no
+  diagnostic against it, and emits source that cannot be
+  assembled. The fix is presumably to route the module attribute
+  through `escape_atom_string` as the call sites already do, or to
+  reject the name during analysis with a diagnostic pointing at
+  the collision.
+
+  erly is unaffected -- `ModuleRef::write_erlang_atom_form` quotes
+  on the joined atom, so it renders `'div'` -- but the shape
+  cannot be carried in the `gen-gleam-module-oracle` corpus,
+  because no such Gleam project builds. See
+  `docs/crates/erly-symbols.md`.

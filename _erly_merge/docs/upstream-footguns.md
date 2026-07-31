@@ -1463,6 +1463,70 @@ maintainer action, never an agent one.
   (`lib/erl_interface/src/encode/encode_double.c`, "Erlang does not handle
   Inf and NaN").
 
+## Gleam codegen and module names
+
+### Gleam applies its atom escaper to remote calls but not to the `-module` attribute
+
+- **Audit:** are you reproducing, or asserting against, how a Gleam
+  module name reaches the BEAM? Are you assuming Gleam's own output is
+  always assemblable Erlang?
+- **What bit us (Gleam 1.16.0, verified by building the projects):**
+  Gleam mangles a module name with `module_erlang_name/1` --
+  `gleam_name.replace("/", "@")`, `compiler-core/src/build.rs:414` --
+  and that is the *whole* rule. It is applied at three sites, and one
+  of them skips the atom escaper:
+  - the `-module` attribute (`compiler-core/src/erlang.rs:162-165`,
+    via `Module::erlang_name`, `compiler-core/src/ast.rs:67`) --
+    **unescaped**;
+  - the artefact file stem (`CacheFiles::new`,
+    `compiler-core/src/build/package_loader.rs:1809`) -- unescaped,
+    which is correct, it is a file name;
+  - a remote call in another module (`module_fn_with_arguments/4`,
+    `compiler-core/src/erlang.rs:2136`) -- routed through
+    `escape_atom_string/1` (`compiler-core/src/erlang.rs:668`).
+
+  So a single-segment module named after an Erlang reserved word
+  emits `-module(div).` and erlc refuses the file. Gleam does not
+  catch it: `validate_module_name/1`
+  (`compiler-core/src/analyse.rs:1741`) only rejects *Gleam* keyword
+  segments, and `div` / `after` / `receive` / `cond` / `rem` / `band`
+  / `query` are not among them. Multi-segment names are safe, since
+  `helper@div` is not a reserved word.
+
+  The practical trap when writing an oracle: you cannot build a Gleam
+  fixture for the escaping-required case, so a corpus generated from
+  the compiler cannot reach it. Do not read that absence as "the rule
+  does not apply there."
+- **Real upstream bug?** Yes -- recorded in `docs/upstream-issues.md`.
+- **Mitigation:** `erly-symbols` decides quoting on the *joined* atom
+  (`write_joined_atom_name` in `crates/erly-symbols/src/atom_quoting.rs`),
+  so it renders `'div'` and `helper@div` correctly, which is what
+  OTP's own `erl_scan` rules require and where erly and Gleam diverge
+  in erly's favour. The corpus limit is stated in
+  `crates/xtask/oracles/gleam-module/inputs.toml` and in
+  `docs/crates/erly-symbols.md` rather than left implicit.
+
+### Gleam module names are narrower than Erlang atoms, which bounds what an oracle can cover
+
+- **Audit:** are you generating a Gleam corpus and wondering why
+  uppercase / leading-digit / leading-underscore module names silently
+  do not appear in the build output?
+- **What bit us:** `GleamFile::iterate_files_in_directory` skips any
+  source file whose path does not match
+  `^([a-z][_a-z0-9]*(/|\\))*[a-z][_a-z0-9]*\.gleam$`
+  (`is_gleam_path/2`,
+  `compiler-core/src/build/package_loader.rs:1780`). The file is not an
+  error -- it is dropped with an `InvalidSource` *warning*
+  (`compiler-core/src/warning.rs:254`) and the build succeeds without
+  it. A generator that reads artefacts back by name then reports "no
+  artefact for input X" rather than "Gleam refused X."
+- **Real upstream bug?** No -- the narrowing is deliberate and
+  documented in the warning text.
+- **Mitigation:** `crates/xtask/src/oracle/gleam_module.rs` validates
+  every curated input against the same predicate before writing the
+  project, so an out-of-range input fails generation with a message
+  naming the rule instead of failing later as a missing artefact.
+
 ## Conventions
 
 - Each entry is a level-3 heading under the relevant domain.
