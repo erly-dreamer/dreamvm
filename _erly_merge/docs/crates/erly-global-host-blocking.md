@@ -37,10 +37,19 @@ registry methods.
 - `pub type GlobalHost =
   erly_global_host_core::GlobalHost<erly_node_blocking::Mailbox>;` -- the
   full substrate-generic surface (`with_substrate`,
-  `with_substrate_allowing_multi_name`, `self_pid`, `mailbox`,
+  `with_substrate_allowing_multi_name`, `with_pid`,
+  `with_pid_allowing_multi_name`, `self_pid`, `mailbox`,
   `register_name`, `unregister_name`, `whereis_name`, `send`,
   `handle_event`, `registered_names`, `registered_count`) with the mailbox
   type parameter hidden. For callers, `S = erly_node_blocking::Node`.
+  `with_substrate` is the default here -- the blocking `Node` really spawns
+  a process, so it produces a pid and a mailbox that are consistent by
+  construction. `with_pid(pid, mailbox)` binds the host to a pid the caller
+  already owns (`Node::local_pid` + `Node::subscribe`), for a caller that
+  wants the registry's monitor downs to land in a mailbox its poll loop
+  already drains rather than in a second one; see the core scope doc for
+  what goes silently wrong if `self_pid` is not the pid whose mailbox the
+  caller drives.
 - `pub fn handle_mailbox_event(host: &mut GlobalHost, event: MailboxEvent)`
   -- feeds one drained mailbox event into the host, lifting it to a
   `SubstrateEvent` via the `From<MailboxEvent>` impl in

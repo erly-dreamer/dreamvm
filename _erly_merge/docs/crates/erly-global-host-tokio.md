@@ -48,6 +48,23 @@ registry operations -- no node lock is acquired.
   and mailbox on `node`.
 - `async fn GlobalHost::with_node_allowing_multi_name(node: &Node) -> Result<Self, GlobalHostError>`
   -- same, opting into `global_multi_name_action = allow`.
+- `fn GlobalHost::with_pid(self_pid: Pid, mailbox: AsyncMailbox) -> Self`
+  -- binds the host to a pid and mailbox the caller already owns, delegating
+  to `erly_global_host_core::GlobalHost::with_pid`. Not `async` and takes no
+  `Node`: nothing is allocated from the substrate, so there is no guard to
+  acquire and no error to surface.
+- `fn GlobalHost::with_pid_allowing_multi_name(self_pid: Pid, mailbox: AsyncMailbox) -> Self`
+  -- the `global_multi_name_action = allow` counterpart.
+
+**Which constructor.** `with_node` is the default: the tokio `Node` really
+spawns a process, so the pid and the mailbox are consistent by construction.
+`with_pid` is for a caller that already owns the process the registry should
+run as -- typically a pid from an earlier `Node::spawn_local` whose mailbox
+the drive loop already selects on, so the registry's monitor downs arrive in
+that one mailbox instead of a second one. The pair exists here so the tokio
+bridge matches the blocking one, which exposes the core's constructors
+directly through its type alias. See the core scope doc for what goes
+silently wrong if `self_pid` is not the pid whose mailbox the caller drives.
 - `fn self_pid(&self) -> &Pid` -- the host's own pid, the `from` of every
   monitor it takes.
 - `fn mailbox(&mut self) -> &mut AsyncMailbox` -- the host's mailbox, where
@@ -178,8 +195,12 @@ drive loop's job.
 
 - Async-shim bridge reaching blocking parity: `with_node`,
   `register_name`, `unregister_name`, `whereis_name`, `send` acquire
-  `NodeSubstrateGuard` per call; `handle_mailbox_event`,
+  `NodeSubstrateGuard` per call; `with_pid`, `handle_mailbox_event`,
   `registered_names`, `registered_count` are pure registry ops (no guard).
+- Both construction paths, matching the blocking sibling: `with_node` /
+  `with_node_allowing_multi_name` (the node spawns the host's pid and
+  mailbox) and `with_pid` / `with_pid_allowing_multi_name` (the caller
+  supplies them).
 - `handle_mailbox_event` drive-loop helper plus the `self_pid` / `mailbox`
   accessors it needs.
 - Core registry semantics tested in `tests/registry.rs`: liveness gating,

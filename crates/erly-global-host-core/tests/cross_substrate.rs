@@ -508,3 +508,108 @@ fn host_owns_a_live_local_pid() {
     );
     let _mailbox: &mut () = global.mailbox();
 }
+
+// ---------------------------------------------------------------------------
+// Caller-supplied identity (`with_pid`)
+// ---------------------------------------------------------------------------
+
+/// `with_pid` binds the host to the caller's own process rather than minting
+/// a new one. A substrate whose `spawn_local` only allocates an identity --
+/// no process slot, no mailbox -- would otherwise hand the host a phantom pid
+/// that no `DOWN` can ever reach.
+#[test]
+fn with_pid_binds_the_caller_supplied_identity() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let caller = spawn_live(&mut stub);
+    let live_before = stub.live_count();
+
+    let global: GlobalHost<()> = GlobalHost::with_pid(caller.clone(), ());
+
+    assert_eq!(
+        global.self_pid(),
+        &caller,
+        "the host's monitor `from` is the caller's pid, not a fresh one"
+    );
+    assert_eq!(
+        stub.live_count(),
+        live_before,
+        "with_pid spawns nothing -- that is the whole difference from with_substrate"
+    );
+}
+
+/// The monitor bookkeeping does not care which constructor was used: a
+/// registration made by a `with_pid` host is deleted by its `MonitorDown`,
+/// exactly as OTP's `del_name/2` does (`global.erl:1652-1656`,
+/// `global.erl:2268-2279`). Without this, a caller on `with_pid` gets the
+/// read-side `where/1` gate and nothing else, and dead registrations
+/// accumulate for the host's lifetime.
+#[test]
+fn with_pid_monitor_down_deletes_the_registration() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let caller = spawn_live(&mut stub);
+    let mut global: GlobalHost<()> = GlobalHost::with_pid(caller, ());
+
+    let holder = spawn_live(&mut stub);
+    global
+        .register_name(&mut stub, name("svc"), holder.clone())
+        .expect("register over the caller-supplied identity");
+    let ref_ = stub
+        .monitor_ref(&holder)
+        .expect("a with_pid host monitors its local holders too");
+
+    // The holder exits without unregistering.
+    stub.terminate_local(&holder);
+    global.handle_event(monitor_down(ref_, &holder));
+
+    assert_eq!(
+        global.registered_count(),
+        0,
+        "the DOWN deleted the registration on the with_pid path"
+    );
+    assert!(
+        global.registered_names().is_empty(),
+        "registered_names no longer reports the dead holder"
+    );
+
+    // The reverse-index rows went with it: re-registering the same pid under a
+    // new name succeeds, which the duplicate-pid gate would reject if
+    // `pid_to_names` had kept its row. (The pid is genuinely dead now, so the
+    // read-side `where/1` gate still hides the new entry -- `registered_count`
+    // is the raw view that shows it landed.)
+    global
+        .register_name(&mut stub, name("svc2"), holder)
+        .expect("the released pid may take a new name");
+    assert_eq!(global.registered_count(), 1);
+}
+
+/// The multi-name escape hatch is symmetric across the two construction
+/// paths: `with_pid_allowing_multi_name` is to `with_pid` what
+/// `with_substrate_allowing_multi_name` is to `with_substrate`
+/// (`global.erl:468-482`).
+#[test]
+fn with_pid_allowing_multi_name_skips_the_dup_gate() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let caller = spawn_live(&mut stub);
+    let mut strict: GlobalHost<()> = GlobalHost::with_pid(caller.clone(), ());
+    let mut lenient: GlobalHost<()> = GlobalHost::with_pid_allowing_multi_name(caller, ());
+
+    let pid = spawn_live(&mut stub);
+    strict
+        .register_name(&mut stub, name("alpha"), pid.clone())
+        .expect("first name");
+    assert!(
+        matches!(
+            strict.register_name(&mut stub, name("beta"), pid.clone()),
+            Err(GlobalHostError::PidAlreadyRegistered { .. })
+        ),
+        "with_pid keeps OTP's default global_multi_name_action = error"
+    );
+
+    lenient
+        .register_name(&mut stub, name("alpha"), pid.clone())
+        .expect("first name");
+    lenient
+        .register_name(&mut stub, name("beta"), pid.clone())
+        .expect("second name for the same pid is allowed");
+    assert_eq!(lenient.whereis_name(&stub, &name("beta")), Some(pid));
+}

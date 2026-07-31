@@ -36,8 +36,9 @@ struct Registration {
 ///
 /// # Monitor-based cleanup
 ///
-/// The host owns a local pid and a mailbox (allocated by
-/// [`with_substrate`](Self::with_substrate)) and monitors every **local** pid
+/// The host owns a local pid and a mailbox -- either allocated for it by
+/// [`with_substrate`](Self::with_substrate) or handed to it by
+/// [`with_pid`](Self::with_pid) -- and monitors every **local** pid
 /// it registers, exactly as OTP's `insert_global_name/6` does
 /// (`global.erl:2226-2232`). The caller's drive loop feeds the resulting
 /// [`SubstrateEvent::MonitorDown`] back through
@@ -126,6 +127,10 @@ impl<M> GlobalHost<M> {
     /// Generic over any `S: NodeSubstrate<Mailbox = M>`, so the returned host
     /// outlives the (possibly transient) substrate borrow.
     ///
+    /// Reach for this constructor when the substrate really can create a
+    /// process; [`with_pid`](Self::with_pid) is for a caller that already owns
+    /// one.
+    ///
     /// # Errors
     ///
     /// Returns [`GlobalHostError::Substrate`] if `spawn_local` fails.
@@ -155,6 +160,54 @@ impl<M> GlobalHost<M> {
         Self::build(substrate, true)
     }
 
+    /// Create a `GlobalHost` around a **pre-minted** self pid + mailbox,
+    /// rather than spawning one via the substrate.
+    ///
+    /// The counterpart of [`with_substrate`](Self::with_substrate) for a
+    /// caller whose registry process is created outside the substrate and
+    /// whose mailbox is driven by the caller's own runtime -- for example,
+    /// when the host runs inside a real scheduled process with a driven
+    /// mailbox and `NodeSubstrate::spawn_local` only mints a bare pid with no
+    /// process-table slot. The monitors this host installs are established
+    /// from `self_pid` ([`register_name`](Self::register_name) calls
+    /// `substrate.monitor(self_pid, ...)`), so `self_pid` must be the pid
+    /// whose mailbox actually receives the resulting `MonitorDown` signals:
+    /// the caller's own process pid, not a substrate-minted placeholder. A
+    /// phantom pid compiles and registers fine, and then no `DOWN` ever
+    /// arrives, so [`handle_event`](Self::handle_event) never fires and dead
+    /// registrations accumulate -- only the read-side `where/1` gate on
+    /// [`whereis_name`](Self::whereis_name) still holds.
+    ///
+    /// `mailbox` is the associated `NodeSubstrate::Mailbox`; a caller that
+    /// drives its mailbox out-of-band (not through
+    /// [`mailbox`](Self::mailbox)) passes its placeholder mailbox type. The
+    /// host needs no `trap_exit` flag on `self_pid`: it consumes only
+    /// `MonitorDown`, which is delivered regardless -- which is why
+    /// `with_substrate` spawns with `trap_exit: false`.
+    ///
+    /// The registry starts empty, with OTP-default duplicate-name behavior;
+    /// [`with_pid_allowing_multi_name`](Self::with_pid_allowing_multi_name) is
+    /// the `global_multi_name_action = allow` counterpart. Infallible: nothing
+    /// is allocated from the substrate, so there is no `Substrate` error to
+    /// surface.
+    pub fn with_pid(self_pid: Pid, mailbox: M) -> Self {
+        Self::new(self_pid, mailbox, false)
+    }
+
+    /// Create a `GlobalHost` around a pre-minted self pid + mailbox that
+    /// permits one pid to hold multiple names.
+    ///
+    /// [`with_pid`](Self::with_pid) with OTP's kernel-wide
+    /// `global_multi_name_action = allow` escape hatch, exactly as
+    /// [`with_substrate_allowing_multi_name`](Self::with_substrate_allowing_multi_name)
+    /// is to [`with_substrate`](Self::with_substrate). See `with_pid` for what
+    /// `self_pid` has to be.
+    ///
+    /// Reference: `global.erl:468-482` (`check_dupname`, `{ok, allow}` branch).
+    pub fn with_pid_allowing_multi_name(self_pid: Pid, mailbox: M) -> Self {
+        Self::new(self_pid, mailbox, true)
+    }
+
     fn build<S: NodeSubstrate<Mailbox = M>>(
         substrate: &mut S,
         allow_multi_name: bool,
@@ -162,14 +215,20 @@ impl<M> GlobalHost<M> {
         let (self_pid, mailbox) = substrate
             .spawn_local(SpawnOptions { trap_exit: false })
             .map_err(GlobalHostError::Substrate)?;
-        Ok(GlobalHost {
+        Ok(Self::new(self_pid, mailbox, allow_multi_name))
+    }
+
+    /// The one place the struct is built, so the substrate-spawned and
+    /// caller-supplied constructors cannot drift in what they initialise.
+    fn new(self_pid: Pid, mailbox: M, allow_multi_name: bool) -> Self {
+        GlobalHost {
             self_pid,
             mailbox,
             registry: HashMap::new(),
             pid_to_names: HashMap::new(),
             ref_to_name: HashMap::new(),
             allow_multi_name,
-        })
+        }
     }
 
     /// Return the host's own local pid -- the `from` of every monitor it takes.
@@ -196,8 +255,9 @@ impl<M> GlobalHost<M> {
     ///
     /// Returns `Err(PidAlreadyRegistered)` if `pid` is already registered
     /// under a different name and this host was built with [`with_substrate`]
-    /// (OTP default `global_multi_name_action = error`). A host built with
-    /// [`with_substrate_allowing_multi_name`] skips this check
+    /// or [`with_pid`] (OTP default `global_multi_name_action = error`). A host
+    /// built with [`with_substrate_allowing_multi_name`] or
+    /// [`with_pid_allowing_multi_name`] skips this check
     /// (`global_multi_name_action = allow`). The check is an O(1) reverse-index
     /// lookup, as OTP's `check_dupname/2` is an `ets:lookup` on
     /// `global_pid_names` rather than a table scan.
@@ -214,6 +274,8 @@ impl<M> GlobalHost<M> {
     ///
     /// [`with_substrate`]: Self::with_substrate
     /// [`with_substrate_allowing_multi_name`]: Self::with_substrate_allowing_multi_name
+    /// [`with_pid`]: Self::with_pid
+    /// [`with_pid_allowing_multi_name`]: Self::with_pid_allowing_multi_name
     ///
     /// # Errors
     ///

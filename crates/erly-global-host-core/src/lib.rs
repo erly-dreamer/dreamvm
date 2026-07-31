@@ -71,10 +71,14 @@
 //! ## Main types
 //!
 //! - [`GlobalHost`] - the registry handle. Construct with
-//!   [`GlobalHost::with_substrate`] (OTP default: one pid holds at most
-//!   one name) or [`GlobalHost::with_substrate_allowing_multi_name`]
-//!   (OTP `global_multi_name_action = allow`). Drive it by feeding
-//!   [`GlobalHost::mailbox`] events to [`GlobalHost::handle_event`].
+//!   [`GlobalHost::with_substrate`] (the substrate spawns the host's pid
+//!   and mailbox) or [`GlobalHost::with_pid`] (bind to a pid and mailbox
+//!   the caller already owns -- for a substrate whose `spawn_local` only
+//!   mints an identity). Each has an
+//!   `..._allowing_multi_name` counterpart for OTP
+//!   `global_multi_name_action = allow`; the plain form is OTP's default
+//!   of one name per pid. Drive it by feeding [`GlobalHost::mailbox`]
+//!   events to [`GlobalHost::handle_event`].
 //! - [`GlobalHostError`] - typed errors from `register_name` and `send`.
 //!   Names are arbitrary [`erly_etf::Term`] values; the error carries
 //!   them boxed to keep `Result<_, GlobalHostError>` cheap.

@@ -62,10 +62,13 @@
 //! ## Main entry points
 //!
 //! - [`GlobalHost`] - the registry handle bound to the blocking `Node`'s
-//!   mailbox type. Construct with `GlobalHost::with_substrate` (OTP default:
-//!   one pid holds at most one name) or
-//!   `GlobalHost::with_substrate_allowing_multi_name` (OTP
-//!   `global_multi_name_action = allow`).
+//!   mailbox type. Construct with `GlobalHost::with_substrate` (the node
+//!   spawns the host's pid and mailbox) or `GlobalHost::with_pid` (bind to a
+//!   pid and mailbox the caller already owns, e.g. from `Node::local_pid` +
+//!   `Node::subscribe`, so the registry's monitor downs land in a mailbox the
+//!   poll loop already drains). Each has an `..._allowing_multi_name`
+//!   counterpart for OTP `global_multi_name_action = allow`; the plain form
+//!   is OTP's default of one name per pid.
 //! - [`handle_mailbox_event`] - feeds one drained
 //!   [`MailboxEvent`] into the host, so a
 //!   registered process's exit deletes its registration.

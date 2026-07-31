@@ -65,9 +65,12 @@
 //! ## Main entry points
 //!
 //! - [`GlobalHost`] - the registry handle. Construct with
-//!   [`GlobalHost::with_node`] (OTP default: one pid holds at most one name)
-//!   or [`GlobalHost::with_node_allowing_multi_name`] (OTP
-//!   `global_multi_name_action = allow`).
+//!   [`GlobalHost::with_node`] (the node spawns the host's pid and mailbox)
+//!   or [`GlobalHost::with_pid`] (bind to a pid and mailbox the caller
+//!   already owns, so the registry's `DOWN`s land in a mailbox the drive
+//!   loop already selects on). Each has an `..._allowing_multi_name`
+//!   counterpart for OTP `global_multi_name_action = allow`; the plain form
+//!   is OTP's default of one name per pid.
 //! - [`GlobalHost::handle_mailbox_event`] - feeds one drained
 //!   [`MailboxEvent`] into the host, so a
 //!   registered process's exit deletes its registration.
@@ -176,6 +179,42 @@ impl GlobalHost {
         Ok(Self {
             core: erly_global_host_core::GlobalHost::with_substrate_allowing_multi_name(&mut sub)?,
         })
+    }
+
+    /// Create a `GlobalHost` around a **pre-minted** self pid + mailbox.
+    ///
+    /// The counterpart of [`with_node`](Self::with_node) for a caller that
+    /// already owns the process the registry should run as -- a pid from an
+    /// earlier `Node::spawn_local` whose mailbox the caller's drive loop
+    /// already selects on, so the registry's `DOWN`s land in that one mailbox
+    /// rather than a second one.
+    ///
+    /// `self_pid` is the `from` of every monitor the host takes, so it must be
+    /// the pid whose mailbox actually receives those `DOWN`s, and `mailbox`
+    /// must be that pid's mailbox. See
+    /// [`erly_global_host_core::GlobalHost::with_pid`].
+    ///
+    /// Takes no `Node` and is not `async`: nothing is allocated from the
+    /// substrate, so there is no guard to acquire and no `Substrate` error to
+    /// surface.
+    pub fn with_pid(self_pid: Pid, mailbox: AsyncMailbox) -> Self {
+        Self {
+            core: erly_global_host_core::GlobalHost::with_pid(self_pid, mailbox),
+        }
+    }
+
+    /// Create a `GlobalHost` around a pre-minted self pid + mailbox that
+    /// permits one pid to hold multiple names.
+    ///
+    /// [`with_pid`](Self::with_pid) with the OTP
+    /// `global_multi_name_action = allow` escape hatch. See
+    /// [`erly_global_host_core::GlobalHost::with_pid_allowing_multi_name`].
+    pub fn with_pid_allowing_multi_name(self_pid: Pid, mailbox: AsyncMailbox) -> Self {
+        Self {
+            core: erly_global_host_core::GlobalHost::with_pid_allowing_multi_name(
+                self_pid, mailbox,
+            ),
+        }
     }
 
     /// The host's own local pid -- the `from` of every monitor it takes.

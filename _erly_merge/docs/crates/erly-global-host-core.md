@@ -15,10 +15,11 @@ local/remote classification over any `NodeSubstrate`.
 `global` module, and monitors the local processes it registers so a holder
 that exits without unregistering frees its name -- OTP's
 `insert_global_name/6` / `del_name/2` pairing. The host therefore owns a
-local pid and a mailbox, allocated by `with_substrate`. The substrate is
-passed per operation that needs it (`register_name`, `unregister_name`,
-`whereis_name`, `send`); `handle_event` and the registry-inspection queries
-do not.
+local pid and a mailbox -- allocated for it by `with_substrate`, or handed to
+it by `with_pid` when the caller already owns the process the registry runs
+as. The substrate is passed per operation that needs it (`register_name`,
+`unregister_name`, `whereis_name`, `send`); `handle_event` and the
+registry-inspection queries do not.
 
 **Scope, precisely.** This is one node's slice of `global`: a name
 registered here resolves here and nowhere else. Owning a mailbox does not
@@ -85,6 +86,28 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   -- same, with the OTP `global_multi_name_action = allow` escape hatch: one
   pid may hold multiple names, each with its own monitor; `register_name`
   skips the dup-pid check (`global.erl:468-482`).
+- `GlobalHost::with_pid(self_pid: Pid, mailbox: M) -> Self`
+  -- constructs the host around a **pre-minted** pid and mailbox instead of
+  spawning one. Infallible: nothing is taken from the substrate. Same
+  OTP-default duplicate-name behavior, same empty registry.
+- `GlobalHost::with_pid_allowing_multi_name(self_pid: Pid, mailbox: M) -> Self`
+  -- the `global_multi_name_action = allow` counterpart, symmetric with the
+  `with_substrate` pair.
+
+**Which constructor.** `with_substrate` is the default and is right whenever
+the substrate can really create a process: it spawns the pid, subscribes the
+mailbox, and the two are consistent by construction. `with_pid` is for a
+caller that *already owns* the process the registry should run as -- either
+because the registry lives inside an existing scheduled process whose mailbox
+the caller's drive loop already selects on, or because that substrate's
+`spawn_local` only mints an identity and creates no process slot and no
+mailbox, so a substrate-spawned pid would be a phantom. The distinction
+matters because it is silent when got wrong: the host monitors from
+`self_pid`, so if `self_pid`'s mailbox is not the one the caller drives, no
+`MonitorDown` ever reaches `handle_event`, the DOWN-driven cleanup never
+fires, and dead registrations accumulate for the host's lifetime with only
+the read-side `where/1` gate on `whereis_name` still correct. Nothing fails
+to compile and no error is returned.
 - `self_pid() -> &Pid` -- the host's own local pid, the `from` of every
   monitor it takes.
 - `mailbox() -> &mut M` -- the host's mailbox handle. A driver drains it and
@@ -267,7 +290,12 @@ remote-pid / send plus the monitor-cleanup path (monitor taken for a local
 pid and not for a remote one; `MonitorDown` deletes the registration and
 frees both reverse indexes; a stale or already-unregistered ref deletes
 nothing; the overwrite path re-points the monitor row) over the spike's
-foreign `StubSubstrate` from `erly-node-substrate-conformance`. The same
+foreign `StubSubstrate` from `erly-node-substrate-conformance`. A
+`with_pid` section repeats the cleanup path on the caller-supplied
+construction path -- the host binds the pid it was handed and spawns
+nothing, a `MonitorDown` deletes the registration and frees the reverse
+indexes, and the multi-name opt-in behaves the same -- because that path is
+exactly where a silent "monitors go nowhere" regression would hide. The same
 logic exercised here runs unchanged over a real `erly-node-blocking` /
 `erly-node-tokio` `Node` -- see the bridge crates' `tests/registry.rs`.
 
@@ -329,7 +357,11 @@ and `handle_event` is a synchronous, non-blocking state mutation.
 - Local/remote `send` routing via `is_local_pid`, returning the recipient pid
   as OTP `global:send/2` does (`global.erl:362-373`).
 - `global_multi_name_action = allow` escape hatch via
-  `with_substrate_allowing_multi_name`.
+  `with_substrate_allowing_multi_name` / `with_pid_allowing_multi_name`.
+- Both construction paths: `with_substrate` (the substrate spawns the host's
+  pid and mailbox) and `with_pid` (the caller supplies them), with identical
+  monitor bookkeeping, `handle_event` behaviour, and reverse-index
+  invariants -- nothing in the host assumes a substrate-minted pid.
 - Monitor-based cleanup: a monitor per local registration
   (`global.erl:2226-2232`), released on unregister / overwrite
   (`global.erl:2298-2312`), and a `handle_event` `MonitorDown` arm that
