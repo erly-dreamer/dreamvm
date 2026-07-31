@@ -2,12 +2,13 @@
 //! I/O, used as the reference test double.
 //!
 //! It keeps an in-memory process table (a pid allocator counter, a
-//! live-pid set, and a name-to-pid map) and records every outbound
+//! live-pid set, and a name-to-pid map), a monitor table (`monitor`
+//! records, `demonitor` releases), and records every outbound
 //! operation (sends, gen_call replies, terminations) in a queue the
 //! test can assert on. That is enough to prove the host called the
-//! substrate's ops and that `terminate_local` actually frees the
-//! process slot; real delivery is exercised by the node crates' own
-//! test suites.
+//! substrate's ops, that `terminate_local` actually frees the
+//! process slot, and that a host released the monitors it took; real
+//! delivery is exercised by the node crates' own test suites.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -160,12 +161,25 @@ pub struct StubSubstrate {
     next_id: u32,
     names: HashMap<Atom, Pid>,
     live: HashSet<Pid>,
-    /// The latest monitor ref assigned to each monitored target pid. Lets a
-    /// test driver feed a ref-precise `MonitorDown` for a pid whose ref it
-    /// did not allocate (the host allocates the ref internally via
-    /// `monitor`). Keyed by target pid; the most recent `monitor` call
-    /// wins.
-    monitors: HashMap<Pid, Ref>,
+    /// Every monitor currently held through this stub, in arm order.
+    ///
+    /// A `Vec` rather than a map because arm order is load-bearing:
+    /// [`monitor_ref`](StubSubstrate::monitor_ref) answers with the *most
+    /// recent* monitor on a pid, and several monitors may be outstanding on
+    /// the same target at once (a pg member in two groups, a global name
+    /// re-registered over itself). `demonitor` removes the row by ref, so a
+    /// released monitor stops being visible here -- which is what lets a
+    /// substrate-generic test observe the release.
+    monitors: Vec<StubMonitor>,
+    /// Monitors that answered an immediate `noproc` instead of being recorded,
+    /// in issue order.
+    ///
+    /// A real substrate delivers a `DOWN(noproc)` on the ref it just handed
+    /// back; the stub delivers nothing, so a test driving a host's noproc path
+    /// has to synthesise that DOWN -- and needs the ref the host was given.
+    /// Kept apart from `monitors` so the held-monitor accessors stay honest:
+    /// a noproc monitor is exactly the row that does *not* exist.
+    noproc_monitors: Vec<StubMonitor>,
     log: StubOpLog,
     /// The deterministic timer engine: a monotonic millisecond clock and
     /// the set of armed timers. Driven by
@@ -177,6 +191,23 @@ pub struct StubSubstrate {
     /// default.
     clock_ms: u64,
     timers: Vec<ArmedTimer>,
+}
+
+/// One monitor the stub currently holds, as taken by `monitor` and released
+/// by `demonitor`.
+struct StubMonitor {
+    /// The ref the stub allocated for this monitor.
+    ref_: Ref,
+    /// The watcher the host passed as `monitor`'s `from` argument. Recorded so
+    /// a test can assert the monitor was taken *from* the pid the host claims
+    /// to own -- a host that monitors from the wrong pid is a real bug OTP
+    /// would surface as a DOWN landing in the wrong mailbox.
+    from: Pid,
+    /// The monitored target, exactly as the host supplied it. The stub does
+    /// not resolve `Name` to a pid: it fires no DOWN, so the resolution has
+    /// nothing to observe, and keeping the caller's shape lets a test assert
+    /// which form the host asked for.
+    target: MonitorTarget,
 }
 
 /// One armed timer in the stub's toy wheel.
@@ -200,7 +231,8 @@ impl StubSubstrate {
             next_id: 1,
             names: HashMap::new(),
             live: HashSet::new(),
-            monitors: HashMap::new(),
+            monitors: Vec::new(),
+            noproc_monitors: Vec::new(),
             log: StubOpLog::default(),
             clock_ms: 0,
             timers: Vec::new(),
@@ -249,15 +281,119 @@ impl StubSubstrate {
         }
     }
 
-    /// The latest monitor ref the host assigned when monitoring `pid`, if
-    /// any.
+    /// The most recent still-held monitor ref for `pid`, if any.
     ///
     /// A test driver uses this to synthesise a `MonitorDown` carrying the
     /// exact ref the host expects. The host allocates the ref inside
     /// `monitor`, so without this accessor the test cannot feed the
     /// precise DOWN for a given child.
+    ///
+    /// Returns `None` once the monitor has been released by `demonitor` --
+    /// which is what lets a substrate-generic test assert a host freed the
+    /// monitor it took, without reaching into a concrete node's registry.
     pub fn monitor_ref(&self, pid: &Pid) -> Option<Ref> {
-        self.monitors.get(pid).cloned()
+        self.monitors
+            .iter()
+            .rev()
+            .find(|m| matches!(&m.target, MonitorTarget::Pid(p) if p == pid))
+            .map(|m| m.ref_.clone())
+    }
+
+    /// Every still-held monitor ref targeting `pid`, in arm order.
+    ///
+    /// A pid can carry several monitors at once (a pg member joined to two
+    /// groups, a global name whose holder is monitored per registration), and
+    /// [`monitor_ref`](StubSubstrate::monitor_ref) only answers with the last.
+    /// A test that has to prove all of them were taken -- or that releasing
+    /// one left the others intact -- reads this.
+    pub fn monitor_refs(&self, pid: &Pid) -> Vec<Ref> {
+        self.monitors
+            .iter()
+            .filter(|m| matches!(&m.target, MonitorTarget::Pid(p) if p == pid))
+            .map(|m| m.ref_.clone())
+            .collect()
+    }
+
+    /// The watcher a still-held monitor was taken from -- `monitor`'s `from`
+    /// argument.
+    ///
+    /// A host that monitors from the wrong pid routes its DOWNs to the wrong
+    /// mailbox; the real nodes catch that through delivery, and this accessor
+    /// is how a stub-tier test catches it without one.
+    pub fn monitor_watcher(&self, ref_: &Ref) -> Option<Pid> {
+        self.find_monitor(ref_).map(|m| m.from.clone())
+    }
+
+    /// The target a still-held monitor was taken against, exactly as the host
+    /// supplied it (`Pid` or `Name`).
+    pub fn monitor_target(&self, ref_: &Ref) -> Option<MonitorTarget> {
+        self.find_monitor(ref_).map(|m| m.target.clone())
+    }
+
+    /// Whether `ref_` names a monitor the stub still holds.
+    pub fn is_monitored(&self, ref_: &Ref) -> bool {
+        self.find_monitor(ref_).is_some()
+    }
+
+    /// The number of monitors the stub currently holds.
+    ///
+    /// The stub-tier analogue of a node's monitor-registry length: a host that
+    /// takes a monitor it can never fire, or forgets to release one, shows up
+    /// here as a count that does not return to zero.
+    ///
+    /// A monitor is released by `demonitor` and by nothing else.
+    /// `terminate_local` does not silently drop the rows targeting the dead
+    /// pid the way a real node does when the DOWN fires, because the stub
+    /// delivers no DOWN: dropping them would let a host that never reacted to
+    /// the (synthesised) DOWN read as if it had.
+    pub fn monitor_count(&self) -> usize {
+        self.monitors.len()
+    }
+
+    /// The ref of the most recent monitor on `pid` that answered an immediate
+    /// `noproc` -- the target was already gone, so nothing was recorded.
+    ///
+    /// A real substrate delivers `DOWN(noproc)` on this ref straight away. The
+    /// stub delivers no signals, so a test that drives a host's noproc path
+    /// reads the ref here and synthesises the DOWN the node would have sent.
+    /// Distinct from [`monitor_ref`](StubSubstrate::monitor_ref), which only
+    /// answers for monitors that are actually held.
+    pub fn noproc_monitor_ref(&self, pid: &Pid) -> Option<Ref> {
+        self.noproc_monitors
+            .iter()
+            .rev()
+            .find(|m| matches!(&m.target, MonitorTarget::Pid(p) if p == pid))
+            .map(|m| m.ref_.clone())
+    }
+
+    fn find_monitor(&self, ref_: &Ref) -> Option<&StubMonitor> {
+        self.monitors.iter().find(|m| &m.ref_ == ref_)
+    }
+
+    /// Whether monitoring `target` must answer with an immediate
+    /// `DOWN(noproc)` and record nothing.
+    ///
+    /// Mirrors the rule both nodes implement: OTP's `monitor/2` BIF installs
+    /// the monitor at the target with `erts_proc_sig_send_monitor` and, when
+    /// that fails because the target is not a live process, calls
+    /// `erts_proc_sig_send_monitor_down(NULL, id, &mdp->u.target, am_noproc)`
+    /// instead of recording anything (`bif.c`, the `monitor` static function,
+    /// `local_process:` label). Two shapes reach it here: a pid carrying this
+    /// stub's node atom that is not in the process table (never spawned, or
+    /// terminated), which also covers a stale-incarnation self pid; and a name
+    /// that resolves to nothing live.
+    ///
+    /// A remote pid is not one of them -- the owning node is authoritative for
+    /// remote liveness, so the monitor is recorded and the DOWN would arrive
+    /// over the wire.
+    fn monitor_is_noproc(&self, target: &MonitorTarget) -> bool {
+        match target {
+            MonitorTarget::Pid(pid) => pid.node() == &self.node && !self.live.contains(pid),
+            MonitorTarget::Name(name) => self
+                .names
+                .get(name)
+                .is_none_or(|pid| !self.live.contains(pid)),
+        }
     }
 
     /// The recorded outbound operations, for test assertions.
@@ -353,15 +489,35 @@ impl NodeSubstrate for StubSubstrate {
         Ok(())
     }
 
-    fn monitor(&mut self, _from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
+    fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
+        // OTP hands back a ref either way; what differs is whether anything is
+        // recorded. A target that is already gone answers with an immediate
+        // `DOWN(noproc)` and records nothing, so a caller cannot leave one
+        // permanently unfireable row behind per dead-target monitor. The stub
+        // delivers no signals, so it models the "records nothing" half; the
+        // "fires noproc" half is pinned for the real substrates by the
+        // battery's signal tier.
         let ref_ = self.alloc_ref();
-        if let MonitorTarget::Pid(pid) = &target {
-            self.monitors.insert(pid.clone(), ref_.clone());
+        let row = StubMonitor {
+            ref_: ref_.clone(),
+            from,
+            target,
+        };
+        if self.monitor_is_noproc(&row.target) {
+            self.noproc_monitors.push(row);
+        } else {
+            self.monitors.push(row);
         }
         Ok(ref_)
     }
 
-    fn demonitor(&mut self, _from: Pid, _ref_: Ref) -> Result<(), Self::Error> {
+    fn demonitor(&mut self, _from: Pid, ref_: Ref) -> Result<(), Self::Error> {
+        // Release the row. Removing by ref alone, without checking `from`,
+        // matches both nodes: `NodeCore::demonitor` removes whatever the ref
+        // names and uses `from` only to address the outbound `DEMONITOR_P`.
+        // An unknown or already-released ref removes nothing, matching OTP's
+        // `demonitor/1` on a stale ref.
+        self.monitors.retain(|m| m.ref_ != ref_);
         Ok(())
     }
 

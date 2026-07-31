@@ -1542,6 +1542,21 @@ mod clean_shutdown_tests {
         Term::Tuple(vec![atom("shutdown"), atom("graceful")])
     }
 
+    /// A child pid the substrate hosts as a real process.
+    ///
+    /// Not `local_pid()`: `register_started_child` monitors the pid it is
+    /// handed, and every substrate answers a monitor on a local pid it has no
+    /// trace of with an immediate `noproc` and records nothing (see
+    /// [`StartOutcome::Started`]). A bare identity therefore models a child
+    /// that was dead before it was registered, which is not what any test
+    /// below is exercising.
+    fn live_pid(substrate: &mut StubSubstrate) -> Pid {
+        let (pid, ()) = substrate
+            .spawn_local(SpawnOptions::default())
+            .expect("stub spawn is infallible");
+        pid
+    }
+
     fn child_spec(id: Atom, restart_type: RestartType) -> ChildSpec {
         ChildSpec {
             id,
@@ -1601,7 +1616,7 @@ mod clean_shutdown_tests {
             .map(|index| Atom::known(&format!("child_{index}")))
             .collect();
         for (index, id) in ids.iter().enumerate() {
-            let pid = substrate.local_pid();
+            let pid = live_pid(&mut substrate);
             let restart_type = if index.is_multiple_of(3) {
                 RestartType::Temporary
             } else {
@@ -1639,7 +1654,7 @@ mod clean_shutdown_tests {
                 .expect("complete termination");
             assert!(supervisor.monitor_index_is_consistent());
 
-            let new_pid = substrate.local_pid();
+            let new_pid = live_pid(&mut substrate);
             if id_index.is_multiple_of(3) {
                 supervisor
                     .register_started_child(
@@ -1670,7 +1685,7 @@ mod clean_shutdown_tests {
             SupervisorHost::with_substrate(&mut substrate, RestartStrategy::OneForOne, 10, 60)
                 .expect("supervisor");
         let id = Atom::known("unmonitored");
-        let pid = substrate.local_pid();
+        let pid = live_pid(&mut substrate);
         supervisor
             .register_started_child(
                 &mut substrate,
@@ -1701,7 +1716,7 @@ mod clean_shutdown_tests {
             SupervisorHost::with_substrate(&mut substrate, RestartStrategy::OneForOne, 10, 60)
                 .expect("supervisor");
         let id = Atom::known("direct_exit");
-        let pid = substrate.local_pid();
+        let pid = live_pid(&mut substrate);
         supervisor
             .register_started_child(
                 &mut substrate,

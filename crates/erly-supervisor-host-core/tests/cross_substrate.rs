@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use erly_etf::Term;
-use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
+use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
 use erly_node_substrate_conformance::StubSubstrate;
 use erly_supervisor_host_core::{
     ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
@@ -33,10 +33,21 @@ fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
 }
 
+/// A start_fn that counts its calls and hands back a pid the substrate hosts
+/// as a real process.
+///
+/// The `spawn_local` is not incidental. `register_started_child` monitors the
+/// returned pid, and every substrate answers a monitor on a local pid it has
+/// no trace of with an immediate `noproc` and records nothing (OTP `bif.c`'s
+/// `monitor` BIF, `local_process:` label). A bare `local_pid()` child would
+/// model a process that was dead before the supervisor ever saw it.
 fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
     Arc::new(move |substrate: &mut StubSubstrate| {
         *counter.lock().unwrap() += 1;
-        Ok(substrate.local_pid())
+        let (pid, ()) = substrate
+            .spawn_local(SpawnOptions::default())
+            .expect("stub spawn is infallible");
+        Ok(pid)
     })
 }
 

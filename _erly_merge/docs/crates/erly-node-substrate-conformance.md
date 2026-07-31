@@ -169,7 +169,10 @@ battery does not yet cover and the reason.
 | `link_to_missing_pid_returns_error` | link to a same-node pid the substrate never issued returns an error and leaves the caller alive | `bif.c` `link/1` `res_no_proc` |
 | `unlink_stops_propagation` | `unlink` stops exit propagation | `erl_proc_sig_queue.c` |
 | `demonitor_stops_down` | `demonitor` stops the `DOWN` | `erl_proc_sig_queue.c` |
-| `monitor_by_unregistered_name_fires_noproc` | `monitor(self, Name(unregistered))` fires immediate `DOWN(noproc)` | `bif.c` `monitor/2` BIF |
+| `monitor_by_unregistered_name_fires_noproc` | `monitor(self, Name(unregistered))` fires immediate `DOWN(noproc)` | `bif.c:795-799` -> `local_process:` |
+| `monitor_untraced_local_pid_fires_noproc` | `monitor(self, Pid(never_spawned))` fires immediate `DOWN(noproc)` | `bif.c:774-789` `local_process:` |
+| `monitor_terminated_local_pid_fires_noproc` | `monitor(self, Pid(terminated))` fires immediate `DOWN(noproc)` | `bif.c:774-789` `local_process:` |
+| `monitor_stale_incarnation_pid_fires_noproc` | `monitor(self, Pid(this_node, stale_creation))` fires immediate `DOWN(noproc)` with no wire traffic | `bif.c:806-818` `erts_this_dist_entry` branch |
 | `monitor_by_registered_name_fires_down_on_target_exit` | `monitor(self, Name(registered))` fires `DOWN` with the reason on the resolved pid's exit | `bif.c` `monitor/2` BIF |
 | `demonitor_by_name_stops_down` | `demonitor` stops a name-resolved monitor | `bif.c` `demonitor/2` BIF |
 | `send_to_local_pid_delivers_message` | `send(LocalPid, Msg)` delivers `Msg` to the target's mailbox | `bif.c` `send_2` |
@@ -210,8 +213,31 @@ shared `StubOpLog`, and tags each recorded op with a
 faithful to the `Node` contract -- including the
 remote-pid-reads-as-alive and stale-incarnation semantics -- so
 `run_identity` pins it to the same spec the nodes run. Its
-exit / link / monitor / `exit` ops are recorded no-ops:
+exit / link / `exit` ops are recorded no-ops:
 delivering real signals is the real nodes' job.
+
+Its **monitor table** is not a no-op, because host crates assert
+against it. `monitor` records the target *and* the `from` it was
+taken with; `demonitor` releases the row by ref. A monitor on a
+target that is already gone -- a local pid the stub has no trace
+of, a terminated pid, a stale-incarnation self pid, an
+unregistered name -- records nothing, mirroring the rule the
+signal tier pins for the real substrates (`bif.c`'s `monitor`
+BIF, `local_process:` label). The stub delivers no `DOWN`, so it
+models that rule's bookkeeping half only; the delivery half is
+the signal tier's job. A monitor is released by `demonitor` and
+by nothing else -- `terminate_local` does not silently drop the
+rows targeting the dead pid, because dropping them would let a
+host that never reacted to the (synthesised) `DOWN` read as if it
+had.
+
+The accessors: `monitor_ref` (most recent held monitor on a pid),
+`monitor_refs` (all of them, arm order), `monitor_watcher` and
+`monitor_target` (what a held ref was taken from / against),
+`is_monitored`, `monitor_count` (the stub-tier analogue of a
+node's monitor-registry length), and `noproc_monitor_ref` -- the
+ref a `noproc`-answering monitor rode, so a test can synthesise
+the `DOWN` a real substrate would have sent on it.
 
 `EchoHost` is generic over `S: NodeSubstrate`. The
 `cross_substrate` test drives one generic host function -- itself
@@ -229,8 +255,9 @@ shapes (`Message`, `Cast`, `Exit`, `MonitorDown`, `NodeUp`,
 ### Out of domain (permanent)
 
 - **Faithful signal delivery in `StubSubstrate`.** The stub does
-  no real I/O; its exit / link / monitor / `exit` ops are
-  recorded no-ops. Faithful delivery is the real nodes' job,
+  no real I/O; its exit / link / `exit` ops are
+  recorded no-ops, and `monitor` records bookkeeping without ever
+  firing a `DOWN`. Faithful delivery is the real nodes' job,
   exercised by their own realotp suites. Consequently the stub
   runs the identity and timer tiers of the battery, never the
   signal tier -- this is a deliberate property of a test double,
@@ -301,7 +328,14 @@ the callers, not by the battery itself.
 - This crate's own `tests/stub_conformance.rs` runs
   `run_identity` against `StubSubstrate`, pinning the stub to the
   same identity / registry spec the real nodes run rather than to
-  whatever the nodes happen to do.
+  whatever the nodes happen to do. It also pins the stub's
+  monitor table directly -- `demonitor` releases the row, an
+  unknown ref releases nothing, several monitors can be
+  outstanding on one pid, `monitor` records its `from`, a
+  dead-target monitor records nothing while its ref stays
+  reachable, and a remote-pid monitor is recorded -- because the
+  host crates' `cross_substrate` suites assert against that table
+  and a silently wrong test double weakens every one of them.
 - `tests/cross_substrate.rs` runs `EchoHost` over both a real
   `Node` and the stub through one generic host function, covering
   every `SubstrateEvent` shape (`GenCall`, `Message`, `Cast`,

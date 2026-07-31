@@ -526,20 +526,6 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   - *Mode 8: `with_panicking_handler`* -- needs a wrapper around event
     dispatch at the consumer-event level, beyond the `Adapter` trait.
 
-- **`monitor` on a dead pid belongs in the conformance battery.** OTP's
-  `monitor/2` delivers an immediate `DOWN … noproc` when the target does
-  not exist (`bif.c`'s `monitor`, `local_process:` label). Both nodes now
-  do, each pinned by its own crate-local test; the battery in
-  `erly-node-substrate-conformance` has
-  `monitor_by_unregistered_name_fires_noproc` but no pid-target sibling,
-  so the rule is asserted twice by hand instead of once as an executable
-  spec, and `StubSubstrate` is not held to it at all. Adding the scenario
-  means teaching `StubSubstrate::monitor` to answer a dead pid with the
-  immediate `noproc` -- adjacent to the already-recorded stub gap that
-  `StubSubstrate::demonitor` is a no-op (`erly-global-host-core`'s scope
-  doc, *Known stub gap*). **Trigger:** the next touch of the battery or
-  the stub; both gaps want the same pass.
-
 - **Multi-toolchain fixture regeneration.** Workspace pins one OTP
   version in `mise.toml`; per-row fixture regeneration is deferred
   consistently across `erly-beam-format` (Open Q5: pre-OTP-28 compressed

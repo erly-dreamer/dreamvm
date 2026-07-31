@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use erly_etf::Term;
 use erly_file_host_core::{FileHost, FileHostConfig, FileRoot};
 use erly_node_substrate::{
-    GenCallEnvelope, GenCallTag, MonitorDownTarget, NodeSubstrate, SubstrateEvent,
+    GenCallEnvelope, GenCallTag, MonitorDownTarget, NodeSubstrate, SpawnOptions, SubstrateEvent,
 };
 use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, Pid};
@@ -552,7 +552,13 @@ fn owner_down_tears_device_down() {
     let mut substrate = make_substrate();
     let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
 
-    let owner = substrate.local_pid();
+    // A *live* owner: the host monitors it at open time, and a monitor on a
+    // pid the substrate has no trace of answers with an immediate `noproc`
+    // and records nothing (OTP `bif.c`'s `monitor` BIF, `local_process:`
+    // label), so a bare `local_pid()` owner would leave nothing to assert on.
+    let (owner, ()) = substrate
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn owner");
     let dev = device_pid(&open_request(
         &mut host,
         &mut substrate,
@@ -567,6 +573,13 @@ fn owner_down_tears_device_down() {
     let mref = substrate
         .monitor_ref(&owner)
         .expect("host should have monitored the owner");
+    assert_eq!(
+        substrate.monitor_watcher(&mref),
+        Some(dev.clone()),
+        "file_io_server takes the owner monitor inside the spawned device \
+         process (`M = erlang:monitor(process, Owner)`, file_io_server.erl:84), \
+         so the DOWN lands in the device's own mailbox"
+    );
     host.handle_device_event(
         &mut substrate,
         &dev,

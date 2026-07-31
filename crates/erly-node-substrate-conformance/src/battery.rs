@@ -240,7 +240,10 @@ fn own_creation_of<S: NodeSubstrate>(s: &mut S) -> u32 {
 /// (ignored by a non-trapping target), `kill` (untrappable, rewritten
 /// to `killed`), and arbitrary reasons, across both direct `exit` and
 /// link propagation, plus link target resolution, plus monitor `DOWN`
-/// (by pid and by local registered name) and the trap-exit message
+/// (by pid and by local registered name, including the immediate
+/// `noproc` for a target that is already gone -- untraced pid,
+/// terminated pid, stale-incarnation self pid, unregistered name) and
+/// the trap-exit message
 /// path, plus the basic `send` round-trip in both pid-targeted and
 /// name-targeted forms, plus the reply-tier round-trips
 /// (`reply_gen_call` and `reply_spawn_request`), which pin that both
@@ -259,6 +262,9 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     unlink_stops_propagation(subject);
     demonitor_stops_down(subject);
     monitor_by_unregistered_name_fires_noproc(subject);
+    monitor_untraced_local_pid_fires_noproc(subject);
+    monitor_terminated_local_pid_fires_noproc(subject);
+    monitor_stale_incarnation_pid_fires_noproc(subject);
     monitor_by_registered_name_fires_down_on_target_exit(subject);
     demonitor_by_name_stops_down(subject);
     send_to_local_pid_delivers_message(subject);
@@ -635,6 +641,130 @@ pub fn monitor_by_unregistered_name_fires_noproc<C: ConformanceSubject>(subject:
         }],
         "monitor(self, Name(unregistered)) must fire DOWN(noproc) immediately \
          with a name-target object"
+    );
+}
+
+/// `monitor(self, Pid(untraced))` fires an immediate `DOWN(noproc)`: a local
+/// pid the substrate has no trace of (allocated by `local_pid`, never spawned)
+/// is not a live process, so the monitor can never fire on its own.
+///
+/// OTP's `monitor/2` BIF creates the monitor and tries to install it at the
+/// target with `erts_proc_sig_send_monitor`; when that fails because the target
+/// is not live it calls
+/// `erts_proc_sig_send_monitor_down(NULL, id, &mdp->u.target, am_noproc)`
+/// instead (`bif.c:774-789`, the `local_process:` label). The caller therefore
+/// always learns the target is gone rather than waiting forever.
+///
+/// This is the pid-target sibling of
+/// [`monitor_by_unregistered_name_fires_noproc`]: the name form reaches the
+/// same `local_process:` label through `erts_whereis_name_to_id` returning
+/// `undefined` (`bif.c:795-799`), so both shapes are one rule, pinned here
+/// once for every substrate rather than by hand in each node's own suite.
+pub fn monitor_untraced_local_pid_fires_noproc<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    // Allocated but never spawned: local by identity, absent from the process
+    // table. `local_pid` is the one portable way to build such a pid.
+    let untraced = s.local_pid();
+    assert!(
+        s.is_local_pid(&untraced),
+        "sanity: local_pid allocates on this node"
+    );
+    assert!(
+        !s.is_process_alive(&untraced),
+        "sanity: a never-spawned local pid is not alive"
+    );
+    s.monitor(watcher, MonitorTarget::Pid(untraced))
+        .expect("monitor returns a ref even for an untraced target");
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![Observed::Down {
+            reason: reason("noproc"),
+            target: DownTarget::Pid,
+        }],
+        "monitor(self, Pid(untraced_local)) must fire DOWN(noproc) immediately"
+    );
+}
+
+/// `monitor(self, Pid(terminated))` fires an immediate `DOWN(noproc)`: the
+/// same `local_process:` rule as
+/// [`monitor_untraced_local_pid_fires_noproc`], reached from the other
+/// direction -- a pid that *was* live and whose process slot
+/// `terminate_local` has since freed.
+///
+/// Distinct from [`monitor_down_on_terminate`], which monitors first and
+/// terminates second: there the DOWN is the monitor firing, here it is the
+/// substrate refusing to record a monitor that could never fire.
+pub fn monitor_terminated_local_pid_fires_noproc<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, _tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    s.terminate_local(&target);
+    assert!(
+        !s.is_process_alive(&target),
+        "sanity: terminate_local freed the process slot"
+    );
+    s.monitor(watcher, MonitorTarget::Pid(target))
+        .expect("monitor returns a ref even for a terminated target");
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![Observed::Down {
+            reason: reason("noproc"),
+            target: DownTarget::Pid,
+        }],
+        "monitor(self, Pid(terminated_local)) must fire DOWN(noproc) immediately"
+    );
+}
+
+/// `monitor(self, Pid(stale_incarnation))` fires an immediate `DOWN(noproc)`.
+///
+/// A pid carrying this node's *name* but a different creation is not local
+/// (see [`stale_incarnation_classifies_not_local`]) and, unlike an ordinary
+/// remote pid, has no peer to route a monitor to -- the substrate's own node
+/// name is never in its peer registry. Without the special case the monitor
+/// falls to the remote branch and the recorded row can never fire.
+///
+/// OTP handles it explicitly: an external pid whose dist entry is
+/// `erts_this_dist_entry` gets
+/// `erts_proc_sig_send_monitor_down(NULL, target, &mdp->u.target, am_noproc)`
+/// with no wire traffic at all (`bif.c:806-818`).
+///
+/// Note the deliberate asymmetry with liveness: `is_process_alive` reports a
+/// stale-incarnation pid *alive*, because it routes remote and the owning node
+/// is authoritative. `monitor` does not follow that convention -- there is no
+/// owning node to ask.
+pub fn monitor_stale_incarnation_pid_fires_noproc<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    let probe = s.local_pid();
+    let stale = Pid::new(
+        probe.node().clone(),
+        probe.id(),
+        probe.serial(),
+        probe.creation().wrapping_add(1),
+    );
+    assert!(
+        !s.is_local_pid(&stale),
+        "sanity: a different creation is not this incarnation"
+    );
+    s.monitor(watcher, MonitorTarget::Pid(stale))
+        .expect("monitor returns a ref even for a stale-creation target");
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![Observed::Down {
+            reason: reason("noproc"),
+            target: DownTarget::Pid,
+        }],
+        "monitor(self, Pid(this_node_stale_creation)) must fire DOWN(noproc) \
+         immediately -- there is no peer to route the monitor to"
     );
 }
 

@@ -232,6 +232,21 @@ fn monitor_by_unregistered_name_fires_noproc() {
 }
 
 #[test]
+fn monitor_untraced_local_pid_fires_noproc() {
+    with_node(erly_node_substrate_conformance::monitor_untraced_local_pid_fires_noproc);
+}
+
+#[test]
+fn monitor_terminated_local_pid_fires_noproc() {
+    with_node(erly_node_substrate_conformance::monitor_terminated_local_pid_fires_noproc);
+}
+
+#[test]
+fn monitor_stale_incarnation_pid_fires_noproc() {
+    with_node(erly_node_substrate_conformance::monitor_stale_incarnation_pid_fires_noproc);
+}
+
+#[test]
 fn monitor_by_registered_name_fires_down_on_target_exit() {
     with_node(
         erly_node_substrate_conformance::monitor_by_registered_name_fires_down_on_target_exit,
