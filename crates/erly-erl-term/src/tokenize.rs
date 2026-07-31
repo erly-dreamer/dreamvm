@@ -407,7 +407,39 @@ impl<'a> Lexer<'a> {
     /// `[$_,Next|Cs] when ?DIGIT(Next) andalso ?DIGIT(Prev)` guard). The
     /// separators are removed here so the raw string handed to the parser
     /// is already underscore-free, mirroring OTP's `remove_digit_separators`.
+    ///
+    /// A number literal must end at a non-name character. `erl_scan` refuses
+    /// `1_`, `12abc`, `1e`, `16#f_` and `1.a` outright rather than splitting
+    /// them into a number plus a following token: `scan_number`,
+    /// `scan_based_num`, `scan_fraction` and `scan_based_fraction` each carry
+    /// a `when ?NAMECHAR(C)` clause raising `{illegal,integer}` or
+    /// `{illegal,float}` (`lib/stdlib/src/erl_scan.erl:1826-1827` and
+    /// `:1844-1845`, `:1887-1888` and `:1891-1892`, `:2008-2009`,
+    /// `:2036-2037`). Every one of those reports at
+    /// `Col` -- the literal's own first column, not the offending character
+    /// -- so all failures here are reported at the position captured on
+    /// entry. Splitting instead would make `parse_terms(b"1.a.")` two terms
+    /// where OTP has a scan error.
     fn lex_number_raw(&mut self) -> Result<String, ParseError> {
+        let (line, col) = self.cur_pos();
+        let s = self.lex_number_text(line, col)?;
+        // A name character butting up against the end of the literal.
+        if let Some(c) = self.peek().filter(|&c| is_name_char(c)) {
+            let detail = format!("number literal {s} is followed by name character {c:?}");
+            let kind = if is_float_literal(&s) {
+                ParseErrorKind::BadFloat { detail }
+            } else {
+                ParseErrorKind::BadInteger { detail }
+            };
+            return Err(self.err_at(line, col, kind));
+        }
+        Ok(s)
+    }
+
+    /// Scan the literal text itself; `lex_number_raw` adds the terminator
+    /// check. `line` / `col` are the literal's first character, where OTP
+    /// reports every scan failure over a number.
+    fn lex_number_text(&mut self, line: u32, col: u32) -> Result<String, ParseError> {
         let mut s = String::new();
         // Collect leading decimal digits.
         self.collect_digits(&mut s, |c| c.is_ascii_digit());
@@ -419,9 +451,13 @@ impl<'a> Lexer<'a> {
             let len_before = s.len();
             self.collect_digits(&mut s, |c| c.is_alphanumeric());
             if s.len() == len_before {
-                return Err(self.err(ParseErrorKind::BadInteger {
-                    detail: format!("base-prefixed integer missing digits: {s}"),
-                }));
+                return Err(self.err_at(
+                    line,
+                    col,
+                    ParseErrorKind::BadInteger {
+                        detail: format!("base-prefixed integer missing digits: {s}"),
+                    },
+                ));
             }
             return Ok(s);
         }
@@ -439,11 +475,37 @@ impl<'a> Lexer<'a> {
                 let len_before = s.len();
                 self.collect_digits(&mut s, |c| c.is_ascii_digit());
                 if s.len() == len_before {
-                    return Err(self.err(ParseErrorKind::BadFloat {
-                        detail: format!("float exponent missing digits: {s}"),
-                    }));
+                    return Err(self.err_at(
+                        line,
+                        col,
+                        ParseErrorKind::BadFloat {
+                            detail: format!("float exponent missing digits: {s}"),
+                        },
+                    ));
                 }
             }
+            return Ok(s);
+        }
+        // `.` followed by a name character is a malformed float, not an
+        // integer plus a terminating dot: `scan_number([$.,C|_]) when
+        // ?NAMECHAR(C)` raises `{illegal,float}` (erl_scan.erl:1826-1827).
+        // The `.`-then-digit case above already took the float branch, so
+        // reaching here with a name character after the `.` means neither.
+        // The based branch returned earlier and does not come through here:
+        // `16#ff.a` is a based *float* in OTP (255.625), not an error, and
+        // erly does not implement based floats yet.
+        if self.peek() == Some('.') && self.peek2().is_some_and(is_name_char) {
+            let c = self.peek2().unwrap_or_default();
+            return Err(self.err_at(
+                line,
+                col,
+                ParseErrorKind::BadFloat {
+                    detail: format!(
+                        "decimal point after {s} is followed by name character \
+                         {c:?}, not a fraction digit"
+                    ),
+                },
+            ));
         }
         Ok(s)
     }
@@ -835,6 +897,24 @@ impl<'a> Lexer<'a> {
 /// exponent marker -- so the presence of `#` short-circuits to integer.
 fn is_float_literal(raw: &str) -> bool {
     !raw.contains('#') && (raw.contains('.') || raw.contains('e') || raw.contains('E'))
+}
+
+/// True for the characters `erl_scan`'s `?NAMECHAR` accepts, which decide
+/// where a number literal is allowed to end.
+///
+/// ASCII only, deliberately. `?NAMECHAR` (`erl_scan.erl:454-462`) reads as
+/// though it also covers Latin-1 letters, but its two range tests are joined
+/// with `andalso` rather than grouped under an `orelse`, so the tail requires
+/// `C >= $ß andalso C =< $Þ` -- 223 to 222, which nothing satisfies. The
+/// Latin-1 half is unreachable and `1ß` scans as the integer `1` followed by
+/// the atom `ß`, which is the behaviour we match. Recorded in
+/// `docs/upstream-issues.md`.
+///
+/// Distinct from the atom / variable continuation set, which really is
+/// Unicode-wide (`aé` is one atom in OTP), and is why this is not shared with
+/// the atom lexer.
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '@'
 }
 
 /// Encode a Unicode codepoint into UTF-8 bytes.

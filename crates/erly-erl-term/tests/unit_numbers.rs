@@ -1,6 +1,6 @@
 //! Unit tests for integer and float parsing: boundaries, bases, signs, bignums.
 
-use erly_erl_term::{Term, parse_term, print_term};
+use erly_erl_term::{ParseErrorKind, Term, parse_term, print_term};
 use erly_etf::{BigInt, Sign};
 
 // ---------------------------------------------------------------------------
@@ -377,11 +377,16 @@ fn underscore_exponent() {
 
 #[test]
 fn underscore_trailing_is_not_consumed() {
-    // A `_` not between two digits is not part of the number. `1_` is the
-    // integer `1` followed by the atom `_`-start; as a standalone term it is
-    // a parse error (trailing token), not `1` silently. This pins OTP's
-    // between-digits-only rule.
-    assert!(parse_term(b"1_.").is_err());
+    // A `_` not between two digits is not part of the number, and a number
+    // may not run into a name character either, so `1_` is one `BadInteger`
+    // rather than the integer `1` followed by a `_`-started token. Pins the
+    // error *kind*; the oracle's rejection corpus pins the position against
+    // OTP (`erl_scan` answers `{illegal,integer}` at the literal's column).
+    let err = parse_term(b"1_.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadInteger { .. }),
+        "expected BadInteger, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

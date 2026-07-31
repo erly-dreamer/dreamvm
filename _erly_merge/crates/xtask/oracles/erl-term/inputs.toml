@@ -827,6 +827,92 @@ source = "37#z"
 otp_error = "scan"
 
 # ---------------------------------------------------------------------------
+# Number literals that do not end at a non-name character.
+#
+# `erl_scan` refuses these outright instead of splitting them into a number
+# plus a following token: `scan_number`, `scan_based_num`, `scan_fraction`
+# and `scan_based_fraction` each carry a `when ?NAMECHAR(C)` clause raising
+# `{illegal,integer}` or `{illegal,float}` (erl_scan.erl:1826-1827 and
+# :1844-1845, :1887-1888 and :1891-1892, :2008-2009, :2036-2037). All of
+# them report at `Col`, the literal's own first column, which is where erly
+# reports too -- so the whole class belongs in the asserted corpus.
+#
+# The `-` entries pin that the reported column is the literal's, not the
+# term's: `erl_scan` scans the sign as its own token, so a bad number after
+# it is blamed one column in.
+# ---------------------------------------------------------------------------
+
+[[reject]]
+description = "reject integer: trailing underscore separator"
+source = "1_"
+otp_error = "scan"
+
+[[reject]]
+description = "reject integer: doubled underscore separator"
+source = "1__0"
+otp_error = "scan"
+
+[[reject]]
+description = "reject integer: digits running into an atom"
+source = "12abc"
+otp_error = "scan"
+
+[[reject]]
+description = "reject integer: bare exponent marker with no fraction"
+source = "1e"
+otp_error = "scan"
+
+[[reject]]
+description = "reject integer: digits running into an at-sign"
+source = "1@"
+otp_error = "scan"
+
+[[reject]]
+description = "reject integer: negative literal with trailing underscore"
+source = "-1_"
+otp_error = "scan"
+
+[[reject]]
+description = "reject integer: bad literal blamed at its own column"
+source = "{a,1_}"
+otp_error = "scan"
+
+[[reject]]
+description = "reject based integer: trailing underscore separator"
+source = "16#f_"
+otp_error = "scan"
+
+[[reject]]
+description = "reject based integer: base prefix with no digits"
+source = "16#"
+otp_error = "scan"
+
+[[reject]]
+description = "reject float: fraction running into an atom"
+source = "1.0abc"
+otp_error = "scan"
+
+[[reject]]
+description = "reject float: exponent with no digits"
+source = "1.5e"
+otp_error = "scan"
+
+[[reject]]
+description = "reject float: exponent sign with no digits"
+source = "1.0e+"
+otp_error = "scan"
+
+[[reject]]
+description = "reject float: exponent digits running into an atom"
+source = "1.5e2a"
+otp_error = "scan"
+
+[[reject]]
+description = "reject float: decimal point followed by an atom, not a digit"
+source = "1.a"
+otp_error = "scan"
+
+# ---------------------------------------------------------------------------
 # `bad term` where the expression is a single token.
 #
 # erl_parse reports first_location(Expr) for a normalisation failure, which

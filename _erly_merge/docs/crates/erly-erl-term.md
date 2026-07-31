@@ -99,6 +99,17 @@ The `Term` variants this crate produces:
   digits in decimal, based, fraction, and exponent positions, per
   OTP's `erl_scan` (`1_000`, `16#dead_beef`, `1.0e1_0`). A `_`
   is consumed only when it sits between two valid digits.
+- A number literal must end at a non-name character. `1_`,
+  `1__0`, `12abc`, `1e`, `1@`, `16#f_` and `1.a` are rejected
+  outright -- as `BadInteger` or `BadFloat` at the literal's own
+  first column -- rather than split into a number plus a
+  following token. This is `erl_scan`'s `when ?NAMECHAR(C)`
+  clause in each of `scan_number`, `scan_based_num`,
+  `scan_fraction` and `scan_based_fraction`; splitting instead
+  would make `parse_terms(b"1.a.")` two terms where OTP has a
+  scan error. `?NAMECHAR` is matched as ASCII-only, which is
+  what OTP does in practice -- see `docs/upstream-issues.md`
+  for why its Latin-1 half is unreachable.
 - `Term::Float(EtfFloat)` for finite floats; non-finite
   literals (`inf`, `nan`) are not Erlang term syntax and
   surface as parse errors.
@@ -573,7 +584,10 @@ boundary.
   `{a,{b,}}`, `<<1,>>`, `<<1,2,>>`, `[1,]`, `#{a=>1,}`), doubled
   and leading commas, truncated input in all four bracketed
   forms, missing separators, malformed improper-list and map
-  entries, and trailing junk after a complete term -- alongside
+  entries, trailing junk after a complete term, and number
+  literals that run into a name character (`1_`, `12abc`, `1e`,
+  `16#f_`, `1.0abc`, `1.a`, plus `-1_` and `{a,1_}` to pin that
+  the blamed column is the literal's own) -- alongside
   the empty and single-element forms (`{}`, `{ok}`, `<<>>`, `[]`,
   `#{}`, `[1|2]`) under `[[input]]`, so a fix here cannot
   over-correct into rejecting valid syntax.

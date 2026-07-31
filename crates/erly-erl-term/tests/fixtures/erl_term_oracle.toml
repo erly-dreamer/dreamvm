@@ -1066,6 +1066,132 @@ otp_error = "scan"
 reason = "illegal base '37'"
 
 [[entry]]
+description = "reject integer: trailing underscore separator"
+source = "1_"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject integer: doubled underscore separator"
+source = "1__0"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject integer: digits running into an atom"
+source = "12abc"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject integer: bare exponent marker with no fraction"
+source = "1e"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject integer: digits running into an at-sign"
+source = "1@"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject integer: negative literal with trailing underscore"
+source = "-1_"
+outcome = "error"
+error_line = 1
+error_col = 2
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject integer: bad literal blamed at its own column"
+source = "{a,1_}"
+outcome = "error"
+error_line = 1
+error_col = 4
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject based integer: trailing underscore separator"
+source = "16#f_"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject based integer: base prefix with no digits"
+source = "16#"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal integer"
+
+[[entry]]
+description = "reject float: fraction running into an atom"
+source = "1.0abc"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal float"
+
+[[entry]]
+description = "reject float: exponent with no digits"
+source = "1.5e"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal float"
+
+[[entry]]
+description = "reject float: exponent sign with no digits"
+source = "1.0e+"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal float"
+
+[[entry]]
+description = "reject float: exponent digits running into an atom"
+source = "1.5e2a"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal float"
+
+[[entry]]
+description = "reject float: decimal point followed by an atom, not a digit"
+source = "1.a"
+outcome = "error"
+error_line = 1
+error_col = 1
+otp_error = "scan"
+reason = "illegal float"
+
+[[entry]]
 description = "reject variable: single uppercase letter"
 source = "A"
 outcome = "error"
