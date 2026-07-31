@@ -40,9 +40,28 @@ on this host move 12-49% run to run on identical binaries, exactly as
 ADR 0037 recorded, so every conclusion below rests on the paired
 per-repetition ratio, never on an absolute delta. Voluntary context
 switches are summed across **every** thread in the process, via
-`/proc/self/task/*/status`; reading `/proc/self/status` reports the
-calling thread only, which credits zero switches to any shape whose work
-runs on a worker.
+`/proc/self/task/*/status`.
+
+`/proc/self/status` is not a substitute, and not for the reason first
+recorded here. `/proc/self` resolves to `/proc/<tgid>`, so it reports
+the **thread-group leader** -- the main thread -- no matter which thread
+reads it. It is *not* the calling thread; `/proc/thread-self/status` is.
+A worker thread reading `/proc/self/status` gets main's counters, not
+its own and not the process total. Verified directly: a spawned thread
+that has just made 200 voluntary switches reads 200 from
+`/proc/thread-self/status` and 2 -- main's count -- from
+`/proc/self/status`.
+
+That distinction changes what the correction is worth. Because
+`/proc/self/status` reports main, and because both of ADR 0037's shapes
+drove their work from the calling thread, which *was* main, the
+instrument happened to be reading the very thread that was parking. Its
+1.95 and 0.00 were real counts of a real effect. ADR 0037's error was
+inferring cause from those counts, not measuring them with a broken
+instrument. The `/proc/self/task/*` sum matters here because this ADR
+adds shapes -- `mt_spawned`, `mt_two_tasks` -- whose work runs on a
+worker, where `/proc/self/status` would have reported main's idle
+count and credited them zero.
 
 Six repetitions, 40 000 round trips each, release build, loopback,
 24 worker threads, otherwise-idle host:
@@ -118,56 +137,108 @@ both in an unprivileged user + network namespace:
   at 50 us and **0.2%** at 200 us. The runtime flavour stops mattering
   the moment a wire is involved.
 
-netem also prices a park directly, and the price is the finding. At
-50 us, `ct_two_tasks` pays **2.13 voluntary parks per round trip** and
-`mt_two_tasks` pays **0.001** -- and `ct_two_tasks` is the *faster* of
-the two, by 0.7%. A park costs approximately nothing. ADR 0037 inferred
-causation from the correlation between its park count and its timing;
-the park count was a symptom of the `block_on` shape, not the price of
-it. What `block_on` actually costs is the cross-thread handoff.
+An earlier draft of this ADR read the netem park counts as a direct
+price for a park: at 50 us, `ct_two_tasks` pays **2.13 voluntary parks
+per round trip** against `mt_two_tasks`' **0.001**, and `ct_two_tasks`
+is nonetheless the *faster* of the two by 0.7%, so "a park costs
+approximately nothing." **That sentence is withdrawn.** The 0.001 does
+not survive scrutiny.
+
+With 50 us of enforced one-way delay, the reply has genuinely not
+arrived when the reader gets there, so both ends must wait every round
+trip. Tokio's multi-thread runtime has no route that waits without a
+kernel-visible park: an idle worker either wins the driver `try_lock`
+and blocks in `Driver::park` -- `epoll_wait` -- or blocks on a
+`Condvar`, and both increment `nvcsw`
+(`tokio/src/runtime/scheduler/multi_thread/park.rs`, `Inner::park`).
+The only non-blocking branch is the zero-duration driver poll, which is
+one pass, not somewhere a worker can sit. Roughly one park per thousand
+round trips is not a thing that shape can do while idle.
+
+What it *can* do is not be idle. The loaded-runtime experiment above
+records exactly this signature -- 0.000 voluntary switches per round
+trip while a CPU-bound generator keeps run queues non-empty, so workers
+never reach the park path at all. If the netem runs inherited that
+generator on the multi-thread side, both numbers follow: 0.001 parks
+because the workers never idled, and a *slower* multi-thread result
+because the dist task queued behind the load. That would make the pair
+load-confounded rather than a park price. The probe was an ad-hoc
+harness and is not in the tree, so the record cannot settle whether it
+carried the generator; the honest statement is that the figure is
+unexplained and the pair proves nothing about what a park costs.
+
+What the netem data does support stands unchanged and is the point of
+the row: at 50 us and 200 us of one-way delay the multi-thread /
+current-thread gap is 0.7% and 0.2%. **Once there is wire latency,
+neither the runtime flavour nor the park count is measurable against
+it.** That is enough for every decision below. It is not enough to
+price a park, and this ADR no longer claims to.
+
+Separately, and independent of the netem rows: ADR 0037 inferred
+causation from the correlation between its park count and its timing.
+The `mt_blockon` -> `mt_spawned` pair is what refutes that inference --
+same runtime, same future, 58.8% faster, parks gone. The park count was
+a symptom of the `block_on` shape. What `block_on` costs is the
+cross-thread handoff.
 
 ## Decision
 
-**ADR 0037's decision stands: no `io_uring` socket backend.** The
-reasoning that carries it is the part that never depended on the
-decomposition. `tokio-uring`'s `TcpStream` does not implement
+**ADR 0037's decision stands: no `io_uring` socket backend.** ADR 0037
+declined it on a decomposition this ADR has just taken apart, so the
+decline is re-derived from scratch. The load-bearing argument is the
+size of what a socket backend can address, and it is a factor of four
+below dreamvm ADR 0009's bar.
+
+**What `io_uring` actually removes is syscall entry and exit.** Not the
+codec, not the kernel's work moving the bytes -- skb allocation, the
+copy, TCP state, waking the peer's reader are all still there and the
+ring does not touch them. Not the async machinery either: a completion
+still wakes a task through the same futures, waker and readiness layer
+an epoll readiness event does.
+
+Entry and exit is measurable, and now measured rather than estimated.
+On the reference host a forced `getpid(2)` -- the cheapest syscall
+there is, so what it times is the transition and nothing else -- costs
+**45 ns**, best of five runs of two million each. Two per round trip is
+**~91 ns**, which against the 5.2-5.8 us production-shape round trip is
+**1.6-1.8%**. An order of magnitude below the >=20% bar, and well under
+the "under 5%" this ADR previously asserted without a number. The
+achievable saving is smaller still: without `IORING_SETUP_SQPOLL` the
+ring costs an `io_uring_enter` of its own, so it trades syscalls rather
+than removing them. And `SQPOLL`, the one mode that would genuinely
+remove the submission syscall, does it by busy-polling the ring inline,
+which the pool-tier idle-CPU budget in
+`docs/stewardship/performance-bar.md` independently forecloses.
+
+Two qualifications on that 45 ns. This host reports `meltdown: Not
+affected` and runs no page-table isolation; `spectre_v2` is mitigated
+by enhanced IBRS. A PTI host pays several times more per syscall -- but
+so does every *other* syscall on the path (each end's send and recv,
+`epoll_wait`, the futex wake), so the round trip the ratio divides into
+moves with it and the share does not scale linearly. Re-measuring the
+margin on such a host means re-measuring the round trip there too. The
+figure above bounds the reference host, which is the host every other
+number in this ADR came from.
+
+**And independently, neither available route preserves the transport
+seam today.** `tokio-uring`'s `TcpStream` does not implement
 `tokio::io::AsyncRead` / `AsyncWrite`, and the low-level `io-uring`
 bindings put every `unsafe` block in a workspace that is
 `#![forbid(unsafe_code)]` while `AsyncAdapter::poll` is documented as
-droppable mid-read. Both routes still fail dreamvm ADR 0009's
-same-public-API requirement.
+droppable mid-read. Both fail ADR 0009's same-public-API requirement.
+This leg is real but contingent -- it is a fact about the 2026 crate
+ecosystem and about a workspace policy an ADR could scope an exception
+to. The margin is not contingent on either. Lead with the margin.
 
-The margin argument needs restating carefully, because the baseline it
-divides into moved by more than a factor of two and ADR 0037's "under
-10% of the round trip" no longer follows from anything.
-
-Take the widest defensible reading first. The gap between
+**Do not quote 19-21% as the io_uring margin.** The gap between
 `transport_floor/blocking_tcp` (1.82 us) and
-`transport_floor/tokio_tcp` (2.92 us) is ~1.1 us of async-socket
-machinery over raw blocking syscalls. Against a 5.2-5.8 us
-production-shape round trip that is **19-21%** -- straddling ADR 0009's
->=20% bar rather than sitting comfortably under it. Anyone quoting a
-margin should quote that one, not ADR 0037's.
-
-But that 1.1 us is not what a socket backend addresses. It is futures
-machinery, waker bookkeeping, readiness caching and `poll_read` /
-`poll_write` indirection, and an `io_uring` backend keeps all of it --
-a completion still has to wake a task through the same layer. What
-`io_uring` removes is *syscall entry and exit*, which is a fraction of
-even the 1.82 us blocking floor; most of that floor is kernel work the
-ring does not touch (skb allocation, the copy, TCP state, waking the
-peer's blocked reader). Two syscalls per round trip at entry/exit cost
-is a few hundred nanoseconds -- **under 5%**. The one mode that would
-do better, `IORING_SETUP_SQPOLL`, removes the submission syscall by
-busy-polling the ring inline, which the pool-tier idle-CPU budget in
-`docs/stewardship/performance-bar.md` independently forecloses.
-
-So the honest position is: the *measured* margin is no longer a
-comfortable decline, and the *mechanistic* margin is well under the
-bar. A future reader re-opening this should not lean on either. Attack
-the implementation-route argument instead -- it is the load-bearing
-one, it is independent of any host, and nothing in this ADR weakened
-it.
+`transport_floor/tokio_tcp` (2.92 us) is ~1.1 us, which against a
+5.2-5.8 us round trip is 19-21% and straddles the bar. It is a real
+number and it is the widest defensible reading of "what async sockets
+cost" -- but it is futures machinery, waker bookkeeping, readiness
+caching and `poll_read` / `poll_write` indirection, every bit of which
+an `io_uring` backend keeps. It is the cost of a different change than
+the one being declined.
 
 **No `erly-erldist-tokio-local`, on performance grounds.** ADR 0037
 made itself that crate's forcing function on a measured ~58% payoff.
@@ -190,10 +261,12 @@ wire latency. That does not buy a crate. Two further facts settle it:
 
 **No bounded spin-before-park.** `performance-bar.md`'s pool-tier
 idle-CPU rule now permits bounded spin-then-park where it earns its
-place, so the lever was open. It has nothing to recover: the netem
-measurement prices a park at approximately zero, and in the shape that
-matters (`mt_two_tasks`) there are 0.000 parks per round trip to elide.
-Spinning would trade idle CPU for a term that is already absent.
+place, so the lever was open. It has nothing to recover: in the shape
+that matters, `mt_two_tasks` on loopback, there are **0.000 parks per
+round trip** to elide. Spinning trades idle CPU for a term that is
+already absent, whatever a park costs. This does not depend on the
+withdrawn netem park price -- that pair was offered as a second leg and
+is now gone; the loopback park count was always the argument.
 
 **The crate's guidance changes, and it is worth more than the crate
 would have been.** `erly-erldist-tokio`'s scope doc previously told
@@ -242,3 +315,19 @@ crate today has no way to discover it.
   I/O-blocked. And the peer is our own `DistConnection`, not a BEAM
   node; a real OTP peer's `dist_util` loop has its own wake latency that
   none of these shapes include.
+- **The netem park counts are unexplained and want re-measurement.** The
+  `mt_two_tasks` row's 0.001 parks per round trip is not a shape the
+  multi-thread runtime can produce while idle, and the leading
+  explanation -- that the run inherited the preceding experiment's
+  CPU-bound load generator -- would make the row load-confounded. The
+  probe was an ad-hoc harness and is not in the tree, so the record
+  cannot settle it. A re-run needs the park counter and the load state
+  recorded together, per row, and the harness committed. The timing
+  columns are unaffected: the 0.7% and 0.2% deltas are paired ratios
+  measured the same way as every other pair here.
+- Provenance discipline, the second methodological lesson after
+  `block_on` placement. Both a wrong instrument sentence and a load
+  state that may or may not have carried between experiments survived
+  into an accepted ADR because neither was recorded per row. Any future
+  runtime measurement in this workspace states, per row: driver
+  placement, load state, and which thread the counter was read from.

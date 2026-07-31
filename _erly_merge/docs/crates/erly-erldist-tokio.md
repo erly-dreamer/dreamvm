@@ -483,12 +483,12 @@ pick it up unless the evidence changes.
 - **Bounded spin before parking.** Declined; see ADR 0038.
   `docs/stewardship/performance-bar.md` permits bounded
   spin-then-park where it earns its place, so the lever was open.
-  It has nothing to recover here. Under netem the current-thread
-  runtime pays 2.13 voluntary parks per round trip and is
-  *faster* than the multi-thread shape that pays 0.001, so a park
-  prices at approximately zero; and in the production shape there
-  are no parks to elide. Spinning would trade idle CPU for a term
-  that is already absent.
+  It has nothing to recover here: in the production shape
+  (`mt_two_tasks` on loopback) there are 0.000 parks per round
+  trip to elide. Spinning would trade idle CPU for a term that is
+  already absent, whatever a park costs. ADR 0038 originally
+  offered a netem-measured park price as a second leg and has
+  withdrawn it; the park count is the argument.
 
 ## Definition of done for v0.1
 

@@ -1484,14 +1484,23 @@ maintainer action, never an agent one.
   multi-thread scheduler park path itself," declined an `io_uring` backend on
   that decomposition, and promoted a whole deferred crate
   (`erly-erldist-tokio-local`) on the strength of it. ADR 0038 had to withdraw
-  the decomposition and the crate. The decline survived, on an argument that
-  never depended on the number.
+  the decomposition and the crate. The decline survived, re-derived on a
+  measured syscall share that never depended on the number.
 
-  A second-order trap in the same area: `/proc/self/status` reports the
-  **calling thread's** context switches, not the process's. Instrumentation
-  that reads it from `main` credits zero switches to any shape whose work runs
-  on a worker -- which is exactly backwards, and which makes the `block_on`
-  shape look like the only one that parks. Sum `/proc/self/task/*/status`.
+  A separate trap in the same area, and it is *not* what misled ADR 0037.
+  `/proc/self/status` reports the **thread-group leader** -- the main thread --
+  because `/proc/self` resolves to `/proc/<tgid>`. It is not the calling
+  thread, which is `/proc/thread-self/status`, and it is not the process total.
+  Verified directly: a spawned thread that has just made 200 voluntary switches
+  reads 200 from `/proc/thread-self/status` and main's 2 from
+  `/proc/self/status`. For a process total, sum `/proc/self/task/*/status`.
+
+  ADR 0037 read `/proc/self/status` and got correct numbers anyway, because
+  both of its shapes drove the work from the calling thread and that thread was
+  main. Its error was the inference, not the instrument. The instrument bites
+  the moment a shape runs its work on a worker -- which is exactly what ADR
+  0038 added -- and it then credits that shape main's idle count, making the
+  `block_on` shape look like the only one that parks.
 - **Real upstream bug?** No -- tokio documents that `block_on` runs the future
   on the current thread. The footgun is that the cost is invisible, the shape
   is the natural one to reach for in a benchmark or a synchronous `main`, and

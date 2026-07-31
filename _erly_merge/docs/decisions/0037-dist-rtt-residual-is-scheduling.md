@@ -87,6 +87,11 @@ socket. Varying `worker_threads` across 1, 2 and 24 moved nothing
 (11.05 / 10.93 / 11.39 us, ~1.95 parks throughout), so this is the
 multi-thread scheduler's park path itself, not cross-core handoff cost.
 
+> **Withdrawn by ADR 0038.** The counts are real -- the same sweep with
+> `mt_spawned` added reproduces them -- but they read the other way. The
+> number does not move across 1, 2 and 24 workers because the `block_on`
+> thread is not a worker at any of those counts.
+
 ### What that means for a socket backend
 
 Of a 12.5 us multi-thread round trip: ~1.6 us is codec and state
@@ -149,6 +154,14 @@ Linux-only code, no new dependency. That makes the deferred
 current-thread sibling named in the crate's Runtime stance
 (`erly-erldist-tokio-local`) the item with the measured payoff, and
 this ADR is its forcing function.
+
+> **Withdrawn by ADR 0038.** The lever is the driver *placement*, not
+> the runtime flavour: spawn the task, never `Runtime::block_on` on a
+> multi-thread runtime. `erly-erldist-tokio-local` is declined on
+> performance grounds and needs no forcing function; the payoff is ~10%
+> on loopback and ~0% once there is wire latency. The `io_uring` decline
+> above is unaffected -- ADR 0038 re-derives it, on a measured 1.6-1.8%
+> syscall share rather than on this ADR's decomposition.
 
 The workspace stays `#![forbid(unsafe_code)]` here. Nothing in this ADR
 weakens dreamvm ADR 0009; it records that this particular applicant does

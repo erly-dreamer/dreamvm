@@ -78,14 +78,18 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   small-message round trip against a codec floor (duplex pipe), a
   kernel floor (blocking `std::net`), and the same async bytes
   under four driver placements: ~1.6 us codec, ~1.8 us kernel, and
-  a syscall-entry share a ring could actually reach of under 5%.
-  Both implementation routes break the `AsyncRead + AsyncWrite`
-  transport seam anyway (`tokio-uring` is ownership-passing by
-  necessity and needs its own runtime, last released May 2024;
-  the low-level `io-uring` bindings put the unsafe here, where a
-  mid-read drop of `poll` would let the kernel write into freed
-  memory) -- and that argument, not the margin, is what carries
-  the decline. Reopening needs a workload whose codec and
+  a syscall-entry share a ring could actually reach of **1.6-1.8%**
+  -- two syscall transitions at a measured 45 ns each against a
+  5.2-5.8 us round trip, a factor of ten under the bar. That
+  margin is what carries the decline. Both implementation routes
+  break the `AsyncRead + AsyncWrite` transport seam as well
+  (`tokio-uring` is ownership-passing by necessity and needs its
+  own runtime, last released May 2024; the low-level `io-uring`
+  bindings put the unsafe here, where a mid-read drop of `poll`
+  would let the kernel write into freed memory), but that leg is
+  contingent on the 2026 ecosystem and on a policy an ADR could
+  scope an exception to, where the margin is not.
+  Reopening needs a workload whose codec and
   scheduler shares are small and whose syscall share is large;
   bulk large-frame transfer is the plausible candidate and is not
   this workload.
