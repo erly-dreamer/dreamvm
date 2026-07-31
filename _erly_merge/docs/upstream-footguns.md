@@ -1463,7 +1463,47 @@ maintainer action, never an agent one.
   (`lib/erl_interface/src/encode/encode_double.c`, "Erlang does not handle
   Inf and NaN").
 
-<<<<<<< HEAD
+### `Runtime::block_on` on a multi-thread tokio runtime polls the future off-worker
+
+- **Audit:** are you driving latency-sensitive I/O -- or measuring it -- from
+  `runtime.block_on(...)` on a multi-thread runtime, rather than from inside a
+  spawned task? Does a benchmark you are about to draw a conclusion from do
+  this?
+- **What bit us:** `Runtime::block_on` runs the future on the **calling**
+  thread. On a multi-thread runtime that thread is not a worker and never owns
+  the tokio I/O driver, so every socket readiness event has to cross threads: a
+  worker blocks in `epoll_wait`, wakes, and futex-wakes the blocked `block_on`
+  thread. On the `erly-erldist-tokio` small-message round trip that is 1.93
+  voluntary context switches per round trip and **58.8%** of the latency; the
+  identical future reached through `tokio::spawn` on the identical runtime
+  records 0.000. It is invisible to the obvious control, too -- varying
+  `worker_threads` across 1, 2, 4 and 24 does not move it, because the
+  `block_on` thread is not a worker at any of them.
+
+  What it cost: ADR 0037 measured this shape, attributed the 58% to "the
+  multi-thread scheduler park path itself," declined an `io_uring` backend on
+  that decomposition, and promoted a whole deferred crate
+  (`erly-erldist-tokio-local`) on the strength of it. ADR 0038 had to withdraw
+  the decomposition and the crate. The decline survived, on an argument that
+  never depended on the number.
+
+  A second-order trap in the same area: `/proc/self/status` reports the
+  **calling thread's** context switches, not the process's. Instrumentation
+  that reads it from `main` credits zero switches to any shape whose work runs
+  on a worker -- which is exactly backwards, and which makes the `block_on`
+  shape look like the only one that parks. Sum `/proc/self/task/*/status`.
+- **Real upstream bug?** No -- tokio documents that `block_on` runs the future
+  on the current thread. The footgun is that the cost is invisible, the shape
+  is the natural one to reach for in a benchmark or a synchronous `main`, and
+  the symptom (thread parks) misattributes to the scheduler.
+- **Mitigation:** spawn the driver. `docs/crates/erly-erldist-tokio.md`
+  "Runtime stance" carries the guidance with both shapes side by side;
+  `crates/erly-erldist-tokio/benches/dist_rtt.rs` keeps `tcp` (block_on) beside
+  `tcp_spawned` so the price stays visible, and ADR 0038 carries the evidence.
+  Any future runtime-level measurement in this workspace states its driver
+  placement and measures the spawned shape before concluding anything about the
+  scheduler.
+
 ## Gleam codegen and module names
 
 ### Gleam applies its atom escaper to remote calls but not to the `-module` attribute
@@ -1527,49 +1567,6 @@ maintainer action, never an agent one.
   every curated input against the same predicate before writing the
   project, so an out-of-range input fails generation with a message
   naming the rule instead of failing later as a missing artefact.
-||||||| parent of c03cbc80 (docs(workspace): record the tokio block_on placement footgun)
-=======
-### `Runtime::block_on` on a multi-thread tokio runtime polls the future off-worker
-
-- **Audit:** are you driving latency-sensitive I/O -- or measuring it -- from
-  `runtime.block_on(...)` on a multi-thread runtime, rather than from inside a
-  spawned task? Does a benchmark you are about to draw a conclusion from do
-  this?
-- **What bit us:** `Runtime::block_on` runs the future on the **calling**
-  thread. On a multi-thread runtime that thread is not a worker and never owns
-  the tokio I/O driver, so every socket readiness event has to cross threads: a
-  worker blocks in `epoll_wait`, wakes, and futex-wakes the blocked `block_on`
-  thread. On the `erly-erldist-tokio` small-message round trip that is 1.93
-  voluntary context switches per round trip and **58.8%** of the latency; the
-  identical future reached through `tokio::spawn` on the identical runtime
-  records 0.000. It is invisible to the obvious control, too -- varying
-  `worker_threads` across 1, 2, 4 and 24 does not move it, because the
-  `block_on` thread is not a worker at any of them.
-
-  What it cost: ADR 0037 measured this shape, attributed the 58% to "the
-  multi-thread scheduler park path itself," declined an `io_uring` backend on
-  that decomposition, and promoted a whole deferred crate
-  (`erly-erldist-tokio-local`) on the strength of it. ADR 0038 had to withdraw
-  the decomposition and the crate. The decline survived, on an argument that
-  never depended on the number.
-
-  A second-order trap in the same area: `/proc/self/status` reports the
-  **calling thread's** context switches, not the process's. Instrumentation
-  that reads it from `main` credits zero switches to any shape whose work runs
-  on a worker -- which is exactly backwards, and which makes the `block_on`
-  shape look like the only one that parks. Sum `/proc/self/task/*/status`.
-- **Real upstream bug?** No -- tokio documents that `block_on` runs the future
-  on the current thread. The footgun is that the cost is invisible, the shape
-  is the natural one to reach for in a benchmark or a synchronous `main`, and
-  the symptom (thread parks) misattributes to the scheduler.
-- **Mitigation:** spawn the driver. `docs/crates/erly-erldist-tokio.md`
-  "Runtime stance" carries the guidance with both shapes side by side;
-  `crates/erly-erldist-tokio/benches/dist_rtt.rs` keeps `tcp` (block_on) beside
-  `tcp_spawned` so the price stays visible, and ADR 0038 carries the evidence.
-  Any future runtime-level measurement in this workspace states its driver
-  placement and measures the spawned shape before concluding anything about the
-  scheduler.
->>>>>>> c03cbc80 (docs(workspace): record the tokio block_on placement footgun)
 
 ## Conventions
 
