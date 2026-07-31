@@ -90,6 +90,23 @@ representation and our typed AST is mechanical.
   distinguish bad-anno from other parse failures can match on
   it directly.
 
+### Re-exports
+
+The crate re-exports the foreign types its own surface hands back, so a
+consumer parsing forms needs no direct dependency on `erly-etf` or
+`erly-symbols` just to spell them:
+
+```text
+pub use erly_etf::{BigInt, EtfFloat, Term};
+pub use erly_symbols::{Atom, AtomError};
+```
+
+`Term` is what `parse_forms` / `parse_form` take, `EtfFloat` is
+`Expr::Float`'s payload, `BigInt` is `TypeExpr::BigInteger`'s, `Atom` is
+every name in the tree, and `AtomError` is the source of
+`ParseError::BadAtomInForm`. Canonical definitions stay in the defining
+crates.
+
 ### Module shape
 
 ```text

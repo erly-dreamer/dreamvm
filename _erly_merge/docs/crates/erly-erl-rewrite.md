@@ -66,6 +66,23 @@ blockers were re-triaged away.
   custom pass (e.g., a mutation-testing fault injector) writes
   one of these without forking the crate.
 
+### Re-exports
+
+The crate re-exports the foreign types its own surface hands back, so a
+consumer driving a pass needs no direct dependency on `erly-erl-ast` or
+`erly-symbols` just to spell them:
+
+```text
+pub use erly_erl_ast::{Anno, Expr, FunRef, Module};
+pub use erly_symbols::{Atom, FunctionRef};
+```
+
+`Module` is what `run_passes` and `Pass::run` thread through, `Expr` is
+`BumpArgsTemplate::Custom`'s payload, `FunRef` is `RenameFunction`'s
+`from` / `to`, and `Anno` / `FunctionRef` / `Atom` appear on
+`RewriteError` variants and the `Instrument` configuration. Canonical
+definitions stay in the defining crates.
+
 ### `DesugarBooleanOps` pass
 
 Rewrites `A andalso B` and `A orelse B` to `case` expressions

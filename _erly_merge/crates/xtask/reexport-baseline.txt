@@ -138,17 +138,6 @@ erly-eprof-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-eprof-tokio	erly_file::FileError	todo:pre-dates-the-gate
 erly-eprof-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-eprof-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-erl-ast	erly_etf::BigInt	todo:pre-dates-the-gate
-erly-erl-ast	erly_etf::EtfFloat	todo:pre-dates-the-gate
-erly-erl-ast	erly_etf::Term	todo:pre-dates-the-gate
-erly-erl-ast	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-erl-ast	erly_symbols::AtomError	todo:pre-dates-the-gate
-erly-erl-rewrite	erly_erl_ast::Anno	todo:pre-dates-the-gate
-erly-erl-rewrite	erly_erl_ast::Expr	todo:pre-dates-the-gate
-erly-erl-rewrite	erly_erl_ast::FunRef	todo:pre-dates-the-gate
-erly-erl-rewrite	erly_erl_ast::Module	todo:pre-dates-the-gate
-erly-erl-rewrite	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-erl-rewrite	erly_symbols::FunctionRef	todo:pre-dates-the-gate
 erly-erldist	erly_etf::DecodeError	todo:pre-dates-the-gate
 erly-erldist	erly_etf::Term	todo:pre-dates-the-gate
 erly-erldist	erly_etf::TermDescription	todo:pre-dates-the-gate

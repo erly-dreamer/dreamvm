@@ -113,6 +113,14 @@ mod rename_module;
 mod uninstrument;
 mod walk;
 
+// AST and identity types this crate's own surface hands back: passes
+// run over an `erly_erl_ast::Module`, `BumpArgsTemplate::Custom` carries
+// an `Expr`, `RenameFunction` a `FunRef`, and the error variants carry
+// `Anno` / `FunctionRef` / `Atom`. Nameable from this root so a consumer
+// driving a pass needs no direct dep on the AST or symbol crates.
+pub use erly_erl_ast::{Anno, Expr, FunRef, Module};
+pub use erly_symbols::{Atom, FunctionRef};
+
 pub use branch::{BranchKind, BranchLabel};
 pub use constant_fold::ConstantFold;
 pub use desugar::DesugarBooleanOps;
