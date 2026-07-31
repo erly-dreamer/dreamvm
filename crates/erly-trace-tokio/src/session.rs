@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc};
+use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc, take_badrpc_reason};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use erly_trace_blocking::{_recipe_internals as recipe, Recipe, TraceClientError};
@@ -231,7 +231,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
     /// Returns the node atom reported by the connected peer. This exercises
     /// the distribution control plane without starting a trace session.
     pub async fn probe(&mut self) -> Result<Atom, TraceTokioClientError> {
-        let term = self
+        let mut term = self
             .inner
             .run_rpc(RpcEnvelope {
                 module: Atom::known("erlang"),
@@ -240,10 +240,10 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
                 label: "erlang:node",
             })
             .await?;
-        if let Some(reason) = is_badrpc(&term) {
+        if let Some(reason) = take_badrpc_reason(&mut term) {
             return Err(TraceTokioClientError::BadRpc {
                 call: "erlang:node",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &term {
@@ -283,26 +283,26 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
         recipe_cfg.validate().map_err(map_recipe_error)?;
 
         // Step 1: ask the remote node for an ip-port spec fun.
-        let port_fun = self
+        let mut port_fun = self
             .inner
             .run_rpc(recipe::encode_trace_port_spec_call())
             .await?;
-        if let Some(reason) = is_badrpc(&port_fun) {
+        if let Some(reason) = take_badrpc_reason(&mut port_fun) {
             return Err(TraceTokioClientError::BadRpc {
                 call: "dbg:trace_port",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
 
         // Step 2: install the tracer using the spec fun.
-        let tracer_reply = self
+        let mut tracer_reply = self
             .inner
             .run_rpc(recipe::encode_tracer_call(port_fun))
             .await?;
-        if let Some(reason) = is_badrpc(&tracer_reply) {
+        if let Some(reason) = take_badrpc_reason(&mut tracer_reply) {
             return Err(TraceTokioClientError::BadRpc {
                 call: "dbg:tracer",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &tracer_reply {
@@ -507,11 +507,11 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     /// Send `dbg:stop()` and wait for the reply.
     async fn run_cleanup_rpc(&self) -> Result<(), TraceTokioClientError> {
         const LABEL: &str = "dbg:stop";
-        let reply = self.client.run_rpc(recipe::encode_stop_call()).await?;
-        if let Some(reason) = is_badrpc(&reply) {
+        let mut reply = self.client.run_rpc(recipe::encode_stop_call()).await?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(TraceTokioClientError::BadRpc {
                 call: LABEL,
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &reply {

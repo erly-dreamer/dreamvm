@@ -7,7 +7,7 @@ use std::time::Duration;
 use erly_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use erly_erldist_blocking::{ConnectOptions, DistConnection};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
+use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_reason};
 use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use erly_symbols::{Atom, NodeName};
 use erly_tracer_client::{TraceEvent, TracerClient, TracerError};
@@ -149,16 +149,16 @@ impl<A: Adapter> TraceClient<A> {
     ///
     /// Returns the peer's `node()` atom on success.
     pub fn probe(&mut self) -> Result<Atom, TraceClientError> {
-        let term = self.run_rpc(RpcEnvelope {
+        let mut term = self.run_rpc(RpcEnvelope {
             module: Atom::known("erlang"),
             function: Atom::known("node"),
             args: Term::Nil,
             label: "erlang:node",
         })?;
-        if let Some(reason) = is_badrpc(&term) {
+        if let Some(reason) = take_badrpc_reason(&mut term) {
             return Err(TraceClientError::BadRpc {
                 call: "erlang:node",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &term {
@@ -181,27 +181,27 @@ impl<A: Adapter> TraceClient<A> {
         recipe.validate()?;
 
         // Step 1: ask the remote node for an ip-port spec fun.
-        let port_fun = self.run_rpc(encode_trace_port_spec_call())?;
+        let mut port_fun = self.run_rpc(encode_trace_port_spec_call())?;
         // Guard before step 2: a {badrpc, Reason} from dbg:trace_port/2
         // (e.g. nodedown during the call, system_limit on spawn) must not
         // be forwarded as the fun argument to dbg:tracer/2.  Without this
         // check the badrpc tuple reaches encode_tracer_call and the failure
         // surfaces as an incorrect "dbg:tracer" call label rather than the
         // true "dbg:trace_port" origin.
-        if let Some(reason) = is_badrpc(&port_fun) {
+        if let Some(reason) = take_badrpc_reason(&mut port_fun) {
             return Err(TraceClientError::BadRpc {
                 call: "dbg:trace_port",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
 
         // Step 2: install the tracer using the spec fun. Errors
         // surface as RemoteRefused.
-        let tracer_reply = self.run_rpc(encode_tracer_call(port_fun))?;
-        if let Some(reason) = is_badrpc(&tracer_reply) {
+        let mut tracer_reply = self.run_rpc(encode_tracer_call(port_fun))?;
+        if let Some(reason) = take_badrpc_reason(&mut tracer_reply) {
             return Err(TraceClientError::BadRpc {
                 call: "dbg:tracer",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &tracer_reply {
@@ -457,17 +457,17 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
     /// errors.
     fn run_cleanup_rpc_full(&mut self) -> Result<(), TraceClientError> {
         let (pending_id, label) = self.send_cleanup_rpc()?;
-        let reply = drive_pending(
+        let mut reply = drive_pending(
             &mut self.parent.adapter,
             &mut self.parent.rpc,
             pending_id,
             label,
             self.parent.rpc_timeout,
         )?;
-        if let Some(reason) = is_badrpc(&reply) {
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(TraceClientError::BadRpc {
                 call: label,
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         // dbg:stop/0 returns `ok` on success.

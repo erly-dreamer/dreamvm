@@ -190,6 +190,15 @@ pub(crate) fn is_badrpc(t: &Term) -> Option<&Term> {
     erly_rpc::is_badrpc(t)
 }
 
+/// Move the reason out of an owned `{badrpc, Reason}` reply.
+///
+/// The consuming companion of [`is_badrpc`], for decoders that own their
+/// reply and retain the reason. Delegates to the canonical implementation
+/// in `erly_rpc::take_badrpc_reason`.
+pub(crate) fn take_badrpc_reason(t: &mut Term) -> Option<Term> {
+    erly_rpc::take_badrpc_reason(t)
+}
+
 /// Classify a `{badrpc, Reason}` reply without treating it as malformed.
 pub(crate) fn badrpc_error(t: &Term, context: &'static str) -> Option<ReplyParseError> {
     is_badrpc(t).map(|reason| ReplyParseError::BadRpc {

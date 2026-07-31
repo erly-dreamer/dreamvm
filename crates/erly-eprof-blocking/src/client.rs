@@ -8,7 +8,7 @@ use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_file::{FileError, PosixError, encode_read_file_call};
-use erly_rpc::{Rpc, is_badrpc};
+use erly_rpc::{Rpc, take_badrpc_reason};
 use erly_rpc_blocking::{BlockingClient, DEFAULT_RPC_TIMEOUT};
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -226,11 +226,11 @@ impl<A: Adapter> EprofClient<A> {
             args: Term::Nil,
             label: "erlang:node/0",
         };
-        let reply = self.0.run_rpc(env)?;
-        if let Some(reason) = is_badrpc(&reply) {
+        let mut reply = self.0.run_rpc(env)?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(EprofClientError::BadRpc {
                 call: "erlang:node/0",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &reply {
@@ -616,11 +616,11 @@ impl<A: Adapter> EprofClient<A> {
 
         // Propagate sleep error (transport or badrpc) after stop_profiling attempt.
         let sleep_ok = match sleep_result {
-            Ok(sleep_reply) => {
-                if let Some(reason) = is_badrpc(&sleep_reply) {
+            Ok(mut sleep_reply) => {
+                if let Some(reason) = take_badrpc_reason(&mut sleep_reply) {
                     Err(EprofClientError::BadRpc {
                         call: "timer:sleep/1",
-                        reason: Box::new(reason.clone()),
+                        reason: Box::new(reason),
                     })
                 } else {
                     Ok(())
@@ -694,7 +694,7 @@ fn bootstrap_default_gleader<A: Adapter>(
     inner: &mut BlockingClient<A, EprofClientError>,
 ) -> Result<(), EprofClientError> {
     const WHEREIS_LABEL: &str = "erlang:whereis(user)";
-    let reply = inner.run_rpc(RpcEnvelope {
+    let mut reply = inner.run_rpc(RpcEnvelope {
         module: Atom::known("erlang"),
         function: Atom::known("whereis"),
         args: Term::List {
@@ -703,10 +703,10 @@ fn bootstrap_default_gleader<A: Adapter>(
         },
         label: WHEREIS_LABEL,
     })?;
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofClientError::BadRpc {
             call: WHEREIS_LABEL,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -734,11 +734,11 @@ fn bootstrap_default_gleader<A: Adapter>(
 /// OTP returns `{ok, Pid}` (fresh start) or
 /// `{error, {already_started, Pid}}` (already running). Both are
 /// treated as success because the server is available in both cases.
-fn extract_start_reply(reply: Term) -> Result<(), EprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_start_reply(mut reply: Term) -> Result<(), EprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofClientError::BadRpc {
             call: "eprof:start/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -769,11 +769,11 @@ fn extract_start_reply(reply: Term) -> Result<(), EprofClientError> {
 /// Decode an `eprof:stop/0` reply.
 ///
 /// OTP returns the atom `stopped`.
-fn extract_stopped_reply(reply: Term) -> Result<(), EprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_stopped_reply(mut reply: Term) -> Result<(), EprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofClientError::BadRpc {
             call: "eprof:stop/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -794,11 +794,11 @@ fn extract_stopped_reply(reply: Term) -> Result<(), EprofClientError> {
 /// Posix errors are surfaced as `EprofClientError::FileRead` so callers
 /// can match on typed variants -- consistent with how `read_and_parse_log`
 /// handles `file:read_file/1` failures on the same path.
-fn extract_log_reply(reply: Term) -> Result<(), EprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_log_reply(mut reply: Term) -> Result<(), EprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofClientError::BadRpc {
             call: "eprof:log/1",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match reply {
@@ -843,10 +843,10 @@ fn file_open_error_reason(call: &'static str, reason: &str) -> FileError {
 /// OTP returns a proper list of pids. An empty list is valid (unlikely
 /// on a live node but not an error).
 fn extract_processes_reply(mut reply: Term) -> Result<Vec<Pid>, EprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofClientError::BadRpc {
             call: "erlang:processes/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut reply {
@@ -892,11 +892,11 @@ fn extract_processes_reply(mut reply: Term) -> Result<Vec<Pid>, EprofClientError
 /// These are surfaced as typed variants so callers can distinguish a
 /// retriable condition (`AlreadyProfiling`) from a root-set staleness hint
 /// (`SetProcessTraceFailed`).
-fn extract_profiling_reply(reply: Term) -> Result<(), EprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_profiling_reply(mut reply: Term) -> Result<(), EprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofClientError::BadRpc {
             call: "eprof:start_profiling/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match reply {
@@ -939,11 +939,11 @@ fn extract_profiling_reply(reply: Term) -> Result<(), EprofClientError> {
 ///
 /// Both `profiling_stopped` and `profiling_already_stopped` are
 /// treated as success: tracing is not active in either case.
-fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_stop_profiling_reply(mut reply: Term) -> Result<(), EprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofClientError::BadRpc {
             call: "eprof:stop_profiling/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -963,11 +963,11 @@ fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofClientError> {
 ///
 /// Returns `true` when the reply was `ok` (data written to file),
 /// `false` when `nothing_to_analyze`.
-fn extract_analyze_reply(reply: Term) -> Result<bool, EprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_analyze_reply(mut reply: Term) -> Result<bool, EprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofClientError::BadRpc {
             call: "eprof:analyze/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {

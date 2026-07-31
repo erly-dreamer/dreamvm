@@ -13,7 +13,7 @@ use erly_eprof_blocking::{EprofPattern, EprofScope};
 use erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_file::encode_read_file_call;
-use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
+use erly_rpc::{LocalCaller, PendingId, Rpc, Status, take_badrpc_reason};
 use erly_rpc_tokio::{AsyncClient, ClosedReason, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -221,11 +221,11 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             args: Term::Nil,
             label: "erlang:node/0",
         };
-        let reply = self.0.run_rpc(env).await?;
-        if let Some(reason) = is_badrpc(&reply) {
+        let mut reply = self.0.run_rpc(env).await?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(EprofTokioClientError::BadRpc {
                 call: "erlang:node/0",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &reply {
@@ -599,11 +599,11 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
 
         // Propagate sleep error after stop_profiling attempt.
         let sleep_ok = match sleep_result {
-            Ok(sleep_reply) => {
-                if let Some(reason) = is_badrpc(&sleep_reply) {
+            Ok(mut sleep_reply) => {
+                if let Some(reason) = take_badrpc_reason(&mut sleep_reply) {
                     Err(EprofTokioClientError::BadRpc {
                         call: "timer:sleep/1",
-                        reason: Box::new(reason.clone()),
+                        reason: Box::new(reason),
                     })
                 } else {
                     Ok(())
@@ -696,7 +696,7 @@ pub(crate) async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
         .await
         .map_err(|e| EprofTokioClientError::Adapter(Box::new(e)))?;
 
-    let reply = match tokio::time::timeout(
+    let mut reply = match tokio::time::timeout(
         timeout,
         drive_one_rpc(adapter, rpc, pending_id, WHEREIS_LABEL),
     )
@@ -710,10 +710,10 @@ pub(crate) async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
         }
     };
 
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: WHEREIS_LABEL,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -776,11 +776,11 @@ async fn drive_one_rpc<A: AsyncAdapter>(
 // ---------------------------------------------------------------------------
 
 /// Decode an `eprof:start/0` reply.
-fn extract_start_reply(reply: Term) -> Result<(), EprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_start_reply(mut reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "eprof:start/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -805,11 +805,11 @@ fn extract_start_reply(reply: Term) -> Result<(), EprofTokioClientError> {
 }
 
 /// Decode an `eprof:stop/0` reply.
-fn extract_stopped_reply(reply: Term) -> Result<(), EprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_stopped_reply(mut reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "eprof:stop/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -822,11 +822,11 @@ fn extract_stopped_reply(reply: Term) -> Result<(), EprofTokioClientError> {
 }
 
 /// Decode an `eprof:log/1` reply.
-fn extract_log_reply(reply: Term) -> Result<(), EprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_log_reply(mut reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "eprof:log/1",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match reply {
@@ -868,10 +868,10 @@ fn file_open_error_reason(call: &'static str, reason: &str) -> erly_file::FileEr
 
 /// Decode an `erlang:processes/0` reply into a `Vec<Pid>`.
 fn extract_processes_reply(mut reply: Term) -> Result<Vec<Pid>, EprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "erlang:processes/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut reply {
@@ -906,11 +906,11 @@ fn extract_processes_reply(mut reply: Term) -> Result<Vec<Pid>, EprofTokioClient
 }
 
 /// Decode an `eprof:start_profiling/2` reply.
-fn extract_profiling_reply(reply: Term) -> Result<(), EprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_profiling_reply(mut reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "eprof:start_profiling/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match reply {
@@ -948,11 +948,11 @@ fn extract_profiling_reply(reply: Term) -> Result<(), EprofTokioClientError> {
 }
 
 /// Decode an `eprof:stop_profiling/0` reply.
-fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_stop_profiling_reply(mut reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "eprof:stop_profiling/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -972,11 +972,11 @@ fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofTokioClientError
 ///
 /// Returns `true` when the reply was `ok` (data written to file),
 /// `false` when `nothing_to_analyze`.
-fn extract_analyze_reply(reply: Term) -> Result<bool, EprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_analyze_reply(mut reply: Term) -> Result<bool, EprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "eprof:analyze/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {

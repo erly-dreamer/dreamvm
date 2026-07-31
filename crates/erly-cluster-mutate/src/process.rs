@@ -33,7 +33,7 @@ use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
-use crate::parsers::{describe_term, extract_exit_badarg, is_badrpc};
+use crate::parsers::{describe_term, extract_exit_badarg, take_badrpc_reason};
 use crate::{DistMessage, ReplyParser};
 
 // ---------------------------------------------------------------------------
@@ -181,11 +181,11 @@ fn list3(a: Term, b: Term, c: Term) -> Term {
 // True-reply parser shared by exit and resume
 // ---------------------------------------------------------------------------
 
-fn parse_true_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> {
-    if let Some(reason) = is_badrpc(&t) {
+fn parse_true_reply(mut t: Term, call: &'static str) -> Result<(), ReplyParseError> {
+    if let Some(reason) = take_badrpc_reason(&mut t) {
         return Err(ReplyParseError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &t {
@@ -207,14 +207,14 @@ fn parse_true_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> 
 /// `badarg` arrives wrapped by rex as `{badrpc, {'EXIT', {badarg, ...}}}`;
 /// the raw atom at the top level is not produced by OTP via rpc:call but
 /// we accept it defensively and surface as `NoSuchProcess`.
-fn parse_suspend1_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> {
-    if let Some(reason) = is_badrpc(&t) {
-        if extract_exit_badarg(reason).is_some() {
+fn parse_suspend1_reply(mut t: Term, call: &'static str) -> Result<(), ReplyParseError> {
+    if let Some(reason) = take_badrpc_reason(&mut t) {
+        if extract_exit_badarg(&reason).is_some() {
             return Err(ReplyParseError::NoSuchProcess { call });
         }
         return Err(ReplyParseError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &t {
@@ -235,14 +235,14 @@ fn parse_suspend1_reply(t: Term, call: &'static str) -> Result<(), ReplyParseErr
 /// `unless_suspending`; see `erlang.erl:6334-6336`).
 /// `badarg` is surfaced as `NoSuchProcess` (rex wraps the BIF's badarg
 /// exception in a `{badrpc, ...}` envelope, caught above).
-fn parse_suspend2_reply(t: Term, call: &'static str) -> Result<SuspendResult, ReplyParseError> {
-    if let Some(reason) = is_badrpc(&t) {
-        if extract_exit_badarg(reason).is_some() {
+fn parse_suspend2_reply(mut t: Term, call: &'static str) -> Result<SuspendResult, ReplyParseError> {
+    if let Some(reason) = take_badrpc_reason(&mut t) {
+        if extract_exit_badarg(&reason).is_some() {
             return Err(ReplyParseError::NoSuchProcess { call });
         }
         return Err(ReplyParseError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &t {

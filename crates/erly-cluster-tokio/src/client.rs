@@ -15,7 +15,7 @@ use erly_erldist::{
     AsyncAdapter, DistEvent, DistMessage, HandshakeIdentity, NodeDownReason, PeerInfo,
 };
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, is_badrpc};
+use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, take_badrpc_reason};
 use erly_symbols::{Atom, NodeName, Pid};
 use tokio::sync::Mutex;
 
@@ -256,10 +256,10 @@ where
             }
 
             match pending.rpc.poll(pending_id) {
-                Status::Ready(reply) => {
-                    if let Some(reason) = is_badrpc(&reply) {
+                Status::Ready(mut reply) => {
+                    if let Some(reason) = take_badrpc_reason(&mut reply) {
                         return Err(map_session_error(
-                            SessionError::<A::Error>::BadRpc(reason.clone()),
+                            SessionError::<A::Error>::BadRpc(reason),
                             call,
                         ));
                     }
@@ -346,10 +346,10 @@ where
             }
 
             match pending.rpc.poll(pending_id) {
-                Status::Ready(reply) => {
-                    if let Some(reason) = is_badrpc(&reply) {
+                Status::Ready(mut reply) => {
+                    if let Some(reason) = take_badrpc_reason(&mut reply) {
                         return Err(map_session_error(
-                            SessionError::<A::Error>::BadRpc(reason.clone()),
+                            SessionError::<A::Error>::BadRpc(reason),
                             call,
                         ));
                     }

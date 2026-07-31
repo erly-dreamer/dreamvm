@@ -18,7 +18,7 @@ use erly_dist_pool_blocking::{
 };
 use erly_erldist::{Adapter, DistMessage};
 use erly_etf::{Term, TermDescription};
-use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
+use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_reason};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverClientError;
@@ -505,17 +505,17 @@ fn update_anchor_actions_peer<A: Adapter>(
         args_update_anchor(pid, actions),
     );
     send_msg(adapter, msg)?;
-    let reply = drive_pending(
+    let mut reply = drive_pending(
         adapter,
         rpc,
         pending_id,
         timeout,
         "erly_companion:update_anchor/2",
     )?;
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "erly_companion:update_anchor/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -613,17 +613,17 @@ fn cleanup_anchor<A: Adapter>(
         args,
     );
     send_msg(adapter, msg)?;
-    let reply = drive_pending(
+    let mut reply = drive_pending(
         adapter,
         rpc,
         pending_id,
         timeout,
         "erly_companion:cleanup_anchor/2",
     )?;
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "erly_companion:cleanup_anchor/2",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {

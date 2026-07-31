@@ -229,10 +229,10 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
             }
 
             match self.rpc.poll(pending_id) {
-                Status::Ready(reply) => {
+                Status::Ready(mut reply) => {
                     // badrpc check at the session level for uniform error surface.
-                    if let Some(reason) = erly_rpc::is_badrpc(&reply) {
-                        return Err(SessionError::BadRpc(reason.clone()));
+                    if let Some(reason) = erly_rpc::take_badrpc_reason(&mut reply) {
+                        return Err(SessionError::BadRpc(reason));
                     }
                     return parser
                         .parse(reply)

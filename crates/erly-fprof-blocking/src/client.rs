@@ -6,7 +6,7 @@ use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
-use erly_rpc::{Rpc, is_badrpc};
+use erly_rpc::{Rpc, take_badrpc_reason};
 use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -198,11 +198,11 @@ impl<A: Adapter> FprofClient<A> {
             args: Term::Nil,
             label: "erlang:node/0",
         };
-        let reply = self.0.run_rpc(env)?;
-        if let Some(reason) = is_badrpc(&reply) {
+        let mut reply = self.0.run_rpc(env)?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(FprofClientError::BadRpc {
                 call: "erlang:node/0",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &reply {
@@ -461,7 +461,7 @@ impl<A: Adapter> FprofClient<A> {
 
         // If sleep failed at the transport, stop failure is secondary.
         // Return the first error.
-        let sleep_reply = match sleep_result {
+        let mut sleep_reply = match sleep_result {
             Err(e) => {
                 let _ = stop_result; // stop was attempted; ignore its outcome
                 return Err(e);
@@ -474,11 +474,11 @@ impl<A: Adapter> FprofClient<A> {
         // `Ok({badrpc, _})` sleep failure would be treated as a valid
         // measurement window. stop has already been attempted above, so
         // tracing is cleared; surface the badrpc rather than proceeding.
-        if let Some(reason) = is_badrpc(&sleep_reply) {
+        if let Some(reason) = take_badrpc_reason(&mut sleep_reply) {
             let _ = stop_result; // stop was attempted; ignore its outcome
             return Err(FprofClientError::BadRpc {
                 call: "timer:sleep/1",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         // Sleep succeeded; surface stop errors.
@@ -513,11 +513,11 @@ impl<A: Adapter> FprofClient<A> {
 /// both arms surface as `ServerDown` with the identity captured in
 /// [`FprofServerIdentity`].
 /// Only genuinely unexpected terms are `UnexpectedReply`.
-fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn expect_ok(mut reply: Term, call: &'static str) -> Result<(), FprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(FprofClientError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -562,11 +562,11 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
 /// already registered. `{badrpc, Reason}` is surfaced as `BadRpc` before
 /// any shape match so a remote crash is not conflated with a lifecycle
 /// reply. Any other shape is `UnexpectedReply`.
-fn decode_start_reply(reply: Term) -> Result<FprofStartOutcome, FprofClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn decode_start_reply(mut reply: Term) -> Result<FprofStartOutcome, FprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(FprofClientError::BadRpc {
             call: "fprof:start/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     if let Term::Tuple(fields) = &reply
@@ -615,7 +615,7 @@ pub fn bootstrap_default_gleader<A: Adapter>(
     inner: &mut BlockingClient<A, FprofClientError>,
 ) -> Result<(), FprofClientError> {
     const WHEREIS_LABEL: &str = "erlang:whereis(user)";
-    let reply = inner.run_rpc(RpcEnvelope {
+    let mut reply = inner.run_rpc(RpcEnvelope {
         module: Atom::known("erlang"),
         function: Atom::known("whereis"),
         args: Term::List {
@@ -624,10 +624,10 @@ pub fn bootstrap_default_gleader<A: Adapter>(
         },
         label: WHEREIS_LABEL,
     })?;
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(FprofClientError::BadRpc {
             call: WHEREIS_LABEL,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {

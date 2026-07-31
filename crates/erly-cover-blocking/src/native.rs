@@ -12,7 +12,7 @@
 //! `tests/unit.rs`.
 
 use erly_etf::{Term, term_to_u64};
-use erly_rpc::is_badrpc;
+use erly_rpc::{is_badrpc, take_badrpc_reason};
 use erly_symbols::Atom;
 
 use crate::error::CoverClientError;
@@ -104,17 +104,17 @@ pub fn args_coverage_support() -> Term {
 /// surfaces as `CoverClientError::CoverageSupportUndef` rather than silently
 /// returning `false`. Any other unexpected reply shape is
 /// `CoverClientError::UnexpectedReply`.
-pub fn parse_coverage_support(reply: Term) -> Result<bool, CoverClientError> {
+pub fn parse_coverage_support(mut reply: Term) -> Result<bool, CoverClientError> {
     if is_badrpc_undef(&reply) {
         return Err(CoverClientError::CoverageSupportUndef);
     }
     // A non-undef `{badrpc, Reason}` (e.g. `{badrpc, nodedown}` or a non-undef
     // EXIT) is a remote crash / nodedown, not a capability signal. Preserve the
     // reason term via the top-level BadRpc variant rather than flattening it.
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CoverClientError::BadRpc {
             call: "code:coverage_support/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {

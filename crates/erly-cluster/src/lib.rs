@@ -259,10 +259,10 @@ impl<'a, A: Adapter> Session<'a, A> {
             }
 
             match self.rpc.poll(pending_id) {
-                Status::Ready(reply) => {
+                Status::Ready(mut reply) => {
                     // Check for {badrpc, Reason} before handing to the parser.
-                    if let Some(reason) = parsers::is_badrpc(&reply) {
-                        return Err(SessionError::BadRpc(reason.clone()));
+                    if let Some(reason) = parsers::take_badrpc_reason(&mut reply) {
+                        return Err(SessionError::BadRpc(reason));
                     }
                     return parser
                         .parse(reply)
@@ -793,7 +793,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 self.adapter.send(out).map_err(SessionError::Adapter)?;
             }
             match self.rpc.poll(id) {
-                Status::Ready(reply) => {
+                Status::Ready(mut reply) => {
                     // Check for {badrpc, Reason} before pattern-matching the
                     // reply, matching the idiom in `drive` and `drive_codec`.
                     // The remote `rex` process can fail to execute the call
@@ -801,8 +801,8 @@ impl<'a, A: Adapter> Session<'a, A> {
                     // going down mid-call); without this check the
                     // `{badrpc, _}` tuple falls through to the default arm
                     // and surfaces as `BadReply { UnexpectedShape }`.
-                    if let Some(reason) = parsers::is_badrpc(&reply) {
-                        return Err(SessionError::BadRpc(reason.clone()));
+                    if let Some(reason) = parsers::take_badrpc_reason(&mut reply) {
+                        return Err(SessionError::BadRpc(reason));
                     }
                     match reply {
                         // `non_existing` atom: module not on peer.
@@ -891,9 +891,9 @@ impl<'a, A: Adapter> Session<'a, A> {
                 self.adapter.send(out).map_err(SessionError::Adapter)?;
             }
             match self.rpc.poll(id) {
-                Status::Ready(reply) => {
-                    if let Some(reason) = parsers::is_badrpc(&reply) {
-                        return Err(SessionError::BadRpc(reason.clone()));
+                Status::Ready(mut reply) => {
+                    if let Some(reason) = parsers::take_badrpc_reason(&mut reply) {
+                        return Err(SessionError::BadRpc(reason));
                     }
                     return parse(reply, label).map_err(|reason| SessionError::BadReply { reason });
                 }

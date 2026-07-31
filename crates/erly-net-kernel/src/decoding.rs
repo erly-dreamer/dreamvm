@@ -18,7 +18,7 @@
 //! All BIFs have distinct wire shapes; no decoder aliasing.
 
 use erly_etf::{Term, etf_map_get_atom_strict, term_to_u64};
-use erly_rpc::is_badrpc;
+use erly_rpc::take_badrpc_reason;
 
 use crate::error::NetKernelError;
 use crate::types::{
@@ -49,11 +49,14 @@ use crate::types::{
 /// - `handle_call(nodename, ...)` lines 1242-1243
 /// - `request/1` lines 745-758
 /// - `retry_request_maybe/1` lines 760-771
-pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<NodeName, NetKernelError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_nodename_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<NodeName, NetKernelError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -106,10 +109,10 @@ pub fn parse_get_state_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<DistState, NetKernelError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     // Race path: the gen_server can crash between whereis() returning a pid
@@ -272,13 +275,13 @@ pub fn parse_get_state_reply(
 /// Reference: `lib/kernel/src/net_kernel.erl::get_net_ticktime/0`
 /// lines 465-466; `ticktime_res/1` lines 680-682; spec lines 462-464.
 pub fn parse_get_net_ticktime_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<NetTicktime, NetKernelError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     // Try bare integer first: SmallInteger, Integer, or BigInt -- all handled
@@ -346,11 +349,14 @@ pub fn parse_get_net_ticktime_reply(
 /// - `handle_call(allowed, ...)` lines 1222-1223
 /// - `request/1` lines 745-758
 /// - `retry_request_maybe/1` lines 760-771
-pub fn parse_allowed_reply(term: Term, call: &'static str) -> Result<AllowedNodes, NetKernelError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_allowed_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<AllowedNodes, NetKernelError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     // Sentinel: gen_server unavailable on static-name node.
@@ -442,13 +448,13 @@ pub fn parse_allowed_reply(term: Term, call: &'static str) -> Result<AllowedNode
 /// Reference: `lib/kernel/src/net_kernel.erl::dflag_unicode_io/1` spec
 /// line 233; C BIF in `erts/emulator/beam/dist.c` lines 6669-6685.
 pub fn parse_dflag_unicode_io_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<bool, NetKernelError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -489,13 +495,13 @@ pub fn parse_dflag_unicode_io_reply(
 /// - `ticktime_res/1` lines 680-682
 /// - `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771
 pub fn parse_set_net_ticktime_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<NetTicktimeChange, NetKernelError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -546,11 +552,14 @@ pub fn parse_set_net_ticktime_reply(
 /// - `allow/1` line 266; spec lines 264-265
 /// - `handle_call({allow, Nodes}, ...)` lines 1212-1220
 /// - `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771
-pub fn parse_allow_reply(term: Term, call: &'static str) -> Result<AllowOutcome, NetKernelError> {
-    if let Some(reason) = is_badrpc(&term) {
+pub fn parse_allow_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<AllowOutcome, NetKernelError> {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {
@@ -597,13 +606,13 @@ pub fn parse_allow_reply(term: Term, call: &'static str) -> Result<AllowOutcome,
 /// - `opts_node/5` lines 3113-3128; `setopts_on_listen/2` lines 3021-3030
 /// - `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771
 pub fn parse_setopts_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<SetoptsOutcome, NetKernelError> {
-    if let Some(reason) = is_badrpc(&term) {
+    if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &term {

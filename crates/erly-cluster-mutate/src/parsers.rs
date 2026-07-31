@@ -34,11 +34,14 @@ pub(crate) fn expect_bool(t: &Term, ctx: &'static str) -> Result<bool, ReplyPars
 // badrpc detector
 // ---------------------------------------------------------------------------
 
-/// Check if a reply term is `{badrpc, Reason}` and return the reason.
+/// Move the reason out of an owned `{badrpc, Reason}` reply.
 ///
-/// Delegates to the canonical `erly_rpc::is_badrpc`.
-pub(crate) fn is_badrpc(t: &Term) -> Option<&Term> {
-    erly_rpc::is_badrpc(t)
+/// Every reply parser in this crate owns its term and keeps the reason, so
+/// the consuming form is the only one the crate needs; there is no
+/// borrowing `is_badrpc` delegate. Delegates to the canonical
+/// `erly_rpc::take_badrpc_reason`.
+pub(crate) fn take_badrpc_reason(t: &mut Term) -> Option<Term> {
+    erly_rpc::take_badrpc_reason(t)
 }
 
 /// Extract a `badarg` exception from an OTP `rpc:call` failure reason.
@@ -80,16 +83,16 @@ mod tests {
     }
 
     #[test]
-    fn is_badrpc_detects_envelope() {
-        let t = Term::Tuple(vec![atom_t("badrpc"), atom_t("nodedown")]);
-        let r = is_badrpc(&t).expect("should match badrpc envelope");
-        assert!(matches!(r, Term::Atom(a) if a.as_str() == "nodedown"));
+    fn take_badrpc_reason_detects_envelope() {
+        let mut t = Term::Tuple(vec![atom_t("badrpc"), atom_t("nodedown")]);
+        let r = take_badrpc_reason(&mut t).expect("should match badrpc envelope");
+        assert!(matches!(&r, Term::Atom(a) if a.as_str() == "nodedown"));
     }
 
     #[test]
-    fn is_badrpc_rejects_ok() {
-        let t = Term::Tuple(vec![atom_t("ok"), atom_t("whatever")]);
-        assert!(is_badrpc(&t).is_none());
+    fn take_badrpc_reason_rejects_ok() {
+        let mut t = Term::Tuple(vec![atom_t("ok"), atom_t("whatever")]);
+        assert!(take_badrpc_reason(&mut t).is_none());
     }
 
     #[test]

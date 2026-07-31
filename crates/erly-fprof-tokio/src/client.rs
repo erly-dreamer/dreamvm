@@ -10,7 +10,7 @@ use erly_fprof_blocking::_internals::{
     sample_sleep_timeout,
 };
 use erly_fprof_blocking::{FprofProcs, FprofServerIdentity, FprofStartOutcome};
-use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, is_badrpc};
+use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, take_badrpc_reason};
 use erly_rpc_tokio::{AsyncClient, ClosedReason, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 
@@ -183,11 +183,11 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
             args: Term::Nil,
             label: "erlang:node/0",
         };
-        let reply = self.0.run_rpc(env).await?;
-        if let Some(reason) = is_badrpc(&reply) {
+        let mut reply = self.0.run_rpc(env).await?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(FprofTokioClientError::BadRpc {
                 call: "erlang:node/0",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &reply {
@@ -381,7 +381,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
         // Step 3: stop -- always attempted.
         let stop_result = self.0.run_rpc(encode_trace_stop_call()).await;
 
-        let sleep_reply = match sleep_result {
+        let mut sleep_reply = match sleep_result {
             Err(e) => {
                 let _ = stop_result;
                 return Err(e);
@@ -394,11 +394,11 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
         // `Ok({badrpc, _})` sleep failure would be treated as a valid
         // measurement window. stop has already been attempted above, so
         // tracing is cleared; surface the badrpc rather than proceeding.
-        if let Some(reason) = is_badrpc(&sleep_reply) {
+        if let Some(reason) = take_badrpc_reason(&mut sleep_reply) {
             let _ = stop_result;
             return Err(FprofTokioClientError::BadRpc {
                 call: "timer:sleep/1",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match stop_result {
@@ -459,7 +459,7 @@ pub async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
         .await
         .map_err(|e| FprofTokioClientError::Adapter(Box::new(e)))?;
 
-    let reply = match tokio::time::timeout(
+    let mut reply = match tokio::time::timeout(
         timeout,
         drive_one_rpc(adapter, rpc, pending_id, WHEREIS_LABEL),
     )
@@ -473,10 +473,10 @@ pub async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
         }
     };
 
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(FprofTokioClientError::BadRpc {
             call: WHEREIS_LABEL,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -550,11 +550,11 @@ async fn drive_one_rpc<A: AsyncAdapter>(
 /// both arms surface as `ServerDown` with the identity captured in
 /// [`FprofServerIdentity`]. The `{error, Reason}` leg is surfaced as
 /// `OperationFailed`. Any other shape is `UnexpectedReply`.
-fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn expect_ok(mut reply: Term, call: &'static str) -> Result<(), FprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(FprofTokioClientError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
@@ -600,11 +600,11 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientErro
 /// any shape match so a remote crash is not conflated with a lifecycle
 /// reply. Any other shape is `UnexpectedReply`. Mirrors the blocking
 /// sibling's `decode_start_reply`.
-fn decode_start_reply(reply: Term) -> Result<FprofStartOutcome, FprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn decode_start_reply(mut reply: Term) -> Result<FprofStartOutcome, FprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(FprofTokioClientError::BadRpc {
             call: "fprof:start/0",
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     if let Term::Tuple(fields) = &reply

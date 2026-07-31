@@ -25,7 +25,7 @@ use erly_rpc::{PendingId, Rpc};
 use erly_symbols::Atom;
 
 use crate::error::{MutateError, ReplyParseError};
-use crate::parsers::{expect_atom, is_badrpc};
+use crate::parsers::{expect_atom, take_badrpc_reason};
 use crate::{DistMessage, ReplyParser};
 
 // ---------------------------------------------------------------------------
@@ -228,12 +228,12 @@ pub fn stop(
 // Reply parsers
 // ---------------------------------------------------------------------------
 
-fn parse_start_reply(t: Term, call: &'static str) -> Result<AppStartResult, ReplyParseError> {
+fn parse_start_reply(mut t: Term, call: &'static str) -> Result<AppStartResult, ReplyParseError> {
     // badrpc check MUST come first (per discipline in AGENTS.md).
-    if let Some(reason) = is_badrpc(&t) {
+    if let Some(reason) = take_badrpc_reason(&mut t) {
         return Err(ReplyParseError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &t {
@@ -276,10 +276,10 @@ fn parse_start_error(
 }
 
 fn parse_stop_reply(mut t: Term, call: &'static str) -> Result<AppStopResult, ReplyParseError> {
-    if let Some(reason) = is_badrpc(&t) {
+    if let Some(reason) = take_badrpc_reason(&mut t) {
         return Err(ReplyParseError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &mut t {

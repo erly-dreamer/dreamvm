@@ -13,7 +13,7 @@ use erly_cover_blocking::_internals::native::{
 use erly_cover_blocking::_internals::path::resolve_path;
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc};
+use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, take_badrpc_reason};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use futures_util::{StreamExt, stream};
@@ -361,11 +361,11 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
             args: Term::Nil,
             label: "erlang:loaded/0",
         };
-        let reply = self.inner.run_rpc(env).await?;
-        if let Some(reason) = is_badrpc(&reply) {
+        let mut reply = self.inner.run_rpc(env).await?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(CoverTokioClientError::BadRpc {
                 call: "erlang:loaded/0",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         blocking_parse_loaded_modules(reply).map_err(blocking_to_tokio_err)

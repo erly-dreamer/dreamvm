@@ -18,7 +18,7 @@ use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
-use crate::parsers::{describe_term, extract_exit_badarg, is_badrpc};
+use crate::parsers::{describe_term, extract_exit_badarg, take_badrpc_reason};
 use crate::{DistMessage, ReplyParser};
 
 // ---------------------------------------------------------------------------
@@ -43,8 +43,8 @@ fn list2(a: Term, b: Term) -> Term {
 // True-reply parser
 // ---------------------------------------------------------------------------
 
-fn parse_true_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> {
-    if let Some(reason) = is_badrpc(&t) {
+fn parse_true_reply(mut t: Term, call: &'static str) -> Result<(), ReplyParseError> {
+    if let Some(reason) = take_badrpc_reason(&mut t) {
         // Inspect the badrpc reason to classify known failure shapes.
         // OTP's rex wraps badarg exceptions as {badrpc, {'EXIT', {badarg, _}}}.
         // We surface these as structured errors where possible.
@@ -67,10 +67,10 @@ fn parse_true_reply(t: Term, call: &'static str) -> Result<(), ReplyParseError> 
 /// name is already registered, the pid is not alive, or the name is
 /// system-reserved. We surface `BadArg` for the diagnostic; the caller
 /// can distinguish further if needed.
-fn classify_badrpc_reason(reason: &Term, call: &'static str) -> ReplyParseError {
+fn classify_badrpc_reason(reason: Term, call: &'static str) -> ReplyParseError {
     // {'EXIT', {badarg, Stack}} pattern.
     // OTP's rex wraps badarg as {badrpc, {'EXIT', {badarg, Stacktrace}}}.
-    if let Some(badarg_detail) = extract_exit_badarg(reason) {
+    if let Some(badarg_detail) = extract_exit_badarg(&reason) {
         return ReplyParseError::BadArg {
             call,
             reason: badarg_detail,
@@ -79,7 +79,7 @@ fn classify_badrpc_reason(reason: &Term, call: &'static str) -> ReplyParseError 
     // Fall through: preserve the raw badrpc payload.
     ReplyParseError::BadRpc {
         call,
-        reason: Box::new(reason.clone()),
+        reason: Box::new(reason),
     }
 }
 

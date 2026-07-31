@@ -5,7 +5,7 @@ use std::time::Duration;
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_msacc::{MsaccData, parse_term};
-use erly_rpc::{LocalCaller, Rpc, is_badrpc};
+use erly_rpc::{LocalCaller, Rpc, take_badrpc_reason};
 use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 use erly_symbols::NodeName;
 
@@ -104,11 +104,11 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
     /// at boot.
     pub async fn available(&self) -> Result<bool, MsaccTokioClientError> {
         let call = "msacc:available";
-        let reply = self.0.run_rpc(encode_available_call()).await?;
-        if let Some(reason) = is_badrpc(&reply) {
+        let mut reply = self.0.run_rpc(encode_available_call()).await?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(MsaccTokioClientError::BadRpc {
                 call,
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &reply {
@@ -142,7 +142,7 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
         // The start/1 leg blocks on the remote for `duration`; extend the
         // deadline accordingly so any non-trivial window does not trip
         // RpcTimeout before the remote has finished.
-        let start_reply = self
+        let mut start_reply = self
             .0
             .run_rpc_with_timeout(
                 encode_start_call(duration_ms),
@@ -151,10 +151,10 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
             .await?;
 
         let start_call = "msacc:start";
-        if let Some(reason) = is_badrpc(&start_reply) {
+        if let Some(reason) = take_badrpc_reason(&mut start_reply) {
             return Err(MsaccTokioClientError::BadRpc {
                 call: start_call,
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &start_reply {
@@ -194,12 +194,12 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
 /// envelope. Anything that is not a proper list (or `Nil` for an empty
 /// result) is `UnexpectedReply`. A list that fails
 /// `erly_msacc::parse_term` maps to `Decode`.
-fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccTokioClientError> {
+fn decode_stats_reply(mut reply: Term) -> Result<MsaccData, MsaccTokioClientError> {
     let call = "msacc:stats";
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(MsaccTokioClientError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {

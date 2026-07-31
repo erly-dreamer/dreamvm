@@ -25,7 +25,7 @@ use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
 use crate::parsers::{
-    expect_atom, expect_bool, expect_nonneg_integer, extract_exit_badarg, is_badrpc,
+    expect_atom, expect_bool, expect_nonneg_integer, extract_exit_badarg, take_badrpc_reason,
 };
 use crate::{DistMessage, ReplyParser};
 
@@ -428,17 +428,17 @@ fn parse_max_heap_size_value(
 /// OTP returns the old value as the same type as the flag value.
 /// We need the flag name to know how to decode the old value.
 fn parse_set_flag_reply(
-    t: Term,
+    mut t: Term,
     flag_atom: &'static str,
     call: &'static str,
 ) -> Result<ProcessFlag, ReplyParseError> {
-    if let Some(reason) = is_badrpc(&t) {
-        if let Some(reason) = extract_exit_badarg(reason) {
+    if let Some(reason) = take_badrpc_reason(&mut t) {
+        if let Some(reason) = extract_exit_badarg(&reason) {
             return Err(ReplyParseError::BadArg { call, reason });
         }
         return Err(ReplyParseError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     // Match on the flag atom to decode the old value.
@@ -577,9 +577,9 @@ pub fn set_save_calls(
             Term::Integer(n as i32),
         ),
     );
-    let parser = ReplyParser::new(|t| {
-        if let Some(reason) = is_badrpc(&t) {
-            if let Some(reason) = extract_exit_badarg(reason) {
+    let parser = ReplyParser::new(|mut t| {
+        if let Some(reason) = take_badrpc_reason(&mut t) {
+            if let Some(reason) = extract_exit_badarg(&reason) {
                 return Err(ReplyParseError::BadArg {
                     call: "erlang:process_flag/3",
                     reason,
@@ -587,7 +587,7 @@ pub fn set_save_calls(
             }
             return Err(ReplyParseError::BadRpc {
                 call: "erlang:process_flag/3",
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         let n = expect_nonneg_integer(&t, "erlang:process_flag/3")?;

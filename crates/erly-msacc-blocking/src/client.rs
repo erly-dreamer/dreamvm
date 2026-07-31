@@ -7,7 +7,7 @@ use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_msacc::{MsaccData, parse_term};
-use erly_rpc::{Rpc, is_badrpc};
+use erly_rpc::{Rpc, take_badrpc_reason};
 use erly_rpc_blocking::{BlockingClient, DEFAULT_RPC_TIMEOUT};
 use erly_symbols::NodeName;
 
@@ -92,11 +92,11 @@ impl<A: Adapter> MsaccClient<A> {
     /// at boot.
     pub fn available(&mut self) -> Result<bool, MsaccClientError> {
         let call = "msacc:available";
-        let reply = self.0.run_rpc(encode_available_call())?;
-        if let Some(reason) = is_badrpc(&reply) {
+        let mut reply = self.0.run_rpc(encode_available_call())?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(MsaccClientError::BadRpc {
                 call,
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &reply {
@@ -130,16 +130,16 @@ impl<A: Adapter> MsaccClient<A> {
         // The start/1 leg blocks on the remote for `duration`; extend the
         // deadline accordingly (per-call) so any non-trivial window does not
         // trip RpcTimeout before the remote has finished.
-        let start_reply = self.0.run_rpc_with_timeout(
+        let mut start_reply = self.0.run_rpc_with_timeout(
             encode_start_call(duration_ms),
             sample_start_timeout(duration),
         )?;
 
         let start_call = "msacc:start";
-        if let Some(reason) = is_badrpc(&start_reply) {
+        if let Some(reason) = take_badrpc_reason(&mut start_reply) {
             return Err(MsaccClientError::BadRpc {
                 call: start_call,
-                reason: Box::new(reason.clone()),
+                reason: Box::new(reason),
             });
         }
         match &start_reply {
@@ -179,12 +179,12 @@ impl<A: Adapter> MsaccClient<A> {
 /// envelope. Anything that is not a proper list (or `Nil` for an empty
 /// result) is `UnexpectedReply`. A list that fails
 /// `erly_msacc::parse_term` maps to `Decode`.
-fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccClientError> {
+fn decode_stats_reply(mut reply: Term) -> Result<MsaccData, MsaccClientError> {
     let call = "msacc:stats";
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(MsaccClientError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {

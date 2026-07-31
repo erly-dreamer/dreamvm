@@ -13,7 +13,7 @@ use erly_cprof_blocking::{
 };
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::{Term, term_to_u64};
-use erly_rpc::{LocalCaller, Rpc, is_badrpc};
+use erly_rpc::{LocalCaller, Rpc, take_badrpc_reason};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::NodeName;
 
@@ -407,11 +407,11 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
 
         // Step 3: analyse only if sleep succeeded.
         match sleep_result {
-            Ok(sleep_reply) => {
-                if let Some(reason) = is_badrpc(&sleep_reply) {
+            Ok(mut sleep_reply) => {
+                if let Some(reason) = take_badrpc_reason(&mut sleep_reply) {
                     Err(CprofTokioClientError::BadRpc {
                         call: "timer:sleep/1",
-                        reason: Box::new(reason.clone()),
+                        reason: Box::new(reason),
                     })
                 } else {
                     let reply = self.0.run_rpc(encode_analyse0_call()).await;
@@ -428,11 +428,11 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
 // ---------------------------------------------------------------------------
 
 /// Decode an integer count reply from `start/*`, `stop/0`, or `restart/0`.
-fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+fn extract_count(mut reply: Term, call: &'static str) -> Result<u64, CprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CprofTokioClientError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     // `term_to_u64` is the canonical integer extractor: it accepts
@@ -447,13 +447,13 @@ fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofTokioClien
 
 /// Decode the reply from `cprof:analyse/*` via `erly_cprof::parse_term`.
 fn decode_analyse_reply(
-    reply: Term,
+    mut reply: Term,
     call: &'static str,
 ) -> Result<CprofAnalysis, CprofTokioClientError> {
-    if let Some(reason) = is_badrpc(&reply) {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CprofTokioClientError::BadRpc {
             call,
-            reason: Box::new(reason.clone()),
+            reason: Box::new(reason),
         });
     }
     match &reply {
