@@ -96,3 +96,10 @@ pub use error::FileClientError;
 // live-client caller does not need a second dep just to name them.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::{Adapter, ConnectOptions};
+
+// Re-export the term and rpc-marker types carried by public error
+// variants (`BadRpc { reason }`, `ZeroCreation`) so callers
+// pattern-matching them need no direct `erly-etf` / `erly-rpc`
+// dependency.
+pub use erly_etf::Term;
+pub use erly_rpc::ZeroCreation;

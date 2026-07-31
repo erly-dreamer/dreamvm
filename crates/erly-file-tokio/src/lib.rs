@@ -52,6 +52,13 @@ pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, P
 pub use erly_erldist_tokio::ConnectOptions;
 pub use erly_file::{
     Access, FileDateTime, FileError, FileInfo, FileInfoOptions, FileTime, FileTimeFormat, FileType,
-    PosixError, RpcEnvelope, TermDescription, WriteFileOption,
+    PosixError, TermDescription, WriteFileOption,
 };
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// Re-export the term and rpc-marker types carried by public error
+// variants (`BadRpc { reason }`, `ZeroCreation`) so callers
+// pattern-matching them need no direct `erly-etf` / `erly-rpc`
+// dependency.
+pub use erly_etf::Term;
+pub use erly_rpc::ZeroCreation;

@@ -58,6 +58,11 @@ All wire encoding and reply decoding remains in `erly-file`.
 - [x] Method parity with `erly-file-blocking`.
 - [x] Typed options for write and file-info calls.
 - [x] Typed codec, timeout, node-down, adapter, and driver errors.
+- [x] Re-exports match the blocking sibling: the sans-io public
+  surface, plus `Term` (from `erly-etf`) and `ZeroCreation` (from
+  `erly-rpc`) for the `BadRpc { reason }` and `ZeroCreation` error
+  variants. `RpcEnvelope` is not re-exported (see the blocking scope
+  doc for the rationale).
 - [x] Async reply-unwrapping tests cover queries, mutations, links,
   options, peer errors, `badrpc`, and adapter failure.
 - [x] Layer-map and workspace registration.

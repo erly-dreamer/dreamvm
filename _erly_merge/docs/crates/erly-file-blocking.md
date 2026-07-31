@@ -108,7 +108,12 @@ What this crate adds:
   `FileType`, `Access`, `FileTime`, `FileTimeFormat`, `PosixError`,
   `FileError`, `TermDescription`) so live-client callers do not need a
   second dep to name the `TermDescription` carried by `FileError`
-  variants they pattern-match.
+  variants they pattern-match; plus `Term` (from `erly-etf`) and
+  `ZeroCreation` (from `erly-rpc`) for the `BadRpc { reason }` and
+  `ZeroCreation` error variants. `RpcEnvelope` is deliberately not
+  re-exported by either client: it appears in no client public
+  signature, and a caller driving `erly_file::encode_*` directly
+  already has `erly-file` as a dependency.
 
 **Default cap rationale.** `read_file` applies 16 MiB by default because
 deployment agents, configuration readers, and forensic tools typically
