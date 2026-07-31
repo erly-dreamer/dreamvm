@@ -102,6 +102,15 @@ mod types;
 pub mod error;
 
 pub use error::{PrintError, RelupError, ToplevelDetail, VersionSide};
+
+// Re-export the typed `#[source]` carried by `RelupError::SourceParse` so
+// callers can name it without taking a direct dependency on
+// `erly-erl-term`. Aliased to the format it belongs to, following
+// `erly-project-lock`: bare `ParseError` at this root would read as "the
+// relup failed to parse", when what failed is the Erlang term syntax
+// underneath it.
+pub use erly_erl_term::ParseError as ErlTermParseError;
+
 pub use print::{print_low_level_instruction, print_relup};
 pub use types::{LowLevelInstruction, Relup, Version, VersionedScript};
 

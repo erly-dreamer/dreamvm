@@ -126,6 +126,16 @@ mod walk;
 pub mod error;
 
 pub use error::ReleaseError;
+
+// Re-export the typed `#[source]` carried by
+// `ReleaseError::{RelSourceDecode, SourceParse, ReleasesSourceDecode}` so
+// callers can name it without taking a direct dependency on
+// `erly-erl-term`. Aliased to the format it belongs to, following
+// `erly-project-lock`: bare `ParseError` at this root would read as "the
+// release failed to parse", when what failed is the Erlang term syntax
+// underneath it.
+pub use erly_erl_term::ParseError as ErlTermParseError;
+
 pub use registry::{
     LibEntry, ReleaseEntry, ReleaseStatus, from_releases_term, parse_releases, print_releases,
     releases_to_term,

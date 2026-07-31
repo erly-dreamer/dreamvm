@@ -143,3 +143,8 @@ pub use erly_trace_events::TraceEvent;
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// `TraceTokioClientError::SpawnNotNegotiated` carries this as its
+// `#[source]`, so callers matching on it need to be able to name it
+// without adding `erly-rpc` as a direct dep.
+pub use erly_rpc::SpawnNotNegotiated;

@@ -19,7 +19,6 @@ erly-anchor	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-anchor-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-anchor-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-anchor-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-app-resource	erly_erl_term::ParseError	todo:pre-dates-the-gate
 erly-app-resource	erly_etf::Term	todo:pre-dates-the-gate
 erly-app-resource	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-app-runtime	erly_etf::Term	todo:pre-dates-the-gate
@@ -37,7 +36,6 @@ erly-app-runtime-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
 erly-app-runtime-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
 erly-app-runtime-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-app-runtime-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-appup	erly_erl_term::ParseError	todo:pre-dates-the-gate
 erly-appup	erly_etf::Term	todo:pre-dates-the-gate
 erly-appup	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-beam-diff	erly_beam_format::BeamError	todo:pre-dates-the-gate
@@ -75,7 +73,6 @@ erly-cluster	erly_net_kernel::NetKernelError	todo:pre-dates-the-gate
 erly-cluster	erly_net_kernel::NetTicktime	todo:pre-dates-the-gate
 erly-cluster	erly_net_kernel::NodeName	todo:pre-dates-the-gate
 erly-cluster	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-cluster	erly_rpc::SpawnNotNegotiated	todo:pre-dates-the-gate
 erly-cluster	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cluster	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cluster	erly_symbols::NodeNameError	todo:pre-dates-the-gate
@@ -98,7 +95,6 @@ erly-cluster-mutate	erly_code::CodeError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_etf::Term	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-cluster-mutate	erly_rpc::SpawnNotNegotiated	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_supervisor::SupervisorError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::AtomError	todo:pre-dates-the-gate
@@ -529,11 +525,9 @@ erly-release	erly_app_resource::AppResourceError	todo:pre-dates-the-gate
 erly-release	erly_boot_script::BootScriptError	todo:pre-dates-the-gate
 erly-release	erly_config::SysConfigError	todo:pre-dates-the-gate
 erly-release	erly_config::VmArgsError	todo:pre-dates-the-gate
-erly-release	erly_erl_term::ParseError	todo:pre-dates-the-gate
 erly-release	erly_etf::Term	todo:pre-dates-the-gate
 erly-release	erly_relup::RelupError	todo:pre-dates-the-gate
 erly-release	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-relup	erly_erl_term::ParseError	todo:pre-dates-the-gate
 erly-relup	erly_etf::Term	todo:pre-dates-the-gate
 erly-relup	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-rpc	erly_erldist::DistEvent	todo:pre-dates-the-gate
@@ -640,7 +634,6 @@ erly-system-info-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-trace-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-trace-blocking	erly_etf::Term	todo:pre-dates-the-gate
 erly-trace-blocking	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-trace-blocking	erly_rpc::SpawnNotNegotiated	todo:pre-dates-the-gate
 erly-trace-blocking	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
 erly-trace-blocking	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-trace-blocking	erly_symbols::NodeName	todo:pre-dates-the-gate
@@ -656,7 +649,6 @@ erly-trace-events	erly_symbols::Ref	todo:pre-dates-the-gate
 erly-trace-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
 erly-trace-tokio	erly_etf::Term	todo:pre-dates-the-gate
 erly-trace-tokio	erly_rpc::Rpc	todo:pre-dates-the-gate
-erly-trace-tokio	erly_rpc::SpawnNotNegotiated	todo:pre-dates-the-gate
 erly-trace-tokio	erly_rpc::ZeroCreation	todo:pre-dates-the-gate
 erly-trace-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-trace-tokio	erly_symbols::NodeName	todo:pre-dates-the-gate

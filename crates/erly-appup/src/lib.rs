@@ -89,6 +89,15 @@ mod types;
 pub mod error;
 
 pub use error::{AppupError, ToplevelDetail, VersionSide};
+
+// Re-export the typed `#[source]` carried by `AppupError::SourceParse` so
+// callers can name it without taking a direct dependency on
+// `erly-erl-term`. Aliased to the format it belongs to, following
+// `erly-project-lock`: bare `ParseError` at this root would read as "the
+// appup failed to parse", when what failed is the Erlang term syntax
+// underneath it.
+pub use erly_erl_term::ParseError as ErlTermParseError;
+
 pub use print::{print_appup, print_instruction};
 pub use types::{
     AddApplicationInstruction, AddModuleInstruction, ApplicationStartType, Appup, Change,

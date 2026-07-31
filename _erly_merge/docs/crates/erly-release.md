@@ -331,6 +331,7 @@ pub use erly_relup::Relup;
 pub use erly_app_resource::App;
 pub use erly_config::SysConfig;
 pub use erly_config::VmArgs;
+pub use erly_erl_term::ParseError as ErlTermParseError;
 ```
 
 `ParsedBeam` and `BeamError` are re-exported so callers that want
@@ -344,6 +345,13 @@ typed accessors (`Release::boot` / `Release::script`,
 `Release::relup`, `Release::sys_config`, `Release::vm_args`,
 `ApplicationDir::app`) can name the types without adding the sibling
 parser crates as direct dependencies.
+
+`ErlTermParseError` is the typed `#[source]` behind
+`ReleaseError::{RelSourceDecode, SourceParse, ReleasesSourceDecode}`.
+It is aliased rather than re-exported under its own name, following
+`erly-project-lock`: a bare `ParseError` at this root would read as
+"the release failed to parse", when what failed is the Erlang term
+syntax underneath it.
 
 ### `ReleaseError`
 

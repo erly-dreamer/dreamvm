@@ -102,7 +102,7 @@ pub mod supervisor;
 pub use error::{MutateError, ReplyParseError, SessionError, TermDescription};
 
 pub use erly_erldist::{DistEvent, DistMessage};
-pub use erly_rpc::{PendingId, Status};
+pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
 
 // ---------------------------------------------------------------------------
 // ReplyParser<T>

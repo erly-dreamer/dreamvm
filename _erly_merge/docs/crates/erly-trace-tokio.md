@@ -171,7 +171,9 @@ can propagate async driver errors. The `NodeDown` variant carries a typed
 `ClosedReason` from `erly-rpc-tokio` (the drive loop captures the close
 reason). A connection without negotiated spawn capability surfaces as
 `SpawnNotNegotiated`; `DriverGone` remains reserved for an async driver task
-that ended unexpectedly.
+that ended unexpectedly. `SpawnNotNegotiated` (the `erly-rpc` type the
+variant carries) is re-exported at the crate root so callers matching the
+variant need not add `erly-rpc` as a direct dependency.
 
 Re-exports from `erly-trace-blocking`: `Recipe`, `Limits`, `Pattern`,
 `PatternScope`, `PatternAction`, `ProcessSelector`, `ProcessFlags`.

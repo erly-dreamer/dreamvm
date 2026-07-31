@@ -246,7 +246,13 @@ pub enum AppResourceError {
 `SourceParse` carries the typed `erly_erl_term::ParseError` as its
 `#[source]`, so the source chain stays intact (callers can downcast)
 and line/column information is preserved rather than flattened to a
-string.
+string. That type is re-exported at the crate root as
+`pub use erly_erl_term::ParseError as ErlTermParseError;`, so callers
+can name it without adding `erly-erl-term` as a direct dependency. It
+is aliased rather than re-exported under its own name, following
+`erly-project-lock`: a bare `ParseError` at this root would read as
+"the .app resource failed to parse", when what failed is the Erlang
+term syntax underneath it.
 
 ### Pretty-printer
 

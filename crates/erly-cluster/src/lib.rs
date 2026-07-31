@@ -100,7 +100,7 @@ pub mod system;
 pub use error::{ClusterError, ReplyParseError, SessionError, TermDescription};
 
 pub use erly_erldist::{DistEvent, DistMessage};
-pub use erly_rpc::{PendingId, Status};
+pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
 
 // ---------------------------------------------------------------------------
 // ReplyParser<T>

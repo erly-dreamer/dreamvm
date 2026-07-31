@@ -611,6 +611,8 @@ surface.
 ```text
 pub enum MutateError {
     InvalidArgument { reason: &'static str },
+    // `SpawnNotNegotiated` is re-exported at the crate root so callers
+    // matching this variant need not add `erly-rpc` as a direct dep.
     Encode(erly_rpc::SpawnNotNegotiated),
 }
 

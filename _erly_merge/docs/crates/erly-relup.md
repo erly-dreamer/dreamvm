@@ -60,7 +60,15 @@ pub fn from_source_bytes(bytes: &[u8]) -> Result<Relup, RelupError>;
 Two input paths, mirroring `erly-appup`. `from_term` accepts
 a parsed [`erly_etf::Term`]; `from_source_bytes` composes
 `erly_erl_term::parse_term` with `from_term`. Source-position
-errors from the term parser surface as `RelupError::SourceParse`.
+errors from the term parser surface as `RelupError::SourceParse`,
+carrying `erly-erl-term`'s typed `ParseError` as their `#[source]`.
+That type is re-exported at the crate root as
+`pub use erly_erl_term::ParseError as ErlTermParseError;`, so callers
+can name it without adding `erly-erl-term` as a direct dependency. It
+is aliased rather than re-exported under its own name, following
+`erly-project-lock`: a bare `ParseError` at this root would read as
+"the relup failed to parse", when what failed is the Erlang term
+syntax underneath it.
 
 ### Output shape
 

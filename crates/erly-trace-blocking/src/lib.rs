@@ -153,3 +153,8 @@ pub mod _recipe_internals {
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 pub use erly_trace_events::TraceEvent;
+
+// `TraceClientError::SpawnNotNegotiated` carries this as its `#[source]`,
+// so callers matching on it need to be able to name it without adding
+// `erly-rpc` as a direct dep.
+pub use erly_rpc::SpawnNotNegotiated;

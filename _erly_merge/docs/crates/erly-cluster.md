@@ -651,6 +651,8 @@ crate's scope doc.
 ```text
 pub enum ClusterError {
     InvalidArgument { reason: &'static str },
+    // `SpawnNotNegotiated` is re-exported at the crate root so callers
+    // matching this variant need not add `erly-rpc` as a direct dep.
     Encode(erly_rpc::SpawnNotNegotiated),
     /// `erly_companion` (or a future companion module) is not
     /// on the peer's code path. `module` carries the absent

@@ -423,7 +423,8 @@ pub enum TraceClientError {
     /// invariant-violating `Limits` configuration).
     InvalidRecipe(&'static str),
     /// The underlying connection did not negotiate `DFLAG_SPAWN`
-    /// (erpc methods require it).
+    /// (erpc methods require it). `SpawnNotNegotiated` is re-exported
+    /// at the crate root so callers need not add `erly-rpc` directly.
     SpawnNotNegotiated(SpawnNotNegotiated),
     /// The remote node closed the dist connection or the alias-reply
     /// was never seen, so the RPC can no longer be matched.

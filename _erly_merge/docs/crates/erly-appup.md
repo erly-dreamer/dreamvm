@@ -261,7 +261,14 @@ in a parallel structure. The `from_source_bytes` path preserves
 `erly-erl-term`'s typed `ParseError` in the `SourceParse` variant
 (see design choices), so structured position access (`line`,
 `col`, `kind`) is available directly off the returned error
-without re-running `erly_erl_term::parse_term`.
+without re-running `erly_erl_term::parse_term`. That type is
+re-exported at the crate root as
+`pub use erly_erl_term::ParseError as ErlTermParseError;`, so
+callers can name it without adding `erly-erl-term` as a direct
+dependency. It is aliased rather than re-exported under its own
+name, following `erly-project-lock`: a bare `ParseError` at this
+root would read as "the appup failed to parse", when what failed
+is the Erlang term syntax underneath it.
 
 `UnknownInstructionTag` covers a tag we do not recognise (e.g. a
 future OTP extension). It is a `Result::Err`, not a panic;
