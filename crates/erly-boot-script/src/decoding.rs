@@ -49,8 +49,8 @@ pub fn from_term(mut term: Term) -> Result<BootScript, BootScriptError> {
     let (name, vsn) = decode_identifier(id_term)?;
 
     // Third element: proper list of instructions.
-    let inst_items =
-        as_proper_list(insts_term).map_err(|got| BootScriptError::InstructionsNotList { got })?;
+    let inst_items = erly_etf::into_list(insts_term)
+        .map_err(|got| BootScriptError::InstructionsNotList { got })?;
 
     let instructions = inst_items
         .into_iter()
@@ -177,7 +177,7 @@ fn decode_path(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
         });
     }
     let payload = elems.into_iter().nth(1).unwrap();
-    let items = as_proper_list(payload)
+    let items = erly_etf::into_list(payload)
         .map_err(|got| BootScriptError::InstructionShape { tag: "path", got })?;
 
     let paths = items
@@ -294,7 +294,7 @@ fn decode_mfa(mut term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptE
         }
     };
 
-    let args = as_proper_list(a_term)
+    let args = erly_etf::into_list(a_term)
         .map_err(|got| BootScriptError::InstructionShape { tag: ctx, got })?;
 
     Ok(ApplyMfa {
@@ -309,8 +309,8 @@ fn decode_mfa(mut term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptE
 // ---------------------------------------------------------------------------
 
 fn decode_atom_list(term: Term, ctx: &'static str) -> Result<Vec<Atom>, BootScriptError> {
-    let items =
-        as_proper_list(term).map_err(|got| BootScriptError::InstructionShape { tag: ctx, got })?;
+    let items = erly_etf::into_list(term)
+        .map_err(|got| BootScriptError::InstructionShape { tag: ctx, got })?;
 
     items
         .into_iter()
@@ -327,23 +327,6 @@ fn decode_atom_list(term: Term, ctx: &'static str) -> Result<Vec<Atom>, BootScri
 // ---------------------------------------------------------------------------
 // Low-level helpers
 // ---------------------------------------------------------------------------
-
-/// Consume a `Term` as a proper list, returning the elements.
-///
-/// Returns `Err(TermDescription)` for improper lists and non-list terms.
-pub(crate) fn as_proper_list(mut term: Term) -> Result<Vec<Term>, erly_etf::TermDescription> {
-    if let Term::List { tail, .. } = &term
-        && !matches!(tail.as_ref(), Term::Nil)
-    {
-        return Err(describe_term(&term));
-    }
-
-    match &mut term {
-        Term::Nil => Ok(Vec::new()),
-        Term::List { elements, .. } => Ok(std::mem::take(elements)),
-        other => Err(describe_term(other)),
-    }
-}
 
 /// Decode an Erlang string from a `Term`.
 ///

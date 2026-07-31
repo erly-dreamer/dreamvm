@@ -443,7 +443,13 @@ parsers. Std-only at the public surface plus `erly-symbols` and
   / `to_term` cover callers who already have the term value
   (e.g. extracted from a release tarball by `erly-release`).
   Sharing the typed-projection logic keeps the two paths
-  consistent.
+  consistent. `from_term` takes the term by value so the
+  subterms it keeps -- `{progress, Info}` payloads and the
+  arbitrary `Args` list of every `apply` / `kernelProcess` MFA
+  -- are moved out rather than deep-copied; callers who need
+  the input term afterwards clone before calling. Same contract
+  as `erly_erl_ast::parse_forms`, and as the sibling `.app` /
+  `.appup` / `.relup` readers.
 - **Closed `Instruction` enum.** OTP's set is closed by
   `init.erl::eval_script`'s pattern match (anything else fires
   `'unexpected command in bootfile'`). We mirror that. The
