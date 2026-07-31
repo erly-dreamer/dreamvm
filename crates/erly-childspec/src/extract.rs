@@ -99,6 +99,22 @@ struct ExtractCtx {
     found_sup_shape: bool,
 }
 
+/// Put `name` back the way it was before a `c_let` shadowed it.
+fn restore_binding<'a>(
+    env: &mut HashMap<&'a VarName, &'a Cerl>,
+    name: &'a VarName,
+    previous: Option<&'a Cerl>,
+) {
+    match previous {
+        Some(previous) => {
+            env.insert(name, previous);
+        }
+        None => {
+            env.remove(name);
+        }
+    }
+}
+
 impl ExtractCtx {
     /// Analyse the body of `init/1` (or a branch body), threading a
     /// let-binding environment down through `c_let` wrappers.
@@ -129,46 +145,46 @@ impl ExtractCtx {
                 // installed -- the body stays unresolved (Partial) rather
                 // than fabricating a binding for a shape we do not
                 // understand.
-                let pairs: Vec<(&VarName, &Cerl)> = if vars.len() == 1 {
-                    match &vars[0] {
-                        Cerl::Var(CVar { name, .. }) => vec![(name, arg.as_ref())],
-                        _ => Vec::new(),
-                    }
-                } else if let Cerl::Values(CValues { es, .. }) = arg.as_ref() {
-                    if es.len() == vars.len() && vars.iter().all(|v| matches!(v, Cerl::Var(_))) {
-                        vars.iter()
-                            .zip(es.iter())
-                            .filter_map(|(v, e)| match v {
-                                Cerl::Var(CVar { name, .. }) => Some((name, e)),
-                                _ => None,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    }
+                //
+                // The single-variable form is what the compiler emits for
+                // nearly every `let`, and Core Erlang wraps almost every
+                // binding and expression in one. It is split out so the
+                // common node costs one insert and one restore rather than
+                // the two bookkeeping vectors the multi-value form needs.
+                if let [Cerl::Var(CVar { name, .. })] = vars.as_slice() {
+                    let saved = env.insert(name, arg.as_ref());
+                    self.analyse_with_env(body, env);
+                    restore_binding(env, name, saved);
                 } else {
-                    Vec::new()
-                };
-
-                // Install each binding, saving the previous value so we can
-                // restore the environment after recursing into the body.
-                let saved: Vec<(&VarName, Option<&Cerl>)> = pairs
-                    .iter()
-                    .map(|&(name, value)| (name, env.insert(name, value)))
-                    .collect();
-
-                self.analyse_with_env(body, env);
-
-                // Restore in reverse insertion order so that any within-let
-                // shadowing unwinds correctly.
-                for (name, old) in saved.into_iter().rev() {
-                    match old {
-                        Some(previous) => {
-                            env.insert(name, previous);
+                    let pairs: Vec<(&VarName, &Cerl)> = match arg.as_ref() {
+                        Cerl::Values(CValues { es, .. })
+                            if es.len() == vars.len()
+                                && vars.iter().all(|v| matches!(v, Cerl::Var(_))) =>
+                        {
+                            vars.iter()
+                                .zip(es.iter())
+                                .filter_map(|(v, e)| match v {
+                                    Cerl::Var(CVar { name, .. }) => Some((name, e)),
+                                    _ => None,
+                                })
+                                .collect()
                         }
-                        None => {
-                            env.remove(name);
-                        }
+                        _ => Vec::new(),
+                    };
+
+                    // Install each binding, saving the previous value so we
+                    // can restore the environment after recursing.
+                    let saved: Vec<(&VarName, Option<&Cerl>)> = pairs
+                        .iter()
+                        .map(|&(name, value)| (name, env.insert(name, value)))
+                        .collect();
+
+                    self.analyse_with_env(body, env);
+
+                    // Restore in reverse insertion order so that any
+                    // within-let shadowing unwinds correctly.
+                    for (name, old) in saved.into_iter().rev() {
+                        restore_binding(env, name, old);
                     }
                 }
             }

@@ -83,8 +83,13 @@ pub fn resolve_path<'a>(
     lookup: impl Fn(&str) -> Option<&'a str>,
 ) -> Result<String, ResolveError>;
 impl BootScript {
+    /// Consumes `self` and rewrites the path strings in place; a
+    /// caller that needs the unresolved script keeps a clone. Taking
+    /// `&self` meant deep-copying every non-`Path` instruction --
+    /// including the arbitrary `Term` trees in `Apply` and
+    /// `PrimLoad` -- to change the handful that carry a placeholder.
     pub fn resolve_paths<'a>(
-        &self,
+        self,
         lookup: impl Fn(&str) -> Option<&'a str>,
     ) -> Result<BootScript, ResolveError>;
 }

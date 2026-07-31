@@ -198,7 +198,7 @@ fn push_proplist_inner(out: &mut String, pairs: &[(Atom, Term)]) {
 fn push_max_limit(out: &mut String, limit: MaxLimit) {
     match limit {
         MaxLimit::Infinity => out.push_str("infinity"),
-        MaxLimit::Limit(n) => out.push_str(&n.to_string()),
+        MaxLimit::Limit(n) => push_display(out, n),
     }
 }
 
@@ -314,8 +314,8 @@ fn push_string(out: &mut String, s: &str) {
 fn push_term(out: &mut String, term: &Term) {
     match term {
         Term::Atom(a) => push_atom(out, a),
-        Term::SmallInteger(n) => out.push_str(&n.to_string()),
-        Term::Integer(n) => out.push_str(&n.to_string()),
+        Term::SmallInteger(n) => push_display(out, n),
+        Term::Integer(n) => push_display(out, n),
         Term::BigInt(big) => {
             use erly_etf::Sign;
             // `u128` holds 16 little-endian base-256 digits. Beyond that,
@@ -341,7 +341,7 @@ fn push_term(out: &mut String, term: &Term) {
                     if big.sign == Sign::Negative {
                         out.push('-');
                     }
-                    out.push_str(&val.to_string());
+                    push_display(out, val);
                 }
             }
         }
@@ -394,7 +394,7 @@ fn push_term(out: &mut String, term: &Term) {
                     b'\r' => out.push_str("\\r"),
                     b'\t' => out.push_str("\\t"),
                     32..=126 => out.push(byte as char),
-                    other => out.push_str(&format!("\\x{other:02X}")),
+                    other => push_display(out, format_args!("\\x{other:02X}")),
                 }
             }
             out.push_str("\">>");
@@ -410,4 +410,14 @@ fn push_term(out: &mut String, term: &Term) {
             out.push_str("@@");
         }
     }
+}
+
+/// Append `value`'s `Display` rendering directly to `out`.
+///
+/// `out.push_str(&value.to_string())` would allocate a throwaway `String`
+/// for every number; `write!` formats straight into the destination buffer.
+/// Writing to a `String` cannot fail.
+fn push_display(out: &mut String, value: impl std::fmt::Display) {
+    use std::fmt::Write;
+    write!(out, "{value}").expect("writing to a String is infallible");
 }

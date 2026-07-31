@@ -103,11 +103,19 @@ where
 
 impl BootScript {
     /// Resolve every `$ROOT` / `$Var` placeholder in this script's
-    /// `path` instructions against `lookup`, returning a new
-    /// [`BootScript`] with the placeholders expanded.
+    /// `path` instructions against `lookup`, returning the script with
+    /// the placeholders expanded.
     ///
-    /// Only [`Instruction::Path`] entries carry placeholders; all other
-    /// instructions are cloned unchanged. Resolution follows
+    /// Consumes `self` and rewrites the path strings in place. A real
+    /// `.boot` script is hundreds of instructions, most of them
+    /// [`Instruction::PrimLoad`] and [`Instruction::Apply`] carrying
+    /// arbitrary `Term` trees; taking `&self` meant deep-copying every one
+    /// of them to change the handful that hold a placeholder. A caller that
+    /// needs the unresolved script keeps a clone -- the same contract
+    /// `erly_erl_ast::parse_forms` uses.
+    ///
+    /// Only [`Instruction::Path`] entries carry placeholders; every other
+    /// instruction passes through untouched. Resolution follows
     /// `init.erl::fix_path/2` -> `add_var/2` exactly (see the
     /// [module docs](crate::resolve) for the rules). The first unbound
     /// variable stops resolution with
@@ -139,29 +147,18 @@ impl BootScript {
     ///     ])]
     /// );
     /// ```
-    pub fn resolve_paths<'a, F>(&self, lookup: F) -> Result<BootScript, ResolveError>
+    pub fn resolve_paths<'a, F>(mut self, lookup: F) -> Result<BootScript, ResolveError>
     where
         F: Fn(&str) -> Option<&'a str>,
     {
-        let mut instructions = Vec::with_capacity(self.instructions.len());
-        for instruction in &self.instructions {
-            let resolved = match instruction {
-                Instruction::Path(paths) => {
-                    let mut out = Vec::with_capacity(paths.len());
-                    for path in paths {
-                        out.push(resolve_path(path, &lookup)?);
-                    }
-                    Instruction::Path(out)
+        for instruction in &mut self.instructions {
+            if let Instruction::Path(paths) = instruction {
+                for path in paths.iter_mut() {
+                    *path = resolve_path(path, &lookup)?;
                 }
-                other => other.clone(),
-            };
-            instructions.push(resolved);
+            }
         }
-        Ok(BootScript {
-            name: self.name.clone(),
-            vsn: self.vsn.clone(),
-            instructions,
-        })
+        Ok(self)
     }
 }
 
@@ -283,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_paths_expands_path_instructions_and_clones_the_rest() {
+    fn resolve_paths_expands_path_instructions_and_passes_the_rest_through() {
         // A realistic OTP-shaped slice: a path list mixing $ROOT and
         // an absolute path, bracketed by non-path instructions that
         // must pass through untouched.
@@ -310,7 +307,7 @@ mod tests {
         assert_eq!(
             resolved.instructions,
             vec![
-                // PreLoaded cloned unchanged.
+                // PreLoaded passes through unchanged.
                 Instruction::PreLoaded(vec![Atom::known("init")]),
                 Instruction::Path(vec![
                     "/usr/lib/erlang/lib/kernel-9.2/ebin".to_string(),
