@@ -411,22 +411,39 @@ in this crate (transport.rs's `flush_write_buf` and
   `erly-erldist-tokio-local` would slot in for thread-per-
   core / `LocalSet` callers.
 
-#### Deferred
-- **io_uring socket backend.** Behind a Linux-only Cargo feature
-  flag (default off), collapse the per-round-trip read+write
-  syscall pair via `io_uring` submission queues. dreamvm's perf
-  experiment (`docs/perf/experiments/dist-io-uring.md` in the
-  dreamvm workspace) profiles the small-message RTT (~1.15-1.46x
-  of C-BEAM, host-noise-dominated) and attributes the residual
-  to syscall + async-task-wakeup overhead; the zero-copy
-  predecessor branch already showed near-bar. ADR 0009 governs
-  the unsafe surface: per-crate feature gate, default-off, and a
-  >=20% improvement criterion on the RTT workload measured
-  against the tokio baseline on a quiesced host. Builds on the
-  pluggable-transport generic-over-stream shape (dreamvm ADR 0035;
-  the io_uring backend composes as a different concrete `S`).
-  Wire bytes must be byte-identical
-  (the ETF round-trip oracle + live-node test gate it).
+#### Measured and declined
+
+Neither out-of-domain nor engineering-deferred: in-domain work
+that a measurement decided against. A future release does not
+pick it up unless the evidence changes.
+
+- **io_uring socket backend.** Measured and declined; see ADR
+  0037. The proposal was a Linux-only, default-off Cargo feature
+  collapsing the per-round-trip read+write syscall pair via
+  `io_uring` submission queues, gated by the >=20% improvement
+  criterion in dreamvm's ADR 0009. `benches/dist_rtt.rs`
+  decomposes the small-message round trip and finds the residual
+  is not syscalls: ~1.6 us is codec and state machine, ~1.9 us is
+  the kernel moving the bytes, and ~58% of the total is the two
+  tokio multi-thread scheduler parks that the same code does not
+  pay on a current-thread runtime (~1.95 voluntary context
+  switches per round trip versus zero). A socket backend cannot
+  reach the scheduler share -- an `io_uring` completion wakes a
+  parked tokio task through the same path an epoll readiness
+  event does -- so the addressable share is under 10% and the
+  criterion is unreachable. Inline ring busy-polling, the one
+  mode that would bypass the wake path, is independently
+  foreclosed by the pool-tier idle-CPU budget in
+  `docs/stewardship/performance-bar.md`. Both implementation
+  routes also break the `AsyncRead + AsyncWrite` transport seam:
+  `tokio-uring`'s stream is ownership-passing (`BufResult`) by
+  necessity and needs its own runtime, and the low-level
+  `io-uring` bindings put the unsafe here, where a mid-read drop
+  of `poll` would leave the kernel writing into freed memory.
+  Reopening needs a workload whose codec and scheduler shares are
+  small and whose syscall share is large; bulk large-frame
+  transfer is the plausible candidate, and it is not this
+  workload.
 
 ## Definition of done for v0.1
 
@@ -482,18 +499,41 @@ nothing to cover here that isn't already covered there.
 
 ## Performance budget
 
-- Workload: async TCP + dist handshake for connection setup;
-  steady-state send/poll message throughput per connected peer.
-- Budget: connect latency dominated by TCP round-trips and handshake
-  (not by this adapter); the async layer adds negligible overhead
-  over the raw socket. Partial writes advance through the reusable
-  write buffer without shifting the queued suffix. Idle: zero CPU
-  (parked at the read future).
-- Benchmarks: deferred per ADR 0015. A meaningful budget number
-  requires a representative caller workload; the crate ships as a
-  foundational async I/O wrapper with no performance-sensitive
-  caller workload identified. A synthetic microbenchmark from the
-  test harness would not be an honest budget.
+- Workload: small-message round trip on an established
+  connection -- `send` a `DistMessage::Send` carrying one atom
+  (35 bytes on the wire steady-state), `poll` the reply. This is
+  dreamvm's latency-sensitive path and the workload the ADR 0015
+  deferral was waiting for. Connection setup is a separate,
+  cold-path concern: connect latency is dominated by the TCP
+  round-trips and the handshake, not by this adapter.
+- Budget: under 15 us per small-message round trip over loopback
+  on a multi-thread tokio runtime, and under 7 us on a
+  current-thread runtime; under 2.5 us with the socket removed
+  (the codec and state-machine floor). Partial writes advance
+  through the reusable write buffer without shifting the queued
+  suffix. Idle: zero CPU (parked at the read future).
+- Benchmarks: `crates/erly-erldist-tokio/benches/dist_rtt.rs`
+  (Criterion, `cargo bench -p erly-erldist-tokio`). It does not
+  just time the round trip -- it decomposes it against a codec
+  floor (`tokio::io::duplex`, no socket), a kernel floor
+  (blocking `std::net`), and the same async bytes with and
+  without a real park per direction.
+- Measured, 8 repetitions in fresh processes on an idle 24-core
+  x86_64 Linux 7.1 host: `dist_rtt/duplex` 1.65 us,
+  `transport_floor/blocking_tcp` 1.93 us,
+  `transport_floor/tokio_tcp` 2.94 us,
+  `transport_floor/tokio_tcp_tasked` 8.61 us,
+  `dist_rtt/tcp_current_thread` 5.17 us, `dist_rtt/tcp` 12.52 us.
+  Absolute point estimates move 12-49% run to run on this host,
+  so read the paired comparisons, not the absolute deltas.
+- What that decomposition says: of a 12.5 us multi-thread round
+  trip, ~1.6 us is codec and state machine, ~1.9 us is the kernel
+  moving the bytes, and ~58% is the two tokio multi-thread
+  scheduler parks (~1.95 voluntary context switches per round
+  trip; zero on a current-thread runtime, for byte-identical
+  work). The runtime flavour is the lever, not the socket
+  backend. ADR 0037 carries the full evidence and closes the
+  io_uring proposal on it.
 
 ## Runtime stance
 
@@ -503,6 +543,20 @@ future `erly-erldist-tokio-local` sibling: the trait machinery
 (`LocalAsyncAdapter` in `erly-erldist`) supports an `Rc`-based
 impl, which would be a separate crate with a different `Send`
 bound and runtime model.
+
+That sibling now has a measured payoff rather than an
+ergonomic one. `benches/dist_rtt.rs` runs the same
+`DistConnection<TcpStream>` on both runtime flavours: the
+current-thread runtime completes a small-message round trip
+54-63% faster across paired repetitions (median ~58%), because
+the multi-thread scheduler parks the worker thread twice per
+round trip and the current-thread runtime parks it not at all.
+Varying `worker_threads` across 1, 2 and 24 does not move the
+number, so this is the multi-thread park path itself, not
+cross-core handoff. Callers driving latency-sensitive dist
+traffic today can already get most of this by running the
+connection's driver task on a dedicated current-thread runtime.
+See ADR 0037.
 
 MSRV per the workspace pin (1.75+ per ADR 0028).
 

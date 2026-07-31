@@ -68,24 +68,35 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   in `erly-net-kernel` plus thin wrappers on the `-blocking` and
   `-tokio` siblings. Detail: `docs/crates/erly-net-kernel.md`.
 
-- **io_uring socket backend for `erly-erldist-tokio`.** dreamvm
-  perf experiments attribute the residual small-message RTT
-  (~1.15-1.46x of C-BEAM, host-noise-dominated) to per-round-trip
-  syscall + async-task-wakeup overhead, not CPU work; the
-  zero-copy predecessor branch already showed near-bar. io_uring
-  batches submission-queue socket I/O, collapsing the per-RTT
-  read+write syscall pair. Build behind a Linux-only Cargo feature
-  flag (default off); wire bytes must be byte-identical (the ETF
-  round-trip oracle + live-node test gate it). ADR 0009 governs
-  the unsafe surface: per-crate feature gate, default-off, and a
-  >=20% improvement criterion on the RTT workload. Builds on the
-  pluggable-transport generic-over-stream shape (dreamvm ADR 0035;
-  the io_uring backend composes as a different concrete `S`). The non-blocking write path in
-  `transport::try_flush_write_buf` (Poll::Pending interpreted as
-  WouldBlock under a noop waker) is the integration point: io_uring
-  submission should compose with that accumulating-producer
-  contract rather than replacing it. Detail:
-  `docs/crates/erly-erldist-tokio.md` Deferred.
+- **io_uring socket backend for `erly-erldist-tokio`.** Measured
+  and declined; see ADR 0037. The proposal was to collapse the
+  per-round-trip read+write syscall pair behind a Linux-only,
+  default-off feature, gated by the >=20% criterion in dreamvm's
+  ADR 0009. The measurement came first, and it says the residual
+  is not syscalls. `crates/erly-erldist-tokio/benches/dist_rtt.rs`
+  decomposes a small-message round trip against a codec floor
+  (duplex pipe), a kernel floor (blocking `std::net`), and the
+  same async bytes with and without a real park per direction: of
+  a 12.5 us multi-thread round trip, ~1.6 us is codec, ~1.9 us is
+  the kernel, and **~58% is the two tokio multi-thread scheduler
+  parks** that the identical code does not pay on a current-thread
+  runtime. A socket backend cannot reach that share, so the bar is
+  unreachable before implementation details matter; and both
+  implementation routes break the `AsyncRead + AsyncWrite`
+  transport seam anyway (`tokio-uring` is ownership-passing by
+  necessity and needs its own runtime, last released May 2024;
+  the low-level `io-uring` bindings put the unsafe here, where a
+  mid-read drop of `poll` would let the kernel write into freed
+  memory).
+
+  What this opened instead: the deferred `erly-erldist-tokio-local`
+  current-thread sibling now has a measured payoff (54-63% on the
+  RTT workload, paired repetitions), and it is portable -- no
+  unsafe, no feature gate, no Linux-only code. That is the item
+  worth sequencing. Reopening the io_uring question needs a
+  workload whose codec and scheduler shares are small and whose
+  syscall share is large; bulk large-frame transfer is the
+  plausible candidate and is not this workload.
 
 ### Other cross-cutting
 

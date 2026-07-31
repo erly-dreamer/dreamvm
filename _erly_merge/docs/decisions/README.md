@@ -221,6 +221,16 @@ one that links the old.
   Exemplars: code-host-core, file-host-core,
   supervisor-host-core. Pg-host-core "owns" (oracle built);
   global-host-core "N/A" (HashMap state).
+- [0037](0037-dist-rtt-residual-is-scheduling.md) -- No `io_uring`
+  socket backend for `erly-erldist-tokio`. The
+  `benches/dist_rtt.rs` decomposition prices a small-message
+  round trip: ~1.6 us codec, ~1.9 us kernel, and ~58% of the
+  total in the two tokio multi-thread scheduler parks that a
+  current-thread runtime does not pay. A socket backend cannot
+  reach the scheduler share, so the >=20% criterion in dreamvm's
+  ADR 0009 is unreachable; the portable lever is the runtime
+  flavour. Discharges the ADR 0015 benchmark deferral for this
+  crate.
 
 ### Concurrency direction (2026-05)
 
