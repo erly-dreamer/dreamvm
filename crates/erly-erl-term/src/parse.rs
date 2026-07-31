@@ -308,9 +308,14 @@ impl<'a> Parser<'a> {
         let t = match self.peek() {
             Some(t) => t,
             None => {
+                // `parse_terms` only enters a term while `peek()` is `Some`,
+                // so reaching here means input ran out *mid*-term and the
+                // last token's position is always available. Reporting the
+                // start of the file instead would send the reader of a
+                // multi-term `sys.config` or `.appup` to the wrong place.
                 return Err(ParseError {
-                    line: 1,
-                    col: 1,
+                    line: self.last_line(),
+                    col: self.last_col(),
                     kind: ParseErrorKind::UnexpectedEndOfInput { expected: "term" },
                 });
             }

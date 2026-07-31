@@ -405,10 +405,12 @@ segments, are fully supported.
   primary correctness gate -- the foundation crate must
   successfully parse what its three callers' tests produce.
 - Differential oracle (ADR 0008): probe escript runs
-  `file:consult/1` over a curated input set and emits the
-  resulting terms as ETF; our parser's output, encoded back
+  `erl_parse:parse_term/1` over a curated input set and emits
+  the resulting terms as ETF; our parser's output, encoded back
   via `erly-etf`, must match byte-for-byte (or
   structurally, with map-ordering carve-out -- see Open Q).
+  The same corpus carries sources OTP *rejects*, and our parser
+  must reject each at the position OTP reports.
   Inputs cover: every syntactic construct, every escape
   sequence, every base-prefixed integer (including non-hex
   bases: binary `2#`, octal `8#`, base-36 `36#`), underscore
@@ -516,7 +518,8 @@ boundary.
   cannot reach these -- a printer-driven round trip only ever
   generates syntax the printer emits, and the printer emits no
   trailing comma -- so the over-acceptance is a class that needs
-  hand-written negative tests.
+  oracle-backed negative tests -- see the differential-oracle
+  bullet below, which is where they live.
 - **Real-fixture round-trip.** `tests/realfixture.rs`
   (2 tests). Decode every committed `.appup` / `.relup` /
   `.rel` fixture from the three caller crates; assert the
@@ -530,11 +533,49 @@ boundary.
   reads the source, runs `erly_etf::encode_term` on the
   result, and asserts byte-equality. Map-keyed entries get a
   structural-equality variant since map iteration order is
-  not preserved by ETF encoders. The oracle carries accepted
-  inputs only: the generator treats a probe-side parse error
-  as a hard failure, so shapes OTP *rejects* are pinned by
-  unit test against a manually-run `erl_parse:parse_term/1`
-  instead.
+  not preserved by ETF encoders.
+
+  The oracle carries **both** directions. `inputs.toml` has two
+  arrays: `[[input]]` for sources OTP accepts and `[[reject]]`
+  for sources it refuses, and every generated entry carries an
+  `outcome` field so a missing expectation can never be read as
+  "accepted." Neither declaration is trusted -- generation fails
+  if OTP disagrees with the array an entry was filed under, so a
+  corpus entry cannot drift between categories unnoticed.
+  Rejection entries record OTP's own error line and column, and
+  the test asserts our parser refuses the source at the same
+  position; the `reason` text is recorded for the reader but not
+  asserted, since our diagnostics are our own wording.
+
+  The rejection corpus covers trailing commas (`{a,}`, `{a,b,}`,
+  `{a,{b,}}`, `<<1,>>`, `<<1,2,>>`, `[1,]`, `#{a=>1,}`), doubled
+  and leading commas, truncated input in all four bracketed
+  forms, missing separators, malformed improper-list and map
+  entries, and trailing junk after a complete term -- alongside
+  the empty and single-element forms (`{}`, `{ok}`, `<<>>`, `[]`,
+  `#{}`, `[1|2]`) under `[[input]]`, so a fix here cannot
+  over-correct into rejecting valid syntax.
+
+  It is limited to structural syntax errors, where OTP and erly
+  attribute the failure to the same token and so agree on its
+  position. Three classes stay in unit tests instead, each for a
+  stated reason rather than for convenience: `bad term`
+  rejections (`A`, `1 + 2`, `foo()`, `#{a := 1}`), which OTP
+  locates at the start of the whole expression because it only
+  refuses them after parsing; `erl_scan` failures (`"abc`, `16#g`),
+  where OTP's location convention points past the opening
+  delimiter and ours at it; and the handful of inputs where both
+  parsers report a syntax error but stop at different tokens
+  (`a,` is the counterexample). `crates/xtask/oracles/erl-term/
+  inputs.toml` states this rule at the top of the file.
+
+  One shape the oracle structurally cannot reach: true
+  end-of-input mid-term. The probe protocol appends the
+  terminating `.` on both sides, so the token stream always has
+  one more token and the failure surfaces as `UnexpectedToken`.
+  Truncated input -- a `sys.config` cut off by a failed write --
+  is only reachable from Rust, so its error position is pinned by
+  unit test in `tests/unit_errors.rs`.
 - **Property tests.** `proptest` generator over `Term` values
   excluding `Term::Map`; assert `parse_term(print_term(t))`
   produces a structurally-equal `Term`. Map round-trip via

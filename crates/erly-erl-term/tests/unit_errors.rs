@@ -44,6 +44,44 @@ fn error_unexpected_end_of_input_list() {
     );
 }
 
+/// End-of-input mid-term reports where the input ran out, not the top of
+/// the file.
+///
+/// The oracle's rejection corpus cannot reach this: its probe protocol
+/// appends the terminating `.` on both sides, so the token stream always
+/// has one more token and the failure surfaces as `UnexpectedToken` rather
+/// than `UnexpectedEndOfInput`. Truly truncated input -- a `sys.config` cut
+/// off by a failed write, a hand-edited `.appup` -- is only reachable from
+/// Rust, so the position is pinned here.
+#[test]
+fn end_of_input_position_points_at_the_truncation() {
+    // Single line: the last token is the comma at column 3.
+    let err = parse_term(b"{a,").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedEndOfInput { .. }),
+        "expected UnexpectedEndOfInput, got {err:?}"
+    );
+    assert_eq!(
+        (err.line, err.col),
+        (1, 3),
+        "expected the comma's position, got {err:?}"
+    );
+
+    // Multi-line: the whole point of the assertion. A hardcoded position
+    // would report line 1 here and send the reader to the top of the file.
+    let source = "{\n  first,\n  second,\n";
+    let err = parse_term(source.as_bytes()).unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedEndOfInput { .. }),
+        "expected UnexpectedEndOfInput, got {err:?}"
+    );
+    assert_eq!(
+        (err.line, err.col),
+        (3, 9),
+        "expected the last comma on line 3, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // UnexpectedToken
 // ---------------------------------------------------------------------------

@@ -1,10 +1,40 @@
 # inputs.toml -- curated erl-term oracle inputs.
 #
-# Each entry provides a source-text snippet that OTP's erl_parse:parse_term/1
-# can handle. The probe runs each snippet through OTP and emits ETF hex.
+# Two arrays, two directions:
+#
+#   [[input]]   OTP's erl_parse:parse_term/1 ACCEPTS this source. The oracle
+#               records the ETF bytes; the Rust test parses the same source
+#               and compares.
+#   [[reject]]  OTP REFUSES this source. The oracle records where and why;
+#               the Rust test asserts erly refuses it at the same position.
+#
+# The arrays are separate rather than one array with a flag so that "which
+# way should this go?" is never a question a reader has to answer from
+# context. Neither declaration is trusted: `cargo xtask gen-erl-term-oracle`
+# fails if OTP disagrees with the array an entry was filed under.
 #
 # Adding an input here, then running `cargo xtask gen-erl-term-oracle`, is
 # the only sanctioned way to grow the committed oracle. See ADR 0008.
+#
+# What belongs under [[reject]]. The Rust test asserts our reported error
+# line and column against OTP's, so the corpus is limited to the class where
+# both implementations attribute the failure to the same token: structural
+# syntax errors, where yecc reports "syntax error before: <token>" and points
+# at that token. Three classes are deliberately out:
+#
+#   - `bad term` (`A`, `1 + 2`, `foo()`, `#{a := 1}`): erl_parse parses these
+#     as expressions and only rejects during normalisation, so OTP's location
+#     is the start of the whole expression rather than an offending token.
+#   - erl_scan failures (`"abc`, `'abc`, `16#g`): OTP's convention points
+#     just past the opening delimiter, ours at it.
+#   - inputs where the two parsers stop at different tokens even though both
+#     report a syntax error. `a,` is the counterexample: OTP consumes the
+#     comma and reports before the trailing '.' (1:3), we report at the comma
+#     (1:2). Both are defensible; neither is a bug.
+#
+# Those shapes are still rejected by erly and still pinned -- by unit tests in
+# `crates/erly-erl-term/tests/unit_errors.rs`, which assert the error *kind*
+# without claiming OTP's position convention is ours.
 
 # ---------------------------------------------------------------------------
 # Atoms: bare and quoted
@@ -56,8 +86,8 @@ source = "'\\101'"
 
 # Reserved keywords: must be parsed as atoms when single-quoted, and
 # must round-trip through our printer back into the quoted form.
-# Locks the bug-fix from the atom-quoting consolidation (commit 43d653c)
-# at the differential-against-OTP level. Pre-consolidation erly-erl-term
+# Locks the bug-fix from the atom-quoting consolidation at the
+# differential-against-OTP level. Pre-consolidation erly-erl-term
 # would have emitted these bare and produced un-reparseable output.
 
 [[input]]
@@ -564,3 +594,191 @@ source = "<<100000:16/float>>"
 [[input]]
 description = "binary: 16-bit half-precision float little-endian"
 source = "<<1:16/float-little>>"
+
+# ===========================================================================
+# [[reject]] -- sources OTP's erl_parse:parse_term/1 refuses.
+#
+# See the header for the class boundary. Everything below is a structural
+# syntax error, so OTP and erly attribute it to the same token and the test
+# can assert the position as well as the rejection.
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Trailing commas.
+#
+# Erlang's grammar has no trailing-comma production anywhere. erly accepted
+# `{a,}` and `<<1,>>` for a while, which is the exact inverse of the fail-loud
+# posture, and the fix could only be pinned by hand-written unit tests until
+# the oracle learned to carry rejections. These four are why the feature
+# exists; the list and map cases lock down behaviour erly already had, so
+# that a later "simplification" of the parser cannot quietly regress it.
+# ---------------------------------------------------------------------------
+
+[[reject]]
+description = "reject tuple: trailing comma"
+source = "{a,}"
+
+[[reject]]
+description = "reject tuple: trailing comma after two elements"
+source = "{a,b,}"
+
+[[reject]]
+description = "reject tuple: trailing comma in nested tuple"
+source = "{a,{b,}}"
+
+[[reject]]
+description = "reject binary: trailing comma"
+source = "<<1,>>"
+
+[[reject]]
+description = "reject binary: trailing comma after two segments"
+source = "<<1,2,>>"
+
+[[reject]]
+description = "reject list: trailing comma"
+source = "[1,]"
+
+[[reject]]
+description = "reject map: trailing comma"
+source = "#{a => 1,}"
+
+# ---------------------------------------------------------------------------
+# Doubled and leading commas -- the same missing production seen from the
+# other side.
+# ---------------------------------------------------------------------------
+
+[[reject]]
+description = "reject tuple: doubled comma"
+source = "{a,,b}"
+
+[[reject]]
+description = "reject list: doubled comma"
+source = "[1,,2]"
+
+[[reject]]
+description = "reject binary: doubled comma"
+source = "<<1,,2>>"
+
+[[reject]]
+description = "reject tuple: leading comma"
+source = "{,}"
+
+[[reject]]
+description = "reject list: leading comma"
+source = "[,]"
+
+[[reject]]
+description = "reject binary: leading comma"
+source = "<<,>>"
+
+# ---------------------------------------------------------------------------
+# Truncated input. Every one of these ends mid-term, so the parser hits the
+# probe's appended '.' where a term or a closer was due. These are the cases
+# that catch a hardcoded error position: the failure is always at the end of
+# the input, never at its start.
+# ---------------------------------------------------------------------------
+
+[[reject]]
+description = "reject tuple: truncated after comma"
+source = "{a,"
+
+[[reject]]
+description = "reject tuple: truncated after element"
+source = "{a,b"
+
+[[reject]]
+description = "reject tuple: opener only"
+source = "{"
+
+[[reject]]
+description = "reject list: truncated after comma"
+source = "[1,"
+
+[[reject]]
+description = "reject list: truncated after element"
+source = "[1"
+
+[[reject]]
+description = "reject list: opener only"
+source = "["
+
+[[reject]]
+description = "reject map: truncated after arrow"
+source = "#{a =>"
+
+[[reject]]
+description = "reject map: truncated after value"
+source = "#{a => 1"
+
+[[reject]]
+description = "reject map: opener only"
+source = "#{"
+
+[[reject]]
+description = "reject binary: truncated after comma"
+source = "<<1,"
+
+[[reject]]
+description = "reject binary: truncated after segment"
+source = "<<1"
+
+# ---------------------------------------------------------------------------
+# Missing separators and malformed compound shapes.
+# ---------------------------------------------------------------------------
+
+[[reject]]
+description = "reject tuple: missing comma between elements"
+source = "{a b}"
+
+[[reject]]
+description = "reject list: missing comma between elements"
+source = "[1 2]"
+
+[[reject]]
+description = "reject list: two improper-list tails"
+source = "[1|2|3]"
+
+[[reject]]
+description = "reject list: improper-list tail missing"
+source = "[1|]"
+
+[[reject]]
+description = "reject list: improper-list head missing"
+source = "[|2]"
+
+[[reject]]
+description = "reject map: key with no association"
+source = "#{a}"
+
+[[reject]]
+description = "reject map: entry with no key"
+source = "#{=> 1}"
+
+[[reject]]
+description = "reject map: last entry missing its value"
+source = "#{a => 1, b}"
+
+[[reject]]
+description = "reject binary: segment size missing after colon"
+source = "<<1:>>"
+
+# ---------------------------------------------------------------------------
+# Trailing junk after a complete term. `parse_terms` demands a '.' next; an
+# extra closer is the shape a hand-edited sys.config actually produces.
+# ---------------------------------------------------------------------------
+
+[[reject]]
+description = "reject tuple: extra closing brace"
+source = "{a}}"
+
+[[reject]]
+description = "reject list: extra closing bracket"
+source = "[1]]"
+
+[[reject]]
+description = "reject map: extra closing brace"
+source = "#{a => 1}}"
+
+[[reject]]
+description = "reject binary: extra closing angle brackets"
+source = "<<1>>>>"
