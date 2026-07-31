@@ -775,9 +775,14 @@ fn scan_long(scanned: &[u8]) -> i64 {
 /// [`strtod_prefix_len`] measures the prefix `strtod` would consume, and
 /// `f64::from_str` converts it. `from_str` accepts exactly that grammar
 /// for the finite decimal forms `ei` produces (sign, digits, `.`,
-/// `e`/`E`, exponent sign, exponent digits); it also accepts the
-/// hex-float and `inf`/`nan` words, which the prefix scanner never
-/// yields and the `.`-gated `pdigit` path could not deliver anyway.
+/// `e`/`E`, exponent sign, exponent digits). The two grammars differ at
+/// the edges in both directions: `from_str` additionally accepts the
+/// `inf` / `infinity` / `nan` words that C `strtod` also takes, and
+/// unlike `strtod` it REJECTS hex floats (`"0x1p3".parse::<f64>()` is
+/// `Err`). Neither edge is reachable here -- the prefix scanner yields
+/// only decimal digits and the `.`-gated `pdigit` entry could not
+/// deliver a word or an `0x` prefix -- so the two agree on everything
+/// this function is handed.
 ///
 /// # Overflow
 ///

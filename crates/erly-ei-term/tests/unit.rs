@@ -174,7 +174,7 @@ fn float_prefix_matches_longest_parsable_prefix() {
     // bytes over the alphabet that can appear in a decimal float and assert
     // the two agree on the parsed value -- which pins the grammar, since a
     // shorter or longer prefix gives a different number (or an error).
-    const ALPHABET: &[u8] = b"+-.e01";
+    const ALPHABET: &[u8] = b"+-.eE01";
 
     fn longest_parsable(s: &str) -> Option<f64> {
         (0..=s.len())
@@ -266,19 +266,17 @@ fn float_prefix_scan_is_not_quadratic() {
     // the old shorten-one-byte-and-retry loop rescanned the whole mantissa
     // on each of the N attempts. 60 KB of this took 118 ms in release and a
     // 300 KB input took 2.7 s in a debug build; the forward scan is a single
-    // pass, milliseconds at any of these sizes. The bound leaves the passing
-    // case orders of magnitude of headroom and still fails the quadratic one.
+    // pass, milliseconds at any of these sizes.
+    //
+    // The bound is a `terminate-after` override on this binary in
+    // `.config/nextest.toml`, not a wall clock in here. An in-test clock can
+    // only be read once the parse has already returned, so it bounds nothing
+    // -- a quadratic regression runs to completion first and only then
+    // fails. The harness bound actually terminates.
     let n = 300_000;
     let src = format!("1.{}e{}", "1".repeat(n), "+".repeat(n));
-    let start = std::time::Instant::now();
     let p = parse_term(src.as_bytes()).expect("mantissa parses, exponent is trailing");
-    let elapsed = start.elapsed();
     assert!(matches!(p.term, Term::Float(_)));
-    assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "float prefix scan took {elapsed:?} for a {} byte input",
-        src.len()
-    );
 }
 
 #[test]

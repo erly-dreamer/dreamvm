@@ -117,6 +117,20 @@ source = "2.5e-3"
 description = "float: capital E exponent"
 source = "1.5E2"
 
+# `pdigit` computes the VALUE with `sscanf("%lf", start)`, which consumes
+# the exponent, but leaves the CURSOR at the mantissa end (`ei_format.c`
+# has no `%n`). At top level the exponent digits are merely trailing; in a
+# collection they are rescanned as a sibling element, so `[1.0e5,2]` is a
+# THREE-element list. Pinned here because it is the only place the
+# contract is observable. See docs/upstream-footguns.md.
+[[input]]
+description = "float: exponent inside a list rescans as a sibling element"
+source = "[1.0e5,2]"
+
+[[input]]
+description = "float: negative exponent inside a list rescans as a sibling element"
+source = "[1.0e-5,2]"
+
 # ---------------------------------------------------------------------------
 # Atoms: bare and quoted
 # ---------------------------------------------------------------------------

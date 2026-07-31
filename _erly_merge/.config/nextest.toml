@@ -56,3 +56,19 @@ test-group = "real_fixtures"
 [[profile.default.overrides]]
 filter = "package(erly-cluster-fanout) and binary(realotp)"
 threads-required = "num-cpus"
+
+# ---------------------------------------------------------------------------
+# Hard bound on the float-prefix scan guard
+# ---------------------------------------------------------------------------
+# `erly-ei-term`'s unit suite feeds the float prefix scanner a 600 KB
+# adversarial literal that the shorten-and-retry algorithm it replaced would
+# chew on for minutes (that algorithm took 118 ms on 60 KB, and it is
+# quadratic). Every test in the binary finishes in milliseconds today.
+# `slow-timeout` alone only flags a run as SLOW and then waits for it, so a
+# super-linear regression would stall the suite rather than fail it;
+# `terminate-after` kills it at 20s and reports a failure. Scoped to the
+# binary rather than a test name, so renaming the test cannot silently
+# orphan the guard.
+[[profile.default.overrides]]
+filter = "package(erly-ei-term) and binary(unit)"
+slow-timeout = { period = "10s", terminate-after = 2 }

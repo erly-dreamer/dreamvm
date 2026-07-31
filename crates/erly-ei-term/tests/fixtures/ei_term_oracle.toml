@@ -131,6 +131,16 @@ source = "1.5E2"
 result = "464062C00000000000"
 
 [[entry]]
+description = "float: exponent inside a list rescans as a sibling element"
+source = "[1.0e5,2]"
+result = "6C000000034640F86A0000000000610561026A"
+
+[[entry]]
+description = "float: negative exponent inside a list rescans as a sibling element"
+source = "[1.0e-5,2]"
+result = "6C00000003463EE4F8B588E368F162FFFFFFFB61026A"
+
+[[entry]]
 description = "atom: bare foo"
 source = "foo"
 result = "7703666F6F"
