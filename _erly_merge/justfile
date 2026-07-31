@@ -11,6 +11,8 @@
 #                  -- release-readiness sweep across the supported peer-OTP
 #                     matrix. Slower than preflight; run before releases.
 # `just check-layers` -- layer rule only.
+# `just check-reexports`
+#                  -- re-export gap check only (needs a nightly toolchain).
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
 # `just lint`      -- clippy `-D warnings` only (subset of `just gate`).
@@ -52,6 +54,22 @@ test-deps:
 # Layer rule only.
 check-layers:
     cargo xtask check-layers
+
+# Re-export gap check only.
+#
+# Deliberately not part of `just gate`: it resolves through rustdoc JSON,
+# so it needs a nightly toolchain and a `cargo doc` over the workspace
+# into its own target dir (~6s warm, minutes cold). That is preflight
+# money, not per-commit money. Set ERLY_RUSTDOC_TOOLCHAIN to pick a
+# nightly other than plain `nightly`.
+check-reexports:
+    cargo xtask check-reexports
+
+# Regenerate the accepted-gap ledger, preserving reasons already on file.
+# Newly measured gaps land as `todo:unreviewed` so they stand out in the
+# diff rather than blending into the inherited debt.
+write-reexport-baseline:
+    cargo xtask check-reexports --write-baseline
 
 # MSRV gate: build the workspace under the declared `rust-version` toolchain.
 # Requires `rustup toolchain install <msrv> --profile minimal` once. `xtask` is

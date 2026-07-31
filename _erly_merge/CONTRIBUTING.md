@@ -45,6 +45,23 @@ check-scope-docs`, `cargo xtask check-roadmap-status`). They catch
 drift between the internal scope docs and the code; fix what they
 report rather than silencing them.
 
+`cargo xtask check-reexports` also runs under `preflight`. It verifies
+that a crate whose public surface hands you a type from another
+workspace crate also makes that type nameable from its own root, so
+you never have to add a dependency purely to spell something you were
+handed. It resolves through rustdoc JSON and therefore needs a nightly
+toolchain:
+
+    rustup toolchain install nightly --profile minimal
+
+Set `ERLY_RUSTDOC_TOOLCHAIN=nightly-YYYY-MM-DD` to point it at a
+nightly you already have. Accepted gaps are listed with a reason in
+`crates/xtask/reexport-baseline.txt`; the gate fails both on gaps
+missing from that file and on lines in it that no longer describe a
+real gap, so the ledger only shrinks. Fix a gap by adding the
+`pub use` at the crate root, syncing the scope doc's API block in the
+same commit, and deleting the line.
+
 ## Commit messages
 
 Conventional-commit format: `type[(scope)]: imperative description`.

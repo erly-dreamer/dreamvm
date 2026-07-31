@@ -133,6 +133,17 @@ expensive mistakes.
   variant to carry `TermDescription`, the same commit adds the
   `pub use` re-export. Check `erly-supervisor-blocking` /
   `erly-supervisor-tokio` for the canonical idiom.
+
+  This one is now checked. `cargo xtask check-reexports` resolves
+  every crate's public surface through rustdoc JSON and fails on any
+  workspace type the crate hands you but does not make nameable --
+  `TermDescription` and everything else in the same shape. The rule
+  was always general; only the `TermDescription` instance of it was
+  written down, which is why it kept coming back. Gaps that predate
+  the gate are carried with a reason in
+  `crates/xtask/reexport-baseline.txt` and that ledger only shrinks,
+  so a fixed gap cannot quietly return. When you fix one, delete its
+  line in the same commit as the `pub use` and the scope-doc sync.
 - **Hand-rolling `expect_*` / `decode_string` helpers in a new
   phase-9.5 BIF-codec crate.** The canonical set lives in
   `erly-etf`: `expect_atom`, `expect_bool`, `expect_nonneg_integer`,

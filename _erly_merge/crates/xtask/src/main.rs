@@ -104,6 +104,19 @@
 //!                              claims ("N tests" near a tests/*.rs reference);
 //!                              (4) dead workspace-crate deps (path = "../erly-X"
 //!                              with no erly_X usage in src/). Part of `preflight`.
+//!   check-reexports            Verify that every workspace type named in a crate's
+//!                              public surface (struct / variant fields, fn and
+//!                              inherent-method signatures, aliases, consts) is
+//!                              nameable from that crate's own root, so a consumer
+//!                              never has to add a dependency just to spell a type
+//!                              it was handed. Resolves through rustdoc JSON, so it
+//!                              needs a nightly toolchain (`ERLY_RUSTDOC_TOOLCHAIN`
+//!                              overrides the default `nightly`). Accepted gaps are
+//!                              listed with a reason in
+//!                              `crates/xtask/reexport-baseline.txt`; the gate fails
+//!                              both on unlisted gaps and on stale listings, so the
+//!                              ledger only shrinks. `--write-baseline` regenerates
+//!                              it, preserving existing reasons. Part of `preflight`.
 //!
 //!                              recognisable engineering-reason marker (`*Engineering
 //!                              reason:*` or `Engineering reason:`), and does not
@@ -706,6 +719,7 @@ use cargo_metadata::MetadataCommand;
 
 mod oracle;
 mod otp_matrix;
+mod reexports;
 mod test_epmd;
 
 fn main() {
@@ -720,6 +734,10 @@ fn main() {
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
         Some("check-deferrals") => exit_on_err(cmd_check_deferrals()),
         Some("check-scope-docs") => exit_on_err(cmd_check_scope_docs()),
+        Some("check-reexports") => {
+            let write_baseline = args.next().as_deref() == Some("--write-baseline");
+            exit_on_err(reexports::check(write_baseline))
+        }
         Some("check-badrpc-discipline") => exit_on_err(cmd_check_badrpc_discipline()),
         Some("check-anticipated-stub") => exit_on_err(cmd_check_anticipated_stub()),
         Some("check-fixtures-compile") => exit_on_err(cmd_check_fixtures_compile()),
@@ -933,6 +951,7 @@ fn cmd_preflight() -> Result<(), String> {
         ),
         ("xtask check-deferrals", &["xtask", "check-deferrals"]),
         ("xtask check-scope-docs", &["xtask", "check-scope-docs"]),
+        ("xtask check-reexports", &["xtask", "check-reexports"]),
         (
             "xtask check-badrpc-discipline",
             &["xtask", "check-badrpc-discipline"],
