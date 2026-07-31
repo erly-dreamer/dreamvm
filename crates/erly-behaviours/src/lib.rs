@@ -119,6 +119,9 @@ pub use types::{CallbackDecl, CallbackSurface, DeclaredBehaviour, Validation};
 // Re-exports so callers do not need a direct dep on erly-erl-ast.
 pub use erly_erl_ast::{FunRef, FunctionType, Module};
 
+// `CallbackDecl::name` and the declared-behaviour names are `Atom`s.
+pub use erly_symbols::Atom;
+
 /// Discover all OTP behaviour declarations in an implementation module.
 ///
 /// Walks `-behaviour(M).` and `-behavior(M).` attributes in declaration order.

@@ -128,9 +128,11 @@ fabrication):
 - `NotOptionList { got: TermDescription }` -- the option-list term is
   neither `Nil` nor a proper list.
 
-`TermDescription` is re-exported from `erly-etf` at the crate root
-(`pub use erly_etf::TermDescription;`) so callers pattern-matching an
-error variant that carries it can name the type without a direct
+`TermDescription` and `Term` are re-exported from `erly-etf` at the
+crate root (`pub use erly_etf::{Term, TermDescription};`): callers
+pattern-matching an error variant that carries the first, or feeding /
+reading the `opts_from_term` / `opts_to_term` and `InetOpt::to_term`
+surfaces that carry the second, can name both without a direct
 `erly-etf` dependency.
 
 ## Out of scope

@@ -68,6 +68,10 @@ mod error;
 mod opt;
 
 pub use error::{InetOptError, TermDescription};
+
+// `InetOpt::to_term` / `opts_to_term` hand back `Term`s and
+// `opts_from_term` takes them.
+pub use erly_etf::Term;
 pub use opt::{
     Active, Deliver, InetOpt, Linger, Mode, Packet, SendTimeout, opts_from_term, opts_to_term,
 };

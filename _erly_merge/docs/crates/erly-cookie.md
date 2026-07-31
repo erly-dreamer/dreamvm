@@ -119,6 +119,11 @@ from the type):
   `"No home for cookie file"` branch (`auth.erl:475`). We surface
   a typed error rather than crashing. Distinct from `NotFound`
   (which means the file is absent at a known path).
+`Atom` and `AtomError` are re-exported at the crate root
+(`pub use erly_symbols::{Atom, AtomError};`): `Cookie::as_atom` hands
+back the first, `CookieError::AtomConstruction` sources the second, and
+a caller should not need a direct `erly-symbols` dependency for either.
+
 The `FileKind` type is a small enum with variants `Directory`,
 `Fifo`, `Other(String)` -- enough for the error message without
 pulling in a full `std::fs::FileType` re-export. There is no

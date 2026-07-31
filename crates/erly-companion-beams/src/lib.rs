@@ -66,7 +66,10 @@ use std::sync::OnceLock;
 
 use erly_beam_format::ParsedBeam;
 use erly_etf::Term;
-use erly_symbols::Atom;
+// `CompanionBeam::module` is an `Atom`, so a caller asserting against a
+// peer's `code:which/1` result can name it without a direct
+// `erly-symbols` dependency.
+pub use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Bundled .beam blobs (one per supported peer-OTP major)

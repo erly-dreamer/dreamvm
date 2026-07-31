@@ -44,6 +44,19 @@ the extractor is built over.
 
 A single crate exposing a pure extractor function and typed output values.
 
+### Re-exports
+
+```text
+pub use erly_core_erlang::Module;
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+```
+
+`extract_child_specs` takes a Core Erlang `Module`, `ChildSpec::id` is a
+`Term`, and `StartMfa`'s module / function are `Atom`s. Nameable from
+this crate's root so a caller needs no direct dependency on the crates
+that define them.
+
 ### Public API
 
 ```text

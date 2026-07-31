@@ -119,7 +119,13 @@ impl Validation {
 
 // Re-exports.
 pub use erly_erl_ast::{FunRef, FunctionType, Module};
+pub use erly_symbols::Atom;
 ```
+
+`Atom` joins the `erly-erl-ast` group for the same reason:
+`CallbackDecl::name` and `DeclaredBehaviour::name` are `Atom`s, and a
+caller reading them should not need a direct `erly-symbols`
+dependency.
 
 ### Discovery
 

@@ -112,3 +112,7 @@ pub use cookie::{
     read_from_path, read_from_path_ignore_perms,
 };
 pub use error::{CookieError, FileKind};
+
+// `Cookie::as_atom` hands back an `Atom`, and
+// `CookieError::AtomConstruction` sources an `AtomError`.
+pub use erly_symbols::{Atom, AtomError};

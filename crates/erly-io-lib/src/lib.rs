@@ -81,6 +81,10 @@ mod format;
 mod write;
 
 pub use error::IoLibError;
+
+// `format` / `write` take `Term` arguments, and
+// `IoLibError::WrongArgumentType` carries a `TermDescription`.
+pub use erly_etf::{Term, TermDescription};
 pub use format::{format, format_with_printable_range};
 pub use write::{PrintableRange, write, write_limited};
 

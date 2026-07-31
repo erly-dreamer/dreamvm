@@ -127,7 +127,10 @@ pub const COMPANION_PROTOCOL_VSN: u32 = /* set at build time */;
 
 - `Atom` from `erly-symbols`. The companion's module name is
   an atom; the API surfaces it via the canonical type to keep
-  callers from re-parsing.
+  callers from re-parsing. Re-exported at the crate root
+  (`pub use erly_symbols::Atom;`) so a caller asserting against a
+  peer's `code:which/1` result needs no direct `erly-symbols`
+  dependency.
 - No other identity types appear at the public surface; the
   .beam bytes are opaque payloads.
 

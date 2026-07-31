@@ -47,6 +47,10 @@ A single sans-io crate exposing:
   `format`, but the caller supplies the host `PrintableRange`
   (`io:printable_range/0`, set by the `+pc` emulator flag) that
   the `t`-modified `~tp`/`~tP` controls consult.
+- Re-exports of `Term` and `TermDescription` from `erly-etf`:
+  `format` / `write` take `&[Term]`, and
+  `IoLibError::WrongArgumentType` carries a `TermDescription`. A caller
+  needs no direct `erly-etf` dependency to spell either.
 - `PrintableRange` -- enum (`Latin1` / `Unicode`) mirroring
   `io:printable_range/0`. The default is `Latin1`; `Unicode` is
   only reachable when the host VM was started with `+pc unicode`.

@@ -127,6 +127,14 @@
 mod extract;
 mod types;
 
+// The input and value vocabulary this crate's surface takes and hands
+// back: `extract_child_specs` takes a Core Erlang `Module`,
+// `ChildSpec::id` is a `Term`, and `StartMfa`'s module / function are
+// `Atom`s.
+pub use erly_core_erlang::Module;
+pub use erly_etf::Term;
+pub use erly_symbols::Atom;
+
 pub use extract::extract_child_specs;
 pub use types::{
     ChildSpec, ChildType, Completeness, Modules, Resolved, RestartType, Shutdown, StartMfa,

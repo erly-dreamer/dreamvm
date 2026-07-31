@@ -81,6 +81,12 @@ mod parse_term;
 mod print;
 pub mod types;
 
+// The term vocabulary this crate parses over and hands back:
+// `from_term` takes a `Term`, `CLiteral::val` carries one,
+// `VarName::BigInt` a `BigInt`, and every name is an `Atom`.
+pub use erly_etf::{BigInt, Term};
+pub use erly_symbols::Atom;
+
 pub use error::CoreErlangError;
 pub use print::render;
 pub use types::{

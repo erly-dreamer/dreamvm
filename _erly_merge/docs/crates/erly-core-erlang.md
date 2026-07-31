@@ -295,6 +295,17 @@ pub enum CoreErlangError {
 
 `CoreErlangError` implements `std::error::Error` and `Display`.
 
+### Re-exports
+
+```text
+pub use erly_etf::{BigInt, Term};
+pub use erly_symbols::Atom;
+```
+
+`from_term` takes a `Term`, `CLiteral::val` carries one,
+`VarName::BigInt` a `BigInt`, and every module / function / atom name
+in the tree is an `Atom`.
+
 ### Differential oracle
 
 Per ADR 0008 the oracle pins our `from_term` decoder against

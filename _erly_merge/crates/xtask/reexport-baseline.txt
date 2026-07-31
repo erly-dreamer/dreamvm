@@ -46,18 +46,8 @@
 # surface is still public surface, and measuring the default set made
 # coverage an accident of cargo's workspace feature unification.
 
-erly-behaviours	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-childspec	erly_core_erlang::Module	todo:pre-dates-the-gate
-erly-childspec	erly_etf::Term	todo:pre-dates-the-gate
-erly-childspec	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-code-host-blocking	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
 erly-code-host-tokio	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
-erly-companion-beams	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-cookie	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-cookie	erly_symbols::AtomError	todo:pre-dates-the-gate
-erly-core-erlang	erly_etf::BigInt	todo:pre-dates-the-gate
-erly-core-erlang	erly_etf::Term	todo:pre-dates-the-gate
-erly-core-erlang	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cover-blocking	erly_anchor::ActionCountOverflow	todo:pre-dates-the-gate
 erly-cover-blocking	erly_cluster_fanout::FleetResult	todo:pre-dates-the-gate
 erly-cover-blocking	erly_dist_pool_blocking::Pool	todo:pre-dates-the-gate
@@ -139,7 +129,6 @@ erly-genserver-tokio	erly_node_tokio::NodeEvent	todo:pre-dates-the-gate
 erly-genserver-tokio	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-genserver-tokio	erly_symbols::Pid	todo:pre-dates-the-gate
 erly-global-host-blocking	erly_global_host_core::GlobalHost	nameable at the root already: the crate's `pub type GlobalHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-inet-opts	erly_etf::Term	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_erldist_blocking::DistBlockingError	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_erldist_blocking::DistConnection	todo:pre-dates-the-gate
 erly-instrument-blocking	erly_instrument::InstrumentError	todo:pre-dates-the-gate
