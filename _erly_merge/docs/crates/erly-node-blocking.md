@@ -266,11 +266,15 @@ ecosystem follows their lead):
   deferred (no alias registry on the Rust side).
 - Inbound `DOP_LINK` to a dead local pid: when the `to` pid
   has no subscribed mailbox (not alive), erly-node-blocking sends an
-  immediate `DOP_EXIT { from: to, to: from, reason: noproc }`
-  back to the linking peer and records nothing in the link
-  registry. Matches `dist.c:2244-2271`: when
+  immediate noproc EXIT back to the linking peer and records
+  nothing in the link registry. Matches `dist.c:2244-2271`: when
   `erts_proc_sig_send_link` fails, OTP calls
-  `erts_dsig_send_exit(&ctx, to, from, am_noproc)`.
+  `erts_dsig_send_exit(&ctx, to, from, am_noproc)`. That helper
+  is dflag-aware (`dist.c:1771-1784`), so the reply is
+  `DOP_PAYLOAD_EXIT { from: to, to: from }` with `noproc` on the
+  message payload when the peer negotiated `DFLAG_EXIT_PAYLOAD`,
+  and `DOP_EXIT { from: to, to: from, reason: noproc }`
+  otherwise.
   See also `docs/by-design.md` "Inbound Link to dead local pid".
 - Pid / Reference wire format
   (`~/github/erlang/otp/erts/emulator/beam/external.h`):
@@ -1791,9 +1795,10 @@ or not):
   `DOP_PAYLOAD_EXIT2` (op 26) when the peer negotiated the flag,
   falling back to legacy `DOP_EXIT2` (op 8) -- matching OTP's
   `erts_dsig_send_exit2` (dist.c:1786-1802). The `noproc`-back
-  path (inbound `DOP_LINK` to a dead local pid) still emits
-  legacy `DOP_EXIT` (op 3); OTP accepts the legacy variant
-  unconditionally so this is not a wire-protocol violation.
+  path (inbound `DOP_LINK` to a dead local pid) honours the flag
+  too: OTP answers that case through `erts_dsig_send_exit`
+  (dist.c:1771-1784), the same dflag-aware helper the link-death
+  path uses.
 - `DFLAG_SEND_SENDER` (16#80000) -- `DOP_SEND_SENDER`
   variant for sends that carry an explicit sender pid.
   erly-node-blocking advertises and accepts both inbound variants.

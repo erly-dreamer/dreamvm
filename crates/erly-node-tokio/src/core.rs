@@ -1713,13 +1713,21 @@ impl NodeCore {
     /// Handle an inbound `DOP_LINK`: the peer established a link from `from`
     /// (remote pid) to `to` (local pid).
     ///
-    /// OTP-faithful: if `to` is not alive, queue an immediate
-    /// `DOP_EXIT(noproc)` back to `from` via the peer sender and record
-    /// nothing. Otherwise record the link.
+    /// OTP-faithful: if `to` is not alive, queue an immediate noproc EXIT
+    /// back to `from` via the peer sender and record nothing. Otherwise
+    /// record the link.
     ///
     /// OTP reference: `dist.c:2244-2271`. When `erts_proc_sig_send_link`
     /// fails (process not found), OTP calls
-    /// `erts_dsig_send_exit(&ctx, to, from, am_noproc)`.
+    /// `erts_dsig_send_exit(&ctx, to, from, am_noproc)`, which is dflag-aware
+    /// like the rest of the EXIT family (`dist.c:1771-1784`): DOP_PAYLOAD_EXIT
+    /// (op 24, reason on the message payload) when the peer negotiated
+    /// DFLAG_EXIT_PAYLOAD, otherwise plain DOP_EXIT (op 3).
+    ///
+    /// The reply is routed to the connection the LINK arrived on, not to
+    /// whatever node atom `from` carries -- OTP does the same, rejecting a
+    /// LINK whose `from` is not an external pid of the sending distribution
+    /// entry (`dist.c:2233-2237`).
     ///
     /// Mirrors `erly-node-blocking::node.rs` `DistMessage::Link` arm.
     pub(crate) fn record_inbound_link(&mut self, from: Pid, to: Pid, peer: &NodeName) {
@@ -1729,12 +1737,25 @@ impl NodeCore {
 
         if self.is_local_pid(&to) && !self.mailbox_manager.contains(&to) {
             // Dead local pid. Reply EXIT(noproc) to the linking peer pid.
-            let noproc = Atom::known("noproc");
-            let exit_msg = DistMessage::Exit {
-                from: to,
-                to: from,
-                reason: Term::Atom(noproc),
-                trace_token: None,
+            let noproc = Term::Atom(Atom::known("noproc"));
+            let exit_payload = self
+                .peer_senders
+                .get(peer)
+                .is_some_and(|entry| entry.dflags.contains(DFlag::ExitPayload));
+            let exit_msg = if exit_payload {
+                DistMessage::PayloadExit {
+                    from: to,
+                    to: from,
+                    reason: noproc,
+                    trace_token: None,
+                }
+            } else {
+                DistMessage::Exit {
+                    from: to,
+                    to: from,
+                    reason: noproc,
+                    trace_token: None,
+                }
             };
             self.send_protocol_to_peer(peer, exit_msg);
             // Record nothing.
@@ -3353,6 +3374,86 @@ mod tests {
                 "expected plain Exit2 (op 8) for non-ExitPayload peer; got PayloadExit2 (op 26)"
             ),
             other => panic!("expected Exit2, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Dflag-aware noproc EXIT on inbound DOP_LINK to a dead local pid
+    // -----------------------------------------------------------------------
+    //
+    // OTP answers a DOP_LINK naming a dead local process with
+    // erts_dsig_send_exit(&ctx, to, from, am_noproc) (dist.c:2269), and that
+    // helper is dflag-aware like the rest of the EXIT family
+    // (dist.c:1771-1784). The reply must therefore be PayloadExit (op 24) for
+    // an ExitPayload peer and plain Exit (op 3) otherwise.
+
+    /// F-DFLAG-NOPROC-1 (tokio): peer with DFlag::ExitPayload set receives
+    /// DistMessage::PayloadExit (op 24) when it links to a dead local pid.
+    #[test]
+    fn inbound_link_to_dead_pid_uses_payload_exit_when_dflag_set() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+
+        let (sender, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(
+            sender.dflags.contains(DFlag::ExitPayload),
+            "default dflags must include ExitPayload"
+        );
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+
+        // A local pid that was never subscribed: dead from the node's view.
+        let dead_local = core.local_pid();
+        let remote = Pid::new(Atom::known("peer@127.0.0.1"), 77, 0, 1);
+        core.record_inbound_link(remote.clone(), dead_local.clone(), &peer);
+
+        match rx.try_recv().expect("noproc EXIT queued") {
+            DistMessage::PayloadExit {
+                from, to, reason, ..
+            } => {
+                assert_eq!(from, dead_local);
+                assert_eq!(to, remote);
+                assert_eq!(reason, Term::Atom(Atom::known("noproc")));
+            }
+            DistMessage::Exit { .. } => {
+                panic!("expected PayloadExit (op 24) for ExitPayload peer; got plain Exit (op 3)")
+            }
+            other => panic!("expected PayloadExit, got {other:?}"),
+        }
+    }
+
+    /// F-DFLAG-NOPROC-2 (tokio): peer WITHOUT DFlag::ExitPayload receives plain
+    /// DistMessage::Exit (op 3) when it links to a dead local pid.
+    #[test]
+    fn inbound_link_to_dead_pid_uses_plain_exit_when_dflag_unset() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+
+        let (mut sender, mut rx) = sender(1, PeerDirection::Inbound);
+        sender.dflags = DFlags::default().clear(DFlag::ExitPayload);
+        assert!(matches!(
+            core.register_peer(peer.clone(), sender),
+            RegisterPeer::Inserted
+        ));
+
+        let dead_local = core.local_pid();
+        let remote = Pid::new(Atom::known("peer@127.0.0.1"), 77, 0, 1);
+        core.record_inbound_link(remote.clone(), dead_local.clone(), &peer);
+
+        match rx.try_recv().expect("noproc EXIT queued") {
+            DistMessage::Exit {
+                from, to, reason, ..
+            } => {
+                assert_eq!(from, dead_local);
+                assert_eq!(to, remote);
+                assert_eq!(reason, Term::Atom(Atom::known("noproc")));
+            }
+            DistMessage::PayloadExit { .. } => panic!(
+                "expected plain Exit (op 3) for non-ExitPayload peer; got PayloadExit (op 24)"
+            ),
+            other => panic!("expected Exit, got {other:?}"),
         }
     }
 }

@@ -91,9 +91,13 @@ loop.
   plain variants (ops 3 / 8 / 21) cover non-default or older peers.
 - Inbound `LINK` (op 1): if `to` is alive, records to the `LinkRegistry`
   (`record_inbound_link`). If `to` is dead (not subscribed), sends an
-  immediate `DOP_EXIT { from: to, to: from, reason: noproc }` back via
-  the peer sender and records nothing. Matches `dist.c:2244-2271`. See
-  also `docs/by-design.md` "Inbound Link to dead local pid".
+  immediate noproc EXIT back via the peer sender and records nothing.
+  Matches `dist.c:2244-2271`, whose `erts_dsig_send_exit` reply is
+  dflag-aware (`dist.c:1771-1784`): `DOP_PAYLOAD_EXIT { from: to, to:
+  from }` with `noproc` on the message payload when the peer
+  negotiated `DFLAG_EXIT_PAYLOAD`, `DOP_EXIT { from: to, to: from,
+  reason: noproc }` otherwise. See also `docs/by-design.md` "Inbound
+  Link to dead local pid".
 - Inbound `UNLINK_ID` (op 35) removes the link and sends back the `UNLINK_ID_ACK`.
 - Inbound `GROUP_LEADER` (op 7) surfaces as
   `NodeEvent::IncomingGroupLeader { from, to }` so the caller can update

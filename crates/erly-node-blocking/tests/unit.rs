@@ -5312,8 +5312,13 @@ fn net_kernel_get_state_reply_shape_longnames() {
 ///
 /// OTP reference: `dist.c:2244-2271` (DOP_LINK handler). When
 /// `erts_proc_sig_send_link` fails because the target process does not exist,
-/// OTP calls `erts_dsig_send_exit(&ctx, to, from, am_noproc)`. The wire
-/// shape is `DOP_EXIT {3, FromPid=dead_local, ToPid=remote_linker, Reason=noproc}`.
+/// OTP calls `erts_dsig_send_exit(&ctx, to, from, am_noproc)` -- which is
+/// dflag-aware like the rest of the EXIT family (`dist.c:1771-1784`). The test
+/// peer handshakes with `DFlags::default()` minus `Published`, so
+/// `DFLAG_EXIT_PAYLOAD` is negotiated and the wire shape is
+/// `DOP_PAYLOAD_EXIT {24, FromPid=dead_local, ToPid=remote_linker}` with
+/// `noproc` on the message payload, not the legacy
+/// `DOP_EXIT {3, ..., Reason}`.
 ///
 /// Before the fix: `dispatch_inbound` called `link_registry.add(from, to)`
 /// unconditionally, leaving an orphan entry and never notifying the peer.
@@ -5360,15 +5365,16 @@ fn inbound_link_to_dead_pid_emits_noproc_exit_and_does_not_add() {
         for ev in peer_events {
             if let erly_erldist::DistEvent::Message(boxed) = ev {
                 match *boxed {
-                    DistMessage::Exit {
-                        from, to, reason, ..
-                    } => {
-                        exit_msg = Some((from, to, reason));
-                    }
                     DistMessage::PayloadExit {
                         from, to, reason, ..
                     } => {
                         exit_msg = Some((from, to, reason));
+                    }
+                    DistMessage::Exit { .. } => {
+                        panic!(
+                            "peer negotiated DFLAG_EXIT_PAYLOAD; the noproc reply must be \
+                             PAYLOAD_EXIT (op 24), not the legacy EXIT (op 3)"
+                        );
                     }
                     _ => {}
                 }

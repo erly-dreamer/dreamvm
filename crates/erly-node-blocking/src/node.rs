@@ -2537,18 +2537,31 @@ impl NodeCore {
                 // dist.c:2244-2271 (DOP_LINK handler): when
                 // `erts_proc_sig_send_link` fails (process not found),
                 // `erts_dsig_send_exit(&ctx, to, from, am_noproc)` is sent.
-                // The wire shape is DOP_EXIT: `from` = dead local pid (to),
+                // The control shape is `from` = dead local pid (to),
                 // `to` = the remote linking pid (from), `reason` = noproc.
+                // `erts_dsig_send_exit` (dist.c:1771-1784) is dflag-aware like
+                // the rest of the EXIT family: DOP_PAYLOAD_EXIT (op 24, reason
+                // on the message payload) when the peer negotiated
+                // DFLAG_EXIT_PAYLOAD, otherwise plain DOP_EXIT (op 3).
                 if self.is_local_pid(&to) && !self.mailbox_manager.is_subscribed(&to) {
                     // `to` is a dead local pid. Send EXIT(noproc) to the linker.
-                    let noproc = Atom::known("noproc");
-                    let exit_msg = DistMessage::Exit {
-                        from: to,
-                        to: from,
-                        reason: Term::Atom(noproc),
-                        trace_token: None,
-                    };
+                    let noproc = Term::Atom(Atom::known("noproc"));
                     if let Some(entry) = self.peer_registry.get_mut(from_peer) {
+                        let exit_msg = if entry.dflags.contains(DFlag::ExitPayload) {
+                            DistMessage::PayloadExit {
+                                from: to,
+                                to: from,
+                                reason: noproc,
+                                trace_token: None,
+                            }
+                        } else {
+                            DistMessage::Exit {
+                                from: to,
+                                to: from,
+                                reason: noproc,
+                                trace_token: None,
+                            }
+                        };
                         let _ = entry.connection.send(exit_msg);
                     }
                     // Record nothing: link_registry stays clean.
