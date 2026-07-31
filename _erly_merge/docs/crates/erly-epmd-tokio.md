@@ -26,7 +26,7 @@ registration.
 ```rust
 // Re-exports from erly-epmd so callers need no direct dep.
 pub use erly_epmd::{
-    KillResponse, NamesEntry, NamesResponse, NodeType,
+    EpmdError, KillResponse, NamesEntry, NamesResponse, NodeType,
     OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol,
     RegisterRequest, RegisterResponse, best_version,
 };

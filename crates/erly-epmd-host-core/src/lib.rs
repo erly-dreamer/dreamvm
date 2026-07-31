@@ -103,6 +103,11 @@ mod registry;
 mod request;
 mod response;
 
+// The wire vocabulary this crate's own surface hands back: `NodeRecord`
+// carries the codec's `NodeType` / `Protocol`, and
+// `RequestError::NameLengthExceeded` carries its `NameLimitKind`.
+pub use erly_epmd::{NameLimitKind, NodeType, Protocol};
+
 pub use daemon::{ConnDirective, EPMD_PORT, EpmdDaemon, PACKET_TIMEOUT, RequestOutcome};
 pub use error::RequestError;
 pub use registry::{ConnId, CreationClock, NodeRecord, RegisterOutcome, Registry};

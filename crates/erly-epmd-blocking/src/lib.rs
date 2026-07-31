@@ -96,7 +96,7 @@ use erly_epmd::{
 // Re-export wire types and negotiation helpers so callers do not need to add
 // erly-epmd as a direct dependency just to work with the typed responses.
 pub use erly_epmd::{
-    KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, OUR_DIST_HIGH,
+    EpmdError, KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, OUR_DIST_HIGH,
     OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse, best_version,
 };
 

@@ -50,6 +50,10 @@ plus a connection directive.
 
 ### Public surface
 
+- Re-exports of `NameLimitKind`, `NodeType` and `Protocol` from
+  `erly-epmd`: `NodeRecord` carries the latter two and
+  `RequestError::NameLengthExceeded` the first, so a caller inspecting
+  the registry needs no direct dependency on the codec crate.
 - `EpmdDaemon<C: CreationClock>` -- the daemon state machine.
   - `EpmdDaemon::new(listen_port, clock)` -- empty daemon; `listen_port`
     is echoed in `NAMES_RESP` (`epmd_srv.c:917`).

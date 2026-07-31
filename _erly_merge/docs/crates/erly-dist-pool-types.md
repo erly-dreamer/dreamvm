@@ -30,6 +30,11 @@ types upstream of both is the cleaner extension point.
 
 ### Public surface
 
+The crate root re-exports `erly_symbols::NodeName`: every event,
+snapshot and failure below names its peer by one, and a consumer
+reading a `PoolEvent` should not need a direct `erly-symbols`
+dependency to spell it.
+
 The full type declarations from the dist-pool scope docs
 (`erly-dist-pool-blocking.md` and `erly-dist-pool-tokio.md`)
 live here. Both scope docs reference this crate as the home of
