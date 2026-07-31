@@ -142,6 +142,12 @@ type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;
 /// or [`StartOutcome::Ignored`] when the child should be skipped without
 /// treating it as a failure (OTP's `ignore` return: spec retained for
 /// non-temporary children).
+///
+/// The pid in [`StartOutcome::Started`] must be one the substrate recognises
+/// as a process -- allocate *and* `subscribe` it, or give it a link or
+/// monitor. The supervisor monitors the pid on registration, and a node with
+/// no trace of it answers with an immediate `noproc` DOWN, which reads as a
+/// child that died at once. See [`StartOutcome::Started`] for the detail.
 pub type StartFn<S> =
     Arc<dyn Fn(&mut S) -> Result<StartOutcome, StartError> + Send + Sync + 'static>;
 

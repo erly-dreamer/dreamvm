@@ -1393,6 +1393,16 @@ impl<M> SupervisorHost<M> {
 #[derive(Debug, Clone)]
 pub enum StartOutcome {
     /// The child was started successfully with the given pid.
+    ///
+    /// The pid must be one the hosting substrate recognises as a process.
+    /// [`register_started_child`](SupervisorHost::register_started_child)
+    /// monitors it unconditionally, and both shipped nodes answer a monitor
+    /// of a local pid they have no trace of with an immediate `noproc` DOWN.
+    /// A bare identity -- `Node::local_pid()` with no `subscribe`, no link
+    /// and no monitor -- therefore reads as a child that died the instant it
+    /// was registered, and the supervisor restarts it in a loop until
+    /// `max_restarts` trips. Give the pid a mailbox, or (for an identity the
+    /// node hosts on behalf of something else) a link or a monitor.
     Started(Pid),
     /// The child returned `ignore`: the spec is retained (unless temporary),
     /// and no pid is installed. Equivalent to OTP's `{ok, undefined}`.

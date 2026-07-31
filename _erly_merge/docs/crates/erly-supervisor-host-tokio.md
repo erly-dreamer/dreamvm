@@ -79,7 +79,13 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
 - `start_fn: StartFn` -- `Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, StartError>> + Send + Sync + 'static>`.
   The closure receives `&Node` (immutable; `Node` is `Arc`-backed in the tokio
   runtime) and must either allocate and subscribe a local pid (returning
-  `StartOutcome::Started`) or return `StartOutcome::Ignored`.
+  `StartOutcome::Started`) or return `StartOutcome::Ignored`. The "and
+  subscribe" is load-bearing: the supervisor monitors the pid on
+  registration, and a node with no trace of it answers with an immediate
+  `noproc` DOWN, which reads as a child that died at once and restarts to
+  `max_restarts`. A link or monitor works too, for an identity the node
+  hosts on behalf of something else. See `erly-supervisor-host-core`'s
+  `StartOutcome` section.
 - `restart_type: RestartType`, `shutdown: Shutdown`, `child_type: ChildType`,
   `modules: Modules`, `significant: bool` -- re-exported from
   `erly-supervisor-host-core`. Same semantics as the blocking sibling.

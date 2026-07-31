@@ -182,6 +182,17 @@ invocation. The blocking bridge's `start_dynamic_child` returns
 foreign substrates interact with the outcome directly via
 `apply_start_outcome`.
 
+The pid in `Started(Pid)` must be one the substrate recognises as a
+process. `register_started_child` monitors it unconditionally, and both
+shipped nodes answer a monitor of a local pid they have no trace of with
+an immediate `noproc` DOWN. A bare identity -- `Node::local_pid()` with
+no `subscribe`, no link and no monitor -- therefore reads as a child that
+died the instant it was registered, and the supervisor restarts it in a
+loop until `max_restarts` trips. Give the pid a mailbox, or (for an
+identity the node hosts on behalf of something else) a link or a
+monitor. This is a change in visible behaviour: before the nodes' monitor
+`noproc` rule, such a registration hung silently instead.
+
 #### Event handling
 
 - `handle_event<S>(&mut S, SubstrateEvent) -> Result<(), _>` -- the

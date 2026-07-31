@@ -59,7 +59,13 @@ via `Arc` requires the closure to be re-callable without `&mut self`).
 - `start_fn: StartFn<S>` -- `Arc<dyn Fn(&mut S) -> Result<StartOutcome, StartError> + Send + Sync + 'static>`.
   `Arc` rather than `Box` so the supervisor can clone the arc before invoking
   it (releasing the borrow on the starters map first). The closure is passed
-  `&mut S` so it can spawn on whatever substrate hosts the supervisor.
+  `&mut S` so it can spawn on whatever substrate hosts the supervisor. The
+  pid it returns in `StartOutcome::Started` must be one the substrate
+  recognises as a process -- allocate *and* `subscribe` it, or give it a
+  link or monitor. The supervisor monitors the pid on registration, and a
+  node with no trace of it answers with an immediate `noproc` DOWN, which
+  reads as a child that died at once and restarts to `max_restarts`. See
+  `erly-supervisor-host-core`'s `StartOutcome` section.
 - `restart_type: RestartType` -- re-exported from `erly-supervisor-host-core`.
 - `shutdown: Shutdown` -- re-exported; drives the bridge's deadline clock.
 - `child_type: ChildType` -- re-exported.

@@ -156,6 +156,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// [`StartOutcome::Ignored`] (OTP's `ignore` return: spec retained for
 /// non-temporary children). The supervisor invokes this on every start and
 /// restart.
+///
+/// The "+ subscribe" is load-bearing: the supervisor monitors the pid on
+/// registration, and a node with no trace of it answers with an immediate
+/// `noproc` DOWN, which reads as a child that died at once. A link or a
+/// monitor works too, for an identity the node hosts on behalf of something
+/// else. See [`StartOutcome::Started`] for the detail.
 pub type StartFn = Arc<
     dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, StartError>>
         + Send
