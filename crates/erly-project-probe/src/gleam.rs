@@ -140,18 +140,17 @@ pub fn parse_gleam_deps_list(text: &str) -> Result<Vec<ResolvedDep>, ParseError>
         }
 
         // Split on first run of 2+ spaces.
-        let parts: Vec<&str> = split_on_double_space(line);
-        if parts.len() < 2 {
+        let Some((name, version)) = split_on_double_space(line) else {
             return Err(ParseError {
                 tool: ToolKind::Gleam,
                 line: line_num,
                 detail: format!("expected two columns separated by 2+ spaces in: {line:?}"),
             });
-        }
+        };
 
         deps.push(ResolvedDep {
-            name: parts[0].trim().to_string(),
-            version: parts[1].trim().to_string(),
+            name: name.trim().to_string(),
+            version: version.trim().to_string(),
         });
     }
 
@@ -332,7 +331,10 @@ fn scan_gleam_indent(line: &str) -> (usize, usize) {
 }
 
 /// Split a string on the first run of 2 or more consecutive spaces.
-fn split_on_double_space(s: &str) -> Vec<&str> {
+///
+/// `None` when there is no such run, which for `gleam deps list` output
+/// means the line is not a two-column row.
+fn split_on_double_space(s: &str) -> Option<(&str, &str)> {
     // Find first position of 2+ consecutive spaces.
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -346,10 +348,9 @@ fn split_on_double_space(s: &str) -> Vec<&str> {
                 j += 1;
             }
             let right = s[j..].trim_end();
-            return vec![left, right];
+            return Some((left, right));
         }
         i += 1;
     }
-    // No double space found: return single element.
-    vec![s]
+    None
 }

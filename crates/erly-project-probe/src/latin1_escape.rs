@@ -40,10 +40,18 @@ pub fn decode_latin1_escapes(input: &str) -> String {
                 continue;
             }
         }
-        // Ordinary byte: copy character (which may be multi-byte UTF-8)
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        // Ordinary text: copy through to the next backslash in one go.
+        // `\` is ASCII, so its offset is always a char boundary and the
+        // slice is valid however many multi-byte characters it spans.
+        // Scanning from `i + 1` matters for the case where `bytes[i]` is
+        // itself a backslash that did not open a valid escape: that one
+        // is copied verbatim with the run that follows it.
+        let next_escape = bytes[i + 1..]
+            .iter()
+            .position(|&b| b == b'\\')
+            .map_or(bytes.len(), |p| i + 1 + p);
+        out.push_str(&input[i..next_escape]);
+        i = next_escape;
     }
 
     out

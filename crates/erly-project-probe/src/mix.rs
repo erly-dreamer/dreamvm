@@ -46,8 +46,10 @@ pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stripped = strip_ansi(&stdout);
-    parse_mix_deps_tree(&stripped).map_err(ProbeError::from)
+    // `parse_mix_deps_tree` strips ANSI itself -- it is a public pure
+    // parser and cannot assume a pre-stripped input -- so stripping here
+    // as well was a second full traversal of the same text.
+    parse_mix_deps_tree(&stdout).map_err(ProbeError::from)
 }
 
 // ---------------------------------------------------------------------------

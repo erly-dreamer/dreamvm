@@ -1,5 +1,6 @@
 //! rebar3 `tree` subprocess wrapper and parser.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::Command;
 
@@ -387,7 +388,15 @@ fn is_empty_rebar3_input(e: &ParseError) -> bool {
 ///
 /// Recognises `ESC [ ... <letter>` sequences (SGR and cursor-control).
 /// Anything outside an escape sequence is passed through unchanged.
-pub fn strip_ansi(s: &str) -> String {
+///
+/// Returns [`Cow::Borrowed`] when `s` contains no `ESC` at all, which is
+/// every non-interactive `rebar3 tree` / `mix deps.tree` run and every
+/// committed fixture. Only text that actually carries colour codes pays
+/// for a copy.
+pub fn strip_ansi(s: &str) -> Cow<'_, str> {
+    if !s.contains('\x1b') {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
 
@@ -410,7 +419,7 @@ pub fn strip_ansi(s: &str) -> String {
         }
     }
 
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -427,6 +436,9 @@ mod tests {
     fn ansi_strip_no_escape() {
         let input = "hello world";
         assert_eq!(strip_ansi(input), "hello world");
+        // Escape-free text -- every non-interactive tool run and every
+        // committed fixture -- is handed straight back, not copied.
+        assert!(matches!(strip_ansi(input), Cow::Borrowed(_)));
     }
 
     #[test]
