@@ -253,6 +253,24 @@ fn join_many_adds_all_pids() {
     assert!(members.contains(&p3));
 }
 
+/// `join_many` with an empty pid list must not bring the group into
+/// existence. `which_groups` reports only groups with members, and nothing
+/// prunes a group that never had one.
+#[test]
+fn join_many_with_no_pids_creates_no_group() {
+    let mut sub = stub();
+    let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
+
+    pg.join_many(&mut sub, group("workers"), Vec::new())
+        .expect("join_many with an empty list is a no-op");
+
+    assert!(
+        pg.which_groups().is_empty(),
+        "an empty batch must not create the group"
+    );
+    assert!(pg.get_local_members(&group("workers")).is_empty());
+}
+
 #[test]
 fn leave_many_returns_not_joined_when_all_absent() {
     let mut sub = stub();

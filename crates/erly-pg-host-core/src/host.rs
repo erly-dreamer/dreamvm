@@ -456,11 +456,18 @@ impl<M> PgHost<M> {
         }
         for pid in &pids {
             self.ensure_monitored(substrate, pid.clone())?;
+        }
+        // Resolve the entry once for the whole batch rather than per pid: one
+        // hash lookup and one clone of the group key instead of N of each.
+        // Guarded on a non-empty batch so `join_many(group, [])` does not
+        // `or_default()` an empty group into existence, which `which_groups`
+        // would then report and nothing would ever prune.
+        if !pids.is_empty() {
             self.groups
                 .entry(group.clone())
                 .or_default()
                 .members
-                .push(pid.clone());
+                .extend(pids.iter().cloned());
         }
         // OTP's pg:join/3 with a list issues a single data_publisher:update
         // carrying the full add set (pg.erl::join/3 lines 236-241), so we
