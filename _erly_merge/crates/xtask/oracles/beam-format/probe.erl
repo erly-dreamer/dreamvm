@@ -34,15 +34,20 @@ process(Path) ->
     %% allow_missing_chunks lets the read succeed when a chunk is absent.
     {ok, {_Mod3, BlobChunks}} = beam_lib:chunks(Path,
         ["Attr", "CInf", "Dbgi", "Docs"], [allow_missing_chunks]),
+    %% The `undefined` sentinel tells the oracle to skip the value-level
+    %% assertion for that key, so it is emitted only for the shapes that
+    %% genuinely are not ETF blobs. Both non-ETF shapes below are facts
+    %% about Dbgi specifically -- an empty payload is +strip /
+    %% no_debug_info, and a leading zero byte is beam_lib's encrypted-
+    %% payload marker -- so both arms are guarded on the chunk id. A
+    %% leading zero or an empty payload in Attr, CInf or Docs means the
+    %% chunk is corrupt; the probe crashes on binary_to_term/1 rather
+    %% than emitting a sentinel that would silently disable an assertion.
     Decode = fun(Key) ->
         case proplists:get_value(Key, BlobChunks) of
             missing_chunk -> undefined;
-            %% An empty Dbgi payload means +strip / no_debug_info, and a
-            %% leading zero byte means the payload is encrypted. Neither
-            %% is an ETF blob; emit `undefined` so the oracle skips the
-            %% assertion rather than crashing the probe on badarg.
-            <<>> -> undefined;
-            <<0:8, _/binary>> -> undefined;
+            <<>> when Key =:= "Dbgi" -> undefined;
+            <<0:8, _/binary>> when Key =:= "Dbgi" -> undefined;
             Bin when is_binary(Bin) -> binary_to_term(Bin)
         end
     end,

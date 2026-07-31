@@ -156,6 +156,15 @@ fn beam_oracle_matches_our_decoder() {
             Term::Map(pairs) => pairs.clone(),
             _ => panic!("[{desc}] digest is not a map: {digest:?}"),
         };
+        // Look a key up in the digest map. `documentation` is the only
+        // key the probe emits conditionally; every other key in
+        // `BaseDigest` is unconditional, so its call site does
+        // `.expect(...)` rather than `if let Some(..)`. An `if let` on an
+        // unconditional key would silently disable the whole assertion
+        // block the day the probe renames or drops it -- which is exactly
+        // the failure these value-level assertions were added to close.
+        // The `undefined` sentinel (an absent, stripped, or encrypted
+        // chunk) is the only sanctioned skip path.
         let get = |name: &str| -> Option<Term> {
             map.iter().find_map(|(k, v)| match k {
                 Term::Atom(a) if a.as_str() == name => Some(v.clone()),
@@ -260,32 +269,31 @@ fn beam_oracle_matches_our_decoder() {
         // Locals: oracle provides [{Atom, Arity, Label}], same shape as
         // exports. May be empty.
         // -----------------------------------------------------------------
-        if let Some(locals_term) = get("locals") {
-            let oracle_locals = list_elements(&locals_term, "locals list");
-            let our_locals = parsed.locals().expect("locals decode");
-            assert_eq!(
-                our_locals.len(),
-                oracle_locals.len(),
-                "[{desc}] local-count mismatch: ours {}, oracle {}",
-                our_locals.len(),
-                oracle_locals.len()
+        let locals_term = get("locals").expect("oracle missing `locals` key");
+        let oracle_locals = list_elements(&locals_term, "locals list");
+        let our_locals = parsed.locals().expect("locals decode");
+        assert_eq!(
+            our_locals.len(),
+            oracle_locals.len(),
+            "[{desc}] local-count mismatch: ours {}, oracle {}",
+            our_locals.len(),
+            oracle_locals.len()
+        );
+        for triple_term in &oracle_locals {
+            let t = match triple_term {
+                Term::Tuple(t) if t.len() == 3 => t,
+                _ => panic!("[{desc}] locals entry not a 3-tuple: {triple_term:?}"),
+            };
+            let name = as_atom_str(&t[0], "local name");
+            let arity = as_u32(&t[1], "local arity");
+            let label = as_u32(&t[2], "local label");
+            let found = our_locals
+                .iter()
+                .any(|l| l.name.as_str() == name && l.arity == arity && l.label == label);
+            assert!(
+                found,
+                "[{desc}] local ({name}, {arity}, label={label}) absent from our locals"
             );
-            for triple_term in &oracle_locals {
-                let t = match triple_term {
-                    Term::Tuple(t) if t.len() == 3 => t,
-                    _ => panic!("[{desc}] locals entry not a 3-tuple: {triple_term:?}"),
-                };
-                let name = as_atom_str(&t[0], "local name");
-                let arity = as_u32(&t[1], "local arity");
-                let label = as_u32(&t[2], "local label");
-                let found = our_locals
-                    .iter()
-                    .any(|l| l.name.as_str() == name && l.arity == arity && l.label == label);
-                assert!(
-                    found,
-                    "[{desc}] local ({name}, {arity}, label={label}) absent from our locals"
-                );
-            }
         }
 
         // -----------------------------------------------------------------
@@ -295,9 +303,8 @@ fn beam_oracle_matches_our_decoder() {
         // The probe emits the atom `undefined` when the chunk is absent;
         // our decoder returns None in that case, so skip the assertion.
         // -----------------------------------------------------------------
-        if let Some(attr_term) = get("attributes")
-            && !matches!(&attr_term, Term::Atom(a) if a.as_str() == "undefined")
-        {
+        let attr_term = get("attributes").expect("oracle missing `attributes` key");
+        if !matches!(&attr_term, Term::Atom(a) if a.as_str() == "undefined") {
             let our_attr = parsed
                 .attributes()
                 .unwrap_or_else(|| panic!("[{desc}] Attr chunk absent but oracle has attributes"))
@@ -313,9 +320,8 @@ fn beam_oracle_matches_our_decoder() {
         // returns binary_to_term(Chunk) with no normalisation for CInf, so
         // direct comparison is exact.
         // -----------------------------------------------------------------
-        if let Some(cinf_term) = get("compile_info")
-            && !matches!(&cinf_term, Term::Atom(a) if a.as_str() == "undefined")
-        {
+        let cinf_term = get("compile_info").expect("oracle missing `compile_info` key");
+        if !matches!(&cinf_term, Term::Atom(a) if a.as_str() == "undefined") {
             let our_cinf = parsed
                 .compile_info()
                 .unwrap_or_else(|| panic!("[{desc}] CInf chunk absent but oracle has compile_info"))
@@ -337,9 +343,8 @@ fn beam_oracle_matches_our_decoder() {
         // comparing. The probe emits `undefined` for an absent, empty
         // (`+strip`), or encrypted payload -- none of which is an ETF blob.
         // -----------------------------------------------------------------
-        if let Some(dbgi_term) = get("debug_info")
-            && !matches!(&dbgi_term, Term::Atom(a) if a.as_str() == "undefined")
-        {
+        let dbgi_term = get("debug_info").expect("oracle missing `debug_info` key");
+        if !matches!(&dbgi_term, Term::Atom(a) if a.as_str() == "undefined") {
             let wire = match &dbgi_term {
                 Term::Tuple(t) if t.len() == 3 => t,
                 _ => panic!("[{desc}] debug_info is not a 3-tuple: {dbgi_term:?}"),
@@ -391,9 +396,8 @@ fn beam_oracle_matches_our_decoder() {
         // yields `[{Index, Term}]` with contiguous 0-based indices, which
         // line up with our `literals()` Vec positions.
         // -----------------------------------------------------------------
-        if let Some(lits_term) = get("literals")
-            && !matches!(&lits_term, Term::Atom(a) if a.as_str() == "undefined")
-        {
+        let lits_term = get("literals").expect("oracle missing `literals` key");
+        if !matches!(&lits_term, Term::Atom(a) if a.as_str() == "undefined") {
             let oracle_lits = list_elements(&lits_term, "literals list");
             let our_lits = parsed
                 .literals()
@@ -432,69 +436,67 @@ fn beam_oracle_matches_our_decoder() {
         // vary if the same chunk id appears more than once -- not the case
         // for any well-formed BEAM, but the assertion is on set equality).
         // -----------------------------------------------------------------
-        if let Some(ids_term) = get("chunk_ids") {
-            let oracle_ids = list_elements(&ids_term, "chunk_ids list");
-            let oracle_id_strings: std::collections::BTreeSet<String> = oracle_ids
-                .iter()
-                .map(|t| match t {
-                    Term::Binary(b) => String::from_utf8_lossy(b).into_owned(),
-                    _ => panic!("[{desc}] chunk id not a binary: {t:?}"),
-                })
-                .collect();
-            let our_id_strings: std::collections::BTreeSet<String> = parsed
-                .chunks()
-                .iter()
-                .map(|c| String::from_utf8_lossy(&c.id).into_owned())
-                .collect();
-            assert_eq!(
-                our_id_strings, oracle_id_strings,
-                "[{desc}] chunk-id set mismatch: ours {our_id_strings:?}, oracle {oracle_id_strings:?}"
-            );
-        }
+        let ids_term = get("chunk_ids").expect("oracle missing `chunk_ids` key");
+        let oracle_ids = list_elements(&ids_term, "chunk_ids list");
+        let oracle_id_strings: std::collections::BTreeSet<String> = oracle_ids
+            .iter()
+            .map(|t| match t {
+                Term::Binary(b) => String::from_utf8_lossy(b).into_owned(),
+                _ => panic!("[{desc}] chunk id not a binary: {t:?}"),
+            })
+            .collect();
+        let our_id_strings: std::collections::BTreeSet<String> = parsed
+            .chunks()
+            .iter()
+            .map(|c| String::from_utf8_lossy(&c.id).into_owned())
+            .collect();
+        assert_eq!(
+            our_id_strings, oracle_id_strings,
+            "[{desc}] chunk-id set mismatch: ours {our_id_strings:?}, oracle {oracle_id_strings:?}"
+        );
 
         // -----------------------------------------------------------------
         // module_md5: oracle records beam_lib:md5/1 as a hex string.
         // Assert our ParsedBeam::module_md5() produces the same 16 bytes.
         // -----------------------------------------------------------------
-        if let Some(md5_term) = get("module_md5") {
-            // bin_to_hex/1 in the probe emits each byte as a 2-char list
-            // [HiNibble, LoNibble], so the MD5 arrives as a list of 16
-            // 2-char charlists. Flatten the outer list -> inner charlists
-            // -> chars to reconstruct the full 32-char hex string.
-            let oracle_hex = match &md5_term {
-                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-                    let mut hex = String::with_capacity(32);
-                    for byte_pair in elements {
-                        match byte_pair {
-                            Term::List {
-                                elements: pair,
-                                tail,
-                            } if matches!(**tail, Term::Nil) && pair.len() == 2 => {
-                                for ch_term in pair {
-                                    match ch_term {
-                                        Term::SmallInteger(n) => hex.push(*n as char),
-                                        _ => panic!(
-                                            "[{desc}] module_md5 nibble not SmallInt: {ch_term:?}"
-                                        ),
-                                    }
+        let md5_term = get("module_md5").expect("oracle missing `module_md5` key");
+        // bin_to_hex/1 in the probe emits each byte as a 2-char list
+        // [HiNibble, LoNibble], so the MD5 arrives as a list of 16
+        // 2-char charlists. Flatten the outer list -> inner charlists
+        // -> chars to reconstruct the full 32-char hex string.
+        let oracle_hex = match &md5_term {
+            Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                let mut hex = String::with_capacity(32);
+                for byte_pair in elements {
+                    match byte_pair {
+                        Term::List {
+                            elements: pair,
+                            tail,
+                        } if matches!(**tail, Term::Nil) && pair.len() == 2 => {
+                            for ch_term in pair {
+                                match ch_term {
+                                    Term::SmallInteger(n) => hex.push(*n as char),
+                                    _ => panic!(
+                                        "[{desc}] module_md5 nibble not SmallInt: {ch_term:?}"
+                                    ),
                                 }
                             }
-                            _ => panic!(
-                                "[{desc}] module_md5 byte pair has unexpected shape: {byte_pair:?}"
-                            ),
                         }
+                        _ => panic!(
+                            "[{desc}] module_md5 byte pair has unexpected shape: {byte_pair:?}"
+                        ),
                     }
-                    hex
                 }
-                _ => panic!("[{desc}] module_md5 term has unexpected shape: {md5_term:?}"),
-            };
-            let our_bytes = parsed.module_md5();
-            let our_hex: String = our_bytes.iter().map(|b| format!("{b:02x}")).collect();
-            assert_eq!(
-                our_hex, oracle_hex,
-                "[{desc}] module_md5 mismatch: ours {our_hex}, oracle {oracle_hex}"
-            );
-        }
+                hex
+            }
+            _ => panic!("[{desc}] module_md5 term has unexpected shape: {md5_term:?}"),
+        };
+        let our_bytes = parsed.module_md5();
+        let our_hex: String = our_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            our_hex, oracle_hex,
+            "[{desc}] module_md5 mismatch: ours {our_hex}, oracle {oracle_hex}"
+        );
 
         // -----------------------------------------------------------------
         // documentation: oracle decodes the Docs chunk's ETF blob and emits
