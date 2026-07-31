@@ -7,6 +7,8 @@
 //! reserved-keyword set; `erl_scan`'s lexer rules govern the bare-atom
 //! continuation alphabet.
 
+use std::borrow::Cow;
+
 /// Returns `true` if the atom name `s` can be rendered as a bare
 /// (unquoted) atom in Erlang source.
 ///
@@ -29,15 +31,16 @@
 /// Atom names that fail any of these conditions must be quoted with
 /// single-quotes when emitted as source.
 pub fn is_bare_atom_name(s: &str) -> bool {
-    if s.is_empty() || is_reserved_word(s) {
-        return false;
-    }
     let mut chars = s.chars();
     match chars.next() {
+        // An empty name has no start character, so it is never bare.
         Some(c) if is_atom_start_char(c) => {}
         _ => return false,
     }
-    chars.all(is_atom_continuation_char)
+    // The keyword check runs last: every reserved word is lowercase ASCII
+    // and so passes the alphabet check, but most non-bare names fail the
+    // alphabet check first and never reach the keyword comparison.
+    chars.all(is_atom_continuation_char) && !is_reserved_word(s)
 }
 
 #[inline]
@@ -291,46 +294,43 @@ fn write_escaped_atom_char<W: std::fmt::Write>(out: &mut W, c: char) -> std::fmt
 /// - `\^X` -- control-character escape
 ///
 /// Returns `None` if `input` is empty or does not start with a valid atom.
-pub fn parse_atom_name(input: &str) -> Option<(String, &str)> {
-    if input.is_empty() {
-        return None;
-    }
+///
+/// The name is borrowed from `input` for the bare form and owned for the
+/// quoted form, where escape sequences have to be decoded into a fresh
+/// buffer. Callers that need an owned name call `.into_owned()`.
+pub fn parse_atom_name(input: &str) -> Option<(Cow<'_, str>, &str)> {
     if input.starts_with('\'') {
-        parse_quoted_atom_name(input)
+        parse_quoted_atom_name(input).map(|(name, rest)| (Cow::Owned(name), rest))
     } else {
-        parse_bare_atom_name(input)
+        parse_bare_atom_name(input).map(|(name, rest)| (Cow::Borrowed(name), rest))
     }
 }
 
-fn parse_bare_atom_name(input: &str) -> Option<(String, &str)> {
+fn parse_bare_atom_name(input: &str) -> Option<(&str, &str)> {
     let mut chars = input.char_indices();
     let (_, first) = chars.next()?;
     // Bare atoms start with a lowercase ASCII letter or a Latin-1 lowercase
     // supplement character in the ß..=ÿ range (minus ÷) per erl_scan rules.
-    if !first.is_ascii_lowercase() && !is_latin1_atom_start_char(first) {
+    if !is_atom_start_char(first) {
         return None;
     }
     let mut end = first.len_utf8();
     for (i, c) in chars {
-        if c.is_ascii_alphanumeric()
-            || c == '_'
-            || c == '@'
-            || is_latin1_atom_start_char(c)
-            || is_latin1_uppercase_supplement_char(c)
-        {
+        if is_atom_continuation_char(c) {
             end = i + c.len_utf8();
         } else {
             break;
         }
     }
-    let name = &input[..end];
-    Some((name.to_string(), &input[end..]))
+    Some(input.split_at(end))
 }
 
 fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
     // input starts with '\''
     let mut chars = input[1..].char_indices().peekable();
-    let mut result = String::new();
+    // Escapes only ever shrink: no decoded name is longer than its source
+    // form, so one allocation at the input's length never reallocates.
+    let mut result = String::with_capacity(input.len());
     loop {
         let (i, c) = chars.next()?;
         match c {
@@ -356,24 +356,24 @@ fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
                     'x' => {
                         let (_, first) = chars.next()?;
                         if first == '{' {
-                            // Braced hex escape: \x{HH...}.
-                            let mut hex = String::new();
+                            // Braced hex escape: \x{HH...}. Accumulated as an
+                            // integer; `checked_mul` rejects the same
+                            // out-of-u32-range input a radix parse would.
+                            let mut codepoint: u32 = 0;
+                            let mut digits = 0;
                             loop {
                                 let (_, hc) = chars.next()?;
                                 if hc == '}' {
                                     break;
                                 }
-                                if !hc.is_ascii_hexdigit() {
-                                    return None;
-                                }
-                                hex.push(hc);
+                                let digit = hc.to_digit(16)?;
+                                codepoint = codepoint.checked_mul(16)?.checked_add(digit)?;
+                                digits += 1;
                             }
-                            if hex.is_empty() {
+                            if digits == 0 {
                                 return None;
                             }
-                            let codepoint = u32::from_str_radix(&hex, 16).ok()?;
-                            let ch = char::from_u32(codepoint)?;
-                            result.push(ch);
+                            result.push(char::from_u32(codepoint)?);
                         } else {
                             // Unbraced hex escape: exactly two hex digits.
                             if !first.is_ascii_hexdigit() {
@@ -399,21 +399,20 @@ fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
                     }
                     '0'..='7' => {
                         // Octal escape: \NNN (OTP-standard, up to 3 octal digits).
-                        // First digit is already in `esc`; consume up to 2 more.
-                        let mut octal = String::new();
-                        octal.push(esc);
+                        // First digit is already in `esc`; consume up to 2
+                        // more. Three octal digits top out at 0o777, so the
+                        // running value cannot overflow.
+                        let mut codepoint = esc.to_digit(8)?;
                         for _ in 0..2 {
                             match chars.peek() {
                                 Some(&(_, d)) if ('0'..='7').contains(&d) => {
                                     chars.next();
-                                    octal.push(d);
+                                    codepoint = codepoint * 8 + d.to_digit(8)?;
                                 }
                                 _ => break,
                             }
                         }
-                        let codepoint = u32::from_str_radix(&octal, 8).ok()?;
-                        let ch = char::from_u32(codepoint)?;
-                        result.push(ch);
+                        result.push(char::from_u32(codepoint)?);
                     }
                     other => result.push(other),
                 }
@@ -513,6 +512,55 @@ mod tests {
                 "expected `{kw}` to be a reserved word"
             );
         }
+    }
+
+    #[test]
+    fn reserved_keywords_all_pass_the_bare_alphabet() {
+        // `is_bare_atom_name` runs the keyword check *after* the alphabet
+        // check, which is only equivalent to the other order because every
+        // reserved word is structurally bare. Pin that: if a future OTP
+        // release adds a keyword outside the lowercase-ASCII alphabet, this
+        // fails rather than silently letting the keyword through unquoted.
+        for kw in [
+            "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor",
+            "case", "catch", "cond", "div", "else", "end", "fun", "if", "let", "maybe", "not",
+            "of", "or", "orelse", "receive", "rem", "try", "when", "xor",
+        ] {
+            let mut chars = kw.chars();
+            let first = chars.next().expect("keyword is non-empty");
+            assert!(
+                is_atom_start_char(first),
+                "`{kw}` must start with a bare-atom start character"
+            );
+            assert!(
+                chars.all(is_atom_continuation_char),
+                "`{kw}` must continue with bare-atom continuation characters"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_bare_atom_name_borrows_and_quoted_owns() {
+        // The bare form is a slice of `input`; the quoted form has to decode
+        // escapes into a fresh buffer.
+        let (bare, _) = parse_atom_name("foo:bar/1").expect("parses");
+        assert!(matches!(bare, Cow::Borrowed(_)), "bare name must borrow");
+        let (quoted, _) = parse_atom_name("'a b'").expect("parses");
+        assert!(matches!(quoted, Cow::Owned(_)), "quoted name must own");
+    }
+
+    #[test]
+    fn parser_rejects_out_of_range_hex_escape() {
+        // Accumulating the codepoint as an integer must reject the same
+        // out-of-u32-range input that a radix parse rejected.
+        assert!(parse_atom_name("'\\x{FFFFFFFFF}'").is_none());
+        // In u32 range but not a Unicode scalar value.
+        assert!(parse_atom_name("'\\x{D800}'").is_none());
+        assert!(parse_atom_name("'\\x{110000}'").is_none());
+        // The largest valid scalar still parses.
+        let (parsed, rest) = parse_atom_name("'\\x{10FFFF}'").expect("max scalar parses");
+        assert_eq!(rest, "");
+        assert_eq!(parsed, "\u{10ffff}");
     }
 
     #[test]

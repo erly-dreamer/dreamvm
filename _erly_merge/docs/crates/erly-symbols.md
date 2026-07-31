@@ -182,9 +182,11 @@ per ADR 0004:
   -> fmt::Result` -- applies the same canonical quoting rules to a segmented
   atom name while streaming the joined parts without an intermediate
   allocation.
-- `parse_atom_name(input: &str) -> Option<(String, &str)>` -- parse a
-  quoted or bare atom from source text, returning the decoded name and
-  the remaining input. Inverse of `push_atom_name`.
+- `parse_atom_name(input: &str) -> Option<(Cow<'_, str>, &str)>` -- parse
+  a quoted or bare atom from source text, returning the decoded name and
+  the remaining input. Inverse of `push_atom_name`. The name borrows from
+  `input` for the bare form and is owned for the quoted form, where escape
+  sequences have to be decoded into a fresh buffer.
 
 OTP versions targeted: OTP 23+, matching the dist-version-6 stance
 of `erly-erldist` (see `02-roadmap.md` phase 3).
@@ -466,8 +468,8 @@ implemented or classified as out-of-domain above.
   - `tests/serde_roundtrip.rs` (10 tests): `Atom`, `NodeName`,
     `Pid`, `Port`, `Ref`, `MonitorTarget`, `Mfa` serde feature
     round-trips (requires `features = ["serde"]`).
-- **Inline tests in source files** (83 tests total):
-  `src/atom_quoting.rs` (30), `src/function_ref.rs` (11),
+- **Inline tests in source files** (86 tests total):
+  `src/atom_quoting.rs` (33), `src/function_ref.rs` (11),
   `src/mfa.rs` (18), `src/type_ref.rs` (8), `src/node_name.rs` (4),
   `src/atom.rs` (2), `src/pid.rs` (5), `src/port.rs` (5).
 - **Fuzz targets.** Not in v0.1. Atom construction is finite
