@@ -87,4 +87,3 @@ pub use error::IoLibError;
 pub use erly_etf::{Term, TermDescription};
 pub use format::{format, format_with_printable_range};
 pub use write::{PrintableRange, write, write_limited};
-

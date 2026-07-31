@@ -46,19 +46,19 @@
 # surface is still public surface, and measuring the default set made
 # coverage an accident of cargo's workspace feature unification.
 
-erly-code-host-blocking	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
-erly-code-host-tokio	erly_code_host_core::CodeHost	todo:pre-dates-the-gate
-erly-cprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
-erly-eprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
+erly-code-host-blocking	erly_code_host_core::CodeHost	nameable at the root already: the crate's `pub type CodeHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
+erly-code-host-tokio	erly_code_host_core::CodeHost	nameable at the root already: the crate's `pub type CodeHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
+erly-cprof-blocking	erly_rpc::RpcEnvelope	reached only through the #[doc(hidden)] `_internals` test seam, which re-exports it beside the encoders that return it; the documented codec surface is the sans-io sibling's
+erly-eprof-blocking	erly_rpc::RpcEnvelope	reached only through the #[doc(hidden)] `_internals` test seam, which re-exports it beside the encoders that return it; the documented codec surface is the sans-io sibling's
 erly-file-host-blocking	erly_file_host_core::FileHost	nameable at the root already: the crate's `pub type FileHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-fprof-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
-erly-fprof-blocking	erly_rpc_blocking::BlockingClient	todo:pre-dates-the-gate
+erly-fprof-blocking	erly_rpc::RpcEnvelope	reached only through the #[doc(hidden)] `_internals` test seam, which re-exports it beside the encoders that return it; the documented codec surface is the sans-io sibling's
+erly-fprof-blocking	erly_rpc_blocking::BlockingClient	named only by `_internals::bootstrap_default_gleader`, a #[doc(hidden)] test seam; its sole caller (tests/reply_unwrapping.rs) already takes erly-rpc-blocking as a dev-dep, and the sibling erly-eprof-blocking keeps the same function private
 erly-global-host-blocking	erly_global_host_core::GlobalHost	nameable at the root already: the crate's `pub type GlobalHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-instrument-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
+erly-instrument-blocking	erly_rpc::RpcEnvelope	reached only through the #[doc(hidden)] `_internals` test seam, which re-exports it beside the encoders that return it; the documented codec surface is the sans-io sibling's
 erly-io-host-blocking	erly_io_host_core::IoHost	nameable at the root already: the crate's `pub type IoHost<S>` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-io-host-tokio	erly_io_host_core::IoHost	nameable at the root already: the crate's `pub type IoHost<S>` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
-erly-msacc-blocking	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
-erly-msacc-tokio	erly_rpc::RpcEnvelope	todo:pre-dates-the-gate
+erly-msacc-blocking	erly_rpc::RpcEnvelope	reached only through the #[doc(hidden)] `_internals` test seam, which re-exports it beside the encoders that return it; the documented codec surface is the sans-io sibling's
+erly-msacc-tokio	erly_rpc::RpcEnvelope	reached only through the #[doc(hidden)] `_internals` test seam, which re-exports it beside the encoders that return it; the documented codec surface is the sans-io sibling's
 erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-supervisor-host-tokio	erly_supervisor_host_core::SupervisorHostError	nameable at the root already: the crate's `pub type SupervisorHostError` alias binds this type under that exact name, pinned to erly_node_tokio::NodeError, so a `pub use` of the generic form would collide with the alias rather than help anyone
