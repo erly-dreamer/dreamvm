@@ -117,7 +117,7 @@ pub enum FprofTokioClientError {
 
     /// Spawn was not negotiated for this connection but an erpc call
     /// was attempted.
-    #[error("rpc encode failed: {0}")]
+    #[error("spawn flag not negotiated: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Round-trip exceeded the per-call timeout (window-aware for `sample`).

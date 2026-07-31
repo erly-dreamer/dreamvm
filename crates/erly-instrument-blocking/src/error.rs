@@ -80,7 +80,7 @@ pub enum InstrumentClientError {
 
     /// Spawn was not negotiated for this connection but an erpc call
     /// was attempted.
-    #[error("rpc encode failed: {0}")]
+    #[error("spawn flag not negotiated: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Round-trip exceeded the per-call timeout.
@@ -213,7 +213,7 @@ mod tests {
     fn spawn_not_negotiated_displays_call_name() {
         let err = InstrumentClientError::SpawnNotNegotiated(SpawnNotNegotiated);
         let msg = err.to_string();
-        assert!(msg.contains("rpc encode failed"), "{msg}");
+        assert!(msg.contains("spawn flag not negotiated"), "{msg}");
     }
 
     #[test]

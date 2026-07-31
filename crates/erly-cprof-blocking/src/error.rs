@@ -76,7 +76,7 @@ pub enum CprofClientError {
 
     /// Spawn was not negotiated for this connection but an erpc call
     /// was attempted.
-    #[error("rpc encode failed: {0}")]
+    #[error("spawn flag not negotiated: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Wire-layer encoding failure. Surfaced when an argument cannot

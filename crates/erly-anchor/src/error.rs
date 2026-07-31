@@ -121,7 +121,7 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     /// needed it while building the install / update / ping / cleanup
     /// request. Standard `rex` RPC calls do not require spawn and do not
     /// trigger this.
-    #[error("rpc encode failed: {0}")]
+    #[error("spawn flag not negotiated: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Reply term did not match any expected shape. Carries the

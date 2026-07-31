@@ -88,7 +88,7 @@ pub enum TraceClientError {
     InvalidRecipe(&'static str),
     /// Spawn was not negotiated for this connection but an erpc call
     /// was attempted.
-    #[error("rpc encode failed: {0}")]
+    #[error("spawn flag not negotiated: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
     /// The remote node closed the dist connection or the alias-reply
     /// was never seen, so the RPC can no longer be matched.
