@@ -104,7 +104,12 @@ pub use erly_pg_host_core::{
 /// is hidden at the bridge tier.
 pub type PgHost = erly_pg_host_core::PgHost<erly_node_blocking::Mailbox>;
 
-use erly_node_blocking::{MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term};
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_blocking::{Mailbox, MailboxEvent, Node, NodeError, NodeEvent};
+
+use erly_node_blocking::node_down_reason_term;
 use erly_node_substrate::SubstrateEvent;
 
 /// Feed one drained [`MailboxEvent`] into the host on a blocking [`Node`].

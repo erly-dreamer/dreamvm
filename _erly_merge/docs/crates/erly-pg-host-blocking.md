@@ -71,6 +71,17 @@ peer connect/disconnect in the `Vec<NodeEvent>` returned by `Node::poll`
 `for ev in node.poll(..)` -> `handle_node_event`, then drain
 `host.mailbox()` -> `handle_mailbox_event`.
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Mailbox`, `MailboxEvent`, `Node`, `NodeError`, `NodeEvent` (from
+  `erly-node-blocking`) -- the node, mailbox and event types this bridge's
+  public functions take and return.
+
 ## Out of scope
 
 Everything in `erly-pg-host-core`'s Out of scope section applies here.

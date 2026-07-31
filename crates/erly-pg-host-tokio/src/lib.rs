@@ -108,7 +108,12 @@ pub use erly_pg_host_core::{
 pub type PgHost = erly_pg_host_core::PgHost<erly_node_tokio::AsyncMailbox>;
 
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{MailboxEvent, Node, NodeEvent, node_down_reason_term};
+use erly_node_tokio::node_down_reason_term;
+
+// The workspace vocabulary this crate's own public surface hands back,
+// re-exported so a caller does not need a second dependency to name
+// something it was given.
+pub use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeEvent};
 
 /// Feed one [`MailboxEvent`] from the host's async mailbox into the host.
 ///

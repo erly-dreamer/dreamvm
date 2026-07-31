@@ -155,6 +155,21 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
   `PeerPidNotRemote { pid: Pid }` (malformed peer pid; typed error, never
   coerced).
 
+### Re-exports
+
+Every workspace type this crate's public surface hands a caller is
+nameable from the crate root, so nobody needs a second dependency to
+spell something they were given (enforced by
+`cargo xtask check-reexports`).
+
+- `Term` (from `erly-etf`) -- the term type this crate's public signatures
+  take and return.
+- `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
+  substrate trait and event types this crate's public methods are generic
+  over.
+- `Atom`, `NodeName`, `Pid`, `Ref` (from `erly-symbols`) -- the identity
+  types this crate's public signatures take and return.
+
 ## Out of scope
 
 ### Out of domain

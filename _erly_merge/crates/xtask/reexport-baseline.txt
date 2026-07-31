@@ -336,24 +336,8 @@ erly-otp-harness	erly_erldist_blocking::ConnectOptions	todo:pre-dates-the-gate
 erly-otp-harness	erly_etf::Term	todo:pre-dates-the-gate
 erly-otp-harness	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-otp-harness	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-pg-host-blocking	erly_node_blocking::Mailbox	todo:pre-dates-the-gate
-erly-pg-host-blocking	erly_node_blocking::MailboxEvent	todo:pre-dates-the-gate
-erly-pg-host-blocking	erly_node_blocking::Node	todo:pre-dates-the-gate
-erly-pg-host-blocking	erly_node_blocking::NodeError	todo:pre-dates-the-gate
-erly-pg-host-blocking	erly_node_blocking::NodeEvent	todo:pre-dates-the-gate
-erly-pg-host-blocking	erly_pg_host_core::PgHost	todo:pre-dates-the-gate
-erly-pg-host-core	erly_etf::Term	todo:pre-dates-the-gate
-erly-pg-host-core	erly_node_substrate::NodeSubstrate	todo:pre-dates-the-gate
-erly-pg-host-core	erly_node_substrate::SubstrateEvent	todo:pre-dates-the-gate
-erly-pg-host-core	erly_symbols::Atom	todo:pre-dates-the-gate
-erly-pg-host-core	erly_symbols::NodeName	todo:pre-dates-the-gate
-erly-pg-host-core	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-pg-host-core	erly_symbols::Ref	todo:pre-dates-the-gate
-erly-pg-host-tokio	erly_node_tokio::AsyncMailbox	todo:pre-dates-the-gate
-erly-pg-host-tokio	erly_node_tokio::MailboxEvent	todo:pre-dates-the-gate
-erly-pg-host-tokio	erly_node_tokio::Node	todo:pre-dates-the-gate
-erly-pg-host-tokio	erly_node_tokio::NodeEvent	todo:pre-dates-the-gate
-erly-pg-host-tokio	erly_pg_host_core::PgHost	todo:pre-dates-the-gate
+erly-pg-host-blocking	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_blocking::Mailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
+erly-pg-host-tokio	erly_pg_host_core::PgHost	nameable at the root already: the crate's `pub type PgHost` alias binds this type under that exact name, pinned to erly_node_tokio::AsyncMailbox, so a `pub use` of the generic form would collide with the alias rather than help anyone
 erly-port-info	erly_etf::Term	todo:pre-dates-the-gate
 erly-port-info	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-port-info	erly_symbols::Pid	todo:pre-dates-the-gate
