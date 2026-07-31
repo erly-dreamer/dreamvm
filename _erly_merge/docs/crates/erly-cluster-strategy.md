@@ -37,6 +37,15 @@ other; the wiring is the caller's.
 
 ## Scope
 
+### Re-exports
+
+```rust
+pub use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+pub use erly_epmd_blocking::NamesResponse;  // EpmdLocalStrategy::apply_names
+pub use erly_net_kernel::NameDomain;
+pub use erly_symbols::NodeName;             // the unit of discovery
+```
+
 ### The trait
 
 ```text

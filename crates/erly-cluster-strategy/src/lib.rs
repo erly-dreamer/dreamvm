@@ -88,10 +88,13 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::time::Duration;
 
-use erly_symbols::NodeName;
-
 pub use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+// `NamesResponse` is what `EpmdLocalStrategy::apply_names` takes, and
+// `NodeName` is the unit every strategy discovers -- both are spelled by
+// any caller of this crate.
+pub use erly_epmd_blocking::NamesResponse;
 pub use erly_net_kernel::NameDomain;
+pub use erly_symbols::NodeName;
 
 mod combined;
 mod dns;

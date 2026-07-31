@@ -146,8 +146,6 @@ erly-cluster-mutate	erly_supervisor::SupervisorError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::Atom	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::AtomError	todo:pre-dates-the-gate
 erly-cluster-mutate	erly_symbols::Pid	todo:pre-dates-the-gate
-erly-cluster-strategy	erly_epmd::NamesResponse	todo:pre-dates-the-gate
-erly-cluster-strategy	erly_symbols::NodeName	todo:pre-dates-the-gate
 erly-cluster-tokio	erly_erldist::NodeDownReason	todo:pre-dates-the-gate
 erly-cluster-tokio	erly_erldist_tokio::DistConnection	todo:pre-dates-the-gate
 erly-cluster-tokio	erly_erldist_tokio::DistTokioError	todo:pre-dates-the-gate
