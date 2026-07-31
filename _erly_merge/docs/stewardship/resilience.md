@@ -77,6 +77,28 @@ doc for the mechanism.
   worklists and preserve the format's observable visit order. This is
   separate from input resource policies: parsers still enforce their
   documented size, count, and allocation bounds before constructing values.
+- **Input depth uses heap worklists too -- never a depth cap.**
+  Nesting depth is not a resource to bound. OTP's decoders are
+  iterative and impose no depth limit: the BEAM's `dec_term`
+  (`erts/emulator/beam/external.c`) walks heap `WSTACK` / `ESTACK`
+  stacks, and `erl_parse` is a yecc LALR parser whose stack lives on
+  the process heap. A fixed nesting limit therefore rejects input OTP
+  produces and accepts -- it trades a parity bug for a resilience one.
+  If recursive descent would put the *input's* nesting on the native
+  call stack, restructure the parser around explicit frames rather
+  than capping it. `erly-etf` does this in both directions and is the
+  pattern to copy: `decode.rs` decodes a term without putting compound
+  children on the Rust stack, and `Term`'s `Drop` drains through a
+  frame stack. Bound the input by size, count, and allocation, per the
+  bullet above. "N levels covers any realistic term" is not a
+  justification; it is the same "this cannot actually happen" argument
+  the fabrication rules reject, and it has produced four divergences
+  in this workspace already.
+
+  The exception is a depth that OTP itself exposes as a *parameter* --
+  `io_lib:format`'s `~P` and `~W` take a caller-supplied depth and
+  truncate to `...`. Mirroring that is parity. Hardcoding a truncation
+  depth into a renderer whose counterpart is `~p` is not.
 - **Foundation crates do not log.** They return data and
   errors. Logging is an application-layer concern. A
   foundation crate that does its own logging makes downstream

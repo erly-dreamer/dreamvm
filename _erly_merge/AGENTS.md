@@ -160,6 +160,24 @@ expensive mistakes.
   `erly-supervisor`'s `error.rs` and `decoding.rs` for the canonical
   idiom; tests live in `erly-supervisor/tests/decoding.rs` in the
   "BadRpc detection" section.
+- **Capping recursion depth to avoid a stack overflow.** If a
+  parser or renderer would put the *input's* nesting on the
+  native call stack, the fix is explicit heap frames, not a
+  `MAX_NESTING_DEPTH` constant. OTP imposes no depth limit --
+  `dec_term` walks `WSTACK` / `ESTACK`, `erl_parse` is yecc with
+  a heap stack -- so any cap erly adds rejects input OTP
+  accepts. Copy `erly-etf`: `decode.rs` decodes without pushing
+  compound children onto the Rust stack, and `Term`'s `Drop`
+  drains through frames. Bound inputs by size, count, and
+  allocation instead. The 2026-07 sweep found four of these
+  (`erly-erl-term` parse, `erly-ei-term` scan, `erly-io-lib`
+  chardata flattening, `erly-dialect` term rendering), each
+  self-justified with some form of "N levels covers any
+  realistic term" -- which is the "this cannot actually happen"
+  argument in a different hat. The one legitimate case is a
+  depth OTP exposes as a caller parameter (`~P` / `~W`);
+  hardcoding one into a `~p`-shaped renderer is not that. See
+  `docs/stewardship/resilience.md`.
 - **Declaring "complete" without a scope doc.** Without a written
   scope, "complete" is a vibe.
 - **Treating "out of scope" as code for "no internal consumer
