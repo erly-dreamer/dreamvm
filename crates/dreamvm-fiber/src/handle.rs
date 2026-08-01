@@ -51,7 +51,7 @@ use erly_symbols::{Atom, AtomError, Mfa, NodeName};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::channel::{self, Desire, MultiCallCompletion, Resume};
+use crate::channel::{self, Desire, MultiCallCompletion, Resume, TimerDeadline};
 use crate::future::FiberOutcome;
 
 fn node_name_atom(node: &NodeName) -> Atom {
@@ -568,7 +568,12 @@ impl<'y> Fiber<'y> {
         delay: Duration,
         msg: impl Encode,
     ) -> Result<Ref, ProcessEffectError> {
-        self.arm_timer(dest, delay, msg, true)
+        self.arm_timer(
+            dest,
+            TimerDeadline::After(duration_to_relative_ms(delay)),
+            msg,
+            true,
+        )
     }
 
     /// Arm a one-shot timer that delivers the bare encoded message.
@@ -578,35 +583,87 @@ impl<'y> Fiber<'y> {
         delay: Duration,
         msg: impl Encode,
     ) -> Result<Ref, ProcessEffectError> {
-        self.arm_timer(dest, delay, msg, false)
+        self.arm_timer(
+            dest,
+            TimerDeadline::After(duration_to_relative_ms(delay)),
+            msg,
+            false,
+        )
+    }
+
+    /// The VM monotonic clock in milliseconds, the reading
+    /// `erlang:monotonic_time(millisecond)` returns.
+    ///
+    /// This is the clock [`start_timer_at`](Self::start_timer_at) and
+    /// [`send_after_at`](Self::send_after_at) take their deadlines on. It
+    /// follows a test VM's virtual clock, so a frozen or compressed test clock
+    /// moves fiber deadlines with it.
+    ///
+    /// Reading it does not park the fiber.
+    #[must_use]
+    pub fn monotonic_time_ms(&self) -> u64 {
+        dreamvm_timer::now_ms()
+    }
+
+    /// Arm a one-shot timer that delivers `{timeout, Ref, msg}` at an ABSOLUTE
+    /// deadline on the [`monotonic_time_ms`](Self::monotonic_time_ms) clock.
+    ///
+    /// The counterpart of `erlang:start_timer(Deadline, Dest, Msg, [{abs,
+    /// true}])`. Prefer it over recomputing a delay when the deadline is fixed:
+    /// a periodic body that re-arms `deadline += period` does not accumulate the
+    /// drift a fresh `now + period` collects on every iteration, and no time
+    /// passes between reading the clock and arming.
+    ///
+    /// A deadline already in the past fires at the next expiry sweep.
+    pub fn start_timer_at(
+        &mut self,
+        dest: impl IntoDest,
+        deadline_ms: u64,
+        msg: impl Encode,
+    ) -> Result<Ref, ProcessEffectError> {
+        self.arm_timer(dest, TimerDeadline::At(deadline_ms), msg, true)
+    }
+
+    /// Arm a one-shot timer that delivers the bare encoded message at an
+    /// ABSOLUTE deadline on the [`monotonic_time_ms`](Self::monotonic_time_ms)
+    /// clock.
+    ///
+    /// The counterpart of `erlang:send_after(Deadline, Dest, Msg, [{abs,
+    /// true}])`. See [`start_timer_at`](Self::start_timer_at) for when to
+    /// prefer an absolute deadline.
+    pub fn send_after_at(
+        &mut self,
+        dest: impl IntoDest,
+        deadline_ms: u64,
+        msg: impl Encode,
+    ) -> Result<Ref, ProcessEffectError> {
+        self.arm_timer(dest, TimerDeadline::At(deadline_ms), msg, false)
     }
 
     fn arm_timer(
         &mut self,
         dest: impl IntoDest,
-        delay: Duration,
+        when: TimerDeadline,
         msg: impl Encode,
         wrapped: bool,
     ) -> Result<Ref, ProcessEffectError> {
         let dest = self.timer_dest_to_term(dest.into_dest())?;
-        let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-        let reference = self
-            .identity_domain()
-            .mint_ref(words)
-            .expect("fresh process timer ref uses valid words");
+        // The scheduler's wheel mints the reference: it is the only party that
+        // knows which scheduler is arming, and OTP encodes that in the
+        // reference so a cross-scheduler `cancel_timer` can find the right
+        // wheel. See `Desire::ArmTimer`.
         channel::record_desire(Desire::ArmTimer {
-            ref_: reference.clone(),
             dest,
-            delay_ms: duration_to_relative_ms(delay),
+            when,
             msg: encode_owned_to_term(msg),
             wrapped,
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::EffectDone => Ok(reference),
+            Resume::TimerArmed(reference) => Ok(reference),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!(
-                "arm timer resumed with {other:?}, expected EffectDone | EffectRemoteUnsupported"
+                "arm timer resumed with {other:?}, expected TimerArmed | EffectRemoteUnsupported"
             ),
         }
     }

@@ -362,6 +362,8 @@ pub enum FiberDeliver {
     EffectRemoteUnsupported,
     /// A demonitor completed and reports whether it was active.
     Demonitored(bool),
+    /// A timer was armed, carrying the reference the owner's wheel minted.
+    TimerArmed(dreamvm_term::Ref),
     /// A timer read or cancel completed with its remaining milliseconds.
     TimerAccess(Option<u64>),
     /// Node monitoring was armed, with the subscribe-then-snapshot view.

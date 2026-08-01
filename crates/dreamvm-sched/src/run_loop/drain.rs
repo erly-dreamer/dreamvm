@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use dreamvm_error::{Class as ExceptionClass, Exception, MailboxAwait};
-use dreamvm_fiber::{Desire, Resume};
+use dreamvm_fiber::{Desire, Resume, TimerDeadline};
 use dreamvm_interp::{
     LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions, scan_process_code,
 };
@@ -6719,6 +6719,7 @@ impl Scheduler {
                 FiberDeliver::EffectNoProcess => Resume::EffectNoProcess,
                 FiberDeliver::EffectRemoteUnsupported => Resume::EffectRemoteUnsupported,
                 FiberDeliver::Demonitored(active) => Resume::Demonitored(active),
+                FiberDeliver::TimerArmed(timer_ref) => Resume::TimerArmed(timer_ref),
                 FiberDeliver::TimerAccess(remaining) => Resume::TimerAccess(remaining),
                 FiberDeliver::NodeSnapshot(nodes) => Resume::NodeSnapshot(nodes),
                 FiberDeliver::EvalReturn(term) => Resume::EvalReturn(term.into_term()),
@@ -7070,20 +7071,34 @@ impl Scheduler {
                 }
             }
             Desire::ArmTimer {
-                ref_,
                 dest,
-                delay_ms,
+                when,
                 msg,
                 wrapped,
             } => {
                 let outcome = match self.kernel.table.normalize_fiber_timer_dest(&dest) {
                     Ok(dest) => {
-                        self.kernel
-                            .table
-                            .arm_native_timer_with_ref(ref_, &dest, delay_ms, msg, wrapped)
-                            .expect("normalized fiber timer destination is local");
-                        self.schedule_timer_wake(delay_ms);
-                        FiberDeliver::EffectDone
+                        // The wheel mints the ref so it carries this scheduler's
+                        // arming-home stamp; a cross-scheduler `cancel_timer` on
+                        // the returned ref then routes back here.
+                        let (timer_ref, wake_in_ms) = match when {
+                            TimerDeadline::After(delay_ms) => (
+                                self.kernel
+                                    .table
+                                    .arm_native_timer(&dest, delay_ms, msg, wrapped)
+                                    .expect("normalized fiber timer destination is local"),
+                                delay_ms,
+                            ),
+                            TimerDeadline::At(deadline_ms) => (
+                                self.kernel
+                                    .table
+                                    .arm_native_timer_abs(&dest, deadline_ms, msg, wrapped)
+                                    .expect("normalized fiber timer destination is local"),
+                                deadline_ms.saturating_sub(dreamvm_timer::now_ms()),
+                            ),
+                        };
+                        self.schedule_timer_wake(wake_in_ms);
+                        FiberDeliver::TimerArmed(timer_ref)
                     }
                     Err(_) => FiberDeliver::EffectRemoteUnsupported,
                 };

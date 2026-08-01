@@ -63,6 +63,9 @@ pub enum Resume {
     EffectSignalUnsupported,
     /// A demonitor completed; `true` means the monitor was active.
     Demonitored(bool),
+    /// A timer was armed, carrying the reference the owning scheduler's wheel
+    /// minted for it.
+    TimerArmed(Ref),
     /// A timer read or cancel completed with its remaining milliseconds.
     TimerAccess(Option<u64>),
     /// Node monitoring was armed, with the subscribe-then-snapshot view.
@@ -99,6 +102,20 @@ pub enum Resume {
         /// pids retain distinct entries.
         outcomes: Vec<(Pid, MultiCallCompletion)>,
     },
+}
+
+/// When an armed timer should fire.
+///
+/// The two arms are OTP's `{abs, false}` (the default) and `{abs, true}` options
+/// to `erlang:start_timer/4` and `erlang:send_after/4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerDeadline {
+    /// Fire `ms` milliseconds after the scheduler applies the arm request.
+    After(u64),
+    /// Fire at this absolute point on the VM monotonic millisecond clock, the
+    /// clock `erlang:monotonic_time(millisecond)` reports. A deadline already
+    /// past fires at the next expiry sweep.
+    At(u64),
 }
 
 /// What a suspending method asks the poller to arm before parking. The poller
@@ -215,14 +232,21 @@ pub enum Desire {
         /// The monitor ref to remove.
         ref_: Ref,
     },
-    /// Arm a one-shot timer under an already-minted ref.
+    /// Arm a one-shot timer.
+    ///
+    /// The owning scheduler's [`TimerWheel`](dreamvm_timer::TimerWheel) mints
+    /// the reference and returns it as [`Resume::TimerArmed`]. The fiber cannot
+    /// mint it itself: OTP stamps the arming scheduler's one-based thread id
+    /// into the reference's second id word, and only the wheel knows which
+    /// scheduler it belongs to. A reference minted without that stamp reads back
+    /// as "no arming home", so a `cancel_timer` or `read_timer` issued from BEAM
+    /// code on a sibling scheduler would look in the wrong wheel and report the
+    /// timer already gone.
     ArmTimer {
-        /// Timer identity returned to the fiber body.
-        ref_: Ref,
         /// Local pid or registered-name destination.
         dest: Term,
-        /// Relative delay in milliseconds.
-        delay_ms: u64,
+        /// When the timer should fire.
+        when: TimerDeadline,
         /// Already-encoded message.
         msg: Term,
         /// Whether to deliver `{timeout, Ref, Msg}` instead of bare `Msg`.

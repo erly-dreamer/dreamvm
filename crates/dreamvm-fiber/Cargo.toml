@@ -25,6 +25,9 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 # Layer 5 (same-layer DAG): the typed-decode bound the recv verbs are generic
 # over (Delivery<T: Decode>).
 dreamvm-nif = { path = "../dreamvm-nif" }
+# Layer 5 (same-layer DAG): the VM monotonic clock `Fiber::monotonic_time_ms`
+# reports, which is the clock the absolute-deadline timer verbs take.
+dreamvm-timer = { path = "../dreamvm-timer" }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate carries ONE
 # audited `unsafe impl Send` (ADR 0033, `src/future.rs` module docs: the R5

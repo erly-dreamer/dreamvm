@@ -934,7 +934,7 @@ pub struct Scheduler {
     /// exit path an explicit owner that can remove and drop that future on the
     /// scheduler thread. Once `dreamvm_fiber:boot_trap/1` hands the future to
     /// `Process::pending_trap`, the run loop removes this entry.
-    pending_fiber_bootstraps: HashMap<(u32, u32), u64>,
+    pending_fiber_bootstraps: HashMap<(u32, u32), i64>,
 
     /// Per-scheduler native-drive ledger: timing and attribution for the
     /// [`Self::drive_rust_hosts`] pass, keyed by

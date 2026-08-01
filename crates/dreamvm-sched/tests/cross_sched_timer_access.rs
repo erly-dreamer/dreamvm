@@ -378,3 +378,93 @@ fn async_cancel_timer_of_sibling_delivers_info_message() {
          caller across schedulers"
     );
 }
+
+/// A timer armed by a FIBER carries its arming scheduler's home, so the same
+/// cross-scheduler cancel/read routing works on a fiber-armed ref.
+///
+/// A fiber mints nothing itself: it records an `ArmTimer` desire and the owning
+/// scheduler's wheel mints the reference, which is the only place the arming
+/// home is known. Before that, `Fiber::arm_timer` minted the ref with
+/// `ref_counter_words` (thread id 0), so `arming_home_of_ref` read `None`; a
+/// `cancel_timer` issued from BEAM code that the fiber had handed the ref to
+/// would consult the CALLER's wheel, miss, and report `false` while the timer
+/// still fired.
+///
+/// The timer also has to still work: the assertion that the fiber exits normally
+/// is the guard that the `{timeout, Ref, Msg}` message actually arrived, not
+/// merely that it would have had the right shape.
+#[test]
+fn a_fiber_armed_timer_encodes_its_arming_scheduler() {
+    use dreamvm_fiber::{DEFAULT_STACK_BYTES, Fiber, FiberBuild, FiberFuture, normal_result_term};
+    use dreamvm_messaging::Delivery;
+
+    let (mut scheds, placement) = two_scheds();
+    let armed: Arc<Mutex<Option<DreamRef>>> = Arc::new(Mutex::new(None));
+    let armed_in_body = Arc::clone(&armed);
+
+    let body = move |fiber: &mut Fiber| -> dreamvm_fiber::FiberOutcome {
+        let own = fiber.self_pid();
+        let timer = fiber
+            .send_after(own, std::time::Duration::from_millis(1), 7_u64)
+            .expect("a self-addressed fiber timer is local");
+        *armed_in_body.lock().expect("armed slot poisoned") = Some(timer);
+        // Block until the timer message lands. A lost timer hangs here and the
+        // drive loop below fails on "fiber never exited", which is the point.
+        loop {
+            if matches!(fiber.recv::<u64>(), Delivery::Info(7)) {
+                break;
+            }
+        }
+        Ok(normal_result_term())
+    };
+
+    let fiber = dreamvm_sched::fiber::spawn_fiber(
+        &mut scheds[SCHED_B],
+        FiberFuture::from_body(
+            FiberBuild {
+                label: "fiber-timer-home".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            body,
+        )
+        .expect("stack alloc"),
+    );
+    let identity_domain = scheds[SCHED_B].vm_identity_domain().clone();
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(local_pid_key(&fiber, &identity_domain), SCHED_B);
+
+    let mut exited = false;
+    for _ in 0..4_000 {
+        if let RunResult::Exited(pid, reason, _) = scheds[SCHED_B].run_one()
+            && pid == fiber
+        {
+            assert_eq!(
+                reason,
+                dreamvm_process::ExitReason::Normal,
+                "the fiber must exit normally once its timer message arrives"
+            );
+            exited = true;
+            break;
+        }
+        let _ = scheds[SCHED_A].run_one();
+    }
+    assert!(
+        exited,
+        "the fiber never exited: its own timer message never reached its mailbox"
+    );
+
+    let timer_ref = armed
+        .lock()
+        .expect("armed slot poisoned")
+        .clone()
+        .expect("the fiber armed a timer");
+    assert_eq!(
+        dreamvm_timer::arming_home_of_ref(&timer_ref),
+        Some(SCHED_B),
+        "a fiber-armed timer ref must encode the scheduler whose wheel holds it"
+    );
+}

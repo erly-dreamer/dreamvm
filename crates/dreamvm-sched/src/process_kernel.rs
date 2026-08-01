@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::MailboxAwait;
-use dreamvm_fiber::{Desire, FiberFuture, Resume};
+use dreamvm_fiber::{Desire, FiberFuture, Resume, TimerDeadline};
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::{
     BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, LargestProcessMemoryAggregation,
@@ -2685,20 +2685,25 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::ArmTimer {
-                            ref_,
                             dest,
-                            delay_ms,
+                            when,
                             msg,
                             wrapped,
                         } => {
                             let outcome = match self.table.normalize_fiber_timer_dest(&dest) {
                                 Ok(dest) => {
-                                    self.table
-                                        .arm_native_timer_with_ref(
-                                            ref_, &dest, delay_ms, msg, wrapped,
-                                        )
-                                        .expect("normalized fiber timer destination is local");
-                                    Resume::EffectDone
+                                    // The wheel mints the ref so it carries this
+                                    // scheduler's arming-home stamp.
+                                    let timer_ref = match when {
+                                        TimerDeadline::After(delay_ms) => self
+                                            .table
+                                            .arm_native_timer(&dest, delay_ms, msg, wrapped),
+                                        TimerDeadline::At(deadline_ms) => self
+                                            .table
+                                            .arm_native_timer_abs(&dest, deadline_ms, msg, wrapped),
+                                    }
+                                    .expect("normalized fiber timer destination is local");
+                                    Resume::TimerArmed(timer_ref)
                                 }
                                 Err(_) => Resume::EffectRemoteUnsupported,
                             };

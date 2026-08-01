@@ -2442,3 +2442,60 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
         "pg_monitor snapshot + PgJoin classify both held"
     );
 }
+
+/// `start_timer_at` / `send_after_at` take an ABSOLUTE deadline on the same
+/// monotonic clock `Fiber::monotonic_time_ms` reports, the `{abs, true}` option
+/// of `erlang:start_timer/4` and `erlang:send_after/4`.
+///
+/// The point of the absolute form is that a periodic body re-arming
+/// `deadline += period` does not accumulate the drift a fresh `now + period`
+/// collects, so the test pins two things: a deadline in the future fires (the
+/// fiber must actually receive, not merely arm), and a deadline already in the
+/// past fires at the next sweep rather than being rejected or waiting forever.
+#[test]
+fn fiber_absolute_deadline_timers_fire() {
+    let (mut sched, _sibling) = build_fiber_sched();
+    let body = |fiber: &mut Fiber| -> FiberOutcome {
+        let own = fiber.self_pid();
+
+        // A deadline in the past: OTP clamps a past-due absolute timeout to
+        // "immediately" rather than refusing it.
+        let past = fiber.monotonic_time_ms().saturating_sub(10_000);
+        fiber
+            .send_after_at(own.clone(), past, 1_u64)
+            .expect("a self-addressed absolute timer is local");
+        assert!(
+            matches!(fiber.recv::<u64>(), Delivery::Info(1)),
+            "a past absolute deadline must fire at the next sweep"
+        );
+
+        // A deadline shortly in the future, in the wrapped `{timeout, Ref, Msg}`
+        // shape. Blocking on the receive is the assertion that it arrives.
+        let soon = fiber.monotonic_time_ms() + 2;
+        let timer = fiber
+            .start_timer_at(own, soon, 2_u64)
+            .expect("a self-addressed absolute timer is local");
+        loop {
+            if let Delivery::Foreign(term) = fiber.recv::<u64>() {
+                let ReprView::Tuple(parts) = term.borrow().raw().view() else {
+                    continue;
+                };
+                if parts.len() == 3
+                    && matches!(parts[1].view(), ReprView::Ref(r) if r == &timer)
+                    && matches!(parts[2].view(), ReprView::Int(2))
+                {
+                    break;
+                }
+            }
+        }
+        Ok(normal_result_term())
+    };
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("abs-deadline"), body).expect("stack alloc"),
+    );
+
+    let (reason, _) =
+        drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber receives both absolute timers");
+    assert_eq!(reason, ExitReason::Normal);
+}

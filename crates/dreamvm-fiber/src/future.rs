@@ -24,7 +24,10 @@
 //! no live user stack and records its thread when first polled.
 //! Thread pinning is required because a stackful body may hold `!Send` values,
 //! such as `Rc`, across a suspension.
-#![allow(unsafe_code)]
+//!
+//! The `unsafe_code` relaxation this module needs is written on its declaration
+//! in `lib.rs`, so the crate root stays the ledger of which modules may contain
+//! unsafe.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -136,6 +139,17 @@ pub struct FiberBuild {
 // `assert_pinned_thread` protects polling in release builds, and `Drop`
 // contains a wrong-thread teardown without touching the suspended stack.
 unsafe impl Send for FiberFuture {}
+
+/// `Future::poll` projects `Pin<&mut FiberFuture>` with the safe
+/// [`Pin::get_mut`], which requires `FiberFuture: Unpin`. That holds by
+/// auto-derivation today because no field is address-sensitive; a field that
+/// stopped being `Unpin` would silently make the projection unavailable, so
+/// pin the requirement here rather than discover it as a compile error inside
+/// `poll`.
+const _: () = {
+    const fn assert_unpin<T: Unpin>() {}
+    assert_unpin::<FiberFuture>();
+};
 
 impl FiberFuture {
     /// Wrap an already-built coroutine as the trap future (the raw scheduler
@@ -268,11 +282,12 @@ impl Future for FiberFuture {
     type Output = FiberOutcome;
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Pin<&mut Self> -> &mut Self is safe here: FiberFuture is not
-        // self-referential AT THIS LEVEL (the coroutine's stack is
-        // heap-allocated and address-stable regardless of where the wrapper
-        // moves before its first poll; corosensei owns that guarantee).
-        let this = unsafe { self.get_unchecked_mut() };
+        // `FiberFuture` is not self-referential AT THIS LEVEL (the coroutine's
+        // stack is heap-allocated and address-stable regardless of where the
+        // wrapper moves before its first poll; corosensei owns that guarantee),
+        // so every field is `Unpin` and `Pin::get_mut` is the safe projection.
+        // `assert_fiber_future_is_unpin` keeps that true as fields change.
+        let this = Pin::get_mut(self);
         this.assert_pinned_thread("polled");
 
         // The body runs user code on the coroutine stack: a panic must cross

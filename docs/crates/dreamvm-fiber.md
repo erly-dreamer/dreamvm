@@ -73,8 +73,10 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - local and distributed pid `link`, `unlink`, `monitor`, and `demonitor`
   lifecycle effects;
 - direct pid `exit` with an arbitrary BEAM reason;
-- `start_timer`, `send_after`, `read_timer`, and `cancel_timer` for local
-  one-shot timers;
+- `start_timer`, `send_after`, `start_timer_at`, `send_after_at`,
+  `read_timer`, and `cancel_timer` for local one-shot timers, plus
+  `monotonic_time_ms` for the clock the absolute forms take their deadlines
+  on;
 - typed `call` to local or remote pids, local names, and local or remote
   `{Name, Node}`, `global`, and `via` destinations;
 - typed `multi_call` to local or remote pids;
@@ -91,6 +93,24 @@ milliseconds up before handing them to the scheduler, so a timeout or sleep
 never fires earlier than the Rust duration requested. Durations beyond the
 scheduler clock's range saturate at its latest deadline rather than wrapping
 into an immediate timeout.
+
+The `_at` timer forms take an absolute deadline instead, in the milliseconds
+`monotonic_time_ms` reports. That is the same clock and unit as
+`erlang:monotonic_time(millisecond)`, so they are the fiber's `{abs, true}`
+option to `erlang:start_timer/4` and `erlang:send_after/4`. A periodic body
+re-arming `deadline += period` therefore does not accumulate the drift a fresh
+`now + period` collects on each iteration. A deadline already in the past fires
+at the next expiry sweep, as OTP's absolute timers do. `monotonic_time_ms`
+follows a test VM's virtual clock and does not park the fiber. The `{async,
+Bool}` and `{info, Bool}` options of those BIFs have no fiber counterpart:
+they choose whether a cancel or read result arrives as a message instead of a
+return value, and the fiber's `cancel_timer` and `read_timer` park the
+coroutine and return the value directly.
+
+Timer references are minted by the owning scheduler's wheel rather than by the
+fiber, so each one carries the arming scheduler in the field OTP uses for it.
+A reference the fiber hands to BEAM code can then be cancelled or read from any
+scheduler and still find the wheel that holds the timer.
 
 `send` uses the process table's normal routing. Remote pids become distributed
 pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
@@ -116,7 +136,7 @@ returns, raises, or reaches its deadline. Raised exceptions retain their class,
 reason, and stacktrace. Timeout or fiber exit kills the runner, so abandoned
 work does not survive its owner. `eval_terms` accepts heterogeneous
 `OwnedTerm` arguments and returns an owned term. A runtime without a BEAM
-engine returns `FiberEvalError::Unavailable`. The methods remain on `Fiber` in
+engine returns `EvalError::Unavailable`. The methods remain on `Fiber` in
 native-only builds so a reusable process body can choose a fallback from that
 typed capability result; loading a minimal runtime can produce the same result
 even in a BEAM-capable build. `eval_mfa` and `eval_terms_mfa` accept an

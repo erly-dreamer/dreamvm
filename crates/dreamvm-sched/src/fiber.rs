@@ -146,7 +146,7 @@ pub fn spawn_fiber_with_opts(
         (*module).clone(),
         EntryPoint {
             function: boot_fn,
-            args: vec![Term::int(token as i64)],
+            args: vec![Term::int(token)],
         },
         {
             opts.message_queue_data_off_heap = Some(true);
@@ -167,7 +167,7 @@ pub fn spawn_fiber_with_opts(
 }
 
 impl Scheduler {
-    fn track_pending_fiber_bootstrap(&mut self, pid: dreamvm_term::Pid, token: u64) {
+    fn track_pending_fiber_bootstrap(&mut self, pid: dreamvm_term::Pid, token: i64) {
         let key = pid
             .local_parts(self.process_table().identity_domain())
             .expect("a pending fiber bootstrap belongs to this VM");

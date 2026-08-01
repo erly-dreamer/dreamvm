@@ -9366,6 +9366,41 @@ impl ProcessTable {
         Ok(r)
     }
 
+    /// Arm a native one-shot timer at an ABSOLUTE monotonic-millisecond
+    /// `deadline`, the substrate op behind the `{abs, true}` option of
+    /// `erlang:start_timer/4` and `erlang:send_after/4`.
+    ///
+    /// Identical destination validation, off-heap detach, and wheel semantics as
+    /// [`Self::arm_native_timer`]; only the deadline interpretation differs.
+    /// `deadline` is on the same clock [`dreamvm_timer::now_ms`] reads, which is
+    /// what `erlang:monotonic_time(millisecond)` reports. A deadline already in
+    /// the past fires at the next expiry sweep, matching OTP's clamp of a
+    /// past-due absolute timeout to "immediately."
+    pub fn arm_native_timer_abs(
+        &mut self,
+        dest: &Term,
+        deadline: u64,
+        msg: Term,
+        wrapped: bool,
+    ) -> Result<DreamRef, SendError> {
+        match dest.view() {
+            ReprView::Pid(p) if p.local_parts(&self.identity_domain).is_some() => {}
+            ReprView::Atom(_) => {}
+            _ => return Err(SendError::BadTarget),
+        }
+        let kind = if wrapped {
+            dreamvm_timer::DeliveryKind::Wrapped
+        } else {
+            dreamvm_timer::DeliveryKind::Bare
+        };
+        Ok(self.timers.start_abs(
+            deadline,
+            dreamvm_term::OffHeapTerm::detach(dest),
+            dreamvm_term::OffHeapTerm::detach(&msg),
+            kind,
+        ))
+    }
+
     /// Arm a native one-shot timer keyed by a **caller-supplied** `timer_ref`,
     /// rather than a freshly-minted one. This is the scheduler-side operation
     /// used by Rust process timers and scheduler-owned fibers.

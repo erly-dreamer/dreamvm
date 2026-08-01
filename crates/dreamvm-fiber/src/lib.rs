@@ -79,18 +79,31 @@
 //! crate is not a general-purpose green-thread library: it provides no detached
 //! fibers and no scheduler of its own.
 
-// The only unsafe code is the pinning-justified `Send` implementation on the
-// fiber-future wrapper. `future.rs` documents the invariant, enforces thread
-// identity on poll, and safely contains a wrong-thread drop. Everything else
-// denies unsafe code.
+// The crate's one `unsafe` item is the pinning-justified `Send` implementation
+// on the fiber-future wrapper. `future.rs` documents the invariant, enforces
+// thread identity on poll, and safely contains a wrong-thread drop.
+//
+// The level is `deny` rather than `forbid` because that `unsafe impl` is
+// unconditional: unlike `dreamvm-gc`'s `unsafe-arena` or
+// `dreamvm-jit-cranelift`'s `unsafe-jit`, there is no feature whose absence
+// leaves a build with no unsafe item at all, so ADR 0009 section 4's
+// `cfg_attr(not(feature = ...), forbid(unsafe_code))` shape has nothing to
+// switch on. This is the audited-kernel posture ADR 0013 sanctions and
+// `dreamvm-term` uses.
+//
+// That posture requires the crate root to name the modules allowed to contain
+// unsafe, which is why the relaxation is written on the `future` module
+// declaration below rather than as an inner attribute in `future.rs`: a module
+// cannot quietly grant itself the exemption, and this list is the ledger.
 #![deny(unsafe_code)]
 
 pub mod channel;
+#[allow(unsafe_code)]
 pub mod future;
 pub mod handle;
 pub mod registry;
 
-pub use channel::{Desire, Resume};
+pub use channel::{Desire, Resume, TimerDeadline};
 pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberOutcome, TestCoroutine};
 pub use handle::{
     CallError, EvalError, Fiber, MultiCallOutcome, RecvTimeout, Timeout, UnroutableDest,
