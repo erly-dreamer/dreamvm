@@ -162,6 +162,13 @@ const MAX_REF_ID_WORDS: usize = 5;
 /// work queue to handle nested containers without recursion, so it is safe for
 /// deeply-nested inputs.  Skipped terms follow the same width rules as the
 /// `erly_etf` decoder.
+///
+/// # Errors
+///
+/// Returns [`EtfError::SafeAtomRejected`] for the first atom name encountered
+/// that is not already in `atom_table`. Returns [`EtfError::Decode`] if
+/// `payload` is structurally malformed (truncated, an unknown tag) before the
+/// scan reaches that point.
 pub fn prescan_atoms_safe(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfError> {
     prescan_atoms_safe_with_limits(payload, atom_table, DecodeLimits::default())
 }
@@ -203,6 +210,15 @@ fn prescan_atoms_safe_with_limits(
 /// OTP source: `erts/emulator/beam/external.c` `dec_atom` `dec_atom_common`
 /// arm -- `erts_atom_put(ep, len, char_enc, 0)` when `ERTS_DIST_EXT_BTT_SAFE`
 /// is not set (`external.c` ~3055-3067).
+///
+/// # Errors
+///
+/// Returns [`EtfError::AtomTableCapExceeded`] when `atom_table` is full and
+/// the walk reaches a name it has not interned before
+/// (`AtomTableError::CapExceeded` / `ProcessCapacityExceeded`), and
+/// [`EtfError::Decode`] both for an atom name over OTP's 255-character limit
+/// (`AtomTableError::NameTooLong`, reported as `DecodeError::InvalidAtom`)
+/// and for a structurally malformed payload (truncated, an unknown tag).
 pub fn intern_atoms(payload: &[u8], atom_table: &AtomTable) -> Result<(), EtfError> {
     walk_atoms(
         payload,
@@ -737,6 +753,13 @@ pub fn term_to_binary(term: &Term) -> Result<Vec<u8>, EtfError> {
 ///
 /// OTP source: `external.c` `term_to_binary_2` maps `minor_version` to the
 /// encode `dflags` (`DFLAG_UTF8_ATOMS` / `DFLAG_NEW_FLOATS`).
+///
+/// # Errors
+///
+/// Returns [`EtfError::UnsupportedTermShape`] for terms ETF cannot carry
+/// (non-finite floats, resource records, internal sentinels) and
+/// [`EtfError::WireLimitExceeded`] when a count or byte length does not fit
+/// its wire field. Same error surface as [`term_to_binary`].
 pub fn term_to_binary_opts(term: &Term, minor_version: MinorVersion) -> Result<Vec<u8>, EtfError> {
     crate::encode::term_to_binary(term, minor_version)
 }
@@ -855,6 +878,15 @@ pub fn binary_to_term_in_domain(
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_2` with
 /// `ERTS_DIST_EXT_BTT_USED`.
+///
+/// # Errors
+///
+/// Same error surface as [`binary_to_term`]: [`EtfError::Decode`] for a
+/// malformed payload, [`EtfError::SizeLimitExceeded`] for a first term wider
+/// than the 32 MiB default bound, [`EtfError::UnsupportedTermShape`] for a
+/// valid ETF shape with no DREAM analogue, and
+/// [`EtfError::AtomTableCapExceeded`] when decoding exhausts the global atom
+/// admission table.
 pub fn binary_to_term_used(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
     decode_one_term_used_from_prefix(bytes)
 }
@@ -866,6 +898,17 @@ pub fn binary_to_term_used(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
 /// the same validation as [`binary_to_term_with_opts`] before decoding, so a
 /// caller cannot accidentally omit a limit when implementing a `used`-style
 /// API.
+///
+/// # Errors
+///
+/// Same error surface as [`binary_to_term_with_opts`]: [`EtfError::Decode`]
+/// for an empty or structurally malformed payload,
+/// [`EtfError::SizeLimitExceeded`] when the first term exceeds
+/// `limits.max_size_bytes`, [`EtfError::DepthLimitExceeded`] when it exceeds
+/// `limits.max_depth`, [`EtfError::SafeAtomRejected`] when `safe` is `true`
+/// and an atom in the term is not already in `atom_table`, and
+/// [`EtfError::AtomTableCapExceeded`] when decoding exhausts the global atom
+/// admission table.
 pub fn binary_to_term_used_with_opts(
     bytes: &[u8],
     safe: bool,
@@ -1089,6 +1132,16 @@ fn checked_prefix_len(
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_2`;
 /// `ERTS_DIST_EXT_BTT_SAFE` guard; `dest_len > 32*1024*1024` compressed-size
 /// guard.
+///
+/// # Errors
+///
+/// Returns [`EtfError::Decode`] for an empty or structurally malformed
+/// payload, [`EtfError::SizeLimitExceeded`] when the first term exceeds
+/// `limits.max_size_bytes`, [`EtfError::DepthLimitExceeded`] when it exceeds
+/// `limits.max_depth`, [`EtfError::SafeAtomRejected`] when `safe` is `true`
+/// and an atom in the term is not already in `atom_table`, and
+/// [`EtfError::AtomTableCapExceeded`] when decoding exhausts the global atom
+/// admission table.
 pub fn binary_to_term_with_opts(
     bytes: &[u8],
     safe: bool,

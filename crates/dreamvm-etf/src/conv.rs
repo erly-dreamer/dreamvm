@@ -99,6 +99,14 @@ pub fn etf_to_dream_in_domain(
 /// Used by `binary_to_term`, which runs in a `BifFn` shim with no `AtomTable`
 /// in scope. Atom identity comes from the canonical `erly_symbols::Atom`; only
 /// lookup by a node-local atom-table index is unavailable.
+///
+/// # Errors
+///
+/// Returns [`EtfError::UnsupportedTermShape`] for shapes with no DREAM
+/// analogue and [`EtfError::Decode`] for a term that is structurally
+/// invalid, such as a map with duplicate keys. Unlike [`etf_to_dream`], this
+/// path never produces [`EtfError::AtomTableCapExceeded`]: atom construction
+/// here is the infallible `pack(a, 0, 0)`, not a node atom-table intern.
 pub fn etf_to_dream_unindexed(etf: &EtfTerm) -> Result<Term, EtfError> {
     etf_to_dream_with(etf, &unindexed_atom, IdentityDecode::raw())
 }
@@ -112,6 +120,14 @@ pub fn etf_to_dream_unindexed(etf: &EtfTerm) -> Result<Term, EtfError> {
 /// instruction to invent a packed atom index from artifact bytes. Atoms are
 /// presented in ETF wire order, including identity-node and fun/record metadata
 /// atoms, and conversion stops immediately when the callback returns an error.
+///
+/// # Errors
+///
+/// Propagates whatever `mk_atom` returns for an atom it cannot bind (the
+/// caller's own error, unmodified). Independently of `mk_atom`, returns
+/// [`EtfError::UnsupportedTermShape`] for shapes with no DREAM analogue and
+/// [`EtfError::Decode`] for a term that is structurally invalid, such as a
+/// map with duplicate keys.
 pub fn etf_to_dream_with_atom(
     etf: &EtfTerm,
     mk_atom: &dyn Fn(&ErlAtom) -> Result<AtomIndex, EtfError>,
@@ -451,9 +467,15 @@ fn etf_to_dream_with(
 ///
 /// Encoding does not need an atom table. An `AtomIndex` carries its canonical
 /// `erly_symbols::Atom` identity, so the encoder reads the atom name directly
-/// from the term. Returns [`EtfError::UnsupportedTermShape`] for shapes DREAM
-/// cannot serialise. Compound terms are traversed with an explicit worklist, so
+/// from the term. Compound terms are traversed with an explicit worklist, so
 /// manually constructed deep terms do not consume the Rust call stack.
+///
+/// # Errors
+///
+/// Returns [`EtfError::UnsupportedTermShape`] for shapes DREAM cannot
+/// serialise (a `Repr::Resource` or other internal-only leaf with no ETF
+/// analogue). Use [`dream_to_etf_for_format`] where such leaves must render
+/// as a diagnostic placeholder instead of failing.
 pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
     dream_to_etf_inner(term)
 }
@@ -480,6 +502,15 @@ pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
 ///
 /// OTP source for port printing: `lib/stdlib/src/io_lib.erl::write1/4`,
 /// `is_port` guard -> `erlang:port_to_list(Term)` -> `"#Port<0.N>"`.
+///
+/// # Panics
+///
+/// The internal `expect` never fires in practice: it exists because the
+/// shared conversion core returns `Result`, but `DreamToEtfPolicy::Display`
+/// substitutes a placeholder for every leaf `DreamToEtfPolicy::Strict` would
+/// reject instead of returning `Err` (see `unsupported_leaf`), so this
+/// function is not reachable through any public-API input that produces an
+/// error.
 pub fn dream_to_etf_for_format(term: &Term) -> EtfTerm {
     dream_to_etf_inner_with_policy(term, DreamToEtfPolicy::Display)
         .expect("display conversion replaces unsupported leaves instead of returning errors")
