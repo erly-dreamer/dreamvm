@@ -1,4 +1,10 @@
 #![allow(missing_docs)]
+// This is a self-contained mock of the `Decode` trait/derive target used to
+// exercise the derive macro's generated code, not part of any crate's public
+// surface (integration tests are never rendered on docs.rs). Doc-comment
+// lints do not carry their usual value here; extend the existing
+// missing_docs allowance to match.
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 extern crate self as dreamvm_nif;
 
