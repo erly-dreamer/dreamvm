@@ -110,6 +110,15 @@ impl EmbeddedApplication {
     /// Every payload is checked against the canonical index before the handle
     /// can be installed. The manifest identity, index identity, and parsed
     /// `ebin/<name>.app` name/version must agree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplicationBundleError`] when `name` or `version` cannot form
+    /// a virtual path, the ZIP container or its generated index is malformed,
+    /// an entry is not a normalized relative path or lands outside the
+    /// supported trees, two entries name the same destination, an indexed
+    /// payload is absent or carries different metadata, or the manifest,
+    /// index, and `ebin/<name>.app` identities disagree.
     pub fn from_zip_bytes(
         name: impl Into<String>,
         version: impl Into<String>,
@@ -530,6 +539,11 @@ impl ApplicationBundle {
     }
 
     /// Build a bundle, rejecting duplicate application identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplicationBundleError::DuplicateApplication`] when two
+    /// applications in `applications` carry the same name.
     pub fn new(
         applications: impl IntoIterator<Item = EmbeddedApplication>,
     ) -> Result<Self, ApplicationBundleError> {

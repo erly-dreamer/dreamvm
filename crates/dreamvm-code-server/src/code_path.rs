@@ -582,6 +582,13 @@ impl CodePath {
     /// Decoding is transactional: malformed bytes return a typed error and
     /// leave any prior attachment unchanged. The image never becomes a code
     /// path entry; ordinary resolution always selects the raw source first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError`] when `bytes` are not a decodable boot image:
+    /// a bad magic or version, a section that violates the decode limits, or a
+    /// checksum that does not cover the payload. The prior attachment, if any,
+    /// is left in place.
     pub fn attach_boot_image(
         &mut self,
         bytes: impl Into<Arc<[u8]>>,
@@ -669,6 +676,11 @@ impl CodePath {
     /// when the last clone of this code path is dropped.
     ///
     /// Returns `Ok(None)` when no registered embedded archive contains `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`io::Error`] when the temporary directory or
+    /// the materialized file cannot be created or written.
     pub fn materialize_embedded_file(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         let Some(bytes) = self.embedded_read_file(path) else {
             return Ok(None);
@@ -912,8 +924,6 @@ impl CodePath {
         }
     }
 
-    /// Replace the entire path with `dirs`, in order (OTP `code:set_path/1`).
-    ///
     /// Replace the entire path with `dirs`, in order.
     ///
     /// Mirrors OTP's `code:set_path/1`.
@@ -1054,6 +1064,14 @@ impl CodePath {
     /// OTP's uncached loader fallback: a later success wins, otherwise the
     /// first failure is returned. `Ok(None)` therefore means every source was
     /// checked successfully and the module was absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleReadError`] when every path entry that could have held
+    /// the module failed operationally: an I/O failure reading a directory
+    /// entry, an unreadable or unsupported ZIP container, or an archive whose
+    /// shared reader was unavailable. The error names the path entry that
+    /// failed first.
     pub fn resolve_module(&self, module: &Atom) -> Result<Option<ResolvedModule>, ModuleReadError> {
         let timed = tracing::enabled!(
             target: "dreamvm_code_server::load",

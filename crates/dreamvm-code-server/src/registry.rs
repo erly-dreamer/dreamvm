@@ -771,6 +771,13 @@ impl CodeServer {
     /// Rejection leaves every existing generation untouched. `source_path`
     /// travels with the candidate so commit publishes executable code, durable
     /// metadata, and filename as one generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageModuleError`] when the module is loaded and sticky
+    /// (`StickyDirectory`), already has a candidate awaiting an `on_load`
+    /// decision (`PendingCandidate`), or has both callable slots occupied so
+    /// the old generation must be purged first (`NotPurged`).
     pub fn stage_module(
         &mut self,
         module: Arc<DreamModule>,
@@ -827,6 +834,14 @@ impl CodeServer {
     /// With no current generation this is a first load. Otherwise the complete
     /// current generation moves to old before the complete candidate becomes
     /// current. NIF interception is recorded here, never at stage time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PendingModuleError`] when the module has no staged candidate
+    /// (`NoCandidate`), the token belongs to another code server or an earlier
+    /// candidate (`StaleCandidate`), the candidate is still running its NIF
+    /// initialization callback (`NifLoadInFlight`), or its resource types
+    /// collide with the VM's resource table (`ResourceType`).
     pub fn commit_staged_module(
         &mut self,
         token: StagedModuleToken,
@@ -931,6 +946,12 @@ impl CodeServer {
     ///
     /// Aborting a first load removes the otherwise-empty registry entry, so it
     /// remains absent from current lookup and registry enumeration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PendingModuleError::NoCandidate`] when the module has no
+    /// staged candidate, or [`PendingModuleError::StaleCandidate`] when the
+    /// token belongs to another code server or an earlier candidate.
     pub fn abort_staged_module(
         &mut self,
         token: StagedModuleToken,
@@ -1181,6 +1202,13 @@ impl CodeServer {
     ///
     /// Rustler compatibility seam. Only the interpreter's Rustler load adapter
     /// should finalize this token; native extensions use ordinary assembly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleNifFinalizeError::Stale`] when the attempt no longer
+    /// owns the generation slot it began against, and
+    /// [`ModuleNifFinalizeError::ResourceType`] when a resource type in
+    /// `resources` is still searchable in this VM.
     #[doc(hidden)]
     pub fn finalize_module_nif_load(
         &mut self,

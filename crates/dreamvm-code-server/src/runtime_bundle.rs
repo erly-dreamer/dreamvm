@@ -161,6 +161,12 @@ impl RuntimeBundle {
     /// The ZIP must use DREAM's runtime layout, including at least one
     /// `lib/<application>/ebin/<file>` entry. Invalid containers and paths are
     /// rejected before the bundle can be installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeBundleError::InvalidOtpArchive`] when `otp_zip` is not
+    /// a readable runtime ZIP with the canonical `lib/<application>/ebin`
+    /// layout.
     pub fn otp(
         otp_zip: impl Into<Cow<'static, [u8]>>,
         applications: ApplicationBundle,
@@ -177,6 +183,13 @@ impl RuntimeBundle {
     ///
     /// Both ZIPs must use DREAM's runtime layout, including at least one
     /// `lib/<application>/ebin/<file>` entry each.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeBundleError::InvalidOtpArchive`] or
+    /// [`RuntimeBundleError::InvalidElixirArchive`] when the corresponding ZIP
+    /// is not a readable runtime archive with the canonical
+    /// `lib/<application>/ebin` layout.
     pub fn elixir(
         otp_zip: impl Into<Cow<'static, [u8]>>,
         elixir_zip: impl Into<Cow<'static, [u8]>>,
@@ -197,6 +210,15 @@ impl RuntimeBundle {
     ///
     /// This applies the same ZIP and layout checks as [`Self::otp`] and
     /// [`Self::elixir`], so compiled-in archives cannot bypass validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeBundleError`] when `profile` and the supplied archives
+    /// disagree: a required archive is absent or rooted elsewhere
+    /// (`MissingOtp`, `MissingElixir`), an archive is supplied to a profile
+    /// that excludes it (`UnexpectedOtp`, `UnexpectedElixir`), or an archive
+    /// is not a readable runtime ZIP with the canonical layout
+    /// (`InvalidOtpArchive`, `InvalidElixirArchive`).
     pub fn from_archives(
         profile: RuntimeProfile,
         otp: Option<EmbeddedArchive>,
@@ -273,6 +295,11 @@ impl RuntimeBundle {
     /// incompatible image must remain a typed raw-fallback decision when
     /// the code path selects the paired archive; it must not invalidate an
     /// otherwise usable runtime bundle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeBundleError::UnexpectedOtpBootImage`] when this bundle
+    /// carries no OTP archive for the image to pair with.
     pub fn with_otp_boot_image(
         mut self,
         bytes: impl Into<Arc<[u8]>>,

@@ -114,6 +114,14 @@ pub enum PrepareResolvedModuleError {
 /// live atom owner is touched. Every failure in that phase records a typed
 /// diagnostic and parses/lowers `resolved.bytes`; binding failure is returned
 /// directly and is never retried.
+///
+/// # Errors
+///
+/// Returns [`PrepareResolvedModuleError`] when the raw `.beam` fallback cannot
+/// be parsed (`RawParse`), names a module other than `expected`
+/// (`RawModuleName`), or fails IR lowering (`RawLower`), and when binding an
+/// admitted boot-image module against the live atom owner fails
+/// (`LiveBind`).
 pub fn prepare_resolved_module(
     expected: &Atom,
     resolved: &ResolvedModule,

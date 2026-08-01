@@ -329,7 +329,7 @@ pub fn by_module(module: &str) -> Option<&'static NifInterception> {
 ///   whose ABI could drift, so there is no external version to range-check.
 /// - The fake is narrowly triggered: the declaring crate must link an owned
 ///   `#[bif]`, automatic resource declaration, or explicit load callback. A
-///   bare empty `init!` gets the honest `{error, {load, not_supported}}`.
+///   bare empty `init!` gets `{error, {load, not_supported}}`.
 ///
 /// # Rustler compatibility only
 ///
