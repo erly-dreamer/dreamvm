@@ -557,7 +557,8 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 //     callable exports, matching OTP's inactive error-handler stubs/imports.
 //
 // `max_term_depth` and `max_term_size` are DREAM-specific extensions: callers
-// can cap raw payload size and nesting depth before decode begins. The default
+// can cap the decoded term's byte width and its nesting depth before decode
+// begins. The default
 // retains the 32 MiB COMPRESSED_EXT correctness bound
 // (`dest_len > 32*1024*1024` in `external.c`) but applies no depth policy.
 //
@@ -644,10 +645,13 @@ pub fn bif_binary_to_term_1(
 ///   code written against DREAM cannot silently "work" here and crash on
 ///   production OTP.
 ///
-/// - `{max_term_size, M}`: reject the payload if its raw byte count exceeds
-///   `M`. Same status and the same gate as `max_term_depth`. OTP's nearest
-///   analogue is the 32 MB `COMPRESSED_EXT` guard
-///   (`dest_len > 32*1024*1024` in `external.c`), which is not caller-settable.
+/// - `{max_term_size, M}`: reject the payload if the width of the decoded term
+///   exceeds `M` -- the version byte plus that term's body. Bytes trailing the
+///   first complete term are outside the bound, because `binary_to_term/2`
+///   stops there and never reads them. Same status and the same gate as
+///   `max_term_depth`. OTP's nearest analogue is the 32 MB `COMPRESSED_EXT`
+///   guard (`dest_len > 32*1024*1024` in `external.c`), which is not
+///   caller-settable.
 ///
 /// - `used`: return `{Term, BytesUsed}` instead of `Term`, where `BytesUsed` is
 ///   the number of input bytes the decode consumed (the version byte plus the
@@ -2835,7 +2839,7 @@ mod tests {
         );
     }
 
-    /// {max_term_size, M} rejects payloads whose raw byte count exceeds M.
+    /// {max_term_size, M} rejects a term whose encoded width exceeds M.
     ///
     /// Gated behind `dream_extensions` (ADR 0037). OTP analogy:
     /// `dest_len > 32*1024*1024` in external.c for COMPRESSED_EXT.
