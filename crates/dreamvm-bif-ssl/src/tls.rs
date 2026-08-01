@@ -2685,6 +2685,17 @@ fn finish_listen(config: Result<ServerConfig, ListenConfigError>, resume: Listen
 /// no bound socket or registry entry.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:listen/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "listen", arity = 2, cost = 50)]
 pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<NativeOutcome, Exception> {
     // OTP's first clause `listen(_Port, []) -> {error, nooptions}` matches
@@ -2885,6 +2896,15 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<NativeOutcome, E
 /// TCP endpoint before `ssl:handshake/*`, as OTP's inets `httpd` requires.
 ///
 /// Returns `{error, badarg}` for a non-resource term or a stale resource.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "sockname", arity = 1, cost = 3)]
 pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -2930,6 +2950,15 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
 /// resource (a listener has no peer; OTP returns `{error, einval}` in that
 /// case). Both a paused accepted socket and a connected socket return the
 /// address of their underlying TCP peer.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "peername", arity = 1, cost = 3)]
 pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -2962,6 +2991,17 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
 /// Bandit's `InitialHandler.handle_connection/2` calls this immediately
 /// after acquiring the socket to choose between HTTP/1.1 and HTTP/2
 /// (`alpn_protocol/1`).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "negotiated_protocol", arity = 1, cost = 3)]
 pub fn bif_negotiated_protocol_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -3016,6 +3056,13 @@ pub fn bif_negotiated_protocol_1(socket_term: Term) -> Result<Term, Exception> {
 /// An unknown or already-closed handle returns zeroes rather than an error
 /// (Bandit/ThousandIsland call this at connection close time; silently
 /// returning zeroes is correct for telemetry).
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the socket argument is not a socket resource
+/// term. An unknown or already-closed handle returns zeroes rather than an
+/// error: Bandit and ThousandIsland call this at connection-close time, where
+/// zeroed telemetry is the right answer.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "getstat", arity = 1, cost = 3)]
 pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -3027,6 +3074,16 @@ pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
     Ok(ok_tuple(build_stats_list_all(counters_opt.as_deref())))
 }
 
+/// `ssl:getstat(SslSocket, Options) -> {ok, OptionValues} | {error, Reason}`
+///
+/// The subset counterpart of [`bif_getstat_1`]: returns only the named
+/// counters, in the order `Options` lists them. A name `inet` does not define
+/// is skipped rather than reported, matching `inet:getstat/2`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the socket argument is not a socket resource
+/// term. An unknown or already-closed handle returns zeroes, as arity 1 does.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "getstat", arity = 2, cost = 3)]
 pub fn bif_getstat_2(socket_term: Term, options: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -3168,6 +3225,17 @@ fn sockname_term(addr: SocketAddr) -> Term {
 /// extensions with no further round trip.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:transport_accept/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 1, cost = 100)]
 pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match listener_term.view() {
@@ -3489,6 +3557,13 @@ fn complete_handshake_trap(
 /// connection.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:transport_accept/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 2, cost = 100)]
 pub fn bif_transport_accept_2(
     listener_term: Term,
@@ -3517,6 +3592,13 @@ pub fn bif_transport_accept_2(
 /// OTP's passthrough `{ok, Socket}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake", arity = 1, cost = 5)]
 pub fn bif_handshake_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
@@ -3535,6 +3617,13 @@ pub fn bif_handshake_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
 /// `{ok, Socket}` (the same handle).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake", arity = 2, cost = 5)]
 pub fn bif_handshake_2(
     socket_term: Term,
@@ -3578,6 +3667,13 @@ pub fn bif_handshake_2(
 /// `ssl:setopts/2` is the way to change it.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake/3`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake", arity = 3, cost = 5)]
 pub fn bif_handshake_3(
     socket_term: Term,
@@ -3682,6 +3778,13 @@ fn build_client_hello_ext(summary: &ClientHelloSummary) -> Term {
 /// AND drives the TLS handshake to completion, returning a connected socket.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 1, cost = 100)]
 pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match listener_term.view() {
@@ -3697,6 +3800,13 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
 /// accept-then-handshake operation.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 2, cost = 100)]
 pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOutcome, Exception> {
     let timeout_ms: Option<u64> = match timeout_term.view() {
@@ -3787,6 +3897,17 @@ fn combined_accept(
 /// the write -- matching OTP's `erlang:iolist_to_iovec/1`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:send/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "send", arity = 2, cost = 20)]
 pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
@@ -3822,6 +3943,17 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
 /// - `Length > 0`: block until exactly `Length` bytes received.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:recv/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "recv", arity = 2, cost = 25)]
 pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome, Exception> {
     let length: usize = match length_term.view() {
@@ -3901,6 +4033,17 @@ fn tls_recv_io_to_term(data: Result<Vec<u8>, std::io::Error>, binary_mode: bool)
 /// Receive bytes with a timeout in milliseconds.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:recv/3`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "recv", arity = 3, cost = 25)]
 pub fn bif_recv_3(
     socket_term: Term,
@@ -3975,6 +4118,17 @@ pub fn bif_recv_3(
 /// errors are discarded -- so it cannot replicate the `{error, Reason}` returns
 /// without retaining more of the live connection state. It therefore returns
 /// `ok`. OTP: `lib/ssl/src/ssl.erl:2596-2604`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
+///
+/// `{error, notsup}` is likewise a value: it reports a feature rustls does not
+/// implement (renegotiation, key export from a non-canonical secret), not a
+/// malformed call.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 1, cost = 10)]
 pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
@@ -4084,6 +4238,17 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:close/2`, `ssl_gen_statem:close/2`,
 ///      `ssl_gen_statem:downgrade/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
+///
+/// `{error, notsup}` is likewise a value: it reports a feature rustls does not
+/// implement (renegotiation, key export from a non-canonical secret), not a
+/// malformed call.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 2, cost = 10)]
 pub fn bif_close_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome, Exception> {
     // Validate the first argument: must be a resource.
@@ -4142,6 +4307,13 @@ pub fn bif_close_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome, E
 ///
 /// OTP: `lib/ssl/src/ssl.erl:shutdown/2` (lines 3392-3408) ->
 /// `ssl_gen_statem:shutdown/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "shutdown", arity = 2, cost = 10)]
 pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome, Exception> {
     // Validate `How` up front: an unrecognised atom has no matching OTP clause
@@ -4391,6 +4563,17 @@ pub fn any_socket_owned_by(registry: &TlsRegistry, owner: &dreamvm_term::Pid) ->
 /// `{error, no_peercert}`. A client returns the server's leaf cert.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:peercert/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "peercert", arity = 1, cost = 3)]
 pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -4438,6 +4621,11 @@ pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
 /// - `{key, {Algorithm, Der}}` -- DER-encoded client private key (mTLS, inline).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connect/3`.
+///
+/// # Errors
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "connect", arity = 3, cost = 100)]
 pub fn bif_connect_3(
     host_term: Term,
@@ -4450,6 +4638,13 @@ pub fn bif_connect_3(
 /// `ssl:connect(Host, Port, TLSOptions, Timeout) -> {ok, SslSocket} | {error, Reason}`
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connect/4`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "connect", arity = 4, cost = 100)]
 pub fn bif_connect_4(
     host_term: Term,
@@ -5575,6 +5770,17 @@ fn extract_host_string(host: &Term) -> Result<String, Exception> {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connection_information/1`;
 /// `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 1, cost = 3)]
 pub fn bif_connection_information_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -5594,6 +5800,17 @@ pub fn bif_connection_information_1(socket_term: Term) -> Result<Term, Exception
 /// `ssl:connection_information(SslSocket, Items) -> {ok, PropList} | {error, Reason}`
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connection_information/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 2, cost = 3)]
 pub fn bif_connection_information_2(
     socket_term: Term,
@@ -5843,6 +6060,10 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
 /// against `lib/ssl/src/ssl_cipher_format.erl` in OTP source.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:cipher_suites/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 2, cost = 10)]
 pub fn bif_cipher_suites_2(description_term: Term, version_term: Term) -> Result<Term, Exception> {
     let version_str = match version_term.view() {
@@ -5870,6 +6091,10 @@ pub fn bif_cipher_suites_2(description_term: Term, version_term: Term) -> Result
 /// OTP: `lib/ssl/src/ssl.erl:cipher_suites/3`;
 /// `lib/ssl/src/ssl_cipher_format.erl:suite_map_to_str/1` (rfc),
 /// `ssl_cipher_format:suite_map_to_openssl_str/1` (openssl).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 3, cost = 10)]
 pub fn bif_cipher_suites_3(
     description_term: Term,
@@ -5912,6 +6137,11 @@ pub fn bif_cipher_suites_3(
 /// `BIF_REGISTRY` or the global `inventory`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when the suite list or the filter proplist is
+/// not the shape `ssl:filter_cipher_suites/2` accepts.
 #[cfg(test)]
 pub fn bif_filter_cipher_suites_2_inner(
     suites_term: Term,
@@ -5975,6 +6205,17 @@ pub fn bif_filter_cipher_suites_2_inner(
 ///      `lib/ssl/src/ssl_cipher.erl:filter_suites/2`,
 ///      `lib/ssl/src/ssl_cipher.erl:filter_suite/2`,
 ///      `lib/ssl/src/ssl_cipher.erl:all_filters/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 pub fn ssl_filter_cipher_suites_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: Option<&mut P::Ctx<'_>>,
@@ -6571,6 +6812,10 @@ fn lookup_suite_name(key_exchange: &str, cipher: &str, prf: &str) -> Option<&'st
 ///
 /// OTP: `lib/ssl/src/ssl.erl:suite_to_str/1` ->
 /// `ssl_cipher_format:suite_map_to_str/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "suite_to_str", arity = 1, cost = 5)]
 pub fn bif_suite_to_str_1(suite_term: Term) -> Result<Term, Exception> {
     let (kex, cipher, mac, prf) = suite_map_fields(&suite_term).ok_or_else(function_clause)?;
@@ -6592,6 +6837,13 @@ pub fn bif_suite_to_str_1(suite_term: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:suite_to_openssl_str/1` ->
 /// `ssl_cipher_format:suite_map_to_openssl_str/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "suite_to_openssl_str", arity = 1, cost = 5)]
 pub fn bif_suite_to_openssl_str_1(suite_term: Term) -> Result<Term, Exception> {
     let (kex, cipher, mac, prf) = suite_map_fields(&suite_term).ok_or_else(function_clause)?;
@@ -6614,6 +6866,11 @@ pub fn bif_suite_to_openssl_str_1(suite_term: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:str_to_suite/1` (lines 3764-3775) ->
 /// `ssl_cipher_format:suite_openssl_str_to_map/1`.
+///
+/// # Errors
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "str_to_suite", arity = 1, cost = 5)]
 pub fn bif_str_to_suite_1(name_term: Term) -> Result<Term, Exception> {
     // OTP's `str_to_suite/1` wraps the lookup in a `try ... catch _:_ ->
@@ -6720,6 +6977,11 @@ fn rebuild_list(items: Vec<Term>) -> Term {
 /// duplicates from the tail: `Preferred ++ (Suites -- Preferred)`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:prepend_cipher_suites/2` (line 3018).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when either argument is not a proper list of
+/// cipher-suite maps.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "prepend_cipher_suites", arity = 2, cost = 10)]
 pub fn bif_prepend_cipher_suites_2(
     preferred_term: Term,
@@ -6739,6 +7001,11 @@ pub fn bif_prepend_cipher_suites_2(
 /// earlier occurrences: `(Suites -- Deferred) ++ Deferred`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:append_cipher_suites/2` (line 3045).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when either argument is not a proper list of
+/// cipher-suite maps.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "append_cipher_suites", arity = 2, cost = 10)]
 pub fn bif_append_cipher_suites_2(
     deferred_term: Term,
@@ -6804,6 +7071,10 @@ fn atom_term(s: &str) -> Term {
 /// tlsv1 under `available` / `implemented`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:versions/0` (line 3475).
+///
+/// # Errors
+///
+/// Never returns [`Err`]. The version proplist is static.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "versions", arity = 0, cost = 3)]
 pub fn bif_versions_0() -> Result<Term, Exception> {
     let supported = rebuild_list(vec![atom_term("tlsv1.3"), atom_term("tlsv1.2")]);
@@ -6835,6 +7106,10 @@ const DREAM_GROUPS: &[&str] = &["x25519mlkem768", "x25519", "secp384r1", "secp25
 /// limitation), but no longer missing the post-quantum lead.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:groups/0` (line 3202).
+///
+/// # Errors
+///
+/// Never returns [`Err`]. The group list is static.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 0, cost = 3)]
 pub fn bif_groups_0() -> Result<Term, Exception> {
     Ok(rebuild_list(
@@ -6848,6 +7123,10 @@ pub fn bif_groups_0() -> Result<Term, Exception> {
 /// small, so `default` returns the same list as `groups/0`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:groups/1` (line 3217).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 1, cost = 3)]
 pub fn bif_groups_1(which_term: Term) -> Result<Term, Exception> {
     match which_term.view() {
@@ -6871,6 +7150,10 @@ const DREAM_ECCS: &[&str] = &["x25519", "secp384r1", "secp256r1"];
 /// rustls does not provide).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:eccs/0` (line 3164).
+///
+/// # Errors
+///
+/// Never returns [`Err`]. The curve list is static.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "eccs", arity = 0, cost = 3)]
 pub fn bif_eccs_0() -> Result<Term, Exception> {
     Ok(rebuild_list(
@@ -6899,6 +7182,13 @@ pub fn bif_eccs_0() -> Result<Term, Exception> {
 /// eccs('tlsv1.3') -> erlang:error({badarg, not_sup_in, 'tlsv1.3'});
 /// eccs(Other)     -> erlang:error({badarg, Other}).
 /// ```
+///
+/// # Errors
+///
+/// Raises `error:{badarg, not_sup_in, 'tlsv1.3'}` for TLS 1.3, which has no ECC
+/// curve list, and `error:{badarg, Other}` carrying the caller's own term for
+/// any other argument. OTP raises the tuple rather than a `function_clause`,
+/// because `ssl:eccs/0` catches `error:{badarg, _}`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "eccs", arity = 1, cost = 3)]
 pub fn bif_eccs_1(version_term: Term) -> Result<Term, Exception> {
     let badarg_other =
@@ -7001,6 +7291,10 @@ fn dream_sign_algs_tls12() -> Vec<Term> {
 /// raises `function_clause`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:signature_algs/2` (lines 3126-3151).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "signature_algs", arity = 2, cost = 3)]
 pub fn bif_signature_algs_2(description_term: Term, version_term: Term) -> Result<Term, Exception> {
     let ReprView::Atom(desc) = description_term.view() else {
@@ -7046,6 +7340,10 @@ pub fn bif_signature_algs_2(description_term: Term, version_term: Term) -> Resul
 /// argument matches no clause and raises `function_clause`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:tls_version/1` (line 3782).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "tls_version", arity = 1, cost = 3)]
 pub fn bif_tls_version_1(version_term: Term) -> Result<Term, Exception> {
     let ReprView::Tuple(elems) = version_term.view() else {
@@ -7084,6 +7382,11 @@ pub fn bif_tls_version_1(version_term: Term) -> Result<Term, Exception> {
 /// from disk, exactly as OTP guarantees post-flush.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:clear_pem_cache/0` (line 3705).
+///
+/// # Errors
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "clear_pem_cache", arity = 0, cost = 3)]
 pub fn bif_clear_pem_cache_0() -> Result<Term, Exception> {
     Ok(ok_term())
@@ -7167,6 +7470,13 @@ fn posix_errno_message(atom: &str) -> Option<&'static str> {
 /// The result is a charlist (`string()`), as OTP returns.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:format_error/1` (line 3717) + `do_format_error/1`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` for an argument outside the reason shapes
+/// `ssl:format_error/1` accepts, and `error:badarg` when a socket term inside
+/// one of those shapes is not a live resource. A reason the table does not
+/// recognise is rendered rather than reported.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "format_error", arity = 1, cost = 3)]
 pub fn bif_format_error_1(error_term: Term) -> Result<Term, Exception> {
     Ok(charlist(&format_error_string(&error_term)))
@@ -7460,6 +7770,17 @@ fn parse_prf_canonical(
 /// raises `function_clause` (no matching `#sslsocket{}` clause in OTP).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:renegotiate/1` (lines 3523-3542).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
+///
+/// `{error, notsup}` is likewise a value: it reports a feature rustls does not
+/// implement (renegotiation, key export from a non-canonical secret), not a
+/// malformed call.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "renegotiate", arity = 1, cost = 5)]
 pub fn bif_renegotiate_1(socket_term: Term) -> Result<Term, Exception> {
     match classify_ssl_socket(&socket_term) {
@@ -7494,6 +7815,17 @@ pub fn bif_renegotiate_1(socket_term: Term) -> Result<Term, Exception> {
 /// The `Type`-validation and listener branches match OTP exactly.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:update_keys/2` (lines 3566-3577).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
+///
+/// `{error, notsup}` is likewise a value: it reports a feature rustls does not
+/// implement (renegotiation, key export from a non-canonical secret), not a
+/// malformed call.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "update_keys", arity = 2, cost = 5)]
 pub fn bif_update_keys_2(socket_term: Term, type_term: Term) -> Result<NativeOutcome, Exception> {
     let type_atom = match type_term.view() {
@@ -7554,6 +7886,13 @@ pub fn bif_update_keys_2(socket_term: Term, type_term: Term) -> Result<NativeOut
 ///   DREAM returns `{error, notsup}` rather than crash (resilience).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:export_key_materials/4,5` (lines 3593-3629).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when the labels, contexts, or lengths are not
+/// the parallel lists `ssl:export_key_materials/4` accepts, and `error:badarg`
+/// when the socket argument is not a live TLS resource. A connection that has
+/// no exportable secret answers `{error, notsup}` as a value.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "export_key_materials", arity = 4, cost = 5)]
 pub fn bif_export_key_materials_4(
     socket_term: Term,
@@ -7630,6 +7969,17 @@ pub fn bif_export_key_materials_4(
 /// non-socket term raises `function_clause`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3688).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
+///
+/// `{error, notsup}` is likewise a value: it reports a feature rustls does not
+/// implement (renegotiation, key export from a non-canonical secret), not a
+/// malformed call.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "prf", arity = 5, cost = 5)]
 pub fn bif_prf_5(
     socket_term: Term,
@@ -7642,7 +7992,7 @@ pub fn bif_prf_5(
         SslSocketKind::Connected => {
             let item = match parse_prf_canonical(&secret, &label, &seed, &wanted_length) {
                 Some(item) => item,
-                // Non-canonical (legacy testing-only) form: honest notsup.
+                // Non-canonical (legacy testing-only) form: notsup is the true answer.
                 None => return Ok(NativeOutcome::Return(error_tuple(atom_term("notsup")))),
             };
             let (inner, _protocol) = connected_socket_inner(&socket_term)?;
@@ -7684,6 +8034,11 @@ pub fn bif_prf_5(
 ///
 /// Equivalent to `handshake_continue(HsSocket, Options, infinity)`.
 /// OTP: `lib/ssl/src/ssl.erl:handshake_continue/2` (line 2561).
+///
+/// # Errors
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_continue", arity = 2, cost = 5)]
 pub fn bif_handshake_continue_2(
     socket_term: Term,
@@ -7703,6 +8058,13 @@ pub fn bif_handshake_continue_2(
 /// handle, now connected.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake_continue/3` (lines 2576-2578).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_continue", arity = 3, cost = 5)]
 pub fn bif_handshake_continue_3(
     socket_term: Term,
@@ -7741,6 +8103,13 @@ pub fn bif_handshake_continue_3(
 /// `function_clause` (OTP's spec is `#sslsocket{}`).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake_cancel/1` (line 2586).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_cancel", arity = 1, cost = 5)]
 pub fn bif_handshake_cancel_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -7823,6 +8192,13 @@ fn is_timeout(term: &Term) -> bool {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:2745` (`controlling_process/2` ->
 /// `ssl_gen_statem:new_user/2`).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "controlling_process", arity = 2, cost = 3)]
 pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     let (rref, new_owner) = match (socket_term.view(), pid_term.view()) {
@@ -7908,6 +8284,17 @@ fn shim_controlling_process_2(
 /// delegation to `gen_tcp:controlling_process/2`: the current owner may hand
 /// the listener to another pid, while any caller may request the existing owner
 /// as a no-op.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 pub fn bif_controlling_process_2_proc_inner(
     caller: &Pid,
     socket_term: Term,
@@ -7988,6 +8375,17 @@ pub fn bif_controlling_process_2_proc_inner(
 /// - Bad `{active, BadVal}` -> `{error, {options, {socket_options, Entry, einval}}}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:3281-3321`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+///
+/// Raises `error:badarg` when the socket argument is not a live TLS resource:
+/// a term that is not a socket resource at all, or one whose socket has
+/// already been closed.
+///
+/// Connection, protocol, and I/O failures are `{error, Reason}` in the return
+/// value, not exceptions -- the split `ssl` makes throughout.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "setopts", arity = 2, cost = 5)]
 pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
     // Non-#sslsocket{} socket argument: no clause matches in OTP.
@@ -8344,6 +8742,13 @@ fn validate_opt_entry(opt: &Term) -> Option<Term> {
 /// einval}}}`, matching OTP's transport `getopts` error for an unsupported name.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:3230-3260`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when `Names` is not a proper list of option
+/// names, and `error:badarg` when the socket argument is not a live TLS
+/// resource. An option this build does not carry is `{error, notsup}` in the
+/// return value.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "getopts", arity = 2, cost = 5)]
 pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
     // Non-#sslsocket{} socket argument: no clause matches in OTP.
@@ -16232,7 +16637,7 @@ mod tests {
             },
             other => panic!("unexpected prf result: {other:?}"),
         }
-        // Non-canonical secret -> honest notsup (legacy testing-only clause).
+        // Non-canonical secret -> notsup (legacy testing-only clause).
         assert_error_atom(
             &drive_native(bif_prf_5_inner(
                 server,

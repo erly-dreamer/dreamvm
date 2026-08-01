@@ -477,6 +477,12 @@ pub(crate) fn bad_cert_reason(err: &rustls::Error) -> &'static str {
 /// MUST be called from a multi-thread tokio worker: it `block_in_place`s on the
 /// native-callback one-shot while the scheduler (a separate thread) runs the fun
 /// and fulfils it.
+///
+/// # Errors
+///
+/// Returns `Err(display)` when the user's `verify_fun` rejects the chain, or
+/// when the on-VM apply itself fails. The string is the rejection rendered for
+/// the test seam; the TLS path turns the same rejection into an alert.
 #[doc(hidden)]
 pub fn drive_verify_fun_over_chain(
     handle: &NativeCallbackHandle,
@@ -510,6 +516,11 @@ pub fn drive_verify_fun_over_chain(
 /// fun runs ONLY on a `{bad_cert, _}` event, gets `[{bad_cert, Reason}]`, and
 /// returns a boolean). Exposed (hidden) so an end-to-end test can drive the
 /// on-VM apply of a real bare-fun `.beam` fixture.
+///
+/// # Errors
+///
+/// Returns `Err(display)` on the same two conditions as
+/// [`drive_verify_fun_over_chain`], under the arity-1 contract.
 #[doc(hidden)]
 pub fn drive_bare_verify_fun_over_chain(
     handle: &NativeCallbackHandle,

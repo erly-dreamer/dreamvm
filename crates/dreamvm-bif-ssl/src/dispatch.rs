@@ -579,6 +579,17 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Exception`](dreamvm_error::Exception) the BIF body raised:
+    /// `error:function_clause` for an argument outside the shape `ssl.erl`'s clause
+    /// head accepts, and `error:badarg` for a socket term that is not a live TLS
+    /// resource. Connection and protocol failures are `{error, Reason}` values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bif` does not index a [`BifEntry`] in [`BIF_REGISTRY`].
     pub fn dispatch(
         &self,
         bif: BifRef,
@@ -655,6 +666,15 @@ impl SslHoBifTable {
     ///
     /// Generic over `P` (not `dyn`) because the BIF body must name
     /// `P::Ctx<'_>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Exception`](dreamvm_error::Exception) the filter closure or
+    /// the BIF body raised.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` does not index this table's higher-order registry.
     pub fn dispatch<P: dreamvm_bif_traits::BifProcess + ?Sized>(
         &self,
         idx: usize,
