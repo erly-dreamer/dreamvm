@@ -190,10 +190,15 @@ arm (not `#[from]`) per the family convention.
 ### Re-exports
 
 Every workspace type this crate's public surface hands a caller is
-nameable from the crate root, so nobody needs a second dependency to
-spell something they were given (enforced by
-`cargo xtask check-reexports`).
+nameable from the crate root -- including the types reachable one
+step further in, as a public field or variant payload of a type the
+client itself hands over -- so nobody needs a second dependency to
+spell something they were given (`cargo xtask check-reexports`
+enforces the first step of that; the second is reviewed).
 
+- The `erly-sys` codec surface, including `DateTime` -- the type of
+  `Statistics::start_time` and `Statistics::current_time`, so matching
+  on a field of the `StatisticsReply` this crate returns needs it.
 - `ConnectOptions`, `DistTokioError` (from `erly-erldist-tokio`) --
   `DistTokioError` is the `Connect` error payload; `ConnectOptions` is a
   `connect` argument.

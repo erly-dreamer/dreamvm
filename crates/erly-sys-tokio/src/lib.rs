@@ -92,9 +92,13 @@ pub use error::SysTokioClientError;
 // Re-export the sans-io sibling's public surface so tokio-client callers do
 // not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
+//
+// `DateTime` is here because it is the type of `Statistics::start_time`
+// and `Statistics::current_time`: without it a caller cannot name a
+// field of the `StatisticsReply` this crate hands back.
 pub use erly_sys::{
-    LogFlag, LogReply, RpcEnvelope, Statistics, StatisticsFlag, StatisticsReply, SysError,
-    SysState, SysStatus, SysTimeout, TermDescription, TraceFlag, encode_change_code_call,
+    DateTime, LogFlag, LogReply, RpcEnvelope, Statistics, StatisticsFlag, StatisticsReply,
+    SysError, SysState, SysStatus, SysTimeout, TermDescription, TraceFlag, encode_change_code_call,
     encode_change_code_with_timeout_call, encode_get_log_call, encode_get_state_call,
     encode_get_state_with_timeout_call, encode_get_status_call,
     encode_get_status_with_timeout_call, encode_log_call, encode_log_with_timeout_call,
