@@ -1848,7 +1848,8 @@ impl ProcessKernel {
                     RegName::Port(_) => None,
                 }),
             SendDest::LocalAliasRef { alias_ref } => {
-                self.table.deliver_external_alias(&alias_ref, msg, false);
+                self.table
+                    .deliver_external_alias(&alias_ref, msg, None, false);
                 return;
             }
             SendDest::RemotePid(_) | SendDest::RemoteName { .. } | SendDest::AliasRef { .. } => {

@@ -4175,10 +4175,10 @@ impl ProcessTable {
                 // -- the reply vanished and the call timed out (the
                 // `application_controller`/`ct_run` boot blocker B-CT-AC).
                 //
-                // OTP citation: `dist.c:1675-1681` (erts_dsig_send_alias_msg
-                // emit path selects DOP_ALIAS_SEND when the target is an alias
-                // ref whose node differs from `erts_this_node`; a local ref
-                // carries `erts_this_node` and never takes that branch).
+                // OTP citation: `erts_dsig_send_msg` selects DOP_ALIAS_SEND
+                // (`is_external_ref(remote)`) when the target is an alias ref
+                // whose node differs from `erts_this_node`; a local ref
+                // carries `erts_this_node` and never takes that branch.
                 if r.local_parts(&self.identity_domain).is_none() {
                     // Remote alias: queue an outbound alias send. The daemon
                     // flush emits DOP_ALTACT_SIG_SEND with the PRIO flag when
@@ -4188,8 +4188,13 @@ impl ProcessTable {
                     // priority-alias state lives on the OWNING node, so we
                     // cannot (and per OTP must not) gate it locally on
                     // `is_priority_alias` -- the receiver downgrades it.
-                    // seq_trace token is not propagated for alias sends
-                    // (DOP_ALIAS_SEND_TT exists but is outside this scope).
+                    //
+                    // The sender's active token rides along exactly as it does
+                    // for the `{Name, Node}` arm above: `erts_dsig_send_msg`
+                    // computes `send_token` once and picks
+                    // `DOP_ALIAS_SEND_TT` over `DOP_ALIAS_SEND` from it, or
+                    // sets `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` on the op-37 form.
+                    // The flush decides the opcode from this field's presence.
                     self.pending_dist_sends.push(PendingDistSend {
                         target: DistSendTarget::AliasRef {
                             alias: r.clone(),
@@ -4197,7 +4202,7 @@ impl ProcessTable {
                         },
                         from: sender_dream_pid.clone(),
                         msg: detach_remote_msg(msg),
-                        trace_token: None,
+                        trace_token: sender_token,
                     });
                     return Ok(None);
                 }
@@ -7008,23 +7013,49 @@ impl ProcessTable {
     ///
     /// This is the semantic door for `DOP_ALIAS_SEND` and the message arm of
     /// `DOP_ALTACT_SIG_SEND`: it resolves the node-global alias, gates EEP-76
-    /// priority on the alias kind, preserves tokenless user-send reset
-    /// semantics, and routes a process alias to its current scheduler owner.
-    /// Channel aliases retain their one-shot completion behavior. An absent
-    /// alias is a silent drop.
+    /// priority on the alias kind, classifies the receiver's seq_trace-token
+    /// action from the wire token, and routes a process alias to its current
+    /// scheduler owner. Channel aliases retain their one-shot completion
+    /// behavior. An absent alias is a silent drop.
+    ///
+    /// `wire_token` is the raw ETF token term carried by `DOP_ALIAS_SEND_TT`
+    /// (op 34, `token = tuple[4]`) or by `DOP_ALTACT_SIG_SEND` (op 37) with the
+    /// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit set, and `None` for the tokenless
+    /// forms (op 33, and op 37 without the TOKEN bit) that OTP queues with a
+    /// `NIL` token. An alias send is a USER message, so the classification is
+    /// the same three-way one [`Self::deliver_external_user`] documents:
+    /// INSTALL a decodable token, RESET otherwise -- never PRESERVE.
+    ///
+    /// Callers with no wire in front of them (a native-host or off-VM send to a
+    /// local alias) pass `None`: a tokenless local user send resets the
+    /// receiver's token exactly as a tokenless inbound one does.
+    ///
+    /// OTP reference: `dist.c` `case DOP_ALIAS_SEND_TT` and the
+    /// `DOP_ALTACT_SIG_SEND` message arm both reach
+    /// `erts_proc_sig_send_dist_altact_msg(from, to, edep, ede_hfrag, token,
+    /// prio)`, whose `token` argument is this parameter.
     #[doc(hidden)]
-    pub fn deliver_external_alias(&mut self, alias: &DreamRef, msg: Term, priority: bool) -> bool {
+    pub fn deliver_external_alias(
+        &mut self,
+        alias: &DreamRef,
+        msg: Term,
+        wire_token: Option<Term>,
+        priority: bool,
+    ) -> bool {
         if alias.local_parts(&self.identity_domain).is_none() {
             return false;
         }
         if let Some(owner) = self.resolve_alias(alias) {
             let is_prio = priority && self.is_priority_alias(alias);
+            let decoded = wire_token
+                .as_ref()
+                .and_then(SeqTraceToken::try_from_dist_term);
             return self
                 .deliver_alias_msg_routed(
                     owner,
                     alias.clone(),
                     msg,
-                    MsgToken::from_user_send(None),
+                    MsgToken::from_user_send(decoded),
                     true,
                     is_prio,
                 )
@@ -7037,26 +7068,33 @@ impl ProcessTable {
         false
     }
 
-    /// Priority-aware form of [`Self::deliver_external`] (EEP-76). Delivers a
-    /// tokenless (`am_undefined` / PRESERVE) inbound-distribution message to a
-    /// local `target`, inserting it into the mailbox's priority prefix when
-    /// `priority` is set. Used by the dist alias-send apply path for a remote
+    /// Priority-aware form of [`Self::deliver_external_user`] (EEP-76).
+    ///
+    /// Delivers an inbound-distribution USER message to a local `target`,
+    /// inserting it into the mailbox's priority prefix when `priority` is set.
+    /// Used by the dist alias-send apply path for a remote
     /// `erlang:send(PrioAlias, Msg, [priority])` that arrived as
     /// `DOP_ALTACT_SIG_SEND` with the PRIO flag: the caller has already
     /// confirmed the resolved alias is an active priority alias (OTP's
     /// receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate), so `priority` here is
-    /// the already-gated verdict. With `priority == false` this is
-    /// byte-identical to [`Self::deliver_external`].
-    pub fn deliver_external_prio(&mut self, target: &Pid, msg: Term, priority: bool) -> bool {
-        // Inbound dist ALIAS_SEND (a gen_server reply / `Task.await` ref, or an
-        // EEP-76 priority-alias send) is a plain USER message and carries no wire
-        // seq_trace token, so OTP attaches `NIL` -- a token-holding receiver
-        // RESETS its active token to `[]` on receive (`dist.c` alias-send path ->
-        // `erts_queue_message` with a `NIL` token). Map the tokenless case through
-        // `from_user_send` (`None` -> `Nil`), matching the local user-send reset
-        // and `deliver_external_user` below; the prior `from_opt(None)`
-        // (`am_undefined` / PRESERVE) was the inbound-dist reset residual (#96a).
-        if !self.send_msg_token_prio(target, &msg, MsgToken::from_user_send(None), priority) {
+    /// the already-gated verdict.
+    ///
+    /// `wire_token` classifies the receiver's seq_trace-token action exactly as
+    /// in [`Self::deliver_external_user`]: `Some` (an op-34 `DOP_ALIAS_SEND_TT`
+    /// or op-37 TOKEN-flagged control tuple) INSTALLs, `None` (the tokenless
+    /// forms OTP queues with a `NIL` token) RESETs. A user message never
+    /// preserves.
+    pub fn deliver_external_user_prio(
+        &mut self,
+        target: &Pid,
+        msg: Term,
+        wire_token: Option<Term>,
+        priority: bool,
+    ) -> bool {
+        let decoded = wire_token
+            .as_ref()
+            .and_then(SeqTraceToken::try_from_dist_term);
+        if !self.send_msg_token_prio(target, &msg, MsgToken::from_user_send(decoded), priority) {
             return false;
         }
         self.wake_external_delivery(target);
@@ -7177,14 +7215,7 @@ impl ProcessTable {
         msg: Term,
         wire_token: Option<Term>,
     ) -> bool {
-        let decoded = wire_token
-            .as_ref()
-            .and_then(SeqTraceToken::try_from_dist_term);
-        if !self.send_msg_token_prio(target, &msg, MsgToken::from_user_send(decoded), false) {
-            return false;
-        }
-        self.wake_external_delivery(target);
-        true
+        self.deliver_external_user_prio(target, msg, wire_token, false)
     }
 
     // -----------------------------------------------------------------------
@@ -10042,7 +10073,7 @@ mod tests {
     /// (`erlang:alias([priority])`) -- OTP's `prio & ERTS_ML_FLG_PRIO_ALIAS`
     /// receiver-side gate. A priority send to an ORDINARY alias is ordinary.
     #[test]
-    fn deliver_external_prio_honours_priority_only_for_a_priority_alias() {
+    fn deliver_external_user_prio_honours_priority_only_for_a_priority_alias() {
         // -- Priority alias: the message jumps ahead of a queued ordinary one.
         let mut t = table();
         let owner = t.spawn(SpawnOpts::default());
@@ -10058,7 +10089,7 @@ mod tests {
         let is_prio = wire_prio && t.is_priority_alias(&prio_alias);
         assert!(is_prio, "an active priority alias passes the gate");
         let resolved = t.resolve_alias(&prio_alias).expect("alias resolves");
-        assert!(t.deliver_external_prio(&resolved, Term::from(99i64), is_prio));
+        assert!(t.deliver_external_user_prio(&resolved, Term::from(99i64), None, is_prio));
         assert_eq!(
             t.get(&owner).expect("owner").inbox.peek_all(),
             vec![Term::from(99i64), Term::from(1i64)],
@@ -10079,7 +10110,7 @@ mod tests {
         let is_prio = wire_prio && t.is_priority_alias(&plain_alias);
         assert!(!is_prio, "an ordinary alias fails the priority gate");
         let resolved = t.resolve_alias(&plain_alias).expect("alias resolves");
-        assert!(t.deliver_external_prio(&resolved, Term::from(99i64), is_prio));
+        assert!(t.deliver_external_user_prio(&resolved, Term::from(99i64), None, is_prio));
         assert_eq!(
             t.get(&owner).expect("owner").inbox.peek_all(),
             vec![Term::from(1i64), Term::from(99i64)],
@@ -10965,7 +10996,7 @@ mod tests {
     // silently dropping the message.  The local alias_table is not consulted
     // because the ref belongs to a different node.
     //
-    // OTP citation: dist.c:1675-1681 (erts_dsig_send_alias_msg emit path).
+    // OTP citation: `erts_dsig_send_msg`'s `is_external_ref(remote)` branch.
     // -----------------------------------------------------------------------
 
     /// A remote alias ref (node != local) is queued as `DistSendTarget::AliasRef`
@@ -11047,6 +11078,50 @@ mod tests {
             }
             other => panic!("expected AliasRef, got {other:?}"),
         }
+    }
+
+    /// A `seq_trace`d send to a remote alias carries the sender's active token
+    /// onto the queued `DistSendTarget::AliasRef`, exactly as the `{Name, Node}`
+    /// arm does.
+    ///
+    /// `erts_dsig_send_msg` computes `send_token` once per send and lets it pick
+    /// `DOP_ALIAS_SEND_TT` (op 34) over `DOP_ALIAS_SEND` (op 33), or set
+    /// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` on the op-37 form. DREAM parked the alias
+    /// entry with `trace_token: None`, so a traced `gen_server:call` reply --
+    /// which is an alias send to the caller's `[alias|Ref]` tag -- lost the
+    /// trace at the node boundary.
+    #[test]
+    fn deliver_send_remote_alias_ref_carries_the_sender_seq_trace_token() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        t.get_mut(&caller)
+            .expect("caller resident")
+            .flags
+            .seq_trace_token = Some(SeqTraceToken {
+            label: Term::int(77),
+            serial_curr: 4,
+            send: true,
+            ..Default::default()
+        });
+
+        let remote_node = "peer@host".parse::<Atom>().expect("valid atom");
+        let remote_ref = ErlRef::new(remote_node, 1, &[42, 0, 0]).expect("valid remote ref");
+        let to = Term::reference(DreamRef::external(remote_ref));
+
+        t.deliver_send(&caller, &to, &Term::from(99i64), false)
+            .expect("remote alias must not raise badarg");
+
+        let pending = t.take_pending_dist_sends();
+        assert_eq!(pending.len(), 1);
+        let token = pending[0]
+            .trace_token
+            .as_ref()
+            .expect("the sender's active token must ride the queued alias send");
+        assert_eq!(token.label, Term::int(77), "label must survive");
+        assert_eq!(
+            token.serial_curr, 5,
+            "the token must be serial-updated for the send, as the {{Name, Node}} arm is"
+        );
     }
 
     /// A local alias ref (node == local "nonode@nohost") resolves via
@@ -11504,7 +11579,7 @@ mod tests {
         sender_table.install_inbox_directory(directory);
         sender_table.insert_alias(alias.clone(), owner);
 
-        assert!(sender_table.deliver_external_alias(&alias, Term::from(124i64), false));
+        assert!(sender_table.deliver_external_alias(&alias, Term::from(124i64), None, false));
         owner_inbox.ingest();
         assert_eq!(owner_inbox.message_len(), 0);
         match owner_inbox.signal_iter().next() {

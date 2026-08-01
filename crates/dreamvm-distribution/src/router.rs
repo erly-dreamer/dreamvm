@@ -1032,7 +1032,18 @@ pub fn collect_dist_events_for_recipient(
         //
         // OTP citation: `dist.c:2555-2576` (receive handler).
         // -------------------------------------------------------------------
-        DistMessage::AliasSend { alias, message, .. } => {
+        DistMessage::AliasSend {
+            alias,
+            message,
+            trace_token,
+            ..
+        } => {
+            // op 34 (`DOP_ALIAS_SEND_TT`) carries `token = tuple[4]`; op 33
+            // carries none and OTP substitutes `NIL`. Decode before the payload
+            // so a malformed token surfaces the same way a malformed payload
+            // does.
+            let token_term =
+                decode_optional_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
             match decode_inbound_payload(message, atom_table, identity_domain) {
                 Ok(Some(dream_msg)) => {
                     inbox.push(DistEvent::AliasSend {
@@ -1044,6 +1055,7 @@ pub fn collect_dist_events_for_recipient(
                         // the wire: always ordinary. A priority alias-send arrives
                         // as DOP_ALTACT_SIG_SEND (op 37) instead.
                         priority: false,
+                        trace_token: token_term.map(transfer_term),
                     });
                     Ok(true)
                 }
@@ -1277,12 +1289,23 @@ pub fn collect_dist_events_for_recipient(
                     // only honours it when the resolved alias is itself an active
                     // priority alias (OTP's receiver-side `prio &
                     // ERTS_ML_FLG_PRIO_ALIAS` gate).
+                    //
+                    // The TOKEN flag applies to the alias target exactly as it
+                    // does to the pid and name targets: OTP reads `token` once
+                    // for the whole opcode and passes it to
+                    // `erts_proc_sig_send_dist_altact_msg`.
+                    let token_term = decode_optional_trace_token(
+                        altact_trace_token.as_ref(),
+                        atom_table,
+                        identity_domain,
+                    )?;
                     match decode_inbound_payload(payload, atom_table, identity_domain)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::AliasSend {
                                 alias: admitted_local_ref(alias.clone(), identity_domain)?,
                                 msg: transfer_term(dream_msg),
                                 priority: *prio,
+                                trace_token: token_term.map(transfer_term),
                             });
                             Ok(true)
                         }
@@ -1330,6 +1353,14 @@ pub fn collect_dist_events_for_recipient(
                 // OTP: dist.c:2654-2683 (NAME flag -> whereis; drop if not an
                 // internal pid; EXIT flag -> erts_proc_sig_send_dist_exit).
                 (true, AltactTarget::Name(name)) => {
+                    // Same single opcode-level token the pid-targeted exit
+                    // installs: `erts_proc_sig_send_dist_exit` receives it for
+                    // every target form.
+                    let token_term = decode_optional_trace_token(
+                        altact_trace_token.as_ref(),
+                        atom_table,
+                        identity_domain,
+                    )?;
                     let reason_term = decode_exit_reason(payload, atom_table, identity_domain)?;
                     inbox.push(DistEvent::RegExit {
                         name: name.as_str().to_owned(),
@@ -1338,6 +1369,7 @@ pub fn collect_dist_events_for_recipient(
                             .expect("exit sender classified above")
                             .clone(),
                         reason: transfer_term(reason_term),
+                        trace_token: token_term.map(transfer_term),
                     });
                     Ok(true)
                 }
@@ -1349,12 +1381,18 @@ pub fn collect_dist_events_for_recipient(
                 // OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag
                 // -> erts_proc_sig_send_dist_exit resolves the alias owner).
                 (true, AltactTarget::Alias(alias)) => {
+                    let token_term = decode_optional_trace_token(
+                        altact_trace_token.as_ref(),
+                        atom_table,
+                        identity_domain,
+                    )?;
                     let reason_term = decode_exit_reason(payload, atom_table, identity_domain)?;
                     inbox.push(DistEvent::AliasExit {
                         alias: admitted_local_ref(alias.clone(), identity_domain)?,
                         from: exit_from.expect("exit sender classified above"),
                         reason: transfer_term(reason_term),
                         priority: *prio,
+                        trace_token: token_term.map(transfer_term),
                     });
                     Ok(true)
                 }
@@ -1821,15 +1859,25 @@ pub fn apply_events_to_table(
                 alias,
                 msg,
                 priority,
+                trace_token,
             } => {
                 // EEP-76: honour priority ONLY when the wire flag was set AND the
                 // resolved alias is itself an active priority alias -- OTP's
                 // receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate
                 // (`erl_proc_sig_queue.c`). A priority send to an ordinary alias
                 // is an ordinary message.
+                //
+                // `trace_token` is the op-34 / op-37-with-TOKEN wire token; an
+                // alias send is a USER message, so the receiver INSTALLs it and
+                // RESETs when it is absent.
                 let is_prio = priority && table.is_priority_alias(&alias);
                 if let Some(owner) = table.resolve_alias(&alias)
-                    && table.deliver_external_prio(&owner, msg.into_term(), is_prio)
+                    && table.deliver_external_user_prio(
+                        &owner,
+                        msg.into_term(),
+                        trace_token.map(OffHeapTerm::into_term),
+                        is_prio,
+                    )
                 {
                     outcome.delivered += 1;
                 }
@@ -2041,6 +2089,7 @@ pub fn apply_events_to_table(
                 name,
                 from,
                 reason: reason_term,
+                trace_token,
             } => {
                 let Some(name_idx) = atom_table.by_name(&name) else {
                     continue;
@@ -2049,12 +2098,17 @@ pub fn apply_events_to_table(
                     continue;
                 };
                 let exit_reason = term_to_exit_reason(reason_term.into_term());
+                // OTP reads the op-37 token once for the whole opcode and hands
+                // it to `erts_proc_sig_send_dist_exit` for every target form.
+                let decoded_token = trace_token
+                    .as_ref()
+                    .and_then(|term| SeqTraceToken::try_from_dist_term(term.as_term()));
                 let signal = Signal::Exit {
                     from,
                     reason: exit_reason,
                     link_exit: false,
                     normal_kills: false,
-                    trace_token: None,
+                    trace_token: decoded_token,
                     // RegExit (exit to a registered name) is a plain EXIT2; the
                     // prio bit is not read for a name-targeted exit.
                     priority: false,
@@ -2074,6 +2128,7 @@ pub fn apply_events_to_table(
                 from,
                 reason: reason_term,
                 priority,
+                trace_token,
             } => {
                 let Some(owner) = table.resolve_alias(&alias) else {
                     continue;
@@ -2086,12 +2141,17 @@ pub fn apply_events_to_table(
                 // priority prefix; a non-trapping owner dies/absorbs as usual.
                 let is_prio = priority && table.is_priority_alias(&alias);
                 let exit_reason = term_to_exit_reason(reason_term.into_term());
+                // Same opcode-level token the pid- and name-targeted arms
+                // install.
+                let decoded_token = trace_token
+                    .as_ref()
+                    .and_then(|term| SeqTraceToken::try_from_dist_term(term.as_term()));
                 let signal = Signal::Exit {
                     from,
                     reason: exit_reason,
                     link_exit: false,
                     normal_kills: false,
-                    trace_token: None,
+                    trace_token: decoded_token,
                     priority: is_prio,
                 };
                 if let Some(proc) = table.get_mut(&owner) {
@@ -3680,6 +3740,123 @@ mod tests {
         }
     }
 
+    /// The op-37 TOKEN flag is read once for the whole opcode and applies to
+    /// every target form, not just the pid one.
+    ///
+    /// `dist.c`'s `case DOP_ALTACT_SIG_SEND` reads `token = tuple[5]` before it
+    /// looks at `ERTS_DOP_ALTACT_SIG_FLG_ALIAS` / `_NAME` and passes that one
+    /// `token` to `erts_proc_sig_send_dist_exit` or
+    /// `erts_proc_sig_send_dist_altact_msg` whichever branch it takes. DREAM
+    /// forwarded it only for the pid-targeted arms; the name-exit, alias-exit
+    /// and alias-message arms dropped it on the floor.
+    #[test]
+    fn collect_altact_forwards_the_wire_trace_token_for_every_target_form() {
+        use dreamvm_resources::DistEvent;
+
+        let at = atom_table();
+        let sender = make_erl_pid("sender@host");
+        let alias_ref = make_erl_ref(55);
+
+        // {Flags, Label, Serial, Sender, LastCnt} per erl_process.h.
+        let token = || {
+            EtfTerm::Tuple(vec![
+                EtfTerm::SmallInteger(0x03),
+                EtfTerm::SmallInteger(77),
+                EtfTerm::SmallInteger(4),
+                EtfTerm::Pid(sender.clone()),
+                EtfTerm::SmallInteger(3),
+            ])
+        };
+
+        // Assert the decoded token on whichever variant the arm produced.
+        fn assert_token(event: &DistEvent) {
+            let carried = match event {
+                DistEvent::RegExit { trace_token, .. }
+                | DistEvent::AliasExit { trace_token, .. }
+                | DistEvent::AliasSend { trace_token, .. } => trace_token.as_ref(),
+                other => panic!("unexpected event shape: {other:?}"),
+            };
+            let carried = carried.expect("the TOKEN-flagged control tuple carries a token");
+            let ReprView::Tuple(fields) = carried.as_term().view() else {
+                panic!("a seq_trace token decodes as a 5-tuple");
+            };
+            assert_eq!(fields.len(), 5);
+            assert_eq!(fields[1].as_int(), Some(77), "token label preserved");
+            assert_eq!(fields[2].as_int(), Some(4), "token serial preserved");
+        }
+
+        let forms = [
+            // is_exit, target
+            (
+                true,
+                AltactTarget::Name(ErlAtom::from_utf8(b"myserver").unwrap()),
+            ),
+            (true, AltactTarget::Alias(alias_ref.clone())),
+            (false, AltactTarget::Alias(alias_ref.clone())),
+        ];
+        for (is_exit, to) in forms {
+            let msg = DistMessage::AltactSigSend {
+                from: sender.clone(),
+                to,
+                is_exit,
+                prio: false,
+                payload: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
+                trace_token: Some(token()),
+            };
+            let (tx, rx) = local_inbox();
+            assert!(collect_dist_events(&msg, &at, &tx).unwrap());
+            drop(tx);
+            let events = rx.drain();
+            assert_eq!(events.len(), 1);
+            assert_token(&events[0]);
+        }
+    }
+
+    /// The legacy `DOP_ALIAS_SEND_TT` (op 34) carries `token = tuple[4]`, which
+    /// reaches `erts_proc_sig_send_dist_altact_msg` exactly as the op-37 TOKEN
+    /// flag does. DREAM decoded op 34 into a `DistEvent::AliasSend` that had no
+    /// token field at all.
+    #[test]
+    fn collect_alias_send_tt_forwards_the_wire_trace_token() {
+        use dreamvm_resources::DistEvent;
+
+        let at = atom_table();
+        let sender = make_erl_pid("sender@host");
+
+        let msg = DistMessage::AliasSend {
+            from: sender.clone(),
+            alias: make_erl_ref(56),
+            message: EtfTerm::Integer(42),
+            trace_token: Some(EtfTerm::Tuple(vec![
+                EtfTerm::SmallInteger(0x03),
+                EtfTerm::SmallInteger(77),
+                EtfTerm::SmallInteger(4),
+                EtfTerm::Pid(sender),
+                EtfTerm::SmallInteger(3),
+            ])),
+        };
+
+        let (tx, rx) = local_inbox();
+        assert!(collect_dist_events(&msg, &at, &tx).unwrap());
+        drop(tx);
+
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::AliasSend {
+                trace_token: Some(token),
+                ..
+            } => {
+                let ReprView::Tuple(fields) = token.as_term().view() else {
+                    panic!("a seq_trace token decodes as a 5-tuple");
+                };
+                assert_eq!(fields.len(), 5);
+                assert_eq!(fields[1].as_int(), Some(77), "token label preserved");
+            }
+            other => panic!("expected DistEvent::AliasSend carrying the token; got {other:?}"),
+        }
+    }
+
     /// ALTACT_SIG_SEND with is_exit=true + Name target pushes a
     /// `DistEvent::RegExit` carrying the name + sender + reason for the
     /// scheduler drain to resolve (no ProcessTable in the collect path).
@@ -3710,7 +3887,9 @@ mod tests {
         let events = rx.drain();
         assert_eq!(events.len(), 1);
         match &events[0] {
-            DistEvent::RegExit { name, from, reason } => {
+            DistEvent::RegExit {
+                name, from, reason, ..
+            } => {
                 assert_eq!(name, "myserver", "name preserved");
                 assert_eq!(from.to_erly(), sender, "sender pid preserved");
                 assert!(
@@ -3757,6 +3936,7 @@ mod tests {
                 from,
                 reason,
                 priority,
+                ..
             } => {
                 assert_eq!(alias.to_erly(), alias_ref, "alias ref preserved");
                 assert_eq!(from.to_erly(), sender, "sender pid preserved");

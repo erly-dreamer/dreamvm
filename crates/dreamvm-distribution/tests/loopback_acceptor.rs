@@ -31,7 +31,10 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
 use dreamvm_process::{ProcessTable, SeqTraceToken, Signal, SignalDispatch, SpawnOpts};
-use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistEvent, DistMessage, connect_at};
+use erly_erldist_tokio::{
+    AsyncAdapter, ConnectOptions, DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity,
+    HandshakeRole, connect_at,
+};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
@@ -971,6 +974,171 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
         }
         other => panic!("LastCnt must be an integer; got {other:?}"),
     }
+    assert!(
+        matches!(&fields[3], EtfTerm::Pid(_)),
+        "Sender field must be a pid"
+    );
+
+    let _ = peer_conn.close().await;
+}
+
+/// DREAM emits a seq_trace token on an outbound *alias* send, and a real peer
+/// decodes it.
+///
+/// The alias sibling of `dream_emits_seq_trace_token_on_remote_send`. DREAM's
+/// outbound alias path dropped the sender's token twice over: `deliver_send`
+/// parked a `PendingDistSend` with `trace_token: None` for an alias target, and
+/// `PeerConnection::send_alias` hardcoded `trace_token: None` into whichever
+/// wire form it chose. A `seq_trace`d `gen_server:call` reply -- an alias send
+/// to the caller's `[alias|Ref]` tag -- therefore left the trace at the node
+/// boundary.
+///
+/// OTP makes one `send_token` decision per send in `erts_dsig_send_msg` and
+/// applies it to every wire form it can select: `DOP_ALIAS_SEND_TT` (op 34) in
+/// place of `DOP_ALIAS_SEND` (op 33), or `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` plus a
+/// fifth control-tuple element on `DOP_ALTACT_SIG_SEND` (op 37). Both peers here
+/// negotiate `DFLAG_ALTACT_SIG`, so the emitted form is op 37.
+#[tokio::test]
+async fn dream_emits_seq_trace_token_on_remote_alias_send() {
+    let daemon = EpmdGuard::start();
+
+    let atom_table = Arc::new(AtomTable::default());
+
+    let mut server = DistServer::with_epmd(
+        "dream_alias_tt@localhost",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        daemon.addr(),
+    )
+    .expect("valid local node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("bind + EPMD registration must succeed");
+    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
+        .parse()
+        .unwrap();
+
+    let initiator = tokio::spawn(async move {
+        // The shared harness initiator advertises neither DFLAG_ALIAS nor
+        // DFLAG_ALTACT_SIG, and an alias send to a peer that negotiated neither
+        // has no wire form at all. Add both so this test exercises the op-37
+        // branch a real OTP 28 peer takes.
+        let base = common::initiator_identity("peer_alias_tt@localhost");
+        let id = HandshakeIdentity::new(
+            NodeName::parse("peer_alias_tt@localhost").unwrap(),
+            base.creation(),
+            HandshakeRole::Initiator,
+            DFlags::from_bits(base.dflags.bits() | DFlag::Alias.bits() | DFlag::AltactSig.bits()),
+        );
+        let peer = NodeName::parse("dream_alias_tt@localhost").unwrap();
+        connect_at(addr, &id, &peer, COOKIE, &ConnectOptions::default())
+            .await
+            .expect("initiator handshake must complete")
+    });
+
+    let (_node_key, mut dream_peer) = server
+        .accept_peer(&mut listener)
+        .await
+        .expect("acceptor handshake must complete");
+    let mut peer_conn = initiator.await.expect("initiator task must not panic");
+
+    // The alias was minted on the initiator's node: an outbound alias send
+    // addresses a ref whose node names the peer.
+    let alias = erly_symbols::Ref::new(
+        erly_symbols::Atom::from_utf8(b"peer_alias_tt@localhost").expect("atom"),
+        7,
+        &[42, 7, 3],
+    )
+    .expect("valid alias ref");
+    let from = dreamvm_term::Pid::external(erly_symbols::Pid::new(
+        erly_symbols::Atom::from_utf8(b"dream_alias_tt@localhost").expect("atom"),
+        3,
+        0,
+        1,
+    ));
+
+    let mut token = SeqTraceToken {
+        label: dreamvm_term::Term::int(77),
+        serial_prev: 0,
+        serial_curr: 4,
+        send: true,
+        recv: false,
+        print: true,
+        timestamp: false,
+        monotonic_timestamp: false,
+        strict_monotonic_timestamp: false,
+        sender: None,
+    };
+    token.update_serial_for_send(&from);
+    let token = dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from));
+    let message = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1234));
+
+    assert!(
+        dream_peer
+            .send_alias(alias.clone(), &message, &from, false, Some(&token))
+            .await
+            .expect("DREAM send_alias with a seq_trace token must flush"),
+        "a peer that negotiated DFLAG_ALTACT_SIG must accept an alias send"
+    );
+
+    // A hang here is the failure this test exists to catch: assert the signal
+    // arrives at all, not merely that it is right when it does.
+    let mut decoded: Option<Option<EtfTerm>> = None;
+    for _ in 0..50 {
+        if let Ok(events) = peer_conn.poll_with_timeout(Duration::from_millis(20)).await {
+            for ev in events {
+                if let DistEvent::Message(boxed) = ev {
+                    match *boxed {
+                        // DFLAG_ALTACT_SIG negotiated -> op 37 with FLG_ALIAS.
+                        DistMessage::AltactSigSend { trace_token, .. } => {
+                            decoded = Some(trace_token);
+                        }
+                        // Legacy fallback -> op 33 / 34.
+                        DistMessage::AliasSend { trace_token, .. } => {
+                            decoded = Some(trace_token);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if decoded.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let trace_token = decoded
+        .expect("initiator must decode an alias-send control message from DREAM")
+        .expect("the emitted form must carry the token (op 34, or op 37 with FLG_TOKEN)");
+
+    let fields = match &trace_token {
+        EtfTerm::Tuple(f) => f,
+        other => panic!("seq_trace token must be a 5-tuple on the wire; got {other:?}"),
+    };
+    assert_eq!(fields.len(), 5, "token must be a 5-tuple");
+
+    let as_int = |t: &EtfTerm| -> i64 {
+        match t {
+            EtfTerm::SmallInteger(n) => *n as i64,
+            EtfTerm::Integer(n) => *n as i64,
+            other => panic!("expected integer token field; got {other:?}"),
+        }
+    };
+    assert_eq!(
+        as_int(&fields[0]),
+        0x05,
+        "flags must encode send|print (bit 0 | bit 2) only"
+    );
+    assert_eq!(as_int(&fields[1]), 77, "label must round-trip");
+    assert_eq!(
+        as_int(&fields[2]),
+        5,
+        "Serial field carries serial_curr (post update_serial_for_send)"
+    );
+    assert_eq!(as_int(&fields[4]), 4, "LastCnt field carries serial_prev");
     assert!(
         matches!(&fields[3], EtfTerm::Pid(_)),
         "Sender field must be a pid"

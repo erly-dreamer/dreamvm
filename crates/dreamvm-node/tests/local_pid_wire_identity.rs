@@ -189,7 +189,7 @@ async fn registered_local_pid_resolves_on_wire() {
     let from = local_pid(&identity_domain, 7);
     let msg = Term::int(4242);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
-    node.send_reg(&peer_key, "peer_proc", &msg, &from)
+    node.send_reg(&peer_key, "peer_proc", &msg, &from, None)
         .await
         .expect("DREAM REG_SEND must flush");
 
@@ -288,7 +288,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
 
     let from = local_pid(&identity_domain, 20);
     let payload = dreamvm_term::OffHeapTerm::detach(&payload);
-    node.send_reg(&peer_key, "peer_proc", &payload, &from)
+    node.send_reg(&peer_key, "peer_proc", &payload, &from, None)
         .await
         .expect("DREAM REG_SEND must flush");
 
@@ -394,7 +394,7 @@ async fn pre_registration_local_pid_stays_nonode() {
     let from = local_pid(&identity_domain, 11);
     let msg = Term::int(99);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
-    node.send_reg(&peer, "peer_proc", &msg, &from)
+    node.send_reg(&peer, "peer_proc", &msg, &from, None)
         .await
         .expect("DREAM REG_SEND must flush");
 

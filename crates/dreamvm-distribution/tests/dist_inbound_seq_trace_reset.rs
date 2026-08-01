@@ -160,7 +160,7 @@ fn inbound_tokenless_reg_send_resets_the_receiver_token() {
 fn inbound_tokenless_alias_send_resets_the_receiver_token() {
     let (mut table, at, pid) = table_with_token_holder();
     // Mint a process alias owned by the receiver (the gen_server-reply / Task
-    // ref shape); `deliver_external_prio` resolves it and RESETS on the
+    // ref shape); `deliver_external_user_prio` resolves it and RESETS on the
     // tokenless alias send.
     let alias = table
         .identity_domain()
@@ -172,6 +172,7 @@ fn inbound_tokenless_alias_send_resets_the_receiver_token() {
         alias,
         msg: off(Term::int(4)),
         priority: false,
+        trace_token: None,
     }];
     let outcome = apply_events_to_table(events, &mut table, &at);
     assert_eq!(outcome.delivered, 1);
@@ -181,4 +182,46 @@ fn inbound_tokenless_alias_send_resets_the_receiver_token() {
         Some(MsgToken::Nil),
         "a tokenless inbound DOP_ALIAS_SEND must RESET the receiver (Nil), not PRESERVE"
     );
+}
+
+// ---------------------------------------------------------------------------
+// DOP_ALIAS_SEND_TT (op 34) / op-37 TOKEN flag -- alias send INSTALLS
+// ---------------------------------------------------------------------------
+
+/// An alias send that carried a wire token INSTALLS it, exactly as
+/// `DOP_SEND_TT` does for a pid target.
+///
+/// OTP reads `token = tuple[4]` in `case DOP_ALIAS_SEND_TT` (and `tuple[5]`
+/// under `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` on op 37) and hands it to
+/// `erts_proc_sig_send_dist_altact_msg(from, to, edep, ede_hfrag, token, prio)`
+/// -- the same `token` argument the pid-targeted arms pass. DREAM previously
+/// hardcoded a reset here on the (false) premise that an inbound alias send
+/// carries no wire token.
+#[test]
+fn inbound_tokened_alias_send_installs_the_wire_token() {
+    let (mut table, at, pid) = table_with_token_holder();
+    let alias = table
+        .identity_domain()
+        .mint_ref([10, 0, 0])
+        .expect("valid local alias");
+    table.insert_alias(alias.clone(), pid.clone());
+    let token_term = wire_token(&pid);
+
+    let events = vec![DistEvent::AliasSend {
+        alias,
+        msg: off(Term::int(5)),
+        priority: false,
+        trace_token: Some(off(token_term)),
+    }];
+    let outcome = apply_events_to_table(events, &mut table, &at);
+    assert_eq!(outcome.delivered, 1);
+
+    match delivered_token(&mut table, &pid) {
+        Some(MsgToken::Token(t)) => assert_eq!(
+            t.label,
+            Term::int(77),
+            "the installed token must be the decoded wire token (label 77)"
+        ),
+        other => panic!("a DOP_ALIAS_SEND_TT must INSTALL the carried token; got {other:?}"),
+    }
 }

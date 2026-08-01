@@ -6124,6 +6124,7 @@ mod tests {
             name: "exit_target".to_string(),
             from: DreamPid::external(from),
             reason: off(reason_term),
+            trace_token: None,
         }]);
 
         let proc = sched.process_table_mut().get_mut(&target).unwrap();
@@ -6142,6 +6143,83 @@ mod tests {
                 );
             }
             other => panic!("expected Signal::Exit; got {other:?}"),
+        }
+    }
+
+    /// The op-37 TOKEN flag reaches the delivered `Signal::Exit` for a
+    /// name-targeted and an alias-targeted exit, not only the pid-targeted one.
+    ///
+    /// OTP reads `token` once for the whole `DOP_ALTACT_SIG_SEND` opcode and
+    /// passes it to `erts_proc_sig_send_dist_exit` regardless of which target
+    /// form the flag bits select, so all three arms install it.
+    #[test]
+    fn apply_altact_exits_install_the_wire_trace_token() {
+        use dreamvm_process::SeqTraceToken;
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::Pid as DreamPid;
+
+        let atom_table = AtomTable::default();
+        let name_idx = atom_table.intern("token_exit_target").unwrap();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let named = spawn_waiting_pid(&mut sched);
+        let registered = resident_pid(&sched, &named);
+        sched
+            .process_table_mut()
+            .register_name(name_idx, registered)
+            .unwrap();
+
+        let owner = spawn_waiting_pid(&mut sched);
+        let alias_ref = make_local_ref(&sched, 91);
+        sched
+            .process_table_mut()
+            .insert_alias(alias_ref.clone(), owner.clone());
+
+        let from = DreamPid::external(make_erl_pid_remote("remote@host"));
+        let reason = || Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
+        let wire_token = || {
+            off(SeqTraceToken {
+                label: Term::int(77),
+                serial_curr: 4,
+                ..Default::default()
+            }
+            .to_token_tuple(&from))
+        };
+
+        sched.apply_dist_events(vec![
+            DistEvent::RegExit {
+                name: "token_exit_target".to_string(),
+                from: from.clone(),
+                reason: off(reason()),
+                trace_token: Some(wire_token()),
+            },
+            DistEvent::AliasExit {
+                alias: local_fixture_ref(&sched, &alias_ref),
+                from: from.clone(),
+                reason: off(reason()),
+                priority: false,
+                trace_token: Some(wire_token()),
+            },
+        ]);
+
+        for (pid, what) in [(&named, "RegExit"), (&owner, "AliasExit")] {
+            let sig = sched
+                .process_table_mut()
+                .get_mut(pid)
+                .expect("target resident")
+                .next_signal()
+                .unwrap_or_else(|| panic!("{what} must queue an Exit signal"));
+            match sig {
+                Signal::Exit {
+                    trace_token: Some(token),
+                    ..
+                } => assert_eq!(
+                    token.label,
+                    Term::int(77),
+                    "{what} must install the decoded wire token"
+                ),
+                other => panic!("{what} must carry the wire token; got {other:?}"),
+            }
         }
     }
 
@@ -6166,6 +6244,7 @@ mod tests {
             name: "nobody".to_string(),
             from: DreamPid::external(from),
             reason: off(reason_term),
+            trace_token: None,
         }]);
 
         assert!(
@@ -6205,6 +6284,7 @@ mod tests {
             from: DreamPid::external(from),
             reason: off(reason_term),
             priority: false,
+            trace_token: None,
         }]);
 
         let proc = sched.process_table_mut().get_mut(&owner).unwrap();
@@ -6239,6 +6319,7 @@ mod tests {
             from: DreamPid::external(from),
             reason: off(reason_term),
             priority: false,
+            trace_token: None,
         }]);
 
         assert!(
@@ -6264,6 +6345,7 @@ mod tests {
             alias: local_fixture_ref(&primary, &alias_ref),
             msg: off(Term::int(42)),
             priority: false,
+            trace_token: None,
         }]);
         sibling.process_table_mut().ingest(&owner);
         let signal = sibling
@@ -6316,6 +6398,7 @@ mod tests {
                 alias: local_fixture_ref(&sched, &alias),
                 msg: off(reply.clone()),
                 priority: true,
+                trace_token: None,
             },
             DistEvent::MonitorPExit {
                 recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
@@ -6327,6 +6410,7 @@ mod tests {
                 alias: local_fixture_ref(&sched, &alias),
                 msg: off(late),
                 priority: true,
+                trace_token: None,
             },
         ]);
 

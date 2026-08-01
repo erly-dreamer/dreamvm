@@ -4326,7 +4326,7 @@ impl Scheduler {
             SendDest::LocalAliasRef { alias_ref } => {
                 self.kernel
                     .table
-                    .deliver_external_alias(&alias_ref, msg.into_term(), false);
+                    .deliver_external_alias(&alias_ref, msg.into_term(), None, false);
             }
         }
     }
@@ -5350,6 +5350,7 @@ impl Scheduler {
                     name,
                     from,
                     reason: reason_term,
+                    trace_token,
                 } => {
                     let Some(name_idx) = self.env.atom_table.by_name(&name) else {
                         continue; // name never interned: drop
@@ -5360,12 +5361,19 @@ impl Scheduler {
                         continue; // unregistered name or port target: drop
                     };
                     let exit_reason = term_to_exit_reason_sched(reason_term.into_term());
+                    // OTP reads the op-37 token once for the whole opcode and
+                    // hands it to `erts_proc_sig_send_dist_exit` for every
+                    // target form, so a name-targeted exit installs it exactly
+                    // as the pid-targeted `DistEvent::Exit` arm above does.
+                    let decoded_token = trace_token
+                        .as_ref()
+                        .and_then(|term| SeqTraceToken::try_from_dist_term(term.as_term()));
                     let signal = Signal::Exit {
                         from,
                         reason: exit_reason,
                         link_exit: false, // ALTACT exit is a direct exit/2
                         normal_kills: false,
-                        trace_token: None,
+                        trace_token: decoded_token,
                         // RegExit (name-targeted exit) is a plain EXIT2; the prio
                         // bit is not read for a name-targeted exit.
                         priority: false,
@@ -5389,6 +5397,7 @@ impl Scheduler {
                     from,
                     reason: reason_term,
                     priority,
+                    trace_token,
                 } => {
                     let Some(owner) = self.kernel.table.resolve_alias(&alias) else {
                         continue; // alias deregistered / unaliased: no-op
@@ -5400,12 +5409,18 @@ impl Scheduler {
                     // AliasSend priority gate below.
                     let is_prio = priority && self.kernel.table.is_priority_alias(&alias);
                     let exit_reason = term_to_exit_reason_sched(reason_term.into_term());
+                    // Same opcode-level token the pid- and name-targeted arms
+                    // install; `erts_proc_sig_send_dist_exit` receives it for
+                    // every `DOP_ALTACT_SIG_SEND` target form.
+                    let decoded_token = trace_token
+                        .as_ref()
+                        .and_then(|term| SeqTraceToken::try_from_dist_term(term.as_term()));
                     let signal = Signal::Exit {
                         from,
                         reason: exit_reason,
                         link_exit: false, // ALTACT exit is a direct exit/2
                         normal_kills: false,
-                        trace_token: None,
+                        trace_token: decoded_token,
                         priority: is_prio,
                     };
                     if let Some(proc) = self.kernel.table.get_mut(&owner) {
@@ -5422,15 +5437,25 @@ impl Scheduler {
                 // via `erlang:unalias/1` or demonitor-with-flush), matching OTP
                 // `erts_proc_sig_send_alias_msg` semantics.
                 //
+                // `trace_token` is the op-34 (`DOP_ALIAS_SEND_TT`) or op-37
+                // TOKEN-flagged wire token. An alias send is a USER message, so
+                // the receiver INSTALLs a carried token and RESETs on a
+                // tokenless one (`erts_proc_sig_send_dist_altact_msg` is
+                // reached with `token = NIL` in that case).
+                //
                 // OTP citation: `dist.c:2555-2576`.
                 DistEvent::AliasSend {
                     alias,
                     msg,
                     priority,
+                    trace_token,
                 } => {
-                    self.kernel
-                        .table
-                        .deliver_external_alias(&alias, msg.into_term(), priority);
+                    self.kernel.table.deliver_external_alias(
+                        &alias,
+                        msg.into_term(),
+                        trace_token.map(OffHeapTerm::into_term),
+                        priority,
+                    );
                 }
 
                 // NodeUp -- deliver {nodeup, Node} / {nodeup, Node, Info} to

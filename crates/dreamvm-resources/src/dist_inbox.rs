@@ -471,6 +471,15 @@ pub enum DistEvent {
         from: Pid,
         /// Detached exit reason; the scheduler converts to `ExitReason`.
         reason: OffHeapTerm,
+        /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
+        ///
+        /// `Some` when the op-37 control tuple carried the
+        /// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit. OTP reads the token once for the
+        /// whole `DOP_ALTACT_SIG_SEND` opcode and hands it to
+        /// `erts_proc_sig_send_dist_exit` for *every* target form, so a
+        /// name-targeted exit installs it exactly like a pid-targeted one --
+        /// see [`DistEvent::Exit::trace_token`].
+        trace_token: Option<OffHeapTerm>,
     },
 
     /// An exit signal targeting a *process alias* on the local node, carried over
@@ -504,6 +513,13 @@ pub enum DistEvent {
         /// the exit-signal analogue of the [`DistEvent::AliasSend`] `priority`
         /// field.
         priority: bool,
+        /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
+        ///
+        /// `Some` when the op-37 control tuple carried the
+        /// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit; the same single token OTP reads
+        /// for every `DOP_ALTACT_SIG_SEND` target form and passes to
+        /// `erts_proc_sig_send_dist_exit`. See [`DistEvent::Exit::trace_token`].
+        trace_token: Option<OffHeapTerm>,
     },
 
     /// A `DOP_DEMONITOR_P` control message targeting a *registered name* on the
@@ -537,7 +553,9 @@ pub enum DistEvent {
     /// silently dropped, matching OTP `erts_proc_sig_send_alias_msg` behaviour.
     ///
     /// OTP reference: the `DOP_ALIAS_SEND` receive handler.
-    /// Wire shape (op 33): `{33, FromPid, AliasRef}` plus payload.
+    /// Wire shape (op 33): `{33, FromPid, AliasRef}` plus payload;
+    /// op 34 (`DOP_ALIAS_SEND_TT`) is the 4-tuple `{34, FromPid, AliasRef,
+    /// Token}`.
     AliasSend {
         /// The process alias reference on the local node.
         alias: Ref,
@@ -552,6 +570,26 @@ pub enum DistEvent {
         /// Always `false` for the legacy `DOP_ALIAS_SEND` (op 33/34), which has
         /// no priority form on the wire.
         priority: bool,
+        /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
+        ///
+        /// `Some` when the wire opcode was `DOP_ALIAS_SEND_TT` (op 34,
+        /// `token = tuple[4]`) or `DOP_ALTACT_SIG_SEND` (op 37) with the
+        /// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit set. `None` for the plain
+        /// `DOP_ALIAS_SEND` (op 33) and for an op-37 send without the TOKEN
+        /// bit, both of which OTP queues with a `NIL` token.
+        ///
+        /// An alias send is a USER message, so the receiver INSTALLs a carried
+        /// token and RESETs on a tokenless one -- it never preserves. The apply
+        /// path routes this through `deliver_external_alias`, the alias
+        /// counterpart of [`DistEvent::Send::trace_token`]'s
+        /// `deliver_external_user`.
+        ///
+        /// OTP reference: `dist.c` `case DOP_ALIAS_SEND_TT` reads
+        /// `token = tuple[4]`, and the `DOP_ALTACT_SIG_SEND` arm reads
+        /// `token = tuple[5]` under the TOKEN flag; both hand it to
+        /// `erts_proc_sig_send_dist_altact_msg(from, to, edep, ede_hfrag,
+        /// token, prio)`.
+        trace_token: Option<OffHeapTerm>,
     },
 
     /// A remote node requested a spawn on this node (`DOP_SPAWN_REQUEST`, op 29/30).

@@ -439,7 +439,13 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                     }
                 });
                 match peer {
-                    Ok(peer) => node.send_reg(&peer, name.as_str(), envelope, &from).await,
+                    Ok(peer) => {
+                        // Code-server gossip is emitted by the node driver
+                        // itself, not by a BEAM process, so there is no active
+                        // seq_trace token to carry.
+                        node.send_reg(&peer, name.as_str(), envelope, &from, None)
+                            .await
+                    }
                     Err(error) => Err(error),
                 }
             }
@@ -510,6 +516,12 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 ///   `DOP_ALIAS_SEND` op 33, or `DOP_ALTACT_SIG_SEND` op 37 with the PRIO
 ///   flag for an EEP-76 `[priority]` send to a `DFLAG_ALTACT_SIG` peer; the
 ///   peer resolves the alias in its local `alias_table`).
+///
+/// Every arm carries the sender's active seq_trace token, which `PendingDistSend`
+/// captured at send time. It selects the `_TT` opcode (`DOP_SEND_TT` /
+/// `DOP_SEND_SENDER_TT`, `DOP_REG_SEND_TT`, `DOP_ALIAS_SEND_TT`) or the op-37
+/// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit, matching the single `send_token`
+/// decision `erts_dsig_send_msg` makes for all of them.
 ///
 /// Routing failures are silenced per BEAM `!`-on-unreachable-peer
 /// semantics: a closed link silently drops the message. Atom-resolution
@@ -596,7 +608,15 @@ pub(crate) async fn flush_dist_sends(
                     from = from.id(),
                     "dist_send",
                 );
-                let res = node.send_reg(&peer_node, &reg_name, &send.msg, &from).await;
+                let res = node
+                    .send_reg(
+                        &peer_node,
+                        &reg_name,
+                        &send.msg,
+                        &from,
+                        send.trace_token.as_ref(),
+                    )
+                    .await;
                 if let Err(ref e) = res {
                     tracing::trace!(
                         target: "dreamvm_distribution::dist_send",
@@ -631,7 +651,9 @@ pub(crate) async fn flush_dist_sends(
                     priority,
                     "dist_send",
                 );
-                let res = node.send_alias(alias, &send.msg, &from, priority).await;
+                let res = node
+                    .send_alias(alias, &send.msg, &from, priority, send.trace_token.as_ref())
+                    .await;
                 match &res {
                     Ok(false) => tracing::trace!(
                         target: "dreamvm_distribution::dist_send",

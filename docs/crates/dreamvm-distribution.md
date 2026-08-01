@@ -286,6 +286,13 @@ Important invariants include:
 - every alias-targeted send uses `DOP_ALTACT_SIG_SEND` when the peer negotiated
   `DFLAG_ALTACT_SIG`; its priority bit reflects the original send option, while
   peers with only `DFLAG_ALIAS` receive the legacy alias-send form; and
+- an active sequential-trace token rides every wire form that has one, in both
+  directions and for every target shape a form addresses. Whether a token is
+  present decides the opcode -- the token-carrying variant of the legacy ops, or
+  the token flag plus a fifth control-tuple element on the alternative-action
+  form. An inbound message signal installs a carried token on its receiver and
+  resets the receiver's token when the wire carried none; an inbound exit signal
+  carries the token onto the exit it delivers; and
 - every outbound exit signal (`exit/2`, reverse link-death, reverse
   monitor-death, and queued-relationship `noproc`) is emitted as the
   `DOP_PAYLOAD_*` variant when the peer negotiated `DFLAG_EXIT_PAYLOAD` and the

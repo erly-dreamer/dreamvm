@@ -2087,6 +2087,16 @@ impl PeerConnection {
     /// that negotiated `DFLAG_ALIAS` receives the legacy `DOP_ALIAS_SEND`; that
     /// form cannot carry priority, so the priority bit is dropped.
     ///
+    /// # Seq-trace token
+    ///
+    /// `trace_token` is the sender's active token as its detached 5-tuple
+    /// `{Flags, Label, Serial, SenderPid, LastCnt}`, already serial-updated for
+    /// the send. `erts_dsig_send_msg` computes `send_token` once and uses it
+    /// for whichever wire form it selected: `DOP_ALIAS_SEND_TT` (op 34) in
+    /// place of `DOP_ALIAS_SEND` (op 33), or `ERTS_DOP_ALTACT_SIG_FLG_TOKEN`
+    /// plus a fifth control-tuple element on the op-37 form. Both carry the
+    /// same token, and `None` selects the tokenless opcode.
+    ///
     /// # Errors
     ///
     /// Returns `Err` if ETF encoding fails or the wire send fails. Returns
@@ -2100,6 +2110,7 @@ impl PeerConnection {
         msg: &OffHeapTerm,
         from: &DreamPid,
         priority: bool,
+        trace_token: Option<&OffHeapTerm>,
     ) -> Result<bool, DistError> {
         self.ensure_routable()?;
         // Choose the wire form BEFORE any encode work: a peer that negotiated
@@ -2111,6 +2122,13 @@ impl PeerConnection {
 
         let etf_msg = dream_to_etf(msg.as_term())?;
         let from_resolved = from.to_erly();
+        // `erts_dsig_send_msg` computes `send_token` once and lets it pick
+        // `DOP_ALIAS_SEND_TT` over `DOP_ALIAS_SEND`, or set
+        // `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` on the op-37 form. Both wire forms
+        // below therefore read the same `Option`.
+        let etf_token = trace_token
+            .map(|token| dream_to_etf(token.as_term()))
+            .transpose()?;
 
         let wire = match form {
             // OTP 28+ alias send: DOP_ALTACT_SIG_SEND with FLG_ALIAS and the
@@ -2121,14 +2139,14 @@ impl PeerConnection {
                 is_exit: false,
                 prio: priority,
                 payload: etf_msg,
-                trace_token: None,
+                trace_token: etf_token,
             },
             // Ordinary alias send: DOP_ALIAS_SEND (dist.c:1675-1681).
             AliasSendForm::Alias => DistMessage::AliasSend {
                 from: from_resolved,
                 alias,
                 message: etf_msg,
-                trace_token: None,
+                trace_token: etf_token,
             },
             AliasSendForm::Drop => unreachable!("Drop handled above"),
         };

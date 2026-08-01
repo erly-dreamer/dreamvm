@@ -3406,14 +3406,20 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts_dsig_send_reg_msg` (`DOP_REG_SEND`): the same control tuple
-    /// `broadcast` emits, addressed to one peer.
+    /// `erts_dsig_send_msg`'s `is_atom(remote)` arm (`DOP_REG_SEND` /
+    /// `DOP_REG_SEND_TT`): the same control tuple `broadcast` emits, addressed
+    /// to one peer.
+    ///
+    /// `trace_token` is the sender's active seq_trace token as its detached
+    /// 5-tuple, or `None`. It selects `DOP_REG_SEND_TT` (op 16) over
+    /// `DOP_REG_SEND` (op 6), the `send_token` branch of `erts_dsig_send_msg`.
     pub async fn send_reg(
         &mut self,
         peer_node: &NodeName,
         to_name: &str,
         msg: &OffHeapTerm,
         from: &DreamPid,
+        trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), NodeCoordError> {
         let peer = self
             .pool
@@ -3422,7 +3428,7 @@ impl DreamNode {
                 peer: peer_node.to_owned(),
             })?;
         peer.conn
-            .send_reg(to_name, from, msg, None)
+            .send_reg(to_name, from, msg, trace_token)
             .await
             .map_err(Into::into)
     }
@@ -3446,14 +3452,17 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts_dsig_send_msg` (the `DFLAG_ALTACT_SIG` priority branch) and
-    /// `erts_dsig_send_alias_msg` (the `DOP_ALIAS_SEND` fallback).
+    /// `erts_dsig_send_msg`: the `DFLAG_ALTACT_SIG` priority branch and the
+    /// `is_external_ref(remote)` `DOP_ALIAS_SEND` fallback. `trace_token`
+    /// drives the same `send_token` selection there -- `DOP_ALIAS_SEND_TT`
+    /// (op 34) for the legacy form, `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` for op 37.
     pub async fn send_alias(
         &mut self,
         alias: DreamRef,
         msg: &OffHeapTerm,
         from: &DreamPid,
         priority: bool,
+        trace_token: Option<&OffHeapTerm>,
     ) -> Result<bool, NodeCoordError> {
         let peer_name = NodeName::parse(alias.node_atom().as_str()).map_err(|error| {
             NodeCoordError::InvalidNodeName {
@@ -3468,7 +3477,7 @@ impl DreamNode {
                 peer: peer_name.clone(),
             })?;
         peer.conn
-            .send_alias(alias.to_erly(), msg, from, priority)
+            .send_alias(alias.to_erly(), msg, from, priority, trace_token)
             .await
             .map_err(Into::into)
     }
@@ -5446,7 +5455,7 @@ mod tests {
         let from = spawn_dream_pid();
         let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
         let err = node
-            .send_reg(&node_name("absent@host"), "some_name", &msg, &from)
+            .send_reg(&node_name("absent@host"), "some_name", &msg, &from, None)
             .await
             .expect_err("send_reg to an absent peer must error");
         assert!(matches!(err, NodeCoordError::NoConnection { .. }));
