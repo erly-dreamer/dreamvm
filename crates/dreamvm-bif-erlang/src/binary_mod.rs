@@ -321,7 +321,7 @@ pub fn bif_binary_split_3(subject: Term, pattern: Term, options: Term) -> Result
 
 fn split_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
@@ -424,7 +424,7 @@ pub fn bif_binary_match_3(subject: Term, pattern: Term, options: Term) -> Result
 
 fn match_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
@@ -463,7 +463,7 @@ pub fn bif_binary_matches_3(
 
 fn matches_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
@@ -551,7 +551,7 @@ pub fn bif_binary_copy_1(subject: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 2, cost = 1)]
 pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let count: u64 = match n.view() {
@@ -578,7 +578,7 @@ pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
         .ok_or_else(Exception::system_limit_no_interner)?;
     let mut out = Vec::with_capacity(total);
     for _ in 0..count {
-        out.extend_from_slice(&bytes);
+        out.extend_from_slice(bytes);
     }
     Ok(Term::binary(out))
 }
@@ -656,7 +656,7 @@ pub fn bif_binary_bin_to_list_3(subject: Term, pos: Term, len: Term) -> Result<T
 /// `Len > 0` extracts the 0-based half-open range `[Pos, Pos+Len)`.
 fn bin_to_list_range(subject: &Term, pos: i64, len: i64) -> Result<Term, Exception> {
     let bytes = match subject.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let size = bytes.len() as i64;
@@ -744,7 +744,7 @@ pub fn bif_binary_encode_hex_2(bin: Term, case: Term) -> Result<Term, Exception>
 
 fn encode_hex_inner(bin: &Term, uppercase: bool) -> Result<Term, Exception> {
     let bytes = match bin.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let digits: &[u8; 16] = if uppercase {
@@ -753,7 +753,7 @@ fn encode_hex_inner(bin: &Term, uppercase: bool) -> Result<Term, Exception> {
         b"0123456789abcdef"
     };
     let mut out = Vec::with_capacity(bytes.len() * 2);
-    for &b in &bytes {
+    for &b in bytes {
         out.push(digits[(b >> 4) as usize]);
         out.push(digits[(b & 0x0f) as usize]);
     }
@@ -771,7 +771,7 @@ fn encode_hex_inner(bin: &Term, uppercase: bool) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "binary", name = "decode_hex", arity = 1, cost = 1)]
 pub fn bif_binary_decode_hex_1(bin: Term) -> Result<Term, Exception> {
     let bytes = match bin.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     if !bytes.len().is_multiple_of(2) {
@@ -1029,11 +1029,11 @@ fn replace_inner(
     options: &Term,
 ) -> Result<Term, Exception> {
     let bytes = match subject.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let repl_bytes = match replacement.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
@@ -1044,7 +1044,7 @@ fn replace_inner(
     // (sorted) byte offsets; the matched subject bytes are spliced between them.
     // OTP `binary.erl` `splitat` uses `binary:part`, so an offset outside
     // `0..=byte_size(Replacement)` raises `badarg`.
-    let splits = split_replacement(&repl_bytes, &opts.insert)?;
+    let splits = split_replacement(repl_bytes, &opts.insert)?;
 
     // `{scope, {Pos, Len}}` restricts matching to a sub-range of the subject
     // (OTP `binary:part` semantics, Len may be negative). Matches are found in
@@ -1059,7 +1059,9 @@ fn replace_inner(
         .map(|(s, l)| (s + lo, l))
         .collect();
     if ms.is_empty() {
-        return Ok(Term::binary(bytes));
+        // No match: OTP returns the subject unchanged, so this is the one
+        // place the payload has to be owned -- and only on this arm.
+        return Ok(Term::binary(bytes.to_vec()));
     }
 
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -1551,7 +1553,7 @@ pub fn bif_binary_decode_unsigned_2(bin: Term, endianness: Term) -> Result<Term,
 /// behaviour of stripping them before constructing the integer.
 fn decode_unsigned_inner(bin: &Term, big_endian: bool) -> Result<Term, Exception> {
     let bytes = match bin.view() {
-        ReprView::Binary(b) => b.to_vec(),
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
 

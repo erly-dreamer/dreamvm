@@ -82,8 +82,8 @@ pub fn bif_decode_packet_3(
     // charlist form got `{ok, <<>>, <<>>}` on DREAM and a crash on OTP.
     //
     // OTP source: `erts/emulator/beam/erl_bif_port.c` `decode_packet_3`.
-    let bytes: Vec<u8> = match bin_term.view() {
-        ReprView::Binary(b) => b.to_vec(),
+    let bytes: &[u8] = match bin_term.view() {
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -92,21 +92,21 @@ pub fn bif_decode_packet_3(
     let opts = parse_options(&opts_term, ptype)?;
 
     Ok(match ptype {
-        PacketType::Raw => parse_raw(&bytes),
-        PacketType::Sized1 => parse_sized(&bytes, 1, &opts),
-        PacketType::Sized2 => parse_sized(&bytes, 2, &opts),
-        PacketType::Sized4 => parse_sized(&bytes, 4, &opts),
-        PacketType::SunRm => parse_sunrm(&bytes, &opts),
-        PacketType::Asn1 => parse_asn1(&bytes, &opts),
-        PacketType::Cdr => parse_cdr(&bytes, &opts),
-        PacketType::Fcgi => parse_fcgi(&bytes, &opts),
-        PacketType::Tpkt => parse_tpkt(&bytes, &opts),
-        PacketType::Line => parse_line(&bytes, &opts),
+        PacketType::Raw => parse_raw(bytes),
+        PacketType::Sized1 => parse_sized(bytes, 1, &opts),
+        PacketType::Sized2 => parse_sized(bytes, 2, &opts),
+        PacketType::Sized4 => parse_sized(bytes, 4, &opts),
+        PacketType::SunRm => parse_sunrm(bytes, &opts),
+        PacketType::Asn1 => parse_asn1(bytes, &opts),
+        PacketType::Cdr => parse_cdr(bytes, &opts),
+        PacketType::Fcgi => parse_fcgi(bytes, &opts),
+        PacketType::Tpkt => parse_tpkt(bytes, &opts),
+        PacketType::Line => parse_line(bytes, &opts),
         PacketType::Http | PacketType::HttpBin => {
-            parse_http_start_line(&bytes, &opts, ptype == PacketType::HttpBin)
+            parse_http_start_line(bytes, &opts, ptype == PacketType::HttpBin)
         }
         PacketType::Httph | PacketType::HttphBin => {
-            parse_http_header(&bytes, &opts, ptype == PacketType::HttphBin)
+            parse_http_header(bytes, &opts, ptype == PacketType::HttphBin)
         }
     })
 }

@@ -4971,8 +4971,12 @@ impl YieldingBifContinuation for BinaryToListContinuation {
 /// - Stop < Start.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 3, cost = 1)]
 pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Term, Exception> {
-    let bytes = match binary.view() {
-        ReprView::Binary(b) => b.to_vec(),
+    // The payload is only read, and only within `[Start, Stop]`. Copying it
+    // first meant a 100 MB subject was duplicated to answer a one-byte
+    // request -- and duplicated again on the way to a `badarg` that the range
+    // check below was always going to raise.
+    let bytes: &[u8] = match binary.view() {
+        ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
 

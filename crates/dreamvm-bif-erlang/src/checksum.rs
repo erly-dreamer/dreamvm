@@ -439,11 +439,11 @@ pub fn bif_md5_init_0() -> Result<Term, Exception> {
 /// Raises `error:badarg` if Context is not the expected 96-byte binary.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_update", arity = 2, cost = 10)]
 pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
-    let ctx_bytes = match context.view() {
-        ReprView::Binary(b) => b.to_vec(),
+    let ctx_bytes: &[u8] = match context.view() {
+        ReprView::Binary(b) => b,
         _ => return Err(badarg()),
     };
-    let ctx = Md5Context::from_bytes(&ctx_bytes).ok_or_else(badarg)?;
+    let ctx = Md5Context::from_bytes(ctx_bytes).ok_or_else(badarg)?;
     let data_bytes = flatten_iodata(&data)?;
     let new_ctx = ctx.update(&data_bytes);
     Ok(Term::binary(new_ctx.to_bytes()))
@@ -461,11 +461,11 @@ pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
 /// Raises `error:badarg` if Context is not the expected 96-byte binary.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 8)]
 pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
-    let ctx_bytes = match context.view() {
-        ReprView::Binary(b) => b.to_vec(),
+    let ctx_bytes: &[u8] = match context.view() {
+        ReprView::Binary(b) => b,
         _ => return Err(badarg()),
     };
-    let ctx = Md5Context::from_bytes(&ctx_bytes).ok_or_else(badarg)?;
+    let ctx = Md5Context::from_bytes(ctx_bytes).ok_or_else(badarg)?;
     let digest = ctx.finalize();
     Ok(Term::binary(digest.to_vec()))
 }
