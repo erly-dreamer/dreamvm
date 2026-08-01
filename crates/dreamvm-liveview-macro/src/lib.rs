@@ -350,6 +350,13 @@ fn has_single_root(source: &str) -> bool {
 /// (Phoenix event params are string-keyed, so this does not reuse the
 /// atom-keyed struct codec). Variant names convert to snake_case event
 /// names; `#[live_event(rename = "...")]` overrides.
+///
+/// # Panics
+///
+/// Never panics on any input `syn` accepts: the internal `expect` reads
+/// `field.ident` inside a `Fields::Named` arm, and `syn` guarantees every
+/// field of a `Fields::Named` variant has `ident: Some(_)` (only
+/// `Fields::Unnamed` fields lack one).
 #[proc_macro_derive(LiveEvent, attributes(live_event))]
 pub fn derive_live_event(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
