@@ -555,3 +555,16 @@ missing_docs = "warn"
 # or binds the EPMD port. Register it workspace-wide so `clippy -D warnings`
 # does not flag it as an unexpected cfg.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(loom)'] }
+
+# The `# Errors` / `# Panics` contract, enabled at the end of the sweep that
+# paid off the backlog so it cannot silently regrow.
+#
+# Eleven crates declare their own `[lints.rust]` table and so do NOT carry
+# `[lints] workspace = true` -- Cargo gives them nothing from here. Each of
+# them mirrors these two lints in its own `[lints.clippy]` block, and between
+# them they are most of the workspace by weight (bif-erlang, interp, sched,
+# process, term, jit-cranelift, bif-inet among them). If you add a lint here,
+# add it there too, or it silently applies to a minority of the code.
+[workspace.lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
