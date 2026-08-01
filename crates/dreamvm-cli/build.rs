@@ -662,7 +662,7 @@ fn otp_version(root: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Read the Elixir version from `<root>/VERSION` (e.g. `"1.20.0-rc.6"`). This is
+/// Read the Elixir version from `<root>/VERSION` (e.g. `"1.20.2"`). This is
 /// the value the install's own `elixir.app` carries as `vsn`, and what the mise
 /// pin reduces to once its `-otp-<major>` suffix is stripped.
 fn elixir_version(root: &Path) -> String {
@@ -680,8 +680,10 @@ fn read_version_file(path: &Path) -> Option<String> {
 
 /// Strip a trailing `-otp-<digits>` from a mise Elixir pin so it compares to the
 /// install's own `VERSION`. mise names Elixir versions `<x.y.z[-rc.N]>-otp-<N>`
-/// (e.g. `1.20.0-rc.6-otp-29`); the install carries only `1.20.0-rc.6`. A pin
-/// without the suffix passes through unchanged.
+/// (e.g. `1.20.2-otp-29`); the install carries only `1.20.2`. A pin without the
+/// suffix passes through unchanged. The optional `-rc.N` is part of the version
+/// proper and must survive normalization -- a pre-release pin like
+/// `1.20.0-rc.6-otp-29` normalizes to `1.20.0-rc.6`, not to `1.20.0`.
 fn normalize_elixir_pin(pin: &str) -> String {
     if let Some(idx) = pin.rfind("-otp-") {
         let (head, tail) = pin.split_at(idx);

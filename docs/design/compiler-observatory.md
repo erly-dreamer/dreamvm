@@ -7,7 +7,7 @@ feasibility", verdict section). The throwaway capture code lives in
 
 ## What the spike did
 
-Hosted the Elixir 1.20.0-rc.6 compiler as bytecode on DREAM (`dreamvm
+Hosted the then-pinned Elixir 1.20.0-rc.6 compiler as bytecode on DREAM (`dreamvm
 elixir`), installed a compilation tracer, compiled an Elixir twin of the
 Rust counter view (`Spike.CounterLive`, `use Phoenix.LiveView` + `~H`,
 same assigns/events/tick as `examples/tokenboard/native/liveview`) with
@@ -19,7 +19,7 @@ and harvested four sources in one pass:
    arity}`, `{:imported_macro, ...}`, `{:local_macro, ...}`,
    `{:struct_expansion, ...}`, and `{:on_module, bytecode, _}` (the
    compiled module's bytecode, in-memory, before any write to disk).
-   Verified against the pinned Elixir source at tag `v1.20.0-rc.6`
+   Verified against the then-pinned Elixir source at tag `v1.20.0-rc.6`
    (`lib/elixir/lib/code.ex`, compiler-tracing section).
 2. **The behaviour**: `Phoenix.LiveView.behaviour_info(:callbacks |
    :optional_callbacks)` plus `Code.Typespec.fetch_callbacks/1` on the

@@ -1,5 +1,5 @@
 //! Differential sweep of Elixir `File` copy operations on DREAM vs the pinned
-//! OTP 29.0.1 + Elixir 1.20.0-rc.6.
+//! OTP 29.0.1 + Elixir 1.20.2.
 //!
 //! ## The `File.cp` regression this guards
 //!

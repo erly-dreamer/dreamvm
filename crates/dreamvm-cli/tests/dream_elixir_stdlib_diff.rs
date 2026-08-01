@@ -1,5 +1,5 @@
 //! Differential sweep of the Elixir standard library on DREAM vs the pinned
-//! OTP 29.0.1 + Elixir 1.20.0-rc.6.
+//! OTP 29.0.1 + Elixir 1.20.2.
 //!
 //! Elixir's `Enum` / `Stream` / `Map` / `Keyword` / `String` / `Integer` /
 //! `Float` / `List` / `Tuple` / `MapSet` / `Regex` modules are pure Elixir

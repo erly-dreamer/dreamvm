@@ -172,7 +172,7 @@ PHX_LIB="$ROOT/acceptance/phoenix_app/_build/prod/lib"
 [ -d "$PHX_LIB" ] || fail "acceptance ebins not built. Run: just acceptance-fixtures"
 
 OTP_LIB="$HOME/.local/share/mise/installs/erlang/29.0.1/lib"
-ELIXIR_LIB="$HOME/.local/share/mise/installs/elixir/1.20.0-rc.6-otp-29/lib"
+ELIXIR_LIB="$HOME/.local/share/mise/installs/elixir/1.20.2-otp-29/lib"
 [ -d "$OTP_LIB" ]    || fail "OTP lib dir missing: $OTP_LIB"
 [ -d "$ELIXIR_LIB" ] || fail "Elixir lib dir missing: $ELIXIR_LIB"
 

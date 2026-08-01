@@ -670,8 +670,8 @@ mod tests {
         let toml = r#"
 [tools]
 erlang = "29.0.1"
-elixir = "1.20.0-rc.6-otp-29"
-gleam = "1.15.0"
+elixir = "1.20.2-otp-29"
+gleam = "1.16.0"
 "#;
         assert_eq!(
             parse_mise_otp_version(toml),

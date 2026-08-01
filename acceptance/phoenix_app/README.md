@@ -87,7 +87,7 @@ armed from both sides, runtime observability) are walked in
 
 - The Elixir and Hex toolchains, installed and pinned through `mise`. The
   versions in [`mise.toml`](../../mise.toml) (Erlang/OTP `29.0.1`, Elixir
-  `1.20.0-rc.6-otp-29`) must match the committed [`mix.lock`](mix.lock).
+  `1.20.2-otp-29`) must match the committed [`mix.lock`](mix.lock).
 - The locked Mix dependencies, fetched with `mix deps.get` (done for you by
   `just acceptance-fixtures`).
 - A release build of `dreamvm`. The recipes below build it first if it is not

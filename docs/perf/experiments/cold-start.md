@@ -400,7 +400,7 @@ reports.
 
 ## Gleam short-tooling workload
 
-The pinned Gleam 1.15 compiler does not support the older claim that one run
+The pinned Gleam 1.16 compiler does not support the older claim that one run
 necessarily starts more than twenty concurrent Erlang probes. Its current
 BEAM compiler keeps one `escript` child for compilation work within a compiler
 invocation, and `gleam run` then starts the Erlang target through `erl`. An

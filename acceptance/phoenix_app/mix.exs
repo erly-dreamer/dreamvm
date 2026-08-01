@@ -9,7 +9,7 @@ defmodule DreamAcceptance.MixProject do
   # also produces gitignored `_build/.../lib/*/ebin` trees for the explicit
   # source-backed development loop and older VM-focused tests.
   #
-  # Versions track `mise.toml` (OTP 29.0.1, Elixir 1.20.0-rc.6-otp-29).
+  # Versions track `mise.toml` (OTP 29.0.1, Elixir 1.20.2-otp-29).
   # Update `mix.lock` and rebuild the fixture when either toolchain changes.
 
   def project do

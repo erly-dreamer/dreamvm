@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2012 Plataformatec
 // SPDX-License-Identifier: Apache-2.0
 //
-// The option inventories below follow Elixir 1.20.0-rc.6 and OTP 29.0.1. The
+// The option inventories below follow Elixir 1.20.2 and OTP 29.0.1. The
 // descriptions are DREAM's and call out its support boundaries. See
 // licenses/elixir/LICENSE and licenses/otp/LICENSE.txt. Keeping this small
 // launcher layer in Rust lets a minimal DREAM binary explain itself without

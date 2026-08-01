@@ -1,5 +1,5 @@
 //! Differential pin for Elixir's `URI` percent-decoding on DREAM vs the pinned
-//! OTP 29.0.1 + Elixir 1.20.0-rc.6.
+//! OTP 29.0.1 + Elixir 1.20.2.
 //!
 //! ## The `bs_match` / `get_tail` position regression this guards
 //!

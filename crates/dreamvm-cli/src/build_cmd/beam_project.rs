@@ -1043,34 +1043,34 @@ fn remote_tool_artifact(tool: &PinnedTool, version: &str) -> Result<RemoteToolAr
         std::env::consts::OS,
         std::env::consts::ARCH,
     ) {
-        ("gleam", "1.15.0", "linux", "x86_64") => (
+        ("gleam", "1.16.0", "linux", "x86_64") => (
             "x86_64-unknown-linux-musl",
-            "b941e256b65630f89ae0d488b9681ae2f3e800a6a22a460ac334d62cd1a10ba3",
+            "1ca1183719a32c2cfb15a845ff6192bd2cb4eaf4d8913bfad9662349f8d9a7ff",
             RemotePayload::TarGz,
         ),
-        ("gleam", "1.15.0", "linux", "aarch64") => (
+        ("gleam", "1.16.0", "linux", "aarch64") => (
             "aarch64-unknown-linux-musl",
-            "72aae823719c85f6daf0b01003bbe1a33d6a120d2c30c5a7543bd4dea69869a8",
+            "e7af3677a04a1b88f19896b7b351f407784c62e97078fe680f90a91a5da162d8",
             RemotePayload::TarGz,
         ),
-        ("gleam", "1.15.0", "macos", "x86_64") => (
+        ("gleam", "1.16.0", "macos", "x86_64") => (
             "x86_64-apple-darwin",
-            "d5362d30830646c0706f3a42cb0dc86e71a4371edf274f4db172f12e937bfc07",
+            "25a76ae6299f8e45c10da6fc7b3592062c3fe9bd45a29078e197a975c590b327",
             RemotePayload::TarGz,
         ),
-        ("gleam", "1.15.0", "macos", "aarch64") => (
+        ("gleam", "1.16.0", "macos", "aarch64") => (
             "aarch64-apple-darwin",
-            "aa440d698f50374d3c908dd8e3ab1d62ad9b58912cd9e47924212239f76f65ef",
+            "a1a2bb4611d379ad8d95c6ef5d0ba8e8e8a8ee1ec9e9619f9198898096eb0d41",
             RemotePayload::TarGz,
         ),
-        ("gleam", "1.15.0", "windows", "x86_64") => (
+        ("gleam", "1.16.0", "windows", "x86_64") => (
             "x86_64-pc-windows-msvc",
-            "df087eca557d2c5a554ae9d45a42f9d1583541feba2818d9088f50cc9523783c",
+            "72ea481f45d819536b068e31b601c96747aeaf44add97c9855d5c9bca2367175",
             RemotePayload::Zip,
         ),
-        ("gleam", "1.15.0", "windows", "aarch64") => (
+        ("gleam", "1.16.0", "windows", "aarch64") => (
             "aarch64-pc-windows-msvc",
-            "ef7b1804b8b33840a8e9f6a042fb9761edd8d0d22cb68398d2406a028f9b6058",
+            "249730535ff673a8ff70d96ee4eafe2303f699d305ca3ec84a654b033bb1e74b",
             RemotePayload::Zip,
         ),
         _ => {
@@ -2611,7 +2611,7 @@ mod tests {
         let host = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let gleam = host.path().join("gleam");
-        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.15.0'\n");
+        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.16.0'\n");
         let path = std::env::join_paths([host.path()]).unwrap();
 
         let acquired =
@@ -2633,7 +2633,7 @@ mod tests {
         let host = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let gleam = host.path().join("gleam");
-        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.15.0'\n");
+        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.16.0'\n");
         let path = std::env::join_paths([host.path()]).unwrap();
         let acquired =
             resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), Some(&gleam), &path).unwrap();
@@ -2653,21 +2653,21 @@ mod tests {
         let host = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let gleam = host.path().join("gleam");
-        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.14.0'\n");
+        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.15.0'\n");
         let path = std::env::join_paths([host.path()]).unwrap();
 
         let error = resolve_pinned_tool(&GLEAM_TOOL, cache.path(), Some(&gleam), &path, false)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("pinned version 1.15.0"), "{error}");
-        assert!(error.contains("gleam 1.14.0"), "{error}");
+        assert!(error.contains("pinned version 1.16.0"), "{error}");
+        assert!(error.contains("gleam 1.15.0"), "{error}");
         assert!(std::fs::read_dir(cache.path()).unwrap().next().is_none());
     }
 
     #[test]
     fn producer_tool_versions_come_from_the_repository_pins() {
         assert_eq!(pinned_tool_version("rebar").as_deref(), Some("3.25.1"));
-        assert_eq!(pinned_tool_version("gleam").as_deref(), Some("1.15.0"));
+        assert_eq!(pinned_tool_version("gleam").as_deref(), Some("1.16.0"));
     }
 
     #[test]
@@ -2682,7 +2682,7 @@ mod tests {
             assert_eq!(rebar.sha256.len(), 64);
         }
 
-        let gleam = remote_tool_artifact(&GLEAM_TOOL, "1.15.0");
+        let gleam = remote_tool_artifact(&GLEAM_TOOL, "1.16.0");
         if matches!(std::env::consts::ARCH, "x86_64" | "aarch64")
             && matches!(std::env::consts::OS, "linux" | "macos" | "windows")
         {

@@ -685,7 +685,7 @@ mod tests {
         let path = directory.path().join("mise.toml");
         fs::write(
             &path,
-            "[tools]\nerlang = \"29.0.1\"\nelixir = \"1.20.0-rc.6-otp-29\"\n",
+            "[tools]\nerlang = \"29.0.1\"\nelixir = \"1.20.2-otp-29\"\n",
         )
         .unwrap();
 

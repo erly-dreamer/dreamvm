@@ -50,10 +50,10 @@ command -v mise >/dev/null 2>&1 || fail "mise not found on PATH (needed for the 
 mise exec -- erl -version >/dev/null 2>&1 || fail "mise erl not runnable; run 'mise install'"
 
 OTP_ROOT="$HOME/.local/share/mise/installs/erlang/29.0.1"
-ELIXIR_ROOT="$HOME/.local/share/mise/installs/elixir/1.20.0-rc.6-otp-29"
+ELIXIR_ROOT="$HOME/.local/share/mise/installs/elixir/1.20.2-otp-29"
 ELIXIR_BIN="$ELIXIR_ROOT/bin"
 [ -d "$OTP_ROOT" ] || fail "mise OTP 29.0.1 not installed: $OTP_ROOT (run 'mise install')"
-[ -x "$ELIXIR_BIN/elixir" ] || fail "mise Elixir 1.20.0-rc.6-otp-29 not installed: $ELIXIR_BIN (run 'mise install')"
+[ -x "$ELIXIR_BIN/elixir" ] || fail "mise Elixir 1.20.2-otp-29 not installed: $ELIXIR_BIN (run 'mise install')"
 
 DREAM_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 [ -x "$DREAM_BIN" ] || fail "DREAM binary not found/executable: $DREAM_BIN (set DREAM_CLI_BIN or run 'cargo build --release -p dreamvm-cli')"
@@ -158,7 +158,7 @@ ERL_BOOT_MIN="$RESULT_MIN"; ERL_BOOT_MED="$RESULT_MED"
 echo
 echo "perf-macro: macro-workload wall-clock sampler (SAMPLER -- no PASS/FAIL)"
 echo "  DREAM bin  : $DREAM_BIN"
-echo "  elixir/erl : mise OTP 29.0.1 / Elixir 1.20.0-rc.6-otp-29"
+echo "  elixir/erl : mise OTP 29.0.1 / Elixir 1.20.2-otp-29"
 echo "  fixture    : $FIXTURE_ROOT"
 echo "  rounds     : $ROUNDS timed (min + median reported)"
 echo

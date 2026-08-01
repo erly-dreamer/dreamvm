@@ -3051,7 +3051,7 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> support::TempFile {
 /// in `dreamvm-interp` is retired; `application_controller:*` calls fall
 /// through to the real OTP gen_server.
 ///
-/// Skipped when the acceptance fixtures (mise OTP 29.0.1, Elixir 1.20.0-rc.6-otp-29,
+/// Skipped when the acceptance fixtures (mise OTP 29.0.1, Elixir 1.20.2-otp-29,
 /// or the Phoenix `_build/` tree) are not present. Unix-only.
 #[cfg(unix)]
 #[test]
@@ -6488,7 +6488,7 @@ fn dream_elixir_e_preserves_string_literals() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
             "skip: dream_elixir_e_preserves_string_literals requires mise OTP 29.0.1 \
-             and Elixir 1.20.0-rc.6-otp-29"
+             and Elixir 1.20.2-otp-29"
         );
         return;
     };
@@ -6560,7 +6560,7 @@ fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
             "skip: dream_elixir_launcher_keeps_stdout_clean_without_dream_log requires \
-             mise OTP 29.0.1 and Elixir 1.20.0-rc.6-otp-29"
+             mise OTP 29.0.1 and Elixir 1.20.2-otp-29"
         );
         return;
     };
@@ -6598,7 +6598,7 @@ fn dream_elixir_runs_exs_file_through_parallel_checker() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
             "skip: dream_elixir_runs_exs_file_through_parallel_checker requires mise OTP 29.0.1 \
-             and Elixir 1.20.0-rc.6-otp-29"
+             and Elixir 1.20.2-otp-29"
         );
         return;
     };
@@ -6637,7 +6637,7 @@ fn dream_elixir_file_touch_creates_file() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
             "skip: dream_elixir_file_touch_creates_file requires mise OTP 29.0.1 \
-             and Elixir 1.20.0-rc.6-otp-29"
+             and Elixir 1.20.2-otp-29"
         );
         return;
     };
@@ -6677,7 +6677,7 @@ fn dream_mix_compile_fresh_project_succeeds() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
             "skip: dream_mix_compile_fresh_project_succeeds requires mise OTP 29.0.1 \
-             and Elixir 1.20.0-rc.6-otp-29"
+             and Elixir 1.20.2-otp-29"
         );
         return;
     };
@@ -6858,7 +6858,7 @@ fn dream_mix_test_exunit_suite_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
             "skip: dream_mix_test_exunit_suite_matches_otp requires mise OTP 29.0.1 \
-             and Elixir 1.20.0-rc.6-otp-29"
+             and Elixir 1.20.2-otp-29"
         );
         return;
     };
@@ -7114,7 +7114,7 @@ fn dream_iex_version_exits_and_prints_banner() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
             "skip: dream_iex_version_exits_and_prints_banner requires mise OTP 29.0.1 \
-             and Elixir 1.20.0-rc.6-otp-29"
+             and Elixir 1.20.2-otp-29"
         );
         return;
     };

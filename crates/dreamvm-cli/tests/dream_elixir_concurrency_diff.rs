@@ -1,5 +1,5 @@
 //! Differential sweep of Elixir's concurrency backbone on DREAM vs the pinned
-//! OTP 29.0.1 + Elixir 1.20.0-rc.6.
+//! OTP 29.0.1 + Elixir 1.20.2.
 //!
 //! `Task`, `Task.Supervisor`, `GenServer`, `Supervisor`, `DynamicSupervisor`,
 //! and `Agent` are the spine of every Elixir application. DREAM runs Elixir's
