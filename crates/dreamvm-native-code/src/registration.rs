@@ -111,6 +111,19 @@ pub struct StaticArtifactRegistrationPlan {
 
 impl StaticArtifactRegistrationPlan {
     /// Project the callable catalog from a completely validated manifest.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any one definition in `manifest` carries more than
+    /// `u32::MAX` materials: the dense material ordinal (the position within
+    /// `definition.materials()`) is converted to `u32` for
+    /// [`ArtifactMaterialOrdinal`]. A manifest built through
+    /// [`ArtifactManifest::decode`] cannot reach this (decode bounds the
+    /// per-definition material count to
+    /// `ArtifactManifestDecodeLimits::max_materials_per_definition`, whose
+    /// default is 16,777,216); a manifest assembled directly via
+    /// [`ArtifactManifest::try_new`] is not bound this way, since
+    /// `validate()` only rejects an empty material, not an oversized count.
     pub fn from_manifest(manifest: &ArtifactManifest) -> Self {
         let artifact = manifest.artifact();
         let entries = manifest
@@ -330,6 +343,17 @@ impl StaticArtifactRegistration {
     /// Returns a typed error for a malformed manifest, an artifact mismatch,
     /// an incomplete or reordered entry or material inventory, or material
     /// bytes whose exact length or digest differs from the manifest.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. The material-count check above the material loop
+    /// guarantees `self.materials.len()` equals the total number of
+    /// `definition.materials()` entries across `manifest.definitions()`, so
+    /// `actual.next()` always yields a value for every iteration of the
+    /// nested loop. The manifest comes from `ArtifactManifest::decode` a few
+    /// lines above with `ArtifactManifestDecodeLimits::default()`
+    /// (16,777,216 materials per definition), so each material's dense
+    /// ordinal always fits in `u32`.
     pub fn validate(
         &self,
     ) -> Result<ValidatedStaticArtifactRegistration<'_>, StaticArtifactValidationError> {
