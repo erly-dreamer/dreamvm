@@ -1068,6 +1068,50 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   couples the public API to `smallvec`'s semver. Worth its own decision
   with a profile behind it.
 
+### Distribution seq-trace and spawn parity (from the audrey pass)
+
+Four items left open by the cross-crate distribution chunk, each with an
+evidence-backed design note in its commit history and
+`docs/upstream-footguns.md`. The first two collide -- both widen
+`DistEvent::SpawnRequest` and `PendingDistSpawnRequest` -- so they want
+sequencing, not parallel work.
+
+- **Seq-trace tokens on dist spawn (`DOP_SPAWN_REQUEST_TT` op 30,
+  `DOP_SPAWN_REPLY_TT` op 32).** Genuine, six-crate vertical. The trap
+  that makes it more than a field add: a dist spawn request is one wire
+  signal but **two** seq-trace messages, so the sender bumps serial
+  twice and the receiver decrements by one for the request event and
+  then restores. Install the token without that arithmetic and the
+  trace has a hole rather than an obvious break, so this needs a
+  differential against a live peer, not a unit assertion.
+
+- **Reverse link-death exit drops the dying process's token.** Found
+  during that chunk, not by any audit run. OTP's token-carrying exits
+  come from `erts_dsig_send_exit_tt` (link propagation), which under
+  `have_seqtrace` calls `seq_trace_update_serial` +
+  `seq_trace_output_exit` and emits `DOP_EXIT_TT` (13) or
+  `DOP_PAYLOAD_EXIT_TT` (25). DREAM's `PeerConnection::notify_local_exit`
+  has no token anywhere in its path. Emit-side only -- inbound already
+  decodes both ops. Sibling of the spawn item above and should land with
+  it.
+
+- **`DOP_SPAWN_REQUEST` spawn options.** Not "DREAM ignores some
+  options": OTP *rejects* what it does not fully understand. The sender
+  strips the `reply` / `reply_tag` / `monitor` / `link` tuples and
+  forwards everything else verbatim; the receiver `badopt`s anything
+  outside its accepted set. DREAM's `SpawnOpts` already has every field
+  in that set except `async_dist`.
+
+- **`set_net_ticktime`.** The native `net_kernel` host answers
+  `get_net_ticktime` and has no setter, and a node-side setter alone
+  would be churn -- OTP has a real transition protocol.
+  `net_kernel_host.rs` is where the state machine belongs: milliseconds
+  on the gen_server call against seconds in the API, rounding up to a
+  multiple of tick intensity, `#tick{}` against `#tick_change{}`, an aux
+  ticker for the transition window, the main ticker notified only when
+  lengthening, and `{ongoing_change_to, T}` answering both a concurrent
+  set and a plain `ticktime` query.
+
 ## Recurring maintenance and research
 
 - Re-baseline the compiler-throughput rows now that Elixir is 1.20.2. The
