@@ -57,7 +57,7 @@ not an active completion bar. See the
 [boot performance plan](../plans/boot-performance.md) and
 [quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md).
 
-### Build-time AOT - active at private runtime certification
+### Build-time AOT - complete at the private product boundary
 
 Deterministic complete-module objects and manifests, static archive retention,
 exact descriptor discovery, generated-project registration, and ordinary
@@ -68,12 +68,15 @@ resume, and typed fallback have generated and focused certification. One
 ordinary generated workload proves retained AOT, cold typed bytecode, and hot
 dynamic JIT produce the pinned OTP result with exact tier evidence. The
 quiet-host build, size, readiness, fault, RSS, and instruction inventory is
-complete. Broader semantic-matrix coverage and the product decision remain
-open. The remaining arc also establishes AOT as the deterministic inspection
-surface for the shared AOT/JIT lowering pipeline, with per-definition BEAM
-source attribution and a measured optimization-transfer proof. It does not
-seek machine-code identity with C BEAM or between the AOT and JIT backends. The
-capability stays internal and absent from user-facing claims. See the [AOT
+complete. The admitted semantic matrix and product decision are complete. AOT
+is also the deterministic inspection surface for the shared AOT/JIT lowering
+pipeline, with per-definition BEAM source attribution, matched static and live
+capture, and a completed profile-attributed optimization loop. That first loop
+rejects a local compiler specialization and routes the residual to match
+context and term ownership. It does not seek machine-code identity with C BEAM
+or between the AOT and JIT backends. The capability stays internal and absent
+from user-facing claims; public support reopens only for concrete demand,
+broader measured benefit, and a platform and lifecycle contract. See the [AOT
 plan](../plans/aot.md) and ADR 0038.
 
 ## Parallel obligations

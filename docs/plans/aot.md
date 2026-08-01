@@ -2,7 +2,7 @@
 
 ## Outcome
 
-DREAM can eventually compile exact BEAM module generations into deterministic
+DREAM can compile exact BEAM module generations into deterministic
 baseline native objects during assembly, retain them in a generated executable,
 and bind them only to the matching committed current generation while keeping
 bytecode and relocatable IR for compatibility, tracing, and deoptimization.
@@ -19,13 +19,15 @@ code is not an AOT goal.
 ADR 0038 owns the native ABI, artifact identity, target, and static-link
 decision. The [native-code scope](../crates/dreamvm-native-code.md) and
 [Cranelift JIT scope](../crates/dreamvm-jit-cranelift.md) own the current
-contracts. AOT is internal and unavailable to users until runtime
-certification, measurements, and the product decision are complete.
+contracts. Runtime certification, measurements, and the product decision are
+complete for the admitted baseline target. AOT remains internal because the
+evidence establishes a valuable maintainer diagnostic and assembly primitive,
+but not a supported user workflow with a material product advantage.
 
 ## Workflow
 
-Checked items are prerequisites already on main. AOT implementation is active
-at the private runtime-certification boundary. Canonical recipes, complete
+Checked items are prerequisites already on main. The AOT arc is complete at
+the private product boundary. Canonical recipes, complete
 module emission, strict import validation, deterministic objects and manifests,
 static archive retention, exact descriptor discovery, and ordinary retained
 execution in a generated release are landed. Recursive SCC and fused-wrapper
@@ -37,8 +39,8 @@ ordinary and recursive retained text inactive and runs through typed bytecode
 fallback. Separate generated releases prove specialization-miss replay for an
 ordinary retained entry and for a recursive group after native mutual-call
 descent. The retained recursive and fused deopt backstop retires complete
-publication groups until epoch reset. The remaining runtime-semantic
-certification is still open. One ordinary generated workload now proves
+publication groups until epoch reset. The admitted runtime-semantic matrix is
+complete. One ordinary generated workload proves
 retained AOT, cold typed bytecode, and hot dynamic JIT produce the pinned OTP
 result while tier-specific counters prove which path executed. A generated
 release also proves a retained self-tail loop crosses a scheduler slot with the
@@ -60,8 +62,11 @@ behavior. Dynamic float-register entries remain rejected from static
 retention, with a generated release preserving their typed bytecode behavior
 against pinned C BEAM. A generated release also keeps an unsupported exception
 and stacktrace module out of the static catalog while typed bytecode preserves
-its verbatim re-raise behavior. AOT remains unavailable to users until the
-product-decision gate is complete.
+its verbatim re-raise behavior. Matched static and live diagnostic capture then
+attributes one binary-parse residual to match-context and term ownership rather
+than forcing a compiler specialization. The completed product decision keeps
+AOT unavailable to users while preserving it as an internal assembly and
+performance-analysis capability.
 
 ### A0 — identity and backend-neutral definition seam
 
@@ -178,7 +183,8 @@ product-decision gate is complete.
 > A generated release emits no artifact for `raise_reraise_test`, observes no
 > retained execution, and preserves the exact captured stacktrace across
 > `erlang:raise/3` and typed bytecode against pinned C BEAM.
-> Broader semantic modes remain open.
+> Future admitted roles and semantic modes inherit the same certification
+> obligation; they are not incomplete work in the current admitted matrix.
 
 - [x] Add a `cranelift-object` emitter for the accepted baseline x86_64 Linux
   ELF/PIC profile. The first deliberately narrow product consumes one ordinary
@@ -275,7 +281,7 @@ product-decision gate is complete.
   fused and typed-hot admission both agree. Focused `mf/1` and `mg/1` runs cross
   multiple scheduler slots with exact typed-bytecode results and reductions,
   while a non-typed-hot fused group publishes no resume metadata.
-- [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
+- [x] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
   typed non-native fallback. Epoch reset and typed fallback cover ordinary,
   recursive, and fused retained entries. Focused runtime coverage proves
   reload, delete, and purge retire complete recursive graphs, reject old
@@ -322,8 +328,8 @@ product-decision gate is complete.
   exception and stacktrace definitions are all unsupported by static AOT,
   proves assembly emits no object or manifest, exposes an empty linked catalog,
   observes no retained execution, and preserves its captured stack verbatim
-  across `erlang:raise/3` through typed bytecode against pinned C BEAM. Broader
-  semantic-mode coverage remains open.
+  across `erlang:raise/3` through typed bytecode against pinned C BEAM. The
+  current admitted semantic-mode coverage is complete.
 
 ### A4 — certification and product decision
 
@@ -377,8 +383,12 @@ ownership and publication invariants that C BEAM does not expose.
   complete; the product decision is a deliberate support judgment rather than
   a missing build, measurement, or semantic row. See the
   [quiet-host matrix](../perf/runs/aot-generated-matrix-2026-07-31.md).
-- [ ] Decide whether the evidence justifies a supported public AOT workflow;
-  until then keep all user-facing capability claims absent.
+- [x] Decide whether the evidence justifies a supported public AOT workflow.
+  Keep AOT private: retained recursion improves instructions, but the matrix
+  shows no stable readiness or RSS advantage, the matched binary-parse case is
+  neutral between AOT and JIT, and the current target and lifecycle contract is
+  intentionally narrow. Reopen public support only for concrete user demand,
+  broader measured benefit, and an explicit platform and lifecycle contract.
 
 ### A5 - native-code observability and shared optimization loop
 
@@ -403,14 +413,14 @@ code analysis a precise answer to whether machine code actually ran.
   [AOT/JIT code-generation comparison](../perf/experiments/aot-jit-codegen-comparison.md)
   from a blocked design note to the current diagnostic contract. Keep the
   workflow maintainer-only and opt-in.
-- [ ] Add a versioned per-definition diagnostic sidecar without expanding the
+- [x] Add a versioned per-definition diagnostic sidecar without expanding the
   runtime manifest or native ABI. Record exact raw-BEAM and artifact identity,
   MFA navigation data, entry label, native role, emission recipe, admission or
   rejection reason, available and consumed type facts, emitted and elided
   guards, helper calls, materializations, reduction/yield/deopt paths, CLIF,
   backend VCode, machine bytes, source ranges, code size, frame information,
   and relocations when the selected backend exposes them.
-- [ ] Attribute lowered instructions to original BEAM instruction offsets.
+- [x] Attribute lowered instructions to original BEAM instruction offsets.
   Reuse the source-IP vectors already carried by ordinary, recursive, fused,
   and tail lowering, attach Cranelift source locations before instructions are
   built, and capture the compiled-code metadata after definition but before
@@ -426,25 +436,29 @@ code analysis a precise answer to whether machine code actually ran.
   version. Live addresses remain visibly non-comparable. Schema 1 rejection
   records do not carry a native role, so they fail the exact-definition
   selector instead of fabricating one.
-- [ ] Strengthen the sharing proof. For the same raw BEAM, definition identity,
+- [x] Strengthen the sharing proof. For the same raw BEAM, definition identity,
   emission recipe, shared policy, and compiler identity, compare canonical
   completed CLIF and the semantic decision record produced through AOT and JIT
   front halves. Do not compare final object bytes with live JIT bytes. Move
   toward one backend-neutral lowered-definition set consumed by both adapters
   when that removes duplicated admission or orchestration decisions.
-- [ ] Prove the workflow on one current code-generation residual: profile a
+- [x] Prove the workflow on one current code-generation residual: profile a
   named workload, select an executed native definition, attribute a concrete
-  cost to BEAM and lowering decisions, make one shared change, prove semantic
-  and tier activation, and retain counter plus interleaved wall evidence for
-  both AOT and JIT. A runtime, scheduler, allocation, or native-coverage gap is
-  a valid negative result and must be routed to its owning subsystem rather
-  than forced into generated-code work.
-- [ ] Keep diagnostic stability honest. Exact CLIF, VCode, and bytes are
+  cost to BEAM and lowering decisions, then either test one shared change or
+  route a negative finding after proving semantic and tier activation. Retain
+  counter plus interleaved wall evidence for both AOT and JIT. A runtime,
+  scheduler, allocation, or native-coverage gap is a valid negative result and
+  must be routed to its owning subsystem rather than forced into generated-code
+  work. The first
+  [binary-parse experiment](../perf/runs/aot-jit-binparse-attribution-2026-08-01.md)
+  records that negative result: the exact generated body is below the
+  opportunity gate, while helper and term-ownership costs dominate.
+- [x] Keep diagnostic stability honest. Exact CLIF, VCode, and bytes are
   reproducibility evidence only under the same Cranelift version and complete
   flag set, both already represented by artifact identity. Across compiler
   upgrades, compare versioned semantic decisions and rebaseline structural and
   dynamic metrics; do not add golden assembly to ordinary CI.
-- [ ] Classify specialization evidence before it changes lowering. Verified
+- [x] Classify specialization evidence before it changes lowering. Verified
   bytecode facts may remove checks. Exact-generation facts may specialize only
   that generation. Observed runtime types are hints that require guards and
   correct replay. Any profile or external fact set that can change persistent
@@ -661,12 +675,16 @@ Generated-release stacktrace coverage proves an unsupported exception module
 emits no static artifact, exposes an empty linked catalog, performs no retained
 execution, and preserves a captured stack verbatim across `erlang:raise/3`
 through typed bytecode against pinned C BEAM.
-Broader runtime-semantic certification remains open.
+The semantic matrix is complete for every currently admitted role and
+fallback boundary. A future role, material family, target, or authority shape
+inherits the corresponding generated or focused proof obligation rather than
+retroactively reopening this arc.
 
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
 defines the maintainer-only diagnostic contract for deterministic artifacts as
-an offline introspection surface and for focused live-JIT pairing. It does not
-make AOT available to users.
+an offline introspection surface and for focused live-JIT pairing. The first
+matched capture and profile-attributed negative result are complete. This does
+not make AOT available to users.
 
 ## Completion gates
 
@@ -677,11 +695,13 @@ make AOT available to users.
   stripping, and exact descriptor discovery in a generated executable.
 - [x] Runtime publication is current-generation-only and stale or incompatible
   artifacts take a typed non-native fallback without corrupting code state.
-- [ ] Differential tests preserve BEAM behavior and scheduler accounting; AOT never
+- [x] Differential tests preserve BEAM behavior and scheduler accounting; AOT never
   becomes the only representation required to run a module.
-- [ ] One exact definition can be traced from BEAM instructions and type facts
+- [x] One exact definition can be traced from BEAM instructions and type facts
   through shared lowering to annotated native code, and a focused experiment
   proves that an optimization found through that surface reaches both AOT and
   JIT or correctly attributes the gap to another subsystem.
-- [ ] Public AOT documentation appears only when a supported build-and-run workflow
-  exists. Until then, maintainer docs describe it explicitly as internal.
+- [x] Public AOT documentation appears only when a supported build-and-run workflow
+  exists. The completed product decision keeps the current capability private,
+  so maintainer docs describe it explicitly as internal and public guides make
+  no capability claim.

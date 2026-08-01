@@ -776,10 +776,13 @@ flake means the isolation is incomplete.
   scopes remain the artifact and admission authorities.
 - **Build-time AOT.** Deterministic objects, manifests, generated static
   linking, exact registration, recursive retained resume, and the quiet-host
-  measurement inventory are complete on the baseline target. The
-  [build-time AOT plan](../plans/aot.md) retains the open semantic matrix and
-  product decision; ADR 0038 and the native/JIT crate scopes remain the
-  contract authorities. Keep the capability private until those gates close.
+  measurement inventory are complete on the baseline target. The admitted
+  semantic matrix, matched AOT/JIT diagnostic loop, and private product
+  decision are also complete. ADR 0038, the
+  [build-time AOT plan](../plans/aot.md), and the native/JIT crate scopes remain
+  the contract authorities. Reopen a supported public workflow only for
+  concrete user demand, broader measured benefit, and an explicit platform and
+  lifecycle contract.
 - **Deployment targets.** Design WASM, embedded, and unikernel targets when the
   beyond-BEAM program starts. They are parked, not declined.
 - **Distribution serve loop.** Extract the duplicated daemon
