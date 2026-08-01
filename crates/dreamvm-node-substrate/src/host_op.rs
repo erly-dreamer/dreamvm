@@ -44,6 +44,15 @@ impl std::error::Error for HostOpSendError {}
 
 impl HostOpSender {
     /// Pair the trusted host-effect channel with its scheduler wake signal.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `reply_scope` and `live_node` do not identify the same
+    /// VM (`reply_scope.belongs_to(live_node.domain())` is `false`). Both
+    /// types are `#[doc(hidden)]` runtime-wiring plumbing that a scheduler
+    /// derives from its own identity (see
+    /// `ProcessKernel::host_op_sender`); the two arguments should always
+    /// come from the same VM's fields, never mixed across VMs.
     pub fn new(
         tx: std::sync::mpsc::Sender<HostOp>,
         notify: std::sync::Arc<tokio::sync::Notify>,
@@ -169,6 +178,12 @@ impl QuiescenceAck {
     /// # Blocking
     ///
     /// Blocks the current thread until either outcome is known.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal fence mutex is poisoned, i.e. another thread
+    /// holding it (or waiting on the condvar with it held) panicked
+    /// earlier. This method never panics while holding the lock itself.
     pub fn wait(&self) -> bool {
         let (state, wake) = &*self.0;
         let mut state = state.lock().expect("quiescence fence mutex poisoned");
@@ -182,6 +197,12 @@ impl QuiescenceAck {
     ///
     /// This uses the fence's condition variable directly. It does not poll and
     /// does not cancel the marker when the caller's wait expires.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal fence mutex is poisoned, i.e. another thread
+    /// holding it (or waiting on the condvar with it held) panicked
+    /// earlier. This method never panics while holding the lock itself.
     pub fn wait_timeout(&self, timeout: std::time::Duration) -> QuiescenceWaitOutcome {
         let (state, wake) = &*self.0;
         let state = state.lock().expect("quiescence fence mutex poisoned");
@@ -359,6 +380,12 @@ impl SubstrateTimerAck {
     }
 
     /// Complete the timer operation. Repeated completion is a no-op.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal sender mutex is poisoned, i.e. another thread
+    /// holding it panicked earlier. This method never panics while holding
+    /// the lock itself.
     pub fn complete(&self, outcome: SubstrateTimerOutcome) {
         if let Some(tx) = self
             .0
@@ -413,6 +440,12 @@ impl ProcessEffectAck {
     }
 
     /// Complete the process effect. Repeated completion is a no-op.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal sender mutex is poisoned, i.e. another thread
+    /// holding it panicked earlier. This method never panics while holding
+    /// the lock itself.
     pub fn complete(&self, outcome: ProcessEffectResult) {
         if let Some(tx) = self
             .0

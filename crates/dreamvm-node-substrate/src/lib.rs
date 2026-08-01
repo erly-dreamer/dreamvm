@@ -384,6 +384,12 @@ impl DreamSubstrateTx {
     /// The supervisor bridge uses this for nested supervisors so a parent
     /// cannot publish the nested supervisor's DOWN before its descendants have
     /// been released.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `controlled_exits` mutex is poisoned, i.e.
+    /// another thread holding it panicked earlier. This method never
+    /// panics while holding the lock itself.
     pub fn register_controlled_exit(&self, pid: Pid, control: Arc<dyn HostExitControl>) {
         let pid = self.import_source_erased_pid(pid);
         self.controlled_exits
@@ -393,6 +399,12 @@ impl DreamSubstrateTx {
     }
 
     /// Remove a composite exit route after the process's DOWN is observed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `controlled_exits` mutex is poisoned, i.e.
+    /// another thread holding it panicked earlier. This method never
+    /// panics while holding the lock itself.
     pub fn unregister_controlled_exit(&self, pid: &Pid) {
         let pid = self.import_source_erased_pid(pid.clone());
         self.controlled_exits

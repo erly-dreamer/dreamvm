@@ -127,6 +127,12 @@ impl NativeCallbackHandle {
     /// Returns [`NativeCallbackError::ArgConversion`] when an argument cannot
     /// become a DREAM term, or [`NativeCallbackError::SchedulerGone`] when the
     /// VM is no longer accepting callback work.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal pending-registry mutex is poisoned, i.e.
+    /// another thread holding it panicked earlier. This method never
+    /// panics while holding the lock itself.
     pub fn request(
         &self,
         module: Atom,
@@ -210,6 +216,12 @@ impl NativeCallbackHandle {
     /// argument cannot become a DREAM term, or
     /// [`NativeCallbackError::SchedulerGone`] when the VM is no longer
     /// accepting callback work.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal pending-registry mutex is poisoned, i.e.
+    /// another thread holding it panicked earlier. This method never
+    /// panics while holding the lock itself.
     pub fn request_fun(
         &self,
         fun: EtfTerm,

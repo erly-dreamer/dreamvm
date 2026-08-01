@@ -367,6 +367,16 @@ impl EvalHandle {
     /// The caller must apply its runtime-context guard before entering this
     /// method. It waits for bounded ingress capacity rather than turning
     /// temporary backpressure into an operation failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] when the scheduler's
+    /// ingress channel is closed, either already or while `blocking_send`
+    /// waits for capacity. Unlike [`Self::request_wait`], this method uses
+    /// `blocking_send` rather than a reserve-then-send split, so it never
+    /// returns `Full` (it blocks for capacity instead) or `Transfer` (no
+    /// term crosses the VM boundary here, only the pid, ref, and reply
+    /// sender).
     pub fn request_wait_blocking(
         &self,
         alias: Ref,
