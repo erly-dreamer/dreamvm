@@ -89,6 +89,12 @@ use crate::trait_def::RustProcess;
 ///
 /// The two reasons cancel: because messages are off-heap, a native process's
 /// heap holds nothing, so having no GC point costs nothing.
+///
+/// # Panics
+///
+/// Never panics. `table.get_mut(&pid)` looks up the pid that
+/// `table.try_spawn(opts)` just returned from the same `table`, so the
+/// entry is always resident at that point.
 pub fn spawn_rust_process<T: RustProcess>(
     impl_value: T,
     mut opts: SpawnOpts,

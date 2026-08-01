@@ -283,6 +283,12 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// panics still counts: it did a message's worth of work before the body
     /// faulted and the process was torn down.
     ///
+    /// # Panics
+    ///
+    /// Panics if `table` is not the `ProcessTable` this host's pid belongs to
+    /// (`self.pid.local_parts(table.identity_domain())` is `None`). Callers
+    /// that keep only one `ProcessTable` per VM never hit this; it fires when
+    /// a host is driven against a different VM's table.
     pub fn drive_counted(
         &mut self,
         table: &mut ProcessTable,
@@ -390,6 +396,13 @@ impl<T: RustProcess> RustProcessHost<T> {
     ///
     /// The resource closes at a well-defined point through the same explicit
     /// close path used when GC collects a `Repr::Resource` term.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `table` is not the `ProcessTable` this host's pid belongs to
+    /// (`self.pid.local_parts(table.identity_domain())` is `None`). Callers
+    /// that keep only one `ProcessTable` per VM never hit this; it fires when
+    /// a host is exited against a different VM's table.
     pub fn exit(self, table: &mut ProcessTable) {
         assert!(
             self.pid.local_parts(table.identity_domain()).is_some(),
