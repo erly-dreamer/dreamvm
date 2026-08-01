@@ -25,11 +25,22 @@ use crate::options::DecodeOptions;
 pub const DECODE_COST: u32 = 10;
 
 /// Decode with default options (`jiffy:decode/1`).
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when `term` is not `iolist() | binary()`,
+/// and `error:{Position, Atom}` for malformed JSON, matching jiffy's own
+/// faults.
 pub fn decode_default(term: Term) -> Result<Term, Exception> {
     decode_with(term, DecodeOptions::default())
 }
 
 /// Decode synchronously under the given options.
+///
+/// # Errors
+///
+/// The same faults as [`decode_default`]: `error:function_clause` for a
+/// non-iodata argument, `error:{Position, Atom}` for malformed JSON.
 pub fn decode_with(term: Term, opts: DecodeOptions) -> Result<Term, Exception> {
     let mut continuation = DecodeContinuation::new(term, opts)?;
     loop {
@@ -42,6 +53,13 @@ pub fn decode_with(term: Term, opts: DecodeOptions) -> Result<Term, Exception> {
 
 /// Start a scheduled decode, returning a continuation when one slice is not
 /// enough to finish.
+///
+/// # Errors
+///
+/// Returns [`Err`] only for a fault raised while building the continuation,
+/// which is `error:function_clause` for a non-iodata argument. A fault raised
+/// by the parse itself arrives as [`NativeOutcome::Except`] inside [`Ok`],
+/// because by then the BIF has already been scheduled.
 pub fn start(term: Term, opts: DecodeOptions) -> Result<NativeOutcome, Exception> {
     let mut continuation = Box::new(DecodeContinuation::new(term, opts)?);
     match continuation.resume() {

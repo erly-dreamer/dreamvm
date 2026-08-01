@@ -87,8 +87,13 @@ impl Default for EncodeOptions {
     }
 }
 
-/// Parse the `decode/2` option list. Raises `error(badarg)` on any
-/// unrecognised or malformed option.
+/// Parse the `decode/2` option list.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `opts` is not a proper list, when it holds an
+/// atom or `{Key, Value}` pair `jiffy:decode/2` does not define, or when a
+/// `{bytes_per_red, N}` / `{bytes_per_iter, N}` value is out of range.
 pub fn parse_decode_options(opts: Term) -> Result<DecodeOptions, Exception> {
     let mut o = DecodeOptions::default();
     for opt in proper_list(opts).ok_or_else(jiffy_error::badarg)? {
@@ -113,8 +118,12 @@ pub fn parse_decode_options(opts: Term) -> Result<DecodeOptions, Exception> {
     Ok(o)
 }
 
-/// Parse the `encode/2` option list. Raises `error(badarg)` on any
-/// unrecognised or malformed option.
+/// Parse the `encode/2` option list.
+///
+/// # Errors
+///
+/// Raises `error:badarg` on the same three shapes as [`parse_decode_options`],
+/// against `jiffy:encode/2`'s own option set.
 pub fn parse_encode_options(opts: Term) -> Result<EncodeOptions, Exception> {
     let mut o = EncodeOptions::default();
     for opt in proper_list(opts).ok_or_else(jiffy_error::badarg)? {

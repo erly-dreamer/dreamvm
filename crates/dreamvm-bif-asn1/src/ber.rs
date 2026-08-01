@@ -337,6 +337,11 @@ pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
 /// that does not fit a `u32`, a value that is not a binary or list, or an
 /// improper list) returns `{error, -1}` as a normal value rather than
 /// raising, matching the OTP NIF contract.
+///
+/// # Errors
+///
+/// Never returns [`Err`]. Every rejection this NIF has is a normal `{error,
+/// -1}` return value, so the `Result` exists only to fit the BIF signature.
 #[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "encode_ber_tlv", arity = 1, cost = 10)]
 pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
     match EncodePlan::build(tlv_term) {

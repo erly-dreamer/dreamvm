@@ -47,11 +47,23 @@ pub const ENCODE_COST: u32 = 10;
 // ---------------------------------------------------------------------------
 
 /// Encode with default options (`jiffy:encode/1`).
+///
+/// # Errors
+///
+/// Raises the jiffy error term for a value JSON cannot represent: a term that
+/// is not a valid EJSON shape, a non-UTF-8 binary without `force_utf8`, or an
+/// object key that is not a binary, atom, or number.
 pub fn encode_default(term: Term) -> Result<Term, Exception> {
     encode_with(term, &EncodeOptions::default())
 }
 
 /// Encode under the given options (`jiffy:encode/2`).
+///
+/// # Errors
+///
+/// The same faults as [`encode_default`], under the supplied options: notably
+/// `force_utf8` turns a non-UTF-8 binary from a fault into replacement-character
+/// output.
 pub fn encode_with(term: Term, opts: &EncodeOptions) -> Result<Term, Exception> {
     let mut continuation = EncodeContinuation::new(term, opts.clone());
     loop {

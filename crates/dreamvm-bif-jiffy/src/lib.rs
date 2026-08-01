@@ -175,7 +175,14 @@ pub fn bif_encode_inner(term: Term) -> Result<Term, Exception> {
 /// `uescape`, `pretty`, `force_utf8`, `use_nil`, `escape_forward_slashes`, and
 /// the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. Encode
 /// yields between slices using the same 4,000-reduction iteration size as
-/// jiffy. An unrecognised option raises `error(badarg)`.
+/// jiffy.
+///
+/// # Errors
+///
+/// Raises `error:badarg` for an unrecognised or malformed option, before any
+/// encoding starts. A fault in the encode itself (a term JSON cannot
+/// represent) arrives as [`NativeOutcome::Except`] inside [`Ok`], because the
+/// BIF has been scheduled by then.
 #[dreamvm_bif_macro::bif(
     module = "jiffy",
     name = "encode",
@@ -231,6 +238,12 @@ pub fn bif_encode2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
 /// # Options
 ///
 /// The option-bearing variant is `jiffy:decode/2` (see `bif_decode2_dispatch`).
+///
+/// # Errors
+///
+/// Returns [`Err`] only for a fault raised before the decode is scheduled,
+/// which is `error:function_clause` for a non-iodata argument. A malformed-JSON
+/// fault arrives as [`NativeOutcome::Except`] inside [`Ok`].
 #[dreamvm_bif_macro::bif(
     module = "jiffy",
     name = "decode",
@@ -266,8 +279,14 @@ pub fn bif_decode_inner(term: Term) -> Result<Term, Exception> {
 /// `return_maps`, `use_nil`, `{null_term, Term}`, `return_trailer`,
 /// `dedupe_keys`, `copy_strings` (accepted; no observable effect for DREAM),
 /// and the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. An
-/// unrecognised option raises `error(badarg)`. Decode resumes between bounded
-/// parser slices using the same 4,000-reduction iteration size as jiffy.
+/// Decode resumes between bounded parser slices using the same
+/// 4,000-reduction iteration size as jiffy.
+///
+/// # Errors
+///
+/// Raises `error:badarg` for an unrecognised or malformed option, and
+/// `error:function_clause` for a non-iodata argument. A malformed-JSON fault
+/// arrives as [`NativeOutcome::Except`] inside [`Ok`].
 #[dreamvm_bif_macro::bif(
     module = "jiffy",
     name = "decode",
