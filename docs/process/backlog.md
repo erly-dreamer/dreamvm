@@ -1154,9 +1154,28 @@ Changing these boundaries requires a fresh ADR and a real trigger.
 
 Four items left open by the cross-crate distribution chunk, each with an
 evidence-backed design note in its commit history and
-`docs/upstream-footguns.md`. The first two collide -- both widen
-`DistEvent::SpawnRequest` and `PendingDistSpawnRequest` -- so they want
-sequencing, not parallel work.
+`docs/upstream-footguns.md`.
+
+**Sequencing (corrected 2026-08-01 against OTP-29 source).** An earlier
+revision of this preamble said the first two items collide. They do not:
+item 2 is entirely on the exit path and shares no type and no function
+with item 1. **The real collision is items 1 and 3** -- both rewrite
+`DistEvent::SpawnRequest` (`dreamvm-resources/src/dist_inbox.rs`),
+`PendingDistSpawnRequest` (`dreamvm-process/src/table.rs`),
+`router.rs`'s spawn-request arm, `client.rs::send_spawn_request`, and
+`bif_erts_internal_dist_spawn_request_4`.
+
+Do **3 before 1**: item 3 restructures those types (`link: bool,
+monitor: bool` becomes the full option list) while item 1 only appends a
+`trace_token` field, and appending to a restructured type is trivial
+where the reverse is not. Ordering it that way also gives item 1's
+`badopt`-reply seq-trace path a `badopt` reply to attach to, which does
+not exist today. Item 2 and the erly half of item 4 run free in
+parallel with anything.
+
+Item 2's own closing line ("Sibling of the spawn item above and should
+land with it") is a thematic claim, not a file-level one. Following it
+would serialise the cheapest of the four behind the most expensive.
 
 - **Seq-trace tokens on dist spawn (`DOP_SPAWN_REQUEST_TT` op 30,
   `DOP_SPAWN_REPLY_TT` op 32).** Genuine, six-crate vertical. The trap
@@ -1177,12 +1196,57 @@ sequencing, not parallel work.
   decodes both ops. Sibling of the spawn item above and should land with
   it.
 
+  Every claim in that paragraph was re-verified on 2026-08-01, and it is
+  the **cheapest** of the four: the receiving type already carries the
+  field, the emit helper `exit_signal` already takes a `trace_token`
+  parameter that every production call passes `None` to, and the token
+  already exists at exit time. It is a threading exercise plus one
+  serial bump and one send event. Do NOT serialise it behind item 1 --
+  see the sequencing note at the top of this section.
+
+  Two things to get right. **Monitor-death exits must stay tokenless**:
+  `erts_dsig_send_m_exit` has no token parameter and there is no `_TT`
+  variant for either monitor-exit op, so a fix that adds tokens to
+  `monitors_to_notify` is wrong. The deliberate tokenless-`exit/2`
+  decision is already preserved in `docs/upstream-footguns.md`, and the
+  test for this item should carry a negative probe so a later
+  "make it symmetric" refactor cannot regress it. The `noproc` reply in
+  `take_exit` is a synthesised exit rather than the dying process's own,
+  so it stays `None` -- write the reason in a comment.
+
+  **Fix the fabricated citation in passing.** `dreamvm-node/src/node.rs`
+  cites `erts_dsig_send_link_exit`, which does not exist anywhere in
+  OTP 29's `erts/` tree (grep-verified against the mirror). The real
+  emitter is `erts_dsig_send_exit_tt` (`dist.c:1715`); the signal-queue
+  entry point is `erts_proc_sig_send_dist_link_exit`
+  (`erl_proc_sig_queue.c:2694`).
+
 - **`DOP_SPAWN_REQUEST` spawn options.** Not "DREAM ignores some
   options": OTP *rejects* what it does not fully understand. The sender
   strips the `reply` / `reply_tag` / `monitor` / `link` tuples and
   forwards everything else verbatim; the receiver `badopt`s anything
   outside its accepted set. DREAM's `SpawnOpts` already has every field
-  in that set except `async_dist`.
+  in that set except `async_dist` **and `scheduler`** -- OTP validates
+  `{scheduler, N}` against the scheduler count and `badopt`s an
+  out-of-range value, so it cannot be silently absent either.
+
+  Two things the original entry did not say, both found on the
+  2026-08-01 survey. DREAM's sender does not merely fail to forward
+  unknown options: it **silently accepts an invalid `{reply, V}`** that
+  OTP `badopt`s at the sender, and it turns an **improper opts list into
+  a connection-affecting `BadFraming`** where OTP replies `badopt` and
+  keeps the connection. (OTP's own `if (opts_error > 1) goto
+  invalid_message` is dead code -- `erts_parse_spawn_opts` never returns
+  greater than 1 -- so an improper list is a `badopt`, never a
+  connection kill. `invalid_message` is reserved for structural faults:
+  bad arity, non-external ref, non-pid group leader, malformed MFA.)
+
+  And a latent bug in the shared codec: `erly-erldist` models
+  `SpawnOption::GroupLeader(Pid)`, but OTP has **no** `{group_leader,_}`
+  spawn option, so anything that encoded one would draw a `badopt` from
+  a real peer. Dormant today because DREAM builds the wire list from
+  scratch, but it is a wrong model of the protocol sitting in a crate
+  the whole workspace shares. Remove or annotate it with this item.
 
 - **`set_net_ticktime`.** The native `net_kernel` host answers
   `get_net_ticktime` and has no setter, and a node-side setter alone
@@ -1193,6 +1257,26 @@ sequencing, not parallel work.
   ticker for the transition window, the main ticker notified only when
   lengthening, and `{ongoing_change_to, T}` answering both a concurrent
   set and a plain `ticktime` query.
+
+  Every element of that description was verified against
+  `lib/kernel/src/net_kernel.erl` on 2026-08-01. What the entry omits is
+  the fact that dominates its blast radius: **the tick loop is not in
+  this repo.** `erly-erldist-tokio`'s transport holds `net_ticktime` and
+  `tick_interval` as `pub(crate)` fields stamped at connect time with no
+  setter, and `erly-erldist-blocking` has the same shape -- so this is
+  the only one of the four that needs an erly change, a separate review,
+  and a version bump before dreamvm can consume it. Start the erly half
+  first; it is on the critical path and is independent of everything
+  else here. DREAM's own builder already documents the immutability
+  ("existing connections keep the interval negotiated when they were
+  established"), and the CLI daemon hardcodes 60 while parsing but never
+  using the `[kernel, {net_ticktime, T}]` sys.config tuple -- worth
+  wiring in the same change, since the hardcode makes the feature
+  untestable from the CLI.
+
+  Note also that `crates/dreamvm-host-runtime/tests/net_kernel_roundtrip.rs`
+  currently **pins the wrong answer** (`{error, not_supported}`). Updating
+  it is part of this item's change set, not a regression it causes.
 
 ## Recurring maintenance and research
 
