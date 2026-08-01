@@ -2,8 +2,8 @@
 
 ## Question
 
-Can a stable current-process identity in `ProcessBifCtx` -- the safe-Rust
-analog of OTP's `c_p` -- replace the repeated `ProcessTable` re-entry the
+Can a stable current-process identity in `ProcessBifCtx` (the safe-Rust
+analog of OTP's `c_p`) replace the repeated `ProcessTable` re-entry the
 process rows (`ring`, `gen_server`) pay in every hot receive/send op, as a
 behavior-neutral substrate for the follow-up wake-classification and
 process-op-JIT lanes?
@@ -27,11 +27,11 @@ Option<LocalPidKey> }`, both to hold the neutral-or-better bar:
 
 - **pid is a per-slot borrow**, not an owned clone. The scheduler owns the
   running pid for the slot; storing an owned `ErlPid` cost an Atom-`Arc` bump
-  on *every* slot (including pure-compute slots that never touch send/receive)
-  -- measured +0.44% instructions on `ring`. The borrow removes that; the rare
+  on *every* slot (including pure-compute slots that never touch send/receive):
+  measured +0.44% instructions on `ring`. The borrow removes that; the rare
   consumers that need an owned pid (`process_jit_current_pid`, `op_send`'s
   sender identity) clone on demand. The borrow also enforces that the identity
-  cannot outlive the slot -- which is correct, since the process can migrate or
+  cannot outlive the slot, which is correct, since the process can migrate or
   exit.
 - **key is non-optional.** A process running a scheduler slot is always local,
   so its key is always derivable; the "no current process" case is the *outer*
@@ -68,7 +68,7 @@ Routed ops:
 Deviation from the spec's 5-helper list: `cancel_current_receive_timer` is NOT
 provided as a standalone helper. Its only would-be callers (interp + JIT
 `remove_message`) both consolidate the timer disarm into the `with_current_process`
-token-consume borrow -- exactly the brief's "ONE consolidated current-process
+token-consume borrow: exactly the brief's "ONE consolidated current-process
 access". A standalone helper would either duplicate that or sit unused (dead
 under the default non-jit clippy gate, since its only caller would be
 jit-gated).
@@ -126,7 +126,7 @@ integration):
 
 `unsafe-jit` release build. `perf stat -e cycles:u,instructions:u`. Box was
 loaded (other lanes building; `uptime` load 3.5-5.6 during the runs), so cycles
-are noisy -- instructions is the load-robust signal; cycles reported as an
+are noisy: instructions is the load-robust signal; cycles reported as an
 interleaved B/A average.
 
 ### ring:run/2 1000 50000
@@ -155,11 +155,11 @@ Correctness: both binaries produce identical output (`ring` -> 50, `ping_pong`
 ## Verdict
 
 KEEP. Behavior-neutral substrate: instructions neutral (+0.13% / +0.03%, well
-under the 1% stop threshold and cycle-free -- branch-predicted), cycles
+under the 1% stop threshold and cycle-free, branch-predicted), cycles
 neutral-to-slightly-better on both rows (the `remove_message` lookup
 consolidation + keyed `wait_timeout` showing through the load noise). The
-substrate -- a stable `c_p`-shaped identity with `with_current_process` as the
-single keyed-borrow primitive -- is the required base for the wake-classification
+substrate (a stable `c_p`-shaped identity with `with_current_process` as the
+single keyed-borrow primitive) is the required base for the wake-classification
 and process-op-JIT follow-ups, which is where the process-row wins actually
 land.
 
@@ -174,7 +174,7 @@ crate's default-feature build pulls the JIT dev-dep). `just gate` green.
 compile the `dreamvm-jit-cranelift` dev-dependency: `emit_typed_cont_push`
 (compiler.rs:1665, ungated) uses `JIT_CONT_STACK_SLOTS`
 (compiler.rs:~11955, `#[cfg(feature = "unsafe-jit")]`-gated). Confirmed
-identical at the branch base via `git show HEAD` -- a sibling JIT lane's
+identical at the branch base via `git show HEAD`: a sibling JIT lane's
 cfg-gating gap, not touched by this change. `cargo check --workspace` (default
 features) passes because whole-workspace feature unification turns on
 `unsafe-jit`, so `just gate` is unaffected; only the package-scoped `-p dreamvm`

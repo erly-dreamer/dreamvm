@@ -1,10 +1,10 @@
-# The jemalloc default decision -- 2026-07-11 (ADR 0028 increment 1)
+# The jemalloc default decision: 2026-07-11 (ADR 0028 increment 1)
 
 The verification battery behind the allocator flip that ADR 0028's
 term-build-arena adjudication called for (the pooling allocator owns
 the boxed-build residual). Note the history: #42 decided NO-FLIP for
 MIMALLOC earlier the same day, with the recorded re-open trigger "a
-term-model change shifts the alloc profile materially" -- ADR 0028 is
+term-model change shifts the alloc profile materially". ADR 0028 is
 that trigger firing.
 
 ## The battery (instructions:u, committed rigs, one coherent run per
@@ -41,7 +41,7 @@ everywhere; each dominates it where its size-class profile fits.
 
 ## DECISION (delegated flip authority): default flips to jemalloc
 
-Rationale: the flip operationalizes ADR 0028 -- the allocator IS the
+Rationale: the flip operationalizes ADR 0028. The allocator IS the
 term-build-residual mechanism, and jemalloc's wins land exactly on
 the rows that program targets (the NIF/codec/timer churn + the
 gen_server/ring machinery share), with RSS safety fitting a

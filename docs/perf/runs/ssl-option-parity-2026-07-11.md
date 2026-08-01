@@ -1,4 +1,4 @@
-# ssl / inet option parity trio (#49 + #62) -- 2026-07-11
+# ssl / inet option parity trio (#49 + #62): 2026-07-11
 
 Lane SP (agent-slot-3, branch `agent-slot-3`). Class: FIX-NOW / no-surprises
 (parity). Three related ssl option-parity items. No perf targets (parity lane);
@@ -9,7 +9,7 @@ All "OTP does X" claims below are cited to `~/github/erlang/otp` (OTP 29.0 sourc
 tree; `mise.toml` pins 29.0.1) and confirmed empirically with an OTP-vs-DREAM
 differential escript on the same box.
 
-## (a) #49 -- accepted TLS socket inherits the listener's `{active, _}` (DIVERGENCE FOUND + FIXED)
+## (a) #49: accepted TLS socket inherits the listener's `{active, _}` (DIVERGENCE FOUND + FIXED)
 
 ### OTP behaviour (cited)
 
@@ -23,7 +23,7 @@ the tracker's emulated options back (`get_emulated_opts(Tracker)`,
 (`start_tls_server_connection(SslOpts, Port, Socket, EmOpts, ...)`). The emulated
 default is `{active, true}` (`default_inet_values(tls_socket_tcp)`,
 `tls_socket.erl:293`). So a socket accepted from a listener opened `{active,true}`
--- or with NO `{active, _}`, since the default is `true` -- delivers
+(or with NO `{active, _}`, since the default is `true`) delivers
 `{ssl, S, Data}` to the accepting process WITHOUT a post-accept `setopts`.
 
 `ssl:handshake/3`'s options list does NOT change the emulated active: the
@@ -58,8 +58,8 @@ also the root of the "active-mode `subsys_tls` hangs" note in
 - `transport_accept` / `accept` park it on the accepted `TlsSocketState`
   (`set_pending_active`). The scheduler's existing
   `arm_connect_active_if_pending` hook (`dreamvm-sched` `run_loop/drain.rs`)
-  arms the reader on trap resume via `dreamvm_bif_ssl::arm_pending_connect_active`
-  -- the SAME seam the connect path uses. (The accept trap runs on a tokio
+  arms the reader on trap resume via `dreamvm_bif_ssl::arm_pending_connect_active`:
+  the SAME seam the connect path uses. (The accept trap runs on a tokio
   worker with no installed socket-delivery registry, so it cannot arm there;
   this reuses the connect mechanism rather than touching the delivery seam.)
 - `ssl:recv` on an armed-active socket now returns `{error, einval}`
@@ -76,7 +76,7 @@ are unchanged.
 
 ### Verdict: DIVERGENCE FIXED. All differentials byte-match OTP 29.0.1.
 
-## (b) #62 half 1 -- `{recbuf,N}` / `{sndbuf,N}` honored at open time (DIVERGENCE FOUND + FIXED)
+## (b) #62 half 1: `{recbuf,N}` / `{sndbuf,N}` honored at open time (DIVERGENCE FOUND + FIXED)
 
 ### OTP behaviour (cited)
 
@@ -111,7 +111,7 @@ connect path can apply them inside the trap future (the option-list `Term`
 cannot cross onto the tokio worker); listen applies it to the listen fd (whose
 buffer sizes `accept(2)` copies to accepted sockets); `setopts` now routes
 through the same parse (the per-entry `ssl_apply_kernel_opt` duplicate is
-deleted -- these sockopts are independent, so a fixed apply order is
+deleted: these sockopts are independent, so a fixed apply order is
 indistinguishable from list order). The socket-set helpers take `impl AsFd` so
 they apply to the listen/connect socket as well as the `setopts` `OwnedFd` dup.
 
@@ -128,12 +128,12 @@ sweep. The value tests query keys one at a time to isolate the fix. A one-line
 change (drop the `.rev()` in `bif_getopts_2`) would flip the order; deferred to a
 focused follow-up.
 
-## (c) #62 half 2 -- ssl:send backpressure (PREMISE DID NOT REPRODUCE; already bounded + scheduler-safe)
+## (c) #62 half 2: ssl:send backpressure (PREMISE DID NOT REPRODUCE; already bounded + scheduler-safe)
 
 ### The premise
 
 `tls-bulk-record-drop-fix-2026-07-11.md` (#56) posited DREAM's `ssl:send`
-"buffers unboundedly in userspace" with "no backpressure -- a write-only client
+"buffers unboundedly in userspace" with "no backpressure: a write-only client
 races arbitrarily far ahead". The brief asked to implement a BOUND + trap-on-full.
 
 ### What the measurement shows
@@ -143,7 +143,7 @@ on the tokio-rustls write half; tokio-rustls's `poll_write` applies backpressure
 (it stops accepting plaintext into the rustls buffer once there is pending
 unflushed TLS data), so a single `write_all` awaits rather than buffering
 without bound. And `ssl:send` already TRAPS (`NativeOutcome::Trap` via
-`trap_io`), so a blocked send parks the caller off the scheduler -- no
+`trap_io`), so a blocked send parks the caller off the scheduler: no
 `block_on`, per the stewardship rule.
 
 Measured on a stalled receiver (`{recbuf,4096}`, never reads) after the half-1
@@ -156,7 +156,7 @@ recbuf fix closes its window:
 
 Both VMs backpressure (the caller blocks); both keep the scheduler live (a
 ticker process keeps running during the block). The remaining difference is
-buffer SIZE (DREAM blocks earlier, ~68 KB vs ~280 KB) -- a tuning gap, not
+buffer SIZE (DREAM blocks earlier, ~68 KB vs ~280 KB): a tuning gap, not
 unbounded buffering. Both deliver all bytes once the receiver reads.
 
 The "races arbitrarily far ahead" symptom in #56 was a consequence of the
@@ -169,7 +169,7 @@ at the requested size and the sender backpressures through the trap.
 
 No code change (the bound already exists and is scheduler-safe). A regression
 lock, `ssl_send_backpressure_keeps_scheduler_live_like_otp`, asserts DREAM
-matches OTP's `alive` -- catching any future `block_on`-in-the-BIF regression
+matches OTP's `alive`: catching any future `block_on`-in-the-BIF regression
 that would wedge the scheduler.
 
 **Recommend correcting the #56 doc's "rustls buffers unboundedly in userspace
@@ -218,7 +218,7 @@ read, `None` for a passive socket); `socket_recv_binary` is gen_tcp and untouche
   (`{active,524288,...}`) and 262144 x 20 (`{active,5242880,...}`) match, where it
   previously hung. Recommend closing #63; I left it open for the orchestrator to
   adjudicate against any residual sustained-load receive-stall (a separate,
-  broader item -- do not conflate with the known socket receive-stall cap).
+  broader item: do not conflate with the known socket receive-stall cap).
 - **Stale doc comment** in `dreamvm-bif-inet/src/resource.rs` `ListenerState::listen_active`
   says "Default `Passive`" but `active_mode_from_listen_opts` defaults `True`
   (since #43). Not touched here (lane-SL owns bif-inet); flagged for that lane.

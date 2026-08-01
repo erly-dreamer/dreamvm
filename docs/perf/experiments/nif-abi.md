@@ -1,7 +1,7 @@
-# NIF native-call ABI -- the "native code" half of v0.7
+# NIF native-call ABI: the "native code" half of v0.7
 
 > **A CAPABILITY lever, not a latency-rig lever.** Unlike every other entry
-> here, this moves no ratio toward parity -- it converts honest-`notsup`
+> here, this moves no ratio toward parity: it converts honest-`notsup`
 > surfaces into real functionality. Measure by "real zstd/crypto works +
 > byte-matches OTP," not by a DREAM/C-BEAM ratio.
 
@@ -9,7 +9,7 @@
   is a NIF (zstd, exotic-curve/PQC crypto, user NIFs; esock is consumer-gated,
   see below), and the shared foundation for v0.8 Erlang<->Rust interop.
 - **Branch**: `perf/nif-abi`
-- **Status**: ACTIVE (2026-07-03). The design fork is resolved -- ADR 0025
+- **Status**: ACTIVE (2026-07-03). The design fork is resolved: ADR 0025
   (NIF-0, accepted) adopts the Rust-native boundary as the spine. The design program
   behind this track was worked out in full archive-side (Daniel, 2026-07-02)
   and is being lifted inline into the workspace as each chunk starts; this doc
@@ -25,22 +25,22 @@ BEAM-faithful `{error,{load,not_supported}}`
 distinct `{error,{reload,prim_tty}}` arm) so the wrapping modules' `-on_load`
 hooks commit and DREAM's **native Rust BIF kernels** answer at MFA dispatch
 instead of loading the C NIF. Honest-`notsup` surface: zstd,
-exotic-curve/PQC crypto, `socket`/`prim_socket` (esock -- degrades exactly like
+exotic-curve/PQC crypto, `socket`/`prim_socket` (esock, degrades exactly like
 an esock-disabled OTP build; see backlog `## Network / TLS`). The seams to
-extend (NOT reinvent): `RustProcess` (`dreamvm-rust-process` -- native-process
-boundary), `Resource<T>` (`dreamvm-resources` -- the `enif_make_resource`
+extend (NOT reinvent): `RustProcess` (`dreamvm-rust-process`, native-process
+boundary), `Resource<T>` (`dreamvm-resources`, the `enif_make_resource`
 analog + GC drop hook), the trap/resume model (`NativeOutcome::Trap(future)` (was `BifReturn::Trap`) +
-`pending_trap` + per-slot noop-waker polling -- the dirty-scheduler home,
+`pending_trap` + per-slot noop-waker polling, the dirty-scheduler home,
 already in production use via `dreamvm-bif-file`'s
 `trap_io(spawn_blocking(..))`).
 
-## THE DESIGN FORK -- RESOLVED (NIF-0 ADR)
+## THE DESIGN FORK: RESOLVED (NIF-0 ADR)
 
 `ERL_NIF_TERM` **IS** a C BEAM `Eterm` machine word; parts of the `enif_*` API
 bit-inspect it with no env. DREAM's narrow tagged-u64 `Term` (ADR 0013) shares
 none of that layout (different tags, i61 vs i60 smallints, Rust-heap pointers,
 atom/pid/port/ref boxed not immediate), so binary `erl_nif` compat would need a
-per-call Eterm-emulation arena + marshaling shims at every `enif_*` boundary --
+per-call Eterm-emulation arena + marshaling shims at every `enif_*` boundary:
 large, unsafe, coupled to ADR 0013 internals exactly while the perf program
 wants freedom to move them.
 
@@ -53,7 +53,7 @@ wants freedom to move them.
   (`#[bif]`, `Resource<T>`, `RustProcess`, the async-BIF bridges, MFA
   interception) is already (B)-shaped.
 - **(A) general C `erl_nif` binary compatibility is permanently out of
-  scope** -- not deferred. "NIF support" means the Erlang-visible contract of a
+  scope**, not deferred. "NIF support" means the Erlang-visible contract of a
   NIF-backed package (module/function/arity/semantics) is satisfied by
   compiled-in Rust, differentially verified per ADR 0008. The `.so` never
   loads.
@@ -65,7 +65,7 @@ wants freedom to move them.
   verified-against version range; collision = boot error) replacing the
   hand-wired `try_intercept_*` special cases.
 - **Dispatch precedence is baked at table-construction time, never checked
-  per call** -- native-BIF-wins and Tier-0 routing resolve when dispatch
+  per call**: native-BIF-wins and Tier-0 routing resolve when dispatch
   tables are built; collisions are boot/load-time errors. (The v0.5
   BIF-shadowing bug was a per-call precedence failure; this makes the class
   unrepresentable.)
@@ -83,7 +83,7 @@ Pre-track correctness (not NIF chunks, land first):
   JoinHandles, handle `is_panic`). Present-day production hazards; NIF-1
   builds on the same seams. (The rest of the P-family: P3 poisoned-resource =
   dead-resource and P7 drop-catch land with NIF-3; P4 truncated-message
-  reasons with the process tier; P6 stop crash-dumping *caught* BIF panics --
+  reasons with the process tier; P6 stop crash-dumping *caught* BIF panics;
   see backlog `## Other resilience`.)
 
 The track:
@@ -91,7 +91,7 @@ The track:
 - **NIF-0 (S)** DONE 2026-07-03: ADR 0025 adopted; factual claims verified
   against source (the `("load_nif", 2)` interception arms in
   `runtime_code_loading.rs`, the ADR 0013 Eterm impedance).
-- **NIF-1 -- CHECKPOINT 1 MERGED (2026-07-03)**: the wake consolidation
+- **NIF-1: CHECKPOINT 1 MERGED (2026-07-03)**: the wake consolidation
   (every wake path through `Process::wake_eligible()` + the reserved
   `trap_wants_mailbox` bit; per-arrival-kind conformance test;
   the previously sketched apply-fun-specific waiting state was confirmed
@@ -100,7 +100,7 @@ The track:
   `BifProcess` methods implemented in interp; DORMANT until the
   NativeOutcome entry consumes it; `spawn` deliberately deferred to the
   NativeProcess tier).
-- **NIF-1 -- CHECKPOINT 2 (deliverable B) DONE 2026-07-03**: the
+- **NIF-1: CHECKPOINT 2 (deliverable B) DONE 2026-07-03**: the
   `NativeOutcome` outcome protocol. `BifReturn` -> `NativeOutcome`; the outer
   `Result` folded into the enum (`Except` variant); `Trap` non-Clone by
   construction (the panicking Clone landmine deleted); `AwaitMailbox`
@@ -125,7 +125,7 @@ The track:
   `cargo test --workspace` green.
   **B1 measured, not just argued** (whole-binary interleaved A/B,
   interp-only builds, old=pre-fold main vs new, N=11-15/workload): fib(32)
-  median **-3.3%**, sieve(50k) **-1.3%** -- the op_bif/op_gc_bif arms that
+  median **-3.3%**, sieve(50k) **-1.3%**: the op_bif/op_gc_bif arms that
   changed are FASTER (each dispatch match collapsed 2-level
   Result+BifReturn -> 1-level NativeOutcome). pingpong 400K read
   +0.3% min / ~+1.0% median across 3 passes on a not-fully-quiet box
@@ -153,12 +153,12 @@ The track:
     Gate = the dispatch micro-bench neutral-or-better after removing per-call
     checks.
 
-### NIF-1 C+D checkpoint (2026-07-03) -- decisions + the D finding
+### NIF-1 C+D checkpoint (2026-07-03): decisions + the D finding
 
 > **C LANDED 2026-07-03 (`feat(nif1): unify process-BIF registry onto the
 > inventory path`, merged 39f4f357).** The recipe below was executed exactly.
 > Real surface was 118 bif-erlang entries (112 macro + 6 hand shims: exit/2,
-> exit_signal/{2,3}, alias/{0,1}, unalias/1) + 1 bif-ssl + 7 consumers -- the
+> exit_signal/{2,3}, alias/{0,1}, unalias/1) + 1 bif-ssl + 7 consumers: the
 > "57 + 3" estimate ran ~2x low, caught by enumerate-first. The static array
 > is now a `LazyLock<Vec>` collected from `inventory::iter`; `ProcessBifTable::
 > new` -> `from_registrations` panics on duplicate MFA naming both origins
@@ -172,7 +172,7 @@ D is already satisfied. The surface maps above understated both surfaces the
 same way the deliverable-B "~6 match sites" estimate did (real: ~28); the
 corrected numbers and decisions:
 
-**D (precedence-at-table-build) -- ALREADY SATISFIED; no code change.**
+**D (precedence-at-table-build): ALREADY SATISFIED; no code change.**
 The invariant ADR 0025 decision 5 demands (no dispatch site decides
 native-vs-bytecode PRECEDENCE per call) already holds:
 
@@ -187,7 +187,7 @@ native-vs-bytecode PRECEDENCE per call) already holds:
   makes a per-call native-vs-bytecode precedence decision of the decision-5
   kind. The native-wins-for-registered-MFA precedence is already baked as
   data: fixed module sets (`PASSWORD_NIF_MODULES`, `OS_MON_MODULES`), the
-  static `bif_table.lookup`, and the fixed chain ORDER -- none consults a
+  static `bif_table.lookup`, and the fixed chain ORDER: none consults a
   loaded-module rule per call.
 - The five arms that DO branch native-vs-bytecode
   (`unicode_bif_defers_to_bytecode` defers `/3` to `unicode.beam`;
@@ -197,7 +197,7 @@ native-vs-bytecode PRECEDENCE per call) already holds:
   `try_intercept_application_controller` falls through to `.beam` until
   `ac_tab` exists) are each gated on a runtime ARG VALUE (encoding term,
   Order fun, fd shape) or ambient STATE (`ac_tab` created), never on the MFA
-  triple. These are the "genuinely dynamic -- STOP and report" arms: the SAME
+  triple. These are the "genuinely dynamic: STOP and report" arms: the SAME
   MFA legitimately goes native or bytecode by value/state, so forcing them
   into an MFA-keyed table would reintroduce shadowing, not remove it. They
   must stay per-call routing. The v0.5 BIF-shadowing precedence-failure class
@@ -205,11 +205,11 @@ native-vs-bytecode PRECEDENCE per call) already holds:
 
 Constructive follow-on (optional, small): make the ordering/data-baked
 precedence EXPLICIT so a later reader does not "optimize" the C-class arms
-into an MFA table and reintroduce the bug -- a doc/comment note at the chain
+into an MFA table and reintroduce the bug: a doc/comment note at the chain
 head, not a dispatch change. No micro-bench gate applies (nothing per-call
 was removed).
 
-**C (registration unification) -- decisions made; conversion is its own
+**C (registration unification): decisions made; conversion is its own
 validated chunk.** Two design questions resolved:
 
 - *RwLock vs CoW-Arc for runtime-insertable tables: CoW-Arc at SNAPSHOT
@@ -225,7 +225,7 @@ validated chunk.** Two design questions resolved:
   insertions is to keep the per-lookup read a bare snapshot `get` and move
   synchronization to a coarse WHOLE-SNAPSHOT swap at module-load (readers
   finish on the old snapshot; the next slot picks up the new Arc). That is
-  CoW-Arc at table granularity -- the read path is unchanged, so the "dispatch
+  CoW-Arc at table granularity: the read path is unchanged, so the "dispatch
   bench neutral" gate is met by construction (the hot read is untouched). Do
   NOT add a per-lookup lock.
 - *Collision = loud boot error naming both origins.* The unified inventory
@@ -233,7 +233,7 @@ validated chunk.** Two design questions resolved:
   origin (`module_path!()` / `Location`), and table construction fails boot
   loudly when two registrations claim one MFA, printing both origins (the
   current `ProcessBifTable::insert` panics `duplicate ... {m}:{f}/{a}` but
-  names no origin -- last-writer-adjacent only because the static array order
+  names no origin, last-writer-adjacent only because the static array order
   is fixed). Constructed-input test: a deliberately-colliding registration
   fails construction with both origins in the message.
 
@@ -242,7 +242,7 @@ reference count, not the entry count): `PROCESS_BIF_REGISTRY` in
 `dreamvm-bif-erlang/process.rs` holds **57 entries**, of which **54 are
 macro-generated `bif_*_shim`** (auto-submittable once the macro emits for
 `wants_process`) and **3 are hand-written** (`shim_exit_2`,
-`shim_exit_signal_2`, `shim_exit_signal_3` -- need explicit submits carrying
+`shim_exit_signal_2`, `shim_exit_signal_3`, need explicit submits carrying
 their array cost). `dreamvm-bif-ssl/tls.rs` holds **1 hand-written**
 (`shim_controlling_process_2`; its inner `_proc_inner` is NOT `#[bif]`).
 `dreamvm-sched/environment.rs` does `ProcessBifTable::new()` + one
@@ -251,7 +251,7 @@ their array cost). `dreamvm-bif-ssl/tls.rs` holds **1 hand-written**
 migrate to a table lookup. `dreamvm-interp` and `dreamvm/lib` are consumers,
 not registries.
 
-Home for the shared inventory type: `dreamvm-process` -- it owns
+Home for the shared inventory type: `dreamvm-process`. It owns
 `ProcessTable`, both `dreamvm-bif-erlang` and `dreamvm-bif-ssl` depend on it
 (bif-ssl cannot depend on bif-erlang, which is why bif-ssl clones the
 `ProcessBifEntry`/`ProcessBifFn` types today), and it already depends on
@@ -265,7 +265,7 @@ Self-validating conversion recipe (de-risks the mechanical step): (1) add
 `inventory::submit!{ ::dreamvm_process::ProcessBifRegistration { .. cost:
 <static-cost-token> .. } }` for `wants_process` (drop the suppression); (3)
 add a TRANSITIONAL test asserting the inventory-collected set == the current
-`PROCESS_BIF_REGISTRY` set by (MFA, cost) -- this AUTO-AUDITS all 54 entries
+`PROCESS_BIF_REGISTRY` set by (MFA, cost): this AUTO-AUDITS all 54 entries
 for cost/MFA-key divergence (the one silent hazard: an array entry registered
 under a different MFA/cost than its `#[bif]` attribute); (4) only after that
 test is green, delete the array + the 3 hand-shims get explicit submits +
@@ -274,27 +274,27 @@ migrate the acceptance test; (5) ssl submits its 1 shim, delete its parallel
 `inventory::iter` with the loud two-origin collision; drop `extend_from` +
 the `environment.rs` call. Gate: `just gate` + full `cargo test --workspace`
 + unsafe-jit equivalence + `just acceptance` on a clean env (this touches the
-spawn/monitor/link/send dispatch spine -- per-crate green is necessary, not
+spawn/monitor/link/send dispatch spine: per-crate green is necessary, not
 sufficient; the N=CPU-flip regression is the precedent). Because it changes
 the dispatch spine and needs the acceptance suite to converge, it lands as
 its own validated chunk, not bundled with an unrelated change.
 - **NIF-1 (M/L)** the boundary: `Env<'a>` facade (verbs-not-handles over the
-  existing `BifProcess::Ctx` GAT; ambient term construction -- no `heap()`
+  existing `BifProcess::Ctx` GAT; ambient term construction: no `heap()`
   method; two-tier facade over the `ProcessImpl` / `ProcessBifCtx` disjoint
   borrows) + `NativeOutcome` (one semantic protocol, TWO entries: the fast
   bare-`Term` entry preserves today's pool-wrapper codegen exactly; the full
   entry carries Return/Except/Trap) + inventory registrations all the way down
-  (runtime-insertable tables -- RwLock/CoW-Arc, not frozen statics).
+  (runtime-insertable tables: RwLock/CoW-Arc, not frozen statics).
   **Also owed by NIF-1**: name (not implement) the `AwaitMailbox` variant so
   `NativeOutcome` never takes a breaking change; consolidate the scattered
   `== Waiting` wake checks into one `Process::wake_eligible()` +
   a `trap_wants_mailbox` bit (an AwaitMailbox that only patches the send path
   silently hangs on DOWN/timeout arrivals). The prototype lane's survey
   (2026-07-03, findings doc on `perf/nif1-env-prototype`) counted ~18 real
-  sites across six arrival kinds -- 2x the design's ~8 guess -- including
+  sites across six arrival kinds (2x the design's ~8 guess) including
   THREE hand-rolled monitor-DOWN delivery paths; it also flagged that
   a future HO-BIF-specific parked state (for a closure parked on receive) would need
-  `wake_eligible()` coverage alongside `TrapWaiting` -- confirm during the
+  `wake_eligible()` coverage alongside `TrapWaiting`: confirm during the
   build. The prototype CONFIRMED zero-cost Env (no fallback needed) with one
   refinement: Env is layer-5 generic over `BifProcess` (verbs join the
   trait; `apply` reaches `ProcessBifCtx` via a proven disjoint split
@@ -308,7 +308,7 @@ its own validated chunk, not bundled with an unrelated change.
   borrowing set (`&[u8]`/`&str` zero-copy from binaries), `#[derive]` on
   structs/enums (structs default map-shaped, enums default tagged-tuple;
   `#[term(...)]` overrides). The conversion layer NEVER creates atoms from
-  decoded input (lookup-only; unknown atom = badarg -- untrusted input cannot
+  decoded input (lookup-only; unknown atom = badarg; untrusted input cannot
   grow the atom table). Gates: B2/B3 decode/encode parity vs hand-written
   `view()` matches + allocation-count asserts (borrows = 0 allocs).
   Ship the `dreamvm-test` embedded-VM facade (`Vm::new()` + call +
@@ -316,16 +316,16 @@ its own validated chunk, not bundled with an unrelated change.
 - **NIF-3 (M)** resources round two: `#[resource]` + typed `Resource<T>`
   downcast via `FromTerm`, per-type `on_owner_down(&self, owner: Pid)` hook
   (fires during the owner's exit sweep BEFORE any GC force_close; both
-  idempotent; `T::drop` may run on any thread -- no Env access from Drop),
+  idempotent; `T::drop` may run on any thread; no Env access from Drop),
   `dreamvm:resource_info/0,1` live counts. P3+P7 land here. Gate: B6 resource
   contention (diagnostic -> guidance).
 - **NIF-4 (S/M)** dirty-scheduler mapping = DISCIPLINE, not substrate. The
   mechanism ships today (`trap_io(spawn_blocking(..))`).
 
-  **NIF-4a -- cancel-on-drop token + trap-helper unification LANDED
+  **NIF-4a: cancel-on-drop token + trap-helper unification LANDED
   (2026-07-03, branch `nif4-dirty`).** The one real gap is closed: a
   `CancelToken` (`Arc<AtomicBool>`) + `CancelOnDrop` RAII guard in
-  `dreamvm-resources::cancel` (std-only -- ADR 0002 keeps L5 sans-IO). The
+  `dreamvm-resources::cancel` (std-only, ADR 0002 keeps L5 sans-IO). The
   guard rides the trap future, so the scheduler's existing `pending_trap =
   None` teardown (kill / `interrupt_trap_with_exit_signal`) flips the token and
   a *checkpointing* closure bails instead of squatting a blocking-pool thread
@@ -335,21 +335,21 @@ its own validated chunk, not bundled with an unrelated change.
   collapse into one `dreamvm-bif-file::trap::trap_io_cancellable`. **Correctness
   subtlety fixed:** the guard is constructed OUTSIDE the async block (captured
   into the future at creation), because a kill can drop `pending_trap` before
-  the trap future is ever polled -- a guard built inside the block would not
+  the trap future is ever polled: a guard built inside the block would not
   exist yet and cancellation would silently never fire. Gates met: the
   kill-storm test (32 checkpointing closures, all killed, all bail promptly, 0
   run to completion, pool drains) + the B5 diagnostic bench
   (`benches/dirty_offload.rs`): cancellation poll ~0.4 ns; with a power-of-two
-  mask, checkpointing every iteration is ~free (naive `i % n` is ~20x worse --
+  mask, checkpointing every iteration is ~free (naive `i % n` is ~20x worse,
   gate cadence with a mask); offload round-trip floor ~3 us; crossover well
   above 1K elements (freeing the scheduler thread, not raw throughput, is the
   real driver). The BEAM deviation (exit-during-dirty -> `{error,closed}` where
-  OTP delivers the op's result to a `trap_exit` survivor -- kept for signal
+  OTP delivers the op's result to a `trap_exit` survivor, kept for signal
   promptness) is pre-existing in `interrupt_trap_with_exit_signal`; NIF-4a
   makes the abandoned closure's pool-thread reclaim prompt. Differential-
   excluded.
 
-  **NIF-4b -- macro `schedule` codegen LANDED (2026-07-03, branch
+  **NIF-4b: macro `schedule` codegen LANDED (2026-07-03, branch
   `nif4-dirty`).** `#[bif(schedule = "dirty_cpu" | "dirty_io")]` generates a
   shim that decodes each arg to its declared OWNED type via
   `dreamvm_nif::FromTerm` on the scheduler thread, then offloads the body to the
@@ -357,7 +357,7 @@ its own validated chunk, not bundled with an unrelated change.
   guard outside the async block, `try_current` gating). The heap-independence
   concern that made this a fork is resolved by the owned-arg discipline:
   `Term`'s cons boxes are `Rc` (non-atomic) unless the `unsafe-arena` flip is
-  on, so an input `Term` cannot cross the boundary -- but a `Vec<u8>` / `i64` /
+  on, so an input `Term` cannot cross the boundary, but a `Vec<u8>` / `i64` /
   `String` decoded off it is genuinely owned + `Send + 'static`. "How the macro
   selects the per-arg conversion" = the declared param type's `FromTerm` impl. A
   borrowed param (`&[u8]`) is a COMPILE ERROR (aliases the term backing; cannot
@@ -372,10 +372,10 @@ its own validated chunk, not bundled with an unrelated change.
 - **NIF-5 (M per surface)** first consumers, resequenced: **zstd FIRST**
   (pure compute + binaries + exercises the dirty_cpu cancel token; crate
   intel: crate `zstd` = C-libzstd bindings, `ruzstd` = pure-Rust
-  (decompression complete, compression slower) -- posture: pure-Rust default,
+  (decompression complete, compression slower); posture: pure-Rust default,
   C-backed escape hatch under ADR 0021 if the bench demands), then a **crypto
   streaming surface** (exercises `Resource<T>` + typed downcast +
-  owner-down). **esock is OUT of the first wave** -- source-verified:
+  owner-down). **esock is OUT of the first wave**. Source-verified:
   `inet_backend` defaults to the classic driver, Bandit/thousand_island never
   call `socket:*`, DREAM's inet BIF shadow covers even the
   `{inet_backend, socket}` request, and faithful esock needs a two-phase
@@ -409,19 +409,19 @@ significant perf regression":
    it; longer-term split into table + services struct (friction-only, no
    gate).
 7. NativeProcess run-queue fairness (the per-slot side-Vec drive is not
-   reduction-fair): DEFERRED -- the v0.8 default home for service-shaped Rust
+   reduction-fair): DEFERRED. The v0.8 default home for service-shaped Rust
    is the tokio-side erly-hosted path which never touches this drive; urgency
    follows the in-scheduler specialist model's consumer count.
 
 ## Attribution / value
 
-Not a ratio lever -- success = **capability**: zstd round-trips
+Not a ratio lever. Success = **capability**: zstd round-trips
 byte-identically; the chosen curve is correct; `notsup` count drops for the
 surfaces v0.7 closes. Differential-test each surface (ADR 0008). Secondary:
 v0.8 interop building cleanly on NIF-1 with NO new VM seams is the forward
 proof the "one boundary" bet paid off (v0.8 = erly's gen_server/supervisor
-cores wired onto the existing `DreamSubstrateTx` -- NOT gen_server sugar over
-NativeProcess -- plus the Rust-calls-BEAM direction; designed, out of v0.7
+cores wired onto the existing `DreamSubstrateTx` (NOT gen_server sugar over
+NativeProcess) plus the Rust-calls-BEAM direction; designed, out of v0.7
 scope).
 
 ## Risks
@@ -445,7 +445,7 @@ scope).
 Built once with v0.8 interop as the known consumer. Narrow-`Term` (ADR 0013)
 is settled; path (B) is insulated from the queued immediate-atoms/pids
 follow-on by the trait boundary. Largely independent of the JIT and R6
-levers -- its own track (R6 serving scale-out is parked as the next headline
+levers: its own track (R6 serving scale-out is parked as the next headline
 behind it).
 
 ## Safe/unsafe

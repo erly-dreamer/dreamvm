@@ -1,7 +1,7 @@
-# R1: yield-state continuation-buffer pooling -- NEGATIVE result
+# R1: yield-state continuation-buffer pooling: NEGATIVE result
 
 Date: 2026-07-09. Lane R1 (see `docs/perf/ideal/reduction-model.md`).
-Branch: `lane/yield-state-pooling` (experiment; do NOT land -- see verdict).
+Branch: `lane/yield-state-pooling` (experiment; do NOT land; see verdict).
 
 ## Question
 
@@ -64,9 +64,10 @@ Clone: `NativeRecursionYieldState` derived `Clone`, but a grep of both crates
 found ZERO whole-struct clone sites (every use is a borrow, a move, or a field
 construction; `LeafJitOutcome` and `NativeRecursionContinuation` derive no
 Clone). The derive was dead; removed. Removing it cannot break a derive
-elsewhere -- `NativeRecursionContinuation.state` was already non-Clone. Adding a
-manual `Drop` forbids partial moves out of the struct; verified no site moves a
-field out (only `.cont_stack.len()`/`&`/`.chunks_exact` borrows exist).
+elsewhere: `NativeRecursionContinuation.state` was already non-Clone. Adding
+a manual `Drop` forbids partial moves out of the struct; verified no site
+moves a field out (only `.cont_stack.len()`/`&`/`.chunks_exact` borrows
+exist).
 
 ## Correctness (base == after, byte-identical)
 
@@ -84,7 +85,7 @@ regimes:
 
 Suites (debug, `--features unsafe-jit`): `compile_and_run` 44, `equivalence`
 75, `reduction_accounting` 5, `recursion_fairness` 1, plus interp
-native/yield/recursion filters -- all pass. `just gate` green (fmt, clippy
+native/yield/recursion filters: all pass. `just gate` green (fmt, clippy
 -D warnings, check-layers, fixture/trace-oracle).
 
 ## Counters (perf stat -r 5, this box)
@@ -94,7 +95,7 @@ load-independent and perf reported 0.00% run-to-run variance, so it is the
 authoritative signal; `cycles:u` is reported but is NOT trustworthy here (see
 the control below).
 
-Default burst (the ship config -- fast-resume is default-off, burst=4096):
+Default burst (the ship config: fast-resume is default-off, burst=4096):
 
 | workload | metric | base | after | delta |
 | --- | --- | ---: | ---: | ---: |
@@ -106,13 +107,13 @@ Default burst (the ship config -- fast-resume is default-off, burst=4096):
 | tailchain 100M | cycles | 0.5259B | 0.5179B | -1.5% (noise) |
 
 CONTROL-GROUP PROOF the cycles deltas are noise: tailchain is a self-tail loop
-with no continuation stack, so this change provably cannot touch it -- and its
+with no continuation stack, so this change provably cannot touch it, and its
 instructions ARE byte-identical (2264423504 vs 2264422753 = 751 ins of 2.26B).
 Yet its cycles still moved -1.5%, the SAME direction and magnitude as mf/fib.
 So the ~1.5% "cycles win" on all three is contended-box variance, not the
 change. The deterministic signal (instructions) shows a tiny INCREASE.
 
-Burst=64 (yield-heavy stress; a yield every 64 reductions instead of 4096 --
+Burst=64 (yield-heavy stress; a yield every 64 reductions instead of 4096:
 amplifies the per-yield cost ~64x, mf/1 36, two interleaved passes):
 
 | metric | base | after | delta |
@@ -133,25 +134,25 @@ bookkeeping costs about what the malloc/free it removed cost. No cycles win.
 | dreamvm_interp::acquire_cont_buffer | -- | 1.67% |
 | libc cfree / __rust_dealloc | ~0.01% | ~0.01% |
 
-Reading: the change did exactly what it was built to do -- `malloc` fell
+Reading: the change did exactly what it was built to do. `malloc` fell
 0.90% -> 0.11% (the `to_vec` alloc is gone; the residual 0.11% is other Vec
 churn). But `acquire_cont_buffer` appeared at 1.67%, MORE than the malloc it
-replaced, so the trade is a net loss. And the row the study targeted --
-`drop_in_place<NativeRecursionYieldState>` -- did NOT shrink (2.67% -> 2.88%).
+replaced, so the trade is a net loss. And the row the study targeted
+(`drop_in_place<NativeRecursionYieldState>`) did NOT shrink (2.67% -> 2.88%).
 
 ## Where the cost actually is (the real lever, for the next lane)
 
 The `drop_in_place<NativeRecursionYieldState>` row is NOT the Vec free: the
 free (`cfree`/`__rust_dealloc`) is ~0.01% in both builds. The 2.67-2.88% is the
-`sites: Arc<[NativeRecursionSite]>` atomic refcount decrement -- an interlocked
+`sites: Arc<[NativeRecursionSite]>` atomic refcount decrement: an interlocked
 RMW that costs disproportionately under contention. Every yield does
 `Arc::clone(native_sites)` at construction (compiler.rs) and every drop
 decrements it, for the SAME compiled-function metadata array every time. That
 per-yield atomic churn is the cost, and buffer pooling does not touch it.
 
 A future lane that wants the yield-path win should attack the Arc churn, not the
-buffer: e.g. do not store the `Arc<[Site]>` in the parked state at all --
-re-derive `sites` from the compiled function at resume/materialize time (the
+buffer: e.g. do not store the `Arc<[Site]>` in the parked state at all.
+Re-derive `sites` from the compiled function at resume/materialize time (the
 resume path already has `module` + `function`/`arity` and can look the compiled
 entry up in the JIT cache). That removes both the per-yield `Arc::clone` and the
 per-drop decrement. It is out of R1's "buffer pooling" scope and touches the

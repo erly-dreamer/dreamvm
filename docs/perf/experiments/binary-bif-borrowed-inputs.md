@@ -2,14 +2,14 @@
 
 ## Triage note (2026-07-02 pull)
 
-Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier -- full
+Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier; full
 record: `docs/perf/runs/zeek-triage-2026-07-02.md`). Corrections/sharpening:
 (1) This is an INPUT-BORROW pass only, not a scan-logic rewrite; keep the scan
 logic byte-identical. (2) arc-B (`Boxed::Binary` over `Arc<[u8]>`) has SHIPPED
 since this was written, so borrowing the subject slice for the call lifetime is
-now the natural shape -- this is the cleanup arc-B set up. (3) The
+now the natural shape: this is the cleanup arc-B set up. (3) The
 "return shared views from split/part" tail can now use the same checked private
-window as Rustler sub-binaries and binary matching -- sequence it after the
+window as Rustler sub-binaries and binary matching. Sequence it after the
 borrowed-input measurements so attribution stays clear.
 (4) Pair with [[decode-packet-borrowed-parse]] in one sweep; gate on full
 workspace + acceptance (serving path), not per-crate tests.

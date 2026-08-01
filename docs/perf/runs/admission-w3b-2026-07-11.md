@@ -4,7 +4,7 @@ Lane JR, increments 3 + 4 of the consolidated compiler.rs residuals (#61). Two
 admission widenings that close the W3 corpus predictions, plus the corpus
 measurement that reprioritised them.
 
-## Part 1 -- never-returning cross-module call-out (erlang:error/1, nif_error/1)
+## Part 1: never-returning cross-module call-out (erlang:error/1, nif_error/1)
 
 The corpus doc (`admission-corpus-sizing-2026-07-10.md`) and the W3a run doc
 (`admission-w3-2026-07-11.md`, part b) flagged this as a deferred follow-on: a
@@ -14,7 +14,7 @@ single-shot call-out that can ONLY raise, so it need not block native admission.
 ### Lowering
 
 `is_never_returning_error_call` recognises the pair. The call lowers to an
-UNCONDITIONAL jump to the deopt/unwind block -- no shim call, no lattice flush,
+UNCONDITIONAL jump to the deopt/unwind block: no shim call, no lattice flush,
 the same convention every fixnum-guard-miss deopt already uses. The interpreter
 re-runs the faulting op (leaf mode: from the entry args; recursion mode: from the
 unwind resume-ip = the error call itself) and raises the exact OTP exception,
@@ -43,31 +43,31 @@ syntax_tools, parsetools, runtime_tools):
 | accepted body-recursive (newly_accepted) | 353 | **768** |
 | rejected | 5,394 | 4,969 |
 
-**+415 newly-accepted body-recursive functions (353 -> 768)** -- well above the
-corpus doc's ~170 estimate. This is the large class of compiler-generated
-list-comprehension (`-lc$`) and `fun` helpers whose sole cross-module call is a
-cold `erlang:error(bad_generator)`-style tail.
+**+415 newly-accepted body-recursive functions (353 -> 768).** This is well
+above the corpus doc's ~170 estimate, and is the large class of
+compiler-generated list-comprehension (`-lc$`) and `fun` helpers whose sole
+cross-module call is a cold `erlang:error(bad_generator)`-style tail.
 
 ### Correctness
 
 `jit_error_tail` fixture (`tests/w3b_error_tail`), all now admit + are
 byte-identical to the interpreter:
-- `sum_pos/1` -- body recursion with an `erlang:error(badarg)` tail clause;
+- `sum_pos/1`: body recursion with an `erlang:error(badarg)` tail clause;
   success path matches, error path (a non-positive element) raises in both.
-- `prod/1` -- body recursion with an `erlang:nif_error(...)` base clause; same.
-- `lc_double/1` -- a real list comprehension whose generated `-lc$` helper
+- `prod/1`: body recursion with an `erlang:nif_error(...)` base clause; same.
+- `lc_double/1`: a real list comprehension whose generated `-lc$` helper
   carries the `erlang:error({bad_generator, _})` tail (the exact unlock shape);
   the differential validates it end-to-end.
 
 Real-module validation: the full `dreamvm` integration suite (539 tests, real
 OTP modules through the JIT under `unsafe-jit`) is green with the +415 admission
-active -- no mis-compiled newly-admitted function.
+active: no mis-compiled newly-admitted function.
 
-## Part 2 -- is_tuple / test_arity on a Y-register src
+## Part 2: is_tuple / test_arity on a Y-register src
 
 The W3a shortfall (189 predicted vs 180 achieved) was attributed to functions
 co-blocked by `is_tuple` / `test_arity` on a Y operand (the `keywalk` shape: a
-Y-saved tuple guard-tested after a call). This admits that Y src -- the type-test
+Y-saved tuple guard-tested after a call). This admits that Y src: the type-test
 analog of the W3a `get_tuple_element` Y-src admission.
 
 Both shims (`shim_is_tuple`, `shim_test_arity`) already decode a Y slot via
@@ -85,7 +85,7 @@ yreg-blocked body-recursive function in the 8-app corpus is ALSO blocked by
 other opcodes (callout / ext_call / trim / ...), so removing the
 is_tuple/test_arity-Y blocker frees none of them. This is a
 correctness/completeness win (the `keywalk` guard shape now runs native, and it
-completes the W3a tuple-Y story -- a Y-saved tuple whose destructure guard
+completes the W3a tuple-Y story, a Y-saved tuple whose destructure guard
 previously deopted), NOT a corpus-count win. The "~9 co-blocked" the W3a doc
 named are multi-blocked, not sole-blocked.
 

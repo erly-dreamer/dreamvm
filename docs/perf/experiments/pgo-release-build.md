@@ -1,10 +1,10 @@
-# PGO release build -- profile-guided optimization erases the JIT carrying cost
+# PGO release build: profile-guided optimization erases the JIT carrying cost
 
-- **Lever**: build the release binary in two phases -- an instrumented build
+- **Lever**: build the release binary in two phases: an instrumented build
   trains on the committed perf rigs, then the final binary is rebuilt with the
   merged profile (`-Cprofile-generate` / `-Cprofile-use`).
 - **Status**: LANDED 2026-07-02 as `just release-pgo` (the release-build
-  recipe; NOT part of the per-commit gate -- it costs two full release builds
+  recipe; NOT part of the per-commit gate: it costs two full release builds
   plus training runs, ~10 min).
 
 ## Motivation
@@ -21,10 +21,10 @@ profile as its one v0.7-actionable sub-item; the triage agreed.
 `just release-pgo`: instrumented `cargo build --release -p dreamvm-cli`
 (default features = JIT per ADR 0024), training runs over the committed
 gate-basket shapes (pingpong 200K, gs_pingpong 100K, parscale 8/3/200K,
-mscheduler_stress, fib(28) via `dreamvm run`, gc_stress 5M -- message-passing,
+mscheduler_stress, fib(28) via `dreamvm run`, gc_stress 5M: message-passing,
 gen_server, compute-parallel, cross-scheduler boxed delivery, native
 recursion, Tier-2 loops), `llvm-profdata merge` (the rustup `llvm-tools`
-component -- the SYSTEM llvm-profdata may be a different LLVM major and is not
+component; the SYSTEM llvm-profdata may be a different LLVM major and is not
 used), then the `-Cprofile-use` rebuild.
 
 ## Result (quiet box, 5-7 round interleaved min+median, plain vs PGO, same source)
@@ -36,7 +36,7 @@ used), then the `-Cprofile-use` rebuild.
 | gs_pingpong.escript 300K | 4363 / 4408 | **3726 / 3781** | **~14%** |
 
 Correctness sanity: fib(30)=832040, gc_stress(1M)=1500004500000,
-mscheduler_stress=56238336 -- all match.
+mscheduler_stress=56238336: all match.
 
 **The default-on asterisk is erased and inverted:** the PGO'd JIT binary
 (pingpong ~2043ms) is FASTER than the plain-interpreter build (~2196-2228ms
@@ -46,7 +46,7 @@ carrying cost. fib's day total: 657ms (morning, recursion-cliff-neutral) ->
 
 ## Notes / boundaries
 
-- The profile-use build emits missing-profile warnings for cold functions --
+- The profile-use build emits missing-profile warnings for cold functions:
   expected (training covers the hot basket, not the whole VM).
 - The training set is fully in-repo (rigs + fixtures), so the recipe is
   reproducible; profiles are NOT committed (built fresh per release).

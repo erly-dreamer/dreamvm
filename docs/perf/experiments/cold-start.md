@@ -1,4 +1,4 @@
-# Cold-start -- kernel boot-to-ready latency
+# Cold-start: kernel boot-to-ready latency
 
 - **Lever**: reduce `kernel_boot_to_ready` (daemon, no app), currently straddling
   the <100ms bar.
@@ -282,25 +282,25 @@ load semantics around `kernel_load_completed`; moving additional loads past
 that boundary would change observable boot behavior rather than optimize the
 same workload.
 
-## perf attribution -- LANDED 2026-07-02 (refines the "all dispatch" hypothesis)
+## perf attribution: LANDED 2026-07-02 (refines the "all dispatch" hypothesis)
 
 `perf` now works in-sandbox (`task-clock:u` user-space sampling; see
-`../quiet-host-measurement.md`), so the attribution chunk (S) has real data -- and it
+`../quiet-host-measurement.md`), so the attribution chunk (S) has real data, and it
 partly CORRECTS the "essentially ALL the cost is boot bytecode on the switch
 interpreter" claim above. A flat profile of a noop escript boot (`main(_) -> ok`,
 ~0.5s wall, single-threaded) shows the module LOAD pipeline is a large share, not
 just init-bytecode dispatch:
 
-- **zlib `inflate` ~12%** -- decompressing the embedded-OTP `.beam` bytes from the
+- **zlib `inflate` ~12%**: decompressing the embedded-OTP `.beam` bytes from the
   bundle zip, per module. (The zip *central-directory* re-parse was already fixed;
   this is the per-entry inflate, still paid.)
-- **BEAM disassembly ~10%** -- `erly_beam_disasm::decode::disassemble` (4.6%) +
+- **BEAM disassembly ~10%**: `erly_beam_disasm::decode::disassemble` (4.6%) +
   `Cursor::decode_operand` (3.9%) + `resolve_instruction` (1.2%).
-- **malloc/free/memcpy churn ~15%** (libc) -- per-module allocation during load.
+- **malloc/free/memcpy churn ~15%** (libc): per-module allocation during load.
 - **atom interning ~4%** (the former SipHash-based intern path), **IR lowering ~3%**
   (`lower_instruction_into` + `check_label_refs`), **MD5 ~2%** (module version
   hash), **ETF literal decode ~1%**.
-- Only a modest slice is `Dispatcher::run` (~2.7%) -- the actual boot init bytecode.
+- Only a modest slice is `Dispatcher::run` (~2.7%): the actual boot init bytecode.
 
 So for a short invocation the dominant cost is loading and lowering the boot
 modules (inflate -> disassemble -> lower -> intern -> hash), single-threaded,

@@ -1,4 +1,4 @@
-# JIT S3b -- loops + recursion region formation
+# JIT S3b: loops + recursion region formation
 
 - **Lever**: let LOOPING / RECURSIVE functions form a JIT region, so the JIT stops
   being confined to loop-free non-recursive leaves (S3a) and becomes a general win.
@@ -7,8 +7,8 @@
 
 ## Increment 1 (LANDED 2026-07-01): self-tail recursion as a native loop
 
-A self-tail-recursive function -- `loop(N, Acc) -> Acc when done; loop(N, Acc) ->
-loop(N-1, Acc')` -- is the universal BEAM loop idiom. It lowers to a `CallOnly`
+A self-tail-recursive function (`loop(N, Acc) -> Acc when done; loop(N, Acc) ->
+loop(N-1, Acc')`) is the universal BEAM loop idiom. It lowers to a `CallOnly`
 (tail call) targeting the function's own entry. S3a rejected it three ways (the
 `unsupported_name` `CallOnly` reject + the `region_inlinable` cycle guard +
 `compile_function` -> `interpreter_only`). Increment 1 turns that self `CallOnly`
@@ -29,15 +29,15 @@ resumes. The JIT replicates this exactly:
   nodes: X regs are memory (shim-accessed, never SSA-resident), so the backedge
   re-reads the updated loop state for free. `frame.fcalls` offset via `offset_of!`.
 - **Yield ABI**: a new `JITFRAME_YIELD` status; `execute_jit` threads the process's
-  live `fcalls` in and writes it back (on OK/YIELD, NOT on deopt -- the re-run
+  live `fcalls` in and writes it back (on OK/YIELD, NOT on deopt; the re-run
   charges its own reductions), returning `LeafJitOutcome::{Ran, Yielded}`. The seam
   (`op_call` / `op_call_only` / `op_call_ext`) has a `Yielded` arm that returns
   `Err(InterpError::Yielded { resume_ip: self.process.ip })`, leaving `ip` on the
-  call so re-dispatch re-enters the JIT and resumes from the X bank -- one
+  call so re-dispatch re-enters the JIT and resumes from the X bank: one
   interpreted iteration per yield, negligible.
 - **Scope fence** (`region_inlinable`): admit the `CallOnly` ONLY when it targets
   THIS head (inline depth 1, matching arity) AND the Y-stack is provably empty at
-  the backedge (`y_open == 0`) -- the region-local scratch Y is not preserved across
+  the backedge (`y_open == 0`): the region-local scratch Y is not preserved across
   a yield, so a loop-carried Y frame would be lost. Covers the classic X-reg-only
   accumulator loop; anything else deopts. Mutual/general recursion stays rejected
   (S3b increment 2+, needs the S3d native-call stack). GC is safe: the yield point
@@ -47,48 +47,48 @@ resumes. The JIT replicates this exactly:
 ### Validation
 
 - **Correctness** (committed, `tests/compile_and_run.rs`):
-  `s3b_self_tail_loop_jit_compiles_and_matches_interpreter` -- `gc_stress:run/2` (a
+  `s3b_self_tail_loop_jit_compiles_and_matches_interpreter`: `gc_stress:run/2` (a
   self-tail accumulator loop) now JIT-COMPILES (not `interpreter_only`) and its
   result matches the interpreter over N=100k (hundreds of yield/resume cycles).
-- **The safety property** (committed): `s3b_self_tail_loop_yields_on_a_spent_budget`
-  -- driving the real hook with a reduction budget of 1 returns `Yielded` on the
+- **The safety property** (committed): `s3b_self_tail_loop_yields_on_a_spent_budget`.
+  Driving the real hook with a reduction budget of 1 returns `Yielded` on the
   first iteration, not `Ran`. Without the reduction-yield this would run to
   completion (the starvation regression it guards).
 - **End-to-end** (`dreamvm run`, unsafe-jit release): `count:run(1e6,0)=500000500000`
-  and `count:run(2e7,0)` correct -- thousands of scheduler yield/resume cycles.
+  and `count:run(2e7,0)` correct: thousands of scheduler yield/resume cycles.
   Fairness proven on a SINGLE scheduler: a 200M-iteration JIT'd loop + a sibling ->
   the sibling runs DURING the loop ("FAIR"), so the JIT loop does not monopolise
   the scheduler (a non-yielding loop would report "STARVED").
 - **Win**: `count:run(2e7)` is **~28% faster** than the interpreter (1160ms vs
-  1609ms) -- the FIRST time the JIT is a win on a looping workload (was
+  1609ms): the FIRST time the JIT is a win on a looping workload (was
   `interpreter_only` before). Modest because the loop body still calls per-op shims
   (compare / add / sub); Tier-2 (unbox `Term`) is what pushes it further.
 - No regression: equivalence 70 + interp unsafe-jit + full workspace default green.
 
-### iter_cost fidelity -- LANDED 2026-07-01
+### iter_cost fidelity: LANDED 2026-07-01
 
 `iter_cost` now charges the SUM of the interpreter's per-instruction reduction cost
 (`StandardCost::cost`) over the body, not the raw instruction count. The BEAM-
 faithful cost model charges 0 for guard tests (`is_lt`/`is_ge`/`is_eq_exact`/type
-tests), `LoopRec`, and `Deallocate`, and 1 for everything else -- so a loop's true
+tests), `LoopRec`, and `Deallocate`, and 1 for everything else, so a loop's true
 per-iteration charge is well below its instruction count, and the old count-based
 proxy made the JIT OVER-yield and inflated its reduction density vs the interpreter.
 Every cost is >= 0, so the sum over the whole body is always >= the taken path's true
-cost (it can over-count a not-taken base-case branch -- exact CFG-aware costing is a
+cost (it can over-count a not-taken base-case branch; exact CFG-aware costing is a
 further refinement), hence it can only OVER-charge, never starve. Validated:
 correctness (`gc_stress` differential) + fairness (the spent-budget yield test) both
 still green; the `count_loop` bench improved slightly (gc_stress is arithmetic-heavy,
-so few zero-cost instrs -- a guard-heavy loop gains more). The win is reduction-
-DENSITY parity, not raw speed. (Exact per-iteration parity -- excluding the not-taken
-base-case path -- remains a further refinement.)
+so few zero-cost instrs; a guard-heavy loop gains more). The win is reduction-
+DENSITY parity, not raw speed. (Exact per-iteration parity, excluding the not-taken
+base-case path, remains a further refinement.)
 
 ## Increments 2+
 
-- **iter_cost parity** -- DONE 2026-07-01 (see the "iter_cost fidelity" section
+- **iter_cost parity**: DONE 2026-07-01 (see the "iter_cost fidelity" section
   above).
-- **Loop-carried Y frames** -- RESOLVED as a NON-CASE 2026-07-01 (verified by BEAM
+- **Loop-carried Y frames**: RESOLVED as a NON-CASE 2026-07-01 (verified by BEAM
   disassembly). `y_open != 0` at a self-tail `CallOnly` cannot occur in valid BEAM:
-  a tail call always cleans its frame -- either there is none (`call_only`, e.g. a
+  a tail call always cleans its frame: either there is none (`call_only`, e.g. a
   pure X-register accumulator loop like `gc_stress:run/2`) or `call_last N Label
   Dealloc` deallocates the frame and THEN tail-calls (confirmed on a real Y-frame
   loop: `allocate 2` ... `call helper` ... `call_last 2 sumf/2 2`). DREAM lowers
@@ -97,7 +97,7 @@ base-case path -- remains a further refinement.)
   `y_open==0` fence is therefore defensive and never rejects a real self-tail loop.
   A genuine "loop-carried Y" only arises for a backward-`Jump` loop (a live frame
   across a within-function back-edge), which the JIT rejects wholesale via the
-  unsupported-`Jump` check -- a separate, larger feature, not an S3b increment.
+  unsupported-`Jump` check: a separate, larger feature, not an S3b increment.
 
 ### Still remaining (the structural cliff)
 

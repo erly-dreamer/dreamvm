@@ -1,4 +1,4 @@
-# Process rows: ring / gen_server -- the scheduler seam vs the ideal
+# Process rows (ring / gen_server): the scheduler seam vs the ideal
 
 Snapshot 2026-07-09. The process rows are where the real room is: focused
 ring and gen_server remain the true FAIL rows (1.8-2.7x and 5.6-8.8x
@@ -28,7 +28,7 @@ negative-probe run records under `docs/perf/`):
 OTP's equivalent (`msg_instrs.tab`, `erl_message.c`,
 `beam_jit_common.cpp::beam_jit_remove_message`):
 
-1. receiver waits: save i, copy out live x-regs -- the stack stays put
+1. receiver waits: save i, copy out live x-regs; the stack stays put
 2. sender links the message into the receiver's queue (terms copied
    ONCE, into the receiver's heap/fragment), notifies scheduling with
    the process pointer in hand
@@ -45,7 +45,7 @@ count, yield state clones) hangs off that.
 
 - send, resident receiver, no trace: 1 table access to pin the receiver
   delivery seat, 1 term copy (into receiver-owned storage), 1 wake hint
-  carrying the already-resolved seat -- no second lookup at drain time.
+  carrying the already-resolved seat: no second lookup at drain time.
 - loop_rec, message present: 0 table lookups (current-process handle),
   peek without clone (the X0 exposure can borrow; the clone belongs to
   remove_message only if the term escapes).
@@ -92,8 +92,8 @@ send, ambient split, alias local proof) are out; the lesson stands that
 only the coherent context join moves these rows.
 
 R2 shape note (read before implementing): a same-process continuation
-ALREADY exists -- `can_continue_same_process_after_yield`
-(`crates/dreamvm-sched/src/run_loop/mod.rs`) -- but it fires only when
+ALREADY exists (`can_continue_same_process_after_yield`,
+`crates/dreamvm-sched/src/run_loop/mod.rs`), but it fires only when
 scheduler_count == 1 AND the world is empty (no timers, ports, dist,
 pending wakeups, hosts, traces). Two follow-ups fall out:
 

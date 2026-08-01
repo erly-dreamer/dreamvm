@@ -65,11 +65,11 @@ gen_server lever.
 | category                                     | share | disposition |
 | -------------------------------------------- | ----: | ----------- |
 | interp dispatch core (`run_slot` + dispatch) | ~18.7 | dispatch program (ADR 0018); not a GS-lane point fix |
-| term clone / drop / copy                     | ~18.3 | **term-model program (#59 arena, #58 copy tax, #40 atoms) -- EXCLUDED** |
+| term clone / drop / copy                     | ~18.3 | **term-model program (#59 arena, #58 copy tax, #40 atoms): EXCLUDED** |
 | scheduler continuation seam                  |  ~4.3 | fair-resume seam; process-aware path does not batch (not a point lever) |
 | monitor / alias / ref lifecycle              |  ~4.5 | genuinely-needed OTP work (mint ref, install signal, alias register/deactivate) |
 | timer wheel (arm + cancel + drain per hop)   |  ~3.8 | per-hop-constant (below); #57 already closed the timer surface |
-| **ref-keyed table hashing (SipHash)**        |  ~3.5 | **the lever I took -- measured neutral (below)** |
+| **ref-keyed table hashing (SipHash)**        |  ~3.5 | **the lever I took: measured neutral (below)** |
 | call / BIF resolution                        |  ~3.1 | landed FxHash dispatch-map pass already took this to FxHash |
 | tag decode (`tagged::view`)                  |  ~2.8 | routed to type-specialization Step 2 |
 | tokio (bind/spawn/shutdown)                  |  ~2.9 | **boot + teardown, NOT per-hop** (see below) |
@@ -86,13 +86,13 @@ the term-model program, (c) coherent, is the SipHash hashing (~3.5%). Root cause
 runs the node atom's **full string** ("nonode@nohost", 13 bytes) + creation + 3
 id words through SipHash. Every `$gen_call` hop hashes an ErlRef ~12 times:
 
-- timer `entries` insert (arm) + remove (cancel)  -- the 5000ms receive-timeout
+- timer `entries` insert (arm) + remove (cancel): the 5000ms receive-timeout
 - alias `alias_to_owner` register + resolve-on-reply + deactivate
 - monitor `monitors_out` / `monitors_in` / `alias_monitors_out` / `priority_monitors_out` create + demonitor-remove
 
 The landed FxHash pass (`fxhash-process-bif-borrowed-args-2026-07-08.md`) moved
 the DISPATCH maps (MFA/AtomIndex-keyed in dreamvm-ir / -bif-erlang) to FxHash but
-did NOT touch these RUNTIME ErlRef-keyed tables -- confirmed: they were still
+did NOT touch these RUNTIME ErlRef-keyed tables. Confirmed: they were still
 `std::collections::HashMap`/`HashSet` (default SipHash), while the `ProcessTable`
 pid map already uses a custom `LocalPidHasher`. So the lever is distinct from the
 landed one, in-pattern (`LocalPidHasher` / the dispatch-map pass), and
@@ -113,7 +113,7 @@ Interleaved instructions:u A/B, min of 7:
 | sieve 16000    |    740,344,241 |    740,286,795 |  -0.01% |
 
 The candidate profile confirms the swap WORKED at the hashing layer
-(`sip::Hasher::write` 1.83% -> 0.28% of cycles) -- it just did not move the row.
+(`sip::Hasher::write` 1.83% -> 0.28% of cycles), but it just did not move the row.
 SipHash's cost is dependency-chain LATENCY (high cycles-per-instruction), not
 instruction count, and hashbrown's SIMD group-probe + key-Eq + memory loads
 dominate the table-op instruction count identically for both hashers. So removing
@@ -123,8 +123,8 @@ the measurement discipline the instructions:u verdict stands: NEUTRAL.
 
 Reverted. Recorded here as a rejected probe so no future lane re-attempts the
 gen_server hashing angle. (Side note preserved for the record: the swap also
-shrank `ProcessRareState` 96 bytes -- six zero-sized `FxBuildHasher` vs
-`RandomState` -- and is correctness-clean at 252/252 process+timer tests; a
+shrank `ProcessRareState` 96 bytes (six zero-sized `FxBuildHasher` vs
+`RandomState`) and is correctness-clean at 252/252 process+timer tests; a
 memory-only re-pull could stand on that alone, but it is NOT a gen_server perf
 lever.)
 
@@ -136,11 +136,11 @@ lever.)
   instructions are FLAT across N (96,609 / 96,609 / 96,456 at N=100K/300K/900K),
   because `next_deadline` drains leading tombstones. The timer cost is a
   per-hop-constant ~3.8% (arm + cancel + drain + ref-mint), matching #57's
-  "timer surface needs no lane" -- OTP arms the same receive-timeout.
+  "timer surface needs no lane": OTP arms the same receive-timeout.
 - **The tokio frames are boot + teardown, not per-hop.** The scheduler's
   `block_on(select! ...)` park path (`run_loop/mod.rs`) is gated on
-  `port_table`/`multi_sched`/`sockets`/`traps` -- all absent for a pure
-  gen_server `dreamvm run` at N=1 -- so it never fires in steady state. The
+  `port_table`/`multi_sched`/`sockets`/`traps` (all absent for a pure
+  gen_server `dreamvm run` at N=1), so it never fires in steady state. The
   `OwnedTasks::bind_inner` / `close_and_shutdown_all` samples are the
   `async_loader` per-`.beam` module-load task spawns (gen/proc_lib/sys/... at
   boot) plus the one runtime shutdown at `g1_counter:stop`. Confirmed by the
@@ -153,14 +153,14 @@ The gen_server per-hop machinery gap is **term-model + dispatch bound**. Of the
 churn), ~19% is the interpreter dispatch core, and the remainder is a long tail
 of individually-small, mostly OTP-necessary lifecycle work (monitor/ref
 create+demonitor, alias register+deactivate, the receive-timeout timer) whose
-one shave-able sub-component -- the SipHash on the ref-keyed tables -- is
+one shave-able sub-component (the SipHash on the ref-keyed tables) is
 empirically instruction-neutral. There is **no actionable non-term-model lever
 >=2%** on this row.
 
 This re-ranks the **term-build arena (#59)** as the true gen_server lever: the
 boxed per-node alloc/clone/drop of the `{'$gen_call', {Pid, [alias|Ref]}, Req}`
 request term and the `{Ref, Reply}` response term is the 18% the row cannot shed
-without the bump/arena term-build path. Sequence it with #40 (immediate atoms --
+without the bump/arena term-build path. Sequence it with #40 (immediate atoms:
 the request/response tuples carry atom keys) and #58 (copy tax) as the one
 term-model program, per the backlog.
 

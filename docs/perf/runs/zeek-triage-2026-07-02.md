@@ -1,4 +1,4 @@
-# Zeek perf-ideas triage -- 2026-07-02 (full verdict record)
+# Zeek perf-ideas triage: 2026-07-02 (full verdict record)
 
 A sibling agent ("zeek", branch `origin/zeek/perf-ideas`, cut 2026-07-01 17:00)
 brainstormed 135 perf-idea docs under docs/perf/experiments/. This is the FULL
@@ -6,7 +6,7 @@ triage record against the 2026-07-02 measured state, so the branch never needs
 re-triaging: every doc has a verdict here. Four independent reviewers, each
 grounded on status.md + investigate-later.md + the in-flight-branch facts.
 
-Verdict key: PULL (actionable now -- copied into our experiments/ with a triage
+Verdict key: PULL (actionable now, copied into our experiments/ with a triage
 header) | MAYBE (plausible, needs a trigger/attribution we don't have) | SKIP
 (stale premise / negligible ceiling / out of scope / ADR-0018-exhausted /
 v0.9-profile-contract territory) | DONE (duplicates shipped or in-flight work).
@@ -21,18 +21,18 @@ in-flight papercut bundle (the dedup leg stays gated on a storm-attribution
 counter).
 
 Cross-cutting corrections to zeek's premises (applies to many docs):
-- "dev box has no perf" is STALE -- perf + frame-pointer attribution works
+- "dev box has no perf" is STALE: perf + frame-pointer attribution works
   in-sandbox since 2026-07-02; bespoke internal counters are not needed.
 - arc-A (per-box Rc/Arc refcount) and arc-B (Arc<[u8]> binaries) SHIPPED;
   docs premised on "every boxed clone is an atomic RMW" are half-stale.
 - The profile-contract / research-VM cluster (typed kernels, no-deopt JIT,
   monomorphic workers, frozen code, deployment subsets, message-only workers)
-  is v0.9 "beyond BEAM" material -- it trades the additive-extension
+  is v0.9 "beyond BEAM" material: it trades the additive-extension
   stewardship rule for throughput; not v0.7-actionable.
 - One reviewer note referenced the inline-SmallVec-tuple attempt as "reverted";
   it RE-LANDED later that day (TupleElems = SmallVec<[Term;4]> is the tree).
   Verdicts affected (small-result-tuple-builders SKIP, tuple-update MAYBE,
-  boxed-term-ownership DONE) do not change -- if anything the SKIP strengthens.
+  boxed-term-ownership DONE) do not change, if anything the SKIP strengthens.
 
 The four reviewer reports follow verbatim.
 
@@ -41,7 +41,7 @@ The four reviewer reports follow verbatim.
 == REVIEWER CHUNK 00
 ===================================================================
 
-# Zeek perf-idea triage -- chunk 00 verdicts
+# Zeek perf-idea triage: chunk 00 verdicts
 
 Triaged against current measured state (docs/perf/status.md,
 investigate-later.md) as of 2026-07-02. Rubric: DONE / SKIP / MAYBE / PULL.
@@ -97,21 +97,21 @@ Why it matters vs our current profile: these sit squarely on the Phoenix/Bandit
 serving path (HTTP request-line + header parsing runs through decode_packet and
 binary scans), which is an OPEN app-level gap (fanout ~2.3x, saturation ~26x,
 serving-path +S scaling). arc-B already made `Boxed::Binary` an `Arc<[u8]>`, so
-borrowing the subject slice for the call lifetime is now the natural shape --
+borrowing the subject slice for the call lifetime is now the natural shape:
 this is the cleanup arc-B was setting up. Removes a whole-subject copy per call,
 which for large payloads dominates the actual scan.
 
 Effort: S-M (the borrow refactor is per-helper and mechanical; memchr fast path
-is small). Risk: low-to-medium on BEAM-compat -- the sharp edges are option
+is small). Risk: low-to-medium on BEAM-compat: the sharp edges are option
 parsing, badarg ordering, nil-as-empty, and `{more, Need}` partial-packet
 semantics, all of which must stay byte-identical to OTP (differential oracle).
 
 Corrections/improvements: (1) A past decode_packet REWRITE broke Phoenix/Bandit
-(feedback memory) -- this is explicitly NOT a parse-logic rewrite, only an
+(feedback memory): this is explicitly NOT a parse-logic rewrite, only an
 input-borrow, which is far lower risk; keep the parse logic identical and gate
 on full-workspace + acceptance, not per-crate. (2) The docs' "return shared
-views for split/part" tail is arc-B residual B-2 (offset-sharing sub-binaries)
--- sequence it AFTER the borrowed-input pass as the docs say; input borrow lands
+views for split/part" tail is arc-B residual B-2 (offset-sharing sub-binaries):
+sequence it AFTER the borrowed-input pass as the docs say; input borrow lands
 and measures on its own. (3) Do the construction-side complement in the same
 sweep while the code is hot: binary-builder-and-match-context.md's byte-aligned
 builder finish + small pending-write buffer (MAYBE above) are the natural pair.
@@ -122,23 +122,23 @@ Core idea: add a cargo-feature-gated global allocator (mimalloc or jemalloc) and
 A/B it on the existing term-alloc, app-latency, spawn, and dist benches. This is
 ONLY the allocator-swap sub-idea; the safe-arena / boxed-payload-arena /
 scratch-arena ideas in the same doc are already arc-A and the tracked
-"boxed-payload arena is the largest arc" bullet -- do not re-scope those here.
+"boxed-payload arena is the largest arc" bullet. Do not re-scope those here.
 
 Why it matters vs our current profile: arc-A killed the atomic refcount for
 process-local boxes, but per-term malloc is an explicitly-named remaining
-residual -- tuples/maps/binaries/floats/bignums each still get a separate
+residual: tuples/maps/binaries/floats/bignums each still get a separate
 global-allocator allocation and are freed one-by-one (only cons cells are
 arena'd). mimalloc/jemalloc are purpose-built for exactly this
 many-small-allocations pattern. The gen_server/app-latency profiles are
 allocation-spread with no single hot caller, which is the shape a better
 allocator moves broadly rather than a single bench.
 
-Effort: S (feature flag + wire the benches; the rigs already exist). Risk: low
--- feature-gated, safe default stays glibc malloc; the only real gotchas are
+Effort: S (feature flag + wire the benches; the rigs already exist). Risk: low.
+Feature-gated, safe default stays glibc malloc; the only real gotchas are
 packaging/platform behavior and being explicit that it's off by default.
 
 Corrections/improvements: (1) The doc lists this as "low to medium, cheap to
-test" -- that framing is right; treat it as a half-day experiment, not a program.
+test": that framing is right; treat it as a half-day experiment, not a program.
 (2) Measure with `perf` now that it works in-sandbox (frame-pointer attribution)
 to confirm allocator CPU actually drops at the targeted sites, not just
 wall-clock noise. (3) If it wins, it's a stopgap that buys time before the
@@ -150,7 +150,7 @@ the only real closer.
 == REVIEWER CHUNK 01
 ===================================================================
 
-# Zeek perf-idea triage -- chunk 01 (34 docs)
+# Zeek perf-idea triage: chunk 01 (34 docs)
 
 Judged against `docs/perf/status.md` + `docs/perf/investigate-later.md` as of
 2026-07-02, plus the in-flight-branch facts in the dispatch brief (arc-A/B
@@ -184,7 +184,7 @@ const-generic-run split in flight).
 - inbox-selective-receive.md — MAYBE — split signal/message index + tombstone-vs-`VecDeque::remove` shift; the `signal_count` cache is already in the in-flight papercut bundle; back-match/large-mailbox selective receive is not gated.
 - io-formatting-pipeline.md — MAYBE — `io_lib:format` converts each Dream term to an Erly ETF term before formatting (real double-conversion) for logging/CT/shell; off the gated request path.
 - iodata-streaming.md — MAYBE (strong) — dedup the per-crate iolist flatteners into one non-recursive walker + streaming hash/MAC/CRC/zlib + buffered `read_line`; contained safe win, real for crypto/file over large iodata, but no gated workload proves it. Good "when you touch crypto/file" work.
-- jiffy-native-json-path.md — MAYBE (strong) — kill the `serde_json::Value` intermediate tree, decode/encode straight to/from Dream terms; JSON IS a weighted class in the ADR-0019 app basket, so PULL-worthy IF the basket's JSON actually routes through jiffy (vs Jason/`:json`) -- confirm the path first.
+- jiffy-native-json-path.md — MAYBE (strong) — kill the `serde_json::Value` intermediate tree, decode/encode straight to/from Dream terms; JSON IS a weighted class in the ADR-0019 app basket, so PULL-worthy IF the basket's JSON actually routes through jiffy (vs Jason/`:json`). Confirm the path first.
 - list-sort-and-term-ordering.md — PULL — the sort comparator does a deep-equality walk THEN a deep-ordering walk per non-equal compound term; single-pass loose-order + keysort decoration + streaming key-mutation BIFs. See TOP PICKS.
 - lists-hot-bifs.md — PULL — `keyfind/keysearch/keymember` materialize the whole list to a `Vec<Term>` before an early-exit scan; `member/2` is a NAMED share of the qlc profile. Borrowed cons iteration. See TOP PICKS.
 - literal-index-and-loader-boundaries.md — MAYBE — literal-id operands + borrowed literal reads (`eval_operand` clones literals; arc-A made local clones cheap); helps module memory + cold load, not a gated hot path, and shared-literal-area is high-risk GC/purge work.
@@ -192,7 +192,7 @@ const-generic-run split in flight).
 - logger-backend-hot-path.md — MAYBE — ArcSwap snapshot for the `allow` gate + metadata-render avoidance; logger is a broad hidden dependency but not gated; pairs with live-pid-liveness + io-formatting.
 - map-bulk-builders-and-combinators.md — MAYBE — HAMT-aware `with/without/merge/intersect` + streaming `from_list/from_keys` avoid full sorted-vector `as_map` materialization; real for large-map Elixir, not gated.
 - map-opcode-staging.md — DONE — `get_map_elements` staging is covered: single-key fast path SHIPPED, multi-key alloc is in the in-flight papercut bundle. The `put_map_exact` delayed-clone residual is a low-ceiling leftover.
-- map-ordering-cache.md — MAYBE — `maps:keys/1`/`values/1` are documented any-order but call `as_map` (sorts the HAMT) -- a real avoidable O(n log n); HAMT hash cache too. Not gated.
+- map-ordering-cache.md — MAYBE — `maps:keys/1`/`values/1` are documented any-order but call `as_map` (sorts the HAMT): a real avoidable O(n log n); HAMT hash cache too. Not gated.
 - message-only-worker-profile.md — SKIP — opts workers out of links/monitors/DOWN/selective-receive; speculative semantic profile, huge risk, additive-only-extension concern.
 
 ## TOP PICKS (the two PULLs)
@@ -200,26 +200,26 @@ const-generic-run split in flight).
 ### lists-hot-bifs.md  (effort S-M, risk LOW)
 
 Core idea: `lists:keyfind/3`, `keysearch/3`, `keymember/3` call `term_to_vec(&list)`
--- allocating a full `Vec<Term>` copy of the whole list -- before a linear scan
+(allocating a full `Vec<Term>` copy of the whole list) before a linear scan
 that is allowed to stop at the first match; `member/2` takes an owned copy of each
 head to compare. Replace both with a borrowed cons iterator that yields `&Term`
 heads + a tail ref and early-returns on match, so the scan allocates nothing until
 a result is constructed.
 
 Why it matters against the current profile: this is one of the few docs anchored
-to an EXISTING named attribution -- `docs/crates/dreamvm-interp.md` already flags
+to an EXISTING named attribution: `docs/crates/dreamvm-interp.md` already flags
 `lists:member/2` as a large share of the qlc parse-transform profile. Library code
 is the small-function/many-call/linear-scan shape where per-element overhead
 compounds, and post-arc-A the per-head copy is a non-atomic Rc touch that is still
 pure waste on a scan that just compares.
 
 Risk / BEAM-compat: low. The only compat surface is improper-list error TIMING
-(when the `[H|T]` with a non-list tail raises) -- pin it with differential tests;
+(when the `[H|T]` with a non-list tail raises): pin it with differential tests;
 the doc's own `keymember_miss_improper_tail_error` bench name is the right guard.
 
 Improve / correct: (1) recalibrate the `member/2` cost model (currently ~`len/16`)
-against measured post-fix work so scheduler preemption on long scans stays correct
--- the doc mentions this, don't skip it. (2) The doc's "exact-match fast paths"
+against measured post-fix work so scheduler preemption on long scans stays correct.
+The doc mentions this, don't skip it. (2) The doc's "exact-match fast paths"
 (atom-vs-atom, smallint-vs-smallint) can drift from `Term::eq`; only special-case
 immediates that are provably identical to the general equality path, keep the
 generic helper conservative. (3) Acceptance signal is the qlc microbench re-run,
@@ -229,7 +229,7 @@ not just the isolated `member` bench.
 
 Core idea: the non-higher-order sort family's comparator (`cmp_equiv`) calls
 `Term::cmp_equiv_eq` (a deep `==` walk) FIRST, and on any non-equal compound term
-then calls `Term::cmp` (a second deep ordering walk) -- two full traversals per
+then calls `Term::cmp` (a second deep ordering walk): two full traversals per
 non-equal comparison of tuples/lists/maps/binaries. Add a single-pass loose-order
 comparator that produces the ordering while preserving BEAM `==` numeric-tie
 semantics. Plus: `keysort/2` decoration (extract the Nth key ONCE per element,
@@ -242,7 +242,7 @@ Why it matters: `cmp_equiv` / the ordering path is a shared primitive under
 Compound-term sort (records, tuples, maps) is common in real code, and the
 double-walk is a clean up-to-2x on the comparator for exactly those terms.
 
-Risk / BEAM-compat: MEDIUM -- this is the compat-sensitive one. Numeric ties
+Risk / BEAM-compat: MEDIUM. This is the compat-sensitive one. Numeric ties
 (integer vs float `==`), float zero, NaN ordering, map-key ordering, and fun
 ordering are all OBSERVABLE through sorted output. Gate on exhaustive differential
 tests vs OTP across every term shape before landing, and keep `Ord` unchanged for
@@ -250,8 +250,8 @@ map keys / internal Rust containers (only the BEAM sort surface gets the loose
 comparator).
 
 Improve / correct: the doc's aggressive keysort variant ("store indices, not
-cloned keys") risks driving the design into unsafe under borrow-checker pressure --
-start with cloned-key decoration (still wins if tuple-reopen dominates), measure,
+cloned keys") risks driving the design into unsafe under borrow-checker pressure.
+Start with cloned-key decoration (still wins if tuple-reopen dominates), measure,
 and only then consider indices under ADR 0009. Fold the single-pass comparator
 into `dreamvm-term` so lists/maps/qlc share ONE audited implementation rather than
 a lists-local fork.
@@ -273,7 +273,7 @@ a lists-local fork.
 == REVIEWER CHUNK 02
 ===================================================================
 
-# Zeek perf-idea triage -- chunk 02 verdicts
+# Zeek perf-idea triage: chunk 02 verdicts
 
 Batch of 34 docs triaged against the 2026-07-02 measured state (status.md +
 investigate-later.md). Verdict key: DONE (shipped/in-flight), SKIP (stale/wrong/
@@ -387,7 +387,7 @@ runs (off-scheduler) plus the double-compute, not HOW inputs are copied.
 == REVIEWER CHUNK 03
 ===================================================================
 
-# Zeek perf-idea triage -- chunk 03 (34 docs)
+# Zeek perf-idea triage: chunk 03 (34 docs)
 
 Grounded against `docs/perf/status.md` + `docs/perf/investigate-later.md` (working
 tree) and the current-state facts in the dispatch brief (arc-A/arc-B shipped,
@@ -441,16 +441,16 @@ status/trace-flags/signal-len/save-calls). Introduce a `RunningSlot` handle buil
 once after dequeue that snapshots the small hot lifecycle state and collapses the
 repeated same-pid reads into one pre-slot read + one post-slot writeback.
 Why it matters now: the current message-passing profile names the run_one slot
-prologue at ~11% -- the single biggest non-dispatch message-passing residual. The
+prologue at ~11%: the single biggest non-dispatch message-passing residual. The
 local-pid keying arc (shipped) already made each lookup cheap, but this attacks
 the NUMBER of lookups, which keying did not.
 Corrections/sharpening: the cheap leg ("redundant ~5x `table.get` in slot setup
--> one `get_mut`") is ALREADY in the in-flight papercut bundle -- this doc is the
+-> one `get_mut`") is ALREADY in the in-flight papercut bundle: this doc is the
 principled follow-on, so scope it as "after the papercut lands, does a RunningSlot
 snapshot remove the residual?" The doc's own risk note is right: the hard part is
 the borrow shape around the dispatcher + BIF-table access, not the idea. Fold in
 slot-current-context.md (the per-slot TLS installs + `RwLock<Option<Pid>>` write)
-as the same-boundary companion -- one combined slot-current object plus the
+as the same-boundary companion: one combined slot-current object plus the
 RunningSlot handle is the coherent unit. Measurement plan: frame-pointer profile
 `run_one` on pingpong/gs_pingpong +S1 (it works in-sandbox now), confirm the
 prologue lookup count before and after; gate on differential status/priority/trace/
@@ -467,7 +467,7 @@ Why it matters now: the capacity-dropping per-slot drain is the exact same
 "per-slot allocation churn" class that already paid off this arc (the
 `drain_spawn_intents` and dist-link-exit-leak fixes cut ~10%+ combined). It is
 low-risk, measurable, and complements the papercut bundle.
-Corrections/sharpening: do NOT sell this as the fanout app-gate fix -- PubSub 1->N
+Corrections/sharpening: do NOT sell this as the fanout app-gate fix: PubSub 1->N
 fanout wakes N DISTINCT pids, so dedup does nothing there; dedup only helps
 monitor/link/purge STORMS (one exit -> many re-wakes). The honest ceiling is the
 doc's own "low for ordinary, medium for bursts." Recommend BUNDLING the
@@ -486,5 +486,5 @@ serve both. It is NOT a standalone pull because (a) it is memory-safety-critical
 (a missed root = UAF; it was already tried and reverted for exactly that), and (b)
 the reward workload (sieve) is a report-only diagnostic, not a gate. Recommendation:
 when the recursion-deopt liveness metadata is built, add the differential
-root-verifier from this doc as a second consumer and re-measure -- do not open an
+root-verifier from this doc as a second consumer and re-measure. Do not open an
 independent exact-root branch first.

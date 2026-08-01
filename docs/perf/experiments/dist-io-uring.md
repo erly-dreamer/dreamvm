@@ -1,6 +1,6 @@
 # Distribution RTT + io_uring (erly-owned)
 
-- **Lever**: inter-node small-message RTT -- the async round-trip socket path.
+- **Lever**: inter-node small-message RTT: the async round-trip socket path.
 - **Branch**: `perf/io-uring`
 - **Status**: on-the-bar straddle; host-noise-dominated; **erly-owned hot path.**
 
@@ -17,7 +17,7 @@ DREAM's dist-CLIENT cost). **The bottleneck is NOT encode allocations**
 `erly-erldist` ETF); `DistTransport` is a one-line pass-through with no leverage.
 The obvious per-message zero-copy lever was implemented on erly branch
 `perf-dist-small-msg-zerocopy` (`send_into` + reused read buffer) and **A/B
-measured statistically identical** -- the 8-byte RTT (p50 ~16us) is dominated by
+measured statistically identical**: the 8-byte RTT (p50 ~16us) is dominated by
 the **async round-trip machinery** (oneshot channel hop + `select!` driver loop +
 read/write syscalls), not the few-hundred-ns of encode.
 
@@ -34,7 +34,7 @@ the wakeup chain.
 
 - **(S)** isolate the RTT cost: instrument the erly `DistConnection` poll loop to
   split syscall time vs channel-hop/`select!` time vs wakeup, on a quiesced host.
-  Decides whether io_uring (syscall) or the async machinery (wakeup) dominates --
+  Decides whether io_uring (syscall) or the async machinery (wakeup) dominates:
   they need different fixes.
 - **(L, erly-side)** io_uring socket backend for `erly-erldist-tokio` behind a
   Linux-only feature flag, falling back to the tokio path; wire-bytes
@@ -46,11 +46,11 @@ the wakeup chain.
 ## Attribution target
 
 `scripts/perf-dist-throughput.sh` (small msg/s C/D ratio + RTT p50/p95/p99).
-**Interleaved A/B** (base vs io_uring) on a quiesced host -- single-pass is noise.
+**Interleaved A/B** (base vs io_uring) on a quiesced host: single-pass is noise.
 
 ## erly-ownership boundary (load-bearing)
 
-This is **primarily an erly change**, not a `dreamvm-distribution` one -- the RTT
+This is **primarily an erly change**, not a `dreamvm-distribution` one: the RTT
 path lives in `erly-rpc-tokio` / `erly-erldist-tokio` / `erly-erldist`. Per the
 cross-repository ownership rule, the erly change must land and be verified in
 the erly repository before DREAM updates its path dependency. The DREAM side is
@@ -58,9 +58,9 @@ only the rig and the verdict.
 
 ## Risks
 
-Host-noise dominance -- a marginal win is easily inside the noise band (the
+Host-noise dominance: a marginal win is easily inside the noise band (the
 zero-copy A/B already hit this wall); needs a quiesced box + interleaved A/B.
-io_uring is Linux-only -- clean feature-gated fallback so non-Linux + CI still
+io_uring is Linux-only: clean feature-gated fallback so non-Linux + CI still
 build.
 
 ## Dependencies / sequencing
@@ -71,7 +71,7 @@ test (wire-byte gate). Low priority / late v0.7 (it's a marginal number).
 ## Safe/unsafe
 
 io_uring crates (`io-uring`, `tokio-uring`) carry `unsafe` at the submission/
-completion-queue boundary -- ADR 0009 per-crate feature gate (default off,
+completion-queue boundary: ADR 0009 per-crate feature gate (default off,
 Linux-only) + >=20% criterion evidence on the RTT workload, AND the win must clear
 the A/B noise band to justify the unsafe surface. If chunk S attributes the
 residual to the async machinery rather than syscalls, the safe wakeup-chain chunk

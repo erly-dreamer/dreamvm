@@ -1,4 +1,4 @@
-# Application-latency aggregate application perf gate -- run 2026-06-30
+# Application-latency aggregate application perf gate: run 2026-06-30
 
 The one un-run release-readiness measurement (backlog `## Application-latency`): the
 quiesced-host run of `scripts/perf-app-latency.sh`. This is the dated
@@ -18,7 +18,7 @@ that deferral was lifted by the steward (the box is minimally used outside the
 agent and has the CPU headroom). Attribution is portable in-VM counters (no
 `perf` on this host); an OS flamegraph remains an opt-in `PERF=1` follow-up.
 
-## Verdict: FAIL at +S1 (the gating pass) -- as ADR 0019 predicted
+## Verdict: FAIL at +S1 (the gating pass), as ADR 0019 predicted
 
 This is the EXPECTED outcome, not a regression. v0.6 ships on the OTP-parity
 backlog emptying (the exit criterion); this rig is a REPORT confirming where the
@@ -47,11 +47,11 @@ work for parallel scaling), not a v0.6-scoped interpreter change.
 Measured in ISOLATION (no co-load, `MODE=fanout SCHEDULERS=1`), the gating
 classes are pingpong 2.94x, http 3.47x, presence 3.70x, and fanout 3.89x p99
 (DREAM 164ms vs C BEAM 42ms). That tight band IS the interpreter dispatch floor
-on real interactions -- explainable, no cliff.
+on real interactions (explainable, no cliff).
 
 **The mixed-basket cliff numbers are two artifacts, not real-app pathologies:**
 
-1. `saturation` 70x is the synthetic max-rate empty-bounce proxy -- a DIAGNOSTIC,
+1. `saturation` 70x is the synthetic max-rate empty-bounce proxy: a DIAGNOSTIC,
    not a gate, per ADR 0020 (the rig's verdict math still folds it in; see the
    tooling note in `perf-status.md`).
 2. `fanout` 96x in the basket is **single-scheduler co-load starvation**, not a
@@ -61,19 +61,19 @@ on real interactions -- explainable, no cliff.
    164ms to 1.76s (~11x). C BEAM, with ~18x lower per-op cost, keeps headroom on
    the same single scheduler, so its fanout barely degrades. This is a
    methodology effect of running a synthetic max-rate stressor concurrently with
-   latency classes at +S1 -- documented as a finding in `perf-status.md`.
+   latency classes at +S1: documented as a finding in `perf-status.md`.
 
 **Attribution names two distinct levers:**
 
 - Dispatch density: DREAM burned 18.0x the reductions of C BEAM at +S1 (8.72B vs
-  0.48B) for less delivered work -- the per-op interpreter dispatch cost (the JIT
+  0.48B) for less delivered work: the per-op interpreter dispatch cost (the JIT
   lever, v0.7; ADR 0017/0018). NOTE: the narrow-`Term` width flip already shipped,
   so this is NOT a `Term`-width gap; the residual representation cost is the boxed
   *interiors* (see `docs/perf/investigate-later.md`).
 - GC is NOT a factor: DREAM reclaimed 2.4M words vs C BEAM's 857M; 8.7k
   collections vs 663k. The C4 copying collector is not the bottleneck here.
 
-**Throughput does not scale with `+S` -- a separate, possibly-more-urgent lever.**
+**Throughput does not scale with `+S`: a separate, possibly-more-urgent lever.**
 DREAM's saturation throughput is ~flat across schedulers (489 -> 583 -> 600/s at
 +S1/4/32) while C BEAM scales ~3.9x (34.3k -> 127.8k -> 134.0k/s). A production
 drop-in runs `+S=ncpu` and expects throughput to scale with cores; DREAM's flat
@@ -83,7 +83,7 @@ run-queue lever, `dreamvm-sched.md`). At +S32 DREAM's pingpong p99 also REGRESSE
 v0.7, but its bearing on the drop-in story is a stewardship question (see
 `backlog.md` `## Application-latency`).
 
-## Verbatim rig output (curated -- boot-progress lines elided)
+## Verbatim rig output (curated, boot-progress lines elided)
 
 ```
  application-latency AGGREGATE application perf gate -- DREAM vs C BEAM

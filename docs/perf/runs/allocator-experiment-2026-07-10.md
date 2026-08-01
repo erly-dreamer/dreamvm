@@ -30,7 +30,7 @@ are set):
 
 The wiring lives only at the binary crate (the composition root, layer 9), so
 `cargo xtask check-layers` is unaffected (external deps, not dreamvm- crates) and
-`#![forbid(unsafe_code)]` still holds -- the `GlobalAlloc` unsafety is inside the
+`#![forbid(unsafe_code)]` still holds: the `GlobalAlloc` unsafety is inside the
 allocator crates, not at the install site. Nothing in the term/interp/sched
 layers changed.
 
@@ -42,7 +42,7 @@ layers changed.
 - Counters: `perf stat -e instructions:u,cycles:u,task-clock:u`, single runs
   interleaved A/B(/C) for REPEAT=7, min + median reported. Interleaving spreads
   host noise evenly across variants (the quiet-box rule). For an allocator swap
-  `instructions:u` still tracks WORK, but the real signal is cycles and wall --
+  `instructions:u` still tracks WORK, but the real signal is cycles and wall:
   the allocator changes cache/stall behaviour, not just instruction count.
 - `instructions:u` was deterministic to <0.05% across runs and identical between
   the 2-way and 3-way sweeps, so it is the DETERMINATION here. The box was busy
@@ -63,7 +63,7 @@ layers changed.
   binparse->{1048576,33816576,4096,4097,1044480}, fib->9227465, mutual->2178309,
   mix compile->Generated plug_bandit app).
 
-## A/B table -- mimalloc vs baseline (min-of-7, quieter 2-way sweep)
+## A/B table: mimalloc vs baseline (min-of-7, quieter 2-way sweep)
 
 | row                 | ins base | ins mi  | ins d   | cyc base | cyc mi | cyc d   | wall base | wall mi | wall d  |
 |---------------------|---------:|--------:|--------:|---------:|-------:|--------:|----------:|--------:|--------:|
@@ -76,7 +76,7 @@ layers changed.
 | mix compile (app)   | 42.87B   | 39.84B  | **-7.1%** | 17.70B | 16.85B | -4.8%   | 2792.9 ms | 2545.2 ms | **-8.9%** |
 
 Controls read as a FIXED ~15M-instruction boot-path reduction (fib delta 14.4M,
-mutual delta 16.2M -- constant across a 3x workload-size difference), i.e. the
+mutual delta 16.2M, constant across a 3x workload-size difference), i.e. the
 allocator trims glibc's init / first-touch cost once at boot regardless of the
 workload. ring's -21M is that ~15M floor plus ~6M of message-box churn; the ring
 cycles/wall stay flat, exactly matching lane M's finding that the ring message
@@ -108,10 +108,10 @@ mimalloc consistently edges jemalloc on the instruction/speed axis by ~0.5-1.5pp
 | mix compile (app) | 784.3   | 823.9 (+5.0%)    | 777.8 (-0.8%)    |
 
 The RSS trade is workload-shaped and the two allocators split it. On small/medium
-heaps mimalloc pays +5..12% (its 32 per-scheduler-thread heaps -- `dreamvm run`
-starts N=ncpu schedulers on this 32-core box -- each carry a resident arena),
+heaps mimalloc pays +5..12% (its 32 per-scheduler-thread heaps, since `dreamvm
+run` starts N=ncpu schedulers on this 32-core box, each carry a resident arena),
 while jemalloc pays only +2..5% and lands BELOW baseline on the big mix-compile
-heap. On the GC-region-churn sieve BOTH allocators SAVE ~33% RSS -- they are
+heap. On the GC-region-churn sieve BOTH allocators SAVE ~33% RSS. They are
 faster AND leaner there. Net: jemalloc is the memory-conservative pick, mimalloc
 the speed pick; neither has a scary RSS blowup.
 
@@ -133,29 +133,29 @@ in their segments and hand them straight back, so the mmap/munmap/first-touch
 traffic collapses into a free-list pop. That is why the win shows up as fewer
 instructions, fewer cycles, fewer faults, AND lower peak RSS all at once. This is
 a DIFFERENT allocation class from the fixed-size `Rc<Boxed>` blocks the process
-rows churn -- and it is invisible to the slab pool (#28), which only pools the
+rows churn, and it is invisible to the slab pool (#28), which only pools the
 fixed blocks.
 
 ## Per-row verdict
 
-- **sieve -- big win, adopt clearly.** -32% ins / -23% wall / -34% RSS. GC-region
+- **sieve: big win, adopt clearly.** -32% ins / -23% wall / -34% RSS. GC-region
   churn on glibc's mmap path, pooled away. The single largest single-change perf
   result in the wave-4 allocator work.
-- **mix compile -- big win, high real-world value.** -7% ins / -9% wall for +5%
+- **mix compile: big win, high real-world value.** -7% ins / -9% wall for +5%
   RSS. Developer compile latency on the heaviest term-churn workload; the RSS
   cost is small (and jemalloc erases it).
-- **gen_server -- solid, real, matches the lane-M prediction.** -3.2% ins /
+- **gen_server: solid, real, matches the lane-M prediction.** -3.2% ins /
   -3.9% cyc / -3.4% wall (all three agree). This is the boxed `$gen_call`
   envelope churn the slab pool targeted; the allocator captures it. Cost +12% RSS
   (mimalloc) / +4.5% (jemalloc).
-- **binary_parse -- modest win.** -2.1% ins / -3.4% cyc. The 24% boxed match-
+- **binary_parse: modest win.** -2.1% ins / -3.4% cyc. The 24% boxed match-
   context churn is real, but per-op it is small FIXED blocks where glibc's tcache
   is already decent, so the pooling gain is a couple percent, not a landslide.
   The real binary_parse lever stays the unboxed match-context walk (#34/#38).
-- **ring -- instruction-only, cyc/wall flat.** -3.4% ins is mostly boot floor +
+- **ring: instruction-only, cyc/wall flat.** -3.4% ins is mostly boot floor +
   a little message churn; the process-row copy is nearly free under arc-A, so
   there is no cycle/wall win to capture here. Consistent with lane M.
-- **fib / mutual (controls) -- the ~15M boot floor only.** Confirms the process
+- **fib / mutual (controls): the ~15M boot floor only.** Confirms the process
   rows' wins are real per-workload effects, not measurement drift.
 
 ## Adoption recommendation
@@ -176,16 +176,16 @@ here):
   build-dependency into the shipped binary and needs the ADR 0021 necessary-FFI
   adjudication (an allocator is arguably the canonical "necessary" native
   dependency, but that is the stewardship call, not this lane's). Behind a
-  default-OFF feature it is pure opt-in and needs no adjudication -- which is why
+  default-OFF feature it is pure opt-in and needs no adjudication. That is why
   the wiring lands now and the flip does not.
 - **ADR 0009 (evidence + acceptance).** A default flip is a behaviour-affecting
   change to the shipped VM, so it needs the full acceptance battery green on the
-  chosen-allocator binary (not just these micro rows) before the default moves --
+  chosen-allocator binary (not just these micro rows) before the default moves:
   same discipline the JIT default-on flip followed. The >=20% criterion ADR 0009
   attaches to `unsafe` feature gates does not apply (this is a safe dependency
   swap, no `unsafe` added), but the acceptance-suite gate does.
 
-## Implication for the slab-pool lane (#28): CAPTURED MOST OF THE WIN -- deprioritize
+## Implication for the slab-pool lane (#28): CAPTURED MOST OF THE WIN, deprioritize
 
 Lane M's S4b slab pool would replace std `Rc`/`Arc` for boxed payloads with a
 hand-rolled pooled refcount, collapsing the fixed-size `Rc<Boxed>` malloc/free on
@@ -193,18 +193,18 @@ the process rows into a free-list push/pop. That is the SAME traffic, via the
 SAME mechanism (thread-local free list), that a pooling global allocator already
 recycles. The measured process-row win from the allocator (gen_server -3.2% ins,
 binary_parse -2.1% ins) is therefore approximately the ceiling the slab pool
-could deliver on those rows -- the slab pool might shave a hair more by dropping
+could deliver on those rows. The slab pool might shave a hair more by dropping
 the allocator-indirection, but the delta is small and both are free-list ops.
 
 Against that marginal upside the slab pool carries a MULTI-DAY cost on the arc-A
 cross-thread-reclaim UAF knife-edge with a full ASan matrix (per lane M's own
 lead). Meanwhile the allocator swap ALSO captures the sieve GC-region win
 (-32%/-34% RSS) and the mix-compile win (-7%) that the slab pool would NOT touch
-at all -- for a one-line, safe, trivially-reverted change.
+at all, via a one-line, safe, trivially-reverted change.
 
 **Recommendation: do NOT dispatch #28.** Adopt the allocator (behind the flag
 now, default-flip after the acceptance battery), and close/deprioritize the slab
-pool -- the allocator captured most of its targeted win plus a much larger bonus
+pool: the allocator captured most of its targeted win plus a much larger bonus
 at a fraction of the risk. The residual process-row term cost after the allocator
 (the ~10-13% Term-family clone/drop/view that is the deep-copy walk + refcount,
 not malloc) is irreducible per lane M and is addressable by NEITHER a slab pool
@@ -230,7 +230,7 @@ fixture-provenance / trace-oracle) is green on the default config; `cargo clippy
 - Vendored C build: `libmimalloc-sys` / `tikv-jemalloc-sys` compile C at build
   time. Present in the lockfile now but only pulled when a feature is enabled
   (`dep:` optional), so a default build is unchanged. A default flip makes the C
-  toolchain a hard build requirement -- factor into the ADR 0021 call.
+  toolchain a hard build requirement. Factor that into the ADR 0021 call.
 - Thread-count coupling: the RSS cost scales with scheduler count (per-thread
   arenas). Measured at N=ncpu=32. A production daemon at N>cores would carry more
   arenas; re-measure RSS at the target N before a default flip.
@@ -247,7 +247,7 @@ fixture-provenance / trace-oracle) is green on the default config; `cargo clippy
 2. **Re-baseline sieve after any GC-region-sizing change.** The sieve win is a
    GC-region-churn artifact; if the copying collector's region sizing changes
    (e.g. the #30 filter-shim cap or a larger young region), the glibc mmap
-   pressure -- and thus the allocator win -- shifts. Keep the page-fault probe as
+   pressure (and thus the allocator win) shifts. Keep the page-fault probe as
    the diagnostic.
 3. **jemalloc for the long-running node.** jemalloc's at-or-below-baseline RSS
    plus near-mimalloc speed makes it the better default for a persistent

@@ -1,4 +1,4 @@
-# ETS ordered next/prev detach-hoist -- measured null
+# ETS ordered next/prev detach-hoist: measured null
 
 An audit proposed hoisting `OrderedKey::detach(key)` out of the per-shard
 `filter_map` closure in `dreamvm-ets`'s `next`/`prev` (the `ordered_set` arm of
@@ -10,7 +10,7 @@ measured in isolation; it is a null.
 - Right: for a `{read_concurrency, true}` ordered_set the backend is
   `ShardedBTree` with a fixed 16 shards (`BTreeShards::COUNT = 16`), and
   `detach` is genuinely recomputed once per shard inside the closure. So the
-  hoist trades 16 detaches for 1 detach plus 15 clones -- a real change, worth
+  hoist trades 16 detaches for 1 detach plus 15 clones: a real change, worth
   measuring rather than dismissing.
 - Wrong: the default ordered_set (no `read_concurrency`) is a single `BTree`
   (`maps().len() == 1`), so `detach` is already called exactly once and the
@@ -30,7 +30,7 @@ subtracted, 5 reps, median. Workload: `read_concurrency` ordered_set,
 | integer (6M `next()`) | 17.887 B | 17.713 B | -0.97% |
 | compound 2-tuple (2M) | 14.437 B | 14.303 B | -0.92% |
 
-Both land at ~1%, with overlapping distributions on the integer shape -- inside
+Both land at ~1%, with overlapping distributions on the integer shape: inside
 the noise floor, not a material win, and exactly zero on the default
 single-`BTree` ordered_set.
 

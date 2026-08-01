@@ -1,4 +1,4 @@
-# Type-chunk plumbing Step 2: JIT consumers -- version-trust gate + IsInteger
+# Type-chunk plumbing Step 2: JIT consumers, version-trust gate + IsInteger
 elision, and a measured NULL on the guard-elision program
 
 2026-07-11, lane TC (slot-3). Implements Step 2 of `docs/perf/ideal/type-chunk-
@@ -44,7 +44,7 @@ ceiling, for two reasons that together cover every admitted workload:
    deletes redundant `is_integer`/etc. before it ever reaches the `.beam`. On the
    whole admitted micro corpus the JIT emits ZERO `shim_is_integer` calls
    (`grep -c is_integer` on the CLIF dump = 0 for factorial). So 2a has almost
-   nothing to elide -- it fires only on the residual `IsInteger` IR instructions
+   nothing to elide: it fires only on the residual `IsInteger` IR instructions
    the compiler left in over a proven-integer operand, and eliding those is
    codegen-NEUTRAL (it takes the same "continue without a lattice flush" path the
    lattice fast-path already takes for lattice-resident integer operands).
@@ -62,7 +62,7 @@ Net: DREAM's compiler-side guard removal + the unboxed lattice are the SAME
 optimization the BEAM `Type` chunk enables, done a different way. The type chunk
 is redundant with them on the admitted rows. Its residual value is on guard-dense
 COLD code (dispatch, the `mix compile`/Elixir macro samples the design names),
-which the current recursion micro corpus does not represent -- and even there
+which the current recursion micro corpus does not represent, and even there
 BeamAsm's own win is a "simplified test," not a structural lever.
 
 Per the measurement gate ("a lane that only removes instructions in
@@ -75,7 +75,7 @@ gate (a correctness mechanism) and the minimal additive `IsInteger` consumer.
 ### Version-trust gate (the design's "load-bearing safety")
 
 The JIT TRUSTS these facts to elide guards, so DREAM must only trust facts from
-Type-chunk versions whose semantics it knows -- OTP structurally validates and
+Type-chunk versions whose semantics it knows: OTP structurally validates and
 trusts v3 (OTP 27/28) and v4 (OTP 29) but discards v2 (OTP 26) wholesale
 (`init_fallback_type_table`, `beam_file.c`). The plumbing:
 
@@ -85,7 +85,7 @@ trusts v3 (OTP 27/28) and v4 (OTP 29) but discards v2 (OTP 26) wholesale
   cover v29/v27/v26 -> 4/3/2, absent -> None, truncated -> None; the OTP 28 smoke
   fixture asserts `Some(3)`.
 - **`dreamvm-loader`:** `ModuleRepr::type_chunk_version`, passed verbatim from
-  `Disassembly` (and `None` at the ~8 hand-built construction sites -- they carry
+  `Disassembly` (and `None` at the ~8 hand-built construction sites, they carry
   no `Type` chunk).
 - **`dreamvm-ir::lower`:** the gate. `type_chunk_version_trusted(version)` returns
   true only for `Some(3) | Some(4)`; when false the whole `operand_type_facts`
@@ -96,7 +96,7 @@ trusts v3 (OTP 27/28) and v4 (OTP 29) but discards v2 (OTP 26) wholesale
 
   Design note (a deliberate deviation from the Step-1 doc's "populate stays fine;
   TRUST is the gated action"): gating at POPULATE time rather than per-consumer is
-  a single structural choke point -- strictly safer (one gate vs N consumer
+  a single structural choke point: strictly safer (one gate vs N consumer
   sites) and makes the team's DoD ("unknown version -> IDENTICAL codegen to
   no-facts") true by construction (an untrusted table is genuinely empty). The
   team-lead's own framing ("an unknown version degrades to no-facts") favours
@@ -110,7 +110,7 @@ trusts v3 (OTP 27/28) and v4 (OTP 29) but discards v2 (OTP 26) wholesale
 ### Consumer 2a: `IsInteger` elision
 
 In the `IsInteger` arm of `emit_instrs`, a version-trusted fact proving the
-source is an integer makes the whole runtime test statically true -- elide it via
+source is an integer makes the whole runtime test statically true: elide it via
 `continue`, exactly generalising the existing `Operand::Literal(t) if
 t.is_integer()` arm from a compile-time literal to a compiler-proven fact. It is
 the fact twin of the lattice fast-path just below (proven-integer `IsInteger` ->
@@ -122,12 +122,12 @@ semantics. `OperandTypeFact::proves_integer()` is the predicate.
 - `dreamvm-ir` `type_facts_dropped_for_untrusted_chunk_version` (new): the real
   factorial.beam whose v4 chunk populates facts, re-lowered with the version
   forced to v2, drops every fact (empty table) AND keeps a byte-identical
-  instruction stream -- the "untrusted version == no-facts" DoD at the IR
+  instruction stream: the "untrusted version == no-facts" DoD at the IR
   boundary. With the gate at the producer, that transitively gives the JIT DoD:
   an untrusted table is empty, so the JIT emits identical codegen.
 - `dreamvm-jit-cranelift` `is_integer_proven_fact_elides_and_matches_interp`
   (new): a constructed `IsInteger` module with a trusted proven-integer fact
-  runs through JIT-with-facts and matches the interpreter (which ignores facts) --
+  runs through JIT-with-facts and matches the interpreter (which ignores facts):
   the equivalence activation proof the design's test strategy calls for.
 - erly `type_chunk_version_*` unit tests + the OTP 28 smoke assertion.
 - Full JIT equivalence suite (69) + compile_and_run (fib/mutual/sieve/tier2) green
@@ -152,7 +152,7 @@ implemented and green here before the null measurement moved them to deferral.
   memory-safety guard, not a value guard). When both operands are proven the
   guard chain is empty and the all-fixnum path is the fall-through. Pass `None`
   at the callext raw-fixnum fold and at the cmp/select emitters (Step 1 records
-  no facts for those operands). Only `SmallInteger` is safe here -- a wide
+  no facts for those operands). Only `SmallInteger` is safe here: a wide
   `Integer` may be a bignum that fails the tag test.
 - **2c (overflow + lattice seeding + store-range):** add `x_upper_bounds` to
   `UnboxedLattice`; seed `x_lower_bounds`/`x_upper_bounds` from a fact's finite
@@ -162,7 +162,7 @@ implemented and green here before the null measurement moved them to deferral.
   overflow check when the product provably fits; and in `emit_store_int`, when a
   `dst` fact's range is inside `[FIXNUM_MIN, FIXNUM_MAX]`, drop both range `icmp`s
   and the slow block. This is the only genuinely-new-over-lattice capability (the
-  lattice tracks no upper bounds) -- but the overflow branch it removes sits on
+  lattice tracks no upper bounds), but the overflow branch it removes sits on
   the recursion rows the lattice already owns, so it too measured null here.
 
 ## Follow-ups / leads

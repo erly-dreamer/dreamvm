@@ -1,7 +1,7 @@
-# JIT tail-call cycles (mutual / cyclic TAIL recursion) -- native lowering
+# JIT tail-call cycles (mutual / cyclic TAIL recursion): native lowering
 
-- **Lever**: JIT-compile multi-function TAIL cycles -- `p` tail-calls `q`, `q`
-  tail-calls `p` -- so the universal OTP tail-call idiom runs native instead of
+- **Lever**: JIT-compile multi-function TAIL cycles (`p` tail-calls `q`, `q`
+  tail-calls `p`), so the universal OTP tail-call idiom runs native instead of
   deopting the whole caller to the interpreter. This was the documented
   REMAINING frontier of the JIT S3 inter-function-call arc ("Still deferred: it
   needs the recursion-mode reduction-yield machinery extended to tail loops").
@@ -12,9 +12,9 @@
 
 ## The key finding: a tail-cycle is just a recursion SCC over `CallOnly` edges
 
-The whole Shape-1 / mutual-recursion substrate -- batch-compile (`compile_scc`),
-the burst clamp, `JITFRAME_UNWIND` + `shim_spill_frame`, the interp
-`reconstruct_unwind_and_resume` -- is edge-type-AGNOSTIC. A non-tail recursion
+The whole Shape-1 / mutual-recursion substrate is edge-type-AGNOSTIC: batch-compile
+(`compile_scc`), the burst clamp, `JITFRAME_UNWIND` + `shim_spill_frame`, the interp
+`reconstruct_unwind_and_resume`. A non-tail recursion
 SCC is a set of functions closed over non-tail `Call` edges; a tail-call CYCLE
 is a set of functions closed over tail `CallOnly` edges. The only thing that
 made tail cycles "still deferred" was that the SCC BFS walked ONLY `Call` edges,
@@ -29,7 +29,7 @@ member `CallOnly` in `recursion_admit`, (3) one emit arm for a member
 ## Why the existing unwind machinery is already correct for tail calls
 
 The interp reconstruction (`reconstruct_unwind_and_resume`, `UnwindEntry::TailCall`)
-was BUILT for the tail-call case (it pushes NO entry frame -- true tail
+was BUILT for the tail-call case (it pushes NO entry frame, true tail
 semantics). The spill shim `shim_spill_frame(.., len)` with `len = 0` produces
 an empty-frame `UnwoundFrame { resume_ip, y_frame: [] }`. So a tail-cycle
 burst exhaustion produces exactly ONE spill record:
@@ -47,7 +47,7 @@ The soundness argument, point by point:
 - **Yield-safe.** When `fcalls <= 0` at a member `CallOnly`, the codegen
   branches to the frame-less unwind (`resume_ip = callonly_ip`, `len = 0`). The
   interpreter resumes at the `call_only`, re-enters the JIT hook on the next
-  `op_call_only`, and gets a fresh burst -- or yields if the real budget is
+  `op_call_only`, and gets a fresh burst, or yields if the real budget is
   spent. Identical to the non-tail recursion cadence.
 - **GC-safe.** A tail call has an empty live Y frame (`y_open == 0`,
   admission-fenced and a BEAM invariant: `call_only` has no frame, `call_last
@@ -60,7 +60,7 @@ The soundness argument, point by point:
   interpreter reductions on the taken path.
 - **No own-frame spill on a propagated unwind.** A tail call has no
   continuation, so when a callee unwinds the caller FORWARDS the status without
-  spilling -- only the innermost budget-spent site produces a spill record.
+  spilling: only the innermost budget-spent site produces a spill record.
   This is the one codegen difference from the non-tail `Call` arm (which spills
   its own frame at `call_ip + 1` to record its continuation).
 
@@ -68,7 +68,7 @@ The soundness argument, point by point:
 
 The one subtlety: a pure SELF-tail loop (`f` tail-calls `f`, `|S|==1`) must NOT
 enter recursion mode. It is the S3b native reduction-yielding LOOP backedge (a
-tight in-function JUMP, not a native call) -- routing it through the recursion
+tight in-function JUMP, not a native call): routing it through the recursion
 burst path would pay a native call per iteration instead of a jump (a measured
 ~28% S3b win forfeited). The admission distinguishes by the SOURCE of the edge
 to the head:
@@ -89,7 +89,7 @@ A tail cycle still rejects (the whole SCC falls back to the interpreter, which
 is always correct) when a member's body:
 
 - makes a cross-module `CallExt`/`CallExtOnly` (recursion mode + cross-module
-  call cannot coexist -- pinned by `tail_cycle_reaching_an_unsupported_op...`),
+  call cannot coexist; pinned by `tail_cycle_reaching_an_unsupported_op...`),
 - reaches any other unsupported / impure Tier-1 op,
 - has a non-empty live Y frame at the `CallOnly` (the defensive fence; never
   observed in valid BEAM),
@@ -105,12 +105,12 @@ entry + the native cycle (the bulk).
 
 1. **Differential** (constructed-IR, `tests/equivalence.rs`): the flipped 2-
    function mutual cycle (shallow + deep + entry-via-the-other-member), a
-   3-function cycle, and a heap term surviving the cycle incl. burst unwinds --
+   3-function cycle, and a heap term surviving the cycle incl. burst unwinds:
    each diffing JIT vs interpreter. Plus the successor negative pin (a
    `CallExt` in a member rejects the SCC).
 2. **Activation** (real-`.beam`, `crates/dreamvm/tests/jit_tailchain_activation.rs`):
    drives `jit_tailchain:run/1` through `Vm::call` and asserts
-   `recursive_scc_lowerings()` INCREASED -- the ping/pong SCC really did
+   `recursive_scc_lowerings()` INCREASED: the ping/pong SCC really did
    batch-compile, not a silent deopt.
 3. **No regression**: the full JIT crate suite (124 tests) stays green,
    including the S3b self-tail loop, the S3e acyclic tail chain, the non-tail
@@ -137,20 +137,20 @@ instructions 9.8484B -> 5.3748B.
 
 Done. The JIT is a native-boundary consumer; tail-call cycles are JIT-internal
 (admission + codegen, reusing the existing unwind/spill ABI). `BifReturn` /
-`apply_fun` (owned by a v0.9 redesign) are untouched -- the increment routes
+`apply_fun` (owned by a v0.9 redesign) are untouched: the increment routes
 through the existing `LeafJitOutcome::Unwound` / `reconstruct_unwind_and_resume`
-mechanisms. No conflict -- proceed.
+mechanisms. No conflict. Proceed.
 
 ## What remains for the next JIT increment
 
 - A burst sweep tuned for the tail-cycle body cost (the fib sweep set 4096; a
   tail cycle may prefer a different cap).
 - `young_alloc_pressure` at the backedge (mirrors the S3b / non-tail recursion
-  residual -- a thread-local alloc-pressure yield to bound peak young-gen for a
+  residual, a thread-local alloc-pressure yield to bound peak young-gen for a
   heavy-allocating tail cycle).
 - A tail cycle MIXED with a non-tail self/member `Call` in the SAME SCC (a
-  member that both tail-calls and body-calls partners) -- admission handles it
+  member that both tail-calls and body-calls partners): admission handles it
   (both edge types walk), but the reduction / burst interaction at the mixed
   sites is not yet separately pinned by a differential case.
 - NESTED cross-module calls inside a tail-cycle member (recursion mode +
-  `CallExt` coexistence) -- out of scope here; the whole SCC rejects today.
+  `CallExt` coexistence): out of scope here; the whole SCC rejects today.

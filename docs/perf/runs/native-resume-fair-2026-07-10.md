@@ -65,9 +65,9 @@ name it). The gate's facts are split by whether a running process's
 `ProcessBifCtx` `&mut`-borrows them, so the region can read each soundly:
 
 - **ctx-reachable** (`ProcessBifCtx::fast_resume_ctx_quiet`, in dreamvm-interp):
-  due timer (`ProcessTable::has_due_timer`, the R2c deadline gate -- now shared
+  due timer (`ProcessTable::has_due_timer`, the R2c deadline gate, now shared
   with the scheduler gate), staged wakes (`pending_wakeups`), pending traps, port
-  work, pending halt. Read THROUGH the ctx the interp already holds -- the single
+  work, pending halt. Read THROUGH the ctx the interp already holds: the single
   `&mut` owner, so no aliasing. A `None` ctx (bench / standalone) never batches.
 - **observability + reload** (thread-locals + globals): the region reads
   `code_load_epoch()` for the reload epoch and the scheduler-installed
@@ -79,7 +79,7 @@ name it). The gate's facts are split by whether a running process's
   atoms. These live in sched and are NOT `&mut`-aliased by the ctx, so the
   scheduler installs a type-erased `*const Scheduler` reader
   (`fast_resume_scheduler_quiet_erased`) at worker start (`install_vm_globals`)
-  and clears it at worker stop (the `VmGlobalGuard` drop) -- the same lifetime as
+  and clears it at worker stop (the `VmGlobalGuard` drop), the same lifetime as
   the other VM-global thread-locals.
 
 The batch loop's continuation condition is `native_resume_world_quiet` =
@@ -104,7 +104,7 @@ posture (mirrors dreamvm-gc / dreamvm-jit-cranelift). Soundness contract: the
 pointer is worker-local (only the installing thread derefs it, only while blocked
 in a native region), produced with `ptr::addr_of!` (a permissive raw, not
 invalidated by intervening `&mut self`), and read exclusively through fields
-DISJOINT from every borrow a slot holds -- `pool.in_queue` (disjoint from the
+DISJOINT from every borrow a slot holds: `pool.in_queue` (disjoint from the
 `&mut Task` in `pool.tasks`), the io receivers/routes/halt-drain (disjoint from
 the ctx's `&mut port_table` / `&mut pending_halt`), and the shared `env` (never
 `&mut`-aliased). Sibling schedulers touch only the stealable run-queue deque and
@@ -114,8 +114,8 @@ the MPSC inboxes, never the plain `in_queue` set the probe reads.
 
 1. **PER-REFILL RE-CONSULT.** `native_resume_world_quiet` runs before every
    `fcalls` re-arm; nothing is snapshotted across refills. Gated by
-   `dreamvm-jit-cranelift` `reduction_accounting` (5) -- the per-refill re-arm
-   accounting is byte-exact -- and the probe tests below.
+   `dreamvm-jit-cranelift` `reduction_accounting` (5), where the per-refill
+   re-arm accounting is byte-exact, and the probe tests below.
 2. **OBSERVABILITY BAIL.** `fast_resume_scheduler_quiet_erased` returns false when
    any of msacc / wall_time / system_profile / system_monitor / module-trace is
    active, so a traced/profiled process takes the full unwind path where
@@ -126,7 +126,7 @@ the MPSC inboxes, never the plain `in_queue` set the probe reads.
    `callext_epoch_guard` (2) + the reload epoch read visible in the profile.
 4. **RED ZONE.** `native_resume_world_quiet` honours `native_stack_headroom_low()`
    and the batch loops are FLAT (each re-entry is a fresh `execute_jit` at the
-   SAME machine-stack depth -- recursion is carried in the parked continuation
+   SAME machine-stack depth: recursion is carried in the parked continuation
    state, not the machine stack). The release `recursion_live` (1, sieve N=10000
    native-complete) + `recursion_fairness` (1) stay green.
 5. **FAIRNESS.** Remaining-budget-only accounting; the R2 fixtures
@@ -139,7 +139,7 @@ the MPSC inboxes, never the plain `in_queue` set the probe reads.
 
 ### The NEW starvation fixture (the probe's own fairness risk)
 
-`native_resume_probe_tests` (dreamvm-sched, `unsafe-jit`-gated) -- 5 tests:
+`native_resume_probe_tests` (dreamvm-sched, `unsafe-jit`-gated), 5 tests:
 `idle_worker_reports_quiet`, `cross_scheduler_wake_breaks_the_batch`,
 `a_runnable_sibling_process_breaks_the_batch`, `an_armed_halt_breaks_the_batch`,
 `an_active_observer_breaks_the_batch`. The cross-scheduler-wake case is the new
@@ -154,7 +154,7 @@ pending wake and `cross_scheduler_wake_breaks_the_batch` FAILS
 ## Env-flag adjudication: DELETED
 
 `DREAM_JIT_FAST_RESUME` and its `fast_resume_limit()` plumbing are the UNFAIR
-predecessor of this lane -- two blind batch loops that never re-checked the world.
+predecessor of this lane: two blind batch loops that never re-checked the world.
 The fair default-on version supersedes them entirely, so per the stewardship
 pre-1.0 "dead variants get deleted" rule the env flag + `fast_resume_limit()` are
 REMOVED. No test rig still needs the blind flag: the ceiling it measured is
@@ -181,7 +181,7 @@ correctness on every compute row unchanged.
   `dreamvm-interp/unsafe-jit`; `dreamvm` and `dreamvm-cli` `unsafe-jit` now also
   enable `dreamvm-sched/unsafe-jit`. The default (non-JIT) build is unchanged.
 - **Lead (not landed):** the process-aware region (`try_process_call` RunProcess
-  path) does NOT batch -- it runs once. gen_server / ring hops are machinery-bound
+  path) does NOT batch. It runs once. gen_server / ring hops are machinery-bound
   (lane Q / R2c), not re-entry-bound, so batching them is not the lever; if a
   daemon profile ever shows the process-aware re-entry dominating, the same probe
   applies there.

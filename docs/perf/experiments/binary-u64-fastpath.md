@@ -2,11 +2,11 @@
 
 - **Lever**: extract/construct a `<=64`-bit binary integer field through a
   `u64` register instead of a per-bit `num_bigint::BigInt` accumulator.
-- **Branch**: `perf/binary-u64-fastpath` -- landed on branch, ready to merge.
+- **Branch**: `perf/binary-u64-fastpath`: landed on branch, ready to merge.
 - **Status**: landed (on branch)
 - **Current state**: `dreamvm-term`
   - Extract: `match_context::BinaryMatchContext::get_integer` now dispatches on
-    width -- `get_integer_u64` (the fast `u64` path) for `1..=64` bits,
+    width: `get_integer_u64` (the fast `u64` path) for `1..=64` bits,
     `get_integer_bigint` (the packed arbitrary-precision path) for wider
     fields. The `u64` path gathers the touched bytes big-endian into a `u128`
     then shifts+masks (`read_big_endian_u64`), or accumulates whole bytes
@@ -36,13 +36,13 @@
   - S: `binary_bitfield` criterion bench (fast vs reference). Done.
   - S: packed arbitrary-precision extraction and wide independent properties.
     Done.
-- **Attribution target**: `dreamvm-term/benches/binary_bitfield.rs` --
+- **Attribution target**: `dreamvm-term/benches/binary_bitfield.rs`:
   extract+construct at widths 8/16/32/64, aligned + unaligned, fast public
   entry point vs a benchmark-local reproduction of the former BigInt kernel.
   Wide 72/256/1024-bit rows compare packed extraction with the same former
   algorithm. A microbench (not the app-latency rig): field accumulation is the
   isolated variable.
-- **Risks**: correctness only -- the result must be byte-identical to the
+- **Risks**: correctness only: the result must be byte-identical to the
   BigInt path, which is the BEAM-compat-verified oracle. Covered by (1) an
   exhaustive in-crate property sweep asserting `fast == reference` over offset
   0..16 x width 1..=64 x signed/unsigned x big/little on sign-bit / all-ones /
@@ -59,7 +59,7 @@
   trigger. The `u64` path is the default and only production path for
   `<=64`-bit fields; wider fields use one safe packed byte buffer only when
   their source is not already an aligned byte slice.
-- **Result** (2026-07-02, in-lane run on the shared box -- indicative, not a
+- **Result** (2026-07-02, in-lane run on the shared box; indicative, not a
   quiet-box gate; the orchestrator runs the final quiet A/B):
 
   Extract, fast `u64` vs BigInt reference (median):
@@ -81,7 +81,7 @@
   |    64 |     45.3 ns  |      164 ns    | 3.6x|      114.6 ns  |         208 ns   | 1.8x|
 
   Verdict: land. Extraction is a 19-67x kernel win with no correctness change
-  (the field-accumulation cost was ~all of it -- extract has no per-op alloc
+  (the field-accumulation cost was ~all of it; extract has no per-op alloc
   envelope beyond the `Term`). Construction shows a smaller 1.7-3.6x because
   the bench's per-op `BinaryBuilder` alloc + `finish()` term construction is
   fixed overhead paid by BOTH arms; a real multi-segment `<<A,B,C,...>>`

@@ -1,4 +1,4 @@
-# ETF map-pair ordering parity (task #33) -- adjudication + byte-match proof
+# ETF map-pair ordering parity (task #33): adjudication + byte-match proof
 
 Date: 2026-07-10. Lane E2. Reference: OTP 29.0 source
 (`~/github/erlang/otp`), oracle build OTP 29.0.1 (`mise.toml`).
@@ -11,7 +11,7 @@ map-pair ordering as a MEDIUM parity divergence for atom-keyed flatmaps and
 the finding compared DREAM's canonical output against OTP's *plain*
 (non-deterministic) output, which is unspecified and, for atom-keyed maps, not
 even reproducible across OTP node restarts. DREAM already byte-matches OTP's
-`[deterministic]` output -- the only reproducible, contractual map order -- for
+`[deterministic]` output (the only reproducible, contractual map order) for
 every map class. No encoder change was made; the differential coverage was
 extended to close the gap the v0.6 480-probe sweep left (it covered neither
 atom-keyed nor > 32-entry maps).
@@ -49,7 +49,7 @@ Observed (OTP 29.0.1, `escript`):
 - `term_to_binary(#{a=>1,b=>2,c=>3})` => pairs in order **c, a, b**
   (`[131,116,0,0,0,3, 119,1,99,..3, 119,1,97,..1, 119,1,98,..2]`).
 - Building the same map with `maps:from_list([{c,3},{b,2},{a,1}])` gives the
-  identical **c, a, b** -- insertion order is irrelevant; it is pure atom index.
+  identical **c, a, b**: insertion order is irrelevant; it is pure atom index.
 
 ### 2. Plain hashmap (> 32 entries)
 
@@ -78,13 +78,13 @@ static int map_key_compare(Eterm *a, Eterm *b) {
 UTF-8 name bytes lexicographically (`ord0` packs the first 3 bytes + 7 bits of
 the 4th, then `memcmp` from index 3), with `len_a - len_b` as the final
 tie-break. That is exactly a lexicographic byte comparison with shorter-prefix
-first -- byte-for-byte identical to Rust's `str: Ord`.
+first, byte-for-byte identical to Rust's `str: Ord`.
 
 Observed (`[deterministic]`):
 
 - `#{a,b,c}` => a, b, c.
 - `#{ab=>1,a=>2,abc=>3,b=>4}` => **a, ab, abc, b** (the discriminating case:
-  prefix-first, then byte order -- `a < ab < abc < b`).
+  prefix-first, then byte order: `a < ab < abc < b`).
 - 40-entry atom map `k1..k40` => string order `k1,k10,k11,..,k19,k2,..,k9`.
 - 40-entry int map => `1,2,..,40`.
 
@@ -106,7 +106,7 @@ correct and intentional:
   vary), so it is unusable as a content address even in a pure-OTP cluster.
 - Matching OTP plain would require forking erts's map hash + HAMT layout into
   `dreamvm-term` (which uses `imbl::HashMap`, an unrelated HAMT) and would make
-  DREAM's output non-canonical -- strictly worse for the common case.
+  DREAM's output non-canonical: strictly worse for the common case.
 - OTP itself documents plain map order as unspecified; `[deterministic]` is the
   documented way to get a reproducible encoding, and DREAM matches it exactly.
 
@@ -130,13 +130,13 @@ exchanges real map payloads across a DREAM<->OTP (cbeam) boundary.
 ## Coverage added (all GREEN on `agent-slot-2`, no encoder change)
 
 - `crates/dreamvm-etf/tests/term_to_binary_map_order.rs`:
-  - `atom_ordering_prefix_and_length_matches_otp_deterministic` -- the
+  - `atom_ordering_prefix_and_length_matches_otp_deterministic`: the
     `a<ab<abc<b` rule vs the OTP `[deterministic]` golden.
-  - `atom_keyed_large_map_matches_otp_deterministic` -- a 40-entry atom HAMT vs
+  - `atom_keyed_large_map_matches_otp_deterministic`: a 40-entry atom HAMT vs
     the OTP `[deterministic]` golden (the atom + > 32 corner the v0.6 sweep
     missed).
 - `crates/dreamvm-bif-erlang/src/term_to_binary.rs`:
-  - `t2b_2_deterministic_matches_otp_canonical_map_order` -- the BIF-level
+  - `t2b_2_deterministic_matches_otp_canonical_map_order`: the BIF-level
     `[deterministic]` option yields the OTP golden and equals the plain form.
 
 Result: `dreamvm-etf` map-order suite 8/8, `dreamvm-bif-erlang` term_to_binary
@@ -146,7 +146,7 @@ suite 44/44.
 
 No encoder code changed, so no ETF-row perf delta. The HAMT encode arm does pay
 one `sort_by` over already-canonical pairs (it re-derives term order from the
-unordered `imbl::HashMap`) -- an inherent cost of the current unordered backing
+unordered `imbl::HashMap`), an inherent cost of the current unordered backing
 store, folded into the etf row's existing 5.4x. Task #36 (Term-native codec)
 can drop it by iterating an order-preserving map; noted there, out of scope
 here.
@@ -156,12 +156,12 @@ here.
 Spot-checked while in the codec; all already pinned by
 `term_to_binary_otp_golden.rs`, no new divergence:
 
-- bignum SMALL_BIG/LARGE_BIG across the 64-bit boundary -- covered.
-- float NEW_FLOAT_EXT (tag 70) + legacy FLOAT_EXT (tag 99, minor_version 0) --
+- bignum SMALL_BIG/LARGE_BIG across the 64-bit boundary: covered.
+- float NEW_FLOAT_EXT (tag 70) + legacy FLOAT_EXT (tag 99, minor_version 0):
   covered.
 - bitstring trailing bits BIT_BINARY_EXT (tag 77, e.g. `<<5:3>>` =>
-  `[131,77,0,0,0,1,3,160]`) -- covered.
-- COMPRESSED_EXT framing + size-fallback -- covered in `term_to_binary` BIF
+  `[131,77,0,0,0,1,3,160]`): covered.
+- COMPRESSED_EXT framing + size-fallback: covered in `term_to_binary` BIF
   tests.
 
 ## Bottom line

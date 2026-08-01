@@ -1,4 +1,4 @@
-# Production-default cold-start spot -- 2026-07-22
+# Production-default cold-start spot: 2026-07-22
 
 The ordinary selector-free production build uses the measured 202-entry
 Stored archive policy and leaves the BootImage detached. On this quiet-host

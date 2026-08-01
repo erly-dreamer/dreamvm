@@ -80,7 +80,7 @@ surfaced two v0.8 regressions on rows that were never re-measured after the
 stack-accounting change. `timer_churn` had regressed to a 57x ratio from an
 O(n^2) per-receive signal-queue scan and is **fixed** (back to a 3.29 ratio).
 `socket_recv_list` regressed ~15.8x (now a 44x ratio) from repeated GC
-evacuation of the growing charlist and is **open** -- a distinct cause tracked
+evacuation of the growing charlist and is **open**: a distinct cause tracked
 in the backlog. ring and gen_server instruction ratios also rose from the v0.7
 figures above and are pending root-cause.
 

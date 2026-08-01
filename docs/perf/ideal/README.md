@@ -1,4 +1,4 @@
-# Ideal-codegen study -- what the most optimized output looks like, per scenario
+# Ideal-codegen study: what the most optimized output looks like, per scenario
 
 Working directory for the v0.7 perf program's structural pass. Each scenario
 doc derives the THEORETICAL BEST instruction sequence DREAM could emit given
@@ -39,13 +39,13 @@ Cross-VM counter caveats (learned 2026-07-09):
 
 Scenario docs:
 
-- `recursion-rows.md` -- fib / rec_mutual / tailchain: the typed
+- `recursion-rows.md`: fib / rec_mutual / tailchain: the typed
   continuation-stack design vs OTP's native-stack call/ret, measured budgets,
   the fat list, and the ideal sequences.
-- `process-rows.md` -- ring / gen_server: the scheduler slot seam and the
+- `process-rows.md`: ring / gen_server: the scheduler slot seam and the
   receive/send path vs OTP's c_p-centered model; the current-process slot
   design this program commits to.
-- `reduction-model.md` -- reduction accounting under monomorphization:
+- `reduction-model.md`: reduction accounting under monomorphization:
   bulk pre-baked charges, weight fidelity, and what fully disabling
   preemption buys (measured upper bound), with the fairness contract.
 

@@ -2,12 +2,12 @@
 
 ## Triage note (2026-07-02 pull)
 
-Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier -- full
+Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier; full
 record: `docs/perf/runs/zeek-triage-2026-07-02.md`). Every implicit rand draw
 materializes the full state tuple + queues a deferred pdict write that is only
 observable via `get(rand_seed)`/`get()`/`get_keys`. The four-state override
 model in this doc (absent / rand-owned / user-owned / erased) is the right
-contract -- drive the differential gate off exactly those transitions plus the
+contract: drive the differential gate off exactly those transitions plus the
 `get()`/`get_keys(Value)` echoes. Bench FIRST (uniform/0 tight loop with and
 without a periodic `get(rand_seed)`) so the win is proven before the contract
 work is paid.

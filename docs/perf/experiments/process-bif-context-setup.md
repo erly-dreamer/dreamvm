@@ -2,15 +2,15 @@
 
 ## Triage note (2026-07-02 pull)
 
-Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier -- full
+Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier; full
 record: `docs/perf/runs/zeek-triage-2026-07-02.md`). Adjacent to the measured
-~11% `run_one` slot prologue -- the same build-a-Vec-when-nothing-to-drain
+~11% `run_one` slot prologue: the same build-a-Vec-when-nothing-to-drain
 family the shipped drain fixes cut. Two INDEPENDENT moves, land separately:
 (1) per-scheduler scratch for the ~5 per-slot output Vecs (clear-don't-realloc;
 must not leak stale pids/module names across slots); (2) generation-stamped
 dispatch-table snapshot cached on the scheduler so a slot skips the
 module-registry lock read + Arc clones when no code loaded since the last slot
-(environment.rs's "ArcSwap when a benchmark proves it" trigger is now ARMED --
+(environment.rs's "ArcSwap when a benchmark proves it" trigger is now ARMED;
 perf works in-sandbox). Frame-pointer attribute BEFORE building, to size each
 leg against the prologue.
 

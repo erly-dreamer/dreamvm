@@ -1,4 +1,4 @@
-# OTP boot archive and BootImage closeout -- 2026-07-22
+# OTP boot archive and BootImage closeout: 2026-07-22
 
 The bounded hybrid archive is a real startup improvement. Storing the 202 BEAM
 entries selected by OTP's own no-dot boot script reduced the primary embedded

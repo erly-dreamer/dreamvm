@@ -17,7 +17,7 @@ to keep them green.
 ## The gate rule (read before you "fix" a red row)
 
 These rows are **SELF-RELATIVE**. A gate compares the boundary against its OWN
-prior cost, never against C BEAM -- there is no VM-vs-C-BEAM ratio anywhere in
+prior cost, never against C BEAM. There is no VM-vs-C-BEAM ratio anywhere in
 this file (that discipline lives in the REPORTS half of `09-acceptance.md` gate
 2, not here). A gate goes red when a change makes the SAME bench slower than the
 baseline below.
@@ -27,7 +27,7 @@ A red row does not auto-block; it demands evidence. Per project law
 regressed on wall is a prompt to run the `instructions:u` A/B interleaved, not a
 verdict. To land a change that reddens a row you owe:
 
-1. `instructions:u` A/B (interleaved, quiet host) on the reddened bench --
+1. `instructions:u` A/B (interleaved, quiet host) on the reddened bench:
    `instructions:u` is deterministic to ~0.02% under load; wall swings several
    percent, so a wall-only regression is not yet a regression.
 2. an explicit adjudication in this file: what moved the row, why the new cost
@@ -37,7 +37,7 @@ verdict. To land a change that reddens a row you owe:
 
 The zero-alloc borrow gate (PG-DECODE, below) is different in kind: it is a
 BINARY test, not a wall number. It fails the build, not a benchmark, and has no
-adjudication path short of "the borrow stopped being a borrow" -- which is a bug.
+adjudication path short of "the borrow stopped being a borrow", which is a bug.
 
 ## The gates
 
@@ -55,22 +55,22 @@ PG-FULL = B4, PG-DECODE/PG-ENCODE = B2/B3.
 
 ### The seams each gate covers
 
-- **PG-FAST** -- `BifTable::dispatch` (`dreamvm-bif-erlang/src/dispatch.rs:642`)
+- **PG-FAST**: `BifTable::dispatch` (`dreamvm-bif-erlang/src/dispatch.rs:642`)
   with a PRE-RESOLVED `BifRef`. This is the steady-state hot path: the
   interpreter caches the ref at the call site, so every call after the first
   pays entry-only cost (arg extraction + cost charge + `dispatch_isolated` +
   body + `NativeOutcome` return). The three fast rows span the arg shapes: two
   immediates (`plus`), one boxed binary (`byte_size`), one heap-walking list
   body (`length`, the len-cost control showing a regression is entry-localized).
-- **PG-FULL** -- the same `dispatch` PLUS the per-call `BifTable::lookup`
+- **PG-FULL**: the same `dispatch` PLUS the per-call `BifTable::lookup`
   (MFA -> `BifRef`) in the timed region. Same BIF as `plus`, so PG-FULL minus
   PG-FAST is the LOOKUP's share of a cold, uncached call site. Diagnostic: the
   interpreter caches the ref, so the steady state is PG-FAST; PG-FULL bounds the
   first call.
-- **PG-DECODE** -- `<&[u8]>::from_term` / `<&str>::from_term` (the zero-copy
+- **PG-DECODE**: `<&[u8]>::from_term` / `<&str>::from_term` (the zero-copy
   borrowing set), `Vec<u8>`/`String` (the owned copy set), and scalar decodes
   off immediates. The BORROW invariant is enforced as a hard test, not a bench.
-- **PG-ENCODE** -- `i64::into_term` (immediate, no heap), `Vec<u8>`/`&str`
+- **PG-ENCODE**: `i64::into_term` (immediate, no heap), `Vec<u8>`/`&str`
   into a heap arc-binary term. The alloc counts are pinned constants
   (`ENCODE_BYTES_ALLOCS`, `ENCODE_STR_ALLOCS`) re-pinned only on a deliberate
   term-model change.
@@ -82,7 +82,7 @@ under `cargo nextest` (so `just preflight`/CI enforces it, unlike the benches).
 It asserts something STRONGER than an allocation count: the decoded `&[u8]`/
 `&str` slice must ALIAS the source term's byte backing (same pointer, same
 length). A borrow that pointed at a fresh copy would both allocate AND fail the
-pointer check, so pointer identity subsumes "zero allocs" -- and it keeps
+pointer check, so pointer identity subsumes "zero allocs", and it keeps
 `dreamvm-nif`'s `unsafe_code = "forbid"` intact (no hand-rolled counting global
 allocator needed). The contrast case (`Vec<u8>` decode is a DISTINCT buffer) is
 asserted too, so a future change that accidentally made the owned path borrow
@@ -92,7 +92,7 @@ The `b2b3_conversion` bench ALSO runs an allocation-count net (`alloc_asserts()`
 in its `main`, before criterion, via a bench-binary-only `stats_alloc` global
 allocator): 0 allocs for the borrow + immediate-scalar set, exactly 1 for the
 owned copies, pinned counts for encodes. That net runs on `cargo bench` only;
-the CI-enforced subset is `tests/alloc_borrow.rs`. Both exist deliberately --
+the CI-enforced subset is `tests/alloc_borrow.rs`. Both exist deliberately:
 the test is the always-on gate, the bench net is the fuller pinned-count ledger
 that rides the throughput run.
 
@@ -102,7 +102,7 @@ that rides the throughput run.
 7.0.12-arch1-1, rustc 1.94.0, `release` profile.
 
 **Load caveat**: recorded on a SHARED box with other v0.8 lanes building
-(load average ~1.6 at capture, having fallen from ~18 earlier in the session --
+(load average ~1.6 at capture, having fallen from ~18 earlier in the session,
 NOT the fully-quiet host the gate rule wants). These are INDICATIVE absolute
 rows for first-pin, captured with reduced criterion timing
 (`--warm-up-time 1 --measurement-time 3`). A change adjudicating against these
@@ -122,7 +122,7 @@ row / 1000):
 
 PG-FULL - PG-FAST(plus) ~= 22 ns: the lookup's share of a cold call site.
 `length` is body-dominated (heap-walks a 64-element list), so its entry cost is
-a small fraction -- it is the control that shows a regression is entry-localized,
+a small fraction: it is the control that shows a regression is entry-localized,
 not body-wide.
 
 PG-DECODE (`b2b3_decode`, per single conversion):
@@ -166,11 +166,11 @@ against a change, build both sides and interleave; read `instructions:u`
 
 ## Related
 
-- `nif-abi.md` -- the boundary perf program (source of the B1-B4 bench ids) and
+- `nif-abi.md`: the boundary perf program (source of the B1-B4 bench ids) and
   the NIF-1/NIF-2 track that shipped these seams.
-- `docs/rust-interop/09-acceptance.md` gate 2 -- the GATES-vs-REPORTS split this
+- `docs/rust-interop/09-acceptance.md` gate 2: the GATES-vs-REPORTS split this
   file's "self-relative, never a ratio" rule comes from.
-- `docs/perf/README.md` -- counters-are-the-verdict measurement discipline.
-- `bif_dispatch.rs` (`dreamvm-bif-erlang`) -- the v0.2-era general dispatch
+- `docs/perf/README.md`: counters-are-the-verdict measurement discipline.
+- `bif_dispatch.rs` (`dreamvm-bif-erlang`): the v0.2-era general dispatch
   bench; PG-FULL is the boundary-net sibling that pins the SAME `lookup +
   dispatch` round trip as a named gate.

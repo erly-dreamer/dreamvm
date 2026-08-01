@@ -1,9 +1,9 @@
-# Reduction accounting under monomorphization -- design space
+# Reduction accounting under monomorphization: design space
 
 The question (steward, 2026-07-09): when the JIT has monomorphized a
 region (types proven, ops inlined), can reduction accounting be
-pre-baked more aggressively -- different weights, bulk charges, or
-disabled outright -- and can that feed back into simpler, faster
+pre-baked more aggressively (different weights, bulk charges, or
+disabled outright), and can that feed back into simpler, faster
 generated code?
 
 ## What reductions are FOR (the contract)
@@ -24,7 +24,7 @@ DREAM's obligations, ranked:
    OTP-equal counts are NOT required (OTP's own counts differ across
    versions and flavors).
 3. Yield points must remain safe states (no held borrows, consistent
-   frame state) -- already guaranteed by construction.
+   frame state): already guaranteed by construction.
 
 ## The design space
 
@@ -41,7 +41,7 @@ DREAM's obligations, ranked:
   work per slot. This changes fairness against interpreted processes
   (a JIT process gets a bigger CPU share per "reduction"). OTP has the
   same asymmetry between emulator and asm flavors and does not correct
-  for it -- weights model CALLS, not cycles. Verdict: do NOT re-weight
+  for it: weights model CALLS, not cycles. Verdict: do NOT re-weight
   by measured native cost; keep call-count-shaped weights (obligation 1
   fairness is per-call-ish, and cross-process fairness stays flavor-
   independent). Re-weighting buys nothing the burst does not already
@@ -49,7 +49,7 @@ DREAM's obligations, ranked:
 - S3 disable-in-region (throughput mode): drop reduction checks inside
   a proven-terminating or bounded region, charging once at exit. The
   burst clamp is ALREADY this, bounded at 4096. Raising the burst only
-  helps if the per-yield cost is high -- which is the actual problem
+  helps if the per-yield cost is high, which is the actual problem
   (see below). DREAM_JIT_FAST_RESUME=N batches yield/resume cycles
   without scheduler round-trips and measured mutual 1.16x -> 0.74x,
   i.e. the ENTIRE remaining mutual gap and more is yield-boundary
@@ -73,7 +73,7 @@ schedule_next off a run queue, stack stays put).
 So the monomorphization dividend should be spent on the YIELD PATH,
 not the check:
 
-- R1: pool the yield-state continuation buffer -- TRIED AND REJECTED
+- R1: pool the yield-state continuation buffer: TRIED AND REJECTED
   (2026-07-09, `../runs/yield-state-pooling-2026-07-09.md`). The
   premise was wrong: the buffers are tiny and malloc/free was ~0.01%;
   the drop_in_place<NativeRecursionYieldState> profile row is the
@@ -86,7 +86,7 @@ not the check:
 - R2: same-process fast resume at the scheduler: if the yielded
   process is still the best runnable candidate, skip park/enqueue/
   re-lookup and re-enter directly with fairness bookkeeping (this is
-  the honest version of DREAM_JIT_FAST_RESUME -- it consults the run
+  the honest version of DREAM_JIT_FAST_RESUME: it consults the run
   queue instead of blindly looping N times, so fairness is preserved
   and it can be DEFAULT-ON).
 - R3: S1 bulk charges in the generated bodies (small, mechanical).

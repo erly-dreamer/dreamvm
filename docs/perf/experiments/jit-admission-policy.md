@@ -1,11 +1,11 @@
-# JIT admission policy -- stop the net-loss on recursion/loop workloads
+# JIT admission policy: stop the net-loss on recursion/loop workloads
 
-> **SUPERSEDED (2026-07-18) -- the "JIT was a net loss / ~2.4x net loss"
+> **SUPERSEDED (2026-07-18): the "JIT was a net loss / ~2.4x net loss"
 > premise this document responds to was a BENCHMARK HARNESS CONFOUND, not a real
 > JIT property.** The s3a/s3d/s3dab/live_jit seam benches drove the JIT through
 > per-iteration `call_function`, which deep-cloned the module every call and,
 > after the per-VM epoch change (`5a4dcad04`, 2026-07-13), forced a full
-> Cranelift recompile every iteration -- so the JIT leg measured compile cost,
+> Cranelift recompile every iteration, so the JIT leg measured compile cost,
 > not execution. With the shared-`Arc` + stable-epoch harness fix, the JIT is a
 > net WIN on these shapes (single-host; formal re-baseline owed). The net-loss
 > framing here does not stand; see `benches/live_jit.rs`'s superseded note for
@@ -16,7 +16,7 @@
 - **Branch**: `perf/jit-policy`
 - **Status (2026-07-01): RESOLVED (part A).** The net-loss is eliminated: every
   `perf-throughput.sh` microbench is back at the safe interp floor under
-  `unsafe-jit`. Part B (the inline-vs-native policy fast-follow) is separate --
+  `unsafe-jit`. Part B (the inline-vs-native policy fast-follow) is separate:
   see the tail.
 
 ## The problem (from the both-modes status.md measurement)
@@ -26,7 +26,7 @@ the classic microbenches: fib ~70x -> ~104x (~47% SLOWER), sieve ~13x -> ~23-31x
 gen_server mildly worse. Only factorial (bignum-dominated) and ring (spawn-bound)
 were neutral. Enabling the JIT made real recursion/loop code slower.
 
-## Root cause -- admission OVERHEAD, not leaf-via-seam EXECUTION
+## Root cause: admission OVERHEAD, not leaf-via-seam EXECUTION
 
 The intuitive story ("recursion/loops fall onto the per-call leaf-via-seam path,
 the S7 A/B's ~2.4x net loss") was WRONG for the CURRENT code. A code map + the
@@ -35,16 +35,16 @@ the S7 A/B's ~2.4x net loss") was WRONG for the CURRENT code. A code map + the
 - A function that cannot form a region (recursion via the cycle guard; loops via
   the back-edge/`LoopRec` pre-scan) ALREADY fails `compile_function` and is marked
   `interpreter_only`. It is never compiled, never seam-executed. So there is no
-  leaf-via-seam execution to lose on -- fib's `fib/1` and sieve's `sieve/1` +
+  leaf-via-seam execution to lose on: fib's `fib/1` and sieve's `sieve/1` +
   `'-sieve/1-lc$^0/1-0-'/2` (the list-comprehension helper) are ALL recursive ->
   all `interpreter_only`.
 
 - The loss was the PER-CALL ADMISSION round trip on every call to those hot
   `interpreter_only` functions. Under `unsafe-jit`, `op_call`/`op_call_only` ran
-  the full `try_jit_local_leaf` prelude EVERY call -- `function_at_ip` search +
+  the full `try_jit_local_leaf` prelude EVERY call (`function_at_ip` search +
   `AtomIndex` clone + `grow_x_regs_for_jit` + `Arc::clone` (atomic) + thread-local
   + `Box<dyn>` dispatch + a `RefCell` borrow + an `is_interpreter_only` `SipHash`
-  lookup -- only to be told "no" again. fib is pure recursion with millions of
+  lookup), only to be told "no" again. fib is pure recursion with millions of
   calls, so that prelude, paid per call, IS the ~47%.
 
 ## The fix
@@ -57,15 +57,15 @@ the S7 A/B's ~2.4x net loss") was WRONG for the CURRENT code. A code map + the
 2. **Interp-side skip cache.** Call sites the JIT has declared `InterpreterOnly`
    are recorded so `op_call`/`op_call_only`/`op_call_ext` consult it BEFORE the
    prelude, so a confirmed never-JIT callee pays one lookup per call instead of
-   the whole round trip. Behaviourally safe by construction -- skipping the JIT
+   the whole round trip. Behaviourally safe by construction: skipping the JIT
    just runs the interpreter, so even a stale/colliding entry only denies an
    optimisation, never changes a result. **(SUPERSEDED 2026-07-02: this was
    originally a thread-local `RefCell<HashSet<(module_ptr, ip)>>`; now a per-module
-   `DreamModule::jit_skip` `OnceLock<Arc<[AtomicBool]>>` bitmap -- the per-call
+   `DreamModule::jit_skip` `OnceLock<Arc<[AtomicBool]>>` bitmap: the per-call
    check is a single relaxed atomic load, no thread-local, no hash. See
    `experiments/jit-net-win.md`.)**
 
-3. **Fast hasher.** *(No longer applicable -- the skip-bitmap has no hash.)* When
+3. **Fast hasher.** *(No longer applicable: the skip-bitmap has no hash.)* When
    the skip cache was a hashed set, the `(module_ptr, ip)` probe's default
    `SipHash` was itself a measurable per-call residual on the recursion spine (fib
    landed ~80x, not ~70x, with `SipHash`), closed by an inlined FxHash-style hasher.
@@ -96,22 +96,22 @@ DREAM-vs-C-BEAM result diff matched on every workload (no divergence).
 
 > **SCOPE CORRECTION (2026-07-02, `experiments/jit-net-win.md`):** "every
 > microbench" here means the COMPUTE proxies (factorial/fib/sieve/ring/gen_server
-> compute). It did NOT cover the MESSAGE-PASSING app path -- that was A/B'd
+> compute). It did NOT cover the MESSAGE-PASSING app path: that was A/B'd
 > separately and the JIT is ~2% SLOWER there on `gen_server:call`/`pingpong`
 > (min-of-3; a single noisy run showed a misleading -17%). The compute WIN is
 > large and robust (parscale 1.63x). So `unsafe-jit` is not yet strictly
-> win-or-neutral EVERYWHERE -- settling the small message-passing delta needs a
+> win-or-neutral EVERYWHERE: settling the small message-passing delta needs a
 > quiet-host A/B. See `jit-net-win.md` for the full default-on picture.
 
-## Part B -- inline-vs-native policy fast-follow (SEPARATE, not yet done)
+## Part B: inline-vs-native policy fast-follow (SEPARATE, not yet done)
 
 The `branches.md` debt marker: the shipped `>=2x -> native-call` callee rule
-(`plan_native_targets`, `count < 2 -> skip`) is runtime-suboptimal -- the JIT
+(`plan_native_targets`, `count < 2 -> skip`) is runtime-suboptimal: the JIT
 agent's region A/B measured inline beating native-call ~10% at every realistic
 size. Corrected policy: inline-when-it-fits + native-call ONLY as the
 over-budget/recursion code-size safety valve, coupled with a raised default
 `S3_INLINE_BUDGET` (currently 256), measured on a MULTI-hot-function workload (the
 tight-loop microbench overstates inline by amortising compile-time + i-cache
 pressure). This improves the WIN case, not the net-loss, and needs a region-shaped
-benchmark none of the `perf-throughput` microbenches provide -- so it rides with
+benchmark none of the `perf-throughput` microbenches provide, so it rides with
 S3b (which exercises real regions), not this branch.

@@ -3,7 +3,7 @@
 Static model of DREAM's widened JIT **native-recursion admission** applied to real OTP-29.0.1
 `.beam` code. Answers: what fraction of recursive OTP code does recursion mode
 accept today, and which reject reason, if lifted next, unlocks the most. No VM
-code changed; no DREAM execution -- the corpus is read with OTP's own
+code changed; no DREAM execution: the corpus is read with OTP's own
 `beam_disasm` and classified against a faithful static model of the admission
 predicates in `crates/dreamvm-jit-cranelift/src/compiler.rs`.
 
@@ -14,11 +14,11 @@ predicates in `crates/dreamvm-jit-cranelift/src/compiler.rs`.
   absolute fraction stays small.
 - **Every one of the 173 lane-S wins came from the Y-register increment (W1).**
   The non-member single-shot call-out increment (W2) admitted **zero** functions
-  beyond sieve's exact shape in this 8-app corpus -- it is sieve-specific.
+  beyond sieve's exact shape in this 8-app corpus: it is sieve-specific.
 - **The SCC forward-closure cap (`RECURSION_SCC_MAX=8`) is the only blocker for
   0 functions.** Lifting it alone unlocks nothing; it always co-occurs with an
   opcode blocker.
-- **Best next lever: finish the Y-register story** -- add Y-register support to
+- **Best next lever: finish the Y-register story.** Add Y-register support to
   `get_tuple_element` and `put_tuple2` (the tuple analogs of the list
   cons-widening lane S just shipped). That is the sole blocker for 189 functions
   and would nearly double the accepted set. `ext_call` nominally unlocks more
@@ -35,14 +35,14 @@ OTP 29.0.1 (mise-pinned), 8 apps: `stdlib`, `kernel`, `compiler`, `ssl`,
 | modules | 406 |
 | functions (total) | 33,909 |
 | recursive functions (self or same-module SCC) | 8,809 |
-| -- body-recursive (recursion-mode target) | 5,783 |
-| -- pure self-tail (S3b lever, orthogonal to lane S) | 3,026 |
-| -- filter-rem shim heads | 0 |
+| - body-recursive (recursion-mode target) | 5,783 |
+| - pure self-tail (S3b lever, orthogonal to lane S) | 3,026 |
+| - filter-rem shim heads | 0 |
 
 "Recursive" = the function has a self-call or lives in a same-module SCC of size
 > 1, over local `call`/`call_only`/`call_last` edges. **Body-recursive** = the
 head sits on a non-tail `Call` cycle (self *or* mutual, e.g. fib) or a
-multi-function tail cycle -- exactly the shapes recursion mode targets. **Pure
+multi-function tail cycle: exactly the shapes recursion mode targets. **Pure
 self-tail** loops (accumulator loops) are handled by the separate S3b leaf lever,
 not recursion mode, so they are split out and not folded into the acceptance
 buckets below.
@@ -56,18 +56,18 @@ buckets below.
 | rejected | 5,574 | 96.4% | 1,246,782 | 98.1% |
 
 Weight = `ncode x hot_factor`, `hot_factor` = 8 for a BEAM-hot module
-(collections / scan-parse / compiler passes -- see the list in
+(collections / scan-parse / compiler passes, see the list in
 `corpus-analyze.escript`), else 1. It is a coarse hotness proxy, not profile
 data; treat weight columns as directional.
 
 **Lane S ~5.8x'd the accepted set (36 -> 209 = 3.6% of body-recursive, 2.4% of
 all recursive functions).** All 173 additions are W1 (Y-register `get_list`
-dest / `put_list` source); **W2 (non-member call-out) added 0** -- confirmed by
+dest / `put_list` source); **W2 (non-member call-out) added 0**: confirmed by
 `uses_w1=true, uses_w2=false` on all 173 rows. This is the sharpest result: the
 Y-register increment is doing all the corpus work; the call-out increment is a
 sieve point-fix.
 
-The 173 W1 wins are the "saved-head cons" recursion -- `[H | f(T)]` where `H` is
+The 173 W1 wins are the "saved-head cons" recursion: `[H | f(T)]` where `H` is
 bound and spilled to a Y slot across the recursive call. Real examples:
 `dict:append_bkt/3` and the other bucket ops, `ordsets:union/2` /
 `intersection/2`, `orddict:store/3`, `base64:encode_list_to_string/3`,
@@ -79,7 +79,7 @@ compiler passes (`used_args/1`, `init_xregs/1`, `collect_chains/2`, ...).
 A rejected function usually trips **several** admission constraints; the model
 collects the full blocker set per function, so three views matter.
 
-**Primary reason** (the "real obstacle" -- opcode blockers ranked above the
+**Primary reason** (the "real obstacle", opcode blockers ranked above the
 structural cap), by count:
 
 | reason | count | % | reason | count | % |
@@ -99,7 +99,7 @@ structural cap), by count:
 calls and disallowed Y-register positions are near-ubiquitous in recursive OTP
 code, and most rejected functions are multiply-blocked.
 
-**Marginal unlock** -- functions whose *only* blocker is this class, i.e. lifting
+**Marginal unlock**: functions whose *only* blocker is this class, i.e. lifting
 exactly this one constraint admits them (the number that actually matters):
 
 | class | fns unlocked | weight |
@@ -122,7 +122,7 @@ The forward-closure cap `RECURSION_SCC_MAX=8` (applied to the forward-reachable
 `call`/`call_only` closure from the head, *before* the true-SCC restriction, so
 it counts one-way helper call-outs too) is present on 2,677 rejected functions
 (48%), but is **the sole blocker on 0 of them**. Every cap-blocked function also
-makes a cross-module call or hits a disallowed opcode -- a function big enough to
+makes a cross-module call or hits a disallowed opcode: a function big enough to
 forward-reach 9+ locals always calls a BIF. Raising the cap is not a lever.
 
 ### What lifting `yreg` unlocks, precisely
@@ -147,7 +147,7 @@ functions.)
 ## Top-20 hottest still-rejected body-recursive functions
 
 All are large compiler / parser / evaluator dispatchers, and every one carries a
-**broad** blocker set -- they are structurally outside recursion mode's reach no
+**broad** blocker set: they are structurally outside recursion mode's reach no
 matter which single class is lifted:
 
 | weight | function | blockers |
@@ -175,17 +175,17 @@ matter which single class is lifted:
 
 The hot recursive code in real OTP is fundamentally higher-order (funs),
 exception-carrying, cross-module, and bit-syntax-heavy. Recursion mode's reach is
-the small, pure, list/tuple-shaped arithmetic/collection recursions -- not the
+the small, pure, list/tuple-shaped arithmetic/collection recursions, not the
 compiler pipeline. That is a **structural** result, not a tuning gap.
 
 ## The one class to lift next: finish the Y-register widening
 
-**Recommendation: `get_tuple_element` + `put_tuple2` Y-register support** -- the
+**Recommendation: `get_tuple_element` + `put_tuple2` Y-register support.** The
 direct continuation of lane S's own list cons-widening, applied to tuples.
 
 - Unlocks **189** functions (the `yreg`-only set), nearly doubling the accepted
   body-recursive set (209 -> ~398), and pulls in real hot code (`dict`/`sofs`/
-  `beam_ssa*` tuple destructuring recursions -- the record/pair-walking analog of
+  `beam_ssa*` tuple destructuring recursions: the record/pair-walking analog of
   the list workers lane S already captured).
 - Cheapest and highest-confidence: identical shim-spill mechanic to what already
   ships for `get_list`/`put_list` Y-operands; no new machinery, no cross-module
@@ -197,9 +197,9 @@ direct continuation of lane S's own list cons-widening, applied to tuples.
 feature (cross-module compile + single-shot gating), and **170 of the 231 are
 compiler-generated `-lc$`/`-fun` helpers whose sole blocker is a cold
 `erlang:error(bad_generator)` / `nif_error` tail** that never returns. A narrow
-follow-on -- treat a *never-returning* cross-module call (`erlang:error/1`,
+follow-on: treating a *never-returning* cross-module call (`erlang:error/1`,
 `erlang:nif_error/1`) as a single-shot call-out (it can only raise, which the
-existing deopt/unwind handles) -- would capture those 170 cheaply and is worth
+existing deopt/unwind handles) would capture those 170 cheaply and is worth
 pairing with the Y-register work. Full cross-module-call support is a wave-5+
 question, not a quick lever.
 
@@ -232,12 +232,12 @@ What the static model **cannot** see, and where it may diverge from the real JIT
    doesn't enumerate fall to a conservative reject; the top-level tag + test
    sub-tag frequency was swept (`corpus-optags.escript`) to make the classifier
    exhaustive over the corpus.
-2. **Call-out single-shot (W2) is approximated conservatively** -- a cross-module
+2. **Call-out single-shot (W2) is approximated conservatively.** A cross-module
    or fun-calling callee is treated as not-single-shot; the real
    `plan_recursion_call_outs` actually Cranelift-compiles the callee. Because W2
    unlocked **0** functions in the corpus regardless, this conservatism does not
    move the numbers.
-3. **The leaf `plan_ext_caller` path is not modeled** -- it admits certain
+3. **The leaf `plan_ext_caller` path is not modeled.** It admits certain
    cross-module *leaf* callers, but it is orthogonal to recursion heads (a
    recursion head's `CallExt` is rejected by `recursion_admit`).
 4. **~29% of rejected body-recursive functions (1,643 / 5,574) are
@@ -254,17 +254,17 @@ What the static model **cannot** see, and where it may diverge from the real JIT
    mis-attributed). `trim` is already a hard blocker on those functions, so it
    does not affect accept/reject, only secondary blocker bookkeeping.
 7. **The filter-rem shim matches only the exact `X rem P =/= 0` comprehension**
-   (0 occurrences in this corpus outside the sieve test) -- faithful to the real
+   (0 occurrences in this corpus outside the sieve test): faithful to the real
    17-instruction matcher, which is equally specific.
 
 ## Files (scratchpad, prefix `corpus-`)
 
-- `corpus-analyze.escript` -- the model / analyzer.
-- `corpus-per-fn.csv` -- raw per-function classification (module, fn/arity,
+- `corpus-analyze.escript`: the model / analyzer.
+- `corpus-per-fn.csv`: raw per-function classification (module, fn/arity,
   ncode, scc_size, shape, category, primary reason, full reason string, W1, W2,
   hot, weight).
-- `corpus-full-output.txt` -- the aggregate report (all histograms + top-20).
-- `corpus-optags.escript` -- corpus-wide opcode/test-tag frequency (built the
+- `corpus-full-output.txt`: the aggregate report (all histograms + top-20).
+- `corpus-optags.escript`: corpus-wide opcode/test-tag frequency (built the
   classifier's coverage).
-- `corpus-probe.escript` / `corpus-probe2.escript` -- disasm-format probes.
-- `sanity/` -- validation fixtures (`sanity_fib.erl`/`.beam`, `sanity.csv`).
+- `corpus-probe.escript` / `corpus-probe2.escript`: disasm-format probes.
+- `sanity/`: validation fixtures (`sanity_fib.erl`/`.beam`, `sanity.csv`).

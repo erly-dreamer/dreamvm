@@ -1,4 +1,4 @@
-# Quiet-host measurement runbook -- the v0.7 perf-parity batch
+# Quiet-host measurement runbook: the v0.7 perf-parity batch
 
 > Companion (2026-07-10): for measurements that CANNOT wait for a quiet
 > host, `scripts/perf-counters.sh` reports hardware-counter ratios that
@@ -17,13 +17,13 @@ the results land in one known place (`status.md`).
 1. **A quiet box, or it does not count.** No other agents, no builds in flight.
    A load-contended run is a SMOKE (proves the harness runs), never a measurement.
    **Governor:** this box is `powersave`-locked (no root to set `performance`) and
-   ALWAYS has been -- so every measurement, past and present, is on the same governor.
+   ALWAYS has been: so every measurement, past and present, is on the same governor.
    The v0.7 metric is the **DREAM / C-BEAM ratio**, which is governor-consistent (both
    sides run under the same governor on the same box); the ratios are directly comparable
    across measurements. Only absolute wall-clock is not at performance-governor peak, and
-   that is a constant, not a confound. Do NOT discard powersave numbers as "not real" --
+   that is a constant, not a confound. Do NOT discard powersave numbers as "not real":
    the ratio is the real comparative signal.
-2. **Record numbers in `docs/perf/status.md`** -- the compute-microbench table
+2. **Record numbers in `docs/perf/status.md`**: the compute-microbench table
    (`## Compute microbenches`) for the DREAM-vs-OTP ratios, and the JIT-vs-interp
    deltas alongside. `status.md` is EVIDENCE only; the levers/analysis live in the
    owner crate docs and `experiments/`.
@@ -51,7 +51,7 @@ R6 serving scale-out gate.
 
 ---
 
-## Part A -- JIT call-path A/B (criterion: JIT-on vs interpreter)
+## Part A: JIT call-path A/B (criterion: JIT-on vs interpreter)
 
 Isolates the three v0.7 dispatch-cliff levers in one binary, each run through the
 pure interpreter and then the Cranelift leaf-JIT (see
@@ -63,7 +63,7 @@ pure interpreter and then the Cranelift leaf-JIT (see
 | `jit_tailchain` | `jit_tailchain:run/1`             | S3e general (non-self) tail-call |
 | `jit_callext`   | `jit_callext_a:run/2`             | S7 cross-module CallExt          |
 
-**The A/B needs `--features unsafe-jit`** -- a default build compiles the bench
+**The A/B needs `--features unsafe-jit`**: a default build compiles the bench
 but the `/jit` legs re-run the interpreter (the factory-registration line is
 `#[cfg]`-compiled-out), so the ratio is ~1x and meaningless. Run:
 
@@ -77,15 +77,15 @@ Read the ratio per size directly from criterion's output: for each id the
 `jit_recursion/interp/fib/fib_n32` vs `jit_recursion/jit/fib/fib_n32`. The
 JIT/interp ratio is `jit_time / interp_time` (lower = bigger JIT win).
 
-Expected shape (from the landed increments -- CONFIRM on the quiet box, do not
+Expected shape (from the landed increments; CONFIRM on the quiet box, do not
 copy these as measurements):
 
-- `jit_recursion/fib` -- a real JIT win (Shape-1 native self-recursion;
+- `jit_recursion/fib`: a real JIT win (Shape-1 native self-recursion;
   `experiments/jit-recursion-deopt.md` reports ~2.5x on `fib(32)`).
-- `jit_recursion/mutual_ev` -- a real JIT win (SCC native recursion, increment 2).
-- `jit_tailchain` -- expect a win if S3e general tail-call compiles the chain; a
+- `jit_recursion/mutual_ev`: a real JIT win (SCC native recursion, increment 2).
+- `jit_tailchain`: expect a win if S3e general tail-call compiles the chain; a
   wash means the chain is still interpreter-only (record which).
-- `jit_callext` -- expect ~FLAT today: cross-module CallExt stays on DEOPT until
+- `jit_callext`: expect ~FLAT today: cross-module CallExt stays on DEOPT until
   the code-reload invalidation substrate lands (`docs/crates/dreamvm-jit-cranelift.md`).
   This row is the S7 baseline; it turns into a win when S7 lands, no bench change.
 
@@ -94,7 +94,7 @@ Optional cross-check against the standalone JIT benches (per-op slope, live seam
 
 ---
 
-## Part B -- DREAM-vs-OTP compute ratios (`scripts/perf-throughput.sh`)
+## Part B: DREAM-vs-OTP compute ratios (`scripts/perf-throughput.sh`)
 
 The wall-clock oracle: same `.beam` fixture + same MFA on DREAM and the
 mise-pinned OTP 29.0.1 `erl`, startup-subtracted, ratio = DREAM / C-BEAM (lower
@@ -113,7 +113,7 @@ DREAM_BIN=<that-binary> REPS=11 scripts/perf-throughput.sh
 ```
 
 The script prints a `ratio` column per workload and a correctness guard (DREAM
-result must equal `erl`'s -- a mismatch is a loud FAIL, more valuable than a perf
+result must equal `erl`'s: a mismatch is a loud FAIL, more valuable than a perf
 number). Copy the `mutual` / `tailchain` / `callext` ratios into the
 compute-microbench table in `status.md` next to `fib`/`sieve`.
 
@@ -122,7 +122,7 @@ compute-microbench table in `status.md` next to `fib`/`sieve`.
 
 ---
 
-## Part C -- R6 serving +S4 steal-on scale-out gate -- PASSED + FLIPPED (2026-07-05)
+## Part C: R6 serving +S4 steal-on scale-out gate (PASSED + FLIPPED, 2026-07-05)
 
 **DONE.** The gate passed and `serving_steal_enabled()` now defaults ON. The last
 correctness bug was a spurious `noproc` DOWN for a live migrated `{alias,demonitor}`
@@ -133,11 +133,11 @@ directory-authoritative monitor routing. `crates/dreamvm-acceptance/tests/servin
 is un-`#[ignore]`d and is now a permanent regression guard (5/5 deterministic).
 Measured scale-out (steal-on default, powersave-locked box): +S1 1584 -> +S4 7562
 (4.77x) -> +S8 11214 -> +S16 13407 rt/s; 0 errors at +S{1,4,8}; +S16 showed 1 error
-in 69k -- a +S16 gate run is owed (the gate validates +S4). The steps below remain the
+in 69k: a +S16 gate run is owed (the gate validates +S4). The steps below remain the
 runbook for RE-measuring the +S curve or re-running the gate.
 
 **Governor on this box:** `scaling_governor` is `powersave` and cannot be set to
-`performance` (no root) -- and always has been, so every measurement here is on the
+`performance` (no root), and always has been, so every measurement here is on the
 same governor. The DREAM/C-BEAM ratios are directly comparable (both sides, same
 governor); the scale-out SHAPE (+S4/+S1) is also governor-consistent. These are real
 comparative numbers, not a throwaway smoke.
@@ -159,17 +159,17 @@ SCHEDULERS=4 MODE=saturation CLIENTS=32 DURATION_MS=5000 \
 
 **What GREEN looks like (all four required):**
 
-1. **Nonzero rt/s** at +S4 -- and ABOVE the S1 dispatch floor (~1750-1900 rt/s).
+1. **Nonzero rt/s** at +S4, and ABOVE the S1 dispatch floor (~1750-1900 rt/s).
    Steal-ON scale-out is only proven if +S4 > +S1; a flat curve at the floor
    means migration is not helping (or is being avoided).
-2. **0 errors** -- the phase histogram (`connect:` / `join-send:` / `join-reply:`
+2. **0 errors**: the phase histogram (`connect:` / `join-send:` / `join-reply:`
    / `pong-read:`) must be empty. Any `pong-read` stall = the delivery-misroute
    regression is back.
-3. **Siblings actually migrate** -- while the load runs, the sibling scheduler
+3. **Siblings actually migrate**: while the load runs, the sibling scheduler
    threads must show work migration (not idle `S`-state the whole run). Confirm a
    handler actually moved schedulers; a run where nothing migrates proves nothing
    about the seam.
-4. **Layout-shake** -- rebuild with a trivial perturbation (add a dummy function)
+4. **Layout-shake**: rebuild with a trivial perturbation (add a dummy function)
    and re-run N>=4. The stall was near-deterministic PER BINARY but layout-modulated
    between ~2% and ~100% per-client trip probability, so a single lucky binary can
    masquerade as a fix. Green must hold across the shake.
@@ -189,7 +189,7 @@ layout-shake. Then (d): the +S serving curve joins the scheduler-touching
 validation set, and the serve-loop `disable_steal()` can be dropped ON MAIN.
 
 **Arena-UAF completeness slice (run alongside, the periodic arc-A check):** the
-serving + ETS + monitor/profile ASan matrix -- see
+serving + ETS + monitor/profile ASan matrix: see
 [Off-heap ownership findings](experiments/serving-multisched-stall.md#off-heap-ownership-findings)
 and `rigs/trace_config_uaf.escript`. The cross-node dist ASan slice remains
 cluster-gated.
@@ -206,6 +206,6 @@ cluster-gated.
 - **`runs/<name>-<date>.md`:** the full verbatim run artifact if a deeper
   snapshot is warranted (the `runs/` convention, e.g. `app-latency-2026-06-30.md`).
 
-Nothing here is committed with numbers baked into the harness -- the harness is
+Nothing here is committed with numbers baked into the harness: the harness is
 deterministic and re-runnable; the numbers are dated evidence in `status.md` /
 `runs/`.

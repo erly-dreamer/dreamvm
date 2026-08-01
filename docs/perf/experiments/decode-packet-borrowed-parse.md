@@ -2,10 +2,10 @@
 
 ## Triage note (2026-07-02 pull)
 
-Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier -- full
+Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier; full
 record: `docs/perf/runs/zeek-triage-2026-07-02.md`). CAUTION carried from
 project history: a past decode_packet REWRITE passed per-crate diff + gate yet
-broke Phoenix/Bandit -- this pull is explicitly NOT a parse-logic rewrite, only
+broke Phoenix/Bandit. This pull is explicitly NOT a parse-logic rewrite, only
 an input borrow (`&[u8]` instead of a whole-subject `Vec<u8>` copy). Parse
 logic, `{more, Need}` partial-packet semantics, badarg ordering, and every
 returned term stay byte-identical to OTP (differential oracle). Validate with

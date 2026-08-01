@@ -2,16 +2,16 @@
 
 ## Triage note (2026-07-02 pull)
 
-Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier -- full
+Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier; full
 record: `docs/perf/runs/zeek-triage-2026-07-02.md`). The core find: the
 non-HOF sort family's comparator does a deep `==` walk THEN a second deep
-ordering walk per non-equal compound compare -- up to 2x on the comparator for
+ordering walk per non-equal compound compare: up to 2x on the comparator for
 tuple/record/map sorts under lists:sort/usort/keysort/merge, qlc, and Elixir
 Enum.sort. COMPAT-SENSITIVE (numeric ties, float zero, map-key order are
 observable through sorted output): gate on exhaustive differential tests vs
 OTP across term shapes; put the single-pass comparator in `dreamvm-term` so
 all consumers share ONE audited implementation. Start keysort decoration with
-CLONED keys (Schwartzian) -- the index variant risks unsafe under borrow
+CLONED keys (Schwartzian): the index variant risks unsafe under borrow
 pressure; only escalate with ADR-0009 evidence.
 
 ## Status
