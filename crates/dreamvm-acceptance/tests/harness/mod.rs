@@ -658,7 +658,9 @@ pub fn start_cluster() -> Option<Cluster> {
 /// generated HTTPS cert/key paths the harness uses to dial the
 /// endpoint, and the temp dir that owns them.
 pub struct SingleDaemon {
+    /// The running daemon. Killed when this struct drops.
     pub daemon: DaemonGuard,
+    /// The per-run CA and leaf certificates the daemon was started with.
     pub pki: ClusterPki,
     _dir: TempDir,
     _epmd: Option<EpmdGuard>,
@@ -991,6 +993,7 @@ fn start_no_dist_acceptance_daemon(
 /// Rust). An fd-1 `> log 2>&1` redirect came back EMPTY on this serve-loop path
 /// because the endpoint boot reopens fd 1; `DREAM_LOG_FILE` bypasses fd 1 entirely.
 pub struct CapturedDaemon {
+    /// The daemon and its PKI, owning the temp dir `log_path` lives in.
     pub single: SingleDaemon,
     /// Path to the daemon's captured stdout+stderr (lives in the guard's temp
     /// dir, so it survives as long as the returned `SingleDaemon`).

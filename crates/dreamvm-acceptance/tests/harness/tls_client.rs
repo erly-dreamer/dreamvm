@@ -267,12 +267,17 @@ pub async fn negotiated_alpn(
 /// A minimal HTTP response: status code + headers + body bytes.
 #[derive(Debug)]
 pub struct HttpResponse {
+    /// The status code from the response line.
     pub status: u16,
+    /// Header name/value pairs in the order the server sent them. Names keep
+    /// the server's casing; look them up through [`HttpResponse::header`].
     pub headers: Vec<(String, String)>,
+    /// The body bytes, undecoded.
     pub body: Vec<u8>,
 }
 
 impl HttpResponse {
+    /// The first header matching `name`, compared case-insensitively.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -280,6 +285,7 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The body as UTF-8, replacing invalid sequences rather than failing.
     pub fn body_string(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
@@ -500,13 +506,17 @@ impl WsOpcode {
     }
 }
 
+/// One received WebSocket frame, already unmasked and reassembled.
 #[derive(Debug)]
 pub struct WsFrame {
+    /// The frame's opcode.
     pub opcode: WsOpcode,
+    /// The frame's payload bytes.
     pub payload: Vec<u8>,
 }
 
 impl WsFrame {
+    /// The payload as UTF-8, replacing invalid sequences rather than failing.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.payload).into_owned()
     }
@@ -525,6 +535,8 @@ impl WsClient {
         self.send_frame(WsOpcode::Text, payload.as_bytes()).await
     }
 
+    /// Send one FIN frame with the given opcode and payload. Client frames are
+    /// masked per RFC 6455; [`WsClient::send_text`] is the usual entry point.
     pub async fn send_frame(&mut self, opcode: WsOpcode, payload: &[u8]) -> Result<(), String> {
         let mut header: Vec<u8> = Vec::with_capacity(14);
         header.push(0x80 | opcode.to_byte()); // FIN + opcode
@@ -632,6 +644,8 @@ impl WsClient {
         Ok(WsFrame { opcode, payload })
     }
 
+    /// Send a CLOSE frame and shut the TLS stream down. Both steps are
+    /// best-effort: a peer that has already gone away is not an error here.
     pub async fn close(&mut self) -> Result<(), String> {
         let _ = self.send_frame(WsOpcode::Close, &[]).await;
         let _ = self.stream.shutdown().await;
