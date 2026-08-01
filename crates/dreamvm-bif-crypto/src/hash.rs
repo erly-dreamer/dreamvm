@@ -169,12 +169,15 @@ fn badarg() -> Exception {
 /// OTP source: `lib/crypto/src/crypto.erl:hash/2`
 /// C NIF:      `lib/crypto/c_src/hash.c:engine_hash_nif`
 ///
-/// Raises `error:badarg` if the second argument is not a binary.
-/// Raises `error:notsup` if the algorithm atom is not recognised.
 /// Note: SHAKE128/SHAKE256 are XOF algorithms with variable-length output. OTP
 ///       exposes them in both `crypto:hash/2` (with a default output length: 16
 ///       bytes for shake128, 32 bytes for shake256) and `crypto:hash_xof/3`
 ///       (caller-specified length). DREAM mirrors this -- see `digest_fixed`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` if the second argument is not a binary.
+/// Raises `error:notsup` if the algorithm atom is not recognised.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash", arity = 2, cost = 10)]
 pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
     let data_bytes = flatten_iodata(&data)?;

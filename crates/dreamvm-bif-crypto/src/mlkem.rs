@@ -237,6 +237,13 @@ pub(crate) fn dispatch_generate(type_atom: &str, params: &Term) -> Result<Term, 
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:encapsulate_key/2`. Returns
 /// `{Secret, EncapSecret}` (shared secret first, ciphertext second).
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Type` is not an atom or the peer public key is
+/// not a binary of the parameter set's encapsulation-key length, and
+/// `error:notsup` for a parameter set this build does not carry. Malformed key
+/// material is always an exception, never a panic.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "encapsulate_key", arity = 2, cost = 200)]
 pub fn bif_encapsulate_key_2(type_term: Term, others_pub: Term) -> Result<Term, Exception> {
     let type_atom = match type_term.view() {
@@ -253,6 +260,14 @@ pub fn bif_encapsulate_key_2(type_term: Term, others_pub: Term) -> Result<Term, 
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:decapsulate_key/3`. Returns the
 /// 32-byte `Secret`, deterministic including FIPS 203 implicit rejection.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Type` is not an atom, or when the private key or
+/// ciphertext is not a binary of the parameter set's length, and
+/// `error:notsup` for a parameter set this build does not carry. FIPS 203
+/// implicit rejection is a normal return value, not an error: a ciphertext that
+/// does not decapsulate yields a deterministic secret.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "decapsulate_key", arity = 3, cost = 200)]
 pub fn bif_decapsulate_key_3(
     type_term: Term,

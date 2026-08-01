@@ -145,6 +145,8 @@ fn rand_below(bound: &BigUint) -> Result<BigUint, Exception> {
 /// OTP source: `lib/crypto/src/crypto.erl:strong_rand_bytes/1`
 /// C NIF:      `lib/crypto/c_src/rand.c:strong_rand_bytes_nif`
 ///
+/// # Errors
+///
 /// Raises `error:badarg` if N is not a non-negative integer or is negative.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "strong_rand_bytes", arity = 1, cost = 10)]
 pub fn bif_strong_rand_bytes_1(n: Term) -> Result<Term, Exception> {
@@ -181,11 +183,13 @@ pub fn bif_strong_rand_bytes_1(n: Term) -> Result<Term, Exception> {
 /// - When Range is a `binary()` (big-endian unsigned), returns a binary of
 ///   the same byte-width. (OTP preserves the byte-width of the input binary.)
 ///
-/// Raises `error:badarg` if Range <= 0, not an integer, or not a binary.
-/// Raises `error:low_entropy` on OS CSPRNG failure.
-///
 /// OTP source: `lib/crypto/src/crypto.erl:strong_rand_range/1`
 /// C NIF:      `lib/crypto/c_src/rand.c:strong_rand_range_nif`
+///
+/// # Errors
+///
+/// Raises `error:badarg` if Range <= 0, not an integer, or not a binary.
+/// Raises `error:low_entropy` on OS CSPRNG failure.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "strong_rand_range", arity = 1, cost = 15)]
 pub fn bif_strong_rand_range_1(range: Term) -> Result<Term, Exception> {
     match range.view() {
@@ -257,11 +261,13 @@ pub fn bif_strong_rand_range_1(range: Term) -> Result<Term, Exception> {
 /// passing raw `key_integer()` binaries (not mpints) should use
 /// `strong_rand_range` instead.
 ///
-/// Raises `error:badarg` if Lo >= Hi or arguments are the wrong type.
-/// Raises `error:low_entropy` on OS CSPRNG failure.
-///
 /// OTP source: `lib/crypto/src/crypto.erl:rand_uniform/2`
 /// (deprecated in OTP 29 in favour of `strong_rand_range`).
+///
+/// # Errors
+///
+/// Raises `error:badarg` if Lo >= Hi or arguments are the wrong type.
+/// Raises `error:low_entropy` on OS CSPRNG failure.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "rand_uniform", arity = 2, cost = 15)]
 pub fn bif_rand_uniform_2(lo_term: Term, hi_term: Term) -> Result<Term, Exception> {
     match (lo_term.view(), hi_term.view()) {

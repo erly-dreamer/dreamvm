@@ -34,10 +34,12 @@ use crate::hash::flatten_iodata;
 /// Pairwise XOR of two equal-length `iodata()` inputs. Returns a binary the
 /// same length as the (flattened) inputs.
 ///
+/// OTP source: `lib/crypto/c_src/math.c:do_exor`
+///
+/// # Errors
+///
 /// Raises `error:badarg` if either argument is not valid `iodata()` or if their
 /// flattened byte lengths differ.
-///
-/// OTP source: `lib/crypto/c_src/math.c:do_exor`
 #[bif(module = "crypto", name = "exor", arity = 2, cost = 5)]
 pub fn bif_exor_2(a: Term, b: Term) -> Result<Term, Exception> {
     let a_bytes = flatten_iodata(&a)?;

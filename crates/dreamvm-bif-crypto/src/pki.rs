@@ -165,6 +165,12 @@ fn record(tag: &'static str, fields: Vec<Term>) -> Term {
 ///
 /// OTP reference: `lib/public_key/src/pubkey_pem.erl:decode_pem_entry/2`,
 ///                `decode_encrypted_private_keyinfo/1`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the argument is not a binary. PEM text that holds
+/// no recognisable section decodes to `[]` rather than raising, as OTP's own
+/// scanner does.
 #[bif(module = "public_key", name = "pem_decode", arity = 1, cost = 20)]
 pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
     let pem_bytes = match pem_bin.view() {
@@ -4252,6 +4258,12 @@ fn decode_csr_alg_identifier(record_name: &str, body: &[u8]) -> Result<Term, Der
 /// records DREAM's `der_decode/2` produced.
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:der_encode/2`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Asn1Type` is not an atom or `Record` is not the
+/// record shape that type expects, and `error:notsup` for an ASN.1 type this
+/// encoder does not carry.
 #[bif(module = "public_key", name = "der_encode", arity = 2, cost = 50)]
 pub fn bif_der_encode_2(asn1_type: Term, record: Term) -> Result<Term, Exception> {
     let type_str = match asn1_type.view() {
@@ -4336,6 +4348,12 @@ fn pem_header_for_tag(tag: &str) -> Option<&'static str> {
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/2`,
 /// `encode_supported_key/2`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Asn1Type` is not an atom or `Entity` is not the
+/// record shape that type expects, and `error:notsup` for an ASN.1 type this
+/// encoder does not carry.
 #[bif(module = "public_key", name = "pem_entry_encode", arity = 2, cost = 80)]
 pub fn bif_pem_entry_encode_2(asn1_type: Term, entity: Term) -> Result<Term, Exception> {
     let bad = || Exception::error(Term::atom(atom_badarg().clone()));
@@ -4472,6 +4490,13 @@ fn encode_spki_from_pubkey(entity: &Term) -> Result<Vec<u8>, Exception> {
 /// `encode_pem_entry/1` (the `{Type, Decrypted, {Cipher, Salt}}` clause),
 /// `lib/public_key/src/pubkey_pbe.erl:encode/4` +
 /// `password_to_key_and_iv/3` (the `KeyDevParams` binary-salt clause).
+///
+/// # Errors
+///
+/// The same faults as `pem_entry_encode/2`, plus `error:badarg` for a malformed
+/// cipher-info term or a password that is neither a binary nor a charlist, and
+/// `error:notsup` for the legacy PBES1 form `{#'PBEParameter'{}, _}`, which is
+/// scoped out (RC2/DES, no PBKDF2).
 #[bif(
     module = "public_key",
     name = "pem_entry_encode",
@@ -5032,6 +5057,12 @@ fn enc_int_u32(n: u32, out: &mut Vec<u8>) {
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:pem_encode/1`,
 /// `pubkey_pem:encode/1`, `encode_pem_entries/1`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the argument is not a proper list of
+/// `{Asn1Type, DerBin, not_encrypted}` entries with an atom type and a binary
+/// body.
 #[bif(module = "public_key", name = "pem_encode", arity = 1, cost = 80)]
 pub fn bif_pem_encode_1(entries: Term) -> Result<Term, Exception> {
     let bad = || Exception::error(Term::atom(atom_badarg().clone()));
@@ -5173,6 +5204,13 @@ fn base64_encode(data: &[u8]) -> String {
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:sign/3,4`,
 /// `format_sign_key/1`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Msg` is neither `iodata()` nor `{digest, Bin}`,
+/// when `DigestType` is not a digest atom, or when `Key` is not a private-key
+/// record this converter recognises, and `error:notsup` for an algorithm this
+/// build does not carry.
 #[bif(module = "public_key", name = "sign", arity = 3, cost = 100)]
 pub fn bif_pk_sign_3(msg: Term, digest_type: Term, key: Term) -> Result<Term, Exception> {
     let (algo_str, crypto_key) = format_sign_key(&key)?;
@@ -5186,6 +5224,14 @@ pub fn bif_pk_sign_3(msg: Term, digest_type: Term, key: Term) -> Result<Term, Ex
 /// `crypto:sign/5`.
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:sign/4`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Msg` is neither `iodata()` nor `{digest, Bin}`,
+/// when `DigestType` is not a digest atom, or when `Key` is not a private-key
+/// record this converter recognises, and `error:notsup` for an algorithm this
+/// build does not carry.
+/// A malformed option list, or an option `rsa` does not define, is `badarg`.
 #[bif(module = "public_key", name = "sign", arity = 4, cost = 100)]
 pub fn bif_pk_sign_4(
     msg: Term,
@@ -5311,6 +5357,12 @@ fn encode_ecdsa_sig_value(rec: &Term) -> Result<Vec<u8>, Exception> {
 /// `public_key:der_decode(Asn1Type, DerBin) -> term()`
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:der_decode/2`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Asn1Type` is not an atom, when `DerBin` is not a
+/// binary, or when the DER does not parse as that type, and `error:notsup` for
+/// an ASN.1 type this decoder does not carry.
 #[bif(module = "public_key", name = "der_decode", arity = 2, cost = 50)]
 pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exception> {
     let type_str = match asn1_type.view() {
@@ -5384,6 +5436,13 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
 /// against OTP 29.0.1: `pem_entry_decode/1 =:= /2` is `false` for an SPKI
 /// entry). Non-SPKI entries fall through to the same `not_encrypted` body as
 /// `/2`, so we delegate those to the shared `/2` inner.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the entry is not a `{Asn1Type, Der, not_encrypted}`
+/// triple with an atom type and a binary body, or when the DER does not parse.
+/// An encrypted entry raises here: decoding one needs the password, so it
+/// belongs to `pem_entry_decode/2`.
 #[bif(module = "public_key", name = "pem_entry_decode", arity = 1, cost = 50)]
 pub fn bif_pem_entry_decode_1(pem_entry: Term) -> Result<Term, Exception> {
     // OTP `/1` clause 1: a `'SubjectPublicKeyInfo'` 3-tuple (any third element)
@@ -5413,6 +5472,14 @@ pub fn bif_pem_entry_decode_1(pem_entry: Term) -> Result<Term, Exception> {
 /// OTP reference: `lib/public_key/src/public_key.erl:pem_entry_decode/2`,
 ///                `do_pem_entry_decode/2`, `pubkey_pem:decipher/2`,
 ///                `pubkey_pbe:decode/4`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the entry is not a well-formed PEM-entry triple,
+/// when the password is neither a binary nor a charlist, when the PBES2
+/// parameters do not parse, or when decryption produces something that is not a
+/// `PrivateKeyInfo`. Raises `error:notsup` for a cipher this build does not
+/// carry.
 #[bif(
     module = "public_key",
     name = "pem_entry_decode",
@@ -5620,6 +5687,14 @@ fn flatten_password(pw: &Term) -> Result<Vec<u8>, Exception> {
 /// and dispatches to `crypto:verify/5`.
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:verify/4`, `format_verify_key/1`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `DigestOrPlainText` is neither `iodata()` nor
+/// `{digest, Bin}`, when `DigestType` is not a digest atom, when `Signature` is
+/// not a binary, or when `Key` is not a public-key record this converter
+/// recognises, and `error:notsup` for an algorithm this build does not carry. A
+/// signature that simply does not verify is `false`, not an error.
 #[bif(module = "public_key", name = "verify", arity = 4, cost = 80)]
 pub fn bif_pk_verify_4(
     msg: Term,
@@ -5645,6 +5720,15 @@ pub fn bif_pk_verify_4(
 /// the crypto BIF.
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:verify/5`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `DigestOrPlainText` is neither `iodata()` nor
+/// `{digest, Bin}`, when `DigestType` is not a digest atom, when `Signature` is
+/// not a binary, or when `Key` is not a public-key record this converter
+/// recognises, and `error:notsup` for an algorithm this build does not carry. A
+/// signature that simply does not verify is `false`, not an error.
+/// A malformed option list, or an option `rsa` does not define, is `badarg`.
 #[bif(module = "public_key", name = "verify", arity = 5, cost = 80)]
 pub fn bif_pk_verify_5(
     msg: Term,

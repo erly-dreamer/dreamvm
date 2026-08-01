@@ -211,6 +211,10 @@ fn parse_rsa_private_key(key_list: &Term) -> Result<rsa::RsaPrivateKey, Exceptio
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:mod_pow/3` -> `mod_exp_nif/4`.
 /// Backend: `num-bigint::BigUint::modpow`.
+/// # Errors
+///
+/// Raises `error:badarg` when the modulus is zero, or when any argument is
+/// neither an integer nor a big-endian binary.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "mod_pow", arity = 3, cost = 50)]
 pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, Exception> {
     let b = term_to_biguint(&base)?;
@@ -247,6 +251,11 @@ pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, 
 /// material. A binary returns a small integer when the value fits, else a
 /// bignum (DREAM's `bigint_or_int` normalisation, matching OTP's small/big
 /// representation).
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the argument is neither a binary nor the atom
+/// `undefined`, and when the binary is too large to convert.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "bytes_to_integer", arity = 1, cost = 5)]
 pub fn bif_bytes_to_integer_1(bin: Term) -> Result<Term, Exception> {
     let bytes = match bin.view() {
@@ -333,6 +342,15 @@ fn term_to_biguint(t: &Term) -> Result<BigUint, Exception> {
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:public_encrypt/4`,
 ///             `lib/crypto/c_src/pkey.c:get_pkey_crypt_options`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the algorithm atom is not `rsa`, when the data
+/// is not a binary, when the public key is not `[E, N]` of binaries, when the option list is
+/// malformed or names an option this direction does not accept, or when the
+/// RSA operation itself rejects the input (a wrong-length `rsa_no_padding`
+/// block, a padding check that does not verify). Raises `error:notsup` for a
+/// padding mode this direction cannot express.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "public_encrypt", arity = 4, cost = 100)]
 pub fn bif_public_encrypt_4(
     alg: Term,
@@ -378,6 +396,15 @@ pub fn bif_public_encrypt_4(
 /// `{rsa_mgf1_md, _}` / `{rsa_oaep_label, _}`, and `rsa_no_padding`).
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:private_decrypt/4`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the algorithm atom is not `rsa`, when the data
+/// is not a binary, when the private key is not a supported RSA key list, when the option list is
+/// malformed or names an option this direction does not accept, or when the
+/// RSA operation itself rejects the input (a wrong-length `rsa_no_padding`
+/// block, a padding check that does not verify). Raises `error:notsup` for a
+/// padding mode this direction cannot express.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "private_decrypt", arity = 4, cost = 100)]
 pub fn bif_private_decrypt_4(
     alg: Term,
@@ -432,6 +459,15 @@ pub fn bif_private_decrypt_4(
 /// OTP source: `lib/crypto/src/crypto.erl:private_encrypt/4`,
 ///             `lib/crypto/c_src/pkey.c:pkey_crypt_nif` (is_private + is_encrypt
 ///             -> `EVP_PKEY_sign` -> `RSA_private_encrypt`, `RSA_PKCS1_PADDING`).
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the algorithm atom is not `rsa`, when the data
+/// is not a binary, when the private key is not a supported RSA key list, when the option list is
+/// malformed or names an option this direction does not accept, or when the
+/// RSA operation itself rejects the input (a wrong-length `rsa_no_padding`
+/// block, a padding check that does not verify). Raises `error:notsup` for a
+/// padding mode this direction cannot express.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "private_encrypt", arity = 4, cost = 100)]
 pub fn bif_private_encrypt_4(
     alg: Term,
@@ -481,6 +517,15 @@ pub fn bif_private_encrypt_4(
 ///             `lib/crypto/c_src/pkey.c:pkey_crypt_nif` (!is_private +
 ///             !is_encrypt -> `EVP_PKEY_verify_recover` -> `RSA_public_decrypt`,
 ///             `RSA_PKCS1_PADDING`).
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the algorithm atom is not `rsa`, when the data
+/// is not a binary, when the public key is not `[E, N]` of binaries, when the option list is
+/// malformed or names an option this direction does not accept, or when the
+/// RSA operation itself rejects the input (a wrong-length `rsa_no_padding`
+/// block, a padding check that does not verify). Raises `error:notsup` for a
+/// padding mode this direction cannot express.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "public_decrypt", arity = 4, cost = 100)]
 pub fn bif_public_decrypt_4(
     alg: Term,
@@ -944,6 +989,14 @@ fn dss_verify(
 /// (pre-hashed; passed directly to the RSA primitive).
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:sign/4`
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Data` is neither `iodata()` nor `{digest, Bin}`,
+/// when `DigestType` is not a digest atom `crypto` recognises, or when `Key` is
+/// not the key-term shape the algorithm expects. Raises `error:notsup` for an
+/// algorithm this build does not carry (`dss` in the default build) or for an
+/// algorithm / digest pairing the backend cannot sign.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "sign", arity = 4, cost = 100)]
 pub fn bif_sign_4(
     algorithm: Term,
@@ -991,6 +1044,13 @@ fn mldsa_message(data: &Term) -> Result<Vec<u8>, Exception> {
 /// Returns `true` or `false`.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:verify/5`
+///
+/// # Errors
+///
+/// The same argument faults as `sign/4`: `error:badarg` for a malformed `Data`,
+/// `DigestType`, `Signature`, or `Key` term, and `error:notsup` for an algorithm
+/// this build does not carry. A signature that simply does not verify is `false`,
+/// not an error.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "verify", arity = 5, cost = 80)]
 pub fn bif_verify_5(
     algorithm: Term,
@@ -1030,6 +1090,13 @@ pub fn bif_verify_5(
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:sign/5`,
 ///             `lib/crypto/c_src/pkey.c:get_pkey_sign_options`.
+///
+/// # Errors
+///
+/// The same faults as `sign/4`, plus `error:badarg` for a malformed option list,
+/// for an option `rsa` does not define, and for a non-empty option list on
+/// `ecdsa` / `eddsa`, which OTP rejects with "Only RSA supports Options"
+/// (`lib/crypto/c_src/pkey.c:get_pkey_sign_options`).
 #[dreamvm_bif_macro::bif(module = "crypto", name = "sign", arity = 5, cost = 100)]
 pub fn bif_sign_5(
     algorithm: Term,
@@ -1069,6 +1136,10 @@ pub fn bif_sign_5(
 /// The options counterpart of `verify/5`, mirroring `sign/5`.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:verify/6`.
+///
+/// # Errors
+///
+/// The same faults as `sign/5`, against `verify/5`'s argument set.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "verify", arity = 6, cost = 80)]
 pub fn bif_verify_6(
     algorithm: Term,

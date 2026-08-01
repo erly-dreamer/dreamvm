@@ -362,6 +362,8 @@ fn downcast_hash_resource_ref(resource_ref: &ResourceRef) -> Result<&HashStateRe
 /// OTP source: `lib/crypto/src/crypto.erl:hash_init/1`
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_init_nif`
 ///
+/// # Errors
+///
 /// Raises `error:badarg` for unknown algorithms (OTP 29.0.1 parity).
 /// Raises `error:badarg` if Algorithm is not an atom.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_init", arity = 1, cost = 10)]
@@ -480,6 +482,8 @@ pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
 /// OTP source: `lib/crypto/src/crypto.erl:hash_update/2`
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_update_nif`
 ///
+/// # Errors
+///
 /// Raises `error:badarg` if State is not a hash resource or Data is not binary.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_update", arity = 2, cost = 10)]
 pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
@@ -504,6 +508,8 @@ pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
 /// OTP source: `lib/crypto/src/crypto.erl:hash_final/1`
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_final_nif`
 ///
+/// # Errors
+///
 /// Raises `error:badarg` if State is not a hash resource or is a XOF state.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_final", arity = 1, cost = 10)]
 pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
@@ -526,6 +532,8 @@ pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
 /// Length is in BITS (same as `hash_xof/3`).
 /// OTP source: `lib/crypto/src/crypto.erl:hash_final_xof/2`
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_final_xof_nif`
+///
+/// # Errors
 ///
 /// Raises `error:badarg` if State is not a XOF hash resource, or Length is not
 /// a non-negative integer.

@@ -1089,6 +1089,13 @@ fn dispatch_generate_key(
 /// Generates a fresh key pair for the given algorithm type.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:generate_key/2`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Type` is not an atom or `Params` is not the
+/// shape that type expects, and `error:function_clause` for a `Params` list of
+/// the wrong arity, matching the Erlang wrapper's own clause heads. Raises
+/// `error:notsup` for a type or named curve this build does not carry.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 2, cost = 200)]
 pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<NativeOutcome, Exception> {
     let undef = Term::atom(atom_undefined().clone());
@@ -1103,6 +1110,14 @@ pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<NativeOutcome
 /// key generation).
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:generate_key/3`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Type` is not an atom or `Params` is not the
+/// shape that type expects, and `error:function_clause` for a `Params` list of
+/// the wrong arity, matching the Erlang wrapper's own clause heads. Raises
+/// `error:notsup` for a type or named curve this build does not carry.
+/// `PrivateKey` must be `undefined` for `rsa`; a scalar there is `badarg`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 3, cost = 200)]
 pub fn bif_generate_key_3(
     type_term: Term,
@@ -1129,6 +1144,14 @@ pub fn bif_generate_key_3(
 /// OTP source: `lib/crypto/src/crypto.erl:compute_key/4`,
 ///             `lib/crypto/c_src/ec.c` (`ecdh_compute_key_nif`),
 ///             `lib/crypto/c_src/dh.c` (`dh_compute_key_nif`).
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `Type` is not an atom, when the peer public key
+/// or own private key is not a binary or integer of the length the curve or
+/// group requires, or when `Params` is not the shape that type expects, and
+/// `error:function_clause` for a `Params` list of the wrong arity. Raises
+/// `error:notsup` for a type or named curve this build does not carry.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "compute_key", arity = 4, cost = 200)]
 pub fn bif_compute_key_4(
     type_term: Term,

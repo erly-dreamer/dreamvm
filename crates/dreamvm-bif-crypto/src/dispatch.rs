@@ -736,6 +736,13 @@ impl BifTable {
     /// # Panics
     ///
     /// Panics if `bif` was not produced by this table (index out of range).
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Exception`](dreamvm_error::Exception) the BIF body raised.
+    /// Across this table that is `error:badarg` for a malformed argument,
+    /// `error:notsup` for an algorithm the build does not carry, and
+    /// `error:low_entropy` when the OS CSPRNG fails.
     pub fn dispatch(
         &self,
         bif: BifRef,

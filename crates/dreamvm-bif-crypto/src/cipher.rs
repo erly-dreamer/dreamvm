@@ -1781,6 +1781,14 @@ fn build_cipher_state(
 /// OTP: `ng_crypto_init_nif(alias(Cipher,Key), Key, <<>>, FlagOrOptions)`.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_init/3`
+///
+/// # Errors
+///
+/// Raises `error:badarg`, carrying OTP's `{badarg, {"api_ng.c", Line}, Text}`
+/// context, when the cipher name is not an atom, names no cipher DREAM carries,
+/// or is an AEAD cipher this arity cannot initialise; when the key is not
+/// `iodata()` or is the wrong length for the cipher; and when `FlagOrOptions` is
+/// neither a boolean nor a well-formed option list.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_init", arity = 3, cost = 10)]
 pub fn bif_crypto_init_3(cipher: Term, key: Term, flag_or_opts: Term) -> Result<Term, Exception> {
     let iv = Term::binary(Vec::new());
@@ -1794,6 +1802,16 @@ pub fn bif_crypto_init_3(cipher: Term, key: Term, flag_or_opts: Term) -> Result<
 /// `crypto:crypto_init(Cipher, Key, IV, FlagOrOptions) -> State`
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_init/4`
+///
+/// # Errors
+///
+/// Raises `error:badarg`, carrying OTP's `{badarg, {"api_ng.c", Line}, Text}`
+/// context, when the cipher name is not an atom, names no cipher DREAM carries,
+/// or is an AEAD cipher this arity cannot initialise; when the key is not
+/// `iodata()` or is the wrong length for the cipher; and when `FlagOrOptions` is
+/// neither a boolean nor a well-formed option list.
+/// The IV is checked the same way as the key: not `iodata()`, or the wrong
+/// length for the cipher, is `badarg`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_init", arity = 4, cost = 10)]
 pub fn bif_crypto_init_4(
     cipher: Term,
@@ -1923,6 +1941,11 @@ fn crypto_init_impl(
 /// Feed `Data` into the streaming cipher. Mutates state in-place (OTP semantics).
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_update/2`
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `State` is not a live cipher state minted by
+/// `crypto_init/3,4` (OTP's "Bad State"), or when `Data` is not `iodata()`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_update", arity = 2, cost = 15)]
 pub fn bif_crypto_update_2(state: Term, data: Term) -> Result<Term, Exception> {
     let reported_args = [state.clone(), data.clone()];
@@ -1970,6 +1993,12 @@ pub fn bif_crypto_update_2(state: Term, data: Term) -> Result<Term, Exception> {
 /// AEAD decrypt: returns `PlainText`, or the atom `error` on tag mismatch.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_final/1`
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `State` is not a live cipher state. An AEAD tag
+/// that does not verify is the atom `error` in the return value, not an
+/// exception -- the same split OTP's `ng_crypto_final_nif` makes.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_final", arity = 1, cost = 8)]
 pub fn bif_crypto_final_1(state: Term) -> Result<Term, Exception> {
     let reported_args = [state.clone()];
@@ -2005,6 +2034,10 @@ pub fn bif_crypto_final_1(state: Term) -> Result<Term, Exception> {
 /// `padding_size` to `-1` and updates it during `crypto_final/1`.
 ///
 /// OTP source: `lib/crypto/c_src/api_ng.c:ng_crypto_get_data_nif`
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `State` is not a live cipher state.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_get_data", arity = 1, cost = 3)]
 pub fn bif_crypto_get_data_1(state: Term) -> Result<Term, Exception> {
     let reported_args = [state.clone()];
@@ -2035,6 +2068,13 @@ pub fn bif_crypto_get_data_1(state: Term) -> Result<Term, Exception> {
 /// `crypto:crypto_one_time(Cipher, Key, Data, FlagOrOptions) -> binary()`
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_one_time/4`
+///
+/// # Errors
+///
+/// The same faults as `crypto_init/3,4` -- an unknown or wrong-shaped cipher
+/// name, a key or IV of the wrong type or length, a malformed `FlagOrOptions`
+/// -- plus `error:badarg` when `Data` is not `iodata()`, and `error:notsup` for
+/// a cipher this build does not carry.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_one_time", arity = 4, cost = 20)]
 pub fn bif_crypto_one_time_4(
     cipher: Term,
@@ -2049,6 +2089,13 @@ pub fn bif_crypto_one_time_4(
 /// `crypto:crypto_one_time(Cipher, Key, IV, Data, FlagOrOptions) -> binary()`
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_one_time/5`
+///
+/// # Errors
+///
+/// The same faults as `crypto_init/3,4` -- an unknown or wrong-shaped cipher
+/// name, a key or IV of the wrong type or length, a malformed `FlagOrOptions`
+/// -- plus `error:badarg` when `Data` is not `iodata()`, and `error:notsup` for
+/// a cipher this build does not carry.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_one_time", arity = 5, cost = 20)]
 pub fn bif_crypto_one_time_5(
     cipher: Term,
@@ -2098,6 +2145,13 @@ fn one_time_impl(
 /// EncFlag=false: decrypt with default tag length (returns PlainText).
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_one_time_aead/6`
+///
+/// # Errors
+///
+/// The same faults as `crypto_one_time/4,5`, plus `error:badarg` when the AAD
+/// is not `iodata()`, when the tag length is not a positive integer the cipher
+/// accepts, or when the cipher is not an AEAD cipher. On decrypt a tag that
+/// does not verify is the atom `error` in the return value, not an exception.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_one_time_aead", arity = 6, cost = 30)]
 pub fn bif_crypto_one_time_aead_6(
     cipher: Term,
@@ -2125,6 +2179,13 @@ pub fn bif_crypto_one_time_aead_6(
 /// tag mismatch (OTP: `DecryptResult :: OutPlainText | error`).
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_one_time_aead/7`
+///
+/// # Errors
+///
+/// The same faults as `crypto_one_time/4,5`, plus `error:badarg` when the AAD
+/// is not `iodata()`, when the tag length is not a positive integer the cipher
+/// accepts, or when the cipher is not an AEAD cipher. On decrypt a tag that
+/// does not verify is the atom `error` in the return value, not an exception.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_one_time_aead", arity = 7, cost = 30)]
 pub fn bif_crypto_one_time_aead_7(
     cipher: Term,

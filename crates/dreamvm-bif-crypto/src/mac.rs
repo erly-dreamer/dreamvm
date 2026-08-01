@@ -58,6 +58,8 @@ use crate::hash::{atom_badarg, flatten_iodata};
 /// OTP source: `lib/crypto/src/crypto.erl:mac/4`
 /// C NIF:      `lib/crypto/c_src/mac.c:mac_nif`
 ///
+/// # Errors
+///
 /// Raises `error:badarg` if Key or Data are not iodata or SubType is invalid.
 /// Raises `error:notsup` if mac_type is unknown.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "mac", arity = 4, cost = 50)]

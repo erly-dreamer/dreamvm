@@ -290,6 +290,9 @@ fn lookup_cipher_info(name: &str) -> Option<CipherInfoEntry> {
 /// `crypto:cipher_info(Cipher) -> #{type, mode, prop_aead, key_length, iv_length, block_size}`
 ///
 /// OTP source: `lib/crypto/c_src/api_ng.c:cipher_info_nif`.
+///
+/// # Errors
+///
 /// Raises `error:badarg` for unknown cipher atoms or non-atom input.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "cipher_info", arity = 1, cost = 2)]
 pub fn bif_cipher_info_1(cipher: Term) -> Result<Term, Exception> {
@@ -412,6 +415,9 @@ fn lookup_hash_info(name: &str) -> Option<HashInfoEntry> {
 /// `crypto:hash_info(Hash) -> #{size, type, block_size}`
 ///
 /// OTP source: `lib/crypto/c_src/hash.c:hash_info_nif`.
+///
+/// # Errors
+///
 /// Raises `error:badarg` for unknown hash atoms or non-atom input.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_info", arity = 1, cost = 2)]
 pub fn bif_hash_info_1(hash: Term) -> Result<Term, Exception> {

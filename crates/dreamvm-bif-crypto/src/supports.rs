@@ -456,6 +456,11 @@ fn kem_atoms() -> Vec<Term> {
 /// ```
 /// matching `lib/crypto/src/crypto.erl:843` exactly (hashs/ciphers/kems first,
 /// then the comprehension over public_keys/macs/curves/rsa_opts).
+///
+/// # Errors
+///
+/// Never returns [`Err`]. The proplist is assembled from static tables, so the
+/// `Result` exists only to fit the BIF signature.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "supports", arity = 0, cost = 1)]
 pub fn bif_supports_0() -> Result<Term, Exception> {
     static HASHS: OnceLock<Atom> = OnceLock::new();
@@ -497,6 +502,11 @@ pub fn bif_supports_0() -> Result<Term, Exception> {
 /// `error:badarg` for an unknown category atom or non-atom input.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:889`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` for a non-atom argument or an atom that names no
+/// category.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "supports", arity = 1, cost = 1)]
 pub fn bif_supports_1(category: Term) -> Result<Term, Exception> {
     let atoms = match category.view() {
@@ -521,7 +531,7 @@ pub fn bif_supports_1(category: Term) -> Result<Term, Exception> {
 /// not_supported | not_enabled | enabled.`) -- a `?nif_stub` whose body is
 /// `erlang:nif_error(...)` until the crypto NIF replaces it on `on_load`.
 ///
-/// DREAM has no crypto NIF and no FIPS provider, so the honest answer is
+/// DREAM has no crypto NIF and no FIPS provider, so the answer is
 /// `not_supported` (the value OTP's NIF returns when OpenSSL was compiled
 /// without FIPS support). `ssh_transport:default_algorithms/0`
 /// (`lib/ssh/src/ssh_transport.erl:95`) calls this at `ssh:start/1` to key
@@ -530,6 +540,11 @@ pub fn bif_supports_1(category: Term) -> Result<Term, Exception> {
 ///
 /// This is a NIF-stub function: DREAM serves it as a BIF because the NIF it
 /// would otherwise be is never loaded. See `dreamvm-bif-crypto` scope doc.
+///
+/// # Errors
+///
+/// Never returns [`Err`]. DREAM carries no FIPS provider, so the answer is
+/// always `not_supported`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "info_fips", arity = 0, cost = 1)]
 pub fn bif_info_fips_0() -> Result<Term, Exception> {
     static NOT_SUPPORTED: OnceLock<Atom> = OnceLock::new();

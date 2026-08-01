@@ -81,6 +81,12 @@ const DIRECT_ITERATIONS_MAX: u64 = 100;
 const DIRECT_KEY_LENGTH_MAX: u64 = 64;
 
 /// `crypto:pbkdf2_hmac(HashAlgo, Password, Salt, Iterations, Length) -> binary()`
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `HashAlgo` is not a digest atom `crypto`
+/// recognises, when `Password` or `Salt` is not `iodata()`, or when
+/// `Iterations` or `Length` is not a positive integer.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "pbkdf2_hmac", arity = 5, cost = 100)]
 pub fn bif_pbkdf2_hmac_5(
     hash_algo: Term,

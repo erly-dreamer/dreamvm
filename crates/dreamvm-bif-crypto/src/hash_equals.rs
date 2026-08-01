@@ -73,6 +73,13 @@ fn bool_term(b: bool) -> Term {
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:4456`,
 /// C NIF: `lib/crypto/c_src/hash_equals.c:hash_equals_nif`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when either argument is not a `binary()` -- OTP
+/// inspects `binary()`, not `iodata()`, so a charlist raises rather than being
+/// flattened -- and when the two binaries have different sizes. A size mismatch
+/// is NOT `false`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_equals", arity = 2, cost = 10)]
 pub fn bif_hash_equals_2(a: Term, b: Term) -> Result<Term, Exception> {
     // OTP inspects each argument as a `binary()` (NOT iodata): a non-binary

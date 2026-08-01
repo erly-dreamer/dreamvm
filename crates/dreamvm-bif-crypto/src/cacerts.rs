@@ -387,6 +387,12 @@ fn load_default(cancel: &CancelToken, keep_records: bool) -> WorkerResult<Loaded
 /// (an `error`-class exception carrying `{failed_load_cacerts, Reason}`).
 ///
 /// OTP: `public_key:cacerts_get/0` -> `pubkey_os_cacerts:get/0`.
+///
+/// # Errors
+///
+/// Raises an `error`-class exception carrying `{failed_load_cacerts, Reason}`
+/// when the platform trust store cannot be read, matching OTP. Raises
+/// `error:badarg` when the dirty-worker pool is unavailable.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_get", arity = 0, cost = 50)]
 pub fn bif_cacerts_get_0() -> Result<NativeOutcome, Exception> {
     let cache = dreamvm_resources::vm_settings::current_cacerts();
@@ -418,6 +424,12 @@ pub fn bif_cacerts_get_0() -> Result<NativeOutcome, Exception> {
 ///
 /// (Re)load from the platform default paths and refresh the cache.
 /// OTP: `public_key:cacerts_load/0` -> `pubkey_os_cacerts:load/0`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the dirty-worker pool is unavailable. A trust
+/// store that cannot be read is `{error, Reason}` in the return value, not an
+/// exception -- `cacerts_load` reports, where `cacerts_get` raises.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_load", arity = 0, cost = 50)]
 pub fn bif_cacerts_load_0() -> Result<NativeOutcome, Exception> {
     schedule_load(|cancel| load_default(cancel, false))
@@ -428,6 +440,14 @@ pub fn bif_cacerts_load_0() -> Result<NativeOutcome, Exception> {
 /// (Re)load from an explicit file or directory and refresh the cache. `Path`
 /// is one `file:filename_all()` -- a charlist or binary. OTP's public wrapper
 /// passes it as the sole entry to `pubkey_os_cacerts:load/1`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the dirty-worker pool is unavailable. A trust
+/// store that cannot be read is `{error, Reason}` in the return value, not an
+/// exception -- `cacerts_load` reports, where `cacerts_get` raises.
+/// A `Path` that is neither a charlist nor a binary is `{error, Reason}` on the
+/// same footing.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_load", arity = 1, cost = 50)]
 pub fn bif_cacerts_load_1(path_term: Term) -> Result<NativeOutcome, Exception> {
     let path = match parse_one_path(&path_term) {
@@ -449,6 +469,11 @@ pub fn bif_cacerts_load_1(path_term: Term) -> Result<NativeOutcome, Exception> {
 /// Drop the cache. `true` if a cache was present, `false` otherwise.
 /// OTP: `public_key:cacerts_clear/0` -> `pubkey_os_cacerts:clear/0`
 /// (`persistent_term:erase` returns whether the key existed).
+///
+/// # Errors
+///
+/// Raises `error:badarg` when the dirty-worker pool is unavailable. An absent
+/// cache is `false` in the return value, not an error.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_clear", arity = 0, cost = 5)]
 pub fn bif_cacerts_clear_0() -> Result<Term, Exception> {
     let had = dreamvm_resources::vm_settings::with_current_cacerts(CaCertsCache::clear);
