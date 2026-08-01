@@ -1185,6 +1185,7 @@ dependencies = [
  "dreamvm-nif",
  "dreamvm-resources",
  "dreamvm-term",
+ "dreamvm-timer",
  "erly-symbols",
 ]
 
