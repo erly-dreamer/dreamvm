@@ -3,15 +3,16 @@
 - **Lever**: use a completed deterministic AOT object and manifest as an
   offline view of shared lowering and backend output, then add a live JIT view
   only when a named optimization question requires it.
-- **Status**: active maintainer diagnostic workflow; matched capture and
-  inspection exist, optimization-transfer proof remains open, and no AOT user
-  workflow exists.
+- **Status**: completed first maintainer diagnostic loop; matched capture,
+  inspection, profile attribution, and a negative optimization-transfer result
+  exist. No AOT user workflow exists.
 - **Current state**: deterministic complete-module objects and manifests,
   generated static linking, exact runtime registration, and retained execution
   exist for the baseline target. `capture-native-code` now produces matched,
   source-attributed static and finalized-live records for one exact Entry
-  definition. The missing product is a proof that an optimization found there
-  transfers through shared lowering to live JIT code.
+  definition. The first profile-selected subject rejects a local shared-codegen
+  change and routes its residual to the runtime helper and term boundary.
+  Further subjects are demand-led rather than required to complete this tool.
 - **Safe/unsafe**: object and metadata inspection is safe and offline. Reading
   finalized JIT bytes and executing them remain inside the existing
   `dreamvm-jit-cranelift/unsafe-jit` boundary.
@@ -71,7 +72,7 @@ The landed seam performs the first paired comparison:
 The complete object emitter consumes every current recipe family and retains
 per-definition code sizes, materials, local contexts, and relocations in the
 manifest. The diagnostic records add the evidence intentionally excluded from
-that runtime manifest. The current gaps are now:
+that runtime manifest. The bounded limitations are:
 
 - the artifact planner retains only rejected entry labels, not exact rejection
   reasons;
@@ -79,8 +80,26 @@ that runtime manifest. The current gaps are now:
   construct roots for tail, fused, or wrapper definitions;
 - planner rejection diagnostics remain outside this first successful-definition
   workflow; and
-- no inspected optimization has yet passed the static hypothesis, matched live
-  code shape, correctness, activation, and quiet-host measurement sequence.
+- the first completed experiment ends at the required negative result, so no
+  candidate compiler edit proceeds to an A/B optimization measurement.
+
+## First completed experiment
+
+The [binary-parse attribution
+run](../runs/aot-jit-binparse-attribution-2026-08-01.md) selects one exact
+`subsys_binparse:walk/2` Entry definition from a quiet-host profile, captures
+its retained-static and finalized-live records, proves shared lowering, and
+verifies execution through both named symbols. The generated body accounts for
+0.65% of AOT samples and 1.22% of JIT samples. Removing the whole body would
+not clear the two-percent opportunity gate, and the earlier same-binary
+type-fact experiment is neutral at -0.0030% instructions.
+
+The result rejects a new guard or type-fact consumer for this definition. It
+routes the larger cost to bit-match context and term ownership below
+`shim_bs_match`, where a future feature-sized helper and representation design
+could benefit both native tiers. This negative result completes the first
+optimization-transfer loop without inventing a compiler change merely to
+demonstrate the tooling.
 
 ## Optimization-transfer boundary
 
@@ -313,7 +332,8 @@ Advance only as far as the current optimization question needs:
    activation assertions, counter scripts, and quiet-host runbook to test the
    mechanism suggested by the static diff in both AOT and JIT. Record a
    negative result when the measured cost belongs to runtime, scheduler,
-   allocation, or native coverage instead.
+   allocation, or native coverage instead. The first binary-parse loop records
+   that negative result and routes it to runtime helper and term ownership.
 
 No stage calls for a database, background collector, web UI, generalized query
 language, long-term dump registry, or cross-host observability service.

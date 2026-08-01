@@ -69,8 +69,11 @@ a neutral typed-bytecode control, the exact 40,160-byte executable delta, and
 the complete build, readiness, fault, and RSS inventory. It finds no meaningful
 readiness or RSS advantage and keeps the product boundary internal. The
 [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
-retains the earlier offline-inspection method. AOT remains internal and
-unavailable as a supported user workflow.
+defines the matched static and live inspection method. The first
+[profile-attributed binary-parse experiment](runs/aot-jit-binparse-attribution-2026-08-01.md)
+uses it to reject a local compiler specialization and route the remaining cost
+to match-context and term ownership. AOT remains internal and unavailable as a
+supported user workflow.
 The
 [Rustler performance-isolation audit](experiments/rustler-performance-isolation.md)
 maps compatibility-only work to its normal, dirty, resource, load, and ETF
@@ -129,7 +132,7 @@ The durable implementation queue belongs in
 - [aot-generated-measurement.md](aot-generated-measurement.md): private
   generated-executable AOT build, size, startup, resource, and counter method.
 - [experiments/aot-jit-codegen-comparison.md](experiments/aot-jit-codegen-comparison.md):
-  provenance and stop conditions for a future offline AOT/live-JIT codegen
-  comparison.
+  provenance, workflow, first result, and stop conditions for matched offline
+  AOT and live-JIT code generation.
 - [experiments/rustler-performance-isolation.md](experiments/rustler-performance-isolation.md):
   source-locked cost and scheduler-ownership audit for the Rustler adapter.

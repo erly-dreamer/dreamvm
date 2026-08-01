@@ -56,7 +56,7 @@ repetitions.
 | ETF round trip | 12.798 B | 2.727 B | 4.69 | 8.02 | Term construction and copying |
 | timer churn | 4.516 B | 1.374 B | 3.29 | 2.75 | Boot-sensitive, fix retained |
 | socket receive, list | 362.706 B | 7.520 B | 48.23 | 32.32 | List construction and GC |
-| binary parse | 84.369 B | 2.740 B | 30.80 | 40.34 | Bytecode and JIT coverage |
+| binary parse | 84.369 B | 2.740 B | 30.80 | 40.34 | Match context and term ownership |
 | counters add, +S1 | 60.640 B | 2.959 B | 20.49 | 14.68 | Term representation and updates |
 | counters add, +S4 | 60.638 B | 2.960 B | 20.49 | 16.31 | No instruction scaling change |
 
@@ -68,6 +68,23 @@ The timer signal-queue fix retains its July 17 result. Socket-list remains an
 open repeated-GC-evacuation problem. Binary parse is slightly better than its
 July ratio of 31.31. Small shifts in boot-sensitive rows are not regression
 evidence.
+
+### AOT and JIT attribution
+
+The first matched [AOT and JIT binary-parse
+attribution](runs/aot-jit-binparse-attribution-2026-08-01.md) joined one exact
+`subsys_binparse:walk/2` definition across retained AOT and live JIT. Both
+tiers used the same source identity, ordinary recipe, semantic decisions, and
+canonical completed CLIF. The generated body accounted for only 0.65% of AOT
+samples and 1.22% of JIT samples. The larger costs were bit-match helpers,
+match-context handling, and term copying, cloning, and dropping.
+
+Five alternating pairs put AOT at 0.997620 times JIT instructions and 0.992743
+times JIT wall time. This is neutral for product and backend decisions. It
+rejects a new guard or type-fact consumer for this subject because even the
+complete generated-body ceiling does not clear the two-percent opportunity
+gate. Future binary-parse work belongs at the bit-match context and term
+ownership boundary, not in speculative native specialization.
 
 ## Wall-clock microbenchmarks
 
@@ -190,7 +207,7 @@ The current measured gaps are:
 - process and message machinery in ring and gen-server workloads;
 - term construction and copying in ETF, list socket delivery, and counters;
 - Jiffy decode term construction, result ownership, and GC live-box tracking;
-- bytecode/JIT coverage in binary parsing;
+- bit-match context and term ownership in binary parsing;
 - a fresh mixed-application latency run on the v0.8 codebase; and
 - a full release basket covering application, scaling, memory, and startup.
 
