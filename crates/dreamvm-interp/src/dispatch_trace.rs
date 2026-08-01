@@ -71,12 +71,10 @@ use dreamvm_term::{ReprView, Term};
 thread_local! {
     /// The currently-dispatching process's pid label, for the trace event.
     ///
-    /// Iter-36 follow-up: the iter 32 diagnostic needed me to grep dispatch
-    /// trace output by pid to disentangle the parent's and child's calls
-    /// (no pid in the line meant manually correlating with `id:` substring
-    /// matches). A thread-local holding the current pid lets the existing
-    /// `trace(...)` call sites stay unchanged while every emitted event
-    /// gains a `pid` field.
+    /// Interleaved trace output from a parent and its children is only
+    /// separable if every line names the process it came from. A thread-local
+    /// holding the current pid lets the existing `trace(...)` call sites stay
+    /// unchanged while every emitted event gains a `pid` field.
     ///
     /// Set at the top of `dispatch_loop` (via [`set_current_pid`]); read
     /// by [`trace`] on each event. Disabled (`None`) outside a dispatch
@@ -110,11 +108,10 @@ pub fn current_pid() -> Option<u64> {
 /// with a fresh `None` rather than the stale pid of the last slot that
 /// happened to dispatch on this thread.
 ///
-/// Iter-36 follow-up: the bare `set_current_pid` left the thread-local
-/// set forever after the first slot; if a `trace(...)` call ever fired
-/// outside a dispatch slot (a BIF body run from a test, a future code
-/// path) it would mis-attribute to whichever process was the last
-/// dispatcher's pid.
+/// A bare [`set_current_pid`] would leave the thread-local set forever after
+/// the first slot, so a `trace(...)` call firing outside a dispatch slot (a
+/// BIF body run from a test, say) would mis-attribute to whichever process
+/// dispatched last on this thread.
 #[must_use = "TracePidGuard restores the prior thread-local on drop; binding it as `_` would drop immediately"]
 pub struct TracePidGuard {
     prior: Option<u64>,

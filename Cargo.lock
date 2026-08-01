@@ -1999,6 +1999,7 @@ dependencies = [
  "rustler",
  "serde",
  "smallvec",
+ "stacker",
  "stats_alloc",
  "tempfile",
  "thiserror",

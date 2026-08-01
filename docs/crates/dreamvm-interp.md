@@ -417,8 +417,8 @@ errors.
 
 Long native higher-order BIFs use explicit continuations so callbacks can yield
 and resume without losing the fold, map, or sort state. The remaining nested
-`apply_fun` path is protected by a depth limit; removing that native-stack bound
-requires a full trampoline rather than raising the limit.
+`apply_fun` path is protected by a native-stack headroom probe; removing that
+bound requires a full trampoline rather than loosening the probe.
 
 Bulk native CPU work uses `NativeOutcome::Yielding`. The interpreter owns the
 continuation in `ProcessImpl`, resumes one slice at slot entry, and charges only
@@ -522,11 +522,13 @@ interpreter is adapting the owning subsystem to live process state.
 
 ## Current limitations
 
-- The residual synchronous nested `apply_fun` path uses the native Rust stack
-  and caps recursion at 256 with a catchable `system_limit`.
-  Direct `BifProcess::apply_fun` consumers, non-interpreter test doubles, and
-  unresolved fallback paths may reach it. Resolved bytecode and static native
-  callbacks from interpreter higher-order BIFs use the continuation path. A
+- The residual synchronous nested `apply_fun` path uses the native Rust stack.
+  It raises a catchable `system_limit` when the remaining machine stack enters
+  a 512 KiB red zone, or, on threads where the remaining stack cannot be
+  measured, after 256 nested levels. Direct `BifProcess::apply_fun` consumers,
+  non-interpreter test doubles, and unresolved fallback paths may reach it.
+  Resolved bytecode and static native callbacks from interpreter higher-order
+  BIFs use the continuation path and are bounded by memory, as on C BEAM. A
   full continuation trampoline is needed to remove the residual native-stack
   bound.
 - `SchedulingPolicy` has one production specialization, while `GcStrategy` is

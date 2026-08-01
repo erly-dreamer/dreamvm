@@ -1658,6 +1658,7 @@ dependencies = [
  "erly-symbols",
  "imbl",
  "smallvec",
+ "stacker",
  "thiserror",
  "tokio",
  "tracing",

@@ -918,8 +918,9 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// Checked as a third fallback in `CallExt` / `CallExtOnly` when neither
     /// the main `BifTable` nor the `ProcessBifTable` has a match. `None`
-    /// means HO lists BIFs are disabled for this slot (returns
-    /// `UnsupportedInstruction` on match attempt).
+    /// means HO lists BIFs are disabled for this slot: the call falls through
+    /// to user-module dispatch, so a loaded `lists.beam` serves it and an
+    /// absent one raises `undef`.
     pub lists_ho_bif_table: Option<&'a ListsHoBifTable>,
     /// Higher-order `maps:*` BIF dispatch table (v0.4 A4).
     ///
@@ -929,8 +930,9 @@ pub struct ProcessBifCtx<'a> {
     /// ETS BIF dispatch table (A5: ets:* MFA wiring).
     ///
     /// When `Some`, the dispatch loop routes `ets:*` external calls through
-    /// `ets_registry` via `EtsBifTable`. When `None`, `ets:*` calls return
-    /// `UnsupportedInstruction` (same as any other unregistered MFA).
+    /// `ets_registry` via `EtsBifTable`. When `None`, `ets:*` calls fall
+    /// through to user-module dispatch, so a loaded `ets.beam` serves them and
+    /// an absent one raises `undef`.
     ///
     /// Separate from `process_bif_table` because the context type is
     /// `EtsRegistry` rather than `ProcessTable`. The V0.4 single-scheduler
@@ -941,7 +943,9 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// `None` when ETS is not configured (e.g. single-function call paths
     /// via `call_function` that do not need ETS). Must be `Some` when
-    /// `ets_bif_table` is `Some`.
+    /// `ets_bif_table` or `ets_ho_bif_table` is `Some`; a slot that wires one
+    /// without the other raises `error:undef` for the affected `ets:F/A`
+    /// rather than faulting the interpreter.
     ///
     /// Chunk 3 of `docs/design/scheduler-environment-decomposition.md`: each
     /// BIF acquires the appropriate lock per-operation (read for data ops,
@@ -960,8 +964,8 @@ pub struct ProcessBifCtx<'a> {
     /// When `Some`, the dispatch loop intercepts `erlang:open_port/2`,
     /// `erlang:port_command/2`, `erlang:port_close/1`, `erlang:port_connect/2`,
     /// and `erlang:port_info/1,2` and routes them into this port table via
-    /// the `dreamvm_port::ops::*` functions. `None` means port BIFs return
-    /// `UnsupportedInstruction` (same as any other unregistered MFA).
+    /// the `dreamvm_port::ops::*` functions. `None` declines the intercept, so
+    /// the call falls through to ordinary MFA dispatch.
     ///
     /// Paired with `EtsRegistry` in shape: the scheduler holds the authoritative
     /// `PortTable` and borrows it into each slot's `ProcessBifCtx`. Same-layer
@@ -975,13 +979,13 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// When `Some`, the dispatch loop routes `ets:foldl/3` and `ets:foldr/3`
     /// external calls through this table. `None` means HO ETS BIFs are disabled
-    /// for this slot (returns `UnsupportedInstruction` on match attempt).
+    /// for this slot: the call falls through to user-module dispatch.
     pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
     /// Higher-order `ssl:*` BIF dispatch table.
     ///
     /// Routes `ssl:filter_cipher_suites/2` through synchronous `apply_fun`.
-    /// `None` means HO ssl BIFs are disabled for this slot (returns
-    /// `UnsupportedInstruction` on match attempt).
+    /// `None` means HO ssl BIFs are disabled for this slot: the call falls
+    /// through to user-module dispatch.
     pub ssl_ho_bif_table: Option<&'a SslHoBifTable>,
     /// Module table for cross-module `call_ext`/`call_ext_only` dispatch.
     ///
@@ -990,8 +994,8 @@ pub struct ProcessBifCtx<'a> {
     /// directly (same `ProcessImpl`, switching execution to the target
     /// module's instruction stream via a `ReturnFrame` save/restore).
     ///
-    /// When `None`, cross-module user-code calls return
-    /// `UnsupportedInstruction` (same as the v0.1-v0.3 behaviour).
+    /// When `None`, cross-module user-code calls take the `process`-stashed
+    /// module table instead; with neither, the call raises `error:undef`.
     ///
     /// The `Arc` is cloned by the scheduler when constructing `ProcessBifCtx`
     /// so all processes on the same scheduler share the same module table
@@ -2771,11 +2775,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// This counter increments on `apply_fun` entry and decrements once the
     /// nested call returns, covering both the normal-return AND the
     /// exception-unwind (`Err`) paths so a caught `system_limit` never leaves
-    /// the counter stuck high. When it would exceed `APPLY_FUN_MAX_DEPTH`,
-    /// `apply_fun` raises a catchable `error:system_limit` instead of
-    /// recursing, matching OTP's "fail rather than die" stance on resource
-    /// exhaustion (`erts/emulator/beam/beam_common.c` sets `freason =
-    /// SYSTEM_LIMIT`, reason atom `am_system_limit`).
+    /// the counter stuck high. It is the backstop half of
+    /// `apply_fun_stack_exhausted`, used where the machine stack's remaining
+    /// bytes cannot be measured; either signal makes `apply_fun` raise a
+    /// catchable `error:system_limit` instead of recursing, matching OTP's
+    /// "fail rather than die" stance on resource exhaustion
+    /// (`erts/emulator/beam/beam_common.c` sets `freason = SYSTEM_LIMIT`,
+    /// reason atom `am_system_limit`).
     ///
     /// Reset to 0 in [`ProcessImpl::new`].
     pub apply_fun_depth: u32,
@@ -3097,36 +3103,67 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     _policy: std::marker::PhantomData<P>,
 }
 
-/// Maximum nesting depth for `BifProcess::apply_fun` re-entry.
+/// Native-stack red zone for the synchronous `apply_fun` re-entry guard.
 ///
 /// `apply_fun_inner` calls `dispatch_loop` recursively for external funs
-/// (`fun M:F/A`), which have no label to set up asynchronously. This cap
-/// guards that path against unbounded native-stack growth.
+/// (`fun M:F/A`), which have no label to set up asynchronously, so each nested
+/// level costs one `apply_fun` frame plus the `dispatch_loop` and HO-BIF
+/// frames it drives. `dispatch_loop` is a very large function and its frame
+/// dominates: around 8.5 KiB per level in release and around 88 KiB in debug.
 ///
-/// # Stack budget
+/// The bound that matters is bytes of machine stack, not a level count, so
+/// this is the primary signal: `stacker::remaining_stack()` reports what is
+/// actually left on THIS thread, whatever its size (the 8 MiB `dream run` main
+/// thread, the 16 MiB scheduler worker, a `ulimit`-clamped container stack),
+/// and whatever the build profile's per-level cost. 512 KiB covers one more
+/// nested level plus the BIF / GC frames it may push before the next check,
+/// with margin, and matches `dreamvm-jit-cranelift`'s `JIT_STACK_RED_ZONE`.
 ///
-/// Each nested `apply_fun` consumes one Rust frame of `apply_fun` plus the
-/// `dispatch_loop` and HO-BIF frames it drives. `dispatch_loop` is a very
-/// large function, so its frame dominates. Measured cost per nested level on
-/// the default ~8 MB OS thread stack (via the `apply_fun_recursion_over_cap`
-/// fixture):
+/// Unlike the JIT guard, an unknown limit (`None`) is NOT treated as low here:
+/// the JIT can always defer to the interpreter, but this guard's only action
+/// is to raise, and raising `system_limit` on every apply because the platform
+/// does not report a stack limit would reject programs OTP runs.
+/// [`APPLY_FUN_MAX_DEPTH`] carries those platforms.
+const APPLY_FUN_STACK_RED_ZONE: usize = 512 * 1024;
+
+/// Backstop nesting depth for `BifProcess::apply_fun` re-entry, applied when
+/// [`APPLY_FUN_STACK_RED_ZONE`] cannot answer.
 ///
-/// - release: ~8.5 KB/level  (overflows ~968 levels on 8 MB)
-/// - debug:   ~88  KB/level  (overflows  ~91 levels on 8 MB)
+/// `stacker::remaining_stack()` returns `None` where the platform does not
+/// expose a stack limit, and misreports on the process main thread (it keeps
+/// returning a large "plenty left" value as the stack fills) -- the same
+/// caveat `dreamvm-jit-cranelift`'s `native_stack_headroom_low` documents. A
+/// stack-size-agnostic level count still holds there, so it stays as the
+/// floor: at the release cost of ~8.5 KiB per level, 256 levels is ~2.2 MiB,
+/// about 27% of the smallest (8 MiB) stack DREAM runs on.
 ///
-/// Production runs the release profile, where 256 levels is ~2.2 MB, about
-/// 27% of an 8 MB stack, leaving generous headroom for the rest of the VM's
-/// native call graph. 256 is also far beyond any realistic Phoenix
-/// request-handler nesting (a handful of `Enum`/`lists` HO calls deep), so
-/// legitimate code never trips the guard. The cap is deliberately set from the
-/// release budget: the debug profile is dev-only, and a debug VM that wants
-/// to exercise this path can raise its OS thread stack.
+/// This is a native-stack bound, not a limit on how deep Erlang may recurse.
+/// OTP imposes no depth limit, and neither does DREAM on the paths a program
+/// actually takes: local closures dispatch in-loop through `call_fun`, and
+/// higher-order BIFs and external `fun M:F/A` run their callbacks through the
+/// resumable `setup_closure_entry` + `NativeOutcome::ApplyFunCall` trampoline,
+/// which unwinds the machine stack between levels and is bounded by memory
+/// exactly as C BEAM is. `dream_deep_fun_recursion_diff` locks that
+/// differentially at depth 2000. What remains behind this guard is direct
+/// `BifProcess::apply_fun` callers that cannot trampoline because a foreign
+/// frame is on the stack below them (the TLS `verify_fun` / `sni_fun` seam,
+/// the `Env` NIF seam).
 ///
-/// This converts a segfault into a catchable `error:system_limit`.
+/// Both signals convert a segfault into a catchable `error:system_limit`.
 const APPLY_FUN_MAX_DEPTH: u32 = 256;
 
-/// Build the `error:system_limit` exception raised when `apply_fun` nesting
-/// exceeds [`APPLY_FUN_MAX_DEPTH`].
+/// True when the synchronous `apply_fun` path must not recurse further.
+///
+/// See [`APPLY_FUN_STACK_RED_ZONE`] for why the byte probe leads and
+/// [`APPLY_FUN_MAX_DEPTH`] for why the level count stays underneath it.
+#[inline]
+fn apply_fun_stack_exhausted(depth: u32) -> bool {
+    depth >= APPLY_FUN_MAX_DEPTH
+        || stacker::remaining_stack().is_some_and(|remaining| remaining < APPLY_FUN_STACK_RED_ZONE)
+}
+
+/// Build the `error:system_limit` exception raised when the synchronous
+/// `apply_fun` path runs out of native stack ([`apply_fun_stack_exhausted`]).
 ///
 /// OTP raises `SYSTEM_LIMIT` (reason atom `am_system_limit`,
 /// `erts/emulator/beam/beam_common.c`) on stack/heap exhaustion; DREAM mirrors
@@ -3456,6 +3493,25 @@ fn inline_apply_suspended_exception(
         Term::int(i64::from(arity)),
     ]);
     dreamvm_error::Exception::error(Term::tuple(vec![tag, mfa]))
+}
+
+/// The `error:undef` an `ets:F/A` call raises when the slot wired an ETS BIF
+/// table without the `EtsRegistry` those BIFs run against.
+///
+/// The bytecode is well-formed and the call site is an ordinary external call,
+/// so this is not a loader-boundary fault: a VM with no ETS registry simply
+/// does not serve `ets:F/A`, and `undef` is what OTP shows a program calling a
+/// function the node does not have. Carrying it as an `InterpError` instead
+/// would reach the scheduler's fail-fast arm and abort the whole VM on a
+/// user-controlled `.beam`.
+fn unwired_ets_undef(func_name: &str, args: &[Term]) -> InterpError {
+    let atom =
+        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+    InterpError::Exception(Exception::undef_with_mfa_no_interner(
+        atom("ets"),
+        atom(func_name),
+        args_list_from_slice(args),
+    ))
 }
 
 fn with_synthetic_mfa_top_frame(
@@ -9192,7 +9248,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         args: &[Term],
         ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Term, Exception> {
-        // Recursion depth-guard (A.18 / #54 chunk 7 decision: keep).
+        // Native-stack guard.
         //
         // `apply_fun_inner` still re-enters the dispatch loop on the native
         // stack for unresolved external-fun fallbacks and direct
@@ -9201,15 +9257,16 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // static native callbacks, bypassing this guard.
         //
         // A pathological chain of external-fun calls that re-enter apply_fun
-        // (~10k deep) would overflow the OS stack and segfault the VM --
-        // strictly worse than a typed error. Refuse to recurse past
-        // APPLY_FUN_MAX_DEPTH with a catchable `error:system_limit` (OTP's
-        // resource-exhaustion reason; `beam_common.c` sets `freason =
-        // SYSTEM_LIMIT`). The depth is decremented unconditionally after the
-        // inner call returns -- covering both the normal-return and the
-        // exception-unwind (`Err`) paths -- so a caught system_limit never
-        // leaves the counter stuck high. See [`APPLY_FUN_MAX_DEPTH`].
-        if self.apply_fun_depth >= APPLY_FUN_MAX_DEPTH {
+        // would overflow the OS stack and segfault the VM -- strictly worse
+        // than a typed error. Refuse to recurse when the remaining machine
+        // stack is inside the red zone (or, where that cannot be measured,
+        // past the level backstop) with a catchable `error:system_limit`
+        // (OTP's resource-exhaustion reason; `beam_common.c` sets
+        // `freason = SYSTEM_LIMIT`). The depth is decremented unconditionally
+        // after the inner call returns -- covering both the normal-return and
+        // the exception-unwind (`Err`) paths -- so a caught system_limit never
+        // leaves the counter stuck high. See [`apply_fun_stack_exhausted`].
+        if apply_fun_stack_exhausted(self.apply_fun_depth) {
             return Err(system_limit_exception());
         }
         self.apply_fun_depth += 1;
@@ -9974,7 +10031,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The real body of [`BifProcess::apply_fun`]. The public trait method
-    /// wraps this with the [`APPLY_FUN_MAX_DEPTH`] recursion depth-guard;
+    /// wraps this with the [`apply_fun_stack_exhausted`] native-stack guard;
     /// see that method for the rationale.
     fn apply_fun_inner(
         &mut self,
@@ -15356,7 +15413,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
     /// Semantics: `c_p->freason = EXC_FUNCTION_CLAUSE; goto find_func_info;`
     ///
-    /// Opcode helper for [`Instruction::FuncInfo`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::FuncInfo`].
     fn op_func_info(
         &mut self,
         fi_module: &AtomIndex,
@@ -15428,7 +15485,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// move {src, dst}
-    /// Opcode helper for [`Instruction::Move`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Move`].
     fn op_move(
         &mut self,
         src: &Operand,
@@ -15620,7 +15677,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// return
-    /// Opcode helper for [`Instruction::Return`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Return`].
     fn op_return(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         match self.process.call_stack.pop() {
@@ -16184,7 +16241,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// call {arity, label}
-    /// Opcode helper for [`Instruction::Call`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Call`].
     /// S7: try to satisfy a CROSS-MODULE (`call_ext`) call into `module`'s
     /// `func`/`arity` via the per-thread leaf JIT. Used at the user-module
     /// fallback (where the target is confirmed NOT a BIF/intercept). The target
@@ -16824,7 +16881,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// call_only {arity, label} -- tail call; no return frame pushed.
-    /// Opcode helper for [`Instruction::CallOnly`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::CallOnly`].
     ///
     /// Also handles `call_last` (the IR collapses both into `CallOnly`). A
     /// local `[local]` trace pattern (`dbg:tpl`) fires on the tail call exactly
@@ -18569,7 +18626,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         // Async file BIFs (pread/pwrite) return `NativeOutcome::Trap` and cannot
-        // go through the sync-only `dispatch_file_bif` → `finish_intercept_value`
+        // go through the sync-only `dispatch_file_bif` -> `finish_intercept_value`
         // path.  We intercept them here and handle Trap correctly.
         //
         // `file:pwrite/2` -- delegates to `prim_file:pwrite/2`.
@@ -18812,7 +18869,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `restart_emulator` branch at `:1754`), so without this intercept
     /// EVERY relup that reaches a restart instruction crashes with a raw
     /// `badarg` instead of DREAM's decided, documented behaviour
-    /// (`docs/design/cluster-atomic-load.md` §3): clean halt for
+    /// (`docs/design/cluster-atomic-load.md` section 3): clean halt for
     /// `restart_emulator`, `{error, no_erts_upgrade_path}` for
     /// `restart_new_emulator` (the latter via
     /// [`Self::try_intercept_release_handler_install`], which fails loud
@@ -18855,7 +18912,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// assumption that the *next* process to come up is the new-ERTS
     /// binary. DREAM has no such continuation: there is no second binary to
     /// hand off to, no in-process emulator swap
-    /// (`docs/design/cluster-atomic-load.md` §3). Letting that reply
+    /// (`docs/design/cluster-atomic-load.md` section 3). Letting that reply
     /// through would be a silent lie -- the node reboots as the *same*
     /// DREAM binary, the relup script past `restart_new_emulator` never
     /// runs, and the caller was told to expect a continuation that never
@@ -23000,10 +23057,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             },
                         );
                     }
-                    return Handled(Err(InterpError::UnsupportedInstruction {
-                        opcode: 7,
-                        name: "call_ext",
-                    }));
+                    // The slot wired an `ets_bif_table` without an
+                    // `ets_registry`, so this native ETS BIF has nothing to run
+                    // against. That is an embedding-configuration gap, not
+                    // invalid bytecode: the calling `.beam` is well-formed and a
+                    // VM with no ETS simply does not have this function.
+                    // `undef` is what a program sees on such a node, and it is
+                    // catchable -- an `InterpError` here reaches the scheduler's
+                    // fail-fast arm and aborts the VM instead.
+                    let args: Vec<Term> = (0..arg_count)
+                        .map(|i| self.process.x_regs[i].clone())
+                        .collect();
+                    return Handled(Err(unwired_ets_undef(func_name, &args)));
                 }
                 // Fallback 2d: ETS HO-BIF table (ets:foldl/3, ets:foldr/3).
                 // Snapshot the table while holding the registry borrow, release
@@ -23036,11 +23101,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 }
                             }
                         }
+                        // No registry behind a wired `ets_ho_bif_table`: same
+                        // unwired-slot shape as the native ETS BIF arm above,
+                        // and the same catchable `undef`.
                         None => {
-                            return Handled(Err(InterpError::UnsupportedInstruction {
-                                opcode: 7,
-                                name: "call_ext",
-                            }));
+                            return Handled(Err(unwired_ets_undef(func_name, &args)));
                         }
                     };
                     // Registry borrow released; fold with the full ctx.
@@ -23653,12 +23718,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// call_ext {arity, dest} -- non-tail external call.
     ///
-    /// At v0.1 the only supported external targets are registered BIFs.
-    /// At v0.2, self.process-aware BIFs (spawn/send/self) are checked as a
-    /// fallback when the main BIF table has no match.
-    /// Non-BIF external calls (e.g. inter-module calls to user code) are
-    /// unsupported and return UnsupportedInstruction.
-    /// Opcode helper for [`Instruction::CallExt`] (extracted iter 42 Stage 2).
+    /// Resolution runs through [`Self::dispatch_resolved_mfa`]: the ordered
+    /// intercept chain, then the static BIF table, the process-BIF table, the
+    /// higher-order tables, and the ETS tables. Anything none of those serve
+    /// falls through to [`Self::op_call_ext_user_module_fallback`], which
+    /// dispatches to the loaded module, signals an autoload, or raises
+    /// `error:undef`.
+    /// Opcode helper for [`Instruction::CallExt`].
     fn op_call_ext<const JIT: bool>(
         &mut self,
         arity: &u32,
@@ -24116,7 +24182,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Same BIF dispatch as call_ext but without pushing a return frame
     /// (tail call). At v0.2, self.process-aware BIFs are checked as a fallback
     /// when the main BIF table has no match.
-    /// Opcode helper for [`Instruction::CallExtOnly`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::CallExtOnly`].
     fn op_call_ext_only(
         &mut self,
         arity: &u32,
@@ -24422,7 +24488,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// allocate {stack_need, live}
-    /// Opcode helper for [`Instruction::Allocate`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Allocate`].
     fn op_allocate(
         &mut self,
         stack_need: &u16,
@@ -24476,7 +24542,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// deallocate {n}
-    /// Opcode helper for [`Instruction::Deallocate`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Deallocate`].
     fn op_deallocate(
         &mut self,
         n: &u16,
@@ -24493,7 +24559,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_eq_exact {fail, a, b}
-    /// Opcode helper for [`Instruction::IsEqExact`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsEqExact`].
     fn op_is_eq_exact(
         &mut self,
         fail: &Label,
@@ -24507,7 +24573,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_ge {fail, a, b}
-    /// Opcode helper for [`Instruction::IsGe`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsGe`].
     fn op_is_ge(
         &mut self,
         fail: &Label,
@@ -24521,7 +24587,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_lt {fail, a, b} -- branch to fail if a >= b.
-    /// Opcode helper for [`Instruction::IsLt`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsLt`].
     fn op_is_lt(
         &mut self,
         fail: &Label,
@@ -24535,7 +24601,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_integer {fail, src}
-    /// Opcode helper for [`Instruction::IsInteger`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsInteger`].
     fn op_is_integer(
         &mut self,
         fail: &Label,
@@ -24548,7 +24614,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_atom {fail, src}
-    /// Opcode helper for [`Instruction::IsAtom`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsAtom`].
     fn op_is_atom(
         &mut self,
         fail: &Label,
@@ -24561,7 +24627,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// gc_bif2 {fail, live, bif, a, b, dst}
-    /// Opcode helper for [`Instruction::GcBif2`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::GcBif2`].
     #[allow(clippy::too_many_arguments)]
     fn op_gc_bif2(
         &mut self,
@@ -24686,7 +24752,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// gc_bif1 {fail, live, bif, a, dst}
-    /// Opcode helper for [`Instruction::GcBif1`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::GcBif1`].
     fn op_gc_bif1(
         &mut self,
         fail: &Label,
@@ -24835,7 +24901,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// bif2 {fail, bif, a, b, dst} -- non-GC form; identical dispatch.
-    /// Opcode helper for [`Instruction::Bif2`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Bif2`].
     fn op_bif2(
         &mut self,
         fail: &Label,
@@ -24884,7 +24950,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Bif2 path the same way. The OTP bytecode emits `bif` ops for
         // these (see `bif.tab`: `bif erlang:put/2`), so proc_lib's
         // `init_p` setting `$ancestors` via `put('$ancestors', X)`
-        // lands here, not in CallExt — pre-fix, the result was a
+        // lands here, not in CallExt. Pre-fix, the result was a
         // silent no-op and the badmatch in `init_ack/1` surfaced as
         // the kernel on_load child crash.
         if let Some(result) = self.try_pdict_bif_2(*bif, &av, &bv) {
@@ -24945,7 +25011,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// bif1 {fail, bif, a, dst} -- non-GC 1-arg form.
-    /// Opcode helper for [`Instruction::Bif1`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Bif1`].
     fn op_bif1(
         &mut self,
         fail: &Label,
@@ -24956,7 +25022,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let av = eval_operand(a, self.process)?;
-        // Iter 43: pdict BIFs need process access — see op_bif2 for the
+        // pdict BIFs need process access; see op_bif2 for the
         // full rationale. Route get/1, erase/1, get_keys/1 through the
         // process pdict instead of the BifTable stub.
         if let Some(result) = self.try_pdict_bif_1(*bif, &av) {
@@ -25216,7 +25282,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// fconv {src, dst} -- term (int/float) -> float register; badarith
     /// on a non-number. OTP: `float_instrs.tab` `fconv`.
-    /// Opcode helper for [`Instruction::Fconv`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Fconv`].
     fn op_fconv(
         &mut self,
         src: &Operand,
@@ -25242,7 +25308,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// -> float register. No coercion or error check (the compiler only
     /// emits this for known-float operands). OTP: `float_instrs.tab`
     /// `fload`.
-    /// Opcode helper for [`Instruction::FmoveToFReg`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::FmoveToFReg`].
     fn op_fmove_to_f_reg(
         &mut self,
         src: &Operand,
@@ -25270,7 +25336,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// fmove (fstore direction) -- float register -> X/Y register,
     /// boxing the double as a `Repr::Float` term. OTP: `float_instrs.tab`
     /// `fstore`.
-    /// Opcode helper for [`Instruction::FmoveFromFReg`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::FmoveFromFReg`].
     fn op_fmove_from_f_reg(
         &mut self,
         src: &FReg,
@@ -25287,7 +25353,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// fadd / fsub / fmul / fdiv -- FR op FR -> FR, with the per-op
     /// finite check raising badarith. OTP: `float_instrs.tab`
     /// `i_fadd`/`i_fsub`/`i_fmul`/`i_fdiv` -> `FLOAT_OP`.
-    /// Opcode helper for [`Instruction::Fadd`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Fadd`].
     fn op_fadd(
         &mut self,
         a: &FReg,
@@ -25300,7 +25366,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.float_op_result(*dst, r)
     }
 
-    /// Opcode helper for [`Instruction::Fsub`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Fsub`].
     fn op_fsub(
         &mut self,
         a: &FReg,
@@ -25313,7 +25379,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.float_op_result(*dst, r)
     }
 
-    /// Opcode helper for [`Instruction::Fmul`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Fmul`].
     fn op_fmul(
         &mut self,
         a: &FReg,
@@ -25326,7 +25392,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.float_op_result(*dst, r)
     }
 
-    /// Opcode helper for [`Instruction::Fdiv`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Fdiv`].
     fn op_fdiv(
         &mut self,
         a: &FReg,
@@ -25342,7 +25408,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// fnegate -- FR -> FR. OTP does no finite check (negating a finite
     /// float is always finite); DREAM matches.
     /// OTP: `float_instrs.tab` `i_fnegate`.
-    /// Opcode helper for [`Instruction::Fnegate`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Fnegate`].
     fn op_fnegate(
         &mut self,
         src: &FReg,
@@ -25363,7 +25429,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// (same fallback chain as CallExt). The result goes into `dst`;
     /// no call-stack manipulation because this is an inline BIF, not
     /// a function call.
-    /// Opcode helper for [`Instruction::Bif0`] (extracted iter 42 Stage 2).
+    ///
+    /// An MFA neither table serves raises a catchable `error:undef` carrying
+    /// `{M, F, []}`, the same exception [`Self::op_call_ext_user_module_fallback`]
+    /// raises for an unresolvable external call. `bif0` targets are not
+    /// validated at load time, so an unwired BIF slot is reachable from a
+    /// user's `.beam`; `undef` is what OTP shows a program that calls a
+    /// function the node does not have.
+    /// Opcode helper for [`Instruction::Bif0`].
     fn op_bif0(
         &mut self,
         dest: &ExtFunc,
@@ -25455,22 +25528,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
             } else {
-                return Err(InterpError::UnsupportedInstruction {
-                    opcode: 9,
-                    name: "bif0",
-                });
+                return Err(Self::bif0_undef(dest));
             }
         } else {
-            return Err(InterpError::UnsupportedInstruction {
-                opcode: 9,
-                name: "bif0",
-            });
+            return Err(Self::bif0_undef(dest));
         }
         Ok(DispatchStep::Continue)
     }
 
+    /// The `error:undef` a `bif0` whose target no table serves raises.
+    ///
+    /// Arity is 0, so the top stack frame's third element is the empty args
+    /// list -- the same `{M, F, Args, _}` shape `op_call_ext`'s undef site
+    /// builds.
+    fn bif0_undef(dest: &ExtFunc) -> InterpError {
+        trace_dispatch(
+            "Bif0",
+            dest.module.atom().as_str(),
+            dest.function.atom().as_str(),
+            0,
+            DispatchOutcome::Undef,
+        );
+        InterpError::Exception(Exception::undef_with_mfa_no_interner(
+            Term::atom_indexed(dest.module.clone()),
+            Term::atom_indexed(dest.function.clone()),
+            Term::nil(),
+        ))
+    }
+
     /// select_val {src, fail, cases}
-    /// Opcode helper for [`Instruction::SelectVal`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::SelectVal`].
     #[allow(clippy::ptr_arg)]
     fn op_select_val(
         &mut self,
@@ -25553,7 +25640,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// put_list {head, tail, dst} -- build [head | tail]
-    /// Opcode helper for [`Instruction::PutList`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::PutList`].
     fn op_put_list(
         &mut self,
         head: &Operand,
@@ -25567,7 +25654,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// put_tuple {dst, elements} -- build a tuple
-    /// Opcode helper for [`Instruction::PutTuple`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::PutTuple`].
     #[allow(clippy::ptr_arg)]
     fn op_put_tuple(
         &mut self,
@@ -25581,7 +25668,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// get_tuple_element {src, index, dst}
-    /// Opcode helper for [`Instruction::GetTupleElement`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::GetTupleElement`].
     fn op_get_tuple_element(
         &mut self,
         src: &Operand,
@@ -25595,7 +25682,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_tagged_tuple {fail, src, arity, tag}
-    /// Opcode helper for [`Instruction::IsTaggedTuple`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsTaggedTuple`].
     fn op_is_tagged_tuple(
         &mut self,
         fail: &Label,
@@ -25610,7 +25697,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_pid {fail, src}
-    /// Opcode helper for [`Instruction::IsPid`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsPid`].
     fn op_is_pid(
         &mut self,
         fail: &Label,
@@ -25623,7 +25710,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_list {fail, src}
-    /// Opcode helper for [`Instruction::IsList`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsList`].
     fn op_is_list(
         &mut self,
         fail: &Label,
@@ -25636,7 +25723,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// is_nil {fail, src}
-    /// Opcode helper for [`Instruction::IsNil`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsNil`].
     fn op_is_nil(
         &mut self,
         fail: &Label,
@@ -26073,7 +26160,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// swap {a, b} -- swap two registers
-    /// Opcode helper for [`Instruction::Swap`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Swap`].
     fn op_swap(
         &mut self,
         a: &Register,
@@ -26105,7 +26192,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// init_yregs {regs} -- zero the listed Y-register slots
-    /// Opcode helper for [`Instruction::InitYregs`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::InitYregs`].
     fn op_init_yregs(
         &mut self,
         regs: &Vec<u16>,
@@ -26204,7 +26291,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// X[0] = target Pid, X[1] = message.
     /// Returns the message in X[0] per BEAM semantics.
-    /// Opcode helper for [`Instruction::Send`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Send`].
     fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         // Move target and message out of the register file without cloning.
@@ -26435,7 +26522,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Requires ProcessBifCtx to access the self.process's mailbox and signal
     /// queue via the ProcessTable. If self.proc_ctx is None (single-self.process
     /// mode without a scheduler), jump to fail unconditionally.
-    /// Opcode helper for [`Instruction::LoopRec`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::LoopRec`].
     fn op_loop_rec(
         &mut self,
         fail: &Label,
@@ -26547,7 +26634,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// loop_rec_end {start} -- advance mailbox past current; retry
-    /// Opcode helper for [`Instruction::LoopRecEnd`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::LoopRecEnd`].
     fn op_loop_rec_end(
         &mut self,
         start: &Label,
@@ -26577,7 +26664,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// remove_message -- remove the current message from the mailbox
-    /// Opcode helper for [`Instruction::RemoveMessage`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::RemoveMessage`].
     fn op_remove_message(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         if let Some(ctx) = self.proc_ctx.as_mut() {
@@ -26811,7 +26898,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Returns WaitingForMessage so the scheduler can park the self.process.
     /// The `start` label is the LoopRec instruction to resume at.
-    /// Opcode helper for [`Instruction::Wait`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Wait`].
     /// Receive-resume trace. When the running process parks in
     /// (or times out of) a `receive` while it still holds one or more ACTIVE
     /// gen:call aliases (`alias_monitors_out` non-empty -> mid-`gen:call`), emit a
@@ -26919,7 +27006,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab jump/1.
     /// Semantics: goto $Fail (i.e. branch to label unconditionally).
-    /// Opcode helper for [`Instruction::Jump`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Jump`].
     fn op_jump(
         &mut self,
         label: &Label,
@@ -26935,7 +27022,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: erts/emulator/beam/emu/instrs.tab case_end/1.
     /// Semantics: c_p->fvalue = Src; c_p->freason = EXC_CASE_CLAUSE;
     ///            goto find_func_info;
-    /// Opcode helper for [`Instruction::CaseEnd`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::CaseEnd`].
     fn op_case_end(
         &mut self,
         src: &Operand,
@@ -26954,7 +27041,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// The compiler usually guards with is_nonempty_list before get_hd.
     /// DREAM raises badmatch defensively if src is not a cons.
-    /// Opcode helper for [`Instruction::GetHd`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::GetHd`].
     fn op_get_hd(
         &mut self,
         src: &Operand,
@@ -26970,7 +27057,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab get_tl/2.
     /// Semantics: $Tl = CDR(list_val($Src));
-    /// Opcode helper for [`Instruction::GetTl`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::GetTl`].
     fn op_get_tl(
         &mut self,
         src: &Operand,
@@ -26986,7 +27073,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab get_list/3.
     /// Semantics: $Hd = CAR(list_val($Src)); $Tl = CDR(list_val($Src));
-    /// Opcode helper for [`Instruction::GetList`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::GetList`].
     fn op_get_list(
         &mut self,
         src: &Operand,
@@ -27006,7 +27093,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/jit/x86/instr_map.cpp
     /// emit_i_get_map_elements (line 422): binary-search key lookup.
-    /// Opcode helper for [`Instruction::GetMapElements`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::GetMapElements`].
     #[allow(clippy::ptr_arg)]
     fn op_get_map_elements(
         &mut self,
@@ -27020,7 +27107,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// Opcode helper for [`Instruction::HasMapFields`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::HasMapFields`].
     #[allow(clippy::ptr_arg)]
     fn op_has_map_fields(
         &mut self,
@@ -27041,7 +27128,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/ops.tab put_map_assoc ->
     /// i_put_map_assoc; erts_maps_put in erl_map.c.
-    /// Opcode helper for [`Instruction::PutMapAssoc`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::PutMapAssoc`].
     #[allow(clippy::ptr_arg)]
     fn op_put_map_assoc(
         &mut self,
@@ -27063,7 +27150,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/ops.tab put_map_exact ->
     /// sorted_put_map_exact; erts_maps_update in erl_map.c.
-    /// Opcode helper for [`Instruction::PutMapExact`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::PutMapExact`].
     #[allow(clippy::ptr_arg)]
     fn op_put_map_exact(
         &mut self,
@@ -27081,7 +27168,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// is_map {fail, src} -- type-test guard.
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab is_map/2.
-    /// Opcode helper for [`Instruction::IsMap`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsMap`].
     fn op_is_map(
         &mut self,
         fail: &Label,
@@ -27096,7 +27183,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// is_tuple {fail, src} -- type-test guard.
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab is_tuple/2.
-    /// Opcode helper for [`Instruction::IsTuple`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsTuple`].
     fn op_is_tuple(
         &mut self,
         fail: &Label,
@@ -27115,7 +27202,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/select_instrs.tab
     /// i_select_tuple_arity / i_select_tuple_arity2.
-    /// Opcode helper for [`Instruction::SelectTupleArity`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::SelectTupleArity`].
     #[allow(clippy::ptr_arg)]
     fn op_select_tuple_arity(
         &mut self,
@@ -27156,7 +27243,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab i_trim/1.
     /// Semantics: E += Words; E[0] = NIL;
-    /// Opcode helper for [`Instruction::Trim`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Trim`].
     fn op_trim(&mut self, words: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let words = *words as usize;
@@ -27207,7 +27294,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: erts/emulator/beam/emu/instrs.tab i_update_record_copy/5.
     /// Semantics: sys_memcpy(HTOP, tuple_val(Src), size+1); HTOP[offset] = Element;
     ///            Dst = make_tuple(HTOP); HTOP += size+1;
-    /// Opcode helper for [`Instruction::UpdateRecord`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::UpdateRecord`].
     fn op_update_record(
         &mut self,
         size: &u32,
@@ -27276,7 +27363,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// which already calls `now_ms()` each slot -- compute the absolute
     /// deadline. The `timeout` opcode sits at ip+1 (the compiler always
     /// emits it immediately after `wait_timeout`).
-    /// Opcode helper for [`Instruction::WaitTimeout`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::WaitTimeout`].
     fn op_wait_timeout(
         &mut self,
         start: &Label,
@@ -27391,7 +27478,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `timeout()` calls `erts_msgq_set_save_first(c_p)` ("Reset the
     /// save pointer so that the next receive statement will examine the
     /// first message first").
-    /// Opcode helper for [`Instruction::Timeout`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Timeout`].
     fn op_timeout(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         self.alias_trace_receive_event("rcv-timeout", self.process.ip);
@@ -27418,7 +27505,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: erts/emulator/beam/emu/instrs.tab is_nonempty_list/2.
     /// Semantics: if (is_not_list($Src)) { $FAIL($Fail); }
     /// (`is_not_list` tests the list tag, rejecting nil.)
-    /// Opcode helper for [`Instruction::IsNonemptyList`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsNonemptyList`].
     fn op_is_nonempty_list(
         &mut self,
         fail: &Label,
@@ -27438,7 +27525,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: erts/emulator/beam/emu/instrs.tab badrecord/1.
     /// Semantics: c_p->fvalue = $Src; c_p->freason = EXC_BADRECORD;
     ///            goto find_func_info;
-    /// Opcode helper for [`Instruction::BadRecord`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BadRecord`].
     fn op_bad_record(
         &mut self,
         src: &Operand,
@@ -27458,7 +27545,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
     /// Semantics: c_p->catches++; $Y = $Fail;
-    /// Opcode helper for [`Instruction::Catch`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Catch`].
     fn op_catch(
         &mut self,
         y: &u16,
@@ -27510,7 +27597,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// (beam_common.c:730) = TUPLE2(Value, Where) = {Reason, Stack}.
     /// X[2] already holds the symbolic stacktrace, set by
     /// raise_exception (mirrors reg[2] = c_p->ftrace, beam_common.c:543).
-    /// Opcode helper for [`Instruction::CatchEnd`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::CatchEnd`].
     fn op_catch_end(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         // Pop both the catch frame and its module snapshot.
@@ -27572,7 +27659,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: `try` is the same instruction as `catch` at bytecode
     /// level in OTP -- same increment of c_p->catches, same Y storage.
     /// OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
-    /// Opcode helper for [`Instruction::Try`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Try`].
     fn op_try(
         &mut self,
         y: &u16,
@@ -27611,7 +27698,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab try_case/1.
     /// Semantics: $try_end($Y); ASSERT(is_non_value(x(0))); x(0) = x(3);
-    /// Opcode helper for [`Instruction::TryCase`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::TryCase`].
     fn op_try_case(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         // Pop both the try frame and its module snapshot.
@@ -27655,7 +27742,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab try_end/1.
     /// Semantics: c_p->catches--; make_blank($Y);
-    /// Opcode helper for [`Instruction::TryEnd`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::TryEnd`].
     fn op_try_end(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         self.process.catch_stack.pop();
@@ -27697,7 +27784,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// mis-classified `exit`/`throw` re-raises as `error` (corrupting e.g.
     /// `gen_server`'s `{stop, normal, ...}` exit into `{normal, Stacktrace}`).
     ///
-    /// Opcode helper for [`Instruction::Raise`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Raise`].
     fn op_raise(
         &mut self,
         reason: &Operand,
@@ -27729,7 +27816,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab i_make_fun3.
     /// Semantics: allocate ErlFunThing; fill env slots.
-    /// Opcode helper for [`Instruction::MakeFun3`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::MakeFun3`].
     #[allow(clippy::too_many_arguments)]
     fn op_make_fun3(
         &mut self,
@@ -27810,7 +27897,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab i_call_fun.
     /// OTP call_fun semantics: beam_common.c:1650-1706.
-    /// Opcode helper for [`Instruction::CallFun`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::CallFun`].
     fn op_call_fun(
         &mut self,
         arity: &u32,
@@ -28160,7 +28247,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// carries a Lambda or Atom annotation for the JIT; DREAM ignores it.
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab i_call_fun2.
-    /// Opcode helper for [`Instruction::CallFun2`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::CallFun2`].
     fn op_call_fun2(
         &mut self,
         arity: &u32,
@@ -28197,10 +28284,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: erts/emulator/beam/emu/instrs.tab i_apply.
     /// Semantics: M = reg(arity); F = reg(arity+1); call M:F(X[0..arity-1]).
     ///
-    /// At v0.4: only intra-module calls are supported (same module).
-    /// Inter-module calls (e.g. M:F where M is a different loaded module)
-    /// return UnsupportedInstruction; deferred to when module registry lands.
-    /// Opcode helper for [`Instruction::Apply`] (extracted iter 42 Stage 2).
+    /// Cross-module targets resolve through the shared MFA funnel and the
+    /// module table; an unresolvable one signals an autoload or raises
+    /// `error:undef`, never an interpreter fault.
+    /// Opcode helper for [`Instruction::Apply`].
     fn op_apply(&mut self, arity: &u32, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
         // M/F live at X[arity]/X[arity+1] (placed by the caller); read via
@@ -28387,7 +28474,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// behaves identically to CallExt: store result in X[0] and advance IP.
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab i_apply_last.
-    /// Opcode helper for [`Instruction::ApplyLast`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::ApplyLast`].
     fn op_apply_last(
         &mut self,
         arity: &u32,
@@ -28537,7 +28624,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/instrs.tab test_arity/3.
     /// Semantics: if (*tuple_val($Src) != MakeArityVal($Arity)) FAIL.
-    /// Opcode helper for [`Instruction::TestArity`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::TestArity`].
     fn op_test_arity(
         &mut self,
         fail: &Label,
@@ -28564,7 +28651,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// OTP source: erts/emulator/beam/emu/msg_instrs.tab
     /// recv_marker_reserve(Dst) { $Dst = erts_msgq_recv_marker_insert(c_p); }
-    /// Opcode helper for [`Instruction::RecvMarkerReserve`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::RecvMarkerReserve`].
     fn op_recv_marker_reserve(
         &mut self,
         dst: &Register,
@@ -28585,7 +28672,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// recv_marker_bind {marker, reference} -- bind marker to reference.
     ///
     /// No-op at v0.4; the marker optimisation is not implemented.
-    /// Opcode helper for [`Instruction::RecvMarkerBind`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::RecvMarkerBind`].
     fn op_recv_marker_bind(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         self.process.ip += 1;
@@ -28595,7 +28682,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// recv_marker_clear {reference} -- release a receive marker.
     ///
     /// No-op at v0.4.
-    /// Opcode helper for [`Instruction::RecvMarkerClear`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::RecvMarkerClear`].
     fn op_recv_marker_clear(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         self.process.ip += 1;
@@ -28605,7 +28692,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// recv_marker_use {reference} -- activate a reserved marker.
     ///
     /// No-op at v0.4; every receive starts a full queue scan.
-    /// Opcode helper for [`Instruction::RecvMarkerUse`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::RecvMarkerUse`].
     fn op_recv_marker_use(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         self.process.ip += 1;
@@ -28616,7 +28703,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Build a binary match context from `src` (or reuse an existing
     /// context). Branches to `fail` if `src` is not a bitstring.
-    /// Opcode helper for [`Instruction::BsStartMatch3`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsStartMatch3`].
     fn op_bs_start_match3(
         &mut self,
         fail: &Label,
@@ -28629,7 +28716,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// Opcode helper for [`Instruction::BsStartMatch4`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsStartMatch4`].
     fn op_bs_start_match4(
         &mut self,
         fail: &Label,
@@ -28645,7 +28732,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// bs_get_tail {src, dst, live}
     ///
     /// Bind the remaining bits of the match context as a sub-binary.
-    /// Opcode helper for [`Instruction::BsGetTail`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsGetTail`].
     fn op_bs_get_tail(
         &mut self,
         src: &Operand,
@@ -28661,7 +28748,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Run the command list against the match context; branch to `fail`
     /// on any mismatch.
-    /// Opcode helper for [`Instruction::BsMatch`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsMatch`].
     #[allow(clippy::ptr_arg)]
     fn op_bs_match(
         &mut self,
@@ -28676,7 +28763,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// bs_get_position {ctx, dst, live} -- save the match position.
-    /// Opcode helper for [`Instruction::BsGetPosition`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsGetPosition`].
     fn op_bs_get_position(
         &mut self,
         ctx: &Operand,
@@ -28689,7 +28776,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// bs_set_position {ctx, pos} -- restore a saved match position.
-    /// Opcode helper for [`Instruction::BsSetPosition`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsSetPosition`].
     fn op_bs_set_position(
         &mut self,
         ctx: &Operand,
@@ -28703,7 +28790,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// bs_create_bin {fail, alloc, live, unit, dst, segments} --
     /// construct a binary from a typed segment list (OTP 25+ opcode).
-    /// Opcode helper for [`Instruction::BsCreateBin`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsCreateBin`].
     #[allow(clippy::ptr_arg)]
     fn op_bs_create_bin(
         &mut self,
@@ -28722,7 +28809,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Skip command in a command list, but the OTP 28 compiler still
     /// emits standalone bs_skip_bits2 in some binary-decoding paths
     /// (beam_lib.beam is the iter-20 surface).
-    /// Opcode helper for [`Instruction::BsSkipBits2`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsSkipBits2`].
     fn op_bs_skip_bits2(
         &mut self,
         fail: &Label,
@@ -28773,7 +28860,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// legacy fixed-size binary extract from a match context. `bs_match`
     /// (OTP 25+) handles most patterns, but standalone bs_get_binary2
     /// still appears in OTP 28 stdlib modules (peer/prim_file/erlang).
-    /// Opcode helper for [`Instruction::BsGetBinary2`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsGetBinary2`].
     #[allow(clippy::too_many_arguments)]
     fn op_bs_get_binary2(
         &mut self,
@@ -28864,7 +28951,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// the match context in `ms` and bind it in `dst`. Truncated /
     /// malformed input branches to `fail`. The IR has already dropped
     /// the OTP `Live` and `Flags` operands per `ops.tab:1286`.
-    /// Opcode helper for [`Instruction::BsGetUtf8`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsGetUtf8`].
     fn op_bs_get_utf8(
         &mut self,
         fail: &Label,
@@ -28930,7 +29017,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// bs_get_utf16 {fail, ms, flags, dst} -- decode one UTF-16 code
     /// point (single 16-bit word or a surrogate pair) from the match
     /// context in `ms`. Endianness comes from `flags`.
-    /// Opcode helper for [`Instruction::BsGetUtf16`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsGetUtf16`].
     fn op_bs_get_utf16(
         &mut self,
         fail: &Label,
@@ -28948,7 +29035,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `flags`, validate it as a Unicode code point, and bind it as
     /// a small integer. OTP's read + validate_unicode_retract split
     /// is folded here into a single commit-on-success step.
-    /// Opcode helper for [`Instruction::BsGetUtf32`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsGetUtf32`].
     fn op_bs_get_utf32(
         &mut self,
         fail: &Label,
@@ -28965,7 +29052,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// bs_init_writable -- replace X(0) with an empty binary. The size
     /// hint X(0) previously held is discarded; DREAM's immutable binary
     /// representation can't use it.
-    /// Opcode helper for [`Instruction::BsInitWritable`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BsInitWritable`].
     fn op_bs_init_writable(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         dispatch::binary::init_writable(self.process)?;
@@ -28977,7 +29064,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// is_ne_exact {fail, a, b} -- branch to fail if a =:= b.
     /// OTP opcode 44. Inverse of is_eq_exact.
-    /// Opcode helper for [`Instruction::IsNeExact`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsNeExact`].
     fn op_is_ne_exact(
         &mut self,
         fail: &Label,
@@ -28992,7 +29079,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_eq {fail, a, b} -- branch to fail if a /= b (structural ==).
     /// OTP opcode 41. Uses Term::cmp_equiv_eq (numeric coercion).
-    /// Opcode helper for [`Instruction::IsEq`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsEq`].
     fn op_is_eq(
         &mut self,
         fail: &Label,
@@ -29007,7 +29094,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_ne {fail, a, b} -- branch to fail if a == b (structural /=).
     /// OTP opcode 42.
-    /// Opcode helper for [`Instruction::IsNe`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsNe`].
     fn op_is_ne(
         &mut self,
         fail: &Label,
@@ -29022,7 +29109,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_float {fail, src} -- branch to fail if src is not a float.
     /// OTP opcode 46.
-    /// Opcode helper for [`Instruction::IsFloat`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsFloat`].
     fn op_is_float(
         &mut self,
         fail: &Label,
@@ -29036,7 +29123,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_number {fail, src} -- branch to fail if src is neither int nor float.
     /// OTP opcode 47.
-    /// Opcode helper for [`Instruction::IsNumber`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsNumber`].
     fn op_is_number(
         &mut self,
         fail: &Label,
@@ -29050,7 +29137,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_reference {fail, src} -- branch to fail if src is not a reference.
     /// OTP opcode 50.
-    /// Opcode helper for [`Instruction::IsReference`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsReference`].
     fn op_is_reference(
         &mut self,
         fail: &Label,
@@ -29064,7 +29151,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_port {fail, src} -- branch to fail if src is not a port.
     /// OTP opcode 51.
-    /// Opcode helper for [`Instruction::IsPort`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsPort`].
     fn op_is_port(
         &mut self,
         fail: &Label,
@@ -29078,7 +29165,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_binary {fail, src} -- branch to fail if src is not a binary.
     /// OTP opcode 53.
-    /// Opcode helper for [`Instruction::IsBinary`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsBinary`].
     fn op_is_binary(
         &mut self,
         fail: &Label,
@@ -29092,7 +29179,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_function {fail, src} -- branch to fail if src is not a fun.
     /// OTP opcode 77.
-    /// Opcode helper for [`Instruction::IsFunction`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsFunction`].
     fn op_is_function(
         &mut self,
         fail: &Label,
@@ -29106,7 +29193,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_function2 {fail, src, arity} -- fun test with arity check.
     /// OTP opcode 132.
-    /// Opcode helper for [`Instruction::IsFunction2`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsFunction2`].
     fn op_is_function2(
         &mut self,
         fail: &Label,
@@ -29141,7 +29228,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_boolean {fail, src} -- branch to fail if src is not true or false.
     /// OTP opcode 114.
-    /// Opcode helper for [`Instruction::IsBoolean`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsBoolean`].
     fn op_is_boolean(
         &mut self,
         fail: &Label,
@@ -29155,7 +29242,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// is_bitstring {fail, src} -- bitstring test (treated as is_binary at v0.4).
     /// OTP opcode 122.
-    /// Opcode helper for [`Instruction::IsBitstring`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IsBitstring`].
     fn op_is_bitstring(
         &mut self,
         fail: &Label,
@@ -29169,7 +29256,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// badmatch {src} -- raise error:{badmatch, Src}.
     /// OTP opcode 72.
-    /// Opcode helper for [`Instruction::Badmatch`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::Badmatch`].
     fn op_badmatch(
         &mut self,
         src: &Operand,
@@ -29183,7 +29270,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// raw_raise -- re-raise exception from X[0]=class, X[1]=reason, X[2]=trace.
     /// OTP opcode 161.
-    /// Opcode helper for [`Instruction::RawRaise`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::RawRaise`].
     fn op_raw_raise(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         // X[0] = class atom (error/exit/throw), X[1] = reason, X[2] = stacktrace.
@@ -29258,14 +29345,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// pass surfaced this when the boot driver's `Class:Reason:Stack`
     /// catch reported `Stack = []` on every BIF crash even though
     /// `build_stacktrace_term` had produced a populated list at raise.
-    /// Opcode helper for [`Instruction::BuildStacktrace`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::BuildStacktrace`].
     fn op_build_stacktrace(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
 
-    /// Opcode helper for [`Instruction::TryCaseEnd`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::TryCaseEnd`].
     fn op_try_case_end(
         &mut self,
         src: &Operand,
@@ -29278,7 +29365,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Err(InterpError::Exception(exc))
     }
 
-    /// Opcode helper for [`Instruction::IfEnd`] (extracted iter 42 Stage 2).
+    /// Opcode helper for [`Instruction::IfEnd`].
     fn op_if_end(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         // raise error:if_clause
@@ -30473,7 +30560,8 @@ fn drain_signals(
 /// `proc_ctx` carries the process table and the process-aware BIF table.
 /// When `Some`, the loop checks the `ProcessBifTable` as a fallback when
 /// the main `BifTable` has no match for an MFA. When `None`, an unmatched
-/// external call returns `UnsupportedInstruction`.
+/// external call falls back to the module table stashed on the process, and
+/// raises `error:undef` when that cannot serve it either.
 ///
 /// Preemption: the top-level invocation (the one the scheduler
 /// drives per slot) honours the reduction boundary; it yields and handles
@@ -42565,15 +42653,17 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // A.18: apply_fun recursion depth-guard.
+    // apply_fun native-stack guard.
     //
     // apply_fun re-enters dispatch_loop on the native stack per nested fun
     // call. A pathological HO-BIF chain (a fun that itself drives a HO BIF,
     // unbounded) would overflow the OS stack and segfault -- strictly worse
-    // than a typed error. The guard caps nesting at APPLY_FUN_MAX_DEPTH and
+    // than a typed error. `apply_fun_stack_exhausted` refuses to recurse and
     // raises a catchable error:system_limit (OTP's resource-exhaustion
-    // reason) instead. These tests pin: the cap fires gracefully (no crash),
-    // the depth counter is restored after the unwind, and under-cap nesting
+    // reason) instead. These tests pin the APPLY_FUN_MAX_DEPTH backstop half,
+    // which is what a test can drive deterministically without depending on
+    // the running thread's stack size: it fires gracefully (no crash), the
+    // depth counter is restored after the unwind, and under-backstop nesting
     // is unaffected.
     // -----------------------------------------------------------------------
 
@@ -42758,6 +42848,138 @@ mod tests {
                     matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "undef"),
                     "expected error:undef, got {:?}",
                     exc.value
+                );
+            }
+            other => panic!("expected catchable Exception(error:undef), got {other:?}"),
+        }
+    }
+
+    /// A `bif0` naming an MFA no BIF table serves raises a catchable
+    /// `error:undef` carrying `{M, F, []}`, not an interpreter fault.
+    ///
+    /// `bif0` operands are not validated at load time, so an unwired BIF slot
+    /// is reachable from a user's `.beam`. Carrying it as
+    /// `InterpError::UnsupportedInstruction` reached the scheduler's fail-fast
+    /// arm and aborted the whole VM; `undef` is what OTP shows a program that
+    /// calls a function the node does not have.
+    #[test]
+    fn bif0_to_unregistered_mfa_raises_catchable_undef() {
+        use dreamvm_error::Class;
+        let atom_table = make_atom_table();
+        let erlang = atom_table.intern("erlang").unwrap();
+        let missing = atom_table.intern("no_such_zero_arity_bif").unwrap();
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![
+            Instruction::Bif0 {
+                dest: dreamvm_ir::ExtFunc {
+                    module: erlang.clone(),
+                    function: missing.clone(),
+                    arity: 0,
+                    bif_slot: None,
+                },
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+
+        // No proc_ctx: the process-BIF fallback is unreachable, so this takes
+        // the outer `else` arm.
+        let err = run(&mut process, &module, &bif_table, None).unwrap_err();
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(exc.class, Class::Error);
+                assert!(
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "undef"),
+                    "expected error:undef, got {:?}",
+                    exc.value
+                );
+                let (m, f, args) = exc
+                    .synthetic_top_frame
+                    .as_deref()
+                    .expect("undef must synthesise the missing MFA as the top frame");
+                assert!(
+                    matches!(m.view(), ReprView::Atom(a) if a.atom().as_str() == "erlang"),
+                    "top frame module must be the call's module, got {m:?}"
+                );
+                assert!(
+                    matches!(f.view(), ReprView::Atom(a) if a.atom().as_str()
+                        == "no_such_zero_arity_bif"),
+                    "top frame function must be the call's function, got {f:?}"
+                );
+                assert!(
+                    matches!(args.view(), ReprView::Nil),
+                    "a 0-arity call's top frame carries the empty args list, got {args:?}"
+                );
+            }
+            other => panic!("expected catchable Exception(error:undef), got {other:?}"),
+        }
+    }
+
+    /// A slot that wires `ets_bif_table` without the `EtsRegistry` those BIFs
+    /// run against raises a catchable `error:undef` for `ets:F/A`, not an
+    /// interpreter fault.
+    ///
+    /// The bytecode is well-formed and the call site is an ordinary external
+    /// call, so this is not a loader-boundary fault: a VM with no registry
+    /// simply does not serve `ets:F/A`. Carrying it as an `InterpError` reached
+    /// the scheduler's fail-fast arm and aborted the VM.
+    #[test]
+    fn ets_bif_without_registry_raises_catchable_undef() {
+        use dreamvm_error::Class;
+        let atom_table = Arc::new(make_atom_table());
+        let ets = atom_table.intern("ets").unwrap();
+        let delete = atom_table.intern("delete").unwrap();
+        let bif_table = BifTable::new();
+        let ets_bif_table = dreamvm_ets::EtsBifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let module = minimal_module(vec![
+            Instruction::CallExt {
+                arity: 1,
+                dest: dreamvm_ir::ExtFunc {
+                    module: ets.clone(),
+                    function: delete.clone(),
+                    arity: 1,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ]);
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        // The mis-wiring under test: a table with nothing behind it.
+        ctx.ets_bif_table = Some(&ets_bif_table);
+        assert!(ctx.ets_registry.is_none());
+
+        let mut process = make_process();
+        process.x_regs[0] = Term::atom_indexed(atom_table.intern("some_table").unwrap());
+        process.ip = 0;
+
+        let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
+        match err {
+            InterpError::Exception(exc) => {
+                assert_eq!(exc.class, Class::Error);
+                assert!(
+                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "undef"),
+                    "expected error:undef, got {:?}",
+                    exc.value
+                );
+                let (m, f, args) = exc
+                    .synthetic_top_frame
+                    .as_deref()
+                    .expect("undef must synthesise the missing MFA as the top frame");
+                assert!(
+                    matches!(m.view(), ReprView::Atom(a) if a.atom().as_str() == "ets"),
+                    "top frame module must be `ets`, got {m:?}"
+                );
+                assert!(
+                    matches!(f.view(), ReprView::Atom(a) if a.atom().as_str() == "delete"),
+                    "top frame function must be the call's function, got {f:?}"
+                );
+                assert!(
+                    matches!(args.view(), ReprView::Cons(_, _)),
+                    "the top frame carries the actual args list, got {args:?}"
                 );
             }
             other => panic!("expected catchable Exception(error:undef), got {other:?}"),

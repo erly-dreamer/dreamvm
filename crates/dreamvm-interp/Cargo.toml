@@ -119,6 +119,15 @@ imbl = { workspace = true }
 # Inline-backed scratch buffer for the get_map_elements multi-key resolve
 # (dispatch/maps.rs). Same dep dreamvm-term already uses for inline tuples.
 smallvec = { version = "1", features = ["union"] }
+# Native-stack headroom probe for the synchronous `apply_fun` re-entry guard
+# (see `apply_fun_stack_exhausted`). External-fun fallbacks and direct
+# `BifProcess::apply_fun` callers re-enter `dispatch_loop` on the machine
+# stack; the bound that matters there is bytes remaining on THIS thread, not a
+# level count, and `stacker::remaining_stack()` reports it whatever the thread
+# stack size and build profile. Same probe `dreamvm-jit-cranelift` uses for its
+# JIT re-entry guard, non-optional here because the guarded path is not
+# feature-gated.
+stacker = "0.1"
 thiserror = { workspace = true }
 # tokio::runtime::Handle::current() is called in the port-BIF intercept
 # (try_intercept_port) to get the tokio handle for spawn_executable port opens
