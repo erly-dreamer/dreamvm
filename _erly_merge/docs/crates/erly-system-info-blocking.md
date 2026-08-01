@@ -124,10 +124,19 @@ What this crate adds on top of the codec:
 ### Re-exports
 
 Every workspace type this crate's public surface hands a caller is
-nameable from the crate root, so nobody needs a second dependency to
-spell something they were given (enforced by
-`cargo xtask check-reexports`).
+nameable from the crate root -- including the types reachable one
+step further in, as a public field or variant payload of a type the
+client itself hands over -- so nobody needs a second dependency to
+spell something they were given (`cargo xtask check-reexports`
+enforces the first step of that; the second is reviewed).
 
+- The `erly-system-info` codec surface, including the four types that
+  are reachable only one step in: `CpuTopologyVariant` (the payload of
+  `SystemInfoKey::CpuTopologyVariant`, so `system_info` cannot be
+  called with that key without it), and `DynamicTrace`,
+  `MultiSchedulingStatus`, `SystemLogger` (payloads of
+  `SystemInfoValue` variants and fields of the `SystemInfo` struct
+  `system_info_many` returns).
 - `ConnectOptions`, `DistBlockingError`, `DistConnection` (from
   `erly-erldist-blocking`) -- `DistBlockingError` is the `Connect` error
   payload; `DistConnection` is what the client's own generic parameter

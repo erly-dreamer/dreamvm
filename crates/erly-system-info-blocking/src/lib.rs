@@ -103,14 +103,22 @@ pub use error::SystemInfoClientError;
 // Re-export the sans-io sibling's typed shapes per ADR 0017's API-
 // stability commitment: the surface matches the pre-split
 // `erly-system-info`.
+//
+// Four of these are reachable only one step in, as payloads of a type
+// the client's own signatures name. `CpuTopologyVariant` is the payload
+// of `SystemInfoKey::CpuTopologyVariant`, so a caller cannot build that
+// key -- and cannot call `system_info` with it -- without naming the
+// type. `DynamicTrace`, `MultiSchedulingStatus` and `SystemLogger` are
+// payloads of `SystemInfoValue` variants and fields of the `SystemInfo`
+// struct `system_info_many` returns.
 pub use erly_system_info::{
-    BuildKind, EmuFlavor, Endianness, ErrorKey, MaxHeapSize, MaxHeapSizeOptions,
-    MaxHeapSizeSettings, MemorySnapshot, MemoryType, MicrostateAccountingAction,
-    MultiSchedulingBlockState, MultiSchedulingState, NodeFilter, NodeInfo, NodeTypeInfo,
-    NodesInfoOptions, OsFamily, OsType, OsVersion, RpcEnvelope, SchedulerWallTime,
-    SequentialTracer, Snif, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious,
-    SystemInfo, SystemInfoError, SystemInfoKey, SystemInfoValue, TermDescription, TimeOffset,
-    TimeWarpMode,
+    BuildKind, CpuTopologyVariant, DynamicTrace, EmuFlavor, Endianness, ErrorKey, MaxHeapSize,
+    MaxHeapSizeOptions, MaxHeapSizeSettings, MemorySnapshot, MemoryType,
+    MicrostateAccountingAction, MultiSchedulingBlockState, MultiSchedulingState,
+    MultiSchedulingStatus, NodeFilter, NodeInfo, NodeTypeInfo, NodesInfoOptions, OsFamily, OsType,
+    OsVersion, RpcEnvelope, SchedulerWallTime, SequentialTracer, Snif, StatisticsKey,
+    StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoError, SystemInfoKey,
+    SystemInfoValue, SystemLogger, TermDescription, TimeOffset, TimeWarpMode,
 };
 
 // Re-export upstream dist / connection types callers compose with.

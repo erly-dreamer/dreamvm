@@ -126,7 +126,9 @@ Re-exports from `erly-system-info`: all typed shapes and codec-public types
 `NodesInfoOptions`, `SequentialTracer`, `Snif`, `MaxHeapSize`,
 `MaxHeapSizeOptions`, `MaxHeapSizeSettings`, `SystemFlag`,
 `SystemFlagPrevious`, `TimeOffset`, `SystemInfoError`,
-`ErrorKey`, `TermDescription`, and the remaining value and option types).
+`ErrorKey`, `TermDescription`, `CpuTopologyVariant`, `DynamicTrace`,
+`MultiSchedulingStatus`, `SystemLogger`, and the remaining value and
+option types).
 Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
 `HandshakeRole`, `PeerInfo`; `ConnectOptions` from `erly-erldist-tokio`;
 `ClosedReason` and `ShutdownResult` from `erly-rpc-tokio`; `SpawnNotNegotiated`
@@ -137,10 +139,19 @@ from `erly-rpc` so callers of `close()` / `NodeDown { reason, .. }` /
 ### Re-exports
 
 Every workspace type this crate's public surface hands a caller is
-nameable from the crate root, so nobody needs a second dependency to
-spell something they were given (enforced by
-`cargo xtask check-reexports`).
+nameable from the crate root -- including the types reachable one
+step further in, as a public field or variant payload of a type the
+client itself hands over -- so nobody needs a second dependency to
+spell something they were given (`cargo xtask check-reexports`
+enforces the first step of that; the second is reviewed).
 
+- The `erly-system-info` codec surface, including the four types that
+  are reachable only one step in: `CpuTopologyVariant` (the payload of
+  `SystemInfoKey::CpuTopologyVariant`, so `system_info` cannot be
+  called with that key without it), and `DynamicTrace`,
+  `MultiSchedulingStatus`, `SystemLogger` (payloads of
+  `SystemInfoValue` variants and fields of the `SystemInfo` struct
+  `system_info_many` returns).
 - `ConnectOptions`, `DistTokioError` (from `erly-erldist-tokio`) --
   `DistTokioError` is the `Connect` error payload; `ConnectOptions` is a
   `connect` argument.
