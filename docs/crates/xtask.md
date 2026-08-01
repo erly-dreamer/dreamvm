@@ -161,6 +161,21 @@ Fixture management:
 
 Reporting + lifecycle:
 
+- `capture-native-code`: load one exact raw `.beam`, take only the
+  `RuntimeIdentity` from a strict reference artifact manifest, and construct a
+  fresh static key with the current compiler and target policy. The first
+  command accepts only an exact Entry label. It compiles that function through
+  both the static object and finalized live JIT producers, requires their
+  source identity, definition, MFA navigation, backend family, comparison key,
+  recipe, source table, semantic decisions, canonical completed CLIF, and
+  Cranelift version to match, then persists both strict records through
+  `NativeDiagnosticDirectory`. The reference helper and BIF ABI fingerprints
+  must match the inventories linked into xtask before compilation. The output
+  path must be absent or empty before compilation. Producer policy, placement,
+  and final bytes remain deliberately tier-specific. Each record publication
+  is atomic, but the two publications are not one filesystem transaction. An
+  I/O failure may leave the first complete record, so retry into another empty
+  directory after resolving the failure.
 - `inspect-native-code`: decode exactly one strict native diagnostic record
   and select one definition by exact entry label, role, and artifact or
   comparison digest when the record carries one. It renders producer and
@@ -209,10 +224,12 @@ Reporting + lifecycle:
   schedule processes, or speak distribution. The oracles it generates
   pin the *consuming* crates' behaviour; xtask itself has nothing for
   an oracle to assert against.
-- **Diagnostic production or storage.** `inspect-native-code` reads one
-  caller-selected record and writes only a temporary raw binary for the
-  duration of disassembly. Native compiler adapters own record production,
-  and callers own durable storage and naming.
+- **Diagnostic evidence construction or storage policy.** The compiler
+  adapters own record evidence and `dreamvm-native-code` owns canonical
+  storage and naming. xtask owns only the explicit maintainer orchestration
+  that selects one Entry definition, verifies the matched pair, and invokes
+  those existing boundaries. It does not define another codec, filename,
+  compiler observer, or general dump registry.
 - **Compiler reimplementation.** Fixture compilation is delegated
   entirely to `erlc` (and future `elixirc`/`gleam`) via `mise exec`.
   The `gen-fixtures` path is a thin shell driver.
@@ -250,6 +267,9 @@ Reporting + lifecycle:
   byte-compares canonical recompilation when a release or fixture change needs
   the stronger check.
 - `prune-worktrees` never deletes the worktree it runs from.
+- `capture-native-code` refuses a populated output directory, non-Entry roots,
+  missing or multiply observed definitions, and any mismatch in the shared
+  lowering dimensions before it persists either side of the pair.
 - The load-bearing pure logic (layer-map coverage, upward-violation
   detection, `bif-gap-sweep` caller-union and known-BIF aggregation,
   the wants_process dual-spelling scan, fixture provenance triggers,
@@ -264,7 +284,13 @@ Reporting + lifecycle:
   snippets covering both `#[bif(...)]` and
   `#[dreamvm_bif_macro::bif(...)]` spellings), the provenance
   drift-trigger and hash helpers, the worktree-porcelain parser, the
-  argument parser, and the current-worktree protection predicate.
+  argument parsers, capture output precondition, and the current-worktree
+  protection predicate.
+- **Real native capture.** The committed `jit_bitmatch:sum32/2` fixture is
+  loaded and lowered with the complete built-in BIF table. Its static and live
+  `.ndg` records are decoded, checked across every required matched dimension,
+  and passed through the inspector renderer without starting an external
+  disassembler.
 - **No differential oracle for xtask itself.** Per ADR 0008's
   "Optional" category, xtask has no independently-BEAM-observable
   behaviour; the oracle discipline applies to the crates it generates
@@ -291,6 +317,11 @@ never part of any shipped crate's compiled output.
   (`dreamvm-bif-lists`, `-maps`, `-crypto`, `-asn1`, `-inet`, `-ssl`,
   `-file`, `dreamvm-persistent-term`): linked so the registry
   integrity checks and `bif-gap-sweep` walk the real BIF surface.
+- `dreamvm`, `dreamvm-atom-table`, `dreamvm-ir`,
+  `dreamvm-jit-cranelift`, and `dreamvm-native-code`: assemble the complete BIF
+  inventory, strictly lower one raw module, invoke the two existing diagnostic
+  producers, validate their match contract, and persist their canonical
+  records.
 - `erly-beam-format`: parse OTP `.beam` ImpT/ExpT chunks in
   `bif-gap-sweep`.
 - `sha2` / `digest`: source-file hashing for fixture provenance.

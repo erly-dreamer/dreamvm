@@ -3,12 +3,14 @@
 - **Lever**: use a completed deterministic AOT object and manifest as an
   offline view of shared lowering and backend output, then add a live JIT view
   only when a named optimization question requires it.
-- **Status**: active maintainer diagnostic contract; implementation remains
-  incomplete and no AOT user workflow exists.
+- **Status**: active maintainer diagnostic workflow; matched capture and
+  inspection exist, optimization-transfer proof remains open, and no AOT user
+  workflow exists.
 - **Current state**: deterministic complete-module objects and manifests,
   generated static linking, exact runtime registration, and retained execution
-  exist for the baseline target. The missing product is a source-attributed,
-  per-definition diagnostic view and a proof that an optimization found there
+  exist for the baseline target. `capture-native-code` now produces matched,
+  source-attributed static and finalized-live records for one exact Entry
+  definition. The missing product is a proof that an optimization found there
   transfers through shared lowering to live JIT code.
 - **Safe/unsafe**: object and metadata inspection is safe and offline. Reading
   finalized JIT bytes and executing them remain inside the existing
@@ -47,8 +49,7 @@ code.
 
 ## Current boundary
 
-The landed seam is enough to perform object-side inspection and define the
-remaining paired comparison:
+The landed seam performs the first paired comparison:
 
 - `ArtifactModulePlan` retains the complete `PersistentArtifactKey`, orders a
   closed value-only definition graph, and identifies each definition by BEAM
@@ -59,31 +60,27 @@ remaining paired comparison:
   specialized, SCC, fused, tail, or wrapper lowering shape;
 - every current JIT body and wrapper submits completed CLIF through the same
   backend-neutral definition function; and
-- focused tests prove canonical recipe topology and matching live-compiler
-  definition counts for the initial graph shapes.
+- compile-scoped observers retain dense BEAM and synthetic source attribution,
+  semantic lowering decisions, completed CLIF, VCode, exact bytes, frame data,
+  relocations, and final placement without changing ordinary compilation; and
+- `cargo xtask capture-native-code` strictly loads one raw module, derives a
+  current key from a reference runtime identity, compiles one exact Entry
+  definition through static and live producers, verifies the shared evidence,
+  and persists both canonical `.ndg` records.
 
-The complete object emitter now consumes every current recipe family and
-retains per-definition code sizes, materials, local contexts, and relocations
-in the manifest. The current gaps are more precise:
+The complete object emitter consumes every current recipe family and retains
+per-definition code sizes, materials, local contexts, and relocations in the
+manifest. The diagnostic records add the evidence intentionally excluded from
+that runtime manifest. The current gaps are now:
 
 - the artifact planner retains only rejected entry labels, not exact rejection
   reasons;
-- the manifest does not retain completed CLIF, type-fact consumption, guard or
-  helper decisions, or BEAM-to-machine source ranges;
-- `DREAM_JIT_DUMP_DIR` records MFA, a process-local `FuncId`, pre-codegen CLIF,
-  and finalized bytes when a precise perf-map range is available, but it does
-  not join those values to raw-BEAM, artifact, definition-role, or recipe
-  identity; and
-- the sharing tests compare definition topology and counts, not canonical
-  completed CLIF plus semantic lowering decisions for the same definition.
-
-The implementation already carries original BEAM instruction indices through
-the `source_ips` inputs used by ordinary, recursive, fused, and tail lowering.
-Cranelift leaves compiled code in its `Context` after module definition, while
-DREAM's shared seam currently clears that context immediately. The narrow
-implementation seam is therefore to attach source locations during lowering
-and invoke an optional definition observer after `define_function` and before
-`clear_context`.
+- the first orchestration command accepts only the Entry role and does not yet
+  construct roots for tail, fused, or wrapper definitions;
+- planner rejection diagnostics remain outside this first successful-definition
+  workflow; and
+- no inspected optimization has yet passed the static hypothesis, matched live
+  code shape, correctness, activation, and quiet-host measurement sequence.
 
 ## Optimization-transfer boundary
 
@@ -145,41 +142,35 @@ build profile, feature/capability set, emitter command, workload command, and
 tool versions. Record `rustc -vV` and the versions of the object-inspection
 tools. Hash the input, manifest, object, and every retained dump.
 
-The minimum offline capture for the initial x86_64 Linux ELF target is
-command-shaped as follows. Copy the exact current generated-build or focused
-emitter invocation into the experiment record rather than treating this
-example as an invocable public AOT interface.
+The initial x86_64 Linux ELF capture is an invocable maintainer command. The
+reference manifest contributes only its exact `RuntimeIdentity`; the command
+recomputes compiler, schema, target, and codegen policy from the current tree
+and the exact raw BEAM input.
 
 ```console
-# Run the current internal emission path twice from identical inputs.
-<exact object-emitter command for repeat-a>
-<exact object-emitter command for repeat-b>
+cargo xtask capture-native-code module.beam \
+  --runtime-manifest reference.manifest \
+  --entry-label <exact-entry-label> \
+  --role entry \
+  --output <absent-or-empty-directory>
 
-sha256sum -- module.beam module.manifest module.o
-readelf -W -h -S -s -r module.o > module.readelf.txt
-objdump -drw -Mintel --no-show-raw-insn module.o > module.objdump.txt
+sha256sum -- module.beam <output-directory>/*.ndg
 ```
 
-The two independent emissions must produce identical manifest and object
-digests before the object is used as reproducibility evidence. Preserve the
-unnormalized tool output. A derived view may remove addresses or section
-offsets for readability, but it must name the normalizer and retain the raw
-input and digest.
-
-The current live JIT diagnostic is opt-in:
-
-```console
-DREAM_JIT_DUMP_DIR=<empty-dump-directory> <exact focused workload command>
-```
-
-It writes CLIF plus finalized `.bin`/`.meta` files when code-size discovery is
-available. For a function-bounded machine-code comparison, the metadata must
-say `size_source: perf-map` and `truncated: false`; the `/proc/self/maps`
-fallback can include unrelated following code and is not valid evidence for
-function size or byte equality. Use the exact `objdump` command written into
-the `.meta` file, preserve activation counters separately, and record the host
-kernel, CPU, affinity, scheduler settings, environment controls, and workload
-result.
+The command refuses a populated output directory and persists nothing until
+both producers return exactly one definition record with matching source and
+definition identity, MFA navigation, backend family, comparison key, recipe,
+source table, semantic decisions, canonical completed CLIF, and Cranelift
+version. It also rejects a reference runtime whose helper or BIF ABI fingerprint
+does not match the inventories linked into the capture executable. Static PIC
+policy, live host ISA policy, placement, relocations, and final bytes may differ
+and remain visible. Repeat the capture into a second empty directory when exact
+producer reproducibility is part of the question. Preserve both raw record
+sets and their digests. Each `.ndg` publication is atomic, but the two-file
+capture is not a transactional filesystem pair. An I/O failure may leave the
+first valid record in the otherwise dedicated directory; do not treat that
+partial output as a comparison pair, and retry into a new empty directory
+after fixing the failure.
 
 One independently versioned diagnostic record can be inspected with exact
 definition selectors:
@@ -199,11 +190,12 @@ fixed zero address and retains the selected tool's complete version output.
 The default tool is `objdump`; use `--objdump` to pin an experiment tool.
 MFA text appears only as navigation and does not select a definition.
 
-Compiler adapters persist records only through an explicitly opened or
-created diagnostic directory. The storage name is fixed ASCII derived from
-the diagnostic schema, exact raw-BEAM source, live or static product, producer
-fingerprint, artifact or live comparison identity, entry label, and definition
-role. Rejections occupy a distinct role-free namespace. The writer completes
+The maintainer capture command persists records only through an explicitly
+created diagnostic directory after its matched-pair checks pass. The storage
+name is fixed ASCII derived from the diagnostic schema, exact raw-BEAM source,
+live or static product, producer fingerprint, artifact or live comparison
+identity, entry label, and definition role. Rejections occupy a distinct
+role-free namespace. The writer completes
 and syncs a create-new temporary file in the same directory, then atomically
 creates the final `.ndg` name without replacement. Repeating the exact payload
 is idempotent. A different payload or non-file under the same identity is an
@@ -311,14 +303,12 @@ Advance only as far as the current optimization question needs:
 
 1. **Manual offline inspection.** Retain the current object and manifest and
    use `sha256sum`, `readelf`, and `objdump` for an immediate focused question.
-2. **One-definition extraction.** Add the planned deterministic command that
-   selects one artifact digest plus entry-label/role and emits its decision
-   record, CLIF, symbol, attributed section bytes, relocations, and tool
-   provenance. Keep the raw object as the authority.
-3. **Paired live capture.** Only for a JIT-versus-AOT codegen question, extend
-   diagnostics enough to map one live JIT definition to the same raw-source and
-   typed-definition identity. Reuse `DREAM_JIT_DUMP_DIR`; do not add a service
-   or stable application telemetry API.
+2. **One-definition extraction.** Use `capture-native-code` for one exact Entry
+   label and inspect either resulting record with `inspect-native-code`.
+3. **Paired live capture.** The same capture command maps the finalized live
+   definition to the exact raw-source, typed-definition, comparison-key,
+   source-attribution, and shared-lowering evidence of the static side. Keep
+   this opt-in maintainer path outside runtime telemetry.
 4. **Optimization-transfer proof.** Use the existing focused correctness tests,
    activation assertions, counter scripts, and quiet-host runbook to test the
    mechanism suggested by the static diff in both AOT and JIT. Record a

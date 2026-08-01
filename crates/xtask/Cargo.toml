@@ -17,6 +17,7 @@ digest = { workspace = true }
 # (ADR 0001 exempts it from runtime layer rules), so pulling these
 # runtime crates here is intentional.
 erly-beam-format = { workspace = true }
+erly-symbols = { workspace = true }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
@@ -34,6 +35,10 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # BifTable::new() panic during cargo test.
 dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm = { path = "../dreamvm" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
 dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 
@@ -45,6 +50,7 @@ syn = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 
 [lints]
 workspace = true
