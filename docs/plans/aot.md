@@ -42,7 +42,10 @@ certification is still open. One ordinary generated workload now proves
 retained AOT, cold typed bytecode, and hot dynamic JIT produce the pinned OTP
 result while tier-specific counters prove which path executed. A generated
 release also proves a retained self-tail loop crosses a scheduler slot with the
-same exact reduction charge as typed bytecode fallback. Typed-hot retained
+same exact reduction charge in retained AOT and the dynamic JIT. Seven
+zero-iteration calls to the same definition stay in the interpreter and match
+their retained AOT reference before the eighth call activates the JIT.
+Typed-hot retained
 fused recursion now parks its
 native continuation and resumes through the exact retained wrapper instead of
 reconstructing interpreter frames at every scheduler slot. Focused `mf/1` and
@@ -160,7 +163,9 @@ product-decision gate is complete.
 > bytecode wrapper, and preserves the pinned C BEAM field values.
 > The retained `callext_bif_loop:run/2` self-tail loop also crosses a scheduler
 > slot in the generated release, preserves the pinned result, and charges the
-> exact same reductions as typed bytecode for a raw-source-mismatched generation.
+> exact same reductions as the eighth, dynamically compiled call of a
+> raw-source-mismatched generation. Seven preceding zero-iteration calls stay
+> cold and match a retained AOT zero-iteration reference.
 > Typed-hot retained `rec_mutual:mf/1` and `mg/1` fused entries preserve their
 > exact continuation member across scheduler slots, re-enter the retained
 > wrapper natively, and match typed bytecode results and reductions. Static
@@ -252,8 +257,14 @@ product-decision gate is complete.
   the pinned `erlang:++/2` implementation through the generated executable's
   indirect runtime-helper table, completes natively, and preserves the pinned
   C BEAM list result. At scheduler-scale depth, that retained loop crosses a
-  slot and charges the exact same reductions as exact-source typed fallback,
-  which cannot enter retained text. A retained `map_ops_test:assoc_guarded/3`
+  slot and charges the exact same reductions as the eighth dynamic-JIT call.
+  Seven preceding zero-iteration calls to the same definition stay in the
+  exact-source interpreter and match a retained AOT zero-iteration reference.
+  Tier counters prove that the mismatched generation cannot enter retained
+  text, that the cold calls do not compile, and that the scheduler-scale call
+  completes dynamically. The split is necessary because each interpreted
+  self-tail backedge is another hotness observation. A retained
+  `map_ops_test:assoc_guarded/3`
   entry invokes `put_map_assoc` through that table, preserves an existing
   field, inserts the requested field, and returns the heap-owned map to bytecode
   with the pinned C BEAM result. A real `trace_events:call_add/2` artifact
@@ -325,7 +336,7 @@ ownership and publication invariants that C BEAM does not expose.
 | --- | --- | --- | --- |
 | Supported instructions | Retained arithmetic, BIF tail calls, bit syntax, select cases, literals, operand vectors, and map association match pinned C BEAM. The ordinary arithmetic case also runs the same exact-source semantics cold in the interpreter and hot in the dynamic JIT, with mode counters proving all three paths. | Dynamic JIT and interpreter equivalence tests cover the currently admitted instruction families and require real native compilation. | The three-mode generated proof is one ordinary fixnum family, not an exhaustive cross-product of every supported instruction and material family. |
 | Errors | Recursive retained guard replay preserves pinned `error:badarith`; rejected fun and stacktrace entries preserve pinned typed-bytecode behavior. | JIT exception and deopt tests cover native guard, unwind, and replay contracts. | Native error modes do not yet have one generated interpreter/JIT/AOT matrix. |
-| Reductions | A retained self-tail loop and exact-source typed fallback report equal reductions across a scheduler slot. | Dynamic JIT versus interpreter tests cover straight-line, branch, inline, and recursive accounting; retained fused recursion has exact result and reduction coverage across resumes. | One generated workload has not yet compared reductions across all three execution modes. |
+| Reductions | Seven zero-iteration exact-source calls stay in the interpreter and match a retained AOT reference. The eighth call activates the dynamic JIT, crosses a scheduler slot, and matches the retained scheduler-scale result and reductions. Tier counters prove each execution mode. Interpreted self-tail backedges count as hotness observations, so using scheduler-scale work for cold warmup would compile during the first invocation. | Dynamic JIT versus interpreter tests cover straight-line, branch, inline, and recursive accounting; retained fused recursion has exact result and reduction coverage across resumes. | None for the exact self-tail accounting contract. General recursive SCC bursts remain explicitly approximate outside typed-hot retained resume. |
 | Closures and local-context ownership | Captured-fun construction can have a retained catalog entry while callable dispatch stays typed with zero native attempts; rejected badarity construction also stays typed. Retained recursive and fused wrappers execute with their linked local contexts, and operand material returns generation-owned terms. | Complete recursive groups, shared fused bodies, shared call-out material ownership, and generation lifetime are pinned directly. | Closure creation is not admitted to native execution, so there is no supported retained-closure execution claim. |
 | Tracing and deopt | Process call tracing keeps ordinary and recursive retained entries on typed bytecode. Ordinary and recursive specialization misses replay to the pinned result, including recursive error replay. | Whole-group demotion and fresh-epoch recovery are pinned for recursive and fused publication. | Broader trace modes and deopt shapes remain open. |
 | Reload and old code | A generated release runs old and replacement generations with pinned C BEAM results and proves old code does not enter retained text. | Reload, delete, purge, VM handoff, exact-generation rejection, and fresh binding after epoch reset cover ordinary, recursive, and fused entries. | The generated old-code proof is one ordinary entry; broader generated recursive and fused old-code matrices remain open. |
@@ -606,8 +617,12 @@ Generated-release runtime-helper coverage proves a retained self-tail loop
 repeatedly calls `erlang:++/2` through the executable's indirect helper table,
 completes natively, crosses a scheduler slot, and preserves the pinned C BEAM
 list result. The same generated executable runs a raw-source-mismatched
-generation through typed bytecode without entering retained text and requires
-its exact reduction total to equal the retained path.
+generation seven times through cold typed bytecode with zero iterations and
+once through the dynamic JIT at scheduler-scale depth. Each cold call matches
+the retained zero-iteration result and reduction total. The hot call matches
+the retained scheduler-scale result and reduction total. Counters prove those
+tier choices and exclude retained text. Self-tail backedges contribute hotness,
+so the cold calls deliberately stop before the backedge.
 Generated-release map coverage proves a retained guarded entry accepts a
 heap-owned map, performs `put_map_assoc` through the indirect helper table, and
 returns the complete update to bytecode with the pinned C BEAM field values.

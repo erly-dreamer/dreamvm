@@ -609,6 +609,18 @@ metadata; the static catalog is consulted through a non-cloning predicate on
 each resume, while only the initial yield attaches one shared site table.
 Epoch reset rejects a stale parked state before native entry or charging.
 
+A generated-release proof covers the exact self-tail contract across all three
+execution modes. Retained `callext_bif_loop:run/2` completes through AOT and
+crosses a 4,000-reduction scheduler slot. A raw-source-mismatched generation
+then runs seven zero-iteration calls through cold typed bytecode on one
+persistent scheduler; each matches a retained AOT zero-iteration reference.
+Its eighth call activates the dynamic JIT, crosses the scheduler slot, and
+matches the retained scheduler-scale result and exact reduction total. Static,
+dynamic, and cache-insertion counters prove the selected mode. Interpreted
+self-tail backedges contribute hotness observations, so the cold calls stop
+before the backedge rather than compiling during the first scheduler-scale
+invocation.
+
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
 estimate. The bounded `mf/1` and `ta/1` completion paths above are exact. Deeper
 burst and yield paths are preemptible and fair, but their accounting is not yet

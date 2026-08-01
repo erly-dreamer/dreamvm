@@ -4896,7 +4896,7 @@ mod tests {
     enum StaticExecutionExpectation {
         Native,
         NativeThreeModeCertified,
-        NativeReductionCertified,
+        NativeThreeModeReductionCertified,
         Deoptimized,
         DeoptimizedException,
         TypedFallback,
@@ -5370,6 +5370,24 @@ mod tests {
             .copied()
             .map(|argument| format!("\x20           {},\n", argument.generated_source()))
             .collect::<String>();
+        let cold_generated_args = case
+            .args
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, argument)| {
+                let argument = if matches!(
+                    case.execution,
+                    StaticExecutionExpectation::NativeThreeModeReductionCertified
+                ) && index == 0
+                {
+                    StaticExecutionArgument::Integer(0)
+                } else {
+                    argument
+                };
+                format!("\x20           {},\n", argument.generated_source())
+            })
+            .collect::<String>();
         let expected_result = format!("{:?}", case.expected_result);
         let exact_source_fallback_source = if case.exact_source_fallback {
             match case.execution {
@@ -5446,39 +5464,106 @@ mod tests {
                      \x20   );\n"
                 )
                     .to_owned(),
+                StaticExecutionExpectation::NativeThreeModeReductionCertified => (
+                    "\x20   vm.load_bytes(include_bytes!(concat!(\n\
+                     \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
+                     \x20       \"/.dreamvm/aot-test/variant.beam\",\n\
+                     \x20   ))).unwrap();\n\
+                     \x20   let fallback_attempts_before =\n\
+                     \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
+                     \x20   let fallback_completions_before =\n\
+                     \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
+                     \x20   let dynamic_completions_before =\n\
+                     \x20       dreamvm_jit_cranelift::dynamic_entry_native_completions();\n\
+                     \x20   let insertions_before =\n\
+                     \x20       dreamvm_jit_cranelift::jit_cache_insertions();\n\
+                     \x20   let mut dynamic_scheduler = vm.build_persistent_scheduler();\n\
+                     \x20   let dynamic_module_name = dynamic_scheduler\n\
+                     \x20       .atom_table().intern(\"__MODULE__\").unwrap();\n\
+                     \x20   let dynamic_function = dynamic_scheduler\n\
+                     \x20       .atom_table().intern(\"__FUNCTION__\").unwrap();\n\
+                     \x20   let dynamic_module = dynamic_scheduler.module_table()\n\
+                     \x20       .get(&dynamic_module_name).unwrap().as_ref().clone();\n\
+                     \x20   let metrics = dynamic_scheduler\n\
+                     \x20       .vm_registries().runtime_metrics.clone();\n\
+                     \x20   let mut run_variant = |args| {\n\
+                     \x20       let reductions_before = metrics.reductions_total();\n\
+                     \x20       let pid = dynamic_scheduler.spawn(\n\
+                     \x20           dynamic_module.clone(),\n\
+                     \x20           dreamvm_sched::EntryPoint {\n\
+                     \x20               function: dynamic_function.clone(),\n\
+                     \x20               args,\n\
+                     \x20           },\n\
+                     \x20           dreamvm_sched::SpawnOpts::default(),\n\
+                     \x20       );\n\
+                     \x20       let result = dynamic_scheduler.run_entry(&pid).unwrap();\n\
+                     \x20       let reductions_after = metrics.reductions_total();\n\
+                     \x20       let reductions = reductions_after\n\
+                     \x20           .checked_sub(reductions_before)\n\
+                     \x20           .expect(\"runtime reduction metric must be monotonic\");\n\
+                     \x20       (result, reductions)\n\
+                     \x20   };\n\
+                     \x20   for cold_call in 1..=7 {\n\
+                     \x20       let (interpreted, interpreted_reductions) = run_variant(vec![\n\
+                     __COLD_ARGS__\
+                     \x20       ]);\n\
+                     \x20       assert_eq!(\n\
+                     \x20           interpreted,\n\
+                     \x20           cold_aot_reference,\n\
+                     \x20           \"cold N=0 interpreter result diverged from retained AOT\",\n\
+                     \x20       );\n\
+                     \x20       assert_eq!(\n\
+                     \x20           interpreted_reductions,\n\
+                     \x20           cold_aot_reference_reductions,\n\
+                     \x20           \"cold N=0 interpreter reductions diverged from retained AOT\",\n\
+                     \x20       );\n\
+                     \x20       assert_eq!(\n\
+                     \x20           dreamvm_jit_cranelift::jit_cache_insertions(),\n\
+                     \x20           insertions_before,\n\
+                     \x20           \"cold interpreter call {cold_call} compiled before the hotness threshold\",\n\
+                     \x20       );\n\
+                     \x20       assert_eq!(\n\
+                     \x20           dreamvm_jit_cranelift::dynamic_entry_native_completions(),\n\
+                     \x20           dynamic_completions_before,\n\
+                     \x20           \"cold interpreter call {cold_call} completed in dynamic native code\",\n\
+                     \x20       );\n\
+                     \x20   }\n\
+                     \x20   let (dynamic, dynamic_reductions) = run_variant(vec![\n\
+                     __ARGS__\
+                     \x20   ]);\n\
+                     \x20   assert_eq!(\n\
+                     \x20       dynamic,\n\
+                     \x20       scheduler_scale_aot_reference,\n\
+                     \x20       \"hot N=2000 JIT result diverged from retained AOT\",\n\
+                     \x20   );\n\
+                     \x20   assert_eq!(\n\
+                     \x20       dynamic_reductions,\n\
+                     \x20       scheduler_scale_aot_reductions,\n\
+                     \x20       \"hot N=2000 JIT reductions diverged from retained AOT\",\n\
+                     \x20   );\n\
+                     \x20   assert!(\n\
+                     \x20       dreamvm_jit_cranelift::jit_cache_insertions() > insertions_before,\n\
+                     \x20       \"hot exact-source variant did not compile dynamically\",\n\
+                     \x20   );\n\
+                     \x20   assert!(\n\
+                     \x20       dreamvm_jit_cranelift::dynamic_entry_native_completions()\n\
+                     \x20           > dynamic_completions_before,\n\
+                     \x20       \"hot exact-source variant did not complete in dynamic native code\",\n\
+                     \x20   );\n\
+                     \x20   assert_eq!(\n\
+                     \x20       dreamvm_jit_cranelift::static_entry_native_attempts(),\n\
+                     \x20       fallback_attempts_before,\n\
+                     \x20       \"different raw BEAM generation entered retained text\",\n\
+                     \x20   );\n\
+                     \x20   assert_eq!(\n\
+                     \x20       dreamvm_jit_cranelift::static_entry_native_completions(),\n\
+                     \x20       fallback_completions_before,\n\
+                     \x20       \"different raw BEAM generation completed retained text\",\n\
+                     \x20   );\n"
+                )
+                    .to_owned(),
                 _ => {
-                    let fallback_call = match case.execution {
-                        StaticExecutionExpectation::NativeReductionCertified => {
-                            "\x20   let (fallback, fallback_reductions) = run_counted(\n\
-                             \x20       &vm, \"__MODULE__\", \"__FUNCTION__\", vec![\n\
-                             __ARGS__\
-                             \x20       ],\n\
-                             \x20   );\n"
-                        }
-                        _ => {
-                            "\x20   let fallback = vm.run_scheduled(\n\
-                             \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
-                             __ARGS__\
-                             \x20       ],\n\
-                             \x20   ).unwrap();\n"
-                        }
-                    };
-                    let reduction_assertions = match case.execution {
-                        StaticExecutionExpectation::NativeReductionCertified => {
-                            "\x20   assert!(\n\
-                             \x20       current_reductions > 4_000,\n\
-                             \x20       \"retained execution must cross a scheduler slot\",\n\
-                             \x20   );\n\
-                             \x20   assert_eq!(\n\
-                             \x20       current_reductions,\n\
-                             \x20       fallback_reductions,\n\
-                             \x20       \"retained and typed execution charged different reductions\",\n\
-                             \x20   );\n"
-                        }
-                        _ => "",
-                    };
-                    format!(
-                        "\x20   vm.load_bytes(include_bytes!(concat!(\n\
+                    "\x20   vm.load_bytes(include_bytes!(concat!(\n\
                          \x20       env!(\"CARGO_MANIFEST_DIR\"),\n\
                          \x20       \"/.dreamvm/aot-test/variant.beam\",\n\
                          \x20   ))).unwrap();\n\
@@ -5486,7 +5571,11 @@ mod tests {
                          \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
                          \x20   let fallback_completions_before =\n\
                          \x20       dreamvm_jit_cranelift::static_entry_native_completions();\n\
-                         {fallback_call}\
+                         \x20   let fallback = vm.run_scheduled(\n\
+                         \x20       \"__MODULE__\", \"__FUNCTION__\", &[\n\
+                         __ARGS__\
+                         \x20       ],\n\
+                         \x20   ).unwrap();\n\
                          \x20   assert_eq!(fallback.to_string(), __EXPECTED_RESULT__);\n\
                          \x20   assert_eq!(\n\
                          \x20       dreamvm_jit_cranelift::static_entry_native_attempts(),\n\
@@ -5497,9 +5586,8 @@ mod tests {
                          \x20       dreamvm_jit_cranelift::static_entry_native_completions(),\n\
                          \x20       fallback_completions_before,\n\
                          \x20       \"different raw BEAM generation completed retained text\",\n\
-                         \x20   );\n\
-                         {reduction_assertions}"
-                    )
+                         \x20   );\n"
+                        .to_owned()
                 }
             }
         } else {
@@ -5507,12 +5595,31 @@ mod tests {
         };
         let execution_assertions = match case.execution {
             StaticExecutionExpectation::Native
-            | StaticExecutionExpectation::NativeThreeModeCertified
-            | StaticExecutionExpectation::NativeReductionCertified => {
+            | StaticExecutionExpectation::NativeThreeModeCertified => {
                 "\x20   assert!(attempts_after > attempts_before,\n\
                  \x20       \"retained entry was not invoked\");\n\
                  \x20   assert!(after > before,\n\
                  \x20       \"retained entry invoked but deoptimized\");\n"
+            }
+            StaticExecutionExpectation::NativeThreeModeReductionCertified => {
+                "\x20   assert!(attempts_after > attempts_before,\n\
+                 \x20       \"retained entry was not invoked\");\n\
+                 \x20   assert!(after > before,\n\
+                 \x20       \"retained entry invoked but deoptimized\");\n\
+                 \x20   assert!(\n\
+                 \x20       current_reductions > 4_000,\n\
+                 \x20       \"retained execution must cross a scheduler slot\",\n\
+                 \x20   );\n\
+                 \x20   assert_eq!(\n\
+                 \x20       dreamvm_jit_cranelift::jit_cache_insertions(),\n\
+                 \x20       current_insertions_before,\n\
+                 \x20       \"retained execution populated the dynamic JIT cache\",\n\
+                 \x20   );\n\
+                 \x20   assert_eq!(\n\
+                 \x20       dreamvm_jit_cranelift::dynamic_entry_native_completions(),\n\
+                 \x20       current_dynamic_completions_before,\n\
+                 \x20       \"retained execution completed in dynamic native code\",\n\
+                 \x20   );\n"
             }
             StaticExecutionExpectation::Deoptimized => {
                 "\x20   assert!(attempts_after > attempts_before,\n\
@@ -5529,12 +5636,24 @@ mod tests {
             }
         };
         let current_call_source = match case.execution {
-            StaticExecutionExpectation::NativeReductionCertified => {
-                "\x20   let (current, current_reductions) = run_counted(\n\
+            StaticExecutionExpectation::NativeThreeModeReductionCertified => {
+                "\x20   let current_insertions_before =\n\
+                 \x20       dreamvm_jit_cranelift::jit_cache_insertions();\n\
+                 \x20   let current_dynamic_completions_before =\n\
+                 \x20       dreamvm_jit_cranelift::dynamic_entry_native_completions();\n\
+                 \x20   let (cold_aot_reference, cold_aot_reference_reductions) = run_counted(\n\
+                 \x20       &vm, \"__MODULE__\", \"__FUNCTION__\", vec![\n\
+                 __COLD_ARGS__\
+                 \x20       ],\n\
+                 \x20   );\n\
+                 \x20   let (scheduler_scale_aot_reference, scheduler_scale_aot_reductions) =\n\
+                 \x20       run_counted(\n\
                  \x20       &vm, \"__MODULE__\", \"__FUNCTION__\", vec![\n\
                  __ARGS__\
                  \x20       ],\n\
-                 \x20   );\n"
+                 \x20   );\n\
+                 \x20   let current = scheduler_scale_aot_reference.clone();\n\
+                 \x20   let current_reductions = scheduler_scale_aot_reductions;\n"
             }
             _ => {
                 "\x20   let current = vm.run_scheduled(\n\
@@ -5606,7 +5725,7 @@ mod tests {
             };
         let counted_execution_source = if matches!(
             case.execution,
-            StaticExecutionExpectation::NativeReductionCertified
+            StaticExecutionExpectation::NativeThreeModeReductionCertified
         ) {
             "fn run_counted(\n\
              \x20   vm: &dreamvm::Vm,\n\
@@ -5662,6 +5781,7 @@ mod tests {
             .replace("__CASE_EXECUTION__", &execution_source)
             .replace("__MODULE__", case.fixture)
             .replace("__FUNCTION__", case.run_function)
+            .replace("__COLD_ARGS__", &cold_generated_args)
             .replace("__ARGS__", &generated_args)
             .replace("__EXPECTED_RESULT__", &expected_result);
         std::fs::write(generated.join("src/main.rs"), probe_source).unwrap();
@@ -5845,11 +5965,11 @@ mod tests {
     }
 
     #[test]
-    fn generated_static_catalog_preserves_reductions_across_yield() {
+    fn generated_static_catalog_certifies_interpreter_jit_aot_reductions_across_yield() {
         generated_static_catalog_executes_case(StaticExecutionCase {
             fixture: "callext_bif_loop",
             retained_function: "run",
-            run_function: "call_run",
+            run_function: "run",
             args: &[
                 StaticExecutionArgument::Integer(2_000),
                 StaticExecutionArgument::List(&[StaticExecutionArgument::Atom("seed")]),
@@ -5860,7 +5980,7 @@ mod tests {
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: true,
-            execution: StaticExecutionExpectation::NativeReductionCertified,
+            execution: StaticExecutionExpectation::NativeThreeModeReductionCertified,
         });
     }
 
