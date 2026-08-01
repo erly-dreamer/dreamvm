@@ -654,6 +654,23 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
+- Catch stale `dream.build.lock` files before the late preflight stages do.
+  The seven committed build locks (`examples/*/dream.build.lock`,
+  `examples/ported-nif/dream.build.rustler.lock`,
+  `acceptance/tokenboard.dream.build.lock`) are generated artifacts whose
+  content is a function of the live erly checkout, so one erly dependency edge
+  that moves invalidates all of them at once. Assembly passes `--locked`, so a
+  stale lock is a hard failure, and each is checked by a separate late
+  preflight stage -- meaning they fail one at a time, a full assembly apart.
+  Two rounds of this happened in one day: `ported-nif`'s two, then the other
+  five, all missing the same `erly-erpc-host-core` entry. Nothing in
+  `just gate` looks at them, and neither does anything early in preflight.
+  Wanted: one check that assembles nothing and just compares each lock's
+  package set against the current workspace resolution, early enough to fail
+  in seconds rather than after the full test stage. Note the second round only
+  surfaced because the pg quarantine let preflight reach those stages at all;
+  before that it always died in `test (nextest)` first, which is exactly the
+  kind of masking that lets a whole class go stale unnoticed.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
