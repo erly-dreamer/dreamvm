@@ -459,9 +459,14 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   The hard part is policy, not code. The eleven deliberately-left
   clients above are not eleven any more: **~152 of the 257 (59%)** are
   BIF clients in exactly that position, and their exemption reasons
-  cannot honestly be copy-pasted -- `erly-cluster-fanout`, whose doctest
-  spells `erly_erldist::Adapter` in full, is not the same case as
-  `erly-cprof-blocking`. The other ~105 are the `NodeSubstrate` family
+  cannot honestly be copy-pasted -- a crate whose own doctests reach for
+  `erly_erldist::Adapter` directly is not the same case as one that does
+  not. (An earlier revision named `erly-cluster-fanout` as that example.
+  It is not one: its doctest opens `use erly_cluster_fanout::{Adapter,
+  FleetSession, Pool};`, so the crate's own re-export is what a caller
+  reaches for. The claim rotted when the crate gained the re-export.
+  `erly-cprof-blocking` is the crate that actually carries the evidence,
+  and it points the other way -- see the closure note below.) The other ~105 are the `NodeSubstrate` family
   and are genuine authoring surface that should be fixed with root
   `pub use`s.
 
@@ -501,6 +506,18 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   `Vec<if_addrs::Interface>`) is untouched and stays out: the corpus
   holds workspace libraries only, so a trait defined outside it is never
   walked, on the same terms as any other third-party type.
+
+  **What depth 1 still leaves, recorded rather than buried.** A
+  re-exported trait whose associated item is bounded by another
+  workspace trait -- `NodeSubstrate::Mailbox`, `Adapter::Waker:
+  AdapterWaker` -- has that bound trait recorded as a name owed, but the
+  bound trait's own methods are not walked. So a consumer can name
+  `AdapterWaker` and still be unable to spell what `AdapterWaker::wake`
+  mentions. No live instance exists: both bound traits are small and
+  their vocabulary is already forwarded, which is why depth 1 was the
+  right place to stop rather than a corner cut. Depth 2 closes it and
+  would want its own measurement first -- the last unmeasured widening
+  of this rule turned a 16-line ledger into 168.
 
 - **`todo:pre-dates-the-gate` is checked against `main`'s tip, not the
   merge-base.** Any branch whose base predates a ledger change goes red
