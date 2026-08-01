@@ -221,6 +221,34 @@ fn spawn_success_harness() -> (SocketAddr, JoinHandle<Vec<u8>>) {
     })
 }
 
+/// Like [`spawn_success_harness`], but the peer stays open while idle.
+///
+/// `spawn_success_harness`'s drain loop breaks on any read error, and that
+/// includes its own 200 ms `SO_RCVTIMEO` expiring. While the driver is alive
+/// that never fires -- a tick every 50 ms resets the deadline -- but a test
+/// that stops the driver and then waits on an idle read is racing the
+/// harness's remaining 150-200 ms against its own. Whichever expires first
+/// decides whether the read reports a deadline or a peer-closed `Ok(0)`, which
+/// makes the outcome a property of the host rather than of the code under
+/// test. Hold the socket open long enough that the client's deadline is the
+/// only one that can fire; the client dropping its end still ends the drain
+/// promptly via `Ok(0)`.
+fn spawn_idle_peer_harness() -> (SocketAddr, JoinHandle<Vec<u8>>) {
+    spawn_harness(|mut stream| {
+        do_harness_handshake(&mut stream, "peer@127.0.0.1");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        buf
+    })
+}
+
 /// Default ConnectOptions with small tick config for speed.
 fn fast_tick_opts(addr: SocketAddr) -> ConnectOptions {
     ConnectOptions {
@@ -1743,7 +1771,10 @@ fn into_inner_returns_usable_components() {
 /// `WouldBlock` immediately.
 #[test]
 fn into_inner_hands_back_a_blocking_socket() {
-    let (addr, _handle) = spawn_success_harness();
+    // The idle-peer harness, not the standard one: `into_inner` stops the
+    // driver, so the ticks that keep `spawn_success_harness` alive stop with
+    // it and the peer would close under the read this test is timing.
+    let (addr, _handle) = spawn_idle_peer_harness();
     let opts = fast_tick_opts(addr);
     let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
@@ -1754,9 +1785,10 @@ fn into_inner_hands_back_a_blocking_socket() {
 
     let started = std::time::Instant::now();
     let mut buf = [0u8; 1];
-    let err = (&stream)
-        .read(&mut buf)
-        .expect_err("the idle harness sends nothing");
+    let err = (&stream).read(&mut buf).expect_err(
+        "the idle harness sends nothing, and holds the socket open so this \
+         read hits its own deadline rather than a peer-closed Ok(0)",
+    );
     // Linux surfaces an expired SO_RCVTIMEO as EAGAIN, i.e. `WouldBlock` --
     // the same kind a non-blocking socket returns. The elapsed time below is
     // what actually separates the two, which is exactly why the driver cannot
