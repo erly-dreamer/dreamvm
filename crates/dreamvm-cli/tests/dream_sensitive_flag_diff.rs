@@ -74,9 +74,8 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     \x20   erlang:trace_pattern({lists, seq, 2}, true, [local]),\n\
     \x20   T ! go,\n\
     \x20   receive {tdone, T} -> ok end,\n\
-    \x20   timer:sleep(50),\n\
-    \x20   Tracer ! {dump, Main},\n\
-    \x20   Events = receive {events, Es} -> Es end,\n\
+    \x20   Expected = case Sensitive of true -> 0; false -> 5 end,\n\
+    \x20   Events = collect(Tracer, Main, Expected),\n\
     \x20   io:format(\"  trace_tags=~p~n\", [lists:sort([tag(E) || E <- Events])]),\n\
     \x20   ok.\n\
     \n\
@@ -90,9 +89,30 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     \n\
     tloop(Acc, Main) ->\n\
     \x20   receive\n\
-    \x20       {dump, Main} -> Main ! {events, Acc};\n\
+    \x20       {dump, Main} -> Main ! {events, Acc}, tloop(Acc, Main);\n\
     \x20       E -> tloop([E | Acc], Main)\n\
-    \x20   end.\n";
+    \x20   end.\n\
+    \n\
+    collect(Tracer, Main, 0) ->\n\
+    \x20   timer:sleep(250),\n\
+    \x20   dump(Tracer, Main);\n\
+    collect(Tracer, Main, Expected) ->\n\
+    \x20   until(Tracer, Main, Expected,\n\
+    \x20         erlang:monotonic_time(millisecond) + 10000).\n\
+    \n\
+    until(Tracer, Main, Expected, Deadline) ->\n\
+    \x20   Es = dump(Tracer, Main),\n\
+    \x20   Done = length(Es) >= Expected\n\
+    \x20       orelse erlang:monotonic_time(millisecond) >= Deadline,\n\
+    \x20   case Done of\n\
+    \x20       true -> Es;\n\
+    \x20       false -> timer:sleep(10),\n\
+    \x20                until(Tracer, Main, Expected, Deadline)\n\
+    \x20   end.\n\
+    \n\
+    dump(Tracer, Main) ->\n\
+    \x20   Tracer ! {dump, Main},\n\
+    \x20   receive {events, Es} -> Es end.\n";
 
 #[test]
 fn dream_sensitive_flag_suppresses_trace_and_scrubs_process_info_like_otp() {
