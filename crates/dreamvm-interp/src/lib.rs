@@ -6033,12 +6033,15 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             {
                 return Some(Err(Exception::function_clause_no_interner()));
             }
-            if !std::path::Path::new(&dir).is_dir() {
-                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
-            }
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             let path = path_guard.as_deref_mut().unwrap();
+            // `check_path/1` asks `erl_prim_loader:read_file_info/1`, which is
+            // archive-aware, so an `.ez` interior or an embedded virtual `ebin`
+            // is a directory to it. A bare `Path::is_dir` rejected both.
+            if !path.is_valid_path_entry(std::path::Path::new(&dir)) {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            }
             if func_name == "add_patha" {
                 path.add_patha(dir);
             } else {
@@ -6048,12 +6051,31 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         }
         // code:add_paths/1,2 / add_pathsz/1,2 / add_pathsa/1,2 -> ok.
         // The 2-arity forms carry OTP 26's cache flag, ignored here.
+        //
+        // OTP: `code.erl:1136, 1158, 1185` guard `is_list(Dirs)`, so a non-list
+        // raises function_clause before the code server is reached.
+        // `code_server:add_paths/6` (`code_server.erl:1100-1104`) then folds
+        // `add_path/6` over the elements, which runs `check_path/1` per
+        // element; an element that is not a directory (or not a path at all) is
+        // skipped and the call still answers `ok`.
         ("add_paths", 1)
         | ("add_paths", 2)
         | ("add_pathsz", 1)
         | ("add_pathsz", 2)
         | ("add_pathsa", 1)
         | ("add_pathsa", 2) => {
+            if !matches!(args[0].view(), ReprView::Cons(_, _) | ReprView::Nil) {
+                return Some(Err(Exception::function_clause_no_interner()));
+            }
+            if arity == 2
+                && !matches!(
+                    args[1].view(),
+                    ReprView::Atom(value)
+                        if matches!(value.atom().as_str(), "cache" | "nocache")
+                )
+            {
+                return Some(Err(Exception::function_clause_no_interner()));
+            }
             let dirs: Vec<std::path::PathBuf> = proper_list_iter(&args[0])
                 .filter_map(|d| term_to_path_string(&d))
                 .map(std::path::PathBuf::from)
@@ -6061,9 +6083,18 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             let path = path_guard.as_deref_mut().unwrap();
+            let dirs: Vec<std::path::PathBuf> = dirs
+                .into_iter()
+                .filter(|dir| path.is_valid_path_entry(dir))
+                .collect();
             if func_name == "add_pathsa" {
-                // Prepend each, preserving order: insert in reverse.
-                for d in dirs.into_iter().rev() {
+                // Prepend each in list order, so the LAST element ends up
+                // first. `code_server:add_paths(first, [D1,D2], Path)` folds
+                // `add_path(first, ...)` left to right, giving `[D2,D1|Path]`
+                // (verified on OTP 29.0.1: `code:add_pathsa(["d1","d2"])` over
+                // `["."]` yields `["d2","d1","."]`). Inserting in reverse
+                // preserved the argument order instead, which is the opposite.
+                for d in dirs {
                     path.add_patha(d);
                 }
             } else {
@@ -7242,11 +7273,15 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP source: `lib/kernel/src/code.erl::del_path/1` +
         // `lib/kernel/src/code_server.erl::del_path1/5`.
         ("del_path", 1) => {
-            // Atom form -> app-name match; charlist form -> exact-path match.
-            let (target, by_name) = match args[0].view() {
-                ReprView::Atom(a) => (a.atom().as_str().to_owned(), true),
+            // `code_server:del_path/4` normalises the argument with
+            // `filename:join([to_list(Name0)])` before matching, so an atom and
+            // a charlist reach `del_path1/5` in the same shape and both get the
+            // same two-clause test per entry: app-name match, then exact-path
+            // match. The routing below is only about how the term is read.
+            let target = match args[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
                 _ => match term_to_path_string(&args[0]) {
-                    Some(s) => (s, false),
+                    Some(s) => s,
                     // Neither atom nor charlist fails `code.erl:1209`'s
                     // `is_list(Name); is_atom(Name)` head guard (the call never
                     // reaches code_server) -> function_clause, not badarg.
@@ -7255,10 +7290,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             };
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
-            let removed = path_guard
-                .as_deref_mut()
-                .unwrap()
-                .del_path(&target, by_name);
+            let removed = path_guard.as_deref_mut().unwrap().del_path(&target);
             Some(Ok(if removed { atom("true") } else { atom("false") }))
         }
 
@@ -7267,10 +7299,16 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP: `code.erl:1040` guards `is_list(PathList)` (a non-list raises
         // function_clause), then `normalize_paths/3` accepts atom or charlist
         // elements and rejects anything else with `{error, bad_directory}`.
-        // The OTP 26 2-arity form carries a cache flag, ignored here.
+        // `code_server:set_path/5` then runs `check_path/1` over the whole
+        // proposed path and answers `{error, bad_directory}` -- leaving the
+        // active path untouched -- when any entry is not a directory (verified
+        // on OTP 29.0.1: `code:set_path(["/definitely/not/here"])` returns
+        // `{error, bad_directory}`). The OTP 26 2-arity form carries a cache
+        // flag, ignored here.
         //
         // OTP source: `lib/kernel/src/code.erl:1022-1060` (`set_path/1,2` +
-        // `normalize_paths/3`).
+        // `normalize_paths/3`), `lib/kernel/src/code_server.erl::set_path/5` +
+        // `check_path/1`.
         ("set_path", 1) | ("set_path", 2) => {
             // OTP's `is_list(PathList)` guard: a non-list is function_clause.
             if !matches!(args[0].view(), ReprView::Cons(_, _) | ReprView::Nil) {
@@ -7299,7 +7337,13 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             }
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
-            path_guard.as_deref_mut().unwrap().set_path(dirs);
+            let path = path_guard.as_deref_mut().unwrap();
+            // `check_path/1` over the whole proposed path: one bad entry leaves
+            // the active path unchanged.
+            if !dirs.iter().all(|dir| path.is_valid_path_entry(dir)) {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            }
+            path.set_path(dirs);
             Some(Ok(atom("true")))
         }
 
