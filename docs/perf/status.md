@@ -6,83 +6,91 @@ build with OTP 29.0.1 at matched scheduler settings.
 
 The complete v0.7 cut record is
 [v0.7-cut-2026-07-11.md](runs/v0.7-cut-2026-07-11.md). That remains the latest
-full-system baseline. v0.8 has added Rust interop and assembly work since that
-measurement; do not present the v0.7 figures as a current release claim until
-the full meter is rerun.
+full-system baseline. The current quiet-host CPU, subsystem, wall-clock, and
+hot-BIF baseline is
+[v0.8-pre-aot-baseline-2026-08-01.md](runs/v0.8-pre-aot-baseline-2026-08-01.md).
+It does not refresh application, scaling, memory, or cold-start measurements.
 
 ## CPU instruction baseline
 
-The v0.7 cut used the default jemalloc and JIT configuration. These rows come
-from `scripts/perf-counters.sh` with boot cost removed.
-
-| Workload | DREAM instructions | OTP instructions | Ratio |
-| --- | ---: | ---: | ---: |
-| fib | 2.811 B | 2.840 B | 0.99 |
-| mutual recursion | 12.329 B | 12.012 B | 1.03 |
-| tail-call chain | 1.776 B | 2.942 B | 0.60 |
-| ring | 7.031 B | 2.111 B | 3.33 |
-| gen_server | 28.312 B | 3.251 B | 8.71 |
-
-The compute-specialized JIT rows are at or faster than the reference VM. Ring
-and gen-server workloads remain dominated by process and term machinery rather
-than arithmetic code generation.
-
-### v0.8 stack-accounting check
-
-The combined heap/stack accounting work changed the native recursion hot path,
-so the three compute rows were rerun on 2026-07-16 with `REPEAT=5`. This is a
-focused regression check, not the full v0.8 release baseline.
-
-The first implementation called the general heap-capacity shim at every plain
-`Allocate`, which nearly doubled non-tail recursion work. Consolidating the
-allocation counters and giving the statically non-allocating typed path a
-cached stack limit recovered most of that increase:
-
-| State | fib instructions | mutual-recursion instructions | tail-call-chain instructions |
-| --- | ---: | ---: | ---: |
-| Before combined stack accounting | 2.820 B | 12.376 B | 1.888 B |
-| General capacity shim on every `Allocate` | 5.011 B | 21.987 B | 1.892 B |
-| Cached typed stack limit | 3.529 B | 15.772 B | 1.887 B |
+These quiet-host rows come from `scripts/perf-counters.sh` with boot cost
+removed and seven repetitions. The default release build enables the JIT and
+jemalloc.
 
 | Workload | DREAM instructions | OTP instructions | Instruction ratio | DREAM cycles | OTP cycles | Cycle ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| fib | 3.529 B | 2.842 B | 1.24 | 0.642 B | 0.659 B | 0.98 |
-| mutual recursion | 15.772 B | 12.015 B | 1.31 | 2.681 B | 2.638 B | 1.02 |
-| tail-call chain | 1.887 B | 2.944 B | 0.64 | 0.468 B | 0.527 B | 0.89 |
+| fib | 3.531 B | 2.841 B | 1.24 | 0.612 B | 0.673 B | 0.91 |
+| mutual recursion | 15.729 B | 12.013 B | 1.31 | 2.866 B | 2.649 B | 1.08 |
+| tail-call chain | 2.114 B | 2.944 B | 0.72 | 0.515 B | 0.522 B | 0.99 |
+| ring | 10.704 B | 2.109 B | 5.08 | 4.093 B | 0.843 B | 4.86 |
+| gen_server | 41.170 B | 3.251 B | 12.66 | 14.933 B | 1.249 B | 11.96 |
 
-Exact stack accounting adds simple generated instructions to non-tail
-recursion, but the cycle rows remain at parity with OTP. Typed fused recursion
-caches the entry capacity only because its admission rules exclude heap
-allocation; other native regions continue through the live capacity check.
+Native recursion remains near cycle parity with OTP. Ring and gen_server are
+still dominated by process and term machinery, and their instruction ratios
+have risen from the July 17 v0.8 checks of 4.39 and 11.81.
+
+### External-call paths
+
+The focused counter rows use larger workloads so VM boot is at most 10% of the
+raw measurement.
+
+| Workload | DREAM instructions | OTP instructions | Instruction ratio | DREAM cycles | OTP cycles | Cycle ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| call_ext | 17.009 B | 6.525 B | 2.61 | 2.203 B | 2.845 B | 0.77 |
+| call_ext BIF | 19.419 B | 28.353 B | 0.68 | 2.607 B | 6.544 B | 0.40 |
+
+The `erlang:++/2` call-ext BIF row is materially ahead of OTP by both
+counters. The ordinary cross-module Erlang call retires more instructions but
+fewer cycles.
 
 ## Subsystem instruction baseline
 
-These rows come from `scripts/perf-subsystems.sh` on the same cut build.
+These quiet-host rows come from `scripts/perf-subsystems.sh` with seven
+repetitions.
 
-| Workload | DREAM instructions | OTP instructions | Ratio | Note |
-| --- | ---: | ---: | ---: | --- |
-| socket receive, binary | 2.132 B | 3.813 B | 0.56 | DREAM faster in this run |
-| TLS record | 1.475 B | 3.052 B | 0.48 | Short, handshake-heavy row |
-| zlib codec | 2.284 B | 2.548 B | 0.90 | DREAM faster in this run |
-| ETF round trip | 8.892 B | 2.724 B | 3.26 | Term construction and copying |
-| timer churn | 3.771 B | 1.379 B | 2.73 | Boot share remains material |
-| socket receive, list | 21.128 B | 7.516 B | 2.81 | List construction |
-| binary parse | 48.494 B | 2.736 B | 17.73 | Interpreter/JIT coverage gap |
-| counters add | 46.279 B | 2.956 B | 15.66 | Term representation and updates |
+| Workload | DREAM instructions | OTP instructions | Instruction ratio | Cycle ratio | Note |
+| --- | ---: | ---: | ---: | ---: | --- |
+| socket receive, binary | 2.329 B | 3.817 B | 0.61 | 0.45 | Boot-sensitive |
+| TLS record | 1.664 B | 3.049 B | 0.55 | 0.51 | Boot-sensitive |
+| zlib codec | 2.353 B | 2.551 B | 0.92 | 1.09 | Boot-sensitive |
+| ETF round trip | 12.798 B | 2.727 B | 4.69 | 8.02 | Term construction and copying |
+| timer churn | 4.516 B | 1.374 B | 3.29 | 2.75 | Boot-sensitive, fix retained |
+| socket receive, list | 362.706 B | 7.520 B | 48.23 | 32.32 | List construction and GC |
+| binary parse | 84.369 B | 2.740 B | 30.80 | 40.34 | Bytecode and JIT coverage |
+| counters add, +S1 | 60.640 B | 2.959 B | 20.49 | 14.68 | Term representation and updates |
+| counters add, +S4 | 60.638 B | 2.960 B | 20.49 | 16.31 | No instruction scaling change |
 
 The TLS row is not a bulk-throughput claim: one short connection gives the
 handshake a large share of the sample. Use a sustained transfer workload before
 making a TLS throughput decision.
 
-A 2026-07-17 rebaseline on a different host (instruction ratios only; see
-[subsystem-rebaseline-2026-07-17.md](runs/subsystem-rebaseline-2026-07-17.md))
-surfaced two v0.8 regressions on rows that were never re-measured after the
-stack-accounting change. `timer_churn` had regressed to a 57x ratio from an
-O(n^2) per-receive signal-queue scan and is **fixed** (back to a 3.29 ratio).
-`socket_recv_list` regressed ~15.8x (now a 44x ratio) from repeated GC
-evacuation of the growing charlist and is **open**: a distinct cause tracked
-in the backlog. ring and gen_server instruction ratios also rose from the v0.7
-figures above and are pending root-cause.
+The timer signal-queue fix retains its July 17 result. Socket-list remains an
+open repeated-GC-evacuation problem. Binary parse is slightly better than its
+July ratio of 31.31. Small shifts in boot-sensitive rows are not regression
+evidence.
+
+## Wall-clock microbenchmarks
+
+The maintained throughput harness reported these boot-subtracted DREAM to OTP
+compute ratios with eleven repetitions. Every workload returned the same
+result on both VMs.
+
+| Workload | DREAM compute | OTP compute | Ratio | 1.5x bar |
+| --- | ---: | ---: | ---: | --- |
+| ring | 57.04 ms | 14.70 ms | 3.88 | fail |
+| sieve | 153.49 ms | 11.01 ms | 13.94 | fail |
+| factorial | 1,044.33 ms | 530.83 ms | 1.97 | fail |
+| fib | 44.37 ms | 49.89 ms | 0.89 | pass |
+| gen_server | 153.12 ms | 10.53 ms | 14.55 | fail |
+| mutual recursion | 16.16 ms | 12.30 ms | 1.31 | pass |
+| tail-call chain | 103.16 ms | 102.97 ms | 1.00 | pass |
+| call_ext | 34.92 ms | 29.04 ms | 1.20 | pass |
+| call_ext BIF | 9.02 ms | 32.99 ms | 0.27 | pass |
+
+The BIF wall row is close to DREAM's 50.69 ms start-up subtraction floor, so
+the larger counter row is the authoritative signal. The full run record also
+contains current DREAM-only Criterion anchors for BIF dispatch, list search,
+and map iteration.
 
 ## Memory and startup
 
@@ -184,7 +192,7 @@ The current measured gaps are:
 - Jiffy decode term construction, result ownership, and GC live-box tracking;
 - bytecode/JIT coverage in binary parsing;
 - a fresh mixed-application latency run on the v0.8 codebase; and
-- a release rebaseline after the Rust interop surface settles.
+- a full release basket covering application, scaling, memory, and startup.
 
 Implementation work belongs in [the backlog](../process/backlog.md). Experiment
 notes should explain a measured decision; this page should remain a compact
