@@ -97,6 +97,7 @@ struct Import {
 struct Local {
     name: String,
     arity: u32,
+    label: u32,
 }
 
 /// Regenerate the entire committed loader oracle from pinned OTP output.
@@ -210,7 +211,8 @@ case beam_disasm:file({path}) of
     io:format("compile_info\t~s~n", [Canon(CompileInfo)])
 end,
 {{ok, {{_, Chunks}}}} =
-  beam_lib:chunks({path}, [indexed_imports, locals, literals], [allow_missing_chunks]),
+  beam_lib:chunks({path}, [indexed_imports, labeled_locals, literals],
+                  [allow_missing_chunks]),
 lists:foreach(
   fun({{_, missing_chunk}}) ->
         ok;
@@ -222,9 +224,11 @@ lists:foreach(
             io:format("import\t~s\t~s\t~B~n", [atom_to_list(M), atom_to_list(F), A])
           end,
           lists:sort(Imports));
-     ({{locals, Locals}}) ->
+     ({{labeled_locals, Locals}}) ->
         lists:foreach(
-          fun({{F, A}}) -> io:format("local\t~s\t~B~n", [atom_to_list(F), A]) end,
+          fun({{F, A, Label}}) ->
+            io:format("local\t~s\t~B\t~B~n", [atom_to_list(F), A, Label])
+          end,
           lists:sort(Locals));
      ({{literals, Literals}}) ->
         lists:foreach(
@@ -289,9 +293,10 @@ fn parse_projection(path: &str, output: &str) -> Result<Projection, String> {
                 name: (*name).to_string(),
                 arity: parse_number(path, line_number, "import arity", arity)?,
             }),
-            ["local", name, arity] => locals.push(Local {
+            ["local", name, arity, label] => locals.push(Local {
                 name: (*name).to_string(),
                 arity: parse_number(path, line_number, "local arity", arity)?,
+                label: parse_number(path, line_number, "local entry label", label)?,
             }),
             ["attributes", term] if attributes.is_none() => {
                 attributes = Some((*term).to_string());
@@ -393,6 +398,7 @@ fn render_oracle(otp_version: &str, projections: &[(&Fixture, Projection)]) -> S
             out.push_str("\n[[fixtures.locals]]\n");
             out.push_str(&format!("name = {}\n", toml_string(&local.name)));
             out.push_str(&format!("arity = {}\n", local.arity));
+            out.push_str(&format!("entry = {}\n", local.label));
         }
 
         for export in &projection.exports {

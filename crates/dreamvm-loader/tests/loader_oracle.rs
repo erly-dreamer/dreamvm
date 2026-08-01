@@ -70,8 +70,8 @@ fn compare_imports(fixture: &str, module: &ModuleRepr, expected: &toml::Value) {
 
 fn compare_locals(fixture: &str, module: &ModuleRepr, expected: &toml::Value) {
     let expected = table_array_field(expected, "locals");
-    // `beam_lib` reports locals as name/arity pairs without the LocT label, so
-    // the oracle compares the same projection in sorted order.
+    // `beam_lib` sorts the LocT table it extracts, so the oracle compares the
+    // same sorted projection rather than chunk order.
     let mut actual = module.locals.iter().collect::<Vec<_>>();
     actual.sort_by(|left, right| {
         (left.name.as_str(), left.arity).cmp(&(right.name.as_str(), right.arity))
@@ -85,10 +85,15 @@ fn compare_locals(fixture: &str, module: &ModuleRepr, expected: &toml::Value) {
     for (index, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
         let context = format!("{fixture}: local entry {index}");
         assert_eq!(
-            (actual.name.as_str(), u64::from(actual.arity)),
+            (
+                actual.name.as_str(),
+                u64::from(actual.arity),
+                u64::from(actual.label)
+            ),
             (
                 string_field(expected, "name", &context),
-                integer_field(expected, "arity", &context)
+                integer_field(expected, "arity", &context),
+                integer_field(expected, "entry", &context)
             ),
             "{context} differs from OTP"
         );

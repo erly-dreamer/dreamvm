@@ -999,26 +999,32 @@ arity = 1
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^0/1-0-"
 arity = 1
+entry = 81
 
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^1/1-1-"
 arity = 1
+entry = 77
 
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^2/1-2-"
 arity = 1
+entry = 72
 
 [[fixtures.locals]]
 name = "id"
 arity = 1
+entry = 2
 
 [[fixtures.locals]]
 name = "nm"
 arity = 1
+entry = 18
 
 [[fixtures.locals]]
 name = "pick"
 arity = 1
+entry = 28
 
 [[fixtures.exports]]
 name = "accessible"
@@ -1270,6 +1276,7 @@ arity = 2
 [[fixtures.locals]]
 name = "init"
 arity = 0
+entry = 2
 
 [[fixtures.exports]]
 name = "answer"
