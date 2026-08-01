@@ -937,7 +937,7 @@ pub(crate) fn lists_zipwith3_4_inner<P: BifProcess + ?Sized>(
 /// # Errors
 ///
 /// Returns [`Exception::case_clause_no_interner`] when `closure_result` is
-/// not `false`, `true`, or `{true, V}` (via [`scrutinize_filtermap`]).
+/// not `false`, `true`, or `{true, V}` (via `scrutinize_filtermap`).
 /// Dispatching the next element calls `process.apply_fun`, which propagates
 /// any exception the user's fun itself raised.
 #[allow(clippy::too_many_arguments)]
@@ -1007,7 +1007,7 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
 /// # Errors
 ///
 /// Returns [`Exception::function_clause_no_interner`] (via
-/// [`finish_zipwith`]) once both lists are exhausted with mismatched
+/// `finish_zipwith`) once both lists are exhausted with mismatched
 /// lengths. Dispatching the next pair calls `process.apply_fun`, which
 /// propagates any exception the user's fun itself raised.
 #[allow(clippy::too_many_arguments)]
@@ -1075,7 +1075,7 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
 /// # Errors
 ///
 /// Same as [`resume_lists_zipwith`]: [`Exception::function_clause_no_interner`]
-/// (via [`finish_zipwith`]) once all three lists are exhausted with
+/// (via `finish_zipwith`) once all three lists are exhausted with
 /// mismatched lengths, or whatever exception the user's fun raises on the
 /// next dispatched triple.
 #[allow(clippy::too_many_arguments)]
@@ -1145,7 +1145,7 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`Exception::case_clause_no_interner`] (via [`scrutinize_ord`])
+/// Returns [`Exception::case_clause_no_interner`] (via `scrutinize_ord`)
 /// when `closure_result` is not `true` or `false`, in either the merge or
 /// the dedup phase. Dispatching the next comparator call propagates any
 /// exception the user's fun itself raised.
@@ -1234,7 +1234,7 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`Exception::case_clause_no_interner`] (via [`scrutinize_ord`])
+/// Returns [`Exception::case_clause_no_interner`] (via `scrutinize_ord`)
 /// when `closure_result` is not `true` or `false`, in either the sort or
 /// the trailing `usort` dedup phase. Dispatching the next comparator call
 /// propagates any exception the user's fun itself raised.

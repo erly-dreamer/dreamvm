@@ -171,7 +171,7 @@ impl DispatchSlot {
     /// (`registered_native_target` returns `None`): built without the
     /// `unsafe-jit` feature, this is every call, since that build always
     /// answers `None`. With `unsafe-jit` enabled, callers must publish
-    /// through [`registered_native_target`]'s owning `CompiledFunction`
+    /// through `registered_native_target`'s owning `CompiledFunction`
     /// before calling `install`, so a live registration is expected by
     /// construction; a miss means the caller raced an unregister or passed
     /// a stale `code_ptr`.
