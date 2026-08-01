@@ -21,6 +21,22 @@ use std::time::{Duration, Instant};
 use dreamvm_test_toolchain::OtpInstallation;
 use support::{dream_bin, tempfile, tool_bin, toolchain_path};
 
+/// Wall-clock ceiling for one probe leg.
+///
+/// The probe body is trivial: 86ms under DREAM, 9ms under pinned OTP. Every
+/// other second of a DREAM leg is debug-build VM startup -- boot image, module
+/// loading, escript compile, and this probe's two `net_kernel:start` cycles --
+/// measured at 21-32s on an idle host and 47s cold, and it stretches further
+/// under whatever else preflight is running concurrently. A 25s ceiling sat
+/// inside that spread rather than above it and failed about two runs in five;
+/// it is what stopped the 2026-08-01 preflight at 5854 of 12949 tests.
+///
+/// The ceiling exists so a hung probe fails the differential instead of
+/// hanging it, so it belongs well clear of healthy worst-case rather than
+/// close to typical. Given an 86ms body, anything still running after a minute
+/// is hung, not booting slowly.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
+
 const PROBE: &str = include_str!("fixtures/identity_provenance_lifecycle.escript");
 const CORE_PROBE: &str = include_str!("fixtures/identity_provenance_core_lifecycle.escript");
 const EXPECTED_OTP_CAPTURE: &str =
@@ -115,8 +131,10 @@ impl Run {
     fn assert_success(&self, runtime: &str) {
         assert!(
             !self.timed_out,
-            "{runtime} identity-provenance probe timed out after 25s\nstdout:\n{}\nstderr:\n{}",
-            self.stdout, self.stderr
+            "{runtime} identity-provenance probe timed out after {}s\nstdout:\n{}\nstderr:\n{}",
+            PROBE_TIMEOUT.as_secs(),
+            self.stdout,
+            self.stderr
         );
         assert!(
             self.status.success(),
@@ -216,7 +234,7 @@ fn run(mut command: Command) -> Run {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().expect("spawn identity-provenance probe");
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut timed_out = false;
     loop {
         match child.try_wait() {
