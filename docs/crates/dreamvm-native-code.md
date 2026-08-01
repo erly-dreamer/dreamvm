@@ -37,6 +37,9 @@ material blobs. It does not compile, publish, or execute code.
 - `NativeFunctionIdentity`, `NativeFunctionRole`, and
   `ArtifactFunctionSymbol`: typed declaration identity and deterministic,
   portable linker names for definitions inside one exact artifact.
+- An independently versioned diagnostic identity and source-attribution
+  vocabulary shared by native producers and maintainer tools. Diagnostic
+  records do not extend the runtime ABI or object manifest.
 - Typed rejection of `BeamSourceIdentity::Synthetic` for persistent artifacts;
   `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
 - Target representation and a typed support result for the initial baseline
@@ -133,6 +136,12 @@ material blobs. It does not compile, publish, or execute code.
   canonical manifest and linked material slices; validation rejects malformed,
   stale, incomplete, or reordered entry and material inventories. This crate
   contains no global registry, generation publisher, or execution path.
+- Diagnostic identities join matched raw-BEAM definitions across AOT and JIT
+  by exact source, entry label, and role while retaining MFA only for human
+  navigation. Synthetic live-JIT definitions remain explicitly non-durable.
+  Dense definition-local IDs join Cranelift source locations to a table of
+  exact BEAM offsets or compiler-generated semantic categories. Cranelift's
+  unattributed value remains reserved rather than being mislabeled.
 - The layer checker and workspace gate pass.
 
 ## Performance budget
@@ -168,6 +177,9 @@ material blobs. It does not compile, publish, or execute code.
 - Symbol tests: reproduce exact names, distinguish every current declaration
   role and unusual exports, and prove shared-SCC identity is permutation
   independent.
+- Diagnostic tests: prove matched AOT/JIT definitions share one durable join
+  identity, synthetic definitions do not, and dense Cranelift source IDs
+  resolve BEAM versus compiler-generated origins without aliasing.
 - Negative tests: reject Synthetic persistence and every unsupported initial
   target/profile.
 - Differential tests against C BEAM: not applicable because this crate neither

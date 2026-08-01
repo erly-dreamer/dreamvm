@@ -60,6 +60,9 @@
 //!   remain at actual call sites in the finished object.
 //! - [`ArtifactFunctionSymbol`] derives a deterministic, portable linker name
 //!   from an exact artifact digest and stable local function identity.
+//! - [`NativeDiagnosticDefinition`] and [`NativeSourceLocation`] identify one
+//!   definition and attribute its emitted code without extending the runtime
+//!   manifest or native ABI.
 //! - [`TargetSpec::support`] classifies a target against the initial contract.
 //! - [`StaticArtifactRegistration`] is an inert description of statically linked
 //!   text; it installs no registry and calls no entry.
@@ -77,16 +80,18 @@
 //! ## Runtime stance
 //!
 //! Synchronous and sans-I/O. The crate allocates only while constructing or
-//! decoding value-owned keys and manifests, and performs no async work, global
-//! registration, native invocation, object loading, or executable-memory
-//! management. It contains no `unsafe` block: the unsafe [`NativeEntry`] type
-//! records the caller's obligation, but this crate never invokes it. Only the
-//! deterministic baseline x86_64 Linux ELF target is initially supported.
+//! decoding value-owned keys, manifests, and diagnostic identity data, and
+//! performs no async work, global registration, native invocation, object
+//! loading, or executable-memory management. It contains no `unsafe` block:
+//! the unsafe [`NativeEntry`] type records the caller's obligation, but this
+//! crate never invokes it. Only the deterministic baseline x86_64 Linux ELF
+//! target is initially supported.
 
 #![forbid(unsafe_code)]
 
 mod abi;
 mod artifact;
+mod diagnostics;
 mod helper;
 mod manifest;
 mod registration;
@@ -102,6 +107,11 @@ pub use artifact::{
     ARTIFACT_KEY_ENCODING_VERSION, ArtifactDimensions, ArtifactKeyDecodeError, ArtifactKeyDigest,
     ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint, PersistentArtifactError,
     PersistentArtifactKey, RuntimeIdentity,
+};
+pub use diagnostics::{
+    NATIVE_DIAGNOSTIC_SCHEMA_VERSION, NativeDiagnosticDefinition, NativeDiagnosticMfa,
+    NativeDiagnosticProduct, NativeSourceId, NativeSourceLocation, NativeSourceSite,
+    SharedNativeDefinitionIdentity, SyntheticSourceKind,
 };
 pub use helper::{
     FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, HelperTableError, NativeHelper,
