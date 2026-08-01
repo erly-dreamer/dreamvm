@@ -1291,9 +1291,8 @@ fn cached_tool(
             object.display()
         ));
     }
-    let bytes = std::fs::read(&object)
+    let actual = sha256_file(&object)
         .map_err(|error| format!("cannot read {}: {error}", object.display()))?;
-    let actual = sha256_hex(&bytes);
     if actual != digest {
         return Err(format!(
             "{} has SHA-256 {actual}, expected {digest}",
@@ -1390,10 +1389,30 @@ fn tool_object_path(cache_root: &Path, name: &str, digest: &str) -> PathBuf {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut output = String::with_capacity(64);
+    hex_digest(Sha256::digest(bytes))
+}
+
+/// Digest a file without holding its contents in memory.
+///
+/// The cached-tool verification path runs on every build that hits the cache
+/// and only needs the digest, so it streams through a fixed buffer rather than
+/// materialising the whole executable (`gleam` is tens of megabytes).
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    std::io::copy(&mut reader, &mut hasher)?;
+    Ok(hex_digest(hasher.finalize()))
+}
+
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+
+    let digest = digest.as_ref();
+    let mut output = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        output.push_str(&format!("{byte:02x}"));
+        // `write!` into the buffer; `push_str(&format!(..))` allocated a
+        // throwaway `String` per byte.
+        let _ = write!(output, "{byte:02x}");
     }
     output
 }
