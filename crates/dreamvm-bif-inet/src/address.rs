@@ -17,11 +17,15 @@
 //!   octets, and surrounding whitespace. Rust's `std::net::Ipv4Addr` /
 //!   `Ipv6Addr` `FromStr` match this exactly (cross-checked case-by-case).
 //! - **non-strict** (`parse_ipv4_address` / `parse_ipv6_address`): additionally
-//!   accept the historical "abbreviated" IPv4 forms `a.b.c` -> `a.b.0.c`,
-//!   `a.b` -> `a.0.0.b`, `a` -> `0.0.0.a`, and leading zeros. OTP:
-//!   `inet_parse:ipv4_address/1` (`d8/d4/d2/d1` clauses). The IPv6 non-strict
-//!   form has no abbreviation beyond the strict grammar, so it delegates to the
-//!   strict parser.
+//!   accept the historical `inet_aton(3)` IPv4 forms `a.b.c`, `a.b` and `a`,
+//!   where the trailing field expands to fill every octet the leading fields
+//!   did not claim (`"10.12345"` -> `{10,0,48,57}`), and where each field's
+//!   base follows C (`0x` hex, leading `0` octal, otherwise decimal). OTP:
+//!   `inet_parse:ipv4_address/1` (`d8/d4/d2/d1` clauses). The non-strict IPv6
+//!   parser has no abbreviation of its own but is not merely the strict one:
+//!   `inet_parse:ipv6_address/1` tries the relaxed IPv4 grammar first and
+//!   returns a v4-mapped address on a hit, so `"1.2.3.4"` parses as
+//!   `{0,0,0,0,0,16#ffff,258,772}`, not `einval`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -140,43 +144,162 @@ fn ipv6_tuple(addr: Ipv6Addr) -> Term {
     )
 }
 
-/// Parse an IPv4 literal in OTP's *non-strict* grammar, supporting the
-/// abbreviated forms. Returns `None` on any malformed input.
+/// Parse an IPv4 literal in OTP's *non-strict* grammar. Returns `None` on any
+/// malformed input.
 ///
-/// OTP `inet_parse:ipv4_address/1` fills missing middle octets with zero:
-///   `"a.b.c.d"` -> {a,b,c,d}
-///   `"a.b.c"`   -> {a,b,0,c}
-///   `"a.b"`     -> {a,0,0,b}
-///   `"a"`       -> {0,0,0,a}
-/// Each field is a decimal in 0..=255 (leading zeros allowed in this form).
+/// This is `inet_parse:ipv4_addr/1` (`lib/kernel/src/inet_parse.erl`), whose
+/// own header describes the grammar as
+///
+/// ```text
+///    d1.d2.d3.d4
+///    d1.d2.d4
+///    d1.d4
+///    d4
+/// Any d may be octal, hexadecimal or decimal by C language standards.
+/// d4 fills all LSB bytes. This is legacy behaviour from Solaris
+/// and FreeBSD. And partly Linux that behave the same except
+/// it does not accept hexadecimal.
+/// ```
+///
+/// Two consequences are easy to miss and were both wrong here before.
+///
+/// The trailing field is **not** one octet: it expands to fill every octet the
+/// leading fields did not claim. `"10.12345"` is `{10,0,48,57}` -- 12345 as a
+/// 24-bit big-endian number -- not a rejection, and a bare `"2130706433"` is
+/// `{127,0,0,1}`.
+///
+/// A field's base follows C: a `0x` / `0X` prefix means hex, a bare leading
+/// `0` means **octal**, anything else decimal. `"010.0.0.1"` is therefore
+/// `{8,0,0,1}`, not `{10,0,0,1}`; reading it as decimal is a silently wrong
+/// address rather than a rejection. `"09.0.0.1"` has no valid octal reading and
+/// is `{error, einval}`.
+///
+/// Probed on OTP 29.0.1 via `inet:parse_ipv4_address/1`.
 fn parse_ipv4_relaxed(s: &str) -> Option<Ipv4Addr> {
-    let fields: Vec<&str> = s.split('.').collect();
-    if fields.is_empty() || fields.len() > 4 {
+    // Fields in source order. OTP accumulates them reversed; the arms below
+    // name them the way `ipv4_addr/1`'s clause heads do after un-reversing.
+    let fields = ipv4_fields(s.as_bytes())?;
+    match fields[..] {
+        // `[D] when D < (1 bsl 32)` -- one field fills all four octets.
+        [d] if d < (1 << 32) => Some(Ipv4Addr::from((d as u32).to_be_bytes())),
+        // `[D,D1] when D < (1 bsl 24), D1 < 256`
+        [d1, d] if d < (1 << 24) && d1 < 256 => {
+            let b = (d as u32).to_be_bytes();
+            Some(Ipv4Addr::new(d1 as u8, b[1], b[2], b[3]))
+        }
+        // `[D,D2,D1] when D < (1 bsl 16), (D2 bor D1) < 256`
+        [d1, d2, d] if d < (1 << 16) && (d1 | d2) < 256 => {
+            let b = (d as u16).to_be_bytes();
+            Some(Ipv4Addr::new(d1 as u8, d2 as u8, b[0], b[1]))
+        }
+        // `[D4,D3,D2,D1] when (D4 bor D3 bor D2 bor D1) < 256`
+        [d1, d2, d3, d4] if (d1 | d2 | d3 | d4) < 256 => {
+            Some(Ipv4Addr::new(d1 as u8, d2 as u8, d3 as u8, d4 as u8))
+        }
+        _ => None,
+    }
+}
+
+/// Split an IPv4 literal into its dot-separated numeric fields, in source
+/// order. Mirrors `inet_parse:ipv4_addr/2`.
+fn ipv4_fields(mut cs: &[u8]) -> Option<Vec<i64>> {
+    let mut fields: Vec<i64> = Vec::with_capacity(4);
+    loop {
+        // `ipv4_addr([_|_], [_,_,_,_])` -- the early bailout for a fifth field.
+        if !cs.is_empty() && fields.len() == 4 {
+            return None;
+        }
+        // The base prefixes, in OTP's clause order: `0x` / `0X`, then a bare
+        // leading `0`, then plain decimal. `strip0/1` drops the leading zeros
+        // that would otherwise eat the digit budget.
+        let (rest, seed, base, budget) = if let Some(rest) = strip_hex_prefix(cs) {
+            (strip0(rest), Vec::new(), 16, 8)
+        } else if let Some(rest) = cs.strip_prefix(b"0") {
+            (strip0(rest), vec![b'0'], 8, 11)
+        } else {
+            (cs, Vec::new(), 10, 10)
+        };
+        let (value, tail) = ipv4_field(rest, budget, seed, base)?;
+        fields.push(value);
+        match tail {
+            [] => return Some(fields),
+            // `{D,[$.|[_|_]=Cs]}` -- a dot must be followed by another field.
+            [b'.', more @ ..] if !more.is_empty() => cs = more,
+            _ => return None,
+        }
+    }
+}
+
+/// Consume one numeric field. Mirrors `inet_parse:ipv4_field/4`.
+///
+/// `budget` is OTP's `N`, the cap on how many characters one field may
+/// contribute, which is what keeps `"012345678901"` and other over-long fields
+/// out. `seed` carries the `[$0]` the octal clause pre-loads.
+fn ipv4_field(
+    cs: &[u8],
+    mut budget: usize,
+    mut digits: Vec<u8>,
+    base: u32,
+) -> Option<(i64, &[u8])> {
+    let mut i = 0;
+    loop {
+        if i == cs.len() || cs[i] == b'.' {
+            return Some((list_to_integer(&digits, base)?, &cs[i..]));
+        }
+        // `ipv4_field("0"++_, _, [], _)` -- a leading zero survived `strip0`,
+        // which only happens for `"0x0"` and friends.
+        if cs[i] == b'0' && digits.is_empty() {
+            return None;
+        }
+        if budget == 0 {
+            return None;
+        }
+        digits.push(cs[i]);
+        budget -= 1;
+        i += 1;
+    }
+}
+
+/// Drop leading `0` characters. Mirrors `inet_parse:strip0/1`.
+fn strip0(cs: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < cs.len() && cs[i] == b'0' {
+        i += 1;
+    }
+    &cs[i..]
+}
+
+/// Match a `0x` or `0X` prefix, returning the remainder.
+fn strip_hex_prefix(cs: &[u8]) -> Option<&[u8]> {
+    cs.strip_prefix(b"0x").or_else(|| cs.strip_prefix(b"0X"))
+}
+
+/// `erlang:list_to_integer(Digits, Base)` followed by `ipv4_field/2`'s
+/// `V < 0 -> badarg` check.
+///
+/// The sign handling is not decoration: `list_to_integer/2` accepts a leading
+/// `+` or `-`, so `"0x+f.1.2.3"` really is `{15,1,2,3}` on OTP 29.0.1, and a
+/// negative field really is the `V < 0` rejection rather than a parse failure.
+fn list_to_integer(digits: &[u8], base: u32) -> Option<i64> {
+    let (negative, body) = match digits.split_first() {
+        Some((b'+', rest)) => (false, rest),
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, digits),
+    };
+    if body.is_empty() {
         return None;
     }
-    let mut vals = Vec::with_capacity(fields.len());
-    for f in &fields {
-        // A field must be all ASCII digits and fit in a u8. OTP rejects empty
-        // fields and non-digits.
-        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let v: u32 = f.parse().ok()?;
-        if v > 255 {
-            return None;
-        }
-        vals.push(v as u8);
+    let mut value: i64 = 0;
+    for &c in body {
+        let digit = (c as char).to_digit(base)?;
+        value = value
+            .checked_mul(i64::from(base))?
+            .checked_add(i64::from(digit))?;
     }
-    // Expand abbreviated forms: the LAST field is the low octet; earlier fields
-    // map to the high octets in order, with the gap zero-filled.
-    let last = *vals.last().unwrap();
-    let head = &vals[..vals.len() - 1];
-    let mut octets = [0u8; 4];
-    octets[3] = last;
-    for (i, &b) in head.iter().enumerate() {
-        octets[i] = b;
+    if negative {
+        value = -value;
     }
-    Some(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]))
+    (value >= 0).then_some(value)
 }
 
 /// Map a rejected (non-`String`) `ArgShape` to the outcome OTP's **catch-all**
@@ -536,13 +659,13 @@ mod tests {
 
     #[test]
     fn ipv4_relaxed_short_forms_match_otp() {
-        // OTP 29.0.1 abbreviated forms: zero-fill the middle octets.
+        // OTP 29.0.1 abbreviated forms. The trailing field is not one octet:
+        // it expands to fill every octet the leading fields did not claim.
         let f = |s: &str| ok_ints(&bif_parse_ipv4_address_1_inner(cl(s)).unwrap());
         assert_eq!(f("1.2.3.4"), vec![1, 2, 3, 4]);
         assert_eq!(f("1.2.3"), vec![1, 2, 0, 3]);
         assert_eq!(f("1.2"), vec![1, 0, 0, 2]);
         assert_eq!(f("1"), vec![0, 0, 0, 1]);
-        assert_eq!(f("01.2.3.4"), vec![1, 2, 3, 4]); // leading zero allowed (non-strict)
         // Out-of-range / empty field still einval.
         assert!(is_einval(
             &bif_parse_ipv4_address_1_inner(cl("256.0.0.1")).unwrap()
@@ -550,6 +673,78 @@ mod tests {
         assert!(is_einval(
             &bif_parse_ipv4_address_1_inner(cl("1..2")).unwrap()
         ));
+    }
+
+    /// The full `inet_parse:ipv4_addr/1` grammar, captured from OTP 29.0.1 by
+    /// feeding each string to `inet:parse_ipv4_address/1`.
+    ///
+    /// The interesting rows are the ones DREAM used to get wrong. `"010.0.0.1"`
+    /// is octal and therefore `{8,0,0,1}`, which a decimal reading turns into a
+    /// silently wrong address rather than a rejection. `"10.12345"`,
+    /// `"2130706433"` and `"0x7f000001"` are valid addresses a
+    /// per-field-is-one-octet reading rejects outright. The digit budget
+    /// (`ipv4_field/4`'s `N`) is what makes `"012345678901"` and
+    /// `"0x100000000"` fail, and `list_to_integer/2`'s sign handling is what
+    /// makes `"0x+f.1.2.3"` succeed and `"-1.2.3.4"` fail.
+    #[test]
+    fn ipv4_relaxed_grammar_matches_otp_case_for_case() {
+        let ok: &[(&str, [i64; 4])] = &[
+            ("1.2.3.4", [1, 2, 3, 4]),
+            ("1.2.3", [1, 2, 0, 3]),
+            ("1.2", [1, 0, 0, 2]),
+            ("1", [0, 0, 0, 1]),
+            ("01.2.3.4", [1, 2, 3, 4]),
+            ("010.0.0.1", [8, 0, 0, 1]),
+            ("0177.0.0.1", [127, 0, 0, 1]),
+            ("0x7f.0.0.1", [127, 0, 0, 1]),
+            ("0X7F.0.0.1", [127, 0, 0, 1]),
+            ("0xff.0.0.1", [255, 0, 0, 1]),
+            ("0x7f000001", [127, 0, 0, 1]),
+            ("2130706433", [127, 0, 0, 1]),
+            ("4294967295", [255, 255, 255, 255]),
+            ("16777216", [1, 0, 0, 0]),
+            ("10.12345", [10, 0, 48, 57]),
+            ("10.0.1234", [10, 0, 4, 210]),
+            ("00.0.0.1", [0, 0, 0, 1]),
+            ("0", [0, 0, 0, 0]),
+            ("0x+f.1.2.3", [15, 1, 2, 3]),
+            ("+1.2.3.4", [1, 2, 3, 4]),
+            ("1.0x2.3.4", [1, 2, 3, 4]),
+        ];
+        for (input, want) in ok {
+            assert_eq!(
+                ok_ints(&bif_parse_ipv4_address_1_inner(cl(input)).unwrap()),
+                want.to_vec(),
+                "inet:parse_ipv4_address({input:?})"
+            );
+        }
+
+        let einval: &[&str] = &[
+            "4294967296",
+            "0.0.0.256",
+            "0x",
+            "0x0.1.2.3",
+            "-1.2.3.4",
+            "1.2.3.4.5",
+            "012345678901",
+            "09.0.0.1",
+            "1.2.3.",
+            "1..2.3",
+            "1.16777216",
+            "1.2.65536",
+            "1.2.3.256",
+            "0x100000000",
+            "0xg.1.2.3",
+            "1.2.3.4 ",
+            " 1.2.3.4",
+            "",
+        ];
+        for input in einval {
+            assert!(
+                is_einval(&bif_parse_ipv4_address_1_inner(cl(input)).unwrap()),
+                "inet:parse_ipv4_address({input:?}) must be {{error, einval}}"
+            );
+        }
     }
 
     #[test]

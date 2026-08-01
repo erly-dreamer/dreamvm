@@ -117,14 +117,51 @@ fn errno_atom(errno: i32) -> Term {
 /// atom `undefined` (which maps to a NULL `getaddrinfo` argument). `Err(())`
 /// for a shape that is neither a `string()` nor `undefined`, or a string with
 /// an interior NUL -- both `{error, einval}`.
-fn parse_ai_arg(t: &Term) -> Result<Option<CString>, ()> {
+fn parse_ai_arg(t: &Term) -> Result<Option<CString>, AiArgReject> {
     match t.view() {
         ReprView::Atom(a) if a.atom().as_str() == "undefined" => Ok(None),
         ReprView::Nil | ReprView::Cons(_, _) => {
-            let bytes = crate::tcp::collect_list_bytes_pub(t).map_err(|_| ())?;
-            CString::new(bytes).map(Some).map_err(|_| ())
+            let bytes = crate::tcp::collect_list_bytes_pub(t).map_err(|_| AiArgReject::Badarg)?;
+            // `enif_get_string` copies the list into a NUL-terminated buffer,
+            // so an interior NUL simply ends the name C sees. Probed on OTP
+            // 29.0.1: `prim_net:getaddrinfo("a\0b", undefined)` resolves "a"
+            // and answers `{error, enoname}` rather than rejecting the term.
+            let truncated = match bytes.iter().position(|&b| b == 0) {
+                Some(nul) => &bytes[..nul],
+                None => &bytes[..],
+            };
+            CString::new(truncated)
+                .map(Some)
+                .map_err(|_| AiArgReject::Badarg)
         }
-        _ => Err(()),
+        // `is_list(Host) orelse Host =:= undefined` -- everything else fails
+        // the clause guard.
+        _ => Err(AiArgReject::FunctionClause),
+    }
+}
+
+/// Why a `getaddrinfo/2` argument was rejected, and therefore which exception
+/// OTP raises for it.
+///
+/// `prim_net:getaddrinfo/2`'s single clause guards on
+/// `is_list(Host) orelse (Host =:= undefined)`, so a binary, atom or integer
+/// never reaches the NIF: it is a `function_clause`. A term that *is* a list
+/// passes the guard and is rejected inside `nif_getaddrinfo` instead, which
+/// raises `badarg`. Probed on OTP 29.0.1: `getaddrinfo(<<"localhost">>, _)`,
+/// `getaddrinfo(foo, _)` and `getaddrinfo(42, _)` raise `function_clause`,
+/// while `getaddrinfo([foo], _)`, `getaddrinfo([300], _)` and the improper
+/// `getaddrinfo([$a|b], _)` raise `badarg`.
+enum AiArgReject {
+    FunctionClause,
+    Badarg,
+}
+
+impl AiArgReject {
+    fn into_exception(self) -> Exception {
+        match self {
+            Self::FunctionClause => Exception::function_clause_no_interner(),
+            Self::Badarg => Exception::badarg_no_interner(),
+        }
     }
 }
 
@@ -203,17 +240,16 @@ enum SockAddrOwned {
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getaddrinfo", arity = 2, cost = 30)]
 pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, Exception> {
     let blocking_pool = dreamvm_resources::blocking_pool::current();
-    let host_arg = match parse_ai_arg(&host) {
-        Ok(v) => v,
-        Err(()) => return Ok(NativeOutcome::Return(err_atom("einval"))),
-    };
-    let service_arg = match parse_ai_arg(&service) {
-        Ok(v) => v,
-        Err(()) => return Ok(NativeOutcome::Return(err_atom("einval"))),
-    };
-    // `net.erl` forbids both `undefined`; guard defensively all the same.
+    let host_arg = parse_ai_arg(&host).map_err(AiArgReject::into_exception)?;
+    let service_arg = parse_ai_arg(&service).map_err(AiArgReject::into_exception)?;
+    // `not ((Service =:= undefined) andalso (Host =:= undefined))` is part of
+    // the same clause guard, so both-`undefined` is a `function_clause` too --
+    // not the `{error, einval}` value this used to return. Probed on OTP
+    // 29.0.1: `prim_net:getaddrinfo(undefined, undefined)` and
+    // `net:getaddrinfo(undefined, undefined)` both raise
+    // `error:function_clause`.
     if host_arg.is_none() && service_arg.is_none() {
-        return Ok(NativeOutcome::Return(err_atom("einval")));
+        return Err(Exception::function_clause_no_interner());
     }
 
     match tokio::runtime::Handle::try_current() {
@@ -836,6 +872,69 @@ mod tests {
         crate::tcp::collect_list_bytes_pub(t)
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
+    }
+
+    /// `getaddrinfo/2` rejects a bad argument shape the way its clause guard
+    /// does, not with an `{error, einval}` value.
+    ///
+    /// `prim_net:getaddrinfo/2` guards on
+    /// `(is_list(Host) orelse Host =:= undefined) andalso ... andalso
+    /// (not ((Service =:= undefined) andalso (Host =:= undefined)))`, so a
+    /// non-list argument and the both-`undefined` case never reach the NIF. A
+    /// term that *is* a list passes the guard and the NIF rejects it instead.
+    /// Probed on OTP 29.0.1:
+    ///
+    /// ```text
+    /// prim_net:getaddrinfo(undefined, undefined)   -> error:function_clause
+    /// prim_net:getaddrinfo(<<"localhost">>, undefined) -> error:function_clause
+    /// prim_net:getaddrinfo(foo, undefined)         -> error:function_clause
+    /// prim_net:getaddrinfo(42, undefined)          -> error:function_clause
+    /// prim_net:getaddrinfo([foo], undefined)       -> error:badarg
+    /// prim_net:getaddrinfo([300], undefined)       -> error:badarg
+    /// prim_net:getaddrinfo([$a|b], undefined)      -> error:badarg
+    /// ```
+    #[test]
+    fn getaddrinfo_argument_guard_matches_otp() {
+        let undefined = || Term::atom(erly_symbols::Atom::from_utf8(b"undefined").unwrap());
+        let reason = |host: Term, service: Term| -> String {
+            let exc = bif_pn_getaddrinfo_2_inner(host, service)
+                .expect_err("a rejected argument shape must raise");
+            match exc.value.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                other => panic!("expected an atom exception reason, got {other:?}"),
+            }
+        };
+
+        assert_eq!(reason(undefined(), undefined()), "function_clause");
+        assert_eq!(
+            reason(Term::binary(b"localhost".to_vec()), undefined()),
+            "function_clause"
+        );
+        assert_eq!(
+            reason(
+                Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap()),
+                undefined()
+            ),
+            "function_clause"
+        );
+        assert_eq!(reason(Term::from(42_i64), undefined()), "function_clause");
+        assert_eq!(reason(undefined(), Term::from(42_i64)), "function_clause");
+
+        // A list passes the guard; the NIF rejects the contents.
+        let bad_element = Term::cons(
+            Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap()),
+            Term::nil(),
+        );
+        assert_eq!(reason(bad_element, undefined()), "badarg");
+        assert_eq!(
+            reason(Term::cons(Term::from(300_i64), Term::nil()), undefined()),
+            "badarg"
+        );
+        let improper = Term::cons(
+            Term::from(i64::from(b'a')),
+            Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap()),
+        );
+        assert_eq!(reason(improper, undefined()), "badarg");
     }
 
     /// `gethostname/0` returns `{ok, Name}` with the OS hostname as a charlist.

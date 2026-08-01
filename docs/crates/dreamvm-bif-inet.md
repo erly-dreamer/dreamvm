@@ -192,6 +192,20 @@ The crate implements the `inet` address parsers and formatter, forward lookup,
 common reverse lookup, hostname lookup, service lookup, and host-interface
 enumeration. `prim_net` supplies the corresponding modern `net` operations,
 including `getaddrinfo`, interface name/index conversion, and service lookup.
+
+The non-strict IPv4 parser implements OTP's whole `inet_aton(3)` grammar, not
+just the dotted-quad. A trailing field expands to fill every octet the leading
+fields did not claim, so `"10.12345"` is `{10,0,48,57}` and a bare
+`"2130706433"` is `{127,0,0,1}`. Each field's base follows C: `0x` is hex, a
+bare leading `0` is octal, anything else decimal, so `"010.0.0.1"` is
+`{8,0,0,1}` and `"09.0.0.1"` has no valid octal reading and is
+`{error, einval}`. The strict parsers keep the canonical dotted-decimal and
+RFC 5952 grammars.
+
+`prim_net:getaddrinfo/2` rejects a bad argument shape through the clause guard
+rather than as a value. A non-list `Host` or `Service`, and the case where both
+are `undefined`, raise `error:function_clause`; a term that is a list passes
+the guard and its contents are rejected with `error:badarg`.
 Fixed-size hostname and interface-name syscall buffers stay on the stack, and
 their returned bytes are encoded directly as Erlang charlists.
 Classic reverse lookup rereads `/etc/hosts` for every call so host-file edits
