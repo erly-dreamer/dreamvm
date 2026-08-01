@@ -1551,6 +1551,7 @@ dependencies = [
  "erly-etf",
  "erly-ets-snapshot",
  "erly-symbols",
+ "indexmap",
  "num-bigint",
  "num-traits",
  "rustc-hash",
