@@ -46,7 +46,12 @@ run() ->
     ok = application:set_env(os_mon, system_memory_high_watermark, 0.42),
     ok = application:set_env(os_mon, process_memory_high_watermark, 0.13),
     ok = application:set_env(os_mon, memsup_system_only, false),
-    ok = application:set_env(os_mon, disk_space_check_interval, {second, 9}),
+    %% Long enough that no collection tick can land inside this probe's run.
+    %% The cached-read assertions below require that: disksup refreshes on its
+    %% interval timer, so a tick between two get_disk_data calls makes them
+    %% differ legitimately, in OTP as much as here. Still a non-default value
+    %% (OTP's default is 30 minutes), which is what this block is checking.
+    ok = application:set_env(os_mon, disk_space_check_interval, {second, 900}),
     ok = application:set_env(os_mon, disk_almost_full_threshold, 0.27),
 
     %% OTP validates setters before discovering that the service is stopped,
@@ -55,7 +60,7 @@ run() ->
     ok = memsup:set_check_interval(9),
     ok = disksup:set_check_interval(9),
     180000 = memsup:get_check_interval(),
-    9000 = disksup:get_check_interval(),
+    900000 = disksup:get_check_interval(),
 
     %% ----- Step 1: the :os_mon application starts cleanly -----
     %% ensure_all_started returns {ok, Started} where Started lists every
@@ -93,7 +98,7 @@ run() ->
     DirectMem = gen_server:call(memsup, get_memory_data),
     DirectMem = memsup:get_memory_data(),
     180000 = gen_server:call(memsup, get_check_interval),
-    9000 = gen_server:call(disksup, get_check_interval),
+    900000 = gen_server:call(disksup, get_check_interval),
     DirectAvg1 = gen_server:call(cpu_sup, "1"),
     true = (is_integer(DirectAvg1) andalso DirectAvg1 >= 0),
 
@@ -186,7 +191,7 @@ run() ->
     8 = memsup:get_helper_timeout(),
     42 = memsup:get_sysmem_high_watermark(),
     13 = memsup:get_procmem_high_watermark(),
-    9000 = disksup:get_check_interval(),
+    900000 = disksup:get_check_interval(),
     27 = disksup:get_almost_full_threshold(),
 
     ok = memsup:set_check_interval(2),

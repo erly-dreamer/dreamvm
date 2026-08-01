@@ -344,6 +344,18 @@ pub(crate) struct DiskState {
     timer: Option<DreamRef>,
     active_alarms: HashSet<String>,
     collecting: bool,
+    /// `get_disk_data` callers that arrived while a scan was in flight.
+    ///
+    /// OTP scans inside `handle_info(timeout, ...)`, which blocks the disksup
+    /// gen_server for its whole duration (`disksup.erl:265-303` ends `init/1`
+    /// with `self() ! timeout`, so the first scan is already ahead of any
+    /// external call in the mailbox). A caller therefore never observes the
+    /// pre-scan sample: it waits, and is answered with the sample the scan
+    /// produced. DREAM runs the scan on the blocking pool, so without this
+    /// queue the service would answer from `cached` while the scan is still
+    /// running and answer differently a moment later -- two consecutive reads
+    /// disagreeing where OTP guarantees they cannot.
+    pending: Vec<ReplyTo>,
 }
 
 impl DiskState {
@@ -405,6 +417,11 @@ impl DiskState {
         self.active_alarms = full;
         self.cached = cached;
         self.collecting = false;
+        // Answer everyone who blocked on the scan with the sample it produced,
+        // which is what they would have got from OTP's serialised gen_server.
+        for pending in self.pending.drain(..) {
+            let _ = pending.reply(self.cached.clone());
+        }
         self.timer = arm_next(context, self.interval_ms, atom_term("timeout"));
         self
     }
@@ -473,6 +490,7 @@ impl GenServer for DiskSup {
             timer: None,
             active_alarms: HashSet::new(),
             collecting: false,
+            pending: Vec::new(),
         })
     }
 
@@ -497,7 +515,14 @@ impl GenServer for DiskSup {
     ) -> CallReply<Self::State> {
         let request = call.request.clone();
         let reply = match &request {
-            EtfTerm::Atom(value) if value.as_str() == "get_disk_data" => state.cached.clone(),
+            EtfTerm::Atom(value) if value.as_str() == "get_disk_data" => {
+                if state.collecting {
+                    let (_, _, reply_to) = call.into_parts();
+                    state.pending.push(reply_to);
+                    return CallReply::Defer { state };
+                }
+                state.cached.clone()
+            }
             EtfTerm::Atom(value) if value.as_str() == "get_disk_info" => {
                 let (_, _, reply_to) = call.into_parts();
                 let _ = context.spawn_blocking_reply(

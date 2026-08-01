@@ -143,6 +143,16 @@ Collection results return as internal service messages; immediate
 same worker path runs. Path arguments are decoded before blocking admission,
 and stopping or restarting the service cancels unfinished jobs.
 
+A `get_disk_data` arriving while a collection is in flight is queued and
+answered with the sample that collection produces, never from the previous
+one. OTP scans inside `handle_info(timeout, ...)`, which blocks the disksup
+gen-server for the whole scan, and `init/1` ends with `self() ! timeout`
+(`disksup.erl:265-303`) so the first scan is already ahead of any external
+call in the mailbox. A caller therefore cannot observe the pre-scan sample
+there, and queueing is what reproduces that once the scan moves off the
+callback loop: without it two consecutive reads could straddle a publish and
+disagree, which OTP's serialisation makes impossible.
+
 ## Non-Linux behavior
 
 Linux is the only metrics backend. On another host, the workers still start and
