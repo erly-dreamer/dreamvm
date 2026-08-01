@@ -1328,7 +1328,7 @@ impl AsyncCtx {
     /// own pid and the signal is fatal to it (`kill`, or any reason while not
     /// trapping exits), the acknowledged signal unwinds the calling task via
     /// [`std::panic::resume_unwind`] carrying the exit reason; the drive
-    /// loop's catch point in [`finalize`] converts that unwind into an
+    /// loop's catch point in `finalize` converts that unwind into an
     /// ordinary process exit rather than a `{rust_panic, _}` exit. The
     /// `self_exit_term.expect(...)` below that reads the carried reason cannot
     /// fail: `self_exit_term` is set to `Some` in exactly the branch where
@@ -1959,7 +1959,7 @@ impl ThreadCtx {
     /// own pid and the signal is fatal to it (`kill`, or any reason while not
     /// trapping exits), the acknowledged signal unwinds the calling thread via
     /// [`std::panic::resume_unwind`] carrying the exit reason; the drive
-    /// loop's catch point in [`finalize`] converts that unwind into an
+    /// loop's catch point in `finalize` converts that unwind into an
     /// ordinary process exit rather than a `{rust_panic, _}` exit. The
     /// `self_exit_term.expect(...)` below that reads the carried reason cannot
     /// fail: `self_exit_term` is set to `Some` in exactly the branch where
