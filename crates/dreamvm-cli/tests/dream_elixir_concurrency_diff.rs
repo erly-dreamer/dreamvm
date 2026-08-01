@@ -158,6 +158,36 @@ defmodule B do
     end
     IO.puts("RES: " <> label <> " => " <> res)
   end
+
+  # Poll until `fun` returns a truthy value, up to `ms`.
+  #
+  # Supervision is asynchronous: a cast that crashes a child is observed by the
+  # supervisor, which then restarts (or does not restart) it, all off the
+  # calling process. Sleeping a fixed 50 ms and then reading the registry
+  # asserts a DEADLINE rather than the behaviour under test, and whichever
+  # runtime is slower on the day loses -- which made this battery diverge on
+  # sup.one_for_all / sup.temporary_no_restart / sup.intensity_shutdown about
+  # one run in nine, the three of them together because a missed restart also
+  # keeps max_restarts from being reached.
+  #
+  # These cases test supervisor SEMANTICS, not latency, so wait for the
+  # expected state instead of guessing how long it takes. Both runtimes then
+  # settle on the same answer, which is what the differential compares;
+  # restart latency belongs in a perf rig, not here.
+  def until(fun, ms \\ 2_000) do
+    if ms <= 0 do
+      fun.()
+    else
+      case fun.() do
+        v when v in [nil, false] ->
+          Process.sleep(5)
+          until(fun, ms - 5)
+
+        v ->
+          v
+      end
+    end
+  end
 end
 
 Process.register(self(), :test_collector)
@@ -520,8 +550,7 @@ B.t("sup.transient_shutdown_no_restart", fn ->
   children = [%{id: :tw3, start: {W, :start_link, [[name: :tw3]]}, restart: :transient}]
   {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one)
   GenServer.cast(:tw3, :shutdown_stop)
-  Process.sleep(50)
-  r = Process.whereis(:tw3) == nil
+  r = B.until(fn -> Process.whereis(:tw3) == nil end)
   Supervisor.stop(sup)
   r
 end)
@@ -529,8 +558,7 @@ B.t("sup.temporary_no_restart", fn ->
   children = [%{id: :tmpw, start: {W, :start_link, [[name: :tmpw]]}, restart: :temporary}]
   {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one)
   GenServer.cast(:tmpw, :crash)
-  Process.sleep(50)
-  r = Process.whereis(:tmpw) == nil
+  r = B.until(fn -> Process.whereis(:tmpw) == nil end)
   Supervisor.stop(sup)
   r
 end)
@@ -542,9 +570,10 @@ B.t("sup.one_for_all", fn ->
   {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_all)
   a2_before = Process.whereis(:a2)
   GenServer.cast(:a1, :crash)
-  Process.sleep(50)
-  a2_after = Process.whereis(:a2)
-  r = is_pid(a2_after) and a2_after != a2_before
+  r = B.until(fn ->
+    a2_after = Process.whereis(:a2)
+    is_pid(a2_after) and a2_after != a2_before
+  end)
   Supervisor.stop(sup)
   r
 end)
@@ -558,9 +587,11 @@ B.t("sup.rest_for_one", fn ->
   r1_before = Process.whereis(:r1)
   r3_before = Process.whereis(:r3)
   GenServer.cast(:r2, :crash)
-  Process.sleep(50)
+  r3_restarted = B.until(fn ->
+    p = Process.whereis(:r3)
+    is_pid(p) and p != r3_before
+  end)
   r1_same = Process.whereis(:r1) == r1_before
-  r3_restarted = Process.whereis(:r3) != r3_before
   Supervisor.stop(sup)
   {r1_same, r3_restarted}
 end)
@@ -568,14 +599,17 @@ B.t("sup.intensity_shutdown", fn ->
   Process.flag(:trap_exit, true)
   children = [%{id: :iw, start: {W, :start_link, [[name: :iw]]}, restart: :permanent}]
   {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one, max_restarts: 2, max_seconds: 5)
+  # Wait for each restart before crashing again. Polling `whereis` without
+  # waiting drops crashes whenever a restart is slower than the sleep, so
+  # max_restarts is never exceeded and the supervisor stays up -- the
+  # `{:sup_still_alive, true}` divergence this battery used to show.
   for _ <- 1..5 do
-    case Process.whereis(:iw) do
+    case B.until(fn -> Process.whereis(:iw) end, 500) do
       nil -> :ok
       _ -> GenServer.cast(:iw, :crash)
     end
-    Process.sleep(20)
   end
-  Process.sleep(50)
+  _ = B.until(fn -> not Process.alive?(sup) end)
   alive = Process.alive?(sup)
   r = receive do
     {:EXIT, ^sup, reason} -> {:sup_down, reason, alive}
