@@ -564,6 +564,32 @@ impl AtomTable {
         self.intern(&name)
     }
 
+    /// Returns every name this VM has admitted, in atom-index order.
+    ///
+    /// The process-wide registry assigns indices across every VM in the
+    /// process, so this VM's indices are sparse in that space; the returned
+    /// order is this table's own admission order, which is what a diagnostic
+    /// dump of the atom table wants. Crash-dump capture is the caller
+    /// (`erl_crash_dump.c`'s `dump_atoms` writes the same set, one name per
+    /// line), so the cost of collecting the whole table is paid once, at the
+    /// point the VM is already going down.
+    ///
+    /// Each name is an `Arc<str>` clone: one refcount bump, no string copy.
+    pub fn names(&self) -> Vec<Arc<str>> {
+        let mut entries: Vec<(u32, Arc<str>)> = Vec::with_capacity(self.len() as usize);
+        for shard in &self.shards {
+            let state = shard.read();
+            entries.extend(
+                state
+                    .by_name
+                    .iter()
+                    .map(|(name, index)| (index.index(), Arc::clone(name))),
+            );
+        }
+        entries.sort_unstable_by_key(|(index, _)| *index);
+        entries.into_iter().map(|(_, name)| name).collect()
+    }
+
     /// Returns the current atom count across all shards.
     ///
     /// The count is maintained atomically. A concurrent insertion claims its
@@ -1103,6 +1129,30 @@ mod tests {
 
         table.intern("b").unwrap();
         assert_eq!(table.len(), 2);
+    }
+
+    /// `names` reports every admitted name once, in admission order, and
+    /// reports only what this table admitted.
+    #[test]
+    fn names_lists_this_vms_atoms_in_index_order() {
+        let table = AtomTable::default();
+        assert!(table.names().is_empty());
+
+        // Interleave shards: `zebra`, `a`, and `mm` hash to different shards,
+        // so a per-shard walk without the sort would not be in index order.
+        for name in ["zebra", "a", "mm", "a"] {
+            table.intern(name).unwrap();
+        }
+
+        let names: Vec<String> = table.names().iter().map(|n| n.to_string()).collect();
+        assert_eq!(names, vec!["zebra", "a", "mm"]);
+        assert_eq!(names.len(), table.len() as usize);
+
+        // A sibling VM's atoms do not appear here even though the index space
+        // is process-wide.
+        let other = AtomTable::default();
+        other.intern("only_in_other").unwrap();
+        assert!(!table.names().iter().any(|n| &**n == "only_in_other"));
     }
 
     // -----------------------------------------------------------------------
