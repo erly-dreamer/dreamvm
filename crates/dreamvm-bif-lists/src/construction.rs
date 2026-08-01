@@ -434,26 +434,48 @@ pub fn bif_append_1(list_of_lists: Term) -> Result<Term, Exception> {
     append_1_inner(list_of_lists)
 }
 
-/// Recursive core of `append/1`, mirroring the OTP clauses exactly.
+/// Core of `append/1`, mirroring the OTP clauses exactly.
+///
+/// `H ++ append(T)` is body-recursive, so it grows a stack one frame per
+/// element of the outer list. In OTP that stack is on the process heap and is
+/// bounded only by memory; putting it on the Rust call stack instead caps the
+/// argument at whatever the scheduler thread's stack happens to allow and
+/// aborts the OS process past it -- there is no exception to catch. The
+/// unvisited spine is therefore held in explicit frames, exactly as
+/// `flatten/1` already does.
+///
+/// The stack is collected first and consumed from the end because
+/// `append([E]) -> E` returns the last element verbatim and every earlier
+/// element is joined onto the result of the elements after it. Evaluation
+/// order is unchanged: the deepest `append/2` still runs first, so an argument
+/// with more than one bad element reports the same one it reported before.
 fn append_1_inner(term: Term) -> Result<Term, Exception> {
-    match term.into_repr_owned() {
-        // append([]) -> []
-        ReprOwned::Nil => Ok(Term::nil()),
-        ReprOwned::Cons(cell_h, cell_t) => {
-            let (head, tail) = (cell_h, cell_t);
-            match tail.view() {
-                // append([E]) -> E  (last element returned as-is, any term).
-                ReprView::Nil => Ok(head),
-                // append([H|T]) -> H ++ append(T).
-                _ => {
-                    let rest = append_1_inner(tail)?;
-                    bif_append_2_inner(head, rest)
-                }
+    let mut heads: Vec<Term> = Vec::new();
+    let mut cur = term;
+    loop {
+        match cur.into_repr_owned() {
+            // append([]) -> []
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(cell_h, cell_t) => {
+                heads.push(cell_h);
+                cur = cell_t;
             }
+            // Non-list outer argument, or an improper outer tail: no clause
+            // matches -> function_clause.
+            _ => return Err(Exception::function_clause_no_interner()),
         }
-        // Non-list outer argument: no clause matches -> function_clause.
-        _ => Err(Exception::function_clause_no_interner()),
     }
+    // append([]) -> []
+    let Some(mut acc) = heads.pop() else {
+        return Ok(Term::nil());
+    };
+    // `acc` is now the `append([E]) -> E` element, returned as-is whatever it
+    // is. Each remaining element takes the `append([H|T]) -> H ++ append(T)`
+    // clause, which requires `H` to be a proper list.
+    while let Some(head) = heads.pop() {
+        acc = bif_append_2_inner(head, acc)?;
+    }
+    Ok(acc)
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,17 +1459,45 @@ pub fn bif_duplicate_2(n: Term, elem: Term) -> Result<Term, Exception> {
 /// `badarg` (verified against OTP 28.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "min", arity = 1, cost = 3)]
 pub fn bif_min_1(list: Term) -> Result<Term, Exception> {
-    let elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
-    if elems.is_empty() {
-        return Err(Exception::function_clause_no_interner());
-    }
-    let mut min = elems[0].clone();
-    for e in &elems[1..] {
-        if e < &min {
-            min = e.clone();
+    extremum(&list, std::cmp::Ordering::Less)
+}
+
+/// Shared spine walk for `min/1` and `max/1`.
+///
+/// `keep` is the comparison against the running extremum that replaces it:
+/// `Less` for `min/1`, `Greater` for `max/1`. Both OTP loops test strictly, so
+/// a tie keeps the element seen first.
+///
+/// The walk borrows the spine and holds a borrow of the running extremum,
+/// cloning exactly once on the way out. Both earlier shapes did more work than
+/// the question needs: materialising into a `Vec<Term>` allocated a vector the
+/// size of the input and cloned every element, and consuming the spine through
+/// `into_repr_owned` traded that for per-cell ownership churn that measured
+/// worse than the vector it replaced.
+fn extremum(list: &Term, keep: std::cmp::Ordering) -> Result<Term, Exception> {
+    let mut cur: &Term = list;
+    let mut best: Option<&Term> = None;
+    loop {
+        match cur.view() {
+            // The terminating clause returns the accumulated extremum. An
+            // empty input never reaches an accumulator: `min([])` matches no
+            // clause, because the only head is `[H|T]`.
+            ReprView::Nil => {
+                return best
+                    .cloned()
+                    .ok_or_else(Exception::function_clause_no_interner);
+            }
+            ReprView::Cons(head, tail) => {
+                best = Some(match best {
+                    Some(b) if head.cmp(b) != keep => b,
+                    _ => head,
+                });
+                cur = tail;
+            }
+            // A non-list argument or an improper tail matches no clause.
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
-    Ok(min)
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,17 +1511,7 @@ pub fn bif_min_1(list: Term) -> Result<Term, Exception> {
 /// `badarg` (verified against OTP 28.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "max", arity = 1, cost = 3)]
 pub fn bif_max_1(list: Term) -> Result<Term, Exception> {
-    let elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
-    if elems.is_empty() {
-        return Err(Exception::function_clause_no_interner());
-    }
-    let mut max = elems[0].clone();
-    for e in &elems[1..] {
-        if e > &max {
-            max = e.clone();
-        }
-    }
-    Ok(max)
+    extremum(&list, std::cmp::Ordering::Greater)
 }
 
 // ---------------------------------------------------------------------------

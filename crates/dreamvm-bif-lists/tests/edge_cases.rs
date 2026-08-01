@@ -115,6 +115,51 @@ fn append_empty_outer_returns_empty() {
     assert_eq!(call("append", &[nil()]).unwrap(), nil());
 }
 
+/// A long outer list must not put one native frame per element on the
+/// scheduler thread's stack.
+///
+/// `H ++ append(T)` is body-recursive, and OTP grows that stack on the process
+/// heap where only memory bounds it. Mirroring the recursion in Rust instead
+/// capped the argument at the thread's stack size and aborted the OS process
+/// past it -- not an exception a BEAM program can catch. 200,000 single-element
+/// sub-lists overflowed the old shape comfortably.
+#[test]
+fn append_long_outer_list_does_not_use_the_native_stack() {
+    const N: i64 = 200_000;
+    let outer = list((0..N).map(|i| list(vec![int(i)])).collect());
+    let got = call("append", &[outer]).expect("append/1 over a long outer list");
+
+    // Walk the result rather than building a 200k-element expectation.
+    let mut count = 0i64;
+    let mut cur = got;
+    loop {
+        match cur.view() {
+            dreamvm_term::ReprView::Nil => break,
+            dreamvm_term::ReprView::Cons(h, tail) => {
+                assert_eq!(h, &int(count), "element {count}");
+                count += 1;
+                let next = tail.clone();
+                cur = next;
+            }
+            other => panic!("improper result at {count}: {other:?}"),
+        }
+    }
+    assert_eq!(count, N);
+}
+
+/// The deepest `append/2` still runs first, so the reported error is unchanged
+/// when more than one element is bad.
+///
+/// OTP: `lists:append([[1|2], [3|4], [5]])` raises from the *second* element,
+/// because `append(T)` is evaluated before the enclosing `++`.
+#[test]
+fn append_reports_the_innermost_bad_element_first() {
+    let first = cons(int(1), int(2));
+    let second = cons(int(3), int(4));
+    let err = call("append", &[list(vec![first, second, list(vec![int(5)])])]).unwrap_err();
+    assert_eq!(err.value, atom("badarg"));
+}
+
 // ---------------------------------------------------------------------------
 // seq/2,3 -- an unbuildable element COUNT is system_limit
 //

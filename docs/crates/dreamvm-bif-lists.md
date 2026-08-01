@@ -190,6 +190,15 @@ when validation succeeds. `subtract/2` retains the left list for an empty right
 side and shares the unvisited suffix once every requested removal is satisfied.
 Its indexed multiset avoids the eager path's repeated `Vec::remove` shifts.
 
+`min/1` and `max/1` borrow the spine and hold a borrow of the running
+extremum, cloning once on the way out, rather than materialising the input.
+
+`append/1` holds its unvisited spine in explicit frames. `H ++ append(T)` is
+body-recursive, and OTP grows that stack on the process heap where only memory
+bounds it; mirroring the recursion on the host stack would cap the argument at
+the scheduler thread's stack size and abort the OS process past it, which is
+not a failure a BEAM program can catch.
+
 ## Dependencies
 
 - `dreamvm-term` supplies `Term` and ordering/equality operations.
