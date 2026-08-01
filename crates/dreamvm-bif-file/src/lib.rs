@@ -172,6 +172,13 @@ pub fn write_prim_file_fd(
 /// slot for the posix reason and `{error, Posix}` collapses to `badarg`. The
 /// BIF path keeps the reason; a caller that needs it wants
 /// `prim_file:open/2`.
+///
+/// # Panics
+///
+/// Never in practice: builds the `write` mode atom via
+/// [`erly_symbols::Atom::from_utf8`], which only fails on invalid UTF-8 or
+/// a name over 255 characters, neither of which the `"write"` literal can
+/// trigger.
 pub fn open_prim_file_fd_for_write(
     path: &std::path::Path,
 ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {

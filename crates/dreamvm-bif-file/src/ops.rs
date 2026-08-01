@@ -196,6 +196,15 @@ fn read_file_info_with_time_opt(
 /// `prim_file:read_file_info/{1,2}`: a malformed options list raises before the
 /// stat result is considered, an unknown time value returns `badarg` only for
 /// an existing path, and a missing path returns `enoent`.
+///
+/// # Errors
+///
+/// Returns `Err(Exception::function_clause_no_interner())` when `opts` is
+/// not a proper list (mirrors the `function_clause` OTP's
+/// `prim_file:read_file_info/2` raises for a malformed `Opts` argument via
+/// [`time_opt_from_opts`]). An unrecognised `{time, _}` value or a missing
+/// path is reported through the `Ok` return (`{error, badarg}` /
+/// `{error, enoent}`), not this error path.
 pub fn virtual_read_file_info(
     info: Option<VirtualFileInfo>,
     opts: Option<&Term>,
