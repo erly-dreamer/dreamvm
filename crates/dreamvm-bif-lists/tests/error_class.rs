@@ -222,6 +222,33 @@ fn duplicate_non_integer_is_function_clause() {
     assert_function_clause("duplicate", &[atom("a"), atom("x")]);
 }
 
+/// A non-negative bignum PASSES `is_integer(N), N >= 0`, so reporting
+/// `function_clause` would claim a guard failed that did not. OTP enters the
+/// loop and exhausts memory; the BEAM error for "cannot allocate" is
+/// `system_limit`, the same bound `seq/2,3` applies to an unbuildable count.
+#[test]
+fn duplicate_non_negative_bignum_is_system_limit() {
+    let n = Term::bigint(
+        "1180591620717411303424"
+            .parse::<num_bigint::BigInt>()
+            .unwrap(),
+    );
+    let err = expect_exc("duplicate", &[n, atom("x")]);
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("system_limit"));
+}
+
+/// A NEGATIVE bignum fails the same guard a negative small does.
+#[test]
+fn duplicate_negative_bignum_is_function_clause() {
+    let n = Term::bigint(
+        "-1180591620717411303424"
+            .parse::<num_bigint::BigInt>()
+            .unwrap(),
+    );
+    assert_function_clause("duplicate", &[n, atom("x")]);
+}
+
 #[test]
 fn duplicate_zero_returns_nil() {
     // Regression guard: duplicate(0, x) -> [].

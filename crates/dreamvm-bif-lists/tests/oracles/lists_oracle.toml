@@ -581,11 +581,48 @@ args = ["5", "1", "-1"]
 expected_value = "[5,4,3,2,1]"
 
 # ---------------------------------------------------------------------------
+# seq/2,3 with bignum endpoints -- OTP's head guards are `is_integer/1`, which
+# is true for bignums, and the body arithmetic is arbitrary precision. A
+# sequence whose endpoints exceed i64 is an ordinary sequence, not an error;
+# only the element COUNT bounds it.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "seq_2_bignum_endpoints"
+function = "seq"
+args = ["1180591620717411303424", "1180591620717411303426"]
+expected_value = "[1180591620717411303424,1180591620717411303425,1180591620717411303426]"
+
+[[entries]]
+name = "seq_2_bignum_empty_range"
+function = "seq"
+args = ["1180591620717411303424", "1180591620717411303423"]
+expected_value = "[]"
+
+[[entries]]
+name = "seq_3_bignum_endpoints_with_step"
+function = "seq"
+args = ["1180591620717411303424", "1180591620717411303428", "2"]
+expected_value = "[1180591620717411303424,1180591620717411303426,1180591620717411303428]"
+
+[[entries]]
+name = "seq_3_bignum_zero_step_same"
+function = "seq"
+args = ["1180591620717411303424", "1180591620717411303424", "0"]
+expected_value = "[1180591620717411303424]"
+
+[[entries]]
+name = "seq_2_spanning_the_small_big_boundary"
+function = "seq"
+args = ["1152921504606846974", "1152921504606846978"]
+
+# ---------------------------------------------------------------------------
 # lists:sort/1 -- OTP lib/stdlib/src/lists.erl:1073
 # Verified against OTP 29.0.1:
 #   1> lists:sort([3,1,2]). -> [1,2,3]
 #   2> lists:sort([]).      -> []
 # ---------------------------------------------------------------------------
+expected_value = "[1152921504606846974,1152921504606846975,1152921504606846976,1152921504606846977,1152921504606846978]"
 
 [[entries]]
 name = "sort_1_basic"
@@ -663,16 +700,73 @@ args = ["z", "1", "[{a, 1}]"]
 expected_value = "[{a,1}]"
 
 # ---------------------------------------------------------------------------
+# key* with a bignum position N -- the head guard `is_integer(N), N > 0` is
+# TRUE for a positive bignum, so the clause is entered. The inner
+# `element(N, H) == Key` guard then fails for every element (element/2 raises
+# on an out-of-range index, and a guard that raises simply fails), so the
+# observable result is "no tuple matches" -- not function_clause.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "keydelete_3_bignum_position_matches_nothing"
+function = "keydelete"
+args = ["a", "1180591620717411303424", "[{a, 1}]"]
+expected_value = "[{a,1}]"
+
+[[entries]]
+name = "keydelete_3_bignum_position_non_list_is_function_clause"
+function = "keydelete"
+args = ["a", "1180591620717411303424", "notalist"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "keyreplace_4_bignum_position_matches_nothing"
+function = "keyreplace"
+args = ["a", "1180591620717411303424", "[{a, 1}]", "{b, 2}"]
+expected_value = "[{a,1}]"
+
+[[entries]]
+name = "keystore_4_bignum_position_appends"
+function = "keystore"
+args = ["a", "1180591620717411303424", "[{a, 1}]", "{b, 2}"]
+expected_value = "[{a,1},{b,2}]"
+
+[[entries]]
+name = "keytake_3_bignum_position_is_false"
+function = "keytake"
+args = ["a", "1180591620717411303424", "[{a, 1}]"]
+
+# ---------------------------------------------------------------------------
 # lists:keysort/2 -- OTP lib/stdlib/src/lists.erl:1508
 # Verified against OTP 29.0.1:
 #   1> lists:keysort(1, [{b,2},{a,1},{c,3}]). -> [{a,1},{b,2},{c,3}]
 # ---------------------------------------------------------------------------
+expected_value = "false"
 
 [[entries]]
 name = "keysort_2_basic"
 function = "keysort"
 args = ["1", "[{b, 2}, {a, 1}, {c, 3}]"]
 expected_value = "[{a,1},{b,2},{c,3}]"
+
+# A bignum position passes keysort's head guard too. The `[] -> L` and
+# `[_] -> L` clauses short-circuit before any element/2 call, so a 0/1-element
+# list comes back verbatim; two or more elements reach element/2 and raise
+# badarg.
+
+[[entries]]
+name = "keysort_2_bignum_position_singleton_is_verbatim"
+function = "keysort"
+args = ["1180591620717411303424", "[{a, 1}]"]
+expected_value = "[{a,1}]"
+
+[[entries]]
+name = "keysort_2_bignum_position_two_elements_is_badarg"
+function = "keysort"
+args = ["1180591620717411303424", "[{a, 1}, {b, 2}]"]
+expected_exception = "error"
+expected_reason = "badarg"
 
 # ---------------------------------------------------------------------------
 # lists:keysearch/3 -- OTP erts/emulator/beam/erl_bif_lists.c:1280

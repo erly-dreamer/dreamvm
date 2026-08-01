@@ -73,10 +73,19 @@ pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
 ///   validation. So `keysort(2, [{1}])`, `keysort(5, [{1,a}])`, and even
 ///   `keysort(1, [notuple])` all return the one-element list as-is; the
 ///   out-of-range key (or non-tuple element) is never touched.
+/// - A *positive bignum* `N` passes the head guard (`is_integer/1` is true for
+///   bignums), so it follows the same two paths: a 0/1-element list comes back
+///   verbatim, and a list of two or more raises `badarg` from `element/2`.
+///   Every DREAM small integer is i61-bounded, so a `BigInt` position is
+///   necessarily wider than BEAM's 2^24-1 tuple arity ceiling; `usize::MAX`
+///   models that exactly. Probed on the pinned OTP 29.0.1 with `N = 1 bsl 70`:
+///   `lists:keysort(N, [{a,1}])` is `[{a,1}]` and
+///   `lists:keysort(N, [{a,1},{b,2}])` is `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keysort", arity = 2, cost = 5)]
 pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = match n.view() {
         ReprView::Int(v) if v >= 1 => v as usize,
+        ReprView::BigInt(v) if v.sign() == num_bigint::Sign::Plus => usize::MAX,
         // OTP head guard `is_integer(I), I > 0` -> function_clause on miss.
         _ => return Err(Exception::function_clause_no_interner()),
     };

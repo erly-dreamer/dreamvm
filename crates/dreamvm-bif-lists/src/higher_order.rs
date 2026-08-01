@@ -735,13 +735,45 @@ pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
 // lists:zipwith/3 -- OTP stdlib, line 922
 // ---------------------------------------------------------------------------
 
+/// Completion rule for `zipwith/3` and `zipwith3/4` in the default `fail` mode.
+///
+/// OTP's terminating clause is `zipwith(F, [], [], fail) when is_function(F,
+/// 2)` (and the arity-3 analogue). It matches only when every list ran out
+/// together, and it re-checks the fun -- so equal-length exhaustion with a
+/// non-fun `F` is `function_clause`, and a length mismatch is `function_clause`
+/// whatever `F` is. Anything else already went through `F` and raised there.
+fn finish_zipwith(
+    lens: &[usize],
+    fun: &Term,
+    arity: u32,
+    out: Vec<Term>,
+) -> Result<Term, Exception> {
+    if lens.iter().any(|len| *len != lens[0]) || !is_fun_arity(fun, arity) {
+        return Err(Exception::function_clause_no_interner());
+    }
+    Ok(vec_to_list(out))
+}
+
 /// `lists:zipwith/3`: apply `Fun(X, Y)` element-wise to `L1` and `L2`,
 /// collecting the results into a new list.
 ///
 /// # Errors
 ///
-/// Raises `function_clause` if `Fun` is not arity 2, if either list is not
-/// proper, or if `L1` and `L2` differ in length (OTP's default `fail` mode).
+/// The fun is **not** validated up front. OTP's first clause is
+/// `zipwith(F, [X | Xs], [Y | Ys], How) -> [F(X, Y) | zipwith(F, Xs, Ys, How)]`
+/// -- it matches on the lists alone and then *calls* `F`, so a non-fun raises
+/// `error:{badfun, F}` and a wrong-arity fun raises `error:{badarity, {F,
+/// Args}}`. `function_clause` is reached only when the lists run out: together
+/// with a non-arity-2 `F` (the `zipwith(F, [], [], fail) when is_function(F,
+/// 2)` guard), or at different times (no clause matches a length mismatch).
+///
+/// The length check therefore runs *after* the common prefix has been walked,
+/// not before: OTP calls `F` on every matched pair before discovering the
+/// mismatch. Probed on the pinned OTP 29.0.1:
+/// `lists:zipwith(notafun, [1], [2])` is `{badfun, notafun}`,
+/// `lists:zipwith(fun(X) -> X end, [1], [2])` is `{badarity, ...}`,
+/// `lists:zipwith(notafun, [], [])` is `function_clause`, and
+/// `lists:zipwith(notafun, [1], [2, 3])` is `{badfun, notafun}`.
 pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -752,19 +784,12 @@ pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
     let list1 = &args[1];
     let list2 = &args[2];
 
-    if !is_fun_arity(fun, 2) {
-        return Err(Exception::function_clause_no_interner());
-    }
     let xs = list_arg_to_vec(list1)?;
     let ys = list_arg_to_vec(list2)?;
-    // Default `fail` behaviour: lists must have equal length (checked before
-    // any fun call -- stays in the trap-entry, not the resume hook).
-    if xs.len() != ys.len() {
-        return Err(Exception::function_clause_no_interner());
-    }
-    let out: Vec<Term> = Vec::with_capacity(xs.len());
-    if xs.is_empty() {
-        return Ok(NativeOutcome::Return(vec_to_list(out)));
+    let out: Vec<Term> = Vec::with_capacity(xs.len().min(ys.len()));
+    if xs.is_empty() || ys.is_empty() {
+        // No pair to apply `F` to, so the terminating clause decides.
+        return finish_zipwith(&[xs.len(), ys.len()], fun, 2, out).map(NativeOutcome::Return);
     }
     if let Some(execution) = try_setup(process, &mut ctx, fun, &[xs[0].clone(), ys[0].clone()])? {
         Ok(NativeOutcome::ApplyFunCall {
@@ -792,22 +817,18 @@ pub(crate) fn lists_zipwith_3_inner<P: BifProcess + ?Sized>(
     let xs = list_arg_to_vec(list1)?;
     let ys = list_arg_to_vec(list2)?;
 
-    // Default `fail` behaviour: lists must have equal length.
-    if xs.len() != ys.len() {
-        return Err(Exception::function_clause_no_interner());
-    }
-
-    let mut out: Vec<Term> = Vec::with_capacity(xs.len());
-    for (x, y) in xs.into_iter().zip(ys) {
+    let pairs = xs.len().min(ys.len());
+    let mut out: Vec<Term> = Vec::with_capacity(pairs);
+    for (x, y) in xs.iter().zip(ys.iter()).take(pairs) {
         process.charge_reductions(1);
-        let result = process.apply_fun(fun, &[x, y], reborrow_ctx(&mut ctx))?;
+        let result = process.apply_fun(fun, &[x.clone(), y.clone()], reborrow_ctx(&mut ctx))?;
         if callback_requested_halt(process, &ctx) {
             return Ok(ok_term());
         }
         out.push(result);
     }
 
-    Ok(vec_to_list(out))
+    finish_zipwith(&[xs.len(), ys.len()], fun, 2, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -819,8 +840,10 @@ pub(crate) fn lists_zipwith_3_inner<P: BifProcess + ?Sized>(
 ///
 /// # Errors
 ///
-/// Raises `function_clause` if `Fun` is not arity 3, if any list is not
-/// proper, or if the three lists differ in length (OTP's default `fail` mode).
+/// Same clause shape as [`lists_zipwith_3_ho`], one list wider: a non-fun or
+/// wrong-arity `Fun` raises `badfun` / `badarity` from the first application,
+/// and `function_clause` is reached only when the lists run out (together with
+/// a non-arity-3 `Fun`, or at different times).
 pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -832,18 +855,14 @@ pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
     let list2 = &args[2];
     let list3 = &args[3];
 
-    if !is_fun_arity(fun, 3) {
-        return Err(Exception::function_clause_no_interner());
-    }
     let xs = list_arg_to_vec(list1)?;
     let ys = list_arg_to_vec(list2)?;
     let zs = list_arg_to_vec(list3)?;
-    if xs.len() != ys.len() || xs.len() != zs.len() {
-        return Err(Exception::function_clause_no_interner());
-    }
-    let out: Vec<Term> = Vec::with_capacity(xs.len());
-    if xs.is_empty() {
-        return Ok(NativeOutcome::Return(vec_to_list(out)));
+    let pairs = xs.len().min(ys.len()).min(zs.len());
+    let out: Vec<Term> = Vec::with_capacity(pairs);
+    if pairs == 0 {
+        return finish_zipwith(&[xs.len(), ys.len(), zs.len()], fun, 3, out)
+            .map(NativeOutcome::Return);
     }
     if let Some(execution) = try_setup(
         process,
@@ -879,21 +898,22 @@ pub(crate) fn lists_zipwith3_4_inner<P: BifProcess + ?Sized>(
     let ys = list_arg_to_vec(list2)?;
     let zs = list_arg_to_vec(list3)?;
 
-    if xs.len() != ys.len() || xs.len() != zs.len() {
-        return Err(Exception::function_clause_no_interner());
-    }
-
-    let mut out: Vec<Term> = Vec::with_capacity(xs.len());
-    for ((x, y), z) in xs.into_iter().zip(ys).zip(zs) {
+    let pairs = xs.len().min(ys.len()).min(zs.len());
+    let mut out: Vec<Term> = Vec::with_capacity(pairs);
+    for ((x, y), z) in xs.iter().zip(ys.iter()).zip(zs.iter()).take(pairs) {
         process.charge_reductions(1);
-        let result = process.apply_fun(fun, &[x, y, z], reborrow_ctx(&mut ctx))?;
+        let result = process.apply_fun(
+            fun,
+            &[x.clone(), y.clone(), z.clone()],
+            reborrow_ctx(&mut ctx),
+        )?;
         if callback_requested_halt(process, &ctx) {
             return Ok(ok_term());
         }
         out.push(result);
     }
 
-    Ok(vec_to_list(out))
+    finish_zipwith(&[xs.len(), ys.len(), zs.len()], fun, 3, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -979,8 +999,13 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
     closure_result: Term,
 ) -> Result<NativeOutcome, Exception> {
     out.push(closure_result);
-    if next_idx >= xs.len() {
-        return Ok(NativeOutcome::Return(vec_to_list(out)));
+    // The continuation carries both lists at their FULL lengths: the pair walk
+    // stops at the shorter one, and the length comparison is what decides
+    // success versus `function_clause` once the walk is done (see
+    // `finish_zipwith`).
+    let pairs = xs.len().min(ys.len());
+    if next_idx >= pairs {
+        return finish_zipwith(&[xs.len(), ys.len()], &fun_term, 2, out).map(NativeOutcome::Return);
     }
     if let Some(execution) = try_setup(
         process,
@@ -1013,8 +1038,9 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
             }
             acc.push(r);
             idx += 1;
-            if idx >= xs.len() {
-                return Ok(NativeOutcome::Return(vec_to_list(acc)));
+            if idx >= pairs {
+                return finish_zipwith(&[xs.len(), ys.len()], &fun_term, 2, acc)
+                    .map(NativeOutcome::Return);
             }
         }
     }
@@ -1035,8 +1061,10 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
     closure_result: Term,
 ) -> Result<NativeOutcome, Exception> {
     out.push(closure_result);
-    if next_idx >= xs.len() {
-        return Ok(NativeOutcome::Return(vec_to_list(out)));
+    let pairs = xs.len().min(ys.len()).min(zs.len());
+    if next_idx >= pairs {
+        return finish_zipwith(&[xs.len(), ys.len(), zs.len()], &fun_term, 3, out)
+            .map(NativeOutcome::Return);
     }
     if let Some(execution) = try_setup(
         process,
@@ -1074,8 +1102,9 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
             }
             acc.push(r);
             idx += 1;
-            if idx >= xs.len() {
-                return Ok(NativeOutcome::Return(vec_to_list(acc)));
+            if idx >= pairs {
+                return finish_zipwith(&[xs.len(), ys.len(), zs.len()], &fun_term, 3, acc)
+                    .map(NativeOutcome::Return);
             }
         }
     }
@@ -1300,9 +1329,19 @@ mod tests {
             args: &[Term],
             _ctx: Option<&mut ()>,
         ) -> Result<Term, Exception> {
+            // Mirror the real application path (`ProcessImpl::setup_closure_entry`
+            // / the interpreter's apply): a non-fun is `{badfun, F}` and an
+            // arity mismatch is `{badarity, {F, Args}}`. The stub has to model
+            // those or a test cannot tell them from `function_clause`.
             let code = match fun_term.view() {
-                ReprView::Fun(f) => f.index,
-                _ => return Err(Exception::badarg_no_interner()),
+                ReprView::Fun(f) if f.arity as usize == args.len() => f.index,
+                ReprView::Fun(_) => {
+                    return Err(Exception::badarity_no_interner(
+                        fun_term.clone(),
+                        vec_to_list(args.to_vec()),
+                    ));
+                }
+                _ => return Err(Exception::badfun_no_interner(fun_term.clone())),
             };
             match code {
                 0 | 7 => match (args[0].view(), args[1].view()) {
@@ -1557,6 +1596,99 @@ mod tests {
         )
         .unwrap_err();
         assert_function_clause(&err);
+    }
+
+    /// OTP's first `zipwith/4` clause matches on the LISTS and then calls `F`,
+    /// so a bad fun surfaces from the application, not from a head guard.
+    /// Probed on the pinned OTP 29.0.1:
+    ///   `lists:zipwith(notafun, [1], [2])` -> `error:{badfun, notafun}`
+    ///   `lists:zipwith(fun(X) -> X end, [1], [2])` -> `error:{badarity, _}`
+    ///   `lists:zipwith(notafun, [], [])` -> `error:function_clause`
+    ///   `lists:zipwith(notafun, [1], [2, 3])` -> `error:{badfun, notafun}`
+    #[test]
+    fn zipwith_non_fun_on_a_matched_pair_is_badfun() {
+        let mut proc = StubProcess;
+        let err = lists_zipwith_3_ho(
+            &mut proc,
+            None,
+            &[atom_term("notafun"), list(vec![1]), list(vec![2])],
+        )
+        .unwrap_err();
+        assert_eq!(err.class, Class::Error);
+        assert_eq!(
+            err.value,
+            Term::tuple2(atom_term("badfun"), atom_term("notafun"))
+        );
+    }
+
+    #[test]
+    fn zipwith_wrong_arity_fun_on_a_matched_pair_is_badarity() {
+        let mut proc = StubProcess;
+        let fun = fun_a(5, 1);
+        let err = lists_zipwith_3_ho(
+            &mut proc,
+            None,
+            &[fun.clone(), list(vec![1]), list(vec![2])],
+        )
+        .unwrap_err();
+        assert_eq!(err.class, Class::Error);
+        assert_eq!(
+            err.value,
+            Term::tuple2(atom_term("badarity"), Term::tuple2(fun, list(vec![1, 2])))
+        );
+    }
+
+    /// A length mismatch does not pre-empt the fun: OTP walks the common
+    /// prefix first, so a bad fun still raises `badfun` there.
+    #[test]
+    fn zipwith_non_fun_wins_over_a_later_length_mismatch() {
+        let mut proc = StubProcess;
+        let err = lists_zipwith_3_ho(
+            &mut proc,
+            None,
+            &[atom_term("notafun"), list(vec![1]), list(vec![2, 3])],
+        )
+        .unwrap_err();
+        assert_eq!(err.class, Class::Error);
+        assert_eq!(
+            err.value,
+            Term::tuple2(atom_term("badfun"), atom_term("notafun"))
+        );
+    }
+
+    /// Both lists empty: no pair to apply, so the terminating clause's
+    /// `is_function(F, 2)` guard decides -- `function_clause`.
+    #[test]
+    fn zipwith_non_fun_with_both_lists_empty_is_function_clause() {
+        let mut proc = StubProcess;
+        let err = lists_zipwith_3_ho(
+            &mut proc,
+            None,
+            &[atom_term("notafun"), list(vec![]), list(vec![])],
+        )
+        .unwrap_err();
+        assert_function_clause(&err);
+    }
+
+    #[test]
+    fn zipwith3_non_fun_on_a_matched_triple_is_badfun() {
+        let mut proc = StubProcess;
+        let err = lists_zipwith3_4_ho(
+            &mut proc,
+            None,
+            &[
+                atom_term("notafun"),
+                list(vec![1]),
+                list(vec![2]),
+                list(vec![3]),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.class, Class::Error);
+        assert_eq!(
+            err.value,
+            Term::tuple2(atom_term("badfun"), atom_term("notafun"))
+        );
     }
 
     // zipwith3/4 ---------------------------------------------------------

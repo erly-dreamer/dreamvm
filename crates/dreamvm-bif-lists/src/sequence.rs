@@ -5,24 +5,27 @@ use dreamvm_error::{
     extra_reductions::charge_extra_reductions,
 };
 use dreamvm_term::{ReprView, Term};
+use num_bigint::BigInt as NumBigInt;
+use num_traits::{One, Signed, ToPrimitive, Zero};
 
 const SEQ_LOOP_CALLS_PER_SLICE: u32 = 4_000;
 
-/// Extract an i64 from a `seq/2,3` integer argument, accepting both the
-/// immediate small-int and the boxed-bignum representations.
+/// Extract an arbitrary-precision integer from a `seq/2,3` argument.
 ///
-/// An `i64` outside the immediate small-int range is stored as a boxed
-/// `BigInt` and viewed as [`ReprView::BigInt`], not [`ReprView::Int`]; the
-/// small/big boundary is non-observable, so `seq`'s `First`/`Last`/`Inc` must
-/// accept a large-but-valid endpoint. OTP 29.0.1:
-/// `lists:seq(1 bsl 61, (1 bsl 61) + 3)` returns the four-element bignum list,
-/// not `badarg`. A bignum genuinely outside i64 range yields `None` (the caller
-/// raises `badarg`): such a sequence's count would exceed `i64`, which DREAM
-/// treats as the `system_limit`-equivalent correctness bound.
-fn seq_int_arg(t: &Term) -> Option<i64> {
+/// OTP's head guards are `is_integer(First), is_integer(Last)` (and `Inc`),
+/// which are true for bignums, and the body arithmetic is arbitrary precision
+/// throughout. `lists:seq(1 bsl 70, (1 bsl 70) + 2)` is therefore a perfectly
+/// ordinary three-element sequence of bignums, not an error -- probed on the
+/// pinned OTP 29.0.1. What bounds a sequence is the element *count*, not the
+/// magnitude of its endpoints.
+///
+/// The small/big boundary is likewise non-observable, so an `i64` outside
+/// DREAM's immediate small-int range arrives as [`ReprView::BigInt`] and must
+/// be accepted the same way.
+fn seq_int_arg(t: &Term) -> Option<NumBigInt> {
     match t.view() {
-        ReprView::Int(v) => Some(v),
-        ReprView::BigInt(b) => num_traits::ToPrimitive::to_i64(b),
+        ReprView::Int(v) => Some(NumBigInt::from(v)),
+        ReprView::BigInt(b) => Some(b.clone()),
         _ => None,
     }
 }
@@ -59,22 +62,22 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<NativeOutcome, Exception> {
     // OTP guard `First-1 =< Last`. The only "backward" input that is not an
     // error is `First = Last + 1` (e.g. `seq(1, 0) -> []`); anything more
     // backward fails the guard -> function_clause.
-    if f.saturating_sub(1) > l {
+    if &f - 1u32 > l {
         return Err(Exception::function_clause_no_interner());
     }
     if f > l {
         // e.g. seq(1, 0) -> []  (First-1 =< Last holds, seq_loop(0,...) -> [])
         return Ok(NativeOutcome::Return(Term::nil()));
     }
-    // OTP computes the count with bignums, so it never overflows; an i64
-    // overflow here means the sequence is larger than DREAM can represent.
-    // OTP would hit a `system_limit` building such a list; DREAM raises
-    // `badarg` as the correctness bound (never a silently-wrapped value).
-    let count = match l.checked_sub(f).and_then(|d| d.checked_add(1)) {
-        Some(c) => c,
-        None => return Err(Exception::badarg_no_interner()),
+    // OTP computes the count with bignums, so it never overflows. What it
+    // cannot survive is *building* a list of more than `u64::MAX` cells --
+    // that is the `system_limit` boundary, and it is a bound on the count,
+    // never on the endpoints.
+    let count = &l - &f + 1u32;
+    let Some(count) = count.to_u64() else {
+        return Err(Exception::system_limit_no_interner());
     };
-    Ok(start_sequence(count as u64, l, 1))
+    Ok(start_sequence_of(count, l, NumBigInt::one(), f))
 }
 
 // ---------------------------------------------------------------------------
@@ -109,10 +112,10 @@ pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<NativeOutcome, Ex
         return Err(Exception::badarg_no_interner());
     };
     // OTP: seq(Same, Same, 0) -> [Same].
-    if i == 0 {
+    if i.is_zero() {
         if f == l {
             return Ok(NativeOutcome::Return(Term::cons(
-                Term::from(f),
+                Term::bigint(f),
                 Term::nil(),
             )));
         } else {
@@ -120,36 +123,54 @@ pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<NativeOutcome, Ex
         }
     }
     // OTP: (Inc > 0 andalso First - Inc =< Last) orelse (Inc < 0 andalso First - Inc >= Last)
-    let valid = if i > 0 {
-        f.saturating_sub(i) <= l
+    let bound = &f - &i;
+    let valid = if i.is_positive() {
+        bound <= l
     } else {
-        f.saturating_sub(i) >= l
+        bound >= l
     };
     if !valid {
         return Err(Exception::badarg_no_interner());
     }
     // Compute N = (Last - First + Inc) div Inc.
-    // OTP: `lib/stdlib/src/lists.erl:540` `N = (Last - First + Inc) div Inc`.
-    // OTP uses bignums and never overflows; an i64 overflow here means the
-    // sequence exceeds what DREAM can represent. OTP would hit `system_limit`
-    // building such a list; DREAM raises `badarg` as the correctness bound
-    // (never a silently-wrapped value).
-    let n = match l
-        .checked_sub(f)
-        .and_then(|d| d.checked_add(i))
-        .map(|num| (num / i).max(0))
-    {
-        Some(n) => n,
-        None => return Err(Exception::badarg_no_interner()),
+    // OTP: `lib/stdlib/src/lists.erl` `N = (Last - First + Inc) div Inc`.
+    // Erlang's `div` and num-bigint's `/` both truncate toward zero.
+    let n = (&l - &f + &i) / &i;
+    let n = if n.is_negative() {
+        NumBigInt::zero()
+    } else {
+        n
+    };
+    // OTP's arithmetic never overflows; what it cannot survive is building a
+    // list of more than `u64::MAX` cells. That is the `system_limit`
+    // boundary, and it bounds the count, never the endpoints.
+    let Some(n) = n.to_u64() else {
+        return Err(Exception::system_limit_no_interner());
     };
     if n == 0 {
         return Ok(NativeOutcome::Return(Term::nil()));
     }
-    let final_value = i
-        .checked_mul(n - 1)
-        .and_then(|offset| f.checked_add(offset))
-        .ok_or_else(Exception::badarg_no_interner)?;
-    Ok(start_sequence(n as u64, final_value, i))
+    let final_value = &i * (n - 1) + &f;
+    Ok(start_sequence_of(n, final_value, i, f))
+}
+
+/// Start a sequence walk, choosing the `i64` fast path when the whole walk
+/// stays inside `i64`.
+///
+/// The continuation descends from `last` to `first` by `increment`, so every
+/// intermediate value lies between the two endpoints: if both fit `i64`, the
+/// entire walk does. Only a sequence that genuinely leaves the `i64` range
+/// pays for arbitrary-precision state.
+fn start_sequence_of(
+    remaining: u64,
+    last: NumBigInt,
+    increment: NumBigInt,
+    first: NumBigInt,
+) -> NativeOutcome {
+    match (last.to_i64(), increment.to_i64(), first.to_i64()) {
+        (Some(next), Some(step), Some(_)) => start_sequence(remaining, next, step),
+        _ => start_big_sequence(remaining, last, increment),
+    }
 }
 
 fn start_sequence(remaining: u64, next: i64, increment: i64) -> NativeOutcome {
@@ -218,6 +239,74 @@ impl YieldingBifContinuation for SequenceContinuation {
         }
 
         YieldingBifStep::Yielded { reductions }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new(std::iter::once(&mut self.result))
+    }
+
+    fn term_root_count(&self) -> usize {
+        1
+    }
+}
+
+fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> NativeOutcome {
+    let mut continuation = Box::new(BigSequenceContinuation {
+        remaining,
+        next,
+        increment,
+        result: Term::nil(),
+    });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
+        }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+/// The arbitrary-precision counterpart of [`SequenceContinuation`], used when a
+/// sequence's endpoints leave the `i64` range.
+///
+/// Same descend-and-prepend walk; the batching of the `i64` loop is dropped
+/// because a bignum step allocates anyway, so the per-element bookkeeping is
+/// not what costs.
+struct BigSequenceContinuation {
+    remaining: u64,
+    next: NumBigInt,
+    increment: NumBigInt,
+    result: Term,
+}
+
+impl YieldingBifContinuation for BigSequenceContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        let mut reductions = 0;
+        while self.remaining > 0 {
+            if reductions >= SEQ_LOOP_CALLS_PER_SLICE {
+                return YieldingBifStep::Yielded { reductions };
+            }
+            let tail = std::mem::replace(&mut self.result, Term::nil());
+            // `Term::bigint` demotes an in-range value to an immediate, so a
+            // sequence straddling the small/big boundary produces exactly the
+            // representations OTP does on each side of it.
+            self.result = Term::cons(Term::bigint(self.next.clone()), tail);
+            self.remaining -= 1;
+            if self.remaining > 0 {
+                self.next -= &self.increment;
+            }
+            reductions += 1;
+        }
+        YieldingBifStep::Complete {
+            result: Ok(std::mem::replace(&mut self.result, Term::nil())),
+            reductions,
+        }
     }
 
     fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {

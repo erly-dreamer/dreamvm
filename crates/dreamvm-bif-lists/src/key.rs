@@ -269,9 +269,26 @@ fn split_at_owned(list: Term, mp: usize) -> Result<(Vec<Term>, Term), Exception>
 /// `keyreplace/4`, `keystore/4`, `keytake/3`) are pure-Erlang functions
 /// whose head guards `when is_integer(N), N > 0` produce `function_clause`
 /// (not `badarg`) when the guard fails. OTP 29.0.1 verified.
+///
+/// A *positive bignum* satisfies `is_integer(N), N > 0`, so it enters the
+/// clause rather than failing the guard. The inner recursion's
+/// `element(N, H) == Key` guard then fails for every element -- `element/2`
+/// raises on an out-of-range index and a guard that raises simply fails -- so
+/// the observable result is "no tuple matches". Every DREAM small integer is
+/// i61-bounded, so a `BigInt` position necessarily exceeds BEAM's 2^24-1 tuple
+/// arity ceiling; `usize::MAX` models "wider than any tuple" exactly, and the
+/// `v.len() >= n_int` test at each call site short-circuits before the index.
+///
+/// Probed on the pinned OTP 29.0.1 with `N = 1 bsl 70`:
+/// `lists:keydelete(a, N, [{a,1}])` is `[{a,1}]`,
+/// `lists:keyreplace(a, N, [{a,1}], {b,2})` is `[{a,1}]`,
+/// `lists:keystore(a, N, [{a,1}], {b,2})` is `[{a,1},{b,2}]`,
+/// `lists:keytake(a, N, [{a,1}])` is `false`, and
+/// `lists:keydelete(a, N, notalist)` is still `function_clause`.
 fn extract_key_pos(n: &Term) -> Result<usize, Exception> {
     match n.view() {
         ReprView::Int(v) if v >= 1 => Ok(v as usize),
+        ReprView::BigInt(v) if v.sign() == num_bigint::Sign::Plus => Ok(usize::MAX),
         _ => Err(Exception::function_clause_no_interner()),
     }
 }

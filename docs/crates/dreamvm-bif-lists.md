@@ -60,6 +60,24 @@ Behavior must match the `lists` module from the OTP version pinned in
 - A higher-order ordering callback must return a boolean. Invalid ordering or
   `filtermap` callback results raise `case_clause(Value)`, and invalid fun or
   list arguments raise `function_clause`.
+- `zipwith/3` and `zipwith3/4` do not validate the fun up front. OTP's first
+  clause matches on the lists alone and then *calls* the fun, so a non-fun
+  raises `{badfun, F}` and a wrong-arity fun raises `{badarity, {F, Args}}`.
+  `function_clause` is reached only when the lists run out -- together with a
+  fun of the wrong arity (the terminating clause's `is_function(F, N)` guard),
+  or at different times. The length comparison therefore happens *after* the
+  common prefix has been walked, not before.
+- `is_integer(N)` is true for bignums, so a positive bignum key position enters
+  the `key*` clauses rather than failing their head guard: the inner
+  `element(N, H) == Key` guard then fails for every element and the observable
+  result is "no tuple matches". `keysort/2` follows the same split -- 0/1
+  elements return verbatim, two or more reach `element/2` and raise `badarg`.
+- `seq/2,3` bound a sequence by element *count*, never by endpoint magnitude:
+  OTP's arithmetic is arbitrary precision, so `seq(1 bsl 70, (1 bsl 70) + 2)`
+  is an ordinary three-element list of bignums. A count DREAM cannot build, and
+  a non-negative bignum `duplicate/2` count, raise `system_limit` -- the BEAM
+  error for "cannot allocate", not `badarg`, which would misreport a guard
+  failure.
 
 Do not infer these distinctions from Rust equality or from a nearby BIF. Check
 the pinned OTP source and add a differential whenever a new edge is found.
@@ -144,7 +162,10 @@ empty, singleton, and two-cell clause semantics before entering that state.
 the final value toward the first while retaining only the partial list as a GC
 root. Each activation builds at most 16,000 cells, matching the pinned stdlib
 loop's four list elements per recursive call. Two-, one-, and zero-element
-terminal clauses retain their separate reduction calls.
+terminal clauses retain their separate reduction calls. Bounds are computed in
+arbitrary precision; a sequence whose walk stays inside `i64` uses the scalar
+continuation, and only one that genuinely leaves that range pays for
+bignum-valued state.
 `suffix/2` consumes each owned input spine into a reversed process-owned list,
 then compares the reversed suffix as a prefix. This replaces both host vectors
 and their cloned element graphs with moved terms and bounded cons allocation.

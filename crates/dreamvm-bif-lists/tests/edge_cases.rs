@@ -116,24 +116,28 @@ fn append_empty_outer_returns_empty() {
 }
 
 // ---------------------------------------------------------------------------
-// seq/2,3 -- i64 overflow raises badarg, never a wrapped value (F-0013)
+// seq/2,3 -- an unbuildable element COUNT is system_limit
+//
+// Endpoint magnitude is never the bound: OTP's guards are `is_integer/1` and
+// its body arithmetic is arbitrary precision, so a bignum endpoint is an
+// ordinary sequence. What OTP cannot survive is building the list, and the
+// BEAM error for "cannot allocate" is system_limit -- not badarg, which would
+// claim the head guard failed when it did not.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn seq_2_count_overflow_raises_badarg() {
-    // (Last - First + 1) overflows i64. OTP uses bignums and would build a
-    // (system_limit-sized) list; DREAM raises badarg as the correctness bound.
+fn seq_2_unbuildable_count_raises_system_limit() {
+    // Last - First + 1 is 2^64: one cell past what a u64 count can express.
     let err = call("seq", &[int(i64::MIN), int(i64::MAX)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    assert_eq!(err.value, atom("badarg"));
+    assert_eq!(err.value, atom("system_limit"));
 }
 
 #[test]
-fn seq_3_count_overflow_raises_badarg() {
-    // (Last - First + Inc) overflows i64.
+fn seq_3_unbuildable_count_raises_system_limit() {
     let err = call("seq", &[int(i64::MIN), int(i64::MAX), int(1)]).unwrap_err();
     assert_eq!(err.class, Class::Error);
-    assert_eq!(err.value, atom("badarg"));
+    assert_eq!(err.value, atom("system_limit"));
 }
 
 #[test]

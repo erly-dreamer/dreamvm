@@ -1396,10 +1396,19 @@ pub fn bif_droplast_1(list: Term) -> Result<Term, Exception> {
 /// OTP's only clause guards `is_integer(N), N >= 0`; `N < 0` or a non-integer
 /// `N` fails the guard with no `badarg` fall-through and raises
 /// `function_clause` (verified against OTP 29.0.1).
+///
+/// A non-negative *bignum* `N` passes that guard -- `is_integer/1` is true for
+/// bignums -- so `function_clause` would be a false report that the guard
+/// failed. OTP enters the loop and exhausts memory building the list; the
+/// honest equivalent is `system_limit`, the same correctness bound `seq/2,3`
+/// applies to a count DREAM cannot build.
 #[dreamvm_bif_macro::bif(module = "lists", name = "duplicate", arity = 2, cost = 3)]
 pub fn bif_duplicate_2(n: Term, elem: Term) -> Result<Term, Exception> {
     let count = match n.view() {
         ReprView::Int(v) if v >= 0 => v as usize,
+        ReprView::BigInt(v) if !matches!(v.sign(), num_bigint::Sign::Minus) => {
+            return Err(Exception::system_limit_no_interner());
+        }
         _ => return Err(Exception::function_clause_no_interner()),
     };
     let elems: Vec<Term> = (0..count).map(|_| elem.clone()).collect();
