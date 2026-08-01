@@ -544,14 +544,29 @@ fn check_function_kind(
     }
 
     // For concrete pos arrows: when there are pos_any_arity_ranges, every
-    // concrete arrow's range must be a subtype of the ceiling. The Frisch
-    // check at the arity bucket will see this naturally (intersection
-    // with the ceiling-range), so we tighten the per-arity range slot.
-    // We do this by adding to the neg side a virtual arrow `(any^k ->
-    // ¬ceiling)`: any value in pos with a range outside the ceiling is
-    // excluded.
-    // Actually simpler: we directly check whether the concrete arrow's
-    // range is fully inside the ceiling for emptiness reasoning.
+    // concrete arrow's range must be a subtype of the ceiling, so the
+    // per-arity range slot is tightened by intersecting with the ceiling.
+    //
+    // Narrowing alone is NOT enough, and this is the subtle part. A
+    // positive `FunctionAnyArity(R)` is the statement `(any^k -> R)` at
+    // every arity k, which is exactly how the negative side already
+    // encodes it below. Expressing the positive only as a range ceiling
+    // makes the two encodings non-dual, so a positive and a negative copy
+    // of the SAME atom no longer cancel: narrowing pushes R into the range
+    // slot of whatever concrete arrows happen to be present, and if such
+    // an arrow has an empty domain -- `(none() -> any())`, which denotes
+    // every k-arity function by vacuous quantification -- the narrowed
+    // arrow says nothing at all, while the negative virtual arrow still
+    // says something strong. Frisch then reports a witness for `X & ¬X`.
+    //
+    // That surfaced as `(a & b) <: a` failing (proptest
+    // `join_absorbs_meet` / `de_morgan_intersection`) for
+    // a = `fun((...) -> ¬ok)`,
+    // b = `fun((...) -> tuple()) & fun((none()) -> any())`.
+    //
+    // So contribute the positive virtual arrows too, dual to the negative
+    // ones. The ceiling narrowing stays: it is sound, cheap, and prunes
+    // ranges before Frisch runs.
 
     // Per-arity sweep on the concrete-arrow buckets. Returns immediately
     // with "non-empty" the moment any bucket admits a witness. If every
@@ -564,7 +579,7 @@ fn check_function_kind(
 
         // Build the arrows for Frisch with ranges narrowed by the
         // pos_range_ceiling when pos_any_arity_ranges contributes.
-        let pos_owned: Vec<(Vec<Type>, Type)> = pos_arrows
+        let mut pos_owned: Vec<(Vec<Type>, Type)> = pos_arrows
             .iter()
             .map(|(d, r)| {
                 let narrowed = if pos_any_arity_ranges.is_empty() {
@@ -575,6 +590,11 @@ fn check_function_kind(
                 ((*d).clone(), narrowed)
             })
             .collect();
+        // The positive `FunctionAnyArity(R)` virtual arrows at this arity,
+        // mirroring the negative ones assembled just below.
+        for r in &pos_any_arity_ranges {
+            pos_owned.push((vec![any_ty; *arity], *r));
+        }
         let pos_refs: Vec<(&Vec<Type>, Type)> = pos_owned.iter().map(|(d, r)| (d, *r)).collect();
 
         // For neg, FunctionAnyArity(R_neg) at this arity contributes a
