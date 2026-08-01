@@ -57,6 +57,14 @@ pub trait Encoder {
 pub trait Decoder<'a>: Sized + 'a {
     /// Decode `term`, returning [`Error::BadArg`] when its BEAM shape does not
     /// match the requested value.
+    ///
+    /// # Errors
+    ///
+    /// Implementations return `Err(Error::BadArg)` when `term`'s runtime
+    /// shape does not match `Self` (wrong tag, wrong arity, an integer out
+    /// of the target's range, and so on). This mirrors Rustler's own
+    /// `Decoder::decode` contract: a failed decode is always `BadArg`, never
+    /// a raised exception.
     fn decode(term: Term<'a>) -> NifResult<Self>;
 }
 

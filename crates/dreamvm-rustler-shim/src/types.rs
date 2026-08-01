@@ -245,6 +245,12 @@ fn map_from_exact_pairs<'a>(env: Env<'a>, pairs: Vec<(RawTerm, RawTerm)>) -> Nif
 
 impl<'a> Term<'a> {
     /// Decode a binary directly or flatten an iolist into one binary.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is neither a binary nor a
+    /// valid iolist (see [`Binary::from_term`] and [`Binary::from_iolist`],
+    /// the two paths this dispatches to).
     #[inline]
     pub fn decode_as_binary(self) -> NifResult<Binary<'a>> {
         if self.is_binary() {
@@ -255,6 +261,12 @@ impl<'a> Term<'a> {
     }
 
     /// Inspect this term as a binary without accepting iodata.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is not a binary (see
+    /// [`Binary::from_term`]); a proper iolist that is not itself a binary
+    /// is also rejected, unlike [`Self::decode_as_binary`].
     #[inline]
     pub fn into_binary(self) -> NifResult<Binary<'a>> {
         Binary::from_term(self)
@@ -267,6 +279,12 @@ impl<'a> Term<'a> {
     }
 
     /// Iterate over this list's cells.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is not a proper list
+    /// (`ListIterator::new` returns `None` for anything but nil or a cons
+    /// cell chain).
     #[inline]
     pub fn into_list_iterator(self) -> NifResult<ListIterator<'a>> {
         ListIterator::new(self).ok_or(Error::BadArg)
@@ -274,6 +292,12 @@ impl<'a> Term<'a> {
 
     /// Return a proper list's length, or `BadArg` for another shape or an
     /// improper tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when the spine reaches anything other than
+    /// nil (an improper tail or a non-list term), or when the length would
+    /// overflow `usize`.
     #[inline]
     pub fn list_length(self) -> NifResult<usize> {
         let mut cursor = self.raw();
@@ -291,6 +315,11 @@ impl<'a> Term<'a> {
     }
 
     /// Split one cons cell into its head and tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is not a cons cell (nil or
+    /// any non-list term).
     #[inline]
     pub fn list_get_cell(self) -> NifResult<(Term<'a>, Term<'a>)> {
         match self.raw().view() {
@@ -306,6 +335,11 @@ impl<'a> Term<'a> {
     }
 
     /// Reverse a proper list.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when the spine reaches anything other than
+    /// nil (an improper tail or a non-list term).
     #[inline]
     pub fn list_reverse(self) -> NifResult<Term<'a>> {
         let mut reversed = RawTerm::nil();
@@ -337,6 +371,13 @@ impl<'a> Term<'a> {
     }
 
     /// Construct a map from parallel key/value arrays.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `keys` and `values` have different
+    /// lengths, or when `keys` contains a duplicate under exact term
+    /// equality (matching `enif_make_map_from_arrays`, which rejects
+    /// duplicate keys rather than silently keeping the last one).
     #[inline]
     pub fn map_from_arrays(
         env: Env<'a>,
@@ -358,6 +399,12 @@ impl<'a> Term<'a> {
     }
 
     /// Construct a map from already encoded parallel term arrays.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `keys` and `values` have different
+    /// lengths, or when `keys` contains a duplicate under exact term
+    /// equality.
     #[inline]
     pub fn map_from_term_arrays(
         env: Env<'a>,
@@ -377,6 +424,11 @@ impl<'a> Term<'a> {
     }
 
     /// Construct a map from encoded pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `pairs` contains a duplicate key under
+    /// exact term equality.
     #[inline]
     pub fn map_from_pairs(
         env: Env<'a>,
@@ -395,6 +447,11 @@ impl<'a> Term<'a> {
     }
 
     /// Return the value for an exact map key.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is not a map, or when the
+    /// encoded `key` is not present under exact term equality.
     #[inline]
     pub fn map_get(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
@@ -406,6 +463,10 @@ impl<'a> Term<'a> {
     }
 
     /// Return this map's number of entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is not a map.
     #[inline]
     pub fn map_size(self) -> NifResult<usize> {
         match self.raw().view() {
@@ -416,6 +477,10 @@ impl<'a> Term<'a> {
     }
 
     /// Return a map with `key` inserted or replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is not a map.
     #[inline]
     pub fn map_put(self, key: impl Encoder, value: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
@@ -428,6 +493,10 @@ impl<'a> Term<'a> {
     }
 
     /// Return a map without `key`; a missing key leaves the same map value.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is not a map.
     #[inline]
     pub fn map_remove(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
@@ -438,6 +507,11 @@ impl<'a> Term<'a> {
     }
 
     /// Replace an existing map key, returning `BadArg` when it is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when this term is not a map, or when the
+    /// encoded `key` is not already present under exact term equality.
     #[inline]
     pub fn map_update(self, key: impl Encoder, new_value: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
@@ -508,6 +582,11 @@ pub mod elixir_struct {
     ///
     /// Non-maps, maps without the marker, and non-atom marker values return
     /// `Error::BadArg`, matching Rustler.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `map` is not a map, has no `__struct__`
+    /// key, or that key's value is not an atom.
     #[inline]
     pub fn get_ex_struct_name(map: Term<'_>) -> NifResult<Atom> {
         map.map_get(super::atom::__struct__())
@@ -518,6 +597,11 @@ pub mod elixir_struct {
     ///
     /// Rustler treats the module name as Latin-1 here; names outside that
     /// range or beyond the atom limit return `Error::BadArg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `struct_module` is not valid Latin-1,
+    /// or is too long for the atom table (see [`Atom::from_str`]).
     #[inline]
     pub fn make_ex_struct<'a>(env: Env<'a>, struct_module: &str) -> NifResult<Term<'a>> {
         let module = Atom::from_str(env, struct_module)?;
@@ -553,6 +637,10 @@ pub mod tuple {
     use crate::{Env, Error, Term};
 
     /// Decode a tuple into call-scoped term handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `term` is not a tuple.
     pub fn get_tuple(term: Term<'_>) -> Result<Vec<Term<'_>>, Error> {
         let values = term.raw().as_tuple().ok_or(Error::BadArg)?;
         let env = term.get_env();

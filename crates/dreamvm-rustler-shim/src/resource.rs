@@ -67,6 +67,16 @@ where
     /// Types with a custom destructor or ordinary Rust drop glue reserve one
     /// of this VM's 1,048,576 finalizer permits. Exhaustion or VM shutdown panics,
     /// matching this high-level constructor's existing fail-loud contract.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called during DREAM's Rustler module-load callback
+    /// (resource allocation is not permitted there); when `T` was not
+    /// registered as a resource type by the current module generation; when
+    /// minting the magic reference fails; or when the underlying allocation
+    /// fails because the VM is stopping or its finalizer admission bound
+    /// (1,048,576 permits) is exhausted. See the type-level `# Panics`
+    /// section above for the full scoping contract.
     pub fn new(data: T) -> Self {
         if crate::init_resource_allocation::mark_attempt() {
             panic!("rustler::ResourceArc::new is not allowed during a NIF load callback");
@@ -197,6 +207,14 @@ where
     /// require `None`, matching Rustler. A dead target, foreign-VM pid, missing
     /// `Resource::down` callback, stopping VM, or exhausted monitor admission
     /// returns `None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `caller_env` is `None` while called from a scheduler
+    /// thread, or `Some(_)` while called off a scheduler thread. Callers
+    /// must pass `Some(env)` from a NIF (scheduler thread) and `None` from
+    /// a resource callback or other off-scheduler context, matching
+    /// upstream Rustler's `ResourceArc::monitor` contract.
     pub fn monitor(&self, caller_env: Option<Env<'_>>, pid: &LocalPid) -> Option<Monitor> {
         if !T::IMPLEMENTS_DOWN {
             return None;
@@ -223,6 +241,12 @@ where
     /// Returns `true` only once. Tokens from another resource or VM, tokens
     /// already claimed by process exit, and repeated demonitor calls return
     /// `false`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `caller_env` is `None` while called from a scheduler
+    /// thread, or `Some(_)` while called off a scheduler thread. Same
+    /// contract as [`Self::monitor`].
     pub fn demonitor(&self, caller_env: Option<Env<'_>>, monitor: &Monitor) -> bool {
         if !T::IMPLEMENTS_DOWN {
             return false;

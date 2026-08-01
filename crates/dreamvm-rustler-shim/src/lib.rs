@@ -366,6 +366,12 @@ impl<'call> Term<'call> {
     /// Generated normal and dirty `#[nif]` glue uses this same trait contract
     /// for every argument, so application-defined codecs compose with the
     /// built-in value implementations.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever `T`'s [`Decoder::decode`] returns for this term;
+    /// the built-in implementations return `Error::BadArg` when the term's
+    /// runtime shape does not match `T`.
     #[inline]
     pub fn decode<T>(self) -> NifResult<T>
     where
@@ -390,6 +396,10 @@ impl<'call> Term<'call> {
     /// Atom identities are stored canonically as UTF-8 even when they were
     /// created through Rustler's Latin-1 constructors. A non-atom term is
     /// [`Error::BadArg`], matching Rustler 0.37.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadArg`] when this term is not an atom.
     pub fn atom_to_string(&self) -> NifResult<String> {
         match self.raw().view() {
             dreamvm_term::ReprView::Atom(atom) => Ok(atom.atom().as_str().to_owned()),
@@ -406,6 +416,15 @@ impl<'call> Term<'call> {
     /// while DREAM deliberately emits BEAM term order.
     /// Encoding failure is an implementation failure and therefore panics, as
     /// the upstream wrapper does when `enif_term_to_binary` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `dreamvm_etf::term_to_binary` returns `Err`: this term
+    /// (or a value nested inside it) has no ETF representation, or carries
+    /// a magic-reference or `LOCAL_EXT` identity that cannot be published
+    /// during encoding. A term already rooted in a call arena is expected
+    /// to always encode; hitting this indicates an encoder or identity bug
+    /// rather than a caller mistake.
     #[inline]
     pub fn to_binary(self) -> OwnedBinary {
         OwnedBinary(
@@ -725,6 +744,20 @@ impl<'call> Env<'call> {
     /// sender is exiting. A resource callback sends without a current sender.
     /// This is Rustler/ERTS `enif_send` behavior, not BEAM `!`'s
     /// success-on-dead-pid contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(SendError)` when `pid` names a process in another DREAM
+    /// VM, or when the underlying `nif_send` admission fails (the
+    /// destination has already exited, or the current process-call sender
+    /// is itself exiting).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `self` was not constructed with a send capability. Only
+    /// the normal, dirty, module-load, and resource-callback environments
+    /// listed above carry one; an off-slot query environment does not, and
+    /// calling `send` on one is a caller error.
     #[inline]
     pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), crate::env::SendError> {
         // D2-process queries do not grant D2-process effects. Gate before
@@ -744,6 +777,11 @@ impl<'call> Env<'call> {
     }
 
     /// Build Rustler's conventional `{error, reason}` return tuple.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. `"error"` is a fixed ASCII literal, which
+    /// `Atom::from_name` always accepts.
     #[inline]
     pub fn error_tuple(self, reason: impl Encoder) -> Term<'call> {
         let error = Atom::from_name("error").expect("the static error atom is valid");
@@ -760,6 +798,13 @@ impl<'call> Env<'call> {
     /// This method registers type metadata only. ERTS defines no supported
     /// resource-allocation behavior in load/upgrade contexts, so
     /// [`ResourceArc::new`] is valid only in a later normal NIF call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceInitError`] when `self` was not built from a
+    /// module-load environment (`self.registration` is `None`), or when
+    /// the load-callback registration call itself fails (for example, `T`
+    /// was already registered by this module generation).
     pub fn register<T: Resource>(&self) -> Result<(), ResourceInitError> {
         let capability = self.registration.ok_or(ResourceInitError)?;
         capability
@@ -1613,6 +1658,12 @@ pub struct Binary<'a> {
 
 impl<'a> Binary<'a> {
     /// Transfer an [`OwnedBinary`] into the current call arena.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. `term` is rooted immediately above from
+    /// `RawTerm::binary(..)`, so [`Self::from_term`] always finds a binary
+    /// shape.
     #[inline]
     pub fn from_owned(owned: OwnedBinary, env: Env<'a>) -> Self {
         let term = Term::from_raw(env, RawTerm::binary(owned.into_vec()));
@@ -1626,6 +1677,10 @@ impl<'a> Binary<'a> {
     }
 
     /// Inspect a term as one binary, rejecting lists and other term shapes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `term` is not a binary.
     #[inline]
     pub fn from_term(term: Term<'a>) -> Result<Self, Error> {
         let bytes = term.raw().as_binary().ok_or(Error::BadArg)?;
@@ -1637,6 +1692,17 @@ impl<'a> Binary<'a> {
     /// DREAM delegates the shape walk to its OTP-pinned iodata decoder. The
     /// flattened bytes are rooted in this call's arena before the borrow is
     /// returned, including for nested lists and a binary improper tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `term` is not valid iodata (a binary,
+    /// or a possibly-nested list of bytes, binaries, and a binary improper
+    /// tail).
+    ///
+    /// # Panics
+    ///
+    /// Never panics. The flattened bytes are rooted immediately above from
+    /// `RawTerm::binary(..)`, so the trailing `as_binary()` always succeeds.
     #[inline]
     pub fn from_iolist(term: Term<'a>) -> Result<Self, Error> {
         let iodata = <dreamvm_nif::IoData as dreamvm_nif::Decode>::decode(
@@ -1676,6 +1742,11 @@ impl<'a> Binary<'a> {
     /// `binary:copy/1` on the BEAM side when a small long-lived value should
     /// release a large parent. The unsafe unchecked variant is absent under
     /// DREAM's safe-Rust policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `offset + length` exceeds this binary's
+    /// byte length.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
         let term = self
@@ -1906,6 +1977,10 @@ impl Atom {
     }
 
     /// Inspect `term` as an atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `term` is not an atom.
     #[inline]
     pub fn from_term(term: Term<'_>) -> NifResult<Self> {
         Decoder::decode(term)
@@ -1925,6 +2000,11 @@ impl Atom {
     /// More than 255 bytes is `BadArg`. Atom-table capacity exhaustion raises
     /// `system_limit`, preserving DREAM's typed runtime failure instead of
     /// aborting the VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `bytes` is longer than 255 bytes, and
+    /// `Error::RaiseAtom("system_limit")` when the VM's atom table is full.
     pub fn from_bytes(env: Env<'_>, bytes: &[u8]) -> NifResult<Self> {
         if bytes.len() > 255 {
             return Err(Error::BadArg);
@@ -1937,6 +2017,10 @@ impl Atom {
     /// Look up a Latin-1 atom without creating it.
     ///
     /// More than 255 bytes is `BadArg`; a valid absent name is `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `bytes` is longer than 255 bytes.
     pub fn try_from_bytes(env: Env<'_>, bytes: &[u8]) -> NifResult<Option<Self>> {
         if bytes.len() > 255 {
             return Err(Error::BadArg);
@@ -1949,6 +2033,12 @@ impl Atom {
     /// Every codepoint must fit in Latin-1 and the name may contain at most 255
     /// codepoints. This deliberately rejects a valid Unicode atom outside
     /// Latin-1 because upstream `Atom::from_str` uses `ERL_NIF_LATIN1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` when `name` contains a codepoint outside
+    /// Latin-1, or more than 255 codepoints; and (via [`Self::from_bytes`])
+    /// `Error::RaiseAtom("system_limit")` when the VM's atom table is full.
     pub fn from_str(env: Env<'_>, name: &str) -> NifResult<Self> {
         if name.is_ascii() {
             return Self::from_bytes(env, name.as_bytes());
