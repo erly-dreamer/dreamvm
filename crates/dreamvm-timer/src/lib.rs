@@ -330,6 +330,13 @@ impl TimerWheel {
     /// the earlier registration cannot fire or remove the replacement.
     ///
     /// If `now + delay_ms` exceeds `u64`, the deadline is clamped to `u64::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimerRefError::ForeignIdentity`] if `r` does not resolve to
+    /// this wheel's identity domain (`r.local_parts` returns `None`) -- a
+    /// reference minted by another node or a stale incarnation of this one
+    /// cannot key a local timer entry.
     pub fn start_with_ref(
         &mut self,
         r: Ref,
@@ -451,6 +458,16 @@ impl TimerWheel {
     ///
     /// Cancelled and superseded heap slots are discarded. Destination lookup,
     /// message shaping, delivery, and process wakeup remain the caller's job.
+    ///
+    /// # Panics
+    ///
+    /// Both `expect`s below encode internal invariants, not conditions
+    /// reachable through public-API misuse: `self.heap.pop()` always
+    /// succeeds because it immediately follows a successful `self.heap.peek()`
+    /// with no intervening mutation, and `self.entries.remove(&slot.timer_ref)`
+    /// always succeeds because the preceding `is_current` check just
+    /// confirmed that key is present, on a `&mut self` method nothing else
+    /// can run in between.
     pub fn expire(&mut self, now: u64) -> Vec<FiredTimer> {
         let mut fired = Vec::new();
         while let Some(Reverse(slot)) = self.heap.peek() {
