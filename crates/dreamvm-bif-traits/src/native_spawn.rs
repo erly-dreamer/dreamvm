@@ -79,6 +79,15 @@ pub trait NativeSpawner: Send + Sync {
     ///
     /// Returns the channel the reply arrives on. `Err` here means the request
     /// was never issued (see [`NativeSpawnError`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeSpawnError::UnknownType`] when `ty` names no native
+    /// child type registered in the linked binary, and
+    /// [`NativeSpawnError::SchedulerGone`] when the scheduler has already
+    /// shut down and cannot accept the request. A failure inside the child's
+    /// own `init` is not one of these: it arrives later on the reply
+    /// channel as an `Err(OffHeapTerm)` in [`NativeSpawnReply`].
     fn request_spawn(
         &self,
         ty: &str,

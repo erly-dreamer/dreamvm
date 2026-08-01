@@ -235,6 +235,13 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
 
     /// BEAM `!`: deliver `msg` to `to`. Bad target -> `error:badarg`; a dead pid
     /// succeeds silently.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `to` is an atom or a local `{Name, Node}`
+    /// pair naming no registered process, or when the delivery path rejects
+    /// the target term's shape outright. A dead pid is not an error: the
+    /// message is dropped silently, matching BEAM `!`.
     #[inline]
     pub fn send(&mut self, to: &Term, msg: Term) -> Result<(), Exception> {
         self.proc.send(&mut *self.ctx, to, msg)
@@ -286,6 +293,14 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// OTP process by name with no extra wiring. A non-tuple target, or a
     /// `{Name, Node}` whose node is the local node, is `error:badarg` (use
     /// [`Self::monitor`] for a local pid). Requires distribution to be started.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `target` is not a 2-element tuple of
+    /// atoms, or its node element names the local node (including
+    /// `nonode@nohost`). Also propagates whatever exception
+    /// `setup_remote_name_monitor` raises while arming the remote-side
+    /// monitor.
     #[inline]
     pub fn monitor_name(&mut self, target: &Term) -> Result<Ref, Exception> {
         self.proc.monitor_name(&mut *self.ctx, target)
@@ -312,6 +327,12 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// name (an atom resolved at fire time); a remote pid is `error:badarg`.
     /// The message is detached off-heap at arm. A fired timer arrives as an
     /// ordinary message.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `dest` is a remote pid or otherwise not a
+    /// valid local pid / registered-name term for `arm_native_timer` to
+    /// accept.
     #[inline]
     pub fn start_timer(&mut self, dest: &Term, delay_ms: u64, msg: Term) -> Result<Ref, Exception> {
         self.proc
@@ -321,6 +342,12 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// Arm a one-shot timer that delivers the bare `msg` to `dest` `delay_ms`
     /// milliseconds from now, and return its `Ref` (BEAM `erlang:send_after/3`).
     /// Like [`Self::start_timer`] but with no `{timeout, Ref, _}` wrapper.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `dest` is a remote pid or otherwise not a
+    /// valid local pid / registered-name term for `arm_native_timer` to
+    /// accept.
     #[inline]
     pub fn send_after(&mut self, dest: &Term, delay_ms: u64, msg: Term) -> Result<Ref, Exception> {
         self.proc
@@ -364,6 +391,16 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// are visible to the next call. `Ok(None)` is the ordinary
     /// `application:get_env/2` `undefined` result; a runtime lookup failure is
     /// preserved separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(AppEnvLookupError)`, wrapping the concrete cause via
+    /// [`std::error::Error::source`], when: this BIF context has no ETS
+    /// registry attached (an off-slot / boot-eval context, where application
+    /// environment state is unavailable); interning the `ac_tab`, `env`,
+    /// `app`, or `key` atom exhausts the atom table; the `ac_tab` registry
+    /// lock is poisoned; or the underlying `ac_tab` lookup fails for a reason
+    /// other than a missing key (a missing key is `Ok(None)`, not an error).
     #[inline]
     pub fn application_env(
         &mut self,
@@ -391,6 +428,11 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     ///
     /// The bytes are decoded one-for-one as ISO-8859-1 codepoints. The runtime
     /// applies the same atom-name and capacity limits as BEAM atom creation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:system_limit` when `bytes` exceeds BEAM's atom-name
+    /// limit or the VM or process atom capacity is exhausted.
     #[inline]
     pub fn intern_atom_latin1(&mut self, bytes: &[u8]) -> Result<Atom, Exception> {
         self.proc.intern_atom_latin1(&mut *self.ctx, bytes)
@@ -420,6 +462,16 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// (BEAM `erlang:register/2`), returning `Err` with the typed cause on the
     /// BEAM-observable failure conditions. This surface addresses processes; a
     /// port is registered only from the BEAM side.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegisterError::ReservedName`] for the `undefined` sentinel
+    /// atom; [`RegisterError::AtomLimit`] when interning `name` exhausts the
+    /// atom table; [`RegisterError::NotAlive`] when `pid` is not a live local
+    /// process (checked both before and, on a race, after the registry
+    /// write); [`RegisterError::NameTaken`] when `name` is already registered
+    /// to another process; and [`RegisterError::AlreadyRegistered`] when
+    /// `pid` already holds a different registered name.
     #[inline]
     pub fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError> {
         self.proc.register_name(&mut *self.ctx, name, pid)

@@ -53,11 +53,22 @@ pub trait EnvOps: NifExternalTermDecoder {
     /// See [`Env::group_leader`].
     fn group_leader(&mut self) -> Pid;
     /// See [`Env::apply`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badfun` when `fun_term` is not a fun value, or
+    /// `error:badarity` when the fun's arity does not match `args`.
     fn apply(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception>;
 
     // --- cross-process tier ----------------------------------------------
 
     /// See [`Env::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `to` is an atom or a local `{Name,
+    /// Node}` pair naming no registered process, or the target term's shape
+    /// is otherwise rejected. A dead pid is not an error.
     fn send(&mut self, to: &Term, msg: Term) -> Result<(), Exception>;
     /// Rustler compatibility seam; see [`Env::nif_send`]. Native code should
     /// use [`Self::send`] or an explicit native process handle.
@@ -70,6 +81,11 @@ pub trait EnvOps: NifExternalTermDecoder {
     /// See [`Env::monitor`].
     fn monitor(&mut self, target: &Pid) -> Option<Ref>;
     /// See [`Env::monitor_name`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `target` is not a 2-element tuple of
+    /// atoms, or its node element names the local node.
     fn monitor_name(&mut self, target: &Term) -> Result<Ref, Exception>;
     /// See [`Env::demonitor`].
     fn demonitor(&mut self, target: &Pid, mref: &Ref, flush: bool) -> bool;
@@ -79,8 +95,18 @@ pub trait EnvOps: NifExternalTermDecoder {
     // --- timers ------------------------------------------------------------
 
     /// See [`Env::start_timer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `dest` is a remote pid or otherwise not a
+    /// valid local pid / registered-name term.
     fn start_timer(&mut self, dest: &Term, delay_ms: u64, msg: Term) -> Result<Ref, Exception>;
     /// See [`Env::send_after`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `dest` is a remote pid or otherwise not a
+    /// valid local pid / registered-name term.
     fn send_after(&mut self, dest: &Term, delay_ms: u64, msg: Term) -> Result<Ref, Exception>;
     /// See [`Env::cancel_timer`].
     fn cancel_timer(&mut self, timer_ref: &Ref) -> Option<u64>;
@@ -92,14 +118,32 @@ pub trait EnvOps: NifExternalTermDecoder {
     /// See [`Env::persistent_term_get`].
     fn persistent_term_get(&mut self, key: &Term) -> Option<Term>;
     /// See [`Env::application_env`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(AppEnvLookupError)`, wrapping the concrete cause, when
+    /// this BIF context has no ETS registry attached, interning the lookup
+    /// atoms exhausts the atom table, the `ac_tab` registry lock is
+    /// poisoned, or the underlying `ac_tab` lookup fails for a reason other
+    /// than a missing key.
     fn application_env(
         &mut self,
         app: &'static str,
         key: &'static str,
     ) -> Result<Option<Term>, AppEnvLookupError>;
     /// See [`Env::intern_atom`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:system_limit` when `name` exceeds BEAM's atom-name
+    /// limit or the VM or process atom capacity is exhausted.
     fn intern_atom(&mut self, name: &str) -> Result<Term, Exception>;
     /// See [`Env::intern_atom_latin1`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:system_limit` when `bytes` exceeds BEAM's atom-name
+    /// limit or the VM or process atom capacity is exhausted.
     fn intern_atom_latin1(&mut self, bytes: &[u8]) -> Result<Atom, Exception>;
     /// See [`Env::existing_atom_latin1`].
     fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom>;
@@ -108,6 +152,16 @@ pub trait EnvOps: NifExternalTermDecoder {
     /// See [`Env::is_process_alive`].
     fn is_process_alive(&mut self, pid: &Pid) -> bool;
     /// See [`Env::register`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegisterError::ReservedName`] for the `undefined` sentinel
+    /// atom; [`RegisterError::AtomLimit`] when interning `name` exhausts the
+    /// atom table; [`RegisterError::NotAlive`] when `pid` is not a live
+    /// local process; [`RegisterError::NameTaken`] when `name` is already
+    /// registered to another process; and
+    /// [`RegisterError::AlreadyRegistered`] when `pid` already holds a
+    /// different registered name.
     fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError>;
     /// See [`Env::whereis`].
     fn whereis(&mut self, name: &Atom) -> Option<Pid>;

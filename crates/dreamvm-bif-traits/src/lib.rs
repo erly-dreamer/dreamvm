@@ -378,7 +378,7 @@ pub trait BifProcess {
     ///
     /// `fun_term` must be a fun value, a `Term` whose `Repr` is one of the
     /// fun-shaped variants (export-fun, lambda, etc.). Calling a non-fun
-    /// value raises `error:badarg`, per `erlang:apply/2`.
+    /// value raises `error:{badfun, Term}`, matching `erlang:apply/2`.
     ///
     /// `ctx` is the per-call process context threaded down from the calling
     /// higher-order BIF. When `Some`, the fun body executes via a recursive
@@ -388,6 +388,16 @@ pub trait BifProcess {
     /// `None`, the fun body runs without process-BIF access; this path is
     /// reserved for unit tests and the rare higher-order BIF invoked outside
     /// a scheduler slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:{badfun, Term}` when `fun_term` is not a fun value,
+    /// and `error:{badarity, {Fun, Args}}` when it is a fun but `args` does
+    /// not match its arity. The interpreter's implementation also returns
+    /// `error:system_limit` when a chain of nested `apply_fun` re-entries
+    /// (unresolved external-fun fallbacks calling back into `apply_fun`)
+    /// would exhaust the native call stack; this guard is implementation-
+    /// specific, not part of the trait's minimal contract.
     fn apply_fun(
         &mut self,
         fun_term: &Term,
@@ -522,6 +532,13 @@ pub trait BifProcess {
     /// BEAM `!`: deliver `msg` to `to`. A structurally invalid target is
     /// `error:badarg`; sending to a dead pid succeeds silently (BEAM has no
     /// liveness error on send). Default no-op-ok for stubs.
+    ///
+    /// # Errors
+    ///
+    /// The default never errors: a stub process has no target to validate,
+    /// so every call returns `Ok(())`. A real implementation (see
+    /// [`Env::send`]) returns `error:badarg` when `to` is structurally
+    /// invalid.
     fn send(&mut self, _ctx: &mut Self::Ctx<'_>, _to: &Term, _msg: Term) -> Result<(), Exception> {
         Ok(())
     }
@@ -556,6 +573,13 @@ pub trait BifProcess {
     /// whose node is the local node, is `error:badarg` (use [`Self::monitor`]
     /// for a local pid). The default is `error:badarg` for stubs with no
     /// scheduler context.
+    ///
+    /// # Errors
+    ///
+    /// The default unconditionally returns `error:badarg`: a stub has no
+    /// scheduler context to arm the remote monitor against. A real
+    /// implementation (see [`Env::monitor_name`]) narrows this to the
+    /// `target` shape and node checks described above.
     fn monitor_name(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Term) -> Result<Ref, Exception> {
         Err(Exception::badarg_no_interner())
     }
@@ -639,6 +663,13 @@ pub trait BifProcess {
     /// must read through on every call so a later `application:set_env/3,4` is
     /// immediately visible. The names are static because native accessors are
     /// declared at compile time; decoded input must not become atoms here.
+    ///
+    /// # Errors
+    ///
+    /// The default never errors: a stub has no `ac_tab` to read, so every
+    /// call returns `Ok(None)`. A real implementation (see
+    /// [`Env::application_env`]) returns `Err(AppEnvLookupError)` when the
+    /// underlying `ac_tab` read fails.
     fn application_env(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -653,6 +684,12 @@ pub trait BifProcess {
     /// The default keeps lightweight test processes usable and enforces the
     /// canonical name limit. A real runtime overrides this method with its
     /// VM-owned atom table, including VM and process capacity checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:system_limit` when `name.parse::<Atom>()` rejects
+    /// `name` (for example, a name longer than the 255-codepoint atom-name
+    /// limit).
     fn intern_atom(&mut self, _ctx: &mut Self::Ctx<'_>, name: &str) -> Result<Term, Exception> {
         name.parse::<Atom>()
             .map(Term::atom)
@@ -665,6 +702,12 @@ pub trait BifProcess {
     /// runtime overrides it so the resulting identity is admitted by the
     /// VM-owned atom table. The fallback preserves Latin-1 decoding and the
     /// 255-codepoint atom-name limit for lightweight test processes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:system_limit` when `Atom::from_latin1(bytes)` rejects
+    /// `bytes` (for example, a name longer than the 255-codepoint atom-name
+    /// limit).
     fn intern_atom_latin1(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -698,6 +741,14 @@ pub trait BifProcess {
     /// implementation enforces the `undefined`-reserved, name-taken,
     /// already-named, and not-alive guards that OTP's `erts_register_name`
     /// applies.
+    ///
+    /// # Errors
+    ///
+    /// The default never errors: a stub has no registry to reject the
+    /// registration, so every call returns `Ok(())`. A real implementation
+    /// (see [`Env::register`]) returns the typed [`crate::RegisterError`]
+    /// cause for the `undefined`-reserved, atom-limit, name-taken,
+    /// already-registered, and not-alive guards.
     fn register_name(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
