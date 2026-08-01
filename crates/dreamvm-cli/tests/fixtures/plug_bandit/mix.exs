@@ -27,8 +27,8 @@ defmodule PlugBandit.MixProject do
   defp deps do
     [
       {:plug, "1.20.3"},
-      {:bandit, "1.11.1"},
-      {:thousand_island, "1.4.3"},
+      {:bandit, "1.12.4"},
+      {:thousand_island, "1.5.0"},
       {:telemetry, "1.4.1"},
       {:jason, "1.4.5"}
     ]

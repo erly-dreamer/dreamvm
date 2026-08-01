@@ -664,13 +664,6 @@ flake means the isolation is incomplete.
   only `acceptance/phoenix_app`, not the CLI fixture locks. Either widen that
   precheck to the fixture locks or fail the stage with the seed command in
   the message.
-- Decide what to do about `bandit` 1.11.1 in
-  `crates/dreamvm-cli/tests/fixtures/plug_bandit/mix.lock`, which Hex reports
-  as EEF-CVE-2026-65623 (HIGH, quadratic CPU blow-up reassembling fragmented
-  WebSocket messages; 1.12.0 is cached locally already). It is a test-fixture
-  dependency rather than anything DREAM ships, so this is about not pinning a
-  known-vulnerable version rather than about exposure, and the bump moves
-  oracle bytes -- it needs a fixture regeneration, not a lockfile edit.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
