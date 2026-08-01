@@ -72,6 +72,9 @@ Behavior must match the `lists` module from the OTP version pinned in
   `element(N, H) == Key` guard then fails for every element and the observable
   result is "no tuple matches". `keysort/2` follows the same split -- 0/1
   elements return verbatim, two or more reach `element/2` and raise `badarg`.
+- `concat/1` converts a bignum element through `integer_to_list/1` like any
+  other integer, because its `thing_to_list/1` clause guards on `is_integer(X)`
+  rather than on the term's representation.
 - `seq/2,3` bound a sequence by element *count*, never by endpoint magnitude:
   OTP's arithmetic is arbitrary precision, so `seq(1 bsl 70, (1 bsl 70) + 2)`
   is an ordinary three-element list of bignums. A count DREAM cannot build, and

@@ -429,3 +429,60 @@ fn prefix_2_empty_against_improper_is_true() {
         atom("true")
     );
 }
+
+// ---------------------------------------------------------------------------
+// concat/1 -- OTP lib/stdlib/src/lists.erl:1280
+//   concat(List) -> flatmap(fun thing_to_list/1, List).
+//   thing_to_list(X) when is_integer(X) -> integer_to_list(X);
+// `is_integer/1` holds for bignums, so a boxed integer takes the same
+// `integer_to_list/1` clause a small one does. Probed on OTP 29.0.1:
+//   lists:concat([1 bsl 62])  -> "4611686018427387904"
+// ---------------------------------------------------------------------------
+
+/// Charlist codepoints as an `i64` vector, for readable assertions.
+fn charlist_bytes(t: &Term) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.view() {
+            dreamvm_term::ReprView::Nil => return out,
+            dreamvm_term::ReprView::Cons(h, tail) => {
+                match h.view() {
+                    dreamvm_term::ReprView::Int(n) => out.push(n),
+                    other => panic!("non-integer charlist element: {other:?}"),
+                }
+                let next = tail.clone();
+                cur = next;
+            }
+            other => panic!("improper charlist: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn concat_positive_bignum_renders_as_decimal() {
+    let n = Term::bigint("4611686018427387904".parse::<num_bigint::BigInt>().unwrap());
+    let got = call("concat", &[list(vec![n])]).expect("concat accepts a bignum");
+    let expected: Vec<i64> = "4611686018427387904".bytes().map(i64::from).collect();
+    assert_eq!(charlist_bytes(&got), expected);
+}
+
+#[test]
+fn concat_negative_bignum_renders_with_sign() {
+    let n = Term::bigint(
+        "-4611686018427387904"
+            .parse::<num_bigint::BigInt>()
+            .unwrap(),
+    );
+    let got = call("concat", &[list(vec![n])]).expect("concat accepts a bignum");
+    let expected: Vec<i64> = "-4611686018427387904".bytes().map(i64::from).collect();
+    assert_eq!(charlist_bytes(&got), expected);
+}
+
+#[test]
+fn concat_bignum_mixes_with_atoms_and_smalls() {
+    let n = Term::bigint("4611686018427387904".parse::<num_bigint::BigInt>().unwrap());
+    let got = call("concat", &[list(vec![atom("a"), n, int(7)])]).expect("concat accepts a bignum");
+    let expected: Vec<i64> = "a46116860184273879047".bytes().map(i64::from).collect();
+    assert_eq!(charlist_bytes(&got), expected);
+}

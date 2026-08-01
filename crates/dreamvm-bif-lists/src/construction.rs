@@ -510,6 +510,17 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
             }
             Ok(())
         }
+        ReprOwned::BigInt(n) => {
+            // `thing_to_list(X) when is_integer(X)` holds for bignums too, so a
+            // boxed integer takes the same `integer_to_list/1` path as a small
+            // one. Probed on the pinned OTP 29.0.1:
+            // `lists:concat([1 bsl 62])` is `"4611686018427387904"`.
+            let s = n.to_str_radix(10);
+            for byte in s.bytes() {
+                out.push(Term::from(byte as i64));
+            }
+            Ok(())
+        }
         ReprOwned::Float(f) => {
             // float_to_list/1 semantics: C `%.20e` scientific form.
             // OTP source: `lib/stdlib/src/lists.erl:1285`
