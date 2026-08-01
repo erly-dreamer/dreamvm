@@ -140,7 +140,7 @@ pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use process_limit::{ProcessAdmissionHandle, ProcessAdmissionPermit};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
-pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
+pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDispatch};
 /// Rustler `enif_send` prepare/trace/commit compatibility token.
 ///
 /// DREAM-native code should use [`ProcessTable::deliver_send`] for BEAM send

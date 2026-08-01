@@ -2019,7 +2019,10 @@ impl SpawnDefaultsStore {
 
     /// Mutate and publish one coherent snapshot.
     pub fn with_mut<T>(&self, f: impl FnOnce(&mut SpawnDefaults) -> T) -> T {
-        let _writer = self.writer.lock().expect("spawn-defaults writer poisoned");
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut snapshot = self.current.load_full().as_ref().clone();
         let result = f(&mut snapshot);
         self.current.store(Arc::new(snapshot));
@@ -2945,6 +2948,24 @@ impl PortRegistrySet {
     }
 }
 
+/// The cold half of a process's state, allocated on first use.
+///
+/// A `Process` is one of the most numerous objects in a running VM, so state
+/// that most processes never touch does not live inline. Links, monitors,
+/// aliases, suspension bookkeeping, io options, pending introspection and
+/// system tasks, deferred message builders, and the fiber park all live here,
+/// behind a `Box` that a process only pays for once it uses one of them.
+///
+/// Reach it through [`Process::rare_mut`] to write, which materialises the box,
+/// and [`Process::rare_opt`] or [`Process::rare_opt_mut`] to read without
+/// forcing that allocation: a hot path checking whether a process has links at
+/// all must not allocate the cluster for every process that has none.
+///
+/// The fields are public because the scheduler and interpreter maintain them
+/// directly. Two of them are subsets of others and must stay that way:
+/// `priority_links` of `links`, and `priority_monitors_out` of
+/// `monitors_out`. Whatever removes the relationship removes its priority mark
+/// in the same step.
 pub struct ProcessRareState {
     /// The process's explicit pending-work constraints.
     ///

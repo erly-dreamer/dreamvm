@@ -197,6 +197,17 @@ Direct untrappable `kill` uses a small high-priority lane because it may preempt
 the ordinary arrival stream. Other signals do not bypass older messages simply
 because they are control operations.
 
+Priority messages are the one deliberate exception, and they are additive: an
+entry delivered under EEP-76 priority is inserted at the tail of the priority
+prefix, ahead of ordinary traffic, while ordinary FIFO order is untouched. A
+trapped exit or a monitor down qualifies when the receiver's own link or
+monitor half was established with `[priority]`, or when the exit arrived through
+an active priority alias. The two sources sit in different places, so exit
+delivery takes the flag from its caller: the alias flag rides on the signal,
+while the link flag is read out of the receiver's `priority_links` alongside
+the link it belongs to. Every path that folds a signal into the mailbox reads
+both.
+
 Port-originated exits use the typed `Signal::PortExit` form. The receiver reads
 its current `trap_exit` flag while draining that signal: trapping converts it in
 place to `{'EXIT', Port, Reason}` with a reset sequence token, while a fatal
@@ -374,6 +385,20 @@ terminal barrier: a victim leaves the set only when exit cleanup has reaped its
 lifecycle record. This lets the purger wait without sharing process records or
 blocking a scheduler thread.
 
+Every shared lock in this crate guards a critical section that only performs
+plain container operations: the name and alias registries, the live-set shards,
+the inbox-directory shards, the cross-scheduler staging mutex, and the
+spawn-defaults writer. A poisoned guard is therefore recovered with
+`PoisonError::into_inner` and the operation proceeds, per the "Mutex poisoning"
+section of `resilience.md`. None of them panics on poison: these locks are
+acquired by every scheduler, so resolving one with `unwrap` would re-raise a
+contained BIF or native-process panic on whichever scheduler or reactor thread
+arrived next, turning one process-level `rust_panic` into a permanent VM-wide
+failure. The spawn-defaults writer qualifies for the same treatment despite
+taking a caller closure, because the closure mutates a local clone and
+publication is a single store after it returns; the guarded value cannot be
+left torn.
+
 ## Distribution boundary
 
 This crate models local effects and the process-facing half of distributed
@@ -501,7 +526,9 @@ Without `unsafe-arena`, the crate forbids unsafe Rust.
 Crate tests cover pid allocation, spawn defaults and flags, pending-work limit
 bounds and composition, lifecycle cleanup, links, monitors, aliases, registered
 names, liveness, signal classification, arrival ordering, selective receive,
-staged delivery, migration, timers, and distribution handoff values.
+staged delivery, migration, timers, and distribution handoff values. Each
+module with a shared lock also has a test that poisons it from a panicking
+thread and then drives the structure from the survivor.
 
 `tests/offheap_msg_fragment.rs` exercises message roots in both safe and
 `unsafe-arena` configurations. The process oracle in `tests/oracle.rs` uses

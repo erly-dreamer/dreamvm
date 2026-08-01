@@ -2842,7 +2842,7 @@ impl ProcessTable {
         }
         self.alias_table
             .read()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_channel(alias)
     }
 
@@ -3588,7 +3588,7 @@ impl ProcessTable {
         // process-global registry index, not this table's index (task #40).
         self.name_registry
             .read()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .name_of(&RegisteredId::Pid(pid.clone()))
             .map(|idx| idx.atom().clone())
     }
@@ -8120,7 +8120,10 @@ impl ProcessTable {
         if tracing::enabled!(target: "dreamvm_process::exit_to", tracing::Level::TRACE)
             && let Ok(target) = std::env::var("DREAMVM_TRACE_EXIT_TO")
         {
-            let names = self.name_registry.read().expect("name registry poisoned");
+            let names = self
+                .name_registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let matches: Vec<(Pid, Pid)> = links
                 .iter()
                 .filter_map(|link_pid| {
@@ -8510,7 +8513,7 @@ impl ProcessTable {
         // the entry by reverse-lookup so no full scan is needed.
         self.name_registry
             .write()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
 
         // Drain alias_table entries owned by the dying process.
@@ -8529,7 +8532,10 @@ impl ProcessTable {
         // alias table is node-global (K-A chunk 5e), so the sweep removes the
         // dying pid's aliases from the shared registry under its write lock.
         let off_vm_callers = {
-            let mut aliases = self.alias_table.write().expect("alias registry poisoned");
+            let mut aliases = self
+                .alias_table
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let callers = aliases.take_channel_monitors(&exact_pid);
             aliases.remove_owned_by(&exact_pid);
 
@@ -8669,13 +8675,16 @@ impl ProcessTable {
         // Unregister any name held by the halting process.
         self.name_registry
             .write()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
 
         // Drain alias_table entries owned by the halting process (same reason
         // as in exit_process: prevents stale dead-pid entries accumulating).
         let abandoned_callers = {
-            let mut aliases = self.alias_table.write().expect("alias registry poisoned");
+            let mut aliases = self
+                .alias_table
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let callers = aliases.take_channel_monitors(&exact_pid);
             aliases.remove_owned_by(&exact_pid);
             // See `exit_process`: this lock pairing closes the registration vs
@@ -8829,7 +8838,7 @@ impl ProcessTable {
     fn register_id(&mut self, name: AtomIndex, id: RegisteredId) -> Result<(), NameRegError> {
         self.name_registry
             .write()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .register(name, id)
     }
 
@@ -8844,7 +8853,7 @@ impl ProcessTable {
     pub fn unregister_name(&mut self, name: &AtomIndex) -> bool {
         self.name_registry
             .write()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unregister(name)
     }
 
@@ -8860,7 +8869,7 @@ impl ProcessTable {
         let id = self
             .name_registry
             .read()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .whereis(name)?;
         match id {
             RegisteredId::Pid(pid) => Some(RegName::Pid(pid)),
@@ -8876,7 +8885,7 @@ impl ProcessTable {
         pid.local_parts(&self.identity_domain)?;
         self.name_registry
             .read()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .name_of(&RegisteredId::Pid(pid.clone()))
     }
 
@@ -8891,7 +8900,7 @@ impl ProcessTable {
         port.local_parts(&self.identity_domain)?;
         self.name_registry
             .read()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .name_of(&RegisteredId::Port(port.clone()))
     }
 
@@ -8906,7 +8915,7 @@ impl ProcessTable {
         port.local_parts(&self.identity_domain)?;
         self.name_registry
             .write()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unregister_id(&RegisteredId::Port(port.clone()))
     }
 
@@ -8917,7 +8926,7 @@ impl ProcessTable {
     pub fn registered_names(&self) -> Vec<AtomIndex> {
         self.name_registry
             .read()
-            .expect("name registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .names()
     }
 
@@ -8963,7 +8972,7 @@ impl ProcessTable {
         }
         self.alias_table
             .write()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(alias, owner);
         true
     }
@@ -8977,7 +8986,7 @@ impl ProcessTable {
         }
         self.alias_table
             .write()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert_channel(alias, sender);
         true
     }
@@ -9000,7 +9009,10 @@ impl ProcessTable {
         {
             return Err(sender);
         }
-        let mut aliases = self.alias_table.write().expect("alias registry poisoned");
+        let mut aliases = self
+            .alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.live_set.contains(&target) {
             return Err(sender);
         }
@@ -9019,7 +9031,7 @@ impl ProcessTable {
         let sender = self
             .alias_table
             .write()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_channel(alias);
         if sender.is_some() {
             self.cancel_pending_off_vm_remote_channel_monitor(alias);
@@ -9049,7 +9061,7 @@ impl ProcessTable {
         let sender = self
             .alias_table
             .write()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_channel(alias);
         let Some(sender) = sender else {
             return false;
@@ -9069,7 +9081,7 @@ impl ProcessTable {
         }
         self.alias_table
             .write()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert_priority(alias, owner);
         true
     }
@@ -9083,7 +9095,7 @@ impl ProcessTable {
         }
         self.alias_table
             .read()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_priority(alias)
     }
 
@@ -9092,7 +9104,7 @@ impl ProcessTable {
         alias.local_parts(&self.identity_domain)?;
         self.alias_table
             .read()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(alias)
     }
 
@@ -9103,7 +9115,7 @@ impl ProcessTable {
         let removed = self
             .alias_table
             .write()
-            .expect("alias registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(alias);
         // Record every alias deactivation so a captured delivery timeline shows
         // whether the alias was deactivated before or after reply conversion.
@@ -9175,7 +9187,10 @@ impl ProcessTable {
     /// ProcessInfo`.
     pub fn process_snapshot(&self) -> Vec<ProcessSnapshot> {
         let mut out = Vec::with_capacity(self.processes.len());
-        let names = self.name_registry.read().expect("name registry poisoned");
+        let names = self
+            .name_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_pid, proc) in self.processes.iter() {
             let registered_name = names
                 .name_of(&RegisteredId::Pid(proc.pid.clone()))
@@ -9939,6 +9954,58 @@ mod tests {
 
     fn table() -> ProcessTable {
         ProcessTable::new(Arc::new(AtomTable::default()))
+    }
+
+    /// A contained panic that unwound while holding the node-global name or
+    /// alias registry must not make either unusable for every later caller.
+    ///
+    /// Both registries are shared by every scheduler's process table, so the
+    /// next acquisition after a poisoning panic is a sibling scheduler thread
+    /// outside any `catch_unwind`. Their critical sections are plain map
+    /// operations, so poison carries no information; see the "Mutex poisoning"
+    /// section of `docs/stewardship/resilience.md`.
+    #[test]
+    fn poisoned_node_global_registries_still_serve_exit_and_snapshot() {
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        let name = t
+            .atom_table
+            .intern("poison_probe")
+            .expect("atom table capacity");
+        assert!(t.register_name(name.clone(), pid.clone()).is_ok());
+
+        for lock in [
+            Arc::clone(&t.name_registry) as Arc<dyn std::any::Any + Send + Sync>,
+            Arc::clone(&t.alias_table) as Arc<dyn std::any::Any + Send + Sync>,
+        ] {
+            let panicked = std::thread::spawn(move || {
+                if let Some(names) =
+                    lock.downcast_ref::<RwLock<crate::name_registry::NameRegistry>>()
+                {
+                    let _guard = names.write().unwrap();
+                    panic!("contained panic while holding the name registry");
+                }
+                let aliases = lock
+                    .downcast_ref::<RwLock<crate::alias_registry::AliasRegistry>>()
+                    .expect("one of the two node-global registries");
+                let _guard = aliases.write().unwrap();
+                panic!("contained panic while holding the alias registry");
+            })
+            .join();
+            assert!(panicked.is_err(), "the helper thread must have panicked");
+        }
+
+        // Both registries still answer: the snapshot reads names, and exit
+        // unregisters the name and sweeps the dying pid's aliases.
+        assert_eq!(
+            t.process_snapshot()
+                .iter()
+                .filter(|p| p.registered_name.as_deref() == Some("poison_probe"))
+                .count(),
+            1
+        );
+        t.exit_process(&pid, ExitReason::Normal);
+        assert!(t.whereis_name(&name).is_none());
     }
 
     fn off(term: Term) -> dreamvm_term::OffHeapTerm {
@@ -12507,7 +12574,7 @@ mod tests {
         assert_eq!(
             t.alias_registry_handle()
                 .read()
-                .expect("alias registry poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len(),
             3,
             "pre-condition: three aliases"
@@ -12532,7 +12599,7 @@ mod tests {
         assert_eq!(
             t.alias_registry_handle()
                 .read()
-                .expect("alias registry poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len(),
             1,
             "alias_table must have exactly one entry left"

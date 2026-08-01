@@ -653,7 +653,10 @@ impl InboxProducer {
     /// commits the payload. The staging mutex is deliberately released between
     /// those steps: a process is allowed to trace to the receiver itself.
     pub(crate) fn reserve_nif_send(self: &Arc<Self>) -> Option<NifSendReservation> {
-        let _guard = self.staged.lock().expect("inbox producer poisoned");
+        let _guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closed.load(Ordering::Relaxed) {
             return None;
         }
@@ -671,7 +674,10 @@ impl InboxProducer {
         token: MsgToken,
         priority: bool,
     ) {
-        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        let mut guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
@@ -709,7 +715,10 @@ impl InboxProducer {
                 | Signal::Monitor { .. }
                 | Signal::Demonitor { .. }
         ));
-        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        let mut guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
@@ -727,7 +736,10 @@ impl InboxProducer {
     /// reply instead of silently losing the request after a stale directory
     /// lookup races process closure.
     pub(crate) fn stage_detached_signal(&self, signal: StagedSignal) -> bool {
-        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        let mut guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
@@ -753,7 +765,10 @@ impl InboxProducer {
         if self.staged_len.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        let mut guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
@@ -766,25 +781,31 @@ impl InboxProducer {
     /// condition variable that releases `staged`, so trace routing back to this
     /// same inbox cannot deadlock.
     pub(crate) fn close_admission(&self) {
-        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        let mut guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Relaxed);
         while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
             guard = self
                 .nif_send_reservations_drained
                 .wait(guard)
-                .expect("inbox producer poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
     /// Close admission and take every entry admitted first.
     pub(crate) fn close_and_take_staged(&self) -> Vec<StagedEntry> {
-        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        let mut guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Relaxed);
         while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
             guard = self
                 .nif_send_reservations_drained
                 .wait(guard)
-                .expect("inbox producer poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
@@ -822,7 +843,10 @@ impl NifSendReservation {
         debug_assert!(self.active);
         let term = dreamvm_term::OffHeapTerm::detach(term);
         let producer = &self.producer;
-        let mut guard = producer.staged.lock().expect("inbox producer poisoned");
+        let mut guard = producer
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push(StagedEntry::Message {
             term,
             token: StagedMsgToken::detach(MsgToken::Undefined),
@@ -840,7 +864,10 @@ impl NifSendReservation {
         let term = dreamvm_term::OffHeapTerm::detach(term);
         let token = StagedMsgToken::detach(token);
         let producer = Arc::clone(&self.producer);
-        let mut guard = producer.staged.lock().expect("inbox producer poisoned");
+        let mut guard = producer
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push(StagedEntry::Message {
             term,
             token,
@@ -870,7 +897,10 @@ impl Drop for NifSendReservation {
             return;
         }
         let producer = Arc::clone(&self.producer);
-        let _guard = producer.staged.lock().expect("inbox producer poisoned");
+        let _guard = producer
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::finish(&producer, &mut self.active);
     }
 }
@@ -2058,6 +2088,38 @@ mod tests {
 
     fn int(n: i64) -> Term {
         Term::int(n)
+    }
+
+    /// A contained panic that unwound while holding the staging mutex must not
+    /// make the producer unusable for every later sender.
+    ///
+    /// The staging mutex is the cross-scheduler send door, so the next
+    /// acquisition is another scheduler thread outside any `catch_unwind`. Its
+    /// critical sections push into or `mem::take` a `Vec` and touch atomics,
+    /// so poison carries no information; see the "Mutex poisoning" section of
+    /// `docs/stewardship/resilience.md`.
+    #[test]
+    fn a_poisoned_staging_mutex_still_accepts_and_yields_staged_entries() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        producer.stage_message_token(int(1), MsgToken::Undefined, false);
+
+        let poisoner = Arc::clone(&producer);
+        let panicked = std::thread::spawn(move || {
+            let _guard = poisoner.staged.lock().unwrap();
+            panic!("contained panic while holding the staging mutex");
+        })
+        .join();
+        assert!(panicked.is_err(), "the helper thread must have panicked");
+
+        // Staging still admits, and the entry already staged is not lost.
+        producer.stage_message_token(int(2), MsgToken::Undefined, false);
+        inbox.ingest();
+        assert_eq!(
+            inbox.drain_messages().collect::<Vec<_>>(),
+            vec![int(1), int(2)],
+            "a poisoned staging mutex must not drop or reorder staged sends"
+        );
     }
 
     fn msg_match(n: i64) -> impl Fn(&Term) -> bool {

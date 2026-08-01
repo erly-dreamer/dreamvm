@@ -90,7 +90,7 @@ impl LiveSet {
         let idx = shard_of(&pid);
         self.shards[idx]
             .write()
-            .expect("live set shard poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key);
     }
 
@@ -120,7 +120,7 @@ impl LiveSet {
         let idx = shard_of(pid);
         self.shards[idx]
             .write()
-            .expect("live set shard poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key)
     }
 
@@ -133,7 +133,7 @@ impl LiveSet {
         let idx = shard_of(pid);
         self.shards[idx]
             .read()
-            .expect("live set shard poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&key)
     }
 
@@ -150,7 +150,11 @@ impl LiveSet {
         let guards: Vec<_> = self
             .shards
             .iter()
-            .map(|shard| shard.read().expect("live set shard poisoned"))
+            .map(|shard| {
+                shard
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
             .collect();
         let mut pids = Vec::with_capacity(guards.iter().map(|shard| shard.len()).sum());
         for shard in guards {
@@ -169,15 +173,21 @@ impl LiveSet {
     pub fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.read().expect("live set shard poisoned").len())
+            .map(|s| {
+                s.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+            })
             .sum()
     }
 
     /// Whether the set holds no live pids.
     pub fn is_empty(&self) -> bool {
-        self.shards
-            .iter()
-            .all(|s| s.read().expect("live set shard poisoned").is_empty())
+        self.shards.iter().all(|s| {
+            s.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        })
     }
 
     #[doc(hidden)]
@@ -214,6 +224,41 @@ mod tests {
 
     fn pid(domain: &VmIdentityDomain, id: u32, serial: u32) -> Pid {
         domain.mint_pid(id, serial).expect("live test domain")
+    }
+
+    /// A contained panic that unwound while holding a shard lock must not make
+    /// the live set unusable for every later caller.
+    ///
+    /// The set is consulted by `is_process_alive`, `processes/0`, and the
+    /// resource domain, on every scheduler. Resolving a poisoned shard by
+    /// panicking would turn one process-level `rust_panic` into a permanent
+    /// VM-wide failure on whichever thread arrived next. The critical sections
+    /// are plain set operations, so poison carries no information and recovery
+    /// is correct; see the "Mutex poisoning" section of
+    /// `docs/stewardship/resilience.md`.
+    #[test]
+    fn a_poisoned_shard_still_serves_membership() {
+        let domain = VmIdentityDomain::new();
+        let set = Arc::new(LiveSet::new(domain.clone()));
+        set.insert(pid(&domain, 1, 0));
+
+        let poisoner = Arc::clone(&set);
+        let target = pid(&domain, 1, 0);
+        let panicked = std::thread::spawn(move || {
+            let idx = shard_of(&target);
+            let _guard = poisoner.shards[idx].write().unwrap();
+            panic!("contained panic while holding a live-set shard");
+        })
+        .join();
+        assert!(panicked.is_err(), "the helper thread must have panicked");
+
+        assert!(set.contains(&pid(&domain, 1, 0)));
+        set.insert(pid(&domain, 2, 0));
+        assert_eq!(set.len(), 2);
+        assert!(!set.is_empty());
+        assert_eq!(set.snapshot().len(), 2);
+        assert!(set.remove(&pid(&domain, 1, 0)));
+        assert_eq!(set.len(), 1);
     }
 
     #[test]

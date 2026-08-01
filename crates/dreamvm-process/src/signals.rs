@@ -217,8 +217,31 @@ fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
 }
 
 // ---------------------------------------------------------------------------
-// ExitDelivery
+// ExitEnvelope + ExitDelivery
 // ---------------------------------------------------------------------------
+
+/// How a trapped `{'EXIT', From, Reason}` message is delivered, once the
+/// classification has decided there is one.
+///
+/// Both fields are the caller's to decide, because neither can be read off the
+/// target alone:
+///
+/// - `trace_token` arrives on the wire with a `DOP_EXIT_TT` / `DOP_EXIT2_TT`
+///   exit and is attached to the message envelope, matching OTP's
+///   `ERL_MESSAGE_TOKEN` mechanism.
+/// - `priority` is the EEP-76 flag, and its two sources live in different
+///   places: an `exit(PrioAlias, R, [priority])` carries it on the signal,
+///   while a `link(Peer, [priority])` is recorded in the RECEIVER's own
+///   `priority_links` and has to be read (and removed) there alongside the
+///   link itself. OTP reads the same two in the alias-exit and link-exit
+///   branches of `erts_proc_sig_handle_exit` (`erl_proc_sig_queue.c`).
+#[derive(Debug, Default, Clone)]
+pub struct ExitEnvelope {
+    /// Seq-trace token to attach to the converted message, if any.
+    pub trace_token: Option<SeqTraceToken>,
+    /// Insert into the priority prefix rather than at the mailbox tail.
+    pub priority: bool,
+}
 
 /// The outcome of classifying an inbound exit signal against a target, with
 /// the trap-exit message (when any) decoupled from WHERE it is enqueued.
@@ -230,7 +253,9 @@ fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
 /// signal's ARRIVAL slot ([`crate::Process::convert_signal_in_place_with_token`]),
 /// preserving causal order against a later-arriving message. Both share the
 /// identical trap_exit / kill / normal-exit decision via
-/// [`SignalDispatch::classify_exit_signal`]; only the placement differs.
+/// [`SignalDispatch::classify_exit_signal`]; only the placement differs. A
+/// priority [`ExitEnvelope`] changes the placement to the priority prefix on
+/// either path.
 pub enum ExitDelivery {
     /// The target is now terminating: its status has been set to `Exiting` and
     /// any pending trap future dropped. No mailbox message.
@@ -472,17 +497,16 @@ impl SignalDispatch {
             link_exit,
             normal_kills,
             atom_table,
-            None,
+            ExitEnvelope::default(),
         )
     }
 
-    /// Token-carrying variant of [`Self::deliver_exit_signal`] for cross-node
-    /// exit signals arriving via `DOP_EXIT_TT` (op 13) or `DOP_EXIT2_TT` (op 18).
+    /// Envelope-carrying variant of [`Self::deliver_exit_signal`], for
+    /// cross-node exit signals arriving via `DOP_EXIT_TT` (op 13) or
+    /// `DOP_EXIT2_TT` (op 18) and for the task-less process drain.
     ///
-    /// When `trace_token` is `Some` and the target process traps exits, the
-    /// token is attached to the `{'EXIT', From, Reason}` message envelope via
-    /// `push_with_token`, matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
-    /// `DOP_EXIT_TT`.
+    /// See [`ExitEnvelope`] for what the envelope decides and why the caller
+    /// owns that decision.
     ///
     /// OTP op 13 wire shape: `{13, FromPid, ToPid, TraceToken, Reason}`
     /// (5-tuple); `token = tuple[4]`, `reason = tuple[5]` (op 13 =
@@ -494,14 +518,19 @@ impl SignalDispatch {
         link_exit: bool,
         normal_kills: bool,
         atom_table: &AtomTable,
-        trace_token: Option<SeqTraceToken>,
+        envelope: ExitEnvelope,
     ) -> bool {
         // Tail-enqueue delivery: classify the exit, and on a trap_exit message
         // append it to the target's mailbox tail. This is the parked-case /
         // distribution path -- the target is parked (Waiting) or the exit is the
         // newest arrival, so the tail IS its arrival position. The receive-time
         // drain uses `classify_exit_signal` directly to fold the message in at
-        // the signal's arrival slot instead (see `ExitDelivery`).
+        // the signal's arrival slot instead (see `ExitDelivery`). A `priority`
+        // delivery goes to the priority prefix on either path.
+        let ExitEnvelope {
+            trace_token,
+            priority,
+        } = envelope;
         match Self::classify_exit_signal(
             target,
             from_pid,
@@ -513,7 +542,11 @@ impl SignalDispatch {
         ) {
             ExitDelivery::Died => true,
             ExitDelivery::Trapped { msg, token } => {
-                target.push_msg_token(msg, token);
+                if priority {
+                    target.push_priority_msg_token(msg, token);
+                } else {
+                    target.push_msg_token(msg, token);
+                }
                 false
             }
             ExitDelivery::Absorbed => false,

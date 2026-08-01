@@ -107,7 +107,9 @@ impl InboxDirectory {
     pub fn get(&self, pid: &Pid) -> Option<DirectoryEntry> {
         let key = self.local_key(pid)?;
         let shard = &self.shards[Self::shard_index(pid)];
-        let guard = shard.read().expect("inbox directory shard poisoned");
+        let guard = shard
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(&key).cloned()
     }
 
@@ -121,7 +123,9 @@ impl InboxDirectory {
             .local_key(pid)
             .expect("an inbox directory only accepts its VM's exact local pids");
         let shard = &self.shards[Self::shard_index(pid)];
-        let mut guard = shard.write().expect("inbox directory shard poisoned");
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.insert(key, (home, producer)).is_none() {
             self.len.fetch_add(1, Ordering::AcqRel);
         }
@@ -140,7 +144,9 @@ impl InboxDirectory {
             return;
         };
         let shard = &self.shards[Self::shard_index(pid)];
-        let mut guard = shard.write().expect("inbox directory shard poisoned");
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.remove(&key).is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
         }
@@ -169,6 +175,40 @@ mod tests {
         domain.mint_pid(n, 0).expect("valid local test pid")
     }
 
+    /// A contained panic that unwound while holding a shard lock must not make
+    /// the directory unusable for every later caller.
+    ///
+    /// The directory is on the cross-scheduler delivery path, so the next
+    /// acquisition is a scheduler thread outside any `catch_unwind`. Its
+    /// critical sections are plain map operations, which is why recovery is
+    /// correct rather than a guess; see the "Mutex poisoning" section of
+    /// `docs/stewardship/resilience.md`.
+    #[test]
+    fn a_poisoned_shard_still_publishes_and_resolves_entries() {
+        let domain = VmIdentityDomain::new();
+        let dir = Arc::new(InboxDirectory::new(domain.clone()));
+        let target = pid(&domain, 3);
+        dir.set(&target, 0, crate::inbox::Inbox::new().producer());
+
+        let poisoner = Arc::clone(&dir);
+        let poisoned = pid(&domain, 3);
+        let panicked = std::thread::spawn(move || {
+            let _guard = poisoner.shards[InboxDirectory::shard_index(&poisoned)]
+                .write()
+                .unwrap();
+            panic!("contained panic while holding an inbox directory shard");
+        })
+        .join();
+        assert!(panicked.is_err(), "the helper thread must have panicked");
+
+        assert!(dir.get(&target).is_some());
+        dir.set(&pid(&domain, 4), 1, crate::inbox::Inbox::new().producer());
+        assert_eq!(dir.len(), 2);
+        dir.remove(&target);
+        assert!(dir.get(&target).is_none());
+        assert_eq!(dir.len(), 1);
+    }
+
     #[test]
     fn empty_directory_is_the_resident_fast_path() {
         let domain = VmIdentityDomain::new();
@@ -192,7 +232,7 @@ mod tests {
         // than incorrectly reporting the published target absent.
         shard
             .write()
-            .expect("inbox directory shard poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, (3, Arc::clone(&producer)));
         assert_eq!(dir.len(), 0, "the simulated setter has not counted yet");
         let (home, found) = dir.get(&target).expect("map entry is authoritative");
