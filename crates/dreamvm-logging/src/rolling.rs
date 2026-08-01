@@ -101,13 +101,15 @@ impl Inner {
         let oldest = archive_path(&self.path, archives);
         let _ = fs::remove_file(&oldest);
 
-        // Shift vm.log.(n-1) -> vm.log.n, down to vm.log.1.
+        // Shift vm.log.(n-1) -> vm.log.n, down to vm.log.1. A missing archive
+        // makes `rename` fail with `ENOENT`, which is the same outcome an
+        // existence probe would have produced, so the probe is skipped: the
+        // shift runs under the writer's lock and a node configured for many
+        // archives paid one `stat` per index for nothing.
         for n in (1..archives).rev() {
             let from = archive_path(&self.path, n);
             let to = archive_path(&self.path, n + 1);
-            if from.exists() {
-                let _ = fs::rename(&from, &to);
-            }
+            let _ = fs::rename(&from, &to);
         }
 
         // Active file -> vm.log.1, then reopen a fresh active file.
