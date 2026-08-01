@@ -122,3 +122,10 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(acceptance_strict_perf)',
     'cfg(loom)',
 ] }
+
+# `[lints.rust]` above opts this crate out of `[lints] workspace = true`
+# entirely, so `[workspace.lints.clippy]` needs the same manual mirror. Keep
+# in sync with `[workspace.lints.clippy]` in the root Cargo.toml.
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

@@ -217,6 +217,11 @@ impl SlotAccumulator {
     /// per-slot `set_current_vm` window -- so it must reach its own
     /// `Arc<VmRegistries>` directly (the same way the scheduler reads
     /// `wall_time_enabled`). See `Scheduler::run_one`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vm.msacc_counters`'s `Mutex` is poisoned, i.e. a prior
+    /// holder of the lock panicked while holding it.
     pub fn flush_into(&mut self, vm: &crate::vm_registries::VmRegistries, sched_id: u32) {
         if self.is_empty() {
             return;
@@ -354,6 +359,13 @@ fn reset_counters(vm: &crate::vm_registries::VmRegistries) {
 ///
 /// OTP source: `erl_msacc.c::erts_msacc_request` (GATHER never yields non-value)
 /// + `erts_msacc_gather_stats` (builds each `#{type, id, counters}` map).
+///
+/// # Panics
+///
+/// Panics if `vm.msacc_counters`'s `Mutex` is poisoned, i.e. a prior holder
+/// of the lock panicked while holding it. The internal `"static atom"`
+/// `.expect()`s cannot actually fail: every literal passed is a fixed ASCII
+/// string.
 pub fn statistics_result() -> Term {
     use std::sync::atomic::Ordering;
     let atom = |s: &str| Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"));

@@ -471,6 +471,11 @@ impl SeqTraceType {
 /// what `seq_trace:set_system_tracer/1` calls.
 ///
 /// OTP source: `erl_trace.c::erts_set_system_seq_tracer` (line 449).
+///
+/// # Panics
+///
+/// Panics if `vm.system_seq_tracer`'s `RwLock` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it.
 pub fn set_system_seq_tracer(tracer: Option<Pid>) -> Option<Pid> {
     let vm = current_or_fallback();
     let mut slot = vm.system_seq_tracer.write().unwrap();
@@ -483,6 +488,11 @@ pub fn set_system_seq_tracer(tracer: Option<Pid>) -> Option<Pid> {
 /// `seq_trace:get_system_tracer/0` calls (it expects `false` for `None`).
 ///
 /// OTP source: `erl_trace.c::erts_get_system_seq_tracer` (line 476).
+///
+/// # Panics
+///
+/// Panics if `vm.system_seq_tracer`'s `RwLock` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it.
 pub fn get_system_seq_tracer() -> Option<Pid> {
     let vm = current_or_fallback();
     vm.system_seq_tracer.read().unwrap().clone()

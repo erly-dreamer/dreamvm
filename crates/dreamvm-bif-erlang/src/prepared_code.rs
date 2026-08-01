@@ -32,6 +32,11 @@ impl PreparedCodeRegistry {
     }
 
     /// Stash a validated image under a freshly minted handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `entries`' `Mutex` is poisoned, i.e. a prior holder of the
+    /// lock panicked while holding it.
     pub fn stash(&self, handle: Ref, module: Atom, beam: Vec<u8>) {
         self.entries
             .lock()
@@ -40,6 +45,11 @@ impl PreparedCodeRegistry {
     }
 
     /// Read a stashed image without consuming it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `entries`' `Mutex` is poisoned, i.e. a prior holder of the
+    /// lock panicked while holding it.
     pub fn peek(&self, handle: &Ref) -> Option<Prepared> {
         self.entries
             .lock()
@@ -49,6 +59,11 @@ impl PreparedCodeRegistry {
     }
 
     /// Consume a stashed image.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `entries`' `Mutex` is poisoned, i.e. a prior holder of the
+    /// lock panicked while holding it.
     pub fn take(&self, handle: &Ref) -> Option<Prepared> {
         self.entries
             .lock()
@@ -61,6 +76,14 @@ impl PreparedCodeRegistry {
     /// Missing or duplicate handles leave the registry unchanged. This lets
     /// `finish_loading/1` validate its full opaque-handle list before handing
     /// the owned byte images to an off-thread code service.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `entries`' `Mutex` is poisoned, i.e. a prior holder of the
+    /// lock panicked while holding it. Also panics (as an internal invariant
+    /// violation, not a reachable input error) if a handle already confirmed
+    /// present via `contains_key` disappears before the subsequent `remove`
+    /// -- impossible under the single `entries` lock held for the whole call.
     pub fn take_many(&self, handles: &[Ref]) -> Option<Vec<Prepared>> {
         let mut entries = self
             .entries
@@ -86,6 +109,11 @@ impl PreparedCodeRegistry {
     }
 
     /// Number of prepared images retained by this VM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `entries`' `Mutex` is poisoned, i.e. a prior holder of the
+    /// lock panicked while holding it.
     pub fn len(&self) -> usize {
         self.entries
             .lock()

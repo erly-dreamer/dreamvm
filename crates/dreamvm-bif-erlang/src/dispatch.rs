@@ -67,6 +67,13 @@ pub(crate) fn rust_panic_exception() -> Exception {
 /// cost-function walk without changing the charge. Keeping the panic catch here
 /// makes the direct path match [`BifTable::dispatch`] without routing through
 /// the generic registry table.
+///
+/// # Errors
+///
+/// Returns `Err` with an `error:rust_panic` [`Exception`] (cost `0`) if the
+/// underlying [`append_lists_metered_borrowed`](crate::stdlib::append_lists_metered_borrowed)
+/// call panics; the panic is caught via `catch_unwind` so it cannot unwind
+/// past this boundary and take the scheduler thread down with it.
 pub fn dispatch_append_op_direct(
     list1: &Term,
     list2: &Term,
@@ -326,15 +333,17 @@ impl BifTable {
     /// by stable identity, assigns each a sequential `BifRef` index, and
     /// inserts it into the MFA lookup map.
     ///
-    /// Panics (always-on, not debug-only) if the same MFA appears twice in the
-    /// inventory: a duplicate registration is a build-time invariant violation.
-    ///
     /// Also pre-computes the private process-dictionary BIF set by looking up each of the
     /// known pdict MFAs. All seven are registered, so the lookups always
     /// succeed; an MFA missing from the registry is skipped with a
     /// `tracing::warn!` so a registration regression or a future OTP bump
     /// that adds a new pdict BIF surfaces at startup rather than silently
     /// passing the `is_pdict_bif` check as false.
+    ///
+    /// # Panics
+    ///
+    /// Panics (always-on, not debug-only) if the same MFA appears twice in the
+    /// inventory: a duplicate registration is a build-time invariant violation.
     pub fn new() -> Self {
         // No capabilities enabled: only unconditional (`capability: None`) BIFs
         // are admitted, so a default/production table carries no capability-gated
@@ -363,6 +372,12 @@ impl BifTable {
     /// Resolution happens once for inventory rows here and once for any later
     /// [`Self::extend_entries`] row when it is appended. Dispatch reads only
     /// the resolved model stored in the slot; it never searches this overlay.
+    ///
+    /// # Panics
+    ///
+    /// Panics (always-on, not debug-only) if the same admitted `(module,
+    /// function, arity)` appears twice in the `inventory::iter::<BifRegistration>()`
+    /// walk: a duplicate registration is a build-time invariant violation.
     pub fn with_capabilities_and_cost_overlay(
         enabled: &[&str],
         cost_overlay: EmbeddedBifCostOverlay,
@@ -777,6 +792,13 @@ impl BifTable {
     /// MFAs are skipped in iterator order. Capability-disabled entries reserve
     /// a stable slot but remain absent from lookup, matching
     /// [`Self::with_capabilities`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any `entry` is a Rustler dirty-NIF registration
+    /// (`is_rustler_dirty_registration`): runtime extension of the Rustler
+    /// dirty companion table is unsupported, so the admission companion must
+    /// instead be linked from the same generated declaration.
     pub fn extend_entries(&mut self, entries: impl IntoIterator<Item = BifRegistration>) {
         for mut entry in entries {
             assert!(
@@ -825,6 +847,12 @@ impl BifTable {
     /// Like [`extend_entries`](Self::extend_entries) but panics if any entry's
     /// MFA is already registered. Use this in test code that asserts no two
     /// sources claim the same MFA.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any `entry` is a Rustler dirty-NIF registration (same
+    /// precondition as [`extend_entries`](Self::extend_entries)), or if any
+    /// entry's `(module, function, arity)` is already present in `by_mfa`.
     #[cfg(test)]
     pub fn extend_strict(&mut self, entries: impl IntoIterator<Item = BifRegistration>) {
         for mut entry in entries {
@@ -1140,9 +1168,13 @@ impl BifTable {
     /// Evaluate the registered reduction cost against the live arguments.
     ///
     /// Dynamic registrations run their generated callback; flat registrations
-    /// return the stored constant. Panics when `bif` is not a dispatchable table
-    /// entry, matching [`dispatch`](Self::dispatch): a resolved runtime BIF must
-    /// never silently become free because its handle is invalid.
+    /// return the stored constant.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `bif` is not a dispatchable table entry, matching
+    /// [`dispatch`](Self::dispatch): a resolved runtime BIF must never
+    /// silently become free because its handle is invalid.
     pub fn reduction_cost(&self, bif: BifRef, args: &[Term]) -> u32 {
         let entry = self.entry_view(bif).unwrap_or_else(|| {
             panic!(
@@ -1206,11 +1238,18 @@ impl BifTable {
     /// sentinel index and panics with a diagnostic rather than silently
     /// corrupting state.
     ///
-    /// Must be called at most once; panics in debug builds on duplicate MFA.
     /// Both poles of the process-context surface are hinted here, in the SAME
     /// order `ProcessBifTable::build` assigns slots: the `wants_process`
     /// registrations first, the `wants_env` ones appended after. The sentinel's
     /// offset IS the slot index, so the two walks must not diverge.
+    ///
+    /// # Panics
+    ///
+    /// Panics (always-on `assert!`, not debug-only) if called more than once
+    /// on the same table (`self.process_symbols` already non-empty), or if
+    /// [`crate::process::PROCESS_BIF_REGISTRY`] and
+    /// [`crate::process::ENV_BIF_REGISTRY`] together register the same
+    /// `(module, function, arity)` twice.
     pub fn extend_process_bif_resolver(&mut self) {
         assert!(
             self.process_symbols.is_empty(),

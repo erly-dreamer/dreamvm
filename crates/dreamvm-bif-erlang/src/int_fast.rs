@@ -124,6 +124,13 @@ impl IntFastOp {
     ///   `==` iff equal under `=:=` (no float coercion in play), and their
     ///   total-term order is their numeric order, so all six comparisons
     ///   reduce to the `i64` operator.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` with a `badarith` [`Exception`] (via
+    /// [`Exception::badarith_no_interner`]) for [`Self::Div`] or [`Self::Rem`]
+    /// when `y == 0`, matching OTP's `intdiv_2` / `rem_2` zero-divisor check.
+    /// All other operations always return `Ok`.
     #[inline]
     pub fn eval(self, x: i64, y: i64) -> Result<Term, Exception> {
         match self {

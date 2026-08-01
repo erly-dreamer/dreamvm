@@ -75,6 +75,11 @@ impl SystemFlagState {
     }
 
     /// Replace the legacy error-logger destination and return its prior value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `error_logger` `Mutex` is poisoned, i.e. a prior holder
+    /// of the lock panicked while holding it.
     pub fn swap_error_logger(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
         let detached = dreamvm_term::OffHeapTerm::detach(value);
         std::mem::replace(
@@ -88,6 +93,11 @@ impl SystemFlagState {
     }
 
     /// Replace the system-logger destination and return its prior value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `system_logger` `Mutex` is poisoned, i.e. a prior
+    /// holder of the lock panicked while holding it.
     pub fn swap_system_logger(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
         let detached = dreamvm_term::OffHeapTerm::detach(value);
         std::mem::replace(
@@ -101,6 +111,11 @@ impl SystemFlagState {
     }
 
     /// Replace the VM's logical CPU topology and return its prior value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `cpu_topology` `Mutex` is poisoned, i.e. a prior holder
+    /// of the lock panicked while holding it.
     pub fn swap_cpu_topology(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
         let detached = dreamvm_term::OffHeapTerm::detach(value);
         std::mem::replace(
@@ -671,6 +686,11 @@ impl VmRegistries {
     /// Record the construction-time test capability tags for this VM.
     /// Called once during scheduler construction with the same set that built
     /// the BIF table. Idempotent per tag.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `test_capabilities` `RwLock` is poisoned, i.e. a prior
+    /// holder of the lock panicked while holding it.
     pub fn set_test_capabilities(&self, tags: &[&'static str]) {
         let mut caps = self.test_capabilities.write().expect("test_capabilities");
         for &tag in tags {
@@ -683,6 +703,11 @@ impl VmRegistries {
     /// Whether test capability `tag` is enabled on this VM. Used by the
     /// introspection paths so a capability-gated BIF reports as present only
     /// on a VM that enabled its tag.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `test_capabilities` `RwLock` is poisoned, i.e. a prior
+    /// holder of the lock panicked while holding it.
     #[must_use]
     pub fn has_test_capability(&self, tag: &str) -> bool {
         self.test_capabilities

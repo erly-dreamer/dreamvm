@@ -149,6 +149,11 @@ pub fn session_pattern_count_delta(delta: i64) {
 ///
 /// `name` is the session name (an atom in OTP) preserved so
 /// `trace:session_info/1` can report the session as `{Name, Index}`.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
 pub fn trace_session_allocate(tracer: Option<DreamPid>, name: Option<String>) -> Term {
     let id = next_session_id();
     // Pre-insert an empty registry so the session is visible immediately,
@@ -561,6 +566,11 @@ fn record_port_tracer(spec: &Term, port: &dreamvm_term::Port, how: bool) {
 /// `dreamvm_port::PortTable::route_trace_to_ip_tracer`) rather than -- or in
 /// addition to -- a process mailbox. Returns the numeric port ID for the
 /// `PortTable` lookup.
+///
+/// # Panics
+///
+/// Panics if the current VM's `port_tracers` `RwLock` is poisoned, i.e. a
+/// prior holder of the lock panicked while holding it.
 pub fn port_tracer_for(tracee: &DreamPid) -> Option<dreamvm_term::Port> {
     let vm = trace_vm();
     let map = vm.port_tracers.read().unwrap();
@@ -614,6 +624,11 @@ fn record_module_tracer(spec: &Term, module: Atom, state: &Term, how: bool) {
 /// the `(Tag, TraceTerm, Opts)` shape and handed to the module's callbacks
 /// (via the native-callback-into-BEAM transient applier) rather than delivered
 /// to a process mailbox or IP-tracer port.
+///
+/// # Panics
+///
+/// Panics if the current VM's `module_tracers` `RwLock` is poisoned, i.e. a
+/// prior holder of the lock panicked while holding it.
 pub fn module_tracer_for(tracee: &DreamPid) -> Option<(Atom, Term)> {
     let vm = trace_vm();
     let map = vm.module_tracers.read().unwrap();
@@ -628,6 +643,11 @@ pub fn module_tracer_for(tracee: &DreamPid) -> Option<(Atom, Term)> {
 /// Called scheduler-side when a `Module:enabled(Tag, State, Tracee)` applier
 /// returns `remove`. Clears the side-map association AND the PCB `trace_flags`
 /// / `tracer` so no further events fire for this tracee.
+///
+/// # Panics
+///
+/// Panics if the current VM's `module_tracers` `RwLock` is poisoned, i.e. a
+/// prior holder of the lock panicked while holding it.
 pub fn remove_module_tracer(table: &mut ProcessTable, tracee: &DreamPid) {
     {
         let vm = trace_vm();
@@ -2766,6 +2786,11 @@ pub fn system_profile_target() -> Option<(DreamPid, Term)> {
 /// `&VmRegistries` (the schedule-IN/OUT profile hooks run outside the dispatch
 /// slot where `current_or_fallback()` would read the fallback). Mirrors the
 /// `get_system_monitor_snapshot_on` / `msacc::is_enabled_on` pattern.
+///
+/// # Panics
+///
+/// Panics if `vm.system_profile`'s `RwLock` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it.
 pub fn system_profile_target_on(
     vm: &crate::vm_registries::VmRegistries,
 ) -> Option<(DreamPid, Term)> {
@@ -2790,6 +2815,11 @@ const SYSMON_BUSY_DIST_PORT: usize = 1 << 5;
 /// Common implementation for setting/reading the system monitor.
 ///
 /// Called directly by `erts_internal::bif_erts_internal_system_monitor_1`.
+///
+/// # Panics
+///
+/// Panics if `vm.system_monitor`'s `RwLock` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it.
 pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
     let vm = trace_vm();
     let mut guard = vm.system_monitor.write().unwrap();
@@ -2824,6 +2854,17 @@ pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
 /// Inner body for `erlang:system_monitor/0` and `erts_internal:system_monitor/1`.
 ///
 /// Called from both `bif_system_monitor_0` and `erts_internal::bif_erts_internal_system_monitor_1`.
+///
+/// # Errors
+///
+/// The `Result` return type matches the shared BIF-body signature; this
+/// function currently always returns `Ok` -- reading back the stored
+/// monitor target never fails.
+///
+/// # Panics
+///
+/// Panics if `vm.system_monitor`'s `RwLock` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it.
 pub fn read_system_monitor() -> Result<Term, Exception> {
     let vm = trace_vm();
     let guard = vm.system_monitor.read().unwrap();
@@ -2856,6 +2897,11 @@ pub fn get_system_monitor_snapshot() -> SystemMonitorSnapshot {
 /// `clear_current_vm`, so `current_or_fallback()` would read the fallback
 /// rather than this scheduler's registries). Mirrors the `msacc::is_enabled_on`
 /// / `scheduler_wall_time::is_enabled_on` pattern.
+///
+/// # Panics
+///
+/// Panics if `vm.system_monitor`'s `RwLock` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it.
 pub fn get_system_monitor_snapshot_on(
     vm: &crate::vm_registries::VmRegistries,
 ) -> SystemMonitorSnapshot {
@@ -3084,6 +3130,14 @@ fn sysmon_term_to_boolean(t: &Term) -> Result<bool, Exception> {
 ///
 /// OTP source: `erl_bif_trace.c::system_monitor_2` (parse + clamp) and
 /// `system_monitor_make_list` (fixed read-back order).
+///
+/// # Errors
+///
+/// Returns `Err` with a `badarg` [`Exception`] if `opts` is not a proper
+/// list, contains an unrecognised tag, a non-2-tuple/non-atom element, or a
+/// value of the wrong shape for its tag (e.g. a non-boolean `busy_port`
+/// value, or a `long_message_queue` value other than `false` or a valid
+/// `{Off, On}` pair with `Off >= 0`, `On > 0`, `Off < On`).
 pub fn canonicalize_system_monitor_opts(opts: &Term) -> Result<Term, Exception> {
     let mut want = SysmonWant::default();
     let mut cur = opts.clone();
@@ -3462,6 +3516,11 @@ pub fn call_profile_enter(
 /// hot-path pays only a single relaxed atomic load in the common case.
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_atomic_inc_nob(&bp->count->acount)`.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
 pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
     // Fast-path: no session has call_count tracking active. Borrow the current
     // VM registry for the zero check so an untraced call site does not clone the
@@ -3564,6 +3623,11 @@ fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now_words: 
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc` with the
 /// `ERTS_PSD_CALL_MEMORY_BP` slot; the per-process accounting trap is installed
 /// by `erts_set_memory_trace_bif`.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
 pub fn maybe_increment_call_memory(
     pid: &DreamPid,
     process_trace_flags: u32,
@@ -3635,6 +3699,11 @@ pub fn maybe_increment_call_memory(
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_call_trace_return` (the
 /// `ERTS_BPF_MEM_TRACE_ACTIVE` arm, `beam_bp.c:1399-1410`).
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
 pub fn call_memory_return(pid: &DreamPid, now_words: u64, caller: Option<(&str, &str, u32)>) {
     if !any_call_memory_active() {
         return;
@@ -3739,6 +3808,11 @@ fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &DreamPid, now: u64) {
 /// or the process has no call trace flag.
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc`.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
 pub fn call_time_enter(
     pid: &DreamPid,
     process_trace_flags: u32,
@@ -3804,6 +3878,11 @@ pub fn call_time_enter(
 /// `return_to`/exit seam to bound the open interval.
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_call_trace_return`.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
 pub fn call_time_return(pid: &DreamPid) {
     if !any_call_time_active() {
         return;
@@ -3911,6 +3990,11 @@ pub fn emit_call_event_ms(
 /// match spec still runs regardless, so the silent toggles take effect. The
 /// aggregated [`CallTraceDecision`] carries the actions for the caller to apply
 /// to the PCB for subsequent calls.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the write lock panicked while holding it.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_call_event_ms_silent(
     table: &mut ProcessTable,
@@ -4695,6 +4779,11 @@ pub fn process_trace_pair(table: &ProcessTable, pid: &DreamPid) -> (u32, Option<
 /// breakpoint lookup in `erl_trace.c` / `beam_bp.c`, which requires a
 /// breakpoint to be installed for the called function before any call trace
 /// message is generated.
+///
+/// # Panics
+///
+/// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
+/// holder of the read lock panicked while holding it.
 pub fn call_trace_active(
     process_trace_flags: u32,
     module: &str,

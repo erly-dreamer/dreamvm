@@ -512,6 +512,14 @@ pub enum HaltAction {
 ///
 /// `pub` so the layer-7 `erlang:halt` intercept can validate the status
 /// before routing the flush=true path through the scheduler's halt-drain.
+///
+/// # Errors
+///
+/// Returns `Err` with a `badarg` [`Exception`] for a negative integer or
+/// bignum, a charlist containing a non-integer element or a codepoint
+/// outside the valid Unicode scalar value range (surfaced from
+/// [`collect_halt_charlist`]), or any `status` shape other than integer,
+/// bignum, the atom `abort`, or a charlist/`[]`.
 pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
     match status.view() {
         ReprView::Int(code) => {
@@ -573,6 +581,14 @@ pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `halt_2` option-parsing loop
 /// (`int flush = 1; ... if (tp[1] == am_flush) { ... }`), lines 4302-4336.
+///
+/// # Errors
+///
+/// Returns `Err` with a `badarg` [`Exception`] if `options` is not a proper
+/// list, contains a non-2-tuple element, an unrecognized key, a `flush`
+/// value other than the atoms `true`/`false`, or a `flush_timeout` value
+/// other than a non-negative integer in `0..=2_147_483_647` or the atom
+/// `infinity`.
 pub fn parse_halt_options(options: &Term) -> Result<bool, Exception> {
     // OTP's `halt_2` initialises `int flush = 1` before the option loop.
     let mut flush = true;

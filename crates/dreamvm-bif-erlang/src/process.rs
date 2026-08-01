@@ -1077,6 +1077,17 @@ fn send_target_connect_pending(to: &Term) -> bool {
 /// The `priority` option is only *honoured* when the destination is an active
 /// priority alias (see `bif_send_3`); passing it to any other destination is
 /// accepted (not a `badarg`) but delivers an ordinary message, matching OTP.
+///
+/// # Errors
+///
+/// Returns `Err` with a `badarg` [`Exception`] if `opts` is not a proper
+/// list, or contains an element that is not one of the atoms `noconnect`,
+/// `nosuspend`, or `priority`.
+///
+/// # Panics
+///
+/// The internal `"is a valid atom"` `.expect()`s cannot actually fail: each
+/// literal (`noconnect`, `nosuspend`, `priority`) is a fixed ASCII string.
 pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool, bool), Exception> {
     let mut noconnect = false;
     let mut nosuspend = false;
@@ -3018,7 +3029,6 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
 
 /// `erlang:exit/2` -- send an exit signal to another process.
 ///
-/// Raises `badarg` if `target` is not a Pid.
 /// Returns `true` regardless of whether the target is alive (per OTP:
 /// `exit(Pid, Reason)` always returns `true`; whether the target dies is
 /// asynchronous).
@@ -3035,6 +3045,13 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
 /// which bypasses `trap_exit`. Otherwise `ExitReason::Abnormal(reason)` (or
 /// `Normal` if reason is the atom `normal`).
 /// OTP: `erl_proc_sig_queue.c` -- `ERTS_SIG_Q_OP_EXIT` with `kill` atom.
+///
+/// # Errors
+///
+/// Returns `Err` with a `badarg` [`Exception`] if `caller` is not a pid
+/// local to `table` (checked via the internal `local_pid_key` helper), or --
+/// only for a non-local `target` -- if `target`'s node atom fails to parse
+/// as a [`NodeName`].
 pub fn do_exit_2(
     caller: &Pid,
     target: &Pid,
@@ -3357,13 +3374,17 @@ fn bif_monitor_2(
 /// the watcher's inbox, which a native process drains as a `{'DOWN', Ref,
 /// process, {Name, Node}, Reason}` message -- no extra native wiring.
 ///
-/// `mref` is the caller-minted correlation ref. Returns `error:badarg` when the
-/// node is not distributed (OTP's `erts_dsig_prepare` `NOT_ALIVE` arm), first
-/// clearing any monitor tag stored under `mref` so a rejected setup leaks
-/// nothing.
+/// `mref` is the caller-minted correlation ref. First clears any monitor tag
+/// stored under `mref` so a rejected setup leaks nothing.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `monitor_2` -- the `is_external` /
 /// `erts_monitor_dist` path with the watched term set to the registered name.
+///
+/// # Errors
+///
+/// Returns `Err` with a `badarg` [`Exception`] when the local node is not
+/// distributed (OTP's `erts_dsig_prepare` `NOT_ALIVE` arm), or when
+/// `node_idx`'s atom fails to parse as a [`NodeName`].
 pub fn setup_remote_name_monitor(
     table: &mut ProcessTable,
     watcher: &Pid,
@@ -4192,6 +4213,14 @@ fn bif_demonitor_2(
 }
 
 /// Shared implementation for `demonitor/1` and `demonitor/2`.
+///
+/// # Errors
+///
+/// Returns `Err` with a `badarg` [`Exception`] if `mref_term` is not a
+/// reference, if `caller` is not a pid local to `table` (via the internal
+/// `local_pid_key` helper), or -- when the resolved monitor target is a
+/// non-local pid or an unresolved `{Name, Node}` target -- if the target
+/// node's atom fails to parse as a [`NodeName`].
 pub fn demonitor_impl(
     caller: &Pid,
     mref_term: Term,
@@ -6011,6 +6040,14 @@ fn bif_process_info(
 /// `key` must be a single atom or a `{dictionary, K}` tuple (the list-form
 /// caller validates this). Returns the same `{Key, Value}` / bare-sentinel
 /// shape as the single-key BIF.
+///
+/// # Errors
+///
+/// Delegates to the `erlang:process_info/2` body (`bif_process_info`);
+/// returns `Err` with a `badarg` [`Exception`] under the same conditions
+/// that BIF does -- `pid_term` is a term other than a pid, or `key` (as a
+/// bare atom or the second element of a `{dictionary, K}` tuple) is not one
+/// of the recognized `process_info` keys.
 pub fn process_info_single_key(
     caller: &Pid,
     pid_term: Term,
@@ -10656,6 +10693,15 @@ impl ProcessBifTable {
     /// (`docs/stewardship/resilience.md`: a crashing process is normal BEAM,
     /// a crashing VM is a bug); a panicking BIF body is itself the DREAM bug to
     /// fix, surfaced loudly in debug builds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of range for `self.slots`, or if the slot at
+    /// `idx` is an `Env`-pole (`wants_env`) body rather than a `Table`-pole
+    /// (`wants_process`) one -- both are framework-invariant violations the
+    /// interpreter cannot reach from valid user bytecode, so they stay loud
+    /// panics outside the `catch_unwind` boundary that isolates the BIF body
+    /// itself.
     pub fn dispatch(
         &self,
         idx: usize,
@@ -10687,6 +10733,14 @@ impl ProcessBifTable {
     /// `&mut ProcessTable`. The caller (the interpreter) owns constructing the
     /// `Env`, because only it can name the concrete `ProcessImpl` / `ProcessBifCtx`
     /// pair the `Env` borrows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of range for `self.slots`, or if the slot at
+    /// `idx` is a `Table`-pole (`wants_process`) body rather than an
+    /// `Env`-pole (`wants_env`) one -- the same framework-invariant
+    /// violations [`Self::dispatch`] guards against, mirrored for the other
+    /// pole.
     pub fn dispatch_env(&self, idx: usize, env: &mut dyn EnvOps, args: &[Term]) -> NativeOutcome {
         let slot = self.slots.get(idx).unwrap_or_else(|| {
             panic!(

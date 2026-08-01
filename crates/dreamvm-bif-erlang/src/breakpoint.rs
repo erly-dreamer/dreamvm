@@ -58,6 +58,11 @@ pub fn any_breakpoint_active() -> bool {
 ///
 /// Callers MUST gate on [`any_breakpoint_active`] first; this acquires the
 /// per-VM registry read lock and is only cheap relative to that gate.
+///
+/// # Panics
+///
+/// Panics if the per-VM breakpoint registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn is_interpreted(module: &Atom) -> bool {
     if !any_breakpoint_active() {
         return false;
@@ -71,6 +76,11 @@ pub fn is_interpreted(module: &Atom) -> bool {
 
 /// Mark `module` interpreted (its calls reroute). Returns `true` if this was a
 /// new entry (the module was not already interpreted).
+///
+/// # Panics
+///
+/// Panics if the per-VM breakpoint registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn set_interpreted(module: Atom) -> bool {
     let vm = current_or_fallback();
     let inserted = vm
@@ -86,6 +96,11 @@ pub fn set_interpreted(module: Atom) -> bool {
 
 /// Clear `module`'s interpreted mark (its calls run natively again). Returns
 /// `true` if an entry was removed.
+///
+/// # Panics
+///
+/// Panics if the per-VM breakpoint registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn clear_interpreted(module: &Atom) -> bool {
     let vm = current_or_fallback();
     let removed = vm

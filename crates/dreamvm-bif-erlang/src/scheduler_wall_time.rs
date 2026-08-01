@@ -84,6 +84,11 @@ use crate::vm_registries::{VmRegistries, current_or_fallback};
 /// accounting is zero-cost (one `Relaxed` bool load per slot, no lock). The
 /// per-scheduler active microseconds accumulate under a `Mutex` keyed by
 /// scheduler id, mirroring the msacc counter map.
+///
+/// # Panics
+///
+/// Panics if `vm.sched_wall_active_us`'s `Mutex` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it.
 pub fn record_active(vm: &VmRegistries, sched_id: u32, active_us: u64) {
     // Register the scheduler's PRESENCE even on a 0-active slot: OTP's
     // `statistics(scheduler_wall_time)` reports every running scheduler (with
@@ -165,6 +170,11 @@ fn reset_counters(vm: &VmRegistries) {
 /// Wall-clock microseconds elapsed since the feature was enabled on `vm`, the
 /// `TotalTime` shared by every scheduler. Zero when no epoch is stamped (the
 /// feature was never enabled).
+///
+/// # Panics
+///
+/// Panics if `vm.sched_wall_enabled_at`'s `Mutex` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it.
 pub fn total_us_since_enable(vm: &VmRegistries) -> u64 {
     let epoch = vm
         .sched_wall_enabled_at
@@ -197,6 +207,14 @@ pub fn total_us_since_enable(vm: &VmRegistries) -> u64 {
 /// (collects the per-scheduler `{Id, Active, Total}` triples into the list);
 /// the per-scheduler data originates in `erl_process.c`
 /// (`erts_get_sched_wall_time` writes a record per scheduler).
+///
+/// # Panics
+///
+/// Panics if `vm.sched_wall_enabled_at`'s `Mutex` is poisoned, i.e. a prior
+/// holder of the lock panicked while holding it (also reachable transitively
+/// through [`total_us_since_enable`]). The internal `"static atom"`
+/// `.expect()` cannot actually fail: every literal passed is a fixed ASCII
+/// string.
 pub fn statistics_result_on(vm: &VmRegistries) -> Term {
     use std::sync::atomic::Ordering;
     let atom = |s: &str| Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"));

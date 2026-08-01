@@ -91,6 +91,11 @@ pub fn attached() -> bool {
 /// never be mistaken for a valid token). The BIF-facing caller checks liveness
 /// and removes a stale registration before reaching this atomic registry
 /// operation.
+///
+/// # Panics
+///
+/// Panics if the per-VM debugger registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn register(pid: Pid) -> Option<u32> {
     let vm = current_or_fallback();
     let mut guard = vm.debugger.write().expect("debugger registry poisoned");
@@ -109,6 +114,11 @@ pub fn register(pid: Pid) -> Option<u32> {
 /// `erl_debugger_unregister_2` returns `ok` regardless (the mismatch case is a
 /// no-op there); the caller returns `ok` either way and uses the bool only to
 /// decide whether to also clear breakpoints.
+///
+/// # Panics
+///
+/// Panics if the per-VM debugger registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn unregister(pid: &Pid, session: u32) -> bool {
     let vm = current_or_fallback();
     let mut guard = vm.debugger.write().expect("debugger registry poisoned");
@@ -124,6 +134,11 @@ pub fn unregister(pid: &Pid, session: u32) -> bool {
 }
 
 /// The registered debugger pid, or `None`.
+///
+/// # Panics
+///
+/// Panics if the per-VM debugger registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn whereis() -> Option<Pid> {
     let vm = current_or_fallback();
     vm.debugger
@@ -137,6 +152,11 @@ pub fn whereis() -> Option<Pid> {
 ///
 /// Read by `notify_breakpoint_hit/3` to build the `{debugger_event, Session,
 /// ...}` envelope and route it to the debugger's mailbox.
+///
+/// # Panics
+///
+/// Panics if the per-VM debugger registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn registered() -> Option<(Pid, u32)> {
     let vm = current_or_fallback();
     vm.debugger
@@ -160,6 +180,11 @@ pub fn any_line_breakpoint() -> bool {
 ///
 /// Callers MUST gate on [`any_line_breakpoint`] first; this acquires the
 /// per-VM registry read lock.
+///
+/// # Panics
+///
+/// Panics if the per-VM debugger registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn is_line_breakpoint(module: &Atom, line: u32) -> bool {
     if !any_line_breakpoint() {
         return false;
@@ -172,6 +197,11 @@ pub fn is_line_breakpoint(module: &Atom, line: u32) -> bool {
 }
 
 /// Install a breakpoint at `(module, line)`. Returns `true` if newly added.
+///
+/// # Panics
+///
+/// Panics if the per-VM debugger registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn set_line_breakpoint(module: Atom, line: u32) -> bool {
     let vm = current_or_fallback();
     let inserted = vm
@@ -186,6 +216,11 @@ pub fn set_line_breakpoint(module: Atom, line: u32) -> bool {
 }
 
 /// Remove the breakpoint at `(module, line)`. Returns `true` if one was there.
+///
+/// # Panics
+///
+/// Panics if the per-VM debugger registry's `RwLock` is poisoned, i.e. a
+/// prior holder of the read or write lock panicked while holding it.
 pub fn clear_line_breakpoint(module: &Atom, line: u32) -> bool {
     let vm = current_or_fallback();
     let removed = vm

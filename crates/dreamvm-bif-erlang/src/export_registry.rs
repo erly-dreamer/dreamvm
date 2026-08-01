@@ -100,6 +100,11 @@ impl ExportRegistry {
     /// Called by `dreamvm-sched::Scheduler` when a module is loaded into the
     /// module table. The `exports` slice contains `(function_name, arity)`
     /// pairs for all exported functions in the module.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `entries` `RwLock` is poisoned, i.e. a prior holder of
+    /// the write lock panicked while holding it.
     pub fn register_module_exports(&self, module: &str, exports: &[(&str, u32)]) {
         let Ok(module_atom) = Atom::from_utf8(module.as_bytes()) else {
             return;
@@ -158,6 +163,11 @@ impl ExportRegistry {
     /// Register the COMPLETE function set (exported + local) for a loaded
     /// module, the `&str` analogue of the trait method below. Called from the
     /// scheduler's preload path, which works in `&str`s.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `all_functions` `RwLock` is poisoned, i.e. a prior
+    /// holder of the write lock panicked while holding it.
     pub fn register_module_functions_str(&self, module: &str, functions: &[(&str, u32)]) {
         let Ok(module_atom) = Atom::from_utf8(module.as_bytes()) else {
             return;
@@ -184,6 +194,11 @@ impl ExportRegistry {
     /// counting it. Both sets key on the module atom (the tuple's first element),
     /// so dropping module A's `(A, F, Ar)` entries cannot affect a same-named
     /// `(B, F, Ar)` still exported by module B -- no ref-counting needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `entries` or `all_functions` `RwLock` is poisoned, i.e.
+    /// a prior holder of the write lock panicked while holding it.
     pub fn unregister_module(&self, module: &str) {
         let Ok(module_atom) = Atom::from_utf8(module.as_bytes()) else {
             return;
