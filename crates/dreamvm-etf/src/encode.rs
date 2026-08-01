@@ -634,11 +634,18 @@ impl Encoder<'_> {
                     })?;
                 let old_index = i32::try_from(closure.index).unwrap_or(0);
                 let old_uniq = closure.old_uniq as i32;
-                let num_free = u32::try_from(closure.env.len()).map_err(|_| {
-                    EtfError::UnsupportedTermShape {
-                        reason: "fun free-variable count exceeds u32",
-                    }
-                })?;
+                // OTP's `decoded_size` rejects `num_free > MAX_ARG` (255,
+                // `erl_vm.h`), and DREAM's own decoder enforces the same cap.
+                // Emitting a wider environment would produce bytes no BEAM
+                // node -- including this one -- can read back.
+                let num_free = u32::try_from(closure.env.len())
+                    .ok()
+                    .filter(|count| *count <= 255)
+                    .ok_or(EtfError::WireLimitExceeded {
+                        field: "NEW_FUN_EXT num_free",
+                        value: closure.env.len() as u64,
+                        max: 255,
+                    })?;
 
                 self.push_u8(TAG_NEW_FUN_EXT);
                 // Size field: total bytes from here to the end, patched below.
@@ -810,6 +817,22 @@ mod tests {
             EtfError::UnsupportedTermShape { reason } => reason,
             other => panic!("expected UnsupportedTermShape, got {other:?}"),
         }
+    }
+
+    /// OTP's `decoded_size` rejects `NEW_FUN_EXT` with `num_free > MAX_ARG`
+    /// (255, `erl_vm.h`), and DREAM's own decoder enforces the same cap, so the
+    /// encoder must refuse rather than emit bytes nothing can read back.
+    #[test]
+    fn local_fun_environment_is_bounded_by_the_new_fun_ext_max_arg() {
+        assert!(term_to_binary(&local_fun(vec![atom("x"); 255]), MinorVersion::V2).is_ok());
+        assert!(matches!(
+            term_to_binary(&local_fun(vec![atom("x"); 256]), MinorVersion::V2),
+            Err(EtfError::WireLimitExceeded {
+                field: "NEW_FUN_EXT num_free",
+                value: 256,
+                max: 255,
+            })
+        ));
     }
 
     #[test]

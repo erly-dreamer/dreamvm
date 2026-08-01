@@ -35,11 +35,12 @@ use crate::error::EtfError;
 
 /// Limits applied during `binary_to_term` decoding.
 ///
-/// The size limit covers both the complete input slice (including the version
-/// byte and any trailing bytes) and a compressed term's declared inflated
-/// size. Decoding has no default depth ceiling. A caller may still select a
-/// finite depth limit; that option is a DREAM extension because OTP's decoder
-/// has no equivalent user option.
+/// The size limit covers the version-prefixed term the call actually decodes
+/// and a compressed term's declared inflated size. Trailing bytes after that
+/// term are outside the bound, matching `binary_to_term/1,2`, which stops at
+/// the first complete term. Decoding has no default depth ceiling. A caller
+/// may still select a finite depth limit; that option is a DREAM extension
+/// because OTP's decoder has no equivalent user option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeLimits {
     /// Maximum nesting depth (tuples, lists, maps count as one level each).
@@ -115,6 +116,30 @@ const TAG_NEW_PORT_EXT: u8 = 89;
 const TAG_V4_PORT_EXT: u8 = 120;
 const TAG_FUN_EXT: u8 = 117;
 const TAG_LOCAL_EXT: u8 = 121;
+
+// ---------------------------------------------------------------------------
+// Wire bounds the structural scanner shares with OTP's `decoded_size`
+//
+// `decoded_size` rejects these before `dec_term` builds anything, so a payload
+// that violates one has no atom-admission or export-staging side effect on a
+// reference node. The direct term decoder enforces the same bounds again; the
+// scanner needs them so DREAM's side-effect boundary lands where OTP's does.
+//
+// OTP source: `erts/emulator/beam/external.c` `decoded_size` (ATOM_EXT,
+// ATOM_UTF8_EXT, LARGE_BIG_EXT, NEW_REFERENCE_EXT / NEWER_REFERENCE_EXT arms),
+// `erts/emulator/beam/atom.h` (`MAX_ATOM_CHARACTERS`, `MAX_ATOM_SZ_LIMIT`) and
+// `erts/emulator/beam/erl_term.h` (`BIG_ARITY_MAX`, `ERTS_MAX_REF_NUMBERS`).
+// ---------------------------------------------------------------------------
+
+/// Latin-1 atom byte cap (`MAX_ATOM_CHARACTERS`), one byte per character.
+const MAX_ATOM_CHARACTERS: usize = 255;
+/// UTF-8 atom byte cap (`MAX_ATOM_SZ_LIMIT`), four bytes per character.
+const MAX_ATOM_SZ_LIMIT: usize = 4 * MAX_ATOM_CHARACTERS;
+/// `LARGE_BIG_EXT` digit-byte cap (`BIG_ARITY_MAX * sizeof(ErtsDigit)` on
+/// 64-bit BEAM). Mirrors `crate::decode`'s constant of the same name.
+const LARGE_BIG_DIGIT_BYTE_CAP: usize = 65535 * 8;
+/// Reference id-word cap (`ERTS_MAX_REF_NUMBERS`).
+const MAX_REF_ID_WORDS: usize = 5;
 
 // ---------------------------------------------------------------------------
 // Safe atom prescan
@@ -259,7 +284,12 @@ fn read_u32(buf: &[u8], pos: usize) -> Result<u32, EtfError> {
 }
 
 fn read_bytes(buf: &[u8], pos: usize, len: usize) -> Result<&[u8], EtfError> {
-    buf.get(pos..pos + len)
+    // `len` comes from a 32-bit wire field, so `pos + len` can wrap on a 32-bit
+    // `usize`. A wrapped end would slice a short prefix instead of failing.
+    let end = pos
+        .checked_add(len)
+        .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
+    buf.get(pos..end)
         .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))
 }
 
@@ -394,34 +424,40 @@ fn scan_uncompressed_structure(
             TAG_NEW_FLOAT_EXT => pos = checked_advance(payload, pos, 8)?,
             TAG_BIT_BINARY_EXT => {
                 let len = read_u32(payload, pos)? as usize;
-                pos = checked_advance(payload, pos, 5 + len)?;
+                pos = checked_advance(payload, pos, checked_width(len, 5)?)?;
             }
             TAG_SMALL_BIG_EXT => {
                 let len = read_u8(payload, pos)? as usize;
-                pos = checked_advance(payload, pos, 2 + len)?;
+                pos = checked_advance(payload, pos, checked_width(len, 2)?)?;
             }
             TAG_LARGE_BIG_EXT => {
                 let len = read_u32(payload, pos)? as usize;
-                pos = checked_advance(payload, pos, 5 + len)?;
+                check_wire_bound("LARGE_BIG_EXT digit bytes", len, LARGE_BIG_DIGIT_BYTE_CAP)?;
+                pos = checked_advance(payload, pos, checked_width(len, 5)?)?;
             }
             TAG_BINARY_EXT => {
                 let len = read_u32(payload, pos)? as usize;
-                pos = checked_advance(payload, pos, 4 + len)?;
+                pos = checked_advance(payload, pos, checked_width(len, 4)?)?;
             }
             TAG_STRING_EXT => {
                 let len = read_u16(payload, pos)? as usize;
-                pos = checked_advance(payload, pos, 2 + len)?;
+                pos = checked_advance(payload, pos, checked_width(len, 2)?)?;
             }
             TAG_ATOM_EXT | TAG_ATOM_UTF8_EXT => {
                 let len = read_u16(payload, pos)? as usize;
+                if tag == TAG_ATOM_EXT {
+                    check_wire_bound("ATOM_EXT length", len, MAX_ATOM_CHARACTERS)?;
+                } else {
+                    check_wire_bound("ATOM_UTF8_EXT length", len, MAX_ATOM_SZ_LIMIT)?;
+                }
                 let bytes = read_bytes(payload, pos + 2, len)?;
                 let name = if tag == TAG_ATOM_EXT {
                     latin1_to_utf8(bytes)
                 } else {
                     String::from_utf8(bytes.to_vec())
-                        .map_err(|_| EtfError::Decode(erly_etf::DecodeError::Truncated))?
+                        .map_err(|_| EtfError::Decode(erly_etf::DecodeError::InvalidAtom))?
                 };
-                pos = checked_advance(payload, pos, 2 + len)?;
+                pos = checked_advance(payload, pos, checked_width(len, 2)?)?;
                 if let Some(visitor) = on_atom.as_deref_mut() {
                     visitor(name)?;
                 }
@@ -433,9 +469,9 @@ fn scan_uncompressed_structure(
                     latin1_to_utf8(bytes)
                 } else {
                     String::from_utf8(bytes.to_vec())
-                        .map_err(|_| EtfError::Decode(erly_etf::DecodeError::Truncated))?
+                        .map_err(|_| EtfError::Decode(erly_etf::DecodeError::InvalidAtom))?
                 };
-                pos = checked_advance(payload, pos, 1 + len)?;
+                pos = checked_advance(payload, pos, checked_width(len, 1)?)?;
                 if let Some(visitor) = on_atom.as_deref_mut() {
                     visitor(name)?;
                 }
@@ -492,6 +528,7 @@ fn scan_uncompressed_structure(
             TAG_REFERENCE_EXT => push_typed_child_then_skip(&mut stack, depth, 3),
             TAG_NEW_REFERENCE_EXT | TAG_NEWER_REFERENCE_EXT => {
                 let id_len = read_u16(payload, pos)? as usize;
+                check_wire_bound("reference id words", id_len, MAX_REF_ID_WORDS)?;
                 pos += 2;
                 let creation_bytes = if tag == TAG_NEW_REFERENCE_EXT { 1 } else { 4 };
                 let suffix = id_len
@@ -563,6 +600,28 @@ fn scan_uncompressed_structure(
     }
 
     Ok(pos)
+}
+
+/// Add a length-prefixed body's `len` to its fixed header width.
+///
+/// `len` comes from a 32-bit wire field, so `header + len` can wrap a 32-bit
+/// `usize` down to a small value that then passes [`checked_advance`]'s bounds
+/// test. OTP's `decoded_size` guards the same shape with its `SKIP2` macro.
+fn checked_width(len: usize, header: usize) -> Result<usize, EtfError> {
+    len.checked_add(header)
+        .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))
+}
+
+/// Reject a wire count that exceeds the bound OTP's `decoded_size` applies.
+fn check_wire_bound(field: &'static str, value: usize, max: usize) -> Result<(), EtfError> {
+    if value > max {
+        return Err(EtfError::WireLimitExceeded {
+            field,
+            value: value as u64,
+            max: max as u64,
+        });
+    }
+    Ok(())
 }
 
 fn checked_advance(payload: &[u8], pos: usize, bytes: usize) -> Result<usize, EtfError> {
@@ -1012,9 +1071,10 @@ fn checked_prefix_len(
 /// - `atom_table`: the node-level atom table for safe-mode pre-scan lookups.
 ///   Only consulted when `safe = true`.
 /// - `limits`: caller-selected depth and size caps. Enforced before the full
-///   decode; a payload whose raw byte size exceeds `limits.max_size_bytes` is
-///   rejected without decode. [`DecodeLimits::default`] retains the 32 MiB
-///   size cap but applies no depth cap.
+///   decode; a first term whose byte width exceeds `limits.max_size_bytes` is
+///   rejected without decode, while trailing bytes past that term are outside
+///   the bound. [`DecodeLimits::default`] retains the 32 MiB size cap but
+///   applies no depth cap.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_2`;
 /// `ERTS_DIST_EXT_BTT_SAFE` guard; `dest_len > 32*1024*1024` compressed-size
@@ -1040,22 +1100,21 @@ fn validate_decode_options(
     if bytes.is_empty() {
         return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
     }
-    // Size cap: apply to the raw payload (including the version byte) before
-    // any work.  OTP applies the analogous 32 MB cap to compressed payloads;
-    // we generalise it to the full raw payload to bound allocations early.
-    let payload_size = bytes.len();
-    if payload_size > limits.max_size_bytes {
-        return Err(EtfError::SizeLimitExceeded {
-            size: payload_size,
-            max: limits.max_size_bytes,
-        });
-    }
 
-    // This pass also validates a compressed term's declared inflated size and
-    // enforces a finite caller-selected depth limit before construction. The
-    // direct decoder itself is iterative and has no separate depth ceiling.
+    // Structural pass: sizes exactly the first term, validates a compressed
+    // term's declared inflated size against the same bound, and enforces a
+    // finite caller-selected depth limit before construction. The direct
+    // decoder itself is iterative and has no separate depth ceiling.
     let payload = if bytes.len() > 1 { &bytes[1..] } else { &[] };
-    check_depth(payload, limits, identity_domain)?;
+    let payload_end = check_prefix_structure(payload, limits, identity_domain)?;
+
+    // Size cap: bound the term this call decodes, not whatever else the caller
+    // happens to be holding after it. `binary_to_term/1,2` stops at the first
+    // complete term and ignores trailing bytes (`external.c` `binary_to_term_1`),
+    // so counting those bytes would reject a small term that OTP decodes. The
+    // bound itself is a DREAM policy: OTP caps only a COMPRESSED_EXT term's
+    // declared `dest_len` (`external.c` `dest_len > 32*1024*1024`).
+    checked_prefix_len(bytes, payload_end, limits)?;
 
     // Safe-mode atom prescan: must run BEFORE the full decode so that no new
     // atoms are interned. The direct decoder interns canonical symbols while
@@ -1077,20 +1136,20 @@ fn validate_decode_options(
     Ok(())
 }
 
-/// Count container nesting without constructing a term.
-fn check_depth(
+/// Validate the first term's structure and return its end offset within
+/// `payload` (the bytes after the version prefix).
+fn check_prefix_structure(
     payload: &[u8],
     limits: DecodeLimits,
     identity_domain: Option<&VmIdentityDomain>,
-) -> Result<(), EtfError> {
+) -> Result<usize, EtfError> {
     scan_structure(
         payload,
         limits,
         CompressionPolicy::AllowRoot,
         None,
         identity_domain,
-    )?;
-    Ok(())
+    )
 }
 
 #[cfg(test)]
@@ -1105,6 +1164,105 @@ mod tests {
 
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    }
+
+    /// `binary_to_term/1,2` decodes the first term and ignores the rest of the
+    /// input binary (`external.c` `binary_to_term_1`). The size bound therefore
+    /// applies to that term, not to bytes the call never reads.
+    #[test]
+    fn size_bound_covers_the_decoded_term_and_not_its_trailing_bytes() {
+        let table = AtomTable::new(0);
+        let limits = DecodeLimits {
+            max_size_bytes: 16,
+            ..DecodeLimits::default()
+        };
+
+        let mut with_trailing = vec![131, TAG_SMALL_INTEGER_EXT, 7];
+        with_trailing.extend(std::iter::repeat_n(0xAA, 64));
+        assert_eq!(
+            binary_to_term_with_opts(&with_trailing, false, &table, limits).unwrap(),
+            Term::int(7)
+        );
+
+        // The term itself is still bounded: a 32-byte binary exceeds the cap.
+        let mut oversized = vec![131, TAG_BINARY_EXT];
+        oversized.extend_from_slice(&32u32.to_be_bytes());
+        oversized.extend(std::iter::repeat_n(0u8, 32));
+        assert!(matches!(
+            binary_to_term_with_opts(&oversized, false, &table, limits),
+            Err(EtfError::SizeLimitExceeded { max: 16, .. })
+        ));
+    }
+
+    /// The structural scanner enforces the same wire bounds OTP's
+    /// `decoded_size` rejects before `dec_term` runs, so a payload that
+    /// violates one produces no atom-admission side effect.
+    #[test]
+    fn structural_scanner_applies_otp_decoded_size_wire_bounds() {
+        let limits = DecodeLimits::default();
+        let scan = |payload: &[u8]| check_prefix_structure(payload, limits, None);
+
+        // ATOM_EXT length > MAX_ATOM_CHARACTERS (255).
+        let mut long_latin1 = vec![TAG_ATOM_EXT];
+        long_latin1.extend_from_slice(&256u16.to_be_bytes());
+        long_latin1.extend(std::iter::repeat_n(b'a', 256));
+        assert!(matches!(
+            scan(&long_latin1),
+            Err(EtfError::WireLimitExceeded {
+                field: "ATOM_EXT length",
+                value: 256,
+                max: 255,
+            })
+        ));
+
+        // ATOM_UTF8_EXT length > MAX_ATOM_SZ_LIMIT (4 * 255).
+        let mut long_utf8 = vec![TAG_ATOM_UTF8_EXT];
+        long_utf8.extend_from_slice(&1021u16.to_be_bytes());
+        long_utf8.extend(std::iter::repeat_n(b'a', 1021));
+        assert!(matches!(
+            scan(&long_utf8),
+            Err(EtfError::WireLimitExceeded {
+                field: "ATOM_UTF8_EXT length",
+                max: 1020,
+                ..
+            })
+        ));
+
+        // LARGE_BIG_EXT digit bytes > BIG_ARITY_MAX * sizeof(ErtsDigit).
+        let mut wide_big = vec![TAG_LARGE_BIG_EXT];
+        wide_big.extend_from_slice(&(LARGE_BIG_DIGIT_BYTE_CAP as u32 + 1).to_be_bytes());
+        wide_big.push(0);
+        assert!(matches!(
+            scan(&wide_big),
+            Err(EtfError::WireLimitExceeded {
+                field: "LARGE_BIG_EXT digit bytes",
+                ..
+            })
+        ));
+
+        // NEWER_REFERENCE_EXT id words > ERTS_MAX_REF_NUMBERS (5).
+        let mut wide_ref = vec![TAG_NEWER_REFERENCE_EXT];
+        wide_ref.extend_from_slice(&6u16.to_be_bytes());
+        assert!(matches!(
+            scan(&wide_ref),
+            Err(EtfError::WireLimitExceeded {
+                field: "reference id words",
+                value: 6,
+                max: 5,
+            })
+        ));
+    }
+
+    /// A UTF-8 atom tag carrying invalid bytes is an invalid atom, not a
+    /// truncated payload; the direct decoder reports the same error.
+    #[test]
+    fn structural_scanner_reports_invalid_utf8_atoms_as_invalid_atoms() {
+        let limits = DecodeLimits::default();
+        let payload = vec![TAG_SMALL_ATOM_UTF8_EXT, 2, 0xFF, 0xFE];
+        assert!(matches!(
+            check_prefix_structure(&payload, limits, None),
+            Err(EtfError::Decode(erly_etf::DecodeError::InvalidAtom))
+        ));
     }
 
     #[test]
@@ -1607,9 +1765,9 @@ mod tests {
         let at_limit = unary_tuple_payload(LIMIT as usize, &[TAG_NIL_EXT]);
         let over_limit = unary_tuple_payload(LIMIT as usize + 1, &[TAG_NIL_EXT]);
 
-        assert!(check_depth(&at_limit, limits, None).is_ok());
+        assert!(check_prefix_structure(&at_limit, limits, None).is_ok());
         assert!(matches!(
-            check_depth(&over_limit, limits, None),
+            check_prefix_structure(&over_limit, limits, None),
             Err(EtfError::DepthLimitExceeded {
                 depth,
                 max: LIMIT,

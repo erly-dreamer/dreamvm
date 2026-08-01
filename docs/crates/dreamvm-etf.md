@@ -86,7 +86,9 @@ exact-current numeric bounds, then replaces it with the receiving VM's init
 identity. A source-erased decode keeps only the wire node incarnation and the
 normalized init numbers. Missing identity data is an error; counts and byte
 lengths that do not fit their ETF wire fields also return an error rather than
-truncating or panicking.
+truncating or panicking. Encoding a local closure is additionally bounded by
+OTP's 255 free-variable ceiling, the same cap decoding enforces, so the encoder
+cannot emit a `NEW_FUN_EXT` no BEAM node would read back.
 
 OTP accepts a non-negative integer in an `EXPORT_EXT` arity field through the
 largest small integer. It retains the value truncated to `u32` for the MFA and
@@ -103,9 +105,12 @@ low 32 bits of OldUniq. It does not retain OldIndex separately from the modern
 fun index, so re-encoding a deliberately mismatched or wide legacy OldIndex is
 a precise malformed-edge limitation rather than a normal compiler contract.
 
-`DecodeLimits::max_size_bytes` bounds the complete input slice, including the
-version byte and trailing bytes, and a compressed term's declared inflated
-size. `max_depth` is a DREAM extension. Its default sentinel applies no depth
+`DecodeLimits::max_size_bytes` bounds the version-prefixed term a call decodes
+and a compressed term's declared inflated size. Trailing bytes past that term
+are outside the bound, because `binary_to_term/1,2` stops at the first complete
+term and never reads them. The bound itself is a DREAM policy: OTP caps only a
+`COMPRESSED_EXT` term's declared inflated size. `max_depth` is a DREAM
+extension. Its default sentinel applies no depth
 policy; a caller-selected finite value is still enforced. Structural
 validation carries depth in an explicit frame stack, so configured limits do
 not consume the Rust stack or impose a second hidden structural ceiling. The
@@ -141,14 +146,18 @@ exact width of the first term. It does not recursively size each later sibling,
 so deep/wide terms remain linear. Its frames cover generic `EXPORT_EXT` arity
 and `NEW_FUN_EXT` legacy children, native-record fields, pid/port/reference node
 atoms, and the tail of `LIST_EXT` even when the declared list length is zero.
+It applies the wire bounds OTP's own sizing pass applies before construction:
+atom byte lengths, `LARGE_BIG_EXT` digit bytes, reference id words, and
+`NEW_FUN_EXT` free-variable count. A payload that violates one is rejected
+before any atom admission or export staging, matching where OTP's side-effect
+boundary lands. The direct term decoder enforces the same bounds again, so the
+tag-specific error a caller sees does not depend on which entry point ran.
 
-The NIF prefix-sizing seam deliberately differs: its size limit covers only
-the first complete term because `enif_binary_to_term` returns that term's
-consumed width and ignores trailing input. The runtime slices to that validated
-prefix before safe scanning, trusted atom admission, or full decoding. It
-rejects both root and nested `COMPRESSED_EXT`. OTP's Erlang decoder accepts the
-tag only as the root term; option-aware BIF validation preserves that root-only
-rule and rejects a compressed child.
+The NIF prefix-sizing seam rejects both root and nested `COMPRESSED_EXT`.
+OTP's Erlang decoder accepts the tag only as the root term; option-aware BIF
+validation preserves that root-only rule and rejects a compressed child. The
+runtime slices to the validated prefix before safe scanning, trusted atom
+admission, or full decoding.
 
 Safe decoding rejects any atom that is absent from the supplied node atom
 table. The BIF and NIF adapters additionally check `EXPORT_EXT` against the
