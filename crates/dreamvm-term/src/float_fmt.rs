@@ -1,4 +1,4 @@
-//! OTP-faithful float-to-string formatting.
+//! Float-to-string formatting that matches OTP byte for byte.
 //!
 //! # What this is
 //!
@@ -15,8 +15,8 @@
 //! `float_to_list(Float, [short])`. The `short` option uses the **Ryu** algorithm
 //! (`erts/emulator/ryu/`) to produce the shortest round-tripping digit sequence,
 //! and `erts/emulator/ryu/to_chars.h`'s `to_chars()` function decides the layout
-//! (fixed vs scientific) and emits the characters. This module is a faithful port
-//! of that `to_chars()` logic (OTP-28, `to_chars.h` commit referencing MS-STL
+//! (fixed vs scientific) and emits the characters. This module ports
+//! that `to_chars()` logic decision for decision (OTP-28, `to_chars.h` commit referencing MS-STL
 //! `e745bad3`).
 //!
 //! # Where the digits come from
@@ -182,7 +182,8 @@ fn is_exact_midpoint(f: f64, output: u64, exp: i32) -> bool {
     lhs == rhs
 }
 
-/// Faithful port of OTP-28 `erts/emulator/ryu/to_chars.h` `to_chars()`.
+/// Port of OTP-28 `erts/emulator/ryu/to_chars.h` `to_chars()`, branch for
+/// branch.
 ///
 /// `digits` is the significant-digit string (length `olength`), `ryu_exponent` is
 /// the base-10 exponent of the least-significant digit, `output` is the integer

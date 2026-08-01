@@ -60,7 +60,7 @@ pub struct DispatchResult {
 // ---------------------------------------------------------------------------
 //
 // These are invoked when the interpreter has no ProcessBifCtx (unit tests,
-// direct-Dispatcher fixtures). They return honest empty-table values so the
+// direct-Dispatcher fixtures). They return the empty-table values so the
 // no-ctx path behaves as if persistent_term is empty rather than crashing.
 //
 // OTP sources cited in the module-level doc.
@@ -102,12 +102,12 @@ fn fallback_info_0(_args: &[Term]) -> dreamvm_error::NativeOutcome {
 }
 
 fn fallback_put_2(_args: &[Term]) -> dreamvm_error::NativeOutcome {
-    // No table reachable without proc_ctx -- honest failure.
+    // No table reachable without proc_ctx: the failure is the true answer.
     dreamvm_error::NativeOutcome::Except(badarg())
 }
 
 fn fallback_put_new_2(_args: &[Term]) -> dreamvm_error::NativeOutcome {
-    // No table reachable without proc_ctx -- honest failure.
+    // No table reachable without proc_ctx: the failure is the true answer.
     dreamvm_error::NativeOutcome::Except(badarg())
 }
 

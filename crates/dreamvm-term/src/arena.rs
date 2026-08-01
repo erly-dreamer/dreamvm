@@ -755,9 +755,9 @@ pub fn leak_poison_enabled() -> bool {
 /// region; the next collection then reclaims those cells out from under the
 /// module, and a later read of the literal (e.g. the `ets:new(_, Opts)` options
 /// list) dereferences a freed cell. Wrapping the literal build in an
-/// `OffHeapScope` forces detached, non-moving storage -- the OTP-faithful
-/// "literals live in a separate non-moving literal area"
-/// (`erts_garbage_collect_literals`) behaviour.
+/// `OffHeapScope` forces detached, non-moving storage, which is OTP's own
+/// "literals live in a separate non-moving literal area" arrangement
+/// (`erts_garbage_collect_literals`).
 pub struct OffHeapScope {
     prev: *mut (),
     #[cfg(feature = "unsafe-arena")]

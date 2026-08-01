@@ -122,8 +122,7 @@ pub unsafe fn from_word(w: u64) -> Term {
 /// already relocated (or an unchanged immediate / boxed word); dropping it would
 /// double-free the just-copied cell. The slot's new owner is to-space.
 ///
-/// `ptr::write` (not assignment) is load-bearing: an assignment Drops the old
-/// value. This is the in-place root-rewrite the Cheney scan performs after
+/// `ptr::write`, not assignment: an assignment would Drop the old value. This is the in-place root-rewrite the Cheney scan performs after
 /// evacuating a slot's cell.
 #[inline]
 pub fn rewrite_slot(slot: &mut Term, new_word: u64) {
@@ -213,7 +212,7 @@ pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term
         // The tripwire below guards against the off-heap promotion being
         // incomplete once C2 makes the arena live: every interior word must be
         // off-arena. At C1.5 (flip OFF) no word is arena-resident, so it is
-        // vacuously satisfied; the load-bearing version lands with C2's
+        // vacuously satisfied; the version that can fail lands with C2's
         // construction-path off-heap promotion (the deferred C1.6 work).
         // `map` is consumed only by the debug_assertions tripwire below, so
         // release builds would flag it unused (dev-profile clippy never sees

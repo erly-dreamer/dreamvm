@@ -1647,7 +1647,7 @@ impl BifCostMetadata {
 /// Some BIFs charge reductions proportional to the *deep* size of a term --
 /// the total node count a single traversal visits (`phash2/1,2` ->
 /// `make_hash2`; `binary_to_term/1,2` -> the decode walk). The static
-/// native-callback path ([`BifCostFn`]) cannot size these faithfully: a top-level
+/// native-callback path ([`BifCostFn`]) cannot size these: a top-level
 /// `len(argN)` measures only the outermost shape, and computing the deep size
 /// *before* dispatch would walk the whole term a second time -- doubling the
 /// work the BIF body already does.

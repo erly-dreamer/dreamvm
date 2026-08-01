@@ -558,7 +558,7 @@ fn no_ctx_info_0_returns_zero_count_and_memory() {
     // info/0 -> #{count => 0, memory => 0}.
     // OTP: erl_bif_persistent.c do_info MAP2(count_term=0, memory_term=?).
     // DREAM returns memory=0 for the empty-store fallback; OTP would return
-    // sizeof(HashTable) + overhead, but with no table the zero is honest.
+    // sizeof(HashTable) + overhead, but with no table zero is the true answer.
     let t = BifTable::new();
     let r = no_ctx_dispatch(&t, "info", 0, &[]).unwrap();
     let map = expect_term(r);

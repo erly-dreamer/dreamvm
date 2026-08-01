@@ -635,8 +635,8 @@ mod tests {
         // The canonicality guarantee under contention: every thread interning
         // the same name must observe the SAME index. If two threads could mint
         // two indices for one name, immediate-atom identity (word == word) would
-        // split one atom into two -- a silent BEAM divergence. This is the
-        // registry's load-bearing concurrency contract.
+        // split one atom into two -- a silent BEAM divergence. That is the
+        // registry's concurrency contract, and this test is what holds it.
         let reg = Arc::new(AtomRegistry::new());
         let names: Vec<String> = (0..64).map(|i| format!("shared_{i}")).collect();
         let names = Arc::new(names);

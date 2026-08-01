@@ -856,7 +856,7 @@ pub struct Term(u64, PhantomData<Rc<()>>);
 // ---------------------------------------------------------------------------
 //
 // N3 flips `Term` from the N0 boxed enum (32 bytes) to a single tagged `u64`
-// (8 bytes): OTP's word-faithful `Eterm` width. This locks the win in -- a
+// (8 bytes): the width of OTP's own `Eterm`. This locks the win in -- a
 // future change that re-widens `Term` past 8 bytes fails the build instead of
 // silently regressing the per-process memory budget (X-register file, young-
 // heap floor, mailbox/pdict/literal slots).
@@ -3224,7 +3224,7 @@ impl std::fmt::Display for Term {
 /// `erlang:ref_to_list/1` / `pid_to_list/1` /
 /// `port_to_list/1` BIFs, which are the authoritative user-facing forms; the
 /// table-free fallback for a non-sentinel node is the raw creation (best-effort
-/// debug output, never claimed byte-faithful for remote terms).
+/// debug output, never claimed to match OTP for remote terms).
 fn display_channel_no(node: &erly_symbols::Atom, creation: u32) -> u32 {
     if node.as_str() == "nonode@nohost" {
         0
@@ -4313,7 +4313,7 @@ mod display_tests {
     //
     // OTP's flatmap `<`/`>` comparison uses atom-table-index order for
     // atom keys, not lexicographic string order. These tests verify that
-    // `compare_maps_sorted` is OTP-faithful.
+    // `compare_maps_sorted` follows OTP.
     //
     // OTP source: `erts/emulator/beam/utils.c` `compare_flatmap_atom_keys`
     // (~line 1536) and the comment at line 1999: "All keys are sorted in
@@ -8017,7 +8017,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // A.6 -- OTP-faithful integer-vs-float comparison (exact, no ULP loss)
+    // A.6 -- integer-vs-float comparison as OTP does it (exact, no ULP loss)
     //
     // OTP source: `erts/emulator/beam/utils.c` compare_terms,
     // SMALL_FLOAT/FLOAT_SMALL/BIG_FLOAT/FLOAT_BIG (~lines 2392-2445):
