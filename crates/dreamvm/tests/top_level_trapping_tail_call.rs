@@ -100,6 +100,7 @@ impl AtomLowerer for TableLowerer<'_> {
 /// the transient "all parked" window while the fsync future is in flight.
 fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
+    let mut parked_ms = 0u32;
     for _ in 0..200_000 {
         match sched.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
@@ -112,11 +113,17 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
+                // The in-flight fsync leaves the run queue empty while work is
+                // still outstanding. Wait on it rather than spin-yielding: a
+                // yield is not a wake, so the budget is a race against host I/O.
+                if parked_ms < 5_000 && sched.park_for_pending_trap(1) {
+                    parked_ms += 1;
+                    continue;
+                }
                 consecutive_drains += 1;
                 if consecutive_drains > 5_000 {
                     return Err("scheduler drained: entry never resumed (trap stuck)".into());
                 }
-                // Yield so the in-flight fsync future can make progress.
                 std::thread::yield_now();
             }
             _ => {

@@ -114,6 +114,7 @@ fn charlist(s: &str) -> Term {
 /// budget only needs to cover one external call plus the probe wrapper.
 fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
+    let mut parked_ms = 0u32;
     for _ in 0..200_000 {
         match sched.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
@@ -126,6 +127,19 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
+                // `Drained` means "nothing runnable right now", NOT "nothing
+                // left to do": `read_file/1` traps to the blocking pool, so
+                // the entry process is parked `TrapWaiting` while the host
+                // read is in flight and the run queue is legitimately empty.
+                // Park for the completion the way the production drive loop
+                // does (`run_entry`'s `park_for_io` arm) instead of charging
+                // the deadlock budget -- a spin count cannot tell in-flight
+                // host I/O from a real deadlock, and burns through 10 slots
+                // in microseconds.
+                if parked_ms < 5_000 && sched.park_for_pending_trap(1) {
+                    parked_ms += 1;
+                    continue;
+                }
                 consecutive_drains += 1;
                 if consecutive_drains > 10 {
                     return Err("scheduler drained: erl_prim_loader:read_file/1 never \

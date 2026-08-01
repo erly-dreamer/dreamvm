@@ -189,6 +189,7 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 
 fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     let mut consecutive_drains = 0;
+    let mut parked_ms = 0u32;
     for _ in 0..2_000_000 {
         match sched.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
@@ -201,6 +202,13 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
+                // A trap in flight (offloaded module load, whole-file read)
+                // leaves the run queue empty while work is still outstanding.
+                // Wait for it rather than charging the deadlock budget.
+                if parked_ms < 5_000 && sched.park_for_pending_trap(1) {
+                    parked_ms += 1;
+                    continue;
+                }
                 consecutive_drains += 1;
                 if consecutive_drains > 50 {
                     return Err("scheduler drained repeatedly; encode did not complete".into());

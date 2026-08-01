@@ -504,7 +504,24 @@ pub struct EntryPoint {
 /// The outcome of a `Scheduler::run_one()` or `Scheduler::run()` call.
 #[derive(Debug)]
 pub enum RunResult {
-    /// All processes have exited; the scheduler is idle.
+    /// No process is runnable *right now*.
+    ///
+    /// This is emphatically NOT "all processes have exited". Live processes
+    /// may still be parked on a `receive`, on a timer, or -- since whole-file
+    /// I/O and module loading became trap-offloaded -- on an in-flight host
+    /// operation running off the scheduler thread. In every one of those
+    /// cases the run queue is legitimately empty while work is still
+    /// outstanding, and a later `run_one()` will resume.
+    ///
+    /// So `Drained` alone is not evidence of a deadlock, and a drive loop
+    /// that counts consecutive `Drained` results to detect one is counting
+    /// spins, not time: with a trap in flight the loop can burn a budget of
+    /// thousands in microseconds while the host read is still perfectly
+    /// healthy. Use [`Scheduler::park_for_pending_trap`] to wait out an
+    /// offload, [`Scheduler::park_for_io_public`] for port data, and
+    /// [`Scheduler::has_runnable_work`] to ask the direct question. The
+    /// production drive loops (`Scheduler::run`, `Scheduler::run_entry`) do
+    /// exactly this before treating a drain as terminal.
     Drained,
     /// The given process used its full reduction budget and was re-enqueued.
     ///
@@ -2986,6 +3003,30 @@ impl Scheduler {
     /// port data or a cross-scheduler inbox signal.
     pub fn park_for_io_public(&mut self, max_wait_ms: u64) {
         self.park_for_io(max_wait_ms);
+    }
+
+    /// Wait out an in-flight trap after `run_one()` returned
+    /// [`RunResult::Drained`].
+    ///
+    /// Returns `true` when a trap was in flight and this call parked for it,
+    /// meaning the drain carried no information about liveness and the caller
+    /// should retry without charging whatever deadlock budget it keeps.
+    /// Returns `false` when nothing is outstanding, so the drain is the
+    /// caller's to interpret.
+    ///
+    /// This exists because [`RunResult::Drained`] cannot distinguish "nothing
+    /// left to do" from "everything is waiting on the host", and once
+    /// whole-file I/O and module loading became trap-offloaded, a drive loop
+    /// that counted consecutive drains was counting spins against host I/O
+    /// latency. Callers still need their own bound: a trap that never
+    /// completes keeps this returning `true`, which is a real hang and should
+    /// be reported as one rather than parked on forever.
+    pub fn park_for_pending_trap(&mut self, max_wait_ms: u64) -> bool {
+        if !self.has_pending_traps() {
+            return false;
+        }
+        self.park_for_io(max_wait_ms);
+        true
     }
 
     /// Whether a host-effect sender can still wake this scheduler.

@@ -112,6 +112,7 @@ impl AtomLowerer for TableLowerer<'_> {
 fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
     // Generous slot budget: a correct run is linear, but we want the O(n^2)
     // regression to manifest as "did not finish in budget" rather than a hang.
+    let mut parked_ms = 0u32;
     for _ in 0..50_000_000u64 {
         match sched.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
@@ -124,6 +125,13 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
+                // A trap in flight (offloaded module load) leaves the run queue
+                // empty while work is still outstanding; that is not the
+                // "drained before completing" this is looking for.
+                if parked_ms < 5_000 && sched.park_for_pending_trap(1) {
+                    parked_ms += 1;
+                    continue;
+                }
                 return Err("scheduler drained before entry completed".into());
             }
             _ => {}

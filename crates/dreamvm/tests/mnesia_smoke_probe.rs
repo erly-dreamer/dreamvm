@@ -119,6 +119,7 @@ fn drive_entry(
     max_slots: usize,
 ) -> dreamvm_term::Term {
     let mut last_results: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut parked_ms = 0u32;
     for slot in 0..max_slots {
         let r = sched.run_one();
         let summary = match &r {
@@ -145,6 +146,13 @@ fn drive_entry(
                 )
             }
             RunResult::Drained => {
+                // Mnesia does real disk I/O, which traps to the blocking pool:
+                // the run queue empties while the host write is in flight. Wait
+                // for it rather than reporting a deadlock that is not one.
+                if parked_ms < 5_000 && sched.park_for_pending_trap(1) {
+                    parked_ms += 1;
+                    continue;
+                }
                 eprintln!("[mnesia_smoke_probe] last 60 run_one results before drain:");
                 for r in &last_results {
                     eprintln!("  {r}");

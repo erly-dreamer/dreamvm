@@ -294,6 +294,7 @@ fn proc_lib_crash_report_surfaces_real_reason() {
     );
 
     let mut exit_result: Option<dreamvm_interp::InterpError> = None;
+    let mut parked_ms = 0u32;
     for _ in 0..20_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, _value) if pid == entry => {
@@ -306,6 +307,13 @@ fn proc_lib_crash_report_surfaces_real_reason() {
                 break;
             }
             RunResult::Drained => {
+                // A trap in flight (offloaded module load) leaves the run queue
+                // empty while work is still outstanding, which is not a drain
+                // with nothing left to do.
+                if parked_ms < 5_000 && sched.park_for_pending_trap(1) {
+                    parked_ms += 1;
+                    continue;
+                }
                 panic!("scheduler drained with no exit from probe process");
             }
             _ => {}
