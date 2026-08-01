@@ -5886,9 +5886,10 @@ fn lower_entry_label_wrapper(
 
 /// Submit one fully constructed CLIF definition through the shared module seam.
 ///
-/// Every current JIT body and wrapper crosses this seam. A future object adapter
-/// can consume the same completed CLIF, but object configuration, relocations,
-/// and output parity remain work for that adapter and its tests.
+/// Every current JIT body and wrapper, plus every static artifact definition,
+/// crosses this seam. Backend adapters own configuration, relocations,
+/// finalization, and output validation; those products need not have identical
+/// machine bytes.
 fn define_shared_clif(
     module_backend: &mut impl Module,
     func_id: FuncId,
