@@ -93,7 +93,7 @@ That is what oracle replay is for. A TOML file records arguments and expected
 values captured from real OTP; the test replays them:
 
 ```rust
-let mut vm = TestVm::new();
+let mut vm = Vm::new();
 vm.load_beam(FACTORIAL_BEAM)?;
 replay(&vm, "factorial", "fact", oracle_path)?;
 ```
