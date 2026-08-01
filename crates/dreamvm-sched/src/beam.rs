@@ -3138,7 +3138,7 @@ impl Scheduler {
     /// [`dreamvm_atom_table::AtomTableError::CapExceeded`] (an atom table at
     /// its configured cap); `app` is caller-supplied and can additionally
     /// fail via `AtomTableError::NameTooLong` if it is longer than 255
-    /// characters. Unlike the sibling lookup in [`Self::application_env_value`],
+    /// characters. Unlike the sibling lookup in `Self::application_env_value`,
     /// which treats a failed intern as "no such env value" via `.ok()?`, this
     /// path panics on the same condition -- calling this with an
     /// attacker-influenced or unbounded `app` string can exhaust the atom

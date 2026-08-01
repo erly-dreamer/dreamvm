@@ -719,6 +719,13 @@ impl Region {
 
     /// A fresh region with an explicit slab size -- for tests that want to force
     /// the multi-slab roll-over path with a handful of cells.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slab_cells` is zero. A zero-cell slab could never satisfy the
+    /// first `bump`, so the roll-over loop would spin allocating empty slabs
+    /// forever; rejecting it here turns a hang into an immediate, located
+    /// failure. This is a caller contract, not a runtime condition.
     pub fn with_slab_cells(slab_cells: usize) -> Region {
         assert!(slab_cells > 0, "a region slab must hold at least one cell");
         Region {
@@ -829,6 +836,14 @@ impl Region {
     /// Bump-allocate one cell carrying `head_word`/`tail_word`, rolling to a
     /// fresh slab when the current one is full. Returns a [`ConsPtr`] to the
     /// newly-written cell.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the freshly-rolled slab rejects the first cell, which would
+    /// mean a slab was constructed with zero capacity. `Region::new` and
+    /// [`Region::with_slab_cells`] both refuse that, so reaching this is an
+    /// invariant break inside the region rather than anything a caller can
+    /// provoke.
     pub fn bump(&mut self, head_word: u64, tail_word: u64) -> ConsPtr {
         // Every call hands out exactly one cell, so the running length grows by
         // one regardless of whether we bumped the last slab or rolled a fresh one
@@ -883,6 +898,13 @@ impl Region {
     /// a `for idx in 0..len` loop is O(cells * slabs) = O(cells^2 / slab_cells)),
     /// this advances one slab cursor, so sweeping a large cons region -- e.g. a
     /// list-mode socket recv that conses one cell per payload byte -- is linear.
+    ///
+    /// # Panics
+    ///
+    /// The returned iterator panics if a slab reports a length its own
+    /// `cell_at` will not serve. Each index comes from `0..slab.len()` on the
+    /// same slab being indexed, so this is an invariant break inside the slab
+    /// rather than a caller condition.
     pub fn cells(&self) -> impl Iterator<Item = ConsPtr> + '_ {
         self.slabs
             .iter()
@@ -1076,6 +1098,12 @@ pub fn boxed_word_addr(word: u64) -> usize {
 /// This is the property this function exists to check. The caller holds the
 /// only `&mut` to that process this slot (`ProcessHeap` is `Send + !Sync`), so
 /// the shared borrow taken here does not alias a live `&mut Region`.
+///
+/// # Panics
+///
+/// Panics if `ptr` is null. A null here means the caller lost track of which
+/// process owns the region, and the alternative is dereferencing it, so the
+/// assertion converts an undefined-behaviour path into a located failure.
 pub fn region_is_empty_via_ptr(ptr: *mut ()) -> bool {
     assert!(!ptr.is_null(), "arena pointer must be non-null");
     // SAFETY: by the contract `ptr` addresses a live `Region` inside the boxed

@@ -461,7 +461,7 @@ pub(super) fn check_long_msgq(
 /// 255-character cap, so the only reachable cause is `atom_table` already
 /// sitting at its configured cap; `"monitor"` in particular backs every
 /// `system_monitor` message this module builds (see
-/// [`check_long_msgq`]), so it is ordinarily resident long before a
+/// `check_long_msgq`), so it is ordinarily resident long before a
 /// `busy_port` suspend can fire.
 pub fn build_busy_port_monitor_msg(
     sus_pid: &DreamPid,

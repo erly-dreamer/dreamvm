@@ -518,7 +518,7 @@ pub enum HaltAction {
 /// Returns `Err` with a `badarg` [`Exception`] for a negative integer or
 /// bignum, a charlist containing a non-integer element or a codepoint
 /// outside the valid Unicode scalar value range (surfaced from
-/// [`collect_halt_charlist`]), or any `status` shape other than integer,
+/// `collect_halt_charlist`), or any `status` shape other than integer,
 /// bignum, the atom `abort`, or a charlist/`[]`.
 pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
     match status.view() {

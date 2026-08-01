@@ -974,6 +974,17 @@ impl Term {
     /// nothing in release builds with the flag unset, and is a no-op under flip-OFF
     /// (`copy_into == clone`, no collectable arena so the walk is vacuous), so zero
     /// hot-path cost on the shipped default build.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the term still reaches arena-owned storage, naming `ctx` and
+    /// the offending address and storage kind. That is the invariant this
+    /// function exists to enforce: a write path stored a term without routing
+    /// it through `copy_into(Arena::off_heap())`, so the store now points into
+    /// memory a process GC may reclaim underneath it. Only active in debug
+    /// builds or under `DREAMVM_GC_LEAK_POISON`, and only under
+    /// `unsafe-arena` without `safe-cons-box`; it compiles to nothing
+    /// otherwise.
     #[inline]
     pub fn debug_assert_off_heap(&self, ctx: &str) {
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]

@@ -651,8 +651,8 @@ impl Scheduler {
     /// - A module already in the code server has current wrapper code with
     ///   no committed native binding (`module_nif_interception_ready ==
     ///   Some(false)`).
-    /// - [`Self::register_import_validated_module`] fails because
-    ///   [`Self::try_register_module_mirror`] rejects the module under
+    /// - `Self::register_import_validated_module` fails because
+    ///   `Self::try_register_module_mirror` rejects the module under
     ///   strict native-import validation
     ///   ([`dreamvm_nif::imports::StrictImportViolation`], stringified); the
     ///   staged load is rolled back the same way as an `on_load` failure.

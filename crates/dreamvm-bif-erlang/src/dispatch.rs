@@ -71,7 +71,7 @@ pub(crate) fn rust_panic_exception() -> Exception {
 /// # Errors
 ///
 /// Returns `Err` with an `error:rust_panic` [`Exception`] (cost `0`) if the
-/// underlying [`append_lists_metered_borrowed`](crate::stdlib::append_lists_metered_borrowed)
+/// underlying `stdlib::append_lists_metered_borrowed`
 /// call panics; the panic is caught via `catch_unwind` so it cannot unwind
 /// past this boundary and take the scheduler thread down with it.
 pub fn dispatch_append_op_direct(
