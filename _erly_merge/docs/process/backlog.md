@@ -562,18 +562,6 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   and `erly-supervisor-tokio.md`, which claims to match the blocking
   sibling and demonstrably does not.
 
-- **`erly_net_kernel::NodeName` should be renamed.** It is the
-  `net_kernel:nodename/0` reply enum (`Named(Atom) | Ignored`), sharing
-  a name with `erly_symbols::NodeName`, the dist identity `connect`
-  takes. Both clients had bound the codec's spelling to their root's
-  plain `NodeName` while their own `client.rs` had long since
-  disambiguated as `NodeName as NetKernelNodeName`; the roots were fixed
-  to agree, but the shadowing hazard is at the source. Its siblings in
-  that crate are `AllowOutcome`, `SetoptsOutcome`, `StartedKind`, so
-  `NodenameOutcome` matches the neighbourhood. Pre-1.0, the rename is
-  free; the alias introduced as a workaround should be deleted by it,
-  not kept.
-
 - **Small follow-ups (live items).** Sweep together when a forcing
   function appears.
   - *Closed in the post-arc wave:* `ZeroCreation` unit-test sweep
