@@ -55,7 +55,7 @@ socket returned by `ssl:transport_accept/1,2`, and the endpoint and owner surviv
 the staged handshake transition. The inets `httpd` HTTPS differential locks the
 real accept, handoff, inspect, handshake, and request-serving sequence.
 
-## [0.7.0] -- 2026-07-11
+## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing
 Cranelift JIT, multi-scheduler serving scale-out, and curated Rust-native NIF
@@ -64,7 +64,7 @@ Several measured performance residuals remain assigned to the v0.8 parallel
 program and v0.9 cleanup; the annotated `v0.7.0` tag and
 `docs/perf/runs/v0.7-cut-2026-07-11.md` hold the cut evidence.
 
-## [0.6.0] -- 2026-06-30
+## [0.6.0] - 2026-06-30
 
 The production-grade OTP-fidelity milestone (ADR 0020): "give it a try; it
 should feel basically the same." ~2300 commits since v0.5.0. An internal
@@ -74,7 +74,7 @@ interfaces, multi-node Phoenix LiveView with cross-node presence, no fidelity
 regressions, and an empty BEAM-shaped backlog. Perf is a REPORT, not a gate
 (the dispatch-ratio close is v0.7).
 
-### Headline -- multi-node Phoenix LiveView, cross-node presence
+### Headline: multi-node Phoenix LiveView, cross-node presence
 
 The `just acceptance` gate boots three same-host DREAM nodes over mutual-TLS
 dist + a shared EPMD, runs the real Phoenix app on each, and asserts genuine
@@ -103,7 +103,7 @@ stack_size, dictionary, garbage_collection_info, live `sequential_trace_token`);
 IP-tracer port + `:dbg`; `seq_trace`; `:recon` / `observer_cli`; crash-dump
 text producer; `statistics(io)` live counters.
 
-### Coverage -- 100% of the standard OTP 29 BIF surface
+### Coverage: 100% of the standard OTP 29 BIF surface
 
 Zero `erlang:*` residual where a standard OTP 29 build succeeds (the sole gap
 is the out-of-domain `wxe_util` GUI NIF). NIF-absent surfaces stay
@@ -111,7 +111,7 @@ honest-`notsup`-matching-a-NIF-absent build. Opcode coverage 91.7% (every
 opcode a standard OTP 29 `erlc` emits). Per-module stdlib coverage verified
 against the OTP 29.0.1 export surface.
 
-### Compat-binary tree -- drop-in toolchain
+### Compat-binary tree: drop-in toolchain
 
 `erl`, `erlc`, `iex`, `elixir`, `mix` symlinked drop-in; VM startup flags
 (`+S`, `+P`, `+W`, `+fnu/+fna`, `+pc`); `$ELIXIR_ERL_OPTIONS`; `-user <Mod>` +
@@ -131,7 +131,7 @@ copying collector default-on (the GC-spine milestone); HAMT backing for maps
 >32 entries (byte-identical to OTP 29.0.1); cross-scheduler `process_info`
 request/reply RESUME primitive.
 
-### Perf -- the Application-latency report (FAIL at +S1, expected; closers are v0.7)
+### Perf: the Application-latency report (FAIL at +S1, expected; closers are v0.7)
 
 The ADR-0019 aggregate application-latency rig landed + was first run
 2026-06-30 (`docs/perf/status.md`). Real-application latency classes
@@ -148,9 +148,9 @@ passive, transport_accept timeout); native `file:consult`/`path_consult` +
 `dets` `get_until` via the VM-apply trampoline (KA-3). Hundreds of
 differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
 
-## [0.5.0] -- 2026-06-04
+## [0.5.0] - 2026-06-04
 
-### v0.5 -- active-mode socket delivery (A7)
+### v0.5: active-mode socket delivery (A7)
 
 - **Active-mode socket messages**: `gen_tcp`/`ssl` `setopts({active, once | true
   | N})` now deliver `{tcp, S, Data}` / `{ssl, S, Data}` (and `{tcp_closed, S}`
@@ -168,17 +168,17 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
   `{Port, {data, Bytes}}` / `{Port, eof}` / `{Port, {exit_status, N}}` /
   `{Port, closed}`.
 - **Deferred**: `controlling_process/2` owner-check (`{error, not_owner}`) and
-  the `tcp_sync_input` mailbox flush -- both need the caller pid, which the
+  the `tcp_sync_input` mailbox flush; both need the caller pid, which the
   shared `fn(&[Term])` BIF dispatch surface does not thread down.
 
-### v0.5 -- scheduler run-loop (K1)
+### v0.5: scheduler run-loop (K1)
 
 - **Unified single-scheduler run-loop**: a DREAM node now serves real
   workloads (HTTP/WS + cross-node dist + timers) on one scheduler thread
   without wedging. Reductions, BIF trap/resume, and the node drive loop are
   one cohesive model; see `docs/design/03-concurrency-run-loop.md`.
 - **BIF trap-and-resume**: blocking `gen_tcp`/`ssl` BIFs (accept/recv/send/
-  connect) trap instead of `block_on`-ing the scheduler thread -- they spawn a
+  connect) trap instead of `block_on`-ing the scheduler thread. They spawn a
   tokio driver task, arm a result channel, flag the trap, and return a
   placeholder via the new L5 `dreamvm_resources::async_bif` registry (sibling
   of `socket_delivery`). `dreamvm-interp` surfaces `InterpError::Trapped` after
@@ -190,20 +190,20 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
   thread-local to `OnceLock<Mutex<HashMap>>` so the worker-thread driver can
   register the accepted socket itself.
 - **Distinct trap-park state**: trap-park uses `ProcessStatus::TrapWaiting`,
-  not `Waiting` -- a receive-parked process wakes on any message, a trap-parked
+  not `Waiting`: a receive-parked process wakes on any message, a trap-parked
   process must not (its IP is past the call), so the two have opposite wakeup
   semantics.
 
-### v0.5 -- substrate opcodes (A1-A5)
+### v0.5: substrate opcodes (A1-A5)
 
 - **Binary pattern matching (A1)**: real consume/match side of BEAM bit syntax,
   replacing the v0.4 `UnsupportedInstruction` stubs for `bs_match`,
   `bs_start_match*`, and `bs_get_tail`. New `Repr::MatchContext`
   (`BinaryMatchContext`) is a bit-cursor over `Arc<[u8]>` sharing storage with
   sub-binaries (no copy, no `unsafe`); bit-extraction is bit-exact against OTP
-  `erts_bs_get_integer_2` (`erl_bits.c:170`) -- MSB-first, big/little/native
+  `erts_bs_get_integer_2` (`erl_bits.c:170`): MSB-first, big/little/native
   endian, signed two's-complement, `i64`->`BigInt` promotion.
-- **Binary construction (A2)**: real produce side (`bs_create_bin`) -- DREAM can
+- **Binary construction (A2)**: real produce side (`bs_create_bin`). DREAM can
   now build binaries (HTTP responses, JSON, WS frames) from bytecode. New
   `BinaryBuilder` accumulates sub-byte fields across byte boundaries
   (`push_integer`/`push_binary`/`push_utf8`/`16`/`32`/`push_float`/
@@ -211,8 +211,8 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
   `Exception::system_limit_no_interner` (error code 15). Float16 rounds
   nearest-even (BEAM-compat).
 - **Float-arithmetic opcodes (A3)**: the BEAM float-opcode family DREAM could
-  not execute -- `fconv`, `fmove` (load/store directions), `fadd`/`fsub`/
-  `fmul`/`fdiv`, `fnegate` -- now evaluate in a dedicated grow-on-demand
+  not execute (`fconv`, `fmove` (load/store directions), `fadd`/`fsub`/
+  `fmul`/`fdiv`, `fnegate`) now evaluate in a dedicated grow-on-demand
   float-register bank (`fr_regs: Vec<f64>`) held separate from the X/Y files,
   with the FP-exception model.
 - **`>i64` inline-literal promotion (A5)**: inline integer literals that do not
@@ -222,17 +222,17 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
   Timeout` now wakes when the timer fires (scheduler park/unpark integrated
   with the timer wheel).
 
-### v0.5 -- application boot (B-tier)
+### v0.5: application boot (B-tier)
 
 - **`dreamvm-application` (B1/B1b)**: the OTP `application_controller` as a
   registered DREAM process with a Rust body (same posture as the logging
-  backend) -- tracks loaded/started apps + start types, owns the `ac_tab` env
+  backend): tracks loaded/started apps + start types, owns the `ac_tab` env
   table (`{{env, App, Key}, Val}` shape), and the `application:start` boot path.
   The interpreter intercepts `application_controller:*` external calls (load/
   start/stop/which/loaded/is_running/get_env/set_env/unset_env). B1b mirrors
   OTP's `application_master`: `start_application/2` redirects the caller into
   `dreamvm_app_master:boot/4` (a DREAM-shipped `.beam` module) which spawn-links
-  a master process running `Mod:start(Type, Args)` -- so the callback's
+  a master process running `Mod:start(Type, Args)`, so the callback's
   `proc_lib:start_link` + supervisor `init` park and resume like any other
   process, with no native stack ever blocked. Start-type exit policy
   (permanent/transient/temporary) is live (`application_controller.erl:856`,
@@ -262,10 +262,10 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
   first call (sound under the single-scheduler model); empty -> `'$end_of_table'`,
   non-positive limit -> `badarg`.
 
-### v0.5 -- distribution + clustering (C-tier)
+### v0.5: distribution + clustering (C-tier)
 
 - **Inbound acceptor (C1)**: `DistServer`, the receiver half of the dist
-  handshake -- binds a listener, runs the acceptor-role handshake (cookie
+  handshake: binds a listener, runs the acceptor-role handshake (cookie
   validated inside erly's `Handshake::accept` per `dist_util.erl:202`), and
   routes an accepted connection identically to a dialed one. Shares
   `default_dflags(published)` (incl. `DFLAG_V4_NC`) with the client.
@@ -288,8 +288,8 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
 - **Node-creation identity (C4b/C4c)**: the EPMD-assigned creation word is
   adopted into the node identity; a local pid/port/ref's node + creation are
   resolved at wire-encode time.
-- **TLS distribution transport (C5)**: the `-proto_dist inet_tls` equivalent --
-  handshake + dist frames over a mutual-TLS socket via
+- **TLS distribution transport (C5)**: the `-proto_dist inet_tls` equivalent.
+  Handshake + dist frames over a mutual-TLS socket via
   `erly-erldist-tls-tokio`, beside the plaintext path. `DistTransport` /
   `DistListenerHandle` enums keep the router transport-blind; `DistTlsConfig` +
   `PeerVerifyMode` build the erly TLS config from cert/key/CA PEM; a no-cert /
@@ -304,7 +304,7 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
   follows OTP's `MyNode > Node` tiebreak; the TLS poll read window is bounded to
   speed mesh convergence.
 
-### v0.5 -- on-demand code loading (D-tier)
+### v0.5: on-demand code loading (D-tier)
 
 - **Runtime code search path (D1)**: an on-disk lazy loader + `CodePath`
   resolver per ADR 0010 (`-pa`/`-pz`/`ERL_LIBS`/`dream.toml [code]` rungs).
@@ -326,7 +326,7 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
   per-process canary pin, `can_load` probe, `rollback_to_old` reverse swap, and
   reverse-migration enforcement.
 
-### v0.5 -- acceptance + tooling (G/Z-tier)
+### v0.5: acceptance + tooling (G/Z-tier)
 
 - **3-node acceptance harness (G1a/G1-prep/G1b)**: a private-EPMD harness + an
   in-process TLS-mesh oracle, the cluster-formation + crash-handling halves, the
@@ -341,7 +341,7 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
 - **Differential-oracle pass (Z3)**: oracle coverage extended across the merged
   v0.5 surface (ADR 0008).
 
-### v0.5 -- audit + correctness fixes
+### v0.5: audit + correctness fixes
 
 - **Unified node-wide Ref counter (#56)**: `make_ref/0` and the
   monitor/spawn_monitor minter now draw from a single node-wide counter in
@@ -399,7 +399,7 @@ full `just preflight` green at every step.
   addition to pids. `ProcessTable::register_name` extended to hold either
   a pid or a port (OTP `register.c:175-231`).
 - **pg non-atom Scope**: `pg:which_groups/1` raises `function_clause`; the two
-  members BIFs return `[]` -- matching OTP's asymmetric handling (`pg.erl`).
+  members BIFs return `[]`, matching OTP's asymmetric handling (`pg.erl`).
   `pg:group()` ETF conversion now preserves the arbitrary term shape.
 - **ssl error shapes**: `ssl:listen/2` with empty options -> `{error, nooptions}`;
   non-integer port -> `error:function_clause`; non-socket setopts/getopts ->
@@ -415,7 +415,7 @@ full `just preflight` green at every step.
   `crypto:mac/4`; `crypto:strong_rand_bytes/1` raises `{error, low_entropy}`
   on RNG failure rather than panicking; oracle reason-checks tightened.
 
-### Distribution protocol -- DFLAG_V4_NC and link/monitor completeness
+### Distribution protocol: DFLAG_V4_NC and link/monitor completeness
 
 - **`DFLAG_V4_NC`** (`0x1000_0000`): added to DREAM's mandatory capability set.
   Without this flag OTP 26+ rejects the handshake; DREAM could not connect to
@@ -442,7 +442,7 @@ full `just preflight` green at every step.
 - **Complete PER encoder**: `encode_integer`, `encode_length`,
   `encode_constrained_whole_number`, `encode_normally_extensible_constrained`,
   `encode_bit_string`, `encode_octet_string`, `encode_enumerated`,
-  `encode_boolean` -- all implemented OTP-faithfully from `asn1_erl_nif.c`.
+  `encode_boolean`: all implemented OTP-faithfully from `asn1_erl_nif.c`.
 - **BER error positions**: `{error, {position, N}}` tuple matches OTP's C NIF
   error shape; iolist inputs accepted.
 - **Differential oracle**: `gen-asn1-oracle` xtask spot-checks PER encoding
@@ -497,7 +497,7 @@ full `just preflight` green at every step.
   i64 to arbitrary-precision via `num_bigint::BigInt`; bignum oracle entries
   now expressible.
 - **Per-crate oracle expansion**: ~30 new entries across interp, lists, sched,
-  mailbox, crypto, jiffy, asn1, bif-erlang, test-fixtures, atom-table -- all
+  mailbox, crypto, jiffy, asn1, bif-erlang, test-fixtures, atom-table, all
   with exception-class and reason assertions.
 
 ### Port registration and process exit semantics
@@ -520,7 +520,7 @@ full `just preflight` green at every step.
   matches OTP.
 - **Lists higher-order BIF front-guards**: `map/2`, `filter/2`, `foldl/3`,
   etc. now check `is_function(Fun, Arity)` at the entry guard and raise
-  `function_clause` when the argument is not a fun of the right arity --
+  `function_clause` when the argument is not a fun of the right arity,
   matching OTP's guard-fail path.
 - **`atom-table` >255-byte guard**: atoms with names exceeding 255 bytes
   now return `AtomTableError::NameTooLong` instead of panicking. OTP's per-
@@ -622,7 +622,7 @@ clippy + test + check-layers) on the consolidated tree.
 - **Layer-8 restructure**: `dreamvm-node` moves to layer 9; `dreamvm-cli`
   moves to layer 9; `dreamvm-distribution` stays at layer 8.
 
-## [0.4.0] -- 2026-05-28
+## [0.4.0] - 2026-05-28
 
 The OTP-behaviour-end-to-end + Phoenix-readiness-substrate release.
 Ships 7 new crates (`dreamvm-types`, `dreamvm-rust-process`,
@@ -654,7 +654,7 @@ failed / 0 ignored.
   with `ProcessImpl<P>` re-entrant dispatch; A1c also added the
   `Repr::Fun(Box<FunClosure>)` term).
 
-**Opcode coverage (A1)**: 31 new BEAM opcodes across A1a-d --
+**Opcode coverage (A1)**: 31 new BEAM opcodes across A1a-d:
 structural (jump, case_end, get_hd/tl/list, get_map_elements,
 put_map_assoc/exact, is_map/tuple, select_tuple_arity, trim,
 update_record, wait_timeout), guards (is_nonempty_list,
@@ -708,7 +708,7 @@ binary-match stubs (bs_start_match4, bs_get_tail, bs_match).
   source hashes, DAG acyclicity check in
   `cargo xtask check-layers`, real `get_stacktrace/0` via
   `build_stacktrace_term`, ExceptionFlags bit-mask fix
-  (`REASON_CODE_MASK` 0xFC00 -> 0x7C00 -- was incorrectly setting
+  (`REASON_CODE_MASK` 0xFC00 -> 0x7C00: was incorrectly setting
   reserved bit 15), port owner-EOL scheduler hook, on_load `repr`
   restoration, workspace-wide `pending_signal_wakeups` ->
   `pending_wakeups` rename.
@@ -749,7 +749,7 @@ binary-match stubs (bs_start_match4, bs_get_tail, bs_match).
 
 None. Pre-1.0 per ADR 0007; no backcompat obligation.
 
-## [0.3.0] -- 2026-05-27
+## [0.3.0] - 2026-05-27
 
 The stdlib-core + distribution-begins + first-NIFs + OTP-behaviour-
 substrate release. Ships 10 new crates and the substrate for OTP
@@ -774,7 +774,7 @@ $ dreamvm-cli run g1_crasher.beam g1_crasher:init/1 '[]'
 ```
 
 Callback-body verification (gen_server `init/1`, `handle_call/3`,
-`handle_cast/2`, `terminate/2`) passes on the v0.3 substrate -- the
+`handle_cast/2`, `terminate/2`) passes on the v0.3 substrate: the
 process-BIF surface, signal queue, ETS, persistent_term, and
 code-server two-version model all execute the standard OTP module
 bodies correctly. The full gen_server.behaviour boot loop (mailbox
@@ -784,46 +784,46 @@ opcode-coverage chunk.
 ### Crates added (10)
 
 Foundation BIFs (layer 6):
-- `dreamvm-bif-lists` -- 38 `lists:*` BIFs on `#[bif]` (load-bearing
+- `dreamvm-bif-lists`: 38 `lists:*` BIFs on `#[bif]` (load-bearing
   subset for OTP behaviours + Phoenix-readiness survey); higher-order
   functions deferred to v0.4 pending `Dispatcher::apply_fun`.
-- `dreamvm-bif-maps` -- 18 `maps:*` BIFs on `#[bif]`; sorted-Vec map
+- `dreamvm-bif-maps`: 18 `maps:*` BIFs on `#[bif]`; sorted-Vec map
   repr via `Repr::Map(Vec<(Term, Term)>)`; higher-order deferred.
-- `dreamvm-persistent-term` -- 7 BIFs (get/0-2, put/2, erase/0-1,
+- `dreamvm-persistent-term`: 7 BIFs (get/0-2, put/2, erase/0-1,
   info/0). Global K-V with `RwLock<HashMap>`; heap-scan-on-write
   coordination deferred to v0.5+ (deep-copy-on-get is correct at v0.3
   scale per `Term::clone()` deep-ownership semantics).
-- `dreamvm-bif-crypto` -- `crypto:hash/2` (sha/sha1/sha256/sha512/
+- `dreamvm-bif-crypto`: `crypto:hash/2` (sha/sha1/sha256/sha512/
   md5/sha3_256/sha3_512) + `strong_rand_bytes/1` via `ring`;
   streaming hash + HMAC + bignum deferred to v0.4 with the
   `Repr::Resource` extension.
-- `dreamvm-bif-jiffy` -- `jiffy:encode/1` + `decode/1` via
+- `dreamvm-bif-jiffy`: `jiffy:encode/1` + `decode/1` via
   `serde_json`. Full term-JSON mapping including maps; 35 unit tests
   + 22 oracle entries.
 
 Mid-stack subsystems (layer 7):
-- `dreamvm-ets` -- four logical table types (set / bag /
+- `dreamvm-ets`: four logical table types (set / bag /
   duplicate_bag / ordered_set) over Hash + BTreeMap backends with
   table-level rwlock. Match-spec compiler + interpreter (list-body
   shape per OTP); 20 BIFs incl. `select/2`, `match/2`; heir /
   give_away protocol; owner-exit signaling. `update_element` +
   CATree deferred to v0.4.
-- `dreamvm-code-server` -- two-version module model (curr + old);
+- `dreamvm-code-server`: two-version module model (curr + old);
   soft / hard purge with module-precise process-stack scanning;
   on_load detection + rollback (Fail restores old -> curr); boot-
   script interpreter (8 instruction types); `erts_code_purger`
   equivalent as sub-module.
-- `dreamvm-port` -- Erlang Port driver mechanism via
+- `dreamvm-port`: Erlang Port driver mechanism via
   `tokio::process::Child` + pipe I/O; 5 BIFs (`open_port/2`,
   `port_command/2`, `port_close/1`, `port_info/1-2`). Owner-EOL
   hook API present; scheduler wiring deferred to G1+.
 
 Distribution (layer 8):
-- `dreamvm-distribution` -- initiator-only client. Consumes erly
+- `dreamvm-distribution`: initiator-only client. Consumes erly
   Wave 2 (`erly-erldist-tokio`, `-epmd-tokio`, `-rpc-tokio`).
   Bridges incoming dist control messages to the in-VM process model;
   19 unit tests; visible-node mode deferred to v0.5.
-- `dreamvm-node` -- per-node coordinator. Wraps `erly-node-tokio`;
+- `dreamvm-node`: per-node coordinator. Wraps `erly-node-tokio`;
   owns per-peer dist connection pool (single-peer at v0.3); routes
   incoming dist signals to `dreamvm-mailbox` via the E2 signal
   queue path; populates `pending_signal_wakeups` so the scheduler
@@ -831,32 +831,32 @@ Distribution (layer 8):
 
 ### v0.1/v0.2 crates that grew at v0.3
 
-- `dreamvm-interp` -- D1 ring.beam fix (`CallExt` + `Send` IP
+- `dreamvm-interp`: D1 ring.beam fix (`CallExt` + `Send` IP
   advancement bug); E2 dispatcher signal-drain at `LoopRec`; F1
   process-BIF wakeup drain; G1 `Repr::Map` introduction (sorted by
   `Term::cmp` per the bif-maps invariant).
-- `dreamvm-sched` -- D2 GC trigger wireup (`gc_minor`/`gc_major`
+- `dreamvm-sched`: D2 GC trigger wireup (`gc_minor`/`gc_major`
   between slots with `ResourceDropHook` slot); C2 signal-wakeup
   drain path.
-- `dreamvm-gc` -- D2 ResourceDropHook contract finalised.
-- `dreamvm-process` -- E2 signal queue (typed `Signal` enum: Exit /
+- `dreamvm-gc`: D2 ResourceDropHook contract finalised.
+- `dreamvm-process`: E2 signal queue (typed `Signal` enum: Exit /
   Down / Monitor / Link / Unlink) + `pending_signal_wakeups` stash
   + `trap_exit` gating. F1 module-precise purge check.
-- `dreamvm-mailbox` -- E2 signal queue separation.
-- `dreamvm-bif-erlang` -- F1 process-BIF expansion onto
+- `dreamvm-mailbox`: E2 signal queue separation.
+- `dreamvm-bif-erlang`: F1 process-BIF expansion onto
   `#[bif(wants_process = true)]`: migrated 3 v0.2 hand-rolls +
   added 13 new BIFs (process_flag, monitor/2-3, demonitor/1-2,
   exit/2, link/1, unlink/1, spawn_link/3, send/3, cancel_timer/2,
   process_info/2, function_exported/3). Closes the v0.2 partial-
   ADR-0003 exception.
-- `dreamvm-bif-macro` -- E1 `#[bif(wants_process = true)]` macro
+- `dreamvm-bif-macro`: E1 `#[bif(wants_process = true)]` macro
   extension.
-- `dreamvm-bif-traits` -- E1 trait surface adjustments.
-- `dreamvm-term` -- G1 `Repr::Map` materialised in lowering.
-- `dreamvm-ir` -- G1 Map literal lowering (sorted-Vec per
+- `dreamvm-bif-traits`: E1 trait surface adjustments.
+- `dreamvm-term`: G1 `Repr::Map` materialised in lowering.
+- `dreamvm-ir`: G1 Map literal lowering (sorted-Vec per
   bif-maps invariant).
 - `dreamvm-loader`, `dreamvm-test-fixtures`, `dreamvm-test-harness`,
-  `dreamvm`, `dreamvm-cli` -- G1 grew fixtures + acceptance tests +
+  `dreamvm`, `dreamvm-cli`: G1 grew fixtures + acceptance tests +
   the `otp/` fixture prefix in the harness.
 
 ### Discipline
@@ -912,7 +912,7 @@ Distribution (layer 8):
 - Elixir 1.19.4-otp-28 (pinned via `mise.toml`).
 - Gleam 1.15.0 (pinned via `mise.toml`).
 
-## [0.2.0] -- 2026-05-26
+## [0.2.0] - 2026-05-26
 
 The process-model release. Ships the BEAM-faithful process lifecycle
 (spawn / send / receive / link / monitor / hibernate), the per-process
@@ -932,31 +932,31 @@ end-to-end.
 ### Crates added (7)
 
 Foundation / traits (layer 5):
-- `dreamvm-bif-traits` -- two traits (`BifProcess` + `SchedulingPolicy`)
+- `dreamvm-bif-traits`: two traits (`BifProcess` + `SchedulingPolicy`)
   the `#[bif]` macro emits against. Decouples macro-generated wrapper
   code from any specific runtime crate; lets `dreamvm-bif-erlang`
   (layer 6) host `#[bif]`-decorated BIFs without depending on
   `dreamvm-interp` (layer 7).
-- `dreamvm-mailbox` -- untyped FIFO process mailbox with BEAM-
+- `dreamvm-mailbox`: untyped FIFO process mailbox with BEAM-
   equivalent selective-receive (save-pointer optimisation; OTP
   semantics cited from `erl_proc_sig_queue.c`).
-- `dreamvm-resources` -- `Arc<T>` wrappers with explicit-close +
+- `dreamvm-resources`: `Arc<T>` wrappers with explicit-close +
   tombstone Drop coordination. `Resource<T>` (typed) + `ResourceRef`
   (type-erased) for the BIF surface to hold scarce Rust state.
 
 Subsystems (layer 6):
-- `dreamvm-gc` -- per-process generational copying GC, stop-the-world,
+- `dreamvm-gc`: per-process generational copying GC, stop-the-world,
   matching BEAM defaults (233-slot initial heap, u16::MAX
   max_minor_gcs, escalation on counter saturation or old-gen full).
   Hibernate routes through the major-GC pipeline so ResourceDropHook
   fires consistently.
-- `dreamvm-process` -- BEAM process lifecycle (spawn / link / monitor
+- `dreamvm-process`: BEAM process lifecycle (spawn / link / monitor
   / exit / hibernate). PID identity wraps `erly_symbols::Pid` per
   ADR 0004. Signal dispatch is synchronous at v0.2; per-process
   signal queue with `handle_exit_signal` preemption is v0.3+.
 
 Runtime (layer 7):
-- `dreamvm-sched` -- single `Pool<LatencyPolicy>` + `Scheduler`
+- `dreamvm-sched`: single `Pool<LatencyPolicy>` + `Scheduler`
   coordinator. Composes `dreamvm-process::Process` (lifecycle) with
   `dreamvm-interp::ProcessImpl<P>` (execution) via `Task<P>` (lifecycle
   is canonical in ProcessTable; Task holds the execution slot).
@@ -964,7 +964,7 @@ Runtime (layer 7):
   `drain_spawn_intents` after each slot.
 
 Build-time (proc-macro):
-- `dreamvm-bif-macro` -- the `#[bif]` proc-macro. Generates per-pool
+- `dreamvm-bif-macro`: the `#[bif]` proc-macro. Generates per-pool
   monomorphized wrappers with reduction accounting, panic isolation
   (catch_unwind + OnceLock-cached `rust_panic` atom), exception
   conversion, and metadata constants. Cost DSL accepts integer
@@ -990,7 +990,7 @@ Build-time (proc-macro):
   `LatencyPolicy` (A1 reshape); `ProcessImpl<P>::set_exception` +
   `charge_reductions`; `Repr::NonValue`-aware dispatch loop;
   `WaitingForMessage` error + `ProcessBifCtx` for v0.2 process BIFs.
-- `dreamvm`: `Vm::run_scheduled(module, function, args)` -- builds a
+- `dreamvm`: `Vm::run_scheduled(module, function, args)` builds a
   Scheduler, spawns the entry process, drains the pool, returns the
   entry's value. The CLI's `run` subcommand routes through this for
   both single-process (factorial) and multi-process (ring) modules.
@@ -1065,7 +1065,7 @@ Build-time (proc-macro):
 - Elixir 1.19.4-otp-28 (pinned via `mise.toml`).
 - Gleam 1.15.0 (pinned via `mise.toml`).
 
-## [0.1.0] -- 2026-05-26
+## [0.1.0] - 2026-05-26
 
 The bootstrap release. Proves the end-to-end loader → IR →
 interpreter → BIF path with a Rust BEAM-compatible VM that loads
@@ -1080,41 +1080,41 @@ them.
 ### Crates shipped (11)
 
 Foundation (layer 4-5):
-- `dreamvm-term` -- `Term(Repr)` + in-VM identity wrappers
+- `dreamvm-term`: `Term(Repr)` + in-VM identity wrappers
   (`AtomIndex`, `Pid`, `Ref`, `Port`, `BifRef`). BEAM term ordering
   with deterministic Rust-Ord tie-breaks.
-- `dreamvm-loader` -- `.beam` file loader producing `ModuleRepr` +
+- `dreamvm-loader`: `.beam` file loader producing `ModuleRepr` +
   `ModuleRegistry`.
-- `dreamvm-atom-table` -- sharded in-VM atom table with index-
+- `dreamvm-atom-table`: sharded in-VM atom table with index-
   recycling GC and ABA-safe generation counter.
-- `dreamvm-error` -- three-class exception machinery (error / exit /
+- `dreamvm-error`: three-class exception machinery (error / exit /
   throw) with OTP-faithful `freason` bit layout and pre-built
   exception constructors.
 
 IR + BIFs (layer 6):
-- `dreamvm-ir` -- fixed-size IR `Instruction` enum + lowering from
+- `dreamvm-ir`: fixed-size IR `Instruction` enum + lowering from
   `erly_beam_disasm::Instruction`; `BifResolver` trait for BIF
   resolution at lowering time.
-- `dreamvm-bif-erlang` -- 18 hand-written BIFs from `erlang:`
+- `dreamvm-bif-erlang`: 18 hand-written BIFs from `erlang:`
   (arithmetic, comparison, type tests, exception-raising).
 
 Runtime (layer 7):
-- `dreamvm-interp` -- synchronous bytecode interpreter; handles
+- `dreamvm-interp`: synchronous bytecode interpreter; handles
   Move / Allocate / Deallocate / Call / CallOnly / CallExt /
   CallExtOnly / Return / IsEqExact / IsInteger / IsAtom / SelectVal /
   GcBif1 / GcBif2 / Bif1 / Bif2.
-- `dreamvm` -- top-level `Vm` facade. Non-generic public surface;
+- `dreamvm`: top-level `Vm` facade. Non-generic public surface;
   per-pool machinery encapsulated behind the Vm handle.
 
 Application (layer 8):
-- `dreamvm-cli` -- the `dreamvm-cli` binary. `run` and `inspect
+- `dreamvm-cli`: the `dreamvm-cli` binary. `run` and `inspect
   chunks / atoms / ir` subcommands.
 
 Test infrastructure (exempt from layer rule):
-- `dreamvm-test-fixtures` -- committed `.beam` fixtures + `.erl`
+- `dreamvm-test-fixtures`: committed `.beam` fixtures + `.erl`
   sources (factorial, arith, compare, guards, exceptions); xtask
   `gen-fixtures` regenerates against pinned OTP.
-- `dreamvm-test-harness` -- BDD-shaped fluent helpers
+- `dreamvm-test-harness`: BDD-shaped fluent helpers
   (`given_module`.`when_called`.`then_returns`/`then_exception`),
   oracle TOML deserialization, `assert_matches_oracle`.
 
@@ -1139,16 +1139,16 @@ Test infrastructure (exempt from layer rule):
 Per the milestone roadmap, the following land in subsequent
 milestones:
 
-- Process spawning, mailboxes, message passing (v0.2 --
+- Process spawning, mailboxes, message passing (v0.2:
   `dreamvm-process`, `dreamvm-mailbox`, `dreamvm-sched`).
-- Generational garbage collection (v0.2 -- `dreamvm-gc`).
-- The `#[bif]` proc-macro (v0.2 -- `dreamvm-bif-macro`).
-- Distribution + OTP behaviours (v0.3 -- `dreamvm-distribution`,
+- Generational garbage collection (v0.2: `dreamvm-gc`).
+- The `#[bif]` proc-macro (v0.2: `dreamvm-bif-macro`).
+- Distribution + OTP behaviours (v0.3: `dreamvm-distribution`,
   `dreamvm-node`, gen_server / supervisor / etc.).
-- ETS (v0.3 -- `dreamvm-ets`).
-- Hot code reload (v0.3 -- `dreamvm-code-server`).
-- Cranelift JIT (v0.4 -- `dreamvm-jit-cranelift`).
-- TLS distribution + pg + Phoenix LiveView clustered (v0.5 --
+- ETS (v0.3: `dreamvm-ets`).
+- Hot code reload (v0.3: `dreamvm-code-server`).
+- Cranelift JIT (v0.4: `dreamvm-jit-cranelift`).
+- TLS distribution + pg + Phoenix LiveView clustered (v0.5:
   the headline acceptance test).
 
 ### Toolchain

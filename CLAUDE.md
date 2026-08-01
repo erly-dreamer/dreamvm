@@ -51,7 +51,7 @@ the discipline.
 
 Layered architecture enforced by `cargo xtask check-layers` (same-layer
 DAGs allowed per the erly-equivalent rule); identity types live once
-in `erly-symbols` -- DREAM wraps them in `dreamvm-term` for in-VM
+in `erly-symbols`: DREAM wraps them in `dreamvm-term` for in-VM
 packing but does not fork them (ADR 0004); per-crate scope doc
 required before dependents (ADR 0005); all crates use the `dreamvm-`
 prefix (ADR 0006); the `#[bif]` macro is the canonical BIF surface
@@ -60,7 +60,7 @@ execution tests (mocks that pass while reality is broken are an
 explicit anti-pattern); differential testing against C BEAM for any
 crate whose behaviour must match (ADR 0008); safe Rust is the default
 and `unsafe` is only allowed behind a per-crate Cargo feature gate
-with benchmark evidence (ADR 0009); no fabrication -- verify against
+with benchmark evidence (ADR 0009); no fabrication: verify against
 OTP source.
 
 ### Trust model
@@ -85,12 +85,12 @@ bytecode and configuration. See `docs/stewardship/resilience.md`.
 ### BEAM compatibility
 
 Non-negotiable. DREAM's behaviour on a given `.beam` input must match
-C BEAM's behaviour on the same input -- not approximate, not "close
+C BEAM's behaviour on the same input: not approximate, not "close
 enough." Deviations are flagged loud, never silent. The discipline
 spans bytecode execution, error semantics, mailbox ordering,
 distribution wire format, and BIF behaviour. Where DREAM extends BEAM
 (typed mailboxes, native Rust processes), the extensions are
-*additive* -- pure-BEAM code observes BEAM semantics unchanged. See
+*additive*: pure-BEAM code observes BEAM semantics unchanged. See
 `docs/stewardship/beam-compatibility.md`.
 
 ### Test discipline
@@ -134,7 +134,7 @@ ambiguities or doc gaps. Cite OTP source as authority
 memory or training data. Stay compatible with what BEAM tools expect.
 Track reportable findings in `docs/upstream-issues.md` and surprising
 ecosystem behavior in `docs/upstream-footguns.md`.
-No silent OTP-version drift -- the supported OTP is named in
+No silent OTP-version drift: the supported OTP is named in
 `mise.toml` and bumped deliberately with regenerated fixtures. See
 `docs/stewardship/ecosystem-citizenship.md`.
 
@@ -183,22 +183,22 @@ No silent OTP-version drift -- the supported OTP is named in
 For execution (most sessions):
 
 1. This file end-to-end.
-2. `docs/process/bootstrap.md` -- current state, environment prereqs,
+2. `docs/process/bootstrap.md`: current state, environment prereqs,
    pointers into the doc tree.
-3. `docs/process/loop.md` -- the working loop. Then
+3. `docs/process/loop.md`: the working loop. Then
    `docs/process/plan.md` for the current direction.
 4. The scope doc for the crate you are touching:
    `docs/crates/<name>.md`.
 
 For deeper orientation:
 
-5. `docs/stewardship/README.md` -- index, then the relevant axis.
-6. `docs/decisions/` -- ADRs; the README index carries current status and
+5. `docs/stewardship/README.md`: index, then the relevant axis.
+6. `docs/decisions/`: ADRs; the README index carries current status and
    supersession information.
-7. `docs/design/00-overview.md` -- what DREAM is.
-8. `docs/design/01-architecture.md` -- crate map, layer tiers.
-9. `docs/design/02-roadmap.md` -- milestone arc.
-10. `git log --oneline -50` -- recent activity.
+7. `docs/design/00-overview.md`: what DREAM is.
+8. `docs/design/01-architecture.md`: crate map, layer tiers.
+9. `docs/design/02-roadmap.md`: milestone arc.
+10. `git log --oneline -50`: recent activity.
 
 ## Re-grounding
 
