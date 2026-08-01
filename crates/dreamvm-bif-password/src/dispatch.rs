@@ -145,6 +145,13 @@ impl BifTable {
 
     /// Dispatch a BIF call by [`BifRef`].
     ///
+    /// # Errors
+    ///
+    /// Returns the [`Exception`](dreamvm_error::Exception) the BIF body
+    /// raised. Every kernel here rejects a malformed argument with
+    /// `error:badarg`; a wrong password is a normal return value, not an
+    /// error.
+    ///
     /// # Panics
     ///
     /// Panics if `bif` does not index a [`BifEntry`] in [`BIF_REGISTRY`].

@@ -250,6 +250,12 @@ const BCRYPT_SALTSPACE: usize = 29;
 /// Formats the standard bcrypt salt string `$2{minor}${rounds:02}${b64(csalt)}`
 /// using bcrypt's custom base64 alphabet. `LogRounds` is clamped to `4..=31`
 /// exactly as the C NIF (`bcrypt_initsalt`) does.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `CSalt` is not a binary of exactly 16 bytes, or
+/// when `LogRounds` or `Minor` is not a non-negative integer. An out-of-range
+/// `LogRounds` is clamped rather than rejected, as the C NIF does.
 #[dreamvm_bif_macro::bif(
     module = "Elixir.Bcrypt.Base",
     name = "gensalt_nif",
@@ -289,6 +295,13 @@ pub fn bif_bcrypt_gensalt_nif_3(
 /// `hash_nif(Password::charlist, Salt::charlist[29]) -> binary[60]`.
 /// Parses the 29-byte salt string, decodes the 16-byte raw salt, re-runs
 /// bcrypt with that exact salt, and returns the full `$2b$`/`$2a$` hash.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when either argument is not a charlist of bytes, or
+/// when the salt does not parse as `$2[ab]$NN$` followed by 22 base64
+/// characters. The C NIF truncates rather than rejects at its fixed buffer
+/// sizes (256 bytes of password, 30 of salt), and so does this.
 #[dreamvm_bif_macro::bif(
     module = "Elixir.Bcrypt.Base",
     name = "hash_nif",
@@ -325,6 +338,13 @@ pub fn bif_bcrypt_hash_nif_2(password: Term, salt: Term) -> Result<NativeOutcome
 /// `checkpass_nif(Password::charlist, StoredHash::charlist) -> int`.
 /// Returns `0` when the password matches the stored hash, `-1` otherwise.
 /// (Constant-time comparison is provided by the `bcrypt` crate's `verify`.)
+///
+/// # Errors
+///
+/// Raises `error:badarg` when either argument is not a charlist of bytes, or
+/// when the stored hash is not UTF-8. A stored hash that is well-formed UTF-8
+/// but not a valid bcrypt string is `-1`, not an error: the C NIF returns -1
+/// for any hash failure and never raises.
 #[dreamvm_bif_macro::bif(
     module = "Elixir.Bcrypt.Base",
     name = "checkpass_nif",
@@ -381,6 +401,15 @@ const ARGON2_VERSION_13: u32 = 0x13;
 /// `hash_nif(TCost, M, Parallelism, Password::binary, Salt::binary, Raw,`
 /// `HashLen, EncodedLen, Type, Version) -> {HashHex::charlist, Encoded::charlist}`.
 /// `m_cost = 1 << M`. Type 0/1/2 = Argon2d/i/id. Version 0 -> 0x13.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when any of the eight integer arguments is not a
+/// non-negative integer, or when `Password` or `Salt` is not a binary. Every
+/// other rejection is a normal return: an unusable parameter combination, an
+/// unsupported version, an unknown type, or a failed allocation comes back as
+/// the reference implementation's negative error code, which the wrapper hands
+/// to `error_nif/1`.
 #[dreamvm_bif_macro::bif(
     module = "Elixir.Argon2.Base",
     name = "hash_nif",
@@ -548,6 +577,13 @@ struct Argon2HashResult {
 /// `verify_nif(StoredHash::charlist, Password::binary, Type::uint) -> int`.
 /// `0` = match, `-35` (`ARGON2_VERIFY_MISMATCH`) = mismatch. Params are parsed
 /// from the encoded `StoredHash`; the variant in the PHC ident is honoured.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `StoredHash` is not a charlist of bytes,
+/// `Password` is not a binary, or `Type` is not a non-negative integer. A
+/// non-UTF-8, unparseable, or non-matching stored hash is a negative error
+/// code in the return value, not an exception.
 #[dreamvm_bif_macro::bif(
     module = "Elixir.Argon2.Base",
     name = "verify_nif",
@@ -816,6 +852,12 @@ fn argon2_compute_error(error: argon2::Error) -> i64 {
 ///
 /// `error_nif(ErrorCode::int) -> charlist`. Maps the argon2 error code to its
 /// reference message string.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `ErrorCode` is not an integer that fits `i32`.
+/// A code the reference table does not define is not an error; it maps to the
+/// reference's own unknown-code message.
 #[dreamvm_bif_macro::bif(module = "Elixir.Argon2.Base", name = "error_nif", arity = 1, cost = 5)]
 pub fn bif_argon2_error_nif_1(error_code: Term) -> Result<Term, Exception> {
     let code = int(&error_code)
@@ -829,6 +871,11 @@ pub fn bif_argon2_error_nif_1(error_code: Term) -> Result<Term, Exception> {
 ///
 /// `encodedlen_nif(TCost, M, Parallelism, SaltLen, HashLen, Type) -> int`.
 /// Returns the length of the encoded PHC string. `m_cost = 1 << M`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when any argument is not a non-negative integer, or
+/// when `M` is large enough that `1 << M` overflows `u32`.
 #[dreamvm_bif_macro::bif(
     module = "Elixir.Argon2.Base",
     name = "encodedlen_nif",
