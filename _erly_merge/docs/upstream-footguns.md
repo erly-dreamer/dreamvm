@@ -257,6 +257,38 @@ maintainer action, never an agent one.
 - **Mitigation:** `erly-trace-events::parse.rs` decoder uses both
   conditions.
 
+### `cprof:pause/0`'s "same as `start/*` would have returned" is not a guarantee
+
+- **Audit:** are you comparing two cprof matched-function counts taken
+  at different moments, or asserting one against a fixed number? Both
+  are only stable if nothing loaded code in between, which on a live
+  node is not something you control.
+- **What bit us:** `cprof:pause/1`'s docs say the return is "the same
+  as `start/*` would have returned", and an `erly-cprof-blocking`
+  real-OTP test read that as a promise and asserted
+  `pause_count == start_count`. It is a statement about the *pattern*,
+  not the *number*. `cprof.erl:72-73` is
+  `start() -> tr({'_','_','_'}, true) + tr(on_load, true)` and
+  `cprof.erl:249-250` is
+  `pause() -> tr({'_','_','_'}, pause) + tr(on_load, false)`, with
+  `tr/2` (`cprof.erl:399-400`) delegating to
+  `erlang:trace_pattern/3` -- which reports what `{'_','_','_'}`
+  matched **at the moment of the call**, over the modules loaded right
+  then. `start()`'s `on_load` arm then arranges for later-loaded
+  modules to be instrumented too, so the number only grows. An
+  `-mode interactive` node loads on first call, and the pause round
+  trip can itself trigger one. Under a loaded full-workspace test run
+  the two counts came out 9501 and 9534; run alone the same test sat
+  at 9586 for both, six runs in a row, which is why the assertion
+  survived review.
+- **Mitigation:** `crates/erly-cprof-blocking/tests/realotp.rs`
+  asserts `pause_count >= start_count` with the reasoning inline. The
+  inequality is the real invariant: same pattern, over a loaded set
+  that only grows unless something purges.
+- **Real upstream bug?** No -- the prose is loose but the behaviour
+  follows directly from `erlang:trace_pattern/3`'s documented
+  return, and the sentence is about pattern equivalence.
+
 ---
 
 ## EPMD wire protocol

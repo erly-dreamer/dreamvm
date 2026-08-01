@@ -137,10 +137,29 @@ fn restart_does_not_error() {
     live.close();
 }
 
-/// pause() does not error and returns the same matched-function count as
-/// start(). Pausing freezes counters in place (unlike restart, which
-/// zeroes them, and stop, which removes breakpoints), so a subsequent
-/// analyse still returns the accumulated counts.
+/// pause() does not error and matches the same scope start() did.
+/// Pausing freezes counters in place (unlike restart, which zeroes them,
+/// and stop, which removes breakpoints), so a subsequent analyse still
+/// returns the accumulated counts.
+///
+/// The matched-function count is asserted as `pause >= start`, not
+/// `pause == start`. Both calls resolve the same pattern -- OTP
+/// `cprof.erl:72-73` has `start() -> tr({'_','_','_'}, true) +
+/// tr(on_load, true)` and `cprof.erl:249-250` has `pause() ->
+/// tr({'_','_','_'}, pause) + tr(on_load, false)`, with `tr/2`
+/// (`cprof.erl:399-400`) delegating to `erlang:trace_pattern/3`. But
+/// `trace_pattern` reports what `{'_','_','_'}` matched *at the moment of
+/// the call*, and `start()`'s `on_load` arm arranges for modules loaded
+/// afterwards to be instrumented too. So any lazy code load between the
+/// two RPCs -- an `-mode interactive` node loads on first call, and the
+/// pause round trip itself can trigger one -- legitimately grows the
+/// count. Equality is not something OTP promises; it held only while
+/// nothing happened to load in the window, and a full-binary run
+/// observed `pause` 33 ahead of `start`.
+///
+/// The inequality still catches what this test is for: `pause` returning
+/// zero, erroring, or resolving some narrower pattern than `start` did.
+/// Nothing here purges or unloads code, so the loaded set only grows.
 #[test]
 fn pause_does_not_error() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("cproflivetest4")) {
@@ -156,13 +175,16 @@ fn pause_does_not_error() {
         "expected at least one instrumented function on a loaded OTP node"
     );
 
-    // pause returns the same matched-function count as start for the same
-    // scope (cprof.erl `pause/3` "the same as start/* would have returned").
+    // pause resolves the same pattern start did, so it matches at least as
+    // many functions -- more if anything loaded in between. See the doc
+    // comment for why this is not an equality.
     let pause_count = live.pause(&CprofScope::All).expect("pause");
-    eprintln!("pause: {pause_count} functions matched");
-    assert_eq!(
-        pause_count, start_count,
-        "pause(All) count must match start(All) count for the same scope"
+    eprintln!("pause: {pause_count} functions matched (start: {start_count})");
+    assert!(
+        pause_count >= start_count,
+        "pause(All) matched {pause_count} functions but start(All) matched \
+         {start_count}; pause resolves the same pattern over a loaded set \
+         that only grows, so it can never match fewer"
     );
 
     // Counters survive a pause, so analyse still returns data.
