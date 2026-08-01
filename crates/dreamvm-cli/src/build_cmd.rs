@@ -4901,6 +4901,9 @@ mod tests {
         Deoptimized,
         DeoptimizedException,
         TypedFallback,
+        TypedFallbackSaveCalls,
+        TypedFallbackCallProfile,
+        TypedFallbackLineDebugger,
     }
 
     #[derive(Clone, Copy)]
@@ -5047,6 +5050,13 @@ mod tests {
             function = case.run_function,
         );
         let eval = match case.execution {
+            StaticExecutionExpectation::TypedFallbackSaveCalls => format!(
+                "{{ok, Bytes}} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
+                 {{module, {module}}} = code:load_binary({module}, \"fixture\", Bytes), \
+                 process_flag(save_calls, 8), \
+                 io:format(\"~w~n\", [{call}]), halt().",
+                module = case.fixture,
+            ),
             StaticExecutionExpectation::DeoptimizedException => format!(
                 "{{ok, Bytes}} = file:read_file(os:getenv(\"DREAM_AOT_FIXTURE\")), \
                  {{module, {module}}} = code:load_binary({module}, \"fixture\", Bytes), \
@@ -5064,7 +5074,14 @@ mod tests {
                 module = case.fixture,
             ),
         };
-        let output = std::process::Command::new(erl)
+        let mut command = std::process::Command::new(erl);
+        if matches!(
+            case.execution,
+            StaticExecutionExpectation::TypedFallbackLineDebugger
+        ) {
+            command.arg("+D");
+        }
+        let output = command
             .args(["-noshell", "-eval", &eval])
             .env("DREAM_AOT_FIXTURE", fixture)
             .output()
@@ -5654,7 +5671,10 @@ mod tests {
                  \x20       \"guard-missed retained entry completed natively\");\n"
             }
             StaticExecutionExpectation::DeoptimizedException => "",
-            StaticExecutionExpectation::TypedFallback => {
+            StaticExecutionExpectation::TypedFallback
+            | StaticExecutionExpectation::TypedFallbackSaveCalls
+            | StaticExecutionExpectation::TypedFallbackCallProfile
+            | StaticExecutionExpectation::TypedFallbackLineDebugger => {
                 "\x20   assert_eq!(attempts_after, attempts_before,\n\
                  \x20       \"typed bytecode entered retained text\");\n\
                  \x20   assert_eq!(after, before,\n\
@@ -5704,6 +5724,28 @@ mod tests {
                  \x20   );\n\
                  \x20   let current = scheduler_scale_aot_reference.clone();\n\
                  \x20   let current_reductions = scheduler_scale_aot_reductions;\n"
+            }
+            StaticExecutionExpectation::TypedFallbackSaveCalls => {
+                "\x20   let mut scheduler = vm.build_persistent_scheduler();\n\
+                 \x20   let module_name = scheduler.atom_table()\n\
+                 \x20       .intern(\"__MODULE__\").unwrap();\n\
+                 \x20   let function = scheduler.atom_table()\n\
+                 \x20       .intern(\"__FUNCTION__\").unwrap();\n\
+                 \x20   let module = scheduler.module_table()\n\
+                 \x20       .get(&module_name).unwrap().as_ref().clone();\n\
+                 \x20   let pid = scheduler.spawn(\n\
+                 \x20       module,\n\
+                 \x20       dreamvm_sched::EntryPoint {\n\
+                 \x20           function,\n\
+                 \x20           args: vec![\n\
+                 __ARGS__\
+                 \x20           ],\n\
+                 \x20       },\n\
+                 \x20       dreamvm_sched::SpawnOpts::default(),\n\
+                 \x20   );\n\
+                 \x20   scheduler.process_table_mut().get_mut(&pid).unwrap()\n\
+                 \x20       .flags.save_calls_depth = Some(8);\n\
+                 \x20   let current = scheduler.run_entry(&pid).unwrap();\n"
             }
             _ => {
                 "\x20   let current = vm.run_scheduled(\n\
@@ -6345,6 +6387,63 @@ mod tests {
             local_context_role: None,
             exact_source_fallback: false,
             execution: StaticExecutionExpectation::TypedFallback,
+        });
+    }
+
+    #[test]
+    fn generated_save_calls_static_catalog_uses_typed_bytecode_fallback() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "trace_events",
+            retained_function: "add",
+            run_function: "call_add",
+            args: &[
+                StaticExecutionArgument::Integer(20),
+                StaticExecutionArgument::Integer(2),
+            ],
+            expected_result: "42",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallbackSaveCalls,
+        });
+    }
+
+    #[test]
+    fn generated_profiled_static_catalog_uses_typed_bytecode_fallback() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "trace_events",
+            retained_function: "add",
+            run_function: "profiled_call_add",
+            args: &[
+                StaticExecutionArgument::Integer(20),
+                StaticExecutionArgument::Integer(2),
+            ],
+            expected_result: "{42,{call_count,2}}",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallbackCallProfile,
+        });
+    }
+
+    #[test]
+    fn generated_line_debugger_static_catalog_uses_typed_bytecode_fallback() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "erl_debugger_autohit_test",
+            retained_function: "target",
+            run_function: "run",
+            args: &[],
+            expected_result: "{true,{erl_debugger_autohit_test,target,1},26,suspended,43}",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::TypedFallbackLineDebugger,
         });
     }
 

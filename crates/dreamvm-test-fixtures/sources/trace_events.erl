@@ -7,7 +7,9 @@
 %%   - erts/emulator/beam/erl_trace.c  (trace event shapes)
 %%   - erts/preloaded/src/erlang.erl   (trace/3 API)
 -module(trace_events).
--export([add/2, call_add/2, traced_call_add/2, deopt_call_add/2, send_msg/2, recv_one/0, spawn_child/0, do_gc/0, do_nothing_exit/0]).
+-export([add/2, call_add/2, traced_call_add/2, profiled_call_add/2,
+         deopt_call_add/2, send_msg/2, recv_one/0, spawn_child/0,
+         do_gc/0, do_nothing_exit/0]).
 -export([enable_receive_trace/2, enable_send_trace/2]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
@@ -49,6 +51,16 @@ call_add(A, B) ->
 traced_call_add(A, B) ->
     1 = erlang:trace(self(), true, [call]),
     call_add(A, B).
+
+%% Enables call-count profiling before reaching the retained arithmetic entry.
+%% Returning the observed count makes the authority semantically observable in
+%% addition to proving that native execution stepped aside.
+profiled_call_add(A, B) ->
+    1 = erlang:trace_pattern({?MODULE, add, 2}, true, [call_count]),
+    Result = call_add(A, B),
+    Count = erlang:trace_info({?MODULE, add, 2}, call_count),
+    1 = erlang:trace_pattern({?MODULE, add, 2}, false, [call_count]),
+    {Result, Count}.
 
 %% Supplies non-fixnum operands to the retained fixnum-specialized entry. The
 %% native guard must exit to bytecode, which performs the exact float addition.

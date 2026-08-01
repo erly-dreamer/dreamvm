@@ -506,6 +506,13 @@ execution is an optimization, not a semantic boundary. See the
 performance work and measurements; this page does not duplicate experiment
 logs.
 
+Generated release tests exercise initial `save_calls`, call-count profiling,
+and an attached line debugger with an installed breakpoint against pinned C
+BEAM. Each case keeps a retained candidate in typed bytecode and proves zero
+static native attempts and completions. Focused tests cover the complete
+predicate and mid-flight takeover; the generated cases are representative
+semantic proofs rather than an exhaustive authority cross-product.
+
 ## Dependency boundaries
 
 The interpreter consumes lowered IR, terms, BIF registries, process tables,

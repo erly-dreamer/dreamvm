@@ -568,6 +568,14 @@ completion, the pinned C BEAM result, and the exact same reduction charge as
 the same committed fixture with a mismatched raw source identity. That second
 generation must remain typed bytecode fallback without a retained attempt.
 
+The generated release also certifies the native observability boundary with
+real fixtures and pinned C BEAM outputs. Initial `save_calls`, call-count
+profiling, and an OTP line-debugger session with an installed breakpoint all
+run retained candidates through typed bytecode with zero static native
+attempts and completions. The OTP debugger oracle starts `erl +D`; DREAM uses
+the same fixture through its ordinary runtime composition. These cases are
+representative authority proofs, not an exhaustive mode cross-product.
+
 Non-ejected builds use a self-cleaning workspace under
 `$XDG_CACHE_HOME/dreamvm/build` or `$HOME/.cache/dreamvm/build`; they never
 silently place the generated Cargo target in the system temporary directory.
@@ -710,9 +718,9 @@ Tests are grouped by the boundary they protect:
   entry behavior, generated native projects, builds, and real `.beam`
   execution;
 - generated-project AOT tests release-link committed fixtures, prove retained
-  current-generation entries complete natively with pinned C BEAM results, and
+  current-generation entries complete natively with pinned C BEAM results,
   compare scheduler-scale retained reduction charging with exact-source typed
-  fallback;
+  fallback, and certify representative observability authorities remain typed;
 - differential tests compare language tools and runtime behavior with the
   pinned OTP and Elixir versions;
 - daemon and acceptance tests exercise PTYs, signals, EPMD, distribution,

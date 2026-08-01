@@ -93,6 +93,13 @@ materialized at its exact typed call boundary before bytecode continues. The
 resume hook is not entered, so native-resume diagnostics do not count that
 takeover as native execution.
 
+Generated release differentials pin representative initial-authority cases:
+`save_calls`, call-count profiling, and an attached line debugger with an
+installed breakpoint. Each matches C BEAM while static attempts and
+completions remain unchanged. Focused tests own the full predicate matrix and
+mid-flight transfer; this generated subset does not claim an exhaustive
+cross-product.
+
 Heap checks remain instruction boundaries in native code. Ordinary regions
 test the requested words against the running process heap through a small shim.
 Typed fused recursion can check plain stack-only `Allocate` instructions
