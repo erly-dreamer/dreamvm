@@ -395,3 +395,54 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 - **Mitigation and proof:** `dream_inet_udp_ipv6_multicast_diff` uses the raw
   getter, and the inet crate scope states why the named getter is excluded.
 - **Upstream status:** [noted for reporting](upstream-issues.md#otp-inet-ipv6-multicast-if-read).
+
+## Distribution sequential-trace tokens
+
+### The `_TT` opcode set does not tell you which signals carry a token
+
+- **Audit:** are you deciding whether a distribution signal carries a
+  sequential-trace token from the presence of a `_TT` opcode for it, or from
+  the sending function that actually builds the frame?
+- **What bit us:** the opcode table advertises `DOP_EXIT2_TT` and
+  `DOP_PAYLOAD_EXIT2_TT`, so an `exit/2` over distribution looks like it
+  should carry the caller's token. It never does. `erts_dsig_send_exit2` has
+  no token parameter at all and emits only the plain forms or an
+  alternative-action signal whose flag word never sets the token bit. Across
+  the whole emulator exactly one function sets that bit, and it is the message
+  path. The `_TT` exit opcodes are reachable only through the
+  alternative-action fallback rewriter, which downgrades a signal that already
+  had the flag set, which an exit never does. Token-carrying exits do exist,
+  but they are the separate *link-death* propagation, a different sender
+  reached from the exit walk.
+- **DREAM behavior:** decide per sending function, not per opcode. Read the
+  emitter and confirm it takes a token argument before threading one to it;
+  decode every `_TT` opcode on the receiving side regardless, because a peer
+  is free to emit what the protocol allows.
+- **Mitigation and proof:** the alias-signal token change threads tokens on
+  the message senders and deliberately leaves the `exit/2` senders tokenless;
+  the reasoning is recorded as a rejected finding so it is not re-opened.
+- **Real upstream bug?** No. The asymmetry is intentional: an `exit/2` signal
+  is not part of a traced message flow, whereas a link death propagating a
+  traced process's exit is.
+
+### One control message carries one token for every target form it can address
+
+- **Audit:** when decoding OTP 28's alternative-action signal, are you reading
+  the token per target shape, or once for the whole control message?
+- **What bit us:** the flag word selects whether `To` is a pid, a registered
+  name, or an alias, and separately whether the signal is a message or an
+  exit. It is tempting to treat those as separate signals with separate
+  decoding. The emulator reads the token once, before it inspects any of the
+  target bits, and hands the same value to whichever delivery function the
+  flags select. Implementing the token for the pid target only, the obvious
+  first case, silently drops it for every other shape, and the omission is
+  invisible until someone traces a `gen_server:call` across a node boundary,
+  because an alias send is how the reply comes back.
+- **DREAM behavior:** decode the token at the opcode level and pass it to
+  every target arm. The same discipline applies to the legacy alias send: op
+  34 carries a token in the control tuple that op 33 does not.
+- **Mitigation and proof:** the router decode test drives the name-exit,
+  alias-exit and alias-message arms through one loop and asserts the token on
+  all three; a loopback test proves the outbound direction against a real peer
+  connection.
+- **Real upstream bug?** No.

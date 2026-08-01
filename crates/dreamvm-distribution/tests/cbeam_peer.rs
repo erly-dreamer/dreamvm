@@ -31,7 +31,7 @@
 //! # OTP reference
 //!
 //! Handshake: `lib/kernel/src/dist_util.erl` (`handshake_we_started/1`).
-//! REG_SEND: `erts/emulator/beam/dist.c` `erts_dsig_send_reg_msg`
+//! REG_SEND: `erts/emulator/beam/dist.c` `erts_dsig_send_msg`
 //! (`{DOP_REG_SEND, From, Cookie, ToName}` + payload, op 6).
 //! Pid encoding: `erts/emulator/beam/external.c` `enc_pid` (`NEW_PID_EXT`).
 
@@ -523,7 +523,7 @@ fn assert_echo_reply(reply: &EtfTerm, expected_atom: &str, peer_node: &str) {
 ///
 /// Initiator handshake: `lib/kernel/src/dist_util.erl` (`handshake_we_started/1`).
 /// `{Name, Node} ! Msg` over dist: `erts/emulator/beam/dist.c`
-/// `erts_dsig_send_reg_msg` (`DOP_REG_SEND`, op 6).
+/// `erts_dsig_send_msg`'s `is_atom(remote)` arm (`DOP_REG_SEND`, op 6).
 #[tokio::test]
 async fn real_cbeam_initiates_to_dream_acceptor() {
     use dreamvm_process::{ProcessTable, SpawnOpts};

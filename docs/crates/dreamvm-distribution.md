@@ -288,7 +288,7 @@ Important invariants include:
   peers with only `DFLAG_ALIAS` receive the legacy alias-send form; and
 - an active sequential-trace token rides every wire form that has one, in both
   directions and for every target shape a form addresses. Whether a token is
-  present decides the opcode -- the token-carrying variant of the legacy ops, or
+  present decides the opcode: the token-carrying variant of the legacy ops, or
   the token flag plus a fifth control-tuple element on the alternative-action
   form. An inbound message signal installs a carried token on its receiver and
   resets the receiver's token when the wire carried none; an inbound exit signal

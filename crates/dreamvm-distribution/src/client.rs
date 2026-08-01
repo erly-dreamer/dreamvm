@@ -1881,7 +1881,7 @@ impl PeerConnection {
         // process that sent the message).  Only `DOP_REG_SEND_TT` (op 16) uses
         // this; the erly encoder picks the correct opcode automatically.
         //
-        // OTP: `dist.c:1669-1673` (`erts_dsig_send_reg_msg`): when `send_token`,
+        // OTP: `erts_dsig_send_msg`'s `is_atom(remote)` arm: when `send_token`,
         // emits `{DOP_REG_SEND_TT, sender, am_Empty, remote, token}`.
         let etf_token = trace_token
             .map(|token| dream_to_etf(token.as_term()))
@@ -4433,7 +4433,7 @@ mod tests {
     //   2. AliasSend round-trips through erly's Connection codec.
     //
     // OTP citation: dist.h DFLAG_ALIAS = 0x8_0000_0000 (bit 35);
-    //   dist.c:1675-1681 (erts_dsig_send_alias_msg emit path).
+    //   `erts_dsig_send_msg`'s `is_external_ref(remote)` emit branch.
     // -----------------------------------------------------------------------
 
     /// `DFLAG_ALIAS` must appear in the advertised handshake flags.
