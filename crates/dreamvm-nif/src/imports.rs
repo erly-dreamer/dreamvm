@@ -408,6 +408,12 @@ impl NativeImportState {
     }
 
     /// Validate every linked import against this VM's export oracle.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `dangling` mutex is poisoned, i.e. another
+    /// thread holding it panicked earlier. This method never panics while
+    /// holding the lock itself.
     pub fn validate_registered_imports(
         &self,
         oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
@@ -444,6 +450,14 @@ impl NativeImportState {
     /// Strict rejection leaves existing diagnostics unchanged because the old
     /// generation remains active. Warn-mode accepts the generation and updates
     /// diagnostics to describe it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(StrictImportViolation)` when [`Self::strict_imports`] is
+    /// `true` and `oracle` reports at least one import registered against
+    /// `module` as [`ImportTargetStatus::MissingExport`]; the violation
+    /// lists every such import. In warn mode (`strict_imports() == false`)
+    /// this never errors, even when imports are missing.
     pub fn validate_module_reload(
         &self,
         module: &str,
@@ -458,6 +472,13 @@ impl NativeImportState {
     ///
     /// Batch loaders use this for every member before committing any member,
     /// then call [`Self::record_module_reload`] after the batch is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(StrictImportViolation)` when [`Self::strict_imports`] is
+    /// `true` and `oracle` reports at least one import registered against
+    /// `module` as [`ImportTargetStatus::MissingExport`]; the violation
+    /// lists every such import. In warn mode this never errors.
     pub fn check_module_reload(
         &self,
         module: &str,
@@ -483,6 +504,12 @@ impl NativeImportState {
     }
 
     /// Imports currently missing from loaded modules in this VM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `dangling` mutex is poisoned, i.e. another
+    /// thread holding it panicked earlier. This method never panics while
+    /// holding the lock itself.
     pub fn dangling_imports(&self) -> Vec<&'static BeamImportRegistration> {
         self.dangling
             .lock()

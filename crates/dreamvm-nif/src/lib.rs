@@ -204,6 +204,13 @@ impl<'a> TermRef<'a> {
     }
 
     /// Decode an owned value out of this view.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ConvError`] `T::decode` produces when this term's shape
+    /// does not match `T` -- a [`ConvErrorKind`] such as `WrongType`,
+    /// `IntRange`, `Utf8`, `MissingKey`, `UnknownVariant`, or `NonAtomKey`,
+    /// carrying the path to the failing nested field or element.
     #[inline]
     pub fn decode<T: Decode>(self) -> Result<T, ConvError> {
         T::decode(self)
@@ -211,6 +218,12 @@ impl<'a> TermRef<'a> {
 
     /// Decode a borrowed value out of this view (zero-copy where the impl
     /// borrows).
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ConvError`] `T::decode_ref` produces when this term's
+    /// shape does not match `T`, with the same [`ConvErrorKind`] causes as
+    /// [`Self::decode`].
     #[inline]
     pub fn decode_ref<T: DecodeRef<'a>>(self) -> Result<T, ConvError> {
         T::decode_ref(self)
@@ -284,6 +297,12 @@ impl OwnedTerm {
     }
 
     /// Decode an owned Rust value from this term.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ConvError`] the decode produces when this term's shape
+    /// does not match `T`, with the same [`ConvErrorKind`] causes as
+    /// [`TermRef::decode`].
     #[inline]
     pub fn decode<T: Decode>(&self) -> Result<T, ConvError> {
         self.borrow().decode()
