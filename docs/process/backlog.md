@@ -991,6 +991,15 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   where measured.
 - Proprietary `mFn:M:F/A` VM extension hooks.
 
+- `lists:zipwith/3,4` with an *improper* list argument raises the right
+  class and reason but at the wrong time. OTP's clause matches on the
+  lists and then calls `F`, so it applies the callback to every element
+  of the common proper prefix before the improper tail raises; DREAM
+  validates properness while flattening, so a doomed call runs no
+  callbacks at all. Only observable through side effects in `F`. Fixing
+  it means the continuation carries cursors rather than materialised
+  vectors, and `ApplyFunContinuation` lives in `dreamvm-error`.
+
 ## Recurring maintenance and research
 
 - Re-baseline the compiler-throughput rows now that Elixir is 1.20.2. The
