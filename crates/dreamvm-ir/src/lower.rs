@@ -483,76 +483,15 @@ pub(crate) fn check_label_refs(
     instructions: &[Instruction],
     label_offsets: &LabelOffsets,
 ) -> Result<(), IrError> {
+    let mut missing = None;
     for instr in instructions {
-        let labels: &[Label] = match instr {
-            Instruction::Call { label, .. } => std::slice::from_ref(label),
-            Instruction::CallOnly { label, .. } => std::slice::from_ref(label),
-            Instruction::Jump { label } => std::slice::from_ref(label),
-            Instruction::IsEqExact { fail, .. }
-            | Instruction::IsGe { fail, .. }
-            | Instruction::IsLt { fail, .. }
-            | Instruction::IsInteger { fail, .. }
-            | Instruction::IsAtom { fail, .. }
-            | Instruction::IsPid { fail, .. }
-            | Instruction::IsList { fail, .. }
-            | Instruction::IsNil { fail, .. }
-            | Instruction::IsAnyNativeRecord { fail, .. }
-            | Instruction::IsNativeRecord { fail, .. }
-            | Instruction::GetRecordElements { fail, .. }
-            | Instruction::IsRecordAccessible { fail, .. }
-            | Instruction::GetRecordField { fail, .. }
-            | Instruction::IsTaggedTuple { fail, .. }
-            | Instruction::IsMap { fail, .. }
-            | Instruction::IsTuple { fail, .. }
-            | Instruction::IsNonemptyList { fail, .. }
-            | Instruction::GcBif2 { fail, .. }
-            | Instruction::GcBif1 { fail, .. }
-            | Instruction::Bif2 { fail, .. }
-            | Instruction::Bif1 { fail, .. }
-            | Instruction::Bif3 { fail, .. }
-            | Instruction::LoopRec { fail, .. }
-            | Instruction::Wait { start: fail }
-            | Instruction::WaitTimeout { start: fail, .. }
-            | Instruction::LoopRecEnd { start: fail }
-            | Instruction::GetMapElements { fail, .. }
-            | Instruction::PutMapAssoc { fail, .. }
-            | Instruction::PutMapExact { fail, .. }
-            | Instruction::Catch { fail, .. }
-            | Instruction::Try { fail, .. }
-            | Instruction::BsStartMatch3 { fail, .. }
-            | Instruction::BsStartMatch4 { fail, .. }
-            | Instruction::BsMatch { fail, .. }
-            | Instruction::TestArity { fail, .. } => std::slice::from_ref(fail),
-            Instruction::SelectVal { fail, cases, .. } => {
-                // Check fail and each case label.
-                if *fail != Label::NO_FAIL && !label_offsets.contains_key(fail) {
-                    return Err(IrError::LabelOutOfRange { label: fail.0 });
-                }
-                for (_, lbl) in cases {
-                    if *lbl != Label::NO_FAIL && !label_offsets.contains_key(lbl) {
-                        return Err(IrError::LabelOutOfRange { label: lbl.0 });
-                    }
-                }
-                continue;
+        instr.for_each_label(&mut |label| {
+            if missing.is_none() && label != Label::NO_FAIL && !label_offsets.contains_key(&label) {
+                missing = Some(label);
             }
-            Instruction::SelectTupleArity { fail, cases, .. } => {
-                // Check fail and each arity-case label.
-                if *fail != Label::NO_FAIL && !label_offsets.contains_key(fail) {
-                    return Err(IrError::LabelOutOfRange { label: fail.0 });
-                }
-                for (_, lbl) in cases {
-                    if *lbl != Label::NO_FAIL && !label_offsets.contains_key(lbl) {
-                        return Err(IrError::LabelOutOfRange { label: lbl.0 });
-                    }
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        for lbl in labels {
-            if *lbl != Label::NO_FAIL && !label_offsets.contains_key(lbl) {
-                return Err(IrError::LabelOutOfRange { label: lbl.0 });
-            }
+        });
+        if let Some(label) = missing {
+            return Err(IrError::LabelOutOfRange { label: label.0 });
         }
     }
     Ok(())
@@ -1554,7 +1493,7 @@ fn lower_instruction_into(
         // ------------------------------------------------------------------
         // jump/1 -- unconditional branch to label.
         //
-        // OTP source: beam_opcodes opcode 3; instrs.tab jump/1.
+        // OTP source: beam_opcodes opcode 61; instrs.tab jump/1.
         // ------------------------------------------------------------------
         "jump" => {
             expect_arg_count(op, args, 1)?;
@@ -2876,7 +2815,7 @@ fn lower_instruction_into(
         }
 
         // is_function2/3 -- fun test with arity check.
-        // OTP source: opcode 132.
+        // OTP source: opcode 115.
         "is_function2" => {
             expect_arg_count(op, args, 3)?;
             let fail = require_label(op, args, 0, "fail")?;
@@ -2894,12 +2833,11 @@ fn lower_instruction_into(
             out.push(Instruction::IsBoolean { fail, src });
         }
 
-        // is_bitstring/2 -- bitstring (binary or sub-binary).
-        // OTP source: opcode 122 (compiler-level name), opcode 129 (genop name
-        // `is_bitstr` -- the older raw genop spelling still present in
-        // `genop.tab`; emitted by some Elixir modules including
-        // `Elixir.Regex`).
-        "is_bitstring" | "is_bitstr" => {
+        // is_bitstr/2 -- bitstring (binary or sub-binary).
+        // OTP source: opcode 129. `is_bitstr` is the only spelling: it is
+        // what `genop.tab` names and what `beam_disasm` resolves to, so
+        // there is no `is_bitstring` opcode to alias.
+        "is_bitstr" => {
             expect_arg_count(op, args, 2)?;
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
@@ -2922,7 +2860,7 @@ fn lower_instruction_into(
         }
 
         // build_stacktrace/0 -- build a proper stacktrace list from X[0].
-        // OTP source: opcode 153.
+        // OTP source: opcode 160.
         "build_stacktrace" => {
             expect_arg_count(op, args, 0)?;
             out.push(Instruction::BuildStacktrace);
@@ -4286,5 +4224,89 @@ mod fuse_call_fun_last_tests {
             code, before,
             "a label between the ops must block the fusion"
         );
+    }
+}
+
+#[cfg(test)]
+mod check_label_refs_tests {
+    use super::*;
+
+    /// Every branch target reaches validation, not just the subset an
+    /// enumerated match happened to list. `Instruction::for_each_label` is
+    /// exhaustive, so this covers the categories that a hand-maintained list
+    /// had missed: comparison and type-test guards, float arithmetic,
+    /// bitstring matching, map field tests, and native-record construction.
+    #[test]
+    fn rejects_an_out_of_range_label_on_every_branching_category() {
+        let bad = Label(99);
+        let branching = [
+            Instruction::IsNe {
+                fail: bad,
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Register(Register::X(1)),
+            },
+            Instruction::IsBitstring {
+                fail: bad,
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::IsFunction2 {
+                fail: bad,
+                src: Operand::Register(Register::X(0)),
+                arity: Operand::Register(Register::X(2)),
+            },
+            Instruction::Fadd {
+                fail: bad,
+                a: FReg(0),
+                b: FReg(1),
+                dst: FReg(2),
+            },
+            Instruction::BsMatchString {
+                fail: bad,
+                ms: Operand::Register(Register::X(0)),
+                bits: 8,
+                string: vec![0],
+            },
+            Instruction::BsGetUtf8 {
+                fail: bad,
+                ms: Operand::Register(Register::X(0)),
+                dst: Register::X(1),
+            },
+            Instruction::HasMapFields {
+                fail: bad,
+                src: Operand::Register(Register::X(0)),
+                keys: vec![Operand::Register(Register::X(1))],
+            },
+            Instruction::PutRecord {
+                fail: bad,
+                id: Operand::Register(Register::X(0)),
+                src: Operand::Register(Register::X(2)),
+                dst: Register::X(1),
+                updates: Vec::new(),
+            },
+        ];
+
+        let offsets = LabelOffsets::from_iter([(Label(1), 0usize)]);
+        for instruction in branching {
+            let error = check_label_refs(std::slice::from_ref(&instruction), &offsets)
+                .expect_err("an out-of-range branch target must be rejected");
+            assert!(
+                matches!(error, IrError::LabelOutOfRange { label: 99 }),
+                "{instruction:?} reported {error:?}"
+            );
+        }
+    }
+
+    /// `Label::NO_FAIL` is the "no branch" operand, not a target to resolve.
+    #[test]
+    fn accepts_the_no_fail_sentinel() {
+        let offsets = LabelOffsets::from_iter([(Label(1), 0usize)]);
+        let code = [
+            Instruction::IsBitstring {
+                fail: Label::NO_FAIL,
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::Jump { label: Label(1) },
+        ];
+        assert!(check_label_refs(&code, &offsets).is_ok());
     }
 }

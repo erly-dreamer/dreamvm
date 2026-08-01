@@ -2457,7 +2457,8 @@ pub enum Instruction {
     /// `badmatch {src}` -- raise `error:{badmatch, Src}`.
     ///
     /// Emitted when a pattern match fails in a function body (not a guard).
-    /// Raises an uncatchable-at-try-level `error:{badmatch, Src}`.
+    /// The exception is an ordinary `error` class exception, so `catch` and
+    /// `try ... catch error:E` both see it.
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `badmatch/1`.
     /// Semantics: `c_p->fvalue = $Src; c_p->freason = BADMATCH;`
@@ -2484,7 +2485,7 @@ pub enum Instruction {
     /// The interpreter materializes caught stacktraces at the exception
     /// boundary, so this marker preserves the value already in `X[0]`.
     ///
-    /// OTP source: opcode 153.
+    /// OTP source: opcode 160.
     BuildStacktrace,
 
     /// `get_hd {src, dst}` -- extract the head of a cons cell (already present
@@ -2494,7 +2495,7 @@ pub enum Instruction {
     ///
     /// Branches to `fail` if `src` is neither a binary nor a sub-binary.
     ///
-    /// OTP source: opcode 122.
+    /// OTP source: opcode 129 (`is_bitstr/2`).
     IsBitstring {
         /// Branch target on failure.
         fail: Label,
@@ -2520,6 +2521,160 @@ pub enum Instruction {
     ///
     /// OTP source: opcode 73 (`if_end/0`).
     IfEnd,
+}
+
+impl Instruction {
+    /// Visit every label this instruction can branch to.
+    ///
+    /// The match is exhaustive on purpose. A new variant carrying a `Label`
+    /// does not compile until it is classified here, which is what keeps
+    /// [`crate::lower::check_label_refs`] from admitting a branch target that
+    /// does not exist.
+    pub(crate) fn for_each_label(&self, visit: &mut impl FnMut(Label)) {
+        match self {
+            Instruction::SelectVal { fail, cases, .. } => {
+                visit(*fail);
+                for (_, label) in cases {
+                    visit(*label);
+                }
+            }
+            Instruction::SelectTupleArity { fail, cases, .. } => {
+                visit(*fail);
+                for (_, label) in cases {
+                    visit(*label);
+                }
+            }
+            Instruction::IsEqExact { fail, .. }
+            | Instruction::IsGe { fail, .. }
+            | Instruction::IsLt { fail, .. }
+            | Instruction::IsInteger { fail, .. }
+            | Instruction::IsAtom { fail, .. }
+            | Instruction::GcBif2 { fail, .. }
+            | Instruction::GcBif1 { fail, .. }
+            | Instruction::GcBif3 { fail, .. }
+            | Instruction::Bif2 { fail, .. }
+            | Instruction::Bif1 { fail, .. }
+            | Instruction::Bif3 { fail, .. }
+            | Instruction::IsTaggedTuple { fail, .. }
+            | Instruction::IsPid { fail, .. }
+            | Instruction::IsList { fail, .. }
+            | Instruction::IsNil { fail, .. }
+            | Instruction::IsAnyNativeRecord { fail, .. }
+            | Instruction::IsNativeRecord { fail, .. }
+            | Instruction::GetRecordElements { fail, .. }
+            | Instruction::IsRecordAccessible { fail, .. }
+            | Instruction::GetRecordField { fail, .. }
+            | Instruction::PutRecord { fail, .. }
+            | Instruction::LoopRec { fail, .. }
+            | Instruction::GetMapElements { fail, .. }
+            | Instruction::HasMapFields { fail, .. }
+            | Instruction::PutMapAssoc { fail, .. }
+            | Instruction::PutMapExact { fail, .. }
+            | Instruction::IsMap { fail, .. }
+            | Instruction::IsTuple { fail, .. }
+            | Instruction::IsNonemptyList { fail, .. }
+            | Instruction::Catch { fail, .. }
+            | Instruction::Try { fail, .. }
+            | Instruction::TestArity { fail, .. }
+            | Instruction::BsStartMatch4 { fail, .. }
+            | Instruction::BsMatch { fail, .. }
+            | Instruction::BsSkipBits2 { fail, .. }
+            | Instruction::BsTestTail2 { fail, .. }
+            | Instruction::BsMatchString { fail, .. }
+            | Instruction::BsGetInteger2 { fail, .. }
+            | Instruction::BsGetFloat2 { fail, .. }
+            | Instruction::BsGetBinary2 { fail, .. }
+            | Instruction::BsStartMatch3 { fail, .. }
+            | Instruction::BsCreateBin { fail, .. }
+            | Instruction::BsGetUtf8 { fail, .. }
+            | Instruction::BsGetUtf16 { fail, .. }
+            | Instruction::BsGetUtf32 { fail, .. }
+            | Instruction::BsSkipUtf8 { fail, .. }
+            | Instruction::BsSkipUtf16 { fail, .. }
+            | Instruction::BsSkipUtf32 { fail, .. }
+            | Instruction::Fadd { fail, .. }
+            | Instruction::Fsub { fail, .. }
+            | Instruction::Fmul { fail, .. }
+            | Instruction::Fdiv { fail, .. }
+            | Instruction::Fnegate { fail, .. }
+            | Instruction::IsNeExact { fail, .. }
+            | Instruction::IsEq { fail, .. }
+            | Instruction::IsNe { fail, .. }
+            | Instruction::IsFloat { fail, .. }
+            | Instruction::IsNumber { fail, .. }
+            | Instruction::IsReference { fail, .. }
+            | Instruction::IsPort { fail, .. }
+            | Instruction::IsBinary { fail, .. }
+            | Instruction::IsFunction { fail, .. }
+            | Instruction::IsFunction2 { fail, .. }
+            | Instruction::IsBoolean { fail, .. }
+            | Instruction::IsBitstring { fail, .. } => visit(*fail),
+            Instruction::Call { label, .. }
+            | Instruction::CallOnly { label, .. }
+            | Instruction::Jump { label, .. } => visit(*label),
+            Instruction::LoopRecEnd { start, .. }
+            | Instruction::Wait { start, .. }
+            | Instruction::WaitTimeout { start, .. } => visit(*start),
+            // No branch target.
+            Instruction::MakeFun3(_)
+            | Instruction::FuncInfo { .. }
+            | Instruction::Label { .. }
+            | Instruction::Line { .. }
+            | Instruction::NifStart
+            | Instruction::NifStartBifIntercept { .. }
+            | Instruction::OnLoad
+            | Instruction::Move { .. }
+            | Instruction::Allocate { .. }
+            | Instruction::AllocateHeap { .. }
+            | Instruction::Deallocate { .. }
+            | Instruction::Return
+            | Instruction::CallExt { .. }
+            | Instruction::CallExtOnly { .. }
+            | Instruction::Bif0 { .. }
+            | Instruction::PutList { .. }
+            | Instruction::PutTuple { .. }
+            | Instruction::GetTupleElement { .. }
+            | Instruction::Swap { .. }
+            | Instruction::TestHeap { .. }
+            | Instruction::InitYregs { .. }
+            | Instruction::Send
+            | Instruction::RemoveMessage
+            | Instruction::CaseEnd { .. }
+            | Instruction::GetHd { .. }
+            | Instruction::GetTl { .. }
+            | Instruction::GetList { .. }
+            | Instruction::Trim { .. }
+            | Instruction::UpdateRecord { .. }
+            | Instruction::Timeout
+            | Instruction::BadRecord { .. }
+            | Instruction::CatchEnd { .. }
+            | Instruction::TryCase { .. }
+            | Instruction::TryEnd { .. }
+            | Instruction::Raise { .. }
+            | Instruction::CallFun { .. }
+            | Instruction::CallFun2 { .. }
+            | Instruction::CallFunLast { .. }
+            | Instruction::CallFun2Last { .. }
+            | Instruction::Apply { .. }
+            | Instruction::ApplyLast { .. }
+            | Instruction::RecvMarkerReserve { .. }
+            | Instruction::RecvMarkerBind { .. }
+            | Instruction::RecvMarkerClear { .. }
+            | Instruction::RecvMarkerUse { .. }
+            | Instruction::BsGetTail { .. }
+            | Instruction::BsGetPosition { .. }
+            | Instruction::BsSetPosition { .. }
+            | Instruction::BsInitWritable
+            | Instruction::Fconv { .. }
+            | Instruction::FmoveToFReg { .. }
+            | Instruction::FmoveFromFReg { .. }
+            | Instruction::Badmatch { .. }
+            | Instruction::RawRaise
+            | Instruction::BuildStacktrace
+            | Instruction::TryCaseEnd { .. }
+            | Instruction::IfEnd => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
