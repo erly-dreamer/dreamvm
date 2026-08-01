@@ -703,6 +703,12 @@ impl PeerConnection {
             });
         }
         let mut routed = 0usize;
+        // The collect phase's staging inbox. One wire message produces at most
+        // one `DreamDistEvent` and the apply phase drains the inbox before the
+        // next message is collected, so one inbox serves the whole batch: the
+        // per-message form allocated and dropped an `Arc<DistInboxInner>` for
+        // every frame.
+        let (tx, rx) = DistInbox::new_in_domain(proc_table.identity_domain().clone());
         for event in events {
             match event {
                 DistEvent::Message(msg) => {
@@ -773,10 +779,9 @@ impl PeerConnection {
                     }
 
                     // --- Phase 1: collect (no ProcessTable touch) ---
-                    // Push to a temporary per-message inbox. A single wire message
+                    // Push onto the batch's staging inbox. A single wire message
                     // produces at most one DreamDistEvent; using the inbox here is
                     // the same event boundary used by the persistent inbox.
-                    let (tx, rx) = DistInbox::new_in_domain(proc_table.identity_domain().clone());
                     let pushed = collect_dist_events_for_recipient(
                         msg.as_ref(),
                         atom_table,
@@ -784,7 +789,6 @@ impl PeerConnection {
                         &peer_node,
                         monitor_exit.clone(),
                     );
-                    drop(tx);
                     // AtomCapExceeded: close the connection -- a flooding peer
                     // tried to exhaust the atom table. Emit a warning and stop
                     // processing. OTP source: external.c `erts_atom_put` returns
@@ -1916,10 +1920,10 @@ impl PeerConnection {
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         let exits = self
             .dist_links
-            .links_to_notify(local_pid, reason.clone(), exit_payload);
+            .links_to_notify(local_pid, reason, exit_payload);
         let downs = self
             .dist_monitors
-            .monitors_to_notify(local_pid, reason.clone(), exit_payload);
+            .monitors_to_notify(local_pid, reason, exit_payload);
 
         for msg in exits.into_iter().chain(downs) {
             self.conn.send(msg).await?;

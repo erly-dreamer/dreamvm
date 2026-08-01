@@ -157,10 +157,14 @@ impl DistLinkTable {
     /// `exit_payload` is the peer's negotiated `DFLAG_EXIT_PAYLOAD`: when set,
     /// each message is the `DOP_PAYLOAD_EXIT` variant, otherwise the legacy
     /// `DOP_EXIT` (see the private `exit_signal` helper).
+    ///
+    /// `reason` is borrowed: each message owns its own copy, so a by-value
+    /// parameter would make the caller clone the whole exit-reason tree once
+    /// more than the number of messages produced.
     pub fn links_to_notify(
         &self,
         local_pid: &DreamPid,
-        reason: EtfTerm,
+        reason: &EtfTerm,
         exit_payload: bool,
     ) -> Vec<DistMessage> {
         self.links
@@ -320,10 +324,13 @@ impl DistMonitorTable {
     /// `exit_payload` selects the `DOP_PAYLOAD_MONITOR_P_EXIT` vs legacy
     /// `DOP_MONITOR_P_EXIT` variant from the peer's negotiated
     /// `DFLAG_EXIT_PAYLOAD` (see the private `monitor_exit_signal` helper).
+    ///
+    /// `reason` is borrowed for the same reason as
+    /// [`DistLinkTable::links_to_notify`].
     pub fn monitors_to_notify(
         &self,
         local_pid: &DreamPid,
-        reason: EtfTerm,
+        reason: &EtfTerm,
         exit_payload: bool,
     ) -> Vec<DistMessage> {
         self.monitors
@@ -711,12 +718,7 @@ mod tests {
         table.insert(internal.clone(), remote.clone());
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        assert_eq!(
-            table
-                .links_to_notify(&wire_local, reason.clone(), false)
-                .len(),
-            1
-        );
+        assert_eq!(table.links_to_notify(&wire_local, &reason, false).len(), 1);
         let recycled = domain
             .classify_pid(
                 ErlPid::new("dream-link-alias@host".parse().unwrap(), 7, 4, 41),
@@ -724,7 +726,7 @@ mod tests {
             )
             .expect("exact-current recycled pid retains local provenance");
         assert!(
-            table.links_to_notify(&recycled, reason, false).is_empty(),
+            table.links_to_notify(&recycled, &reason, false).is_empty(),
             "a recycled pid with a new serial is a different process"
         );
         assert!(table.contains(&wire_local, &remote));
@@ -795,7 +797,7 @@ mod tests {
         t.insert(other, r1.clone()); // unrelated local pid
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap());
-        let msgs = t.links_to_notify(&local, reason, false);
+        let msgs = t.links_to_notify(&local, &reason, false);
         assert_eq!(msgs.len(), 2, "one DOP_EXIT per remote peer of `local`");
         for m in &msgs {
             match m {
@@ -818,7 +820,7 @@ mod tests {
         t.insert(ref_.clone(), local.clone(), watcher.clone());
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        let msgs = t.monitors_to_notify(&local, reason, false);
+        let msgs = t.monitors_to_notify(&local, &reason, false);
         assert_eq!(msgs.len(), 1);
         match &msgs[0] {
             DistMessage::MonitorPExit {
@@ -847,7 +849,7 @@ mod tests {
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
         assert_eq!(
-            table.monitors_to_notify(&wire_local, reason, false).len(),
+            table.monitors_to_notify(&wire_local, &reason, false).len(),
             1
         );
 
@@ -867,13 +869,11 @@ mod tests {
 
         table.insert_named(ref_.clone(), name.clone(), watcher.clone());
         assert!(
-            table
-                .monitors_to_notify(&target, reason.clone(), false)
-                .is_empty(),
+            table.monitors_to_notify(&target, &reason, false).is_empty(),
             "an unresolved name monitor is not attached to an arbitrary pid"
         );
         assert!(table.bind_named(&ref_, target.clone()));
-        let messages = table.monitors_to_notify(&target, reason, false);
+        let messages = table.monitors_to_notify(&target, &reason, false);
         assert!(matches!(
             messages.as_slice(),
             [DistMessage::MonitorPExit {
@@ -1219,11 +1219,11 @@ mod tests {
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"boom").unwrap());
 
         assert!(matches!(
-            t.links_to_notify(&local, reason.clone(), true).as_slice(),
+            t.links_to_notify(&local, &reason, true).as_slice(),
             [DistMessage::PayloadExit { .. }]
         ));
         assert!(matches!(
-            t.links_to_notify(&local, reason, false).as_slice(),
+            t.links_to_notify(&local, &reason, false).as_slice(),
             [DistMessage::Exit { .. }]
         ));
     }
@@ -1264,12 +1264,11 @@ mod tests {
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
 
         assert!(matches!(
-            t.monitors_to_notify(&local, reason.clone(), true)
-                .as_slice(),
+            t.monitors_to_notify(&local, &reason, true).as_slice(),
             [DistMessage::PayloadMonitorPExit { .. }]
         ));
         assert!(matches!(
-            t.monitors_to_notify(&local, reason, false).as_slice(),
+            t.monitors_to_notify(&local, &reason, false).as_slice(),
             [DistMessage::MonitorPExit { .. }]
         ));
     }

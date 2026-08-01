@@ -381,7 +381,7 @@ fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
     // The dead process exits with reason `boom`. `links_to_notify` is the exact
     // call `notify_local_exit` makes to build the reverse DOP_EXIT fan-out.
     let reason = EtfTerm::Atom(Atom::from_utf8(b"boom").unwrap());
-    let mut outbound = links.links_to_notify(&dead_local, reason.clone(), false);
+    let mut outbound = links.links_to_notify(&dead_local, &reason, false);
     assert_eq!(
         outbound.len(),
         1,
