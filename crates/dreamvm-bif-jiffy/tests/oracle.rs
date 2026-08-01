@@ -379,9 +379,11 @@ fn assert_reason(name: &str, reason: &Term, expected: &ExpectedReason) {
 ///   `<<104,101,108,108,111>>`, `1.0e10`, `9223372036854775808`). Parsed by the
 ///   shared `parse_term_notation`.
 /// - **Curated entries** (`curated = true`): the regenerator reads these through
-///   verbatim, and they keep the legacy `map_bin_kv:` / `map_empty` map notation
-///   (the shared parser has no `#{...}` map syntax). Only the two
-///   object-to-map divergence entries are decode-curated with a value.
+///   verbatim in the local `ejson_empty` / `ejson_bin_kv:K=V` /
+///   `map_empty` / `map_bin_kv:K=V` notation. Only the two object-decode
+///   entries are decode-curated with a value, and they are curated because the
+///   value-only `jiffy_expr` path cannot drive jiffy's EJSON tuple shape, not
+///   because of the notation. The shared parser does read `#{...}` now.
 fn parse_expected_for_function(function: &str, s: &str, curated: bool) -> ExpectedOutcome {
     let s = s.trim();
     match function {
