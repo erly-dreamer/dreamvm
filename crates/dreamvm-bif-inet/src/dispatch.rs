@@ -1000,6 +1000,19 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` with the [`dreamvm_error::Exception`] the resolved BIF
+    /// raised (a `NativeOutcome::Except`, e.g. `badarg` for a malformed
+    /// argument): the same exception `inet:<function>/<arity>` (or the
+    /// underlying `gen_tcp`/`gen_udp`/socket BIF) would raise on real BEAM
+    /// for that input. Any other outcome is forwarded as `Ok`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bif` does not refer to an entry in [`BIF_REGISTRY`] (i.e.
+    /// it was not produced by this table's [`lookup`](Self::lookup)).
     pub fn dispatch(
         &self,
         bif: BifRef,

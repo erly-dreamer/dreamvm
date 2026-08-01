@@ -35,6 +35,14 @@ fn blocking_worker_dead() -> TrapResult {
 /// A raw [`Term`] is scheduler-local, so the producer detaches it before
 /// crossing into the shared completion slot and the resumed process
 /// materializes it in its own arena.
+///
+/// # Errors
+///
+/// Returns `error:badarg` when no Tokio runtime handle is current (there is
+/// no runtime to drive the future on). Off a scheduler slot, if the
+/// dedicated driver thread cannot be spawned, returns
+/// [`Exception::system_limit`]. The future's own result cannot fail: this
+/// adapter only detaches and re-attaches the completed [`Term`].
 pub fn trap_io<F>(future: F) -> Result<NativeOutcome, Exception>
 where
     F: Future<Output = Term> + Send + 'static,
@@ -47,6 +55,14 @@ where
 }
 
 /// Drive an I/O future while deferring BEAM term construction until resume.
+///
+/// # Errors
+///
+/// Returns `error:badarg` when no Tokio runtime handle is current (there is
+/// no runtime to drive the future on). Off a scheduler slot, if the
+/// dedicated driver thread cannot be spawned, returns
+/// [`Exception::system_limit`]. `build` itself cannot fail: it returns a
+/// bare [`Term`], not a `Result`.
 pub fn trap_io_build<F, T, B>(future: F, build: B) -> Result<NativeOutcome, Exception>
 where
     F: Future<Output = T> + Send + 'static,

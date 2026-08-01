@@ -1281,6 +1281,11 @@ pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
 /// scheduler exactly as a TCP socket's are, so a process holding one must not be
 /// stolen onto a sibling. Same owner-match scan as
 /// [`close_owned_udp_for_owner`]; short-circuits on the first match.
+///
+/// # Panics
+///
+/// Panics if `registry`'s socket mutex is poisoned, which only happens if
+/// a prior holder of that lock panicked while it was held.
 pub fn any_udp_owned_by(registry: &UdpRegistry, owner: &dreamvm_term::Pid) -> bool {
     registry
         .sockets
@@ -1313,6 +1318,11 @@ pub fn close_owned_udp_for_owner(
 
 /// Close an exiting process's UDP resources and propagate its actual exit
 /// reason to socket monitors.
+///
+/// # Panics
+///
+/// Panics if `registry`'s socket mutex is poisoned, which only happens if
+/// a prior holder of that lock panicked while it was held.
 pub fn close_owned_udp_for_owner_with_reason(
     registry: &UdpRegistry,
     monitor_registry: &crate::monitor::InetMonitorRegistry,

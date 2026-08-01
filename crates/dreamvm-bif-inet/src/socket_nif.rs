@@ -581,6 +581,11 @@ impl PrimSocketRegistry {
     }
 
     /// Close every socket initially owned or accepted by `owner`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the socket-slot registry mutex is poisoned, which only
+    /// happens if a prior holder of that lock panicked while it was held.
     pub fn close_owned_by(&self, owner: &Pid) -> usize {
         if owner.local_parts(&self.identity_domain).is_none() {
             return 0;

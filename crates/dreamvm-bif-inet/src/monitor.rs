@@ -168,6 +168,11 @@ impl InetMonitorRegistry {
     /// The dying process cannot consume their eventual `DOWN` messages. Removing
     /// them before its owned sockets close also prevents self-monitor deliveries
     /// from being stranded in the per-VM inbox.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the monitor registry mutex is poisoned, which only happens
+    /// if a prior holder of that lock panicked while it was held.
     pub fn remove_watcher(&self, watcher: &Pid) {
         if watcher.local_parts(&self.identity_domain).is_none() {
             return;

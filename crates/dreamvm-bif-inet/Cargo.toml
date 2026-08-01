@@ -46,3 +46,11 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(acceptance_strict_perf)',
     'cfg(loom)',
 ] }
+
+# A `[lints.rust]` table above means this crate does NOT get
+# `[lints] workspace = true` treatment, so `[workspace.lints.clippy]` is
+# never inherited. Replicate the two doc lints here explicitly; keep this
+# block in sync with the root Cargo.toml by hand.
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

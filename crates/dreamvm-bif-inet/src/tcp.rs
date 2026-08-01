@@ -2595,6 +2595,11 @@ pub fn close_owned_sockets_for_owner(
 
 /// Close an exiting process's TCP resources and propagate its actual exit
 /// reason to socket monitors.
+///
+/// # Panics
+///
+/// Panics if `registry`'s socket or listener mutex is poisoned, which only
+/// happens if a prior holder of that lock panicked while it was held.
 pub fn close_owned_sockets_for_owner_with_reason(
     registry: &TcpRegistry,
     monitor_registry: &crate::monitor::InetMonitorRegistry,
@@ -2704,6 +2709,11 @@ pub fn close_owned_sockets_for_owner_with_reason(
 /// (one per stolen candidate), so the scan is off the hot path. Short-circuits
 /// on the first match. A socket handed off via `controlling_process/2` is
 /// attributed to its NEW owner, so the pin follows the live controlling process.
+///
+/// # Panics
+///
+/// Panics if `registry`'s socket or listener mutex is poisoned, which only
+/// happens if a prior holder of that lock panicked while it was held.
 pub fn any_socket_owned_by(registry: &TcpRegistry, owner: &dreamvm_term::Pid) -> bool {
     let owns_socket = registry
         .sockets
