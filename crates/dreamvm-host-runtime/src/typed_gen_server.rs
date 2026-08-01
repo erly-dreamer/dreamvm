@@ -140,6 +140,13 @@ impl<'a> ServiceContext<'a> {
     }
 
     /// Queue a typed message back to this service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] after the VM closes its
+    /// effect lane. The destination is always this service's own pid, so
+    /// [`ProcessEffectError::UnroutableDestination`] (the `global`/`via`
+    /// case [`send`](Self::send) can hit) cannot occur here.
     pub fn send_self(&mut self, message: impl Encode) -> Result<(), ProcessEffectError> {
         self.send(self.service_pid, message)
     }
@@ -187,6 +194,11 @@ impl<'a> ServiceContext<'a> {
     /// message already in the mailbox. Ownership is decided by this service's
     /// monitor set; a handle created by another process or VM is not present
     /// there and is therefore a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] after the VM closes its
+    /// effect lane.
     pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<(), ProcessEffectError> {
         self.host_op_tx
             .send(HostOp::Demonitor {
@@ -201,6 +213,14 @@ impl<'a> ServiceContext<'a> {
     ///
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer cannot fire earlier than requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] when `destination`
+    /// resolves to a pid or registered name on another node,
+    /// [`ProcessEffectError::UnroutableDestination`] for a `global` or `via`
+    /// destination, or [`ProcessEffectError::VmStopped`] after the VM closes
+    /// its effect lane.
     pub fn start_timer(
         &mut self,
         destination: impl IntoDest,
@@ -211,6 +231,14 @@ impl<'a> ServiceContext<'a> {
     }
 
     /// Queue a one-shot timer that sends the bare typed message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] when `destination`
+    /// resolves to a pid or registered name on another node,
+    /// [`ProcessEffectError::UnroutableDestination`] for a `global` or `via`
+    /// destination, or [`ProcessEffectError::VmStopped`] after the VM closes
+    /// its effect lane.
     pub fn send_after(
         &mut self,
         destination: impl IntoDest,
@@ -224,6 +252,11 @@ impl<'a> ServiceContext<'a> {
     ///
     /// Cancellation is idempotent and enqueue-only. It does not wait for the
     /// scheduler to report whether the timer remained active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] after the VM closes its
+    /// effect lane.
     pub fn cancel_timer(&mut self, timer: &DreamRef) -> Result<(), ProcessEffectError> {
         self.host_op_tx
             .send(HostOp::CancelNativeTimer {
@@ -802,7 +835,11 @@ pub trait TypedHibernate: TypedGenServer {
     fn hibernate(self) -> Self::Dormant;
 
     /// Rebuild the service before dispatching the message that woke it.
-    /// Returning an error exits the service with that reason.
+    ///
+    /// # Errors
+    ///
+    /// Return `Err(reason)` to fail resumption; the service exits with
+    /// `reason` instead of dispatching the message that woke it.
     fn resume(dormant: Self::Dormant) -> Result<Self, OwnedTerm>;
 }
 

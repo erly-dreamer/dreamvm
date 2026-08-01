@@ -265,6 +265,12 @@ impl<'a> Context<'a> {
     /// Queue an ETF message back to this service.
     ///
     /// This is shorthand for [`send`](Self::send) with [`self_pid`](Self::self_pid).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::TermConversion`] when `message` cannot be
+    /// represented by DREAM, or [`EffectError::VmStopped`] after the VM
+    /// closes its effect lane.
     pub fn send_self(&mut self, message: EtfTerm) -> Result<(), EffectError> {
         let message = dreamvm_etf::etf_to_dream_in_domain(
             &message,
@@ -286,6 +292,13 @@ impl<'a> Context<'a> {
     /// returned reference is valid as soon as the arm is queued. Calling
     /// [`cancel_timer`](Self::cancel_timer) later in the same callback orders
     /// the cancellation after the arm.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::InvalidTimerDestination`] when `destination` is
+    /// not a local pid or registered-name atom, [`EffectError::TermConversion`]
+    /// when `message` cannot be represented by DREAM, or
+    /// [`EffectError::VmStopped`] after the VM closes its effect lane.
     pub fn start_timer(
         &mut self,
         destination: EtfTerm,
@@ -296,6 +309,13 @@ impl<'a> Context<'a> {
     }
 
     /// Queue a one-shot timer that sends the bare ETF message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::InvalidTimerDestination`] when `destination` is
+    /// not a local pid or registered-name atom, [`EffectError::TermConversion`]
+    /// when `message` cannot be represented by DREAM, or
+    /// [`EffectError::VmStopped`] after the VM closes its effect lane.
     pub fn send_after(
         &mut self,
         destination: EtfTerm,
@@ -362,6 +382,15 @@ impl<'a> Context<'a> {
     /// Returns [`EffectError::RemoteUnsupported`] when an unnamed VM has no
     /// distribution carrier, or [`EffectError::VmStopped`] when the VM closes
     /// its effect lane.
+    ///
+    /// # Panics
+    ///
+    /// Panics if minting the monitor reference fails. The words passed to
+    /// `mint_ref` come from `ref_counter_words(next_ref_counter())`, which
+    /// always produces a shape the identity domain accepts (the low word
+    /// fits in 18 bits, the high word clears the marker bits the domain
+    /// checks), so this only fires if the identity domain has already shut
+    /// down when the reference is minted.
     pub fn monitor(&mut self, target: Pid) -> Result<DreamRef, EffectError> {
         let target = self
             .host_op_tx
@@ -397,6 +426,11 @@ impl<'a> Context<'a> {
     /// mailbox. Ownership is decided by this service's monitor set; a
     /// reference created by another process or VM is not present there and is
     /// therefore a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::VmStopped`] after the VM closes its effect
+    /// lane.
     pub fn demonitor(&mut self, monitor: &DreamRef) -> Result<(), EffectError> {
         self.queue(HostOp::Demonitor {
             from: self.service_pid.clone(),
@@ -627,9 +661,22 @@ impl std::fmt::Debug for ReplyTo {
 impl ReplyTo {
     /// Queue a reply through the VM that created this capability.
     ///
-    /// This method is synchronous and nonblocking. It returns
-    /// [`ReplyError::VmStopped`] if the VM no longer accepts effects, and a
-    /// conversion error if the ETF value cannot be admitted by that VM.
+    /// This method is synchronous and nonblocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplyError::TermConversion`] when `value` cannot be
+    /// represented by DREAM, or [`ReplyError::VmStopped`] if the VM no
+    /// longer accepts process effects.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`DreamSubstrateTx::reply_term`] rejects the reply for a
+    /// reason other than a closed VM channel. Every `ReplyTo` this crate
+    /// hands out targets a pid or an alias with no reply scope, which is the
+    /// shape `reply_term` accepts once the value itself converts; this path
+    /// exists to surface a contract violation rather than to model an
+    /// expected failure.
     pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
         let value = dreamvm_etf::etf_to_dream_in_domain(
             &value,
@@ -771,6 +818,12 @@ pub trait GenServer: Send + 'static {
     type State: Send + 'static;
 
     /// Build the initial state or return the process exit reason.
+    ///
+    /// # Errors
+    ///
+    /// Return `Err(reason)` to abort startup with `reason` as the process
+    /// exit term, mirroring OTP's `Module:init/1` returning `{stop, Reason}`
+    /// or `{error, Reason}` (`gen_server.erl` `-callback init/1`).
     fn init(args: EtfTerm) -> Result<Self::State, EtfTerm>;
 
     /// The receive timeout to arm after initialization.
@@ -850,6 +903,11 @@ pub trait Hibernate: GenServer {
     fn hibernate(state: Self::State) -> Self::Dormant;
 
     /// Rebuild the working state, or return the service exit reason.
+    ///
+    /// # Errors
+    ///
+    /// Return `Err(reason)` to fail resumption; the service exits with
+    /// `reason` instead of returning to its blocking wait.
     fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm>;
 }
 
