@@ -36,6 +36,22 @@ use erly_symbols::Atom;
 const RECORD_CHUNK_VERSION: u32 = 0;
 const RECORD_DEFINITION_OPCODE: u8 = 5;
 
+/// Magnitude bytes an extended-length compact term carries beyond the size its
+/// prefix states (`beam_file.c`'s `size_base` for the `n == 7` form).
+const EXTENDED_LENGTH_BASE: u64 = 9;
+
+/// The largest extended length OTP admits: `beamreader_read_tagged` asserts
+/// `unpacked_size < ERTS_SINT32_MAX - size_base`.
+const MAX_EXTENDED_LENGTH: u64 = i32::MAX as u64 - EXTENDED_LENGTH_BASE;
+
+/// OTP's 64-bit fixnum bounds (`erl_term.h`: `SMALL_BITS` is `64 - 4`, and
+/// `MAX_SMALL` / `MIN_SMALL` derive from it). The `"Recs"` decoder needs them
+/// because OTP's normalization check for multi-byte integers only applies on
+/// the bignum path.
+const MAX_SMALL: i64 = (1 << (SMALL_BITS - 1)) - 1;
+const MIN_SMALL: i64 = -(1 << (SMALL_BITS - 1));
+const SMALL_BITS: u32 = 64 - 4;
+
 /// A decoded native-record definition from the `"Recs"` chunk.
 #[derive(Debug, Clone)]
 pub struct RawRecordDef {
@@ -70,6 +86,11 @@ pub enum RecordChunkError {
     /// A compact integer does not fit the integer type required by the format.
     #[error("Recs chunk integer is out of range at offset {0}")]
     IntegerOutOfRange(usize),
+    /// A multi-byte integer carried redundant leading zero bytes. OTP's
+    /// `marshal_integer` treats this as a corrupt file rather than decoding
+    /// the value it happens to spell.
+    #[error("Recs chunk integer is not normalized at offset {0}")]
+    NotNormalized(usize),
     /// An atom operand referenced an index outside the atom table.
     #[error("Recs chunk atom index {0} out of range")]
     AtomOutOfRange(u64),
@@ -128,6 +149,51 @@ enum Op {
     Absent,
 }
 
+/// The magnitude that follows a compact-term tag byte.
+///
+/// `beamreader_read_tagged` produces the same split: a value small enough to
+/// live in the tag byte's own bits, or a run of raw big-endian bytes that the
+/// tag decides how to read.
+enum Magnitude<'a> {
+    /// A value carried by the tag byte's 4-bit or 11-bit short form.
+    Word(u64),
+    /// A multi-byte big-endian magnitude, at least two bytes wide.
+    Bytes(&'a [u8]),
+}
+
+/// Read a raw magnitude as OTP's `unpack_varint` reads a `u`-tagged one.
+///
+/// OTP bounds the *raw* byte count by the word size and rejects a value whose
+/// top bit is set, since `TAG_u` values are non-negative `SWord`s; both
+/// rejections surface as `TAG_o`, which no caller accepts.
+fn unsigned_word(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() > std::mem::size_of::<u64>() {
+        return None;
+    }
+    let value = bytes
+        .iter()
+        .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
+    (value <= i64::MAX as u64).then_some(value)
+}
+
+/// Apply an `i`-tagged magnitude's sign, when the result fits `i64`.
+fn signed_word(negative: bool, magnitude: u64) -> Option<i64> {
+    if negative {
+        (magnitude <= i64::MIN.unsigned_abs()).then(|| (magnitude as i64).wrapping_neg())
+    } else {
+        (magnitude <= i64::MAX as u64).then_some(magnitude as i64)
+    }
+}
+
+/// Turn an extended-length size prefix into a magnitude byte count.
+fn extended_length(size: u64, operand_offset: usize) -> Result<usize, RecordChunkError> {
+    if size > MAX_EXTENDED_LENGTH {
+        return Err(RecordChunkError::IntegerOutOfRange(operand_offset));
+    }
+    usize::try_from(size + EXTENDED_LENGTH_BASE)
+        .map_err(|_| RecordChunkError::IntegerOutOfRange(operand_offset))
+}
+
 /// A byte cursor over the compact-term operand encoding, carrying the atom and
 /// literal tables so `a`/`z=4` operands resolve in one pass.
 struct Cursor<'a> {
@@ -169,61 +235,99 @@ impl<'a> Cursor<'a> {
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// Decode the integer magnitude following a tag byte. Mirrors
-    /// `erly-beam-disasm`'s `decode_int` (only the unsigned/`u64`-fitting range
-    /// -- record field counts and table indices never spill past `u64`).
-    fn decode_int(&mut self, b: u8) -> Result<u64, RecordChunkError> {
-        self.decode_int_inner(b, true)
-    }
-
-    fn decode_int_inner(
-        &mut self,
-        b: u8,
-        allow_extended_length: bool,
-    ) -> Result<u64, RecordChunkError> {
-        // Callers have already consumed `b`; retain its byte position so any
-        // error in the following magnitude names the complete operand.
+    /// Read the magnitude that follows an already-consumed tag byte.
+    ///
+    /// Mirrors `beamreader_read_tagged` (`erts/emulator/beam/beam_file.c`):
+    /// the two short forms carry the value in the tag byte itself, and the
+    /// multi-byte form yields raw big-endian bytes that each tag interprets
+    /// its own way (unsigned for `u`, two's complement for `i`). Splitting the
+    /// read from the interpretation is what keeps the `u` and `i` paths from
+    /// drifting apart, exactly as OTP shares one reader between them.
+    fn read_magnitude(&mut self, b: u8) -> Result<Magnitude<'a>, RecordChunkError> {
+        // The caller has already consumed `b`; retain its byte position so
+        // any error in the following magnitude names the complete operand.
         let operand_offset = self.pos.saturating_sub(1);
         if b & 0x08 == 0 {
             // 4-bit value in the high nibble.
-            return Ok((b >> 4) as u64);
+            return Ok(Magnitude::Word((b >> 4) as u64));
         }
         if b & 0x10 == 0 {
             // 11-bit value: high 3 bits of b << 8 | next byte.
             let next = self.next_byte()?;
-            return Ok((((b & 0xE0) as u64) << 3) | next as u64);
+            return Ok(Magnitude::Word((((b & 0xE0) as u64) << 3) | next as u64));
         }
-        // Multi-byte magnitude.
+        let byte_len = self.read_magnitude_len(b, operand_offset)?;
+        Ok(Magnitude::Bytes(self.take(byte_len)?))
+    }
+
+    /// Read the magnitude byte count a multi-byte tag byte announces.
+    ///
+    /// `n < 7` states the count inline. `n == 7` states it as another compact
+    /// `u` operand, which OTP reads by recursing into
+    /// `beamreader_read_tagged`; that prefix chain is attacker-controlled --
+    /// every `0xf8` byte adds a level -- so this walks it iteratively. The
+    /// nesting is not capped, only the bytes it consumes: a chain deeper than
+    /// one level is rejected because every prefix past the first announces at
+    /// least `EXTENDED_LENGTH_BASE` magnitude bytes, which no longer fit the
+    /// word `unpack_varint` requires of a `u`-tagged size prefix.
+    fn read_magnitude_len(
+        &mut self,
+        b: u8,
+        operand_offset: usize,
+    ) -> Result<usize, RecordChunkError> {
         let n = (b >> 5) as usize;
-        let byte_len = if n < 7 {
-            n + 2
-        } else {
+        if n < 7 {
+            return Ok(n + 2);
+        }
+        // Walk down the size-prefix chain to the innermost tagged integer.
+        let mut depth = 0usize;
+        let mut size = loop {
             let start = self.pos;
-            if !allow_extended_length {
-                return Err(RecordChunkError::IntegerOutOfRange(start));
-            }
             let lb = self.next_byte()?;
             if lb & 0b111 != 0 {
+                // OTP: `LoadAssert(size_prefix.tag == TAG_u)`.
                 return Err(RecordChunkError::UnexpectedTag {
                     tag: lb & 0b111,
                     offset: start,
                 });
             }
-            usize::try_from(self.decode_int_inner(lb, false)?)
-                .map_err(|_| RecordChunkError::IntegerOutOfRange(start))?
-                .checked_add(9)
-                .ok_or(RecordChunkError::IntegerOutOfRange(start))?
+            depth += 1;
+            if lb & 0x08 == 0 {
+                break (lb >> 4) as u64;
+            }
+            if lb & 0x10 == 0 {
+                let next = self.next_byte()?;
+                break (((lb & 0xE0) as u64) << 3) | next as u64;
+            }
+            if (lb >> 5) as usize != 7 {
+                let bytes = self.take((lb >> 5) as usize + 2)?;
+                break unsigned_word(bytes)
+                    .ok_or(RecordChunkError::IntegerOutOfRange(operand_offset))?;
+            }
         };
-        let value_bytes = self.take(byte_len)?;
-        let significant = value_bytes.iter().skip_while(|&&byte| byte == 0);
-        if significant.clone().count() > std::mem::size_of::<u64>() {
-            return Err(RecordChunkError::IntegerOutOfRange(operand_offset));
+        // Unwind the chain outward: each enclosing prefix's own magnitude is
+        // `size + 9` bytes wide and must itself fit an unsigned word.
+        for _ in 1..depth {
+            let bytes = self.take(extended_length(size, operand_offset)?)?;
+            size =
+                unsigned_word(bytes).ok_or(RecordChunkError::IntegerOutOfRange(operand_offset))?;
         }
-        let mut acc: u64 = 0;
-        for &byte in significant {
-            acc = (acc << 8) | u64::from(byte);
+        extended_length(size, operand_offset)
+    }
+
+    /// Decode the unsigned integer following a `u`-tagged tag byte.
+    fn decode_int(&mut self, b: u8) -> Result<u64, RecordChunkError> {
+        let operand_offset = self.pos.saturating_sub(1);
+        match self.read_magnitude(b)? {
+            Magnitude::Word(value) => Ok(value),
+            // OTP turns a `u` magnitude that does not fit a word into `TAG_o`,
+            // which every caller rejects (`beamreader_read_tagged`). Note that
+            // it bounds the raw byte count, not the significant one: leading
+            // zero bytes do not buy an operand extra width.
+            Magnitude::Bytes(bytes) => {
+                unsigned_word(bytes).ok_or(RecordChunkError::IntegerOutOfRange(operand_offset))
+            }
         }
-        Ok(acc)
     }
 
     /// Decode one compact-term operand.
@@ -326,47 +430,42 @@ impl<'a> Cursor<'a> {
     /// always non-negative; a multi-byte value is two's-complement. Values
     /// wider than `i64` remain arbitrary-precision ETF integers.
     fn decode_signed_term(&mut self, b: u8) -> Result<Term, RecordChunkError> {
-        if b & 0x08 == 0 {
-            return Ok(int_to_etf((b >> 4) as i64));
-        }
-        if b & 0x10 == 0 {
-            let next = self.next_byte()?;
-            return Ok(int_to_etf(
-                ((((b & 0xE0) as u64) << 3) | next as u64) as i64,
-            ));
-        }
-        // Multi-byte, two's-complement.
-        let n = (b >> 5) as usize;
-        let byte_len = if n < 7 {
-            n + 2
-        } else {
-            let start = self.pos;
-            let lb = self.next_byte()?;
-            if lb & 0b111 != 0 {
-                return Err(RecordChunkError::UnexpectedTag {
-                    tag: lb & 0b111,
-                    offset: start,
-                });
-            }
-            usize::try_from(self.decode_int(lb)?)
-                .map_err(|_| RecordChunkError::IntegerOutOfRange(start))?
-                .checked_add(9)
-                .ok_or(RecordChunkError::IntegerOutOfRange(start))?
+        let operand_offset = self.pos.saturating_sub(1);
+        let bytes = match self.read_magnitude(b)? {
+            // Both short forms hold a non-negative value; OTP sign-extends
+            // only the multi-byte form.
+            Magnitude::Word(value) => return Ok(int_to_etf(value as i64)),
+            Magnitude::Bytes(bytes) => bytes,
         };
-        let bytes = self.take(byte_len)?;
         let negative = (bytes[0] & 0x80) != 0;
         let magnitude = if negative {
             twos_complement_magnitude_be(bytes)
         } else {
             bytes.to_vec()
         };
-        if let Some(value) = be_magnitude_to_u64(&magnitude) {
-            if !negative && value <= i64::MAX as u64 {
-                return Ok(int_to_etf(value as i64));
-            }
-            if negative && value <= i64::MIN.unsigned_abs() {
-                return Ok(int_to_etf((value as i64).wrapping_neg()));
-            }
+        // `beamreader_read_tagged` returns a fixnum outright when the raw
+        // magnitude fits a word and sign-extends into the small range, and
+        // only the remainder reaches `marshal_integer`. Mirror that split:
+        // the normalization check below is a bignum-path check in OTP, so a
+        // non-normalized encoding of a fixnum stays acceptable.
+        let word = if bytes.len() <= std::mem::size_of::<u64>() {
+            be_magnitude_to_u64(&magnitude).and_then(|value| signed_word(negative, value))
+        } else {
+            None
+        };
+        if let Some(value) = word
+            && (MIN_SMALL..=MAX_SMALL).contains(&value)
+        {
+            return Ok(int_to_etf(value));
+        }
+        // `marshal_integer` cuts away one leading zero byte -- the sign byte a
+        // positive magnitude needs -- and treats a second one as corruption:
+        // "Number's not normalized; the file is most likely corrupt".
+        if magnitude.len() >= 2 && magnitude[0] == 0 && magnitude[1] == 0 {
+            return Err(RecordChunkError::NotNormalized(operand_offset));
+        }
+        if let Some(value) = word {
+            return Ok(int_to_etf(value));
         }
         Ok(Term::BigInt(erly_etf::BigInt {
             sign: if negative {
@@ -713,6 +812,83 @@ mod tests {
         assert!(matches!(
             cursor.decode_operand(),
             Err(RecordChunkError::IntegerOutOfRange(0))
+        ));
+    }
+
+    fn cursor(bytes: &[u8]) -> Cursor<'_> {
+        Cursor {
+            bytes,
+            pos: 0,
+            atoms: &[],
+            literals: &[],
+        }
+    }
+
+    #[test]
+    fn unsigned_operands_are_bounded_by_their_raw_byte_count() {
+        // Eight magnitude bytes are the widest `unpack_varint` accepts, and a
+        // ninth is rejected however many of them are zero. Confirmed against
+        // the pinned OTP by patching this list-count operand into
+        // `native_records.beam`: eight bytes load, nine give `{error,badfile}`.
+        assert!(matches!(
+            cursor(&[0xd8, 0, 0, 0, 0, 0, 0, 0, 0]).decode_operand(),
+            Ok(Op::Absent)
+        ));
+        assert!(matches!(
+            cursor(&[0xf8, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 4]).decode_operand(),
+            Err(RecordChunkError::IntegerOutOfRange(0))
+        ));
+    }
+
+    #[test]
+    fn accepts_a_non_normalized_integer_default_that_fits_a_fixnum() {
+        // `beamreader_read_tagged` returns a fixnum before `marshal_integer`
+        // ever runs, so OTP never applies its normalization check here. The
+        // pinned OTP loads `native_records.beam` with this exact encoding
+        // spliced in place of the 11-bit `42`.
+        let mut cursor = cursor(&[0x39, 0x00, 0x00, 42]);
+        assert!(matches!(
+            cursor.decode_operand(),
+            Ok(Op::Int(Term::SmallInteger(42)))
+        ));
+    }
+
+    #[test]
+    fn rejects_a_non_normalized_integer_default_that_does_not() {
+        // Nine magnitude bytes cannot be a fixnum, so `marshal_integer` runs
+        // and finds a second leading zero: "Number's not normalized; the file
+        // is most likely corrupt". The pinned OTP answers `{error,badfile}`
+        // for the same bytes.
+        let mut cursor = cursor(&[0xf9, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 42]);
+        assert!(matches!(
+            cursor.decode_operand(),
+            Err(RecordChunkError::NotNormalized(0))
+        ));
+    }
+
+    #[test]
+    fn walks_an_extended_length_prefix_chain_without_recursing() {
+        // OTP reads a size prefix by recursing into `beamreader_read_tagged`,
+        // and every `0xf8` byte adds a level. A chain long enough to exhaust a
+        // native stack must still produce a typed error.
+        let deep = vec![0xf8u8; 200_000];
+        assert!(matches!(
+            cursor(&deep).decode_operand(),
+            Err(RecordChunkError::Truncated(200_000))
+        ));
+
+        // A prefix that is itself extended announces at least nine bytes of
+        // its own, which no longer fit the word a `u` size prefix must be.
+        assert!(matches!(
+            cursor(&[0xf8, 0xf8, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0]).decode_operand(),
+            Err(RecordChunkError::IntegerOutOfRange(0))
+        ));
+
+        // OTP: `LoadAssert(size_prefix.tag == TAG_u)`. The offset names the
+        // prefix byte that carries the wrong tag.
+        assert!(matches!(
+            cursor(&[0xf8, 0x01]).decode_operand(),
+            Err(RecordChunkError::UnexpectedTag { tag: 1, offset: 1 })
         ));
     }
 

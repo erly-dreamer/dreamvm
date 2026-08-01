@@ -88,6 +88,15 @@ marker, declared record and field counts, and end of input. Counts are bounded
 by the bytes remaining before memory is reserved, so a small malformed chunk
 cannot request an allocation based solely on an untrusted header value.
 
+Its compact-integer operands share one reader, as OTP's
+`beamreader_read_tagged` does, so the `u` and `i` acceptance boundaries cannot
+drift apart. A magnitude is bounded by its raw byte count rather than its
+significant one: leading zero bytes buy an operand no extra width. Multi-byte
+integers that cannot be a fixnum are additionally required to be normalized,
+matching the corrupt-file rejection in OTP's `marshal_integer`. An
+extended-length size prefix may nest, and the chain is walked iteratively, so a
+chain long enough to exhaust a native stack still returns a typed error.
+
 Malformed bytes are returned as typed errors. The loader does not try to
 salvage a partially decoded module.
 
