@@ -260,6 +260,14 @@ macro_rules! register_native_typed_gen_server {
 pub trait NativeFiber: 'static {
     /// The fiber body. Runs until it returns; a returned `Err(reason)` is an
     /// abnormal exit that reaches links and monitors.
+    ///
+    /// # Errors
+    ///
+    /// `Err(reason)` is not a failure of the call itself; it is the fiber's
+    /// process exit reason. An implementor returns `Err(reason)` to end the
+    /// fiber abnormally with `reason`, delivered to links and monitors the
+    /// same way any other DREAM process's abnormal exit is. `Ok(())` ends
+    /// the fiber as a normal exit.
     fn run(
         fib: &mut dreamvm_fiber::Fiber<'_>,
         node: crate::Node,
@@ -283,6 +291,15 @@ pub trait NativeFiber: 'static {
 /// A host which defers fiber polling while moving the scheduler to its final OS
 /// thread acknowledges pid, name, and link creation before the body starts.
 /// Ordinary spawns wait for the body acknowledgement.
+///
+/// # Errors
+///
+/// Returns `Err(NativeChildStartError)` -- an opaque term surfaced to BEAM as
+/// `{error, Reason}`, not a discriminated enum -- in three cases: `init_args`
+/// cannot be converted from a DREAM term to `erly_etf::Term`; the coroutine
+/// factory fails to build (`crate::process_tier::sync_spawn_factory`); or the
+/// scheduler has no room to install the fiber's coroutine when the factory
+/// runs (e.g. the process table is full).
 pub fn spawn_native_fiber<F: NativeFiber>(
     sched: &mut Scheduler,
     name: Atom,

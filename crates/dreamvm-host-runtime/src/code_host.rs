@@ -96,6 +96,13 @@ impl SupervisedCodeHost {
     /// `get_object_code` / `all_loaded` from (projected out of DREAM's
     /// authoritative `CodeServer` by the caller; empty is valid). `runtime` is
     /// the tokio handle the drive task is spawned onto.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the literal `code_server` byte string fails
+    /// `Atom::from_utf8` (invalid UTF-8 or over the 255-character OTP atom
+    /// cap). Neither holds for this compiled-in literal, so the panic is
+    /// unreachable in practice.
     pub fn start(
         supervisor_pid: DreamPid,
         inbound: CodeHostInbound,

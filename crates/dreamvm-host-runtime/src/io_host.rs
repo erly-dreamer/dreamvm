@@ -119,6 +119,13 @@ impl SupervisedIoHost {
     /// each decoded io request is handed to (e.g. a stdout writer in production,
     /// a capturing buffer in tests). `runtime` is the tokio handle the drive
     /// task is spawned onto.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the literal `group_leader` byte string fails
+    /// `Atom::from_utf8` (invalid UTF-8 or over the 255-character OTP atom
+    /// cap). Neither holds for this compiled-in literal, so the panic is
+    /// unreachable in practice.
     pub fn start(
         supervisor_pid: DreamPid,
         inbound: IoHostInbound,

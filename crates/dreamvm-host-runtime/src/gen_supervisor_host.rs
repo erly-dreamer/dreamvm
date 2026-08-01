@@ -472,6 +472,15 @@ impl RustProcess for SupervisedSupervisor {
 /// A `name` collision fails the start with the OTP `{already_started, Pid}`
 /// reason (the minted pid is torn down) -- a silently unregistered supervisor
 /// would let callers-by-name reach the OLD process.
+///
+/// # Errors
+///
+/// Returns `Err(GenServerError::Substrate(SubstrateError::ProcessLimitReached))`
+/// when the scheduler's process table has no slot left to mint the
+/// supervisor's own pid. Returns `Err(GenServerError::InitFailed { reason })`
+/// when `name` is `Some` and that name is already registered; `reason` is
+/// the OTP `{already_started, Pid | undefined}` tuple, and the pid minted for
+/// this call is torn down before the error returns.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_supervisor(
     sched: &mut Scheduler,

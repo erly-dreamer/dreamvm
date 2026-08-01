@@ -222,6 +222,18 @@ impl SupervisedNetKernelHost {
     /// 1000 (see `serve`). `longnames` records whether this node uses long names
     /// (the `get_state` `name_domain` + the `longnames` reply). The per-VM
     /// connect state supplied to [`Self::new`] is captured by the async task.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the literal `net_kernel` byte string fails `Atom::from_utf8`
+    /// (invalid UTF-8 or over the 255-character OTP atom cap). Neither holds
+    /// for this compiled-in literal, so the panic is unreachable in practice.
+    ///
+    /// Also panics if `inbound`'s [`NetKernelHostLifecycle`] is already
+    /// stopping when this call admits the drive task. `inbound` is always the
+    /// receiver half [`Self::new`] just returned, and nothing outside this
+    /// module can reach that lifecycle's `stop` before `start` runs, so this
+    /// is unreachable in practice too.
     pub fn start(
         supervisor_pid: DreamPid,
         inbound: NetKernelHostInbound,

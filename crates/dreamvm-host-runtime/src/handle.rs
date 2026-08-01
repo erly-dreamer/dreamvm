@@ -217,6 +217,21 @@ impl PgHostHandle {
     /// offending pid, so the BIF can build OTP's `error:{nolocal, Pid}`. `scope`
     /// names the independent registry to join in; an unknown scope is created
     /// on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(HostRuntimeError::IdentityDormant)` or
+    /// `Err(HostRuntimeError::IdentityTerminal)` when this handle's identity
+    /// domain has no active distribution incarnation. Returns
+    /// `Err(HostRuntimeError::IdentityIncarnationMismatch { .. })` when
+    /// distribution has restarted under a new incarnation since this handle
+    /// was bound. Returns `Err(HostRuntimeError::HostGone)` once the host
+    /// task has stopped (command or reply channel closed). Returns
+    /// `Err(HostRuntimeError::PidNotLocal { pid })` when `pids` contains a
+    /// pid that is not local to this node -- `PgHost::join_many` validates
+    /// every pid before applying the batch. Any other underlying
+    /// `PgHostError` (a substrate failure) surfaces as
+    /// `Err(HostRuntimeError::Host { reason })`.
     pub fn join_in(
         &self,
         scope: Atom,
@@ -252,6 +267,19 @@ impl PgHostHandle {
     /// none of the pids were members (OTP `not_joined`), via a single
     /// `PgHost::leave_many`. A non-local pid surfaces as the typed
     /// [`HostRuntimeError::PidNotLocal`].
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as [`Self::join_in`]:
+    /// `Err(HostRuntimeError::IdentityDormant)`,
+    /// `Err(HostRuntimeError::IdentityTerminal)`,
+    /// `Err(HostRuntimeError::IdentityIncarnationMismatch { .. })`, or
+    /// `Err(HostRuntimeError::HostGone)`. Returns
+    /// `Err(HostRuntimeError::PidNotLocal { pid })` when `pids` contains a
+    /// non-local pid. `PgHost::leave_many` reporting that none of `pids`
+    /// were members (OTP's `not_joined`) is not an error here -- it resolves
+    /// `Ok(false)`. Any other underlying `PgHostError` surfaces as
+    /// `Err(HostRuntimeError::Host { reason })`.
     pub fn leave_in(
         &self,
         scope: Atom,
@@ -286,6 +314,16 @@ impl PgHostHandle {
     /// Returns the fresh monitor `Ref` and the current scope snapshot. Future
     /// membership changes arrive as [`HostEvent`]s (drained via
     /// [`PgHostEvents`]) carrying this `Ref`.
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as [`Self::join_in`]. The host
+    /// subscribes its own internal sink pid, not `subscriber`, as
+    /// `PgHost::monitor_scope`'s locality check target -- that pid is always
+    /// local to the host's own node, so this cannot fail with
+    /// [`HostRuntimeError::PidNotLocal`] in practice. The realistic
+    /// remaining failure is the underlying substrate `monitor` call, which
+    /// surfaces as `Err(HostRuntimeError::Host { reason })`.
     pub fn monitor_scope_in(
         &self,
         scope: Atom,
@@ -318,6 +356,16 @@ impl PgHostHandle {
     /// `scope`.
     ///
     /// Returns the fresh monitor `Ref` and the group's current members.
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as [`Self::join_in`]. The host
+    /// subscribes its own internal sink pid, not `subscriber`, as
+    /// `PgHost::monitor`'s locality check target -- that pid is always local
+    /// to the host's own node, so this cannot fail with
+    /// [`HostRuntimeError::PidNotLocal`] in practice. The realistic
+    /// remaining failure is the underlying substrate `monitor` call, which
+    /// surfaces as `Err(HostRuntimeError::Host { reason })`.
     pub fn monitor_in(
         &self,
         scope: Atom,
@@ -351,6 +399,17 @@ impl PgHostHandle {
     /// `pg:demonitor(Scope, Ref)` -- stop the subscription `ref_` in `scope`.
     ///
     /// Returns `true` if a subscription was removed, `false` for an unknown ref.
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as [`Self::join_in`]:
+    /// `Err(HostRuntimeError::IdentityDormant)`,
+    /// `Err(HostRuntimeError::IdentityTerminal)`,
+    /// `Err(HostRuntimeError::IdentityIncarnationMismatch { .. })`, or
+    /// `Err(HostRuntimeError::HostGone)`. The host-side `PgHost::demonitor`
+    /// step is infallible (it only reports whether a subscription existed),
+    /// so this method never returns a host-task error once the command is
+    /// admitted.
     pub fn demonitor_in(
         &self,
         scope: Atom,
@@ -377,6 +436,17 @@ impl PgHostHandle {
     }
 
     /// `pg:get_members(Scope, Group)` -- all members across `scope`'s overlay.
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as [`Self::join_in`]:
+    /// `Err(HostRuntimeError::IdentityDormant)`,
+    /// `Err(HostRuntimeError::IdentityTerminal)`,
+    /// `Err(HostRuntimeError::IdentityIncarnationMismatch { .. })`, or
+    /// `Err(HostRuntimeError::HostGone)`. The host-side read
+    /// (`PgHost::get_members`) is infallible -- an unknown group answers
+    /// `[]`, matching OTP's `pg:get_members/2` -- so this method never
+    /// returns a host-task error once the command is admitted.
     pub fn get_members_in(
         &self,
         scope: Atom,
@@ -403,6 +473,17 @@ impl PgHostHandle {
     }
 
     /// `pg:get_local_members(Scope, Group)` -- members on this node in `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as [`Self::join_in`]:
+    /// `Err(HostRuntimeError::IdentityDormant)`,
+    /// `Err(HostRuntimeError::IdentityTerminal)`,
+    /// `Err(HostRuntimeError::IdentityIncarnationMismatch { .. })`, or
+    /// `Err(HostRuntimeError::HostGone)`. The host-side read
+    /// (`PgHost::get_local_members`) is infallible -- an unknown group
+    /// answers `[]` -- so this method never returns a host-task error once
+    /// the command is admitted.
     pub fn get_local_members_in(
         &self,
         scope: Atom,
@@ -430,6 +511,16 @@ impl PgHostHandle {
     }
 
     /// `pg:which_groups(Scope)` -- all known groups in `scope` (local + remote).
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as [`Self::join_in`]:
+    /// `Err(HostRuntimeError::IdentityDormant)`,
+    /// `Err(HostRuntimeError::IdentityTerminal)`,
+    /// `Err(HostRuntimeError::IdentityIncarnationMismatch { .. })`, or
+    /// `Err(HostRuntimeError::HostGone)`. The host-side read
+    /// (`PgHost::which_groups`) is infallible, so this method never returns
+    /// a host-task error once the command is admitted.
     pub fn which_groups_in(
         &self,
         scope: Atom,
@@ -468,12 +559,26 @@ impl PgHostHandle {
     /// reaches this host. Fire-and-forget: the discover/local_data exchange
     /// completes asynchronously over DREAM's distribution (inbound terms arrive
     /// via [`PgHostHandle::peer_message_in`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(HostRuntimeError::IdentityDormant)`,
+    /// `Err(HostRuntimeError::IdentityTerminal)`, or
+    /// `Err(HostRuntimeError::IdentityIncarnationMismatch { .. })` under the
+    /// same identity conditions as [`Self::join_in`], or
+    /// `Err(HostRuntimeError::HostGone)` if the command channel is already
+    /// closed. This call is fire-and-forget: `Ok(())` means the command was
+    /// admitted, not that peer broadcast enabled successfully.
     pub fn enable_peer_broadcast_in(&self, scope: Atom) -> Result<(), HostRuntimeError> {
         self.send(HostCommand::EnablePeerBroadcast { scope })
     }
 
     /// Enable peer broadcast for the default scope. See
     /// [`Self::enable_peer_broadcast_in`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::enable_peer_broadcast_in`].
     pub fn enable_peer_broadcast(&self) -> Result<(), HostRuntimeError> {
         self.enable_peer_broadcast_in(self.default_scope.clone())
     }
@@ -485,12 +590,23 @@ impl PgHostHandle {
     /// Fire-and-forget. Driven by `SupervisedPgHost::handle_message` (the DREAM
     /// process registered under the scope name converts the inbound DREAM term
     /// to ETF and calls this) -- or by C7's node-coordinator inbound router.
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as
+    /// [`Self::enable_peer_broadcast_in`]. Fire-and-forget: `Ok(())` means
+    /// the command was admitted, not that the host accepted `term` as a
+    /// protocol message (a non-protocol term is dropped inside the host).
     pub fn peer_message_in(&self, scope: Atom, term: EtfTerm) -> Result<(), HostRuntimeError> {
         self.send(HostCommand::PeerMessage { scope, term })
     }
 
     /// Feed an inbound pg protocol term to the default scope. See
     /// [`Self::peer_message_in`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::peer_message_in`].
     pub fn peer_message(&self, term: EtfTerm) -> Result<(), HostRuntimeError> {
         self.peer_message_in(self.default_scope.clone(), term)
     }
@@ -512,6 +628,13 @@ impl PgHostHandle {
     /// scheduler is the authority. Maps to `PgHost::leave` per group, which
     /// removes the local occurrences and notifies subscribers, mirroring OTP's
     /// `handle_info({'DOWN', ...})` for a member process.
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as
+    /// [`Self::enable_peer_broadcast_in`]. Fire-and-forget: `Ok(())` means
+    /// the command was admitted, not that any group membership was actually
+    /// removed.
     pub fn member_down(&self, pid: DreamPid) -> Result<(), HostRuntimeError> {
         self.send(HostCommand::MemberDown { pid: pid.to_erly() })
     }
@@ -520,6 +643,13 @@ impl PgHostHandle {
     ///
     /// Fire-and-forget (the discover/local_data exchange completes
     /// asynchronously). Driven by the node coordinator's peer-connect path.
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as
+    /// [`Self::enable_peer_broadcast_in`]. Fire-and-forget: `Ok(())` means
+    /// the command was admitted, not that the discover/local_data exchange
+    /// with `peer_node` completed.
     pub fn peer_connected(&self, peer_node: &NodeName) -> Result<(), HostRuntimeError> {
         self.send(HostCommand::PeerConnected {
             peer_node: peer_node.clone(),
@@ -529,6 +659,13 @@ impl PgHostHandle {
     /// Tell the host a cluster peer disconnected: drop its overlay contribution.
     ///
     /// Fire-and-forget. Driven by the node coordinator's nodedown path (C4).
+    ///
+    /// # Errors
+    ///
+    /// Same identity and channel errors as
+    /// [`Self::enable_peer_broadcast_in`]. Fire-and-forget: `Ok(())` means
+    /// the command was admitted, not that the overlay's contribution from
+    /// `peer_node` was actually dropped.
     pub fn peer_disconnected(&self, peer_node: &NodeName) -> Result<(), HostRuntimeError> {
         self.send(HostCommand::PeerDisconnected {
             peer_node: peer_node.clone(),

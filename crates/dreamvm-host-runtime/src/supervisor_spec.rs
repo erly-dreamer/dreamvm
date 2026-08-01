@@ -570,6 +570,21 @@ impl SupervisorSpec {
     /// timeouts that cannot be represented exactly in milliseconds, duplicate
     /// child ids, and the two `significant` bad-combinations. Zero restart
     /// intensity and zero shutdown timeout are valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(SpecError::InvalidRestartPeriod { period })` when
+    /// `restart_period` is zero or has a sub-second remainder. Returns
+    /// `Err(SpecError::DuplicateChildId { id })` when two children share an
+    /// `id`. Returns `Err(SpecError::InvalidShutdownTimeout { id, timeout })`
+    /// when a child's `Shutdown::Timeout` cannot be represented exactly in
+    /// milliseconds. Returns `Err(SpecError::SignificantRequiresAutoShutdown
+    /// { id })` when a `significant` child's tree has `auto_shutdown ==
+    /// AutoShutdown::Never`. Returns
+    /// `Err(SpecError::SignificantChildCannotBePermanent { id })` when a
+    /// `significant` child's `restart_type` is `RestartType::Permanent`. Any
+    /// of these can also originate from a nested sub-supervisor, since
+    /// validation recurses into `ChildSource::Nested`.
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.restart_period.is_zero() || self.restart_period.subsec_nanos() != 0 {
             return Err(SpecError::InvalidRestartPeriod {

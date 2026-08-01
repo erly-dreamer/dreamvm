@@ -240,6 +240,12 @@ impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
 /// # Errors
 ///
 /// Returns a process-limit error when the VM has no slot for the host.
+///
+/// # Panics
+///
+/// Panics if the literal `undef` byte string fails `Atom::from_utf8`
+/// (invalid UTF-8 or over the 255-character OTP atom cap). Neither holds
+/// for this compiled-in literal, so the panic is unreachable in practice.
 pub fn install_erpc_host(
     sched: &mut Scheduler,
     runtime: &Handle,

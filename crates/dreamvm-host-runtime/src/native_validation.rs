@@ -23,6 +23,13 @@ pub struct NativeBootReport {
 ///
 /// This function only observes boot state. Module-load revalidation remains the
 /// code server's responsibility.
+///
+/// # Panics
+///
+/// Panics if `scheduler`'s `ets_registry` `RwLock` is poisoned, i.e. some
+/// other thread holding the lock panicked. This is the shared-registry
+/// poison pattern common to the host modules in this crate: it surfaces a
+/// prior real bug elsewhere in the VM rather than one caused by this read.
 pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootReport {
     let import_state = scheduler.native_import_state();
     let imports =

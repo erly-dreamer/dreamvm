@@ -100,6 +100,13 @@ impl SupervisedGlobalHost {
     /// where the host's own-name view suffices, but it loses the
     /// dead-pid-frees-the-name `where/1` semantics). Production callers should
     /// pass the query sender.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the literal `global_name_server` byte string fails
+    /// `Atom::from_utf8` (invalid UTF-8 or over the 255-character OTP atom
+    /// cap). Neither holds for this compiled-in literal, so the panic is
+    /// unreachable in practice.
     pub fn start(
         supervisor_pid: DreamPid,
         inbound: GlobalHostInbound,

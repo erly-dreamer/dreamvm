@@ -146,6 +146,13 @@ impl SupervisedFileHost {
     /// spawned device pid a `ProcessTable` mailbox and routes its
     /// `io_request`s back to the host. Without it the whole-file ops still work
     /// but a `file:open/2` -> device-pid caller hangs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the literal `file_server_2` byte string fails
+    /// `Atom::from_utf8` (invalid UTF-8 or over the 255-character OTP atom
+    /// cap). Neither holds for this compiled-in literal, so the panic is
+    /// unreachable in practice.
     #[must_use]
     pub fn start(
         supervisor_pid: DreamPid,
