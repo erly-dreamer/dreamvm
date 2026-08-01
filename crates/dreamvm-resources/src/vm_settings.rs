@@ -337,6 +337,12 @@ pub fn with_current_services<R>(f: impl FnOnce(Option<&VmServices>) -> R) -> R {
 ///
 /// Direct synchronous-BIF tests without a scheduler use a per-thread cache.
 /// Production runtime state always comes from the installed VM context.
+///
+/// # Panics
+///
+/// Never panics. `f` is called from exactly one of the two mutually
+/// exclusive branches below (installed VM vs. standalone fallback), so each
+/// `.expect()` on `f.take()` observes `Some` the one time it runs.
 pub fn with_current_cacerts<R>(f: impl FnOnce(&crate::cacerts_cache::CaCertsCache) -> R) -> R {
     let mut f = Some(f);
     let current_result = CURRENT.with(|slot| {
@@ -357,6 +363,12 @@ pub fn with_current_cacerts<R>(f: impl FnOnce(&crate::cacerts_cache::CaCertsCach
 /// Borrow the OS-monitor state installed for the current VM.
 ///
 /// Direct unit tests without a scheduler use a typed per-thread fallback.
+///
+/// # Panics
+///
+/// Never panics. `f` is called from exactly one of the two mutually
+/// exclusive branches below (installed VM vs. standalone fallback), so each
+/// `.expect()` on `f.take()` observes `Some` the one time it runs.
 pub fn with_current_os_monitor<R>(f: impl FnOnce(&crate::os_monitor::OsMonitorState) -> R) -> R {
     let mut f = Some(f);
     let current_result = CURRENT.with(|slot| {

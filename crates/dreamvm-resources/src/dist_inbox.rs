@@ -990,8 +990,10 @@ pub struct DistInboxRouter {
 impl DistInboxRouter {
     /// Create a router over the given sender shards.
     ///
-    /// Panics if `shards` is empty -- there must be at least one
-    /// scheduler to route to.
+    /// # Panics
+    ///
+    /// Panics if `shards` is empty. A router needs at least one scheduler
+    /// shard to route events to.
     pub fn new(shards: Vec<DistInboxSender>) -> Self {
         assert!(
             !shards.is_empty(),

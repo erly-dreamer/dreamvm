@@ -52,6 +52,11 @@ pub fn truncate_panic_message(msg: &str) -> &str {
 /// atom `rust_panic` remains the reason for the pure-BEAM BIF tier
 /// (`dreamvm-bif-erlang::dispatch::rust_panic_exception`); the tuple form here
 /// is the DREAM-native-process extension that carries the message.
+///
+/// # Panics
+///
+/// Never panics. The `rust_panic` atom is a fixed ASCII literal, which
+/// `Atom::from_utf8` always accepts.
 pub fn rust_panic_reason(msg: &str) -> Term {
     Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid ASCII atom")),

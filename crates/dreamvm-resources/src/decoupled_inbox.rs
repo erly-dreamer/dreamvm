@@ -275,6 +275,11 @@ impl DecoupledInbox {
     /// entries. On the first match: remove it, reset save pointer to 0, return
     /// `Some(entry)`. On no match: park the save pointer at the deque end,
     /// return `None`. Verbatim arithmetic from `Inbox::try_receive`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. The index `i` passed to `remove` is found by scanning
+    /// `self.entries` in the same call, so it always addresses a live slot.
     pub fn try_receive<F>(&mut self, matcher: F) -> Option<Entry>
     where
         F: Fn(u32, u32) -> bool,
@@ -361,6 +366,11 @@ impl DecoupledInbox {
     /// does NOT adjust the save pointer -- the caller settles the slot exactly
     /// once via `convert_signal_in_place` (inverse insert) or `discard_signal_slot`
     /// (deferred adjust). Verbatim from `Inbox::take_next_queued_signal`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. The index `i` comes from `self.entries.iter().position(..)`
+    /// in the same call, so it always addresses a live slot.
     pub fn take_next_queued_signal(&mut self) -> Option<(usize, Entry)> {
         let i = self
             .entries

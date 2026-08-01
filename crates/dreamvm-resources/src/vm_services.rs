@@ -32,6 +32,12 @@ impl VmServices {
     /// already installed. The slot is single-assignment for the life of the VM,
     /// so a second install is a caller ordering error rather than a transient
     /// failure; the handle comes back so the caller can drop or reuse it.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. On the already-installed path the rejected `Arc` is the
+    /// same `service: Arc<T>` erased to `Arc<dyn Any + Send + Sync>` a few
+    /// lines above, so downcasting it back to `T` always succeeds.
     pub fn install_logging<T>(&self, service: Arc<T>) -> Result<(), Arc<T>>
     where
         T: Any + Send + Sync,
