@@ -3,26 +3,27 @@
 - **Lever**: use a completed deterministic AOT object and manifest as an
   offline view of shared lowering and backend output, then add a live JIT view
   only when a named optimization question requires it.
-- **Status**: design note; blocked until deterministic object emission exists.
-- **Current state**: the canonical per-module artifact plan and the shared
-  completed-CLIF definition seam now include explicit value-only recipes for
-  every admitted definition shape, but DREAM has no object emitter, manifest
-  product, static-link consumer, runtime AOT registry, or AOT user workflow.
+- **Status**: active maintainer diagnostic contract; implementation remains
+  incomplete and no AOT user workflow exists.
+- **Current state**: deterministic complete-module objects and manifests,
+  generated static linking, exact runtime registration, and retained execution
+  exist for the baseline target. The missing product is a source-attributed,
+  per-definition diagnostic view and a proof that an optimization found there
+  transfers through shared lowering to live JIT code.
 - **Safe/unsafe**: object and metadata inspection is safe and offline. Reading
   finalized JIT bytes and executing them remain inside the existing
   `dreamvm-jit-cranelift/unsafe-jit` boundary.
 
-This note does not widen the [AOT program](../../plans/aot.md). AOT remains
-unavailable while the internal object path is built. This records one bounded
-diagnostic opportunity for after object emission is complete; it promises
-neither that tooling nor a delivery date.
+This note defines the diagnostic portion of the [AOT
+program](../../plans/aot.md). It remains maintainer-only and opt-in. It does not
+create a stable telemetry API or make AOT a supported user capability.
 
 ## Outcome and opportunity
 
-A deterministic per-module object would give maintainers a stable file they
-can inspect without warming a scheduler or retaining executable JIT memory.
-Together with the artifact manifest, it could answer focused questions such
-as:
+A deterministic per-module object gives maintainers a stable file they can
+inspect without warming a scheduler or retaining executable JIT memory.
+Together with the artifact manifest and the planned diagnostic sidecar, it can
+answer focused questions such as:
 
 - which typed native definitions were admitted for one exact `.beam`
   generation, and which local-call edges and catalog entries they own;
@@ -39,9 +40,15 @@ should match. ADR 0038 permits the arena-local JIT to retain a different
 relocation and code model from the baseline AOT object. The products share
 lowering; they do not necessarily share final encodings.
 
+C BEAM remains the semantic oracle and external performance comparison. Its
+assembly is optional hypothesis material, not a code-generation target. The
+purpose of this workflow is to understand and improve DREAM's own generated
+code.
+
 ## Current boundary
 
-The landed seam is enough to define an honest future comparison:
+The landed seam is enough to perform object-side inspection and define the
+remaining paired comparison:
 
 - `ArtifactModulePlan` retains the complete `PersistentArtifactKey`, orders a
   closed value-only definition graph, and identifies each definition by BEAM
@@ -55,11 +62,49 @@ The landed seam is enough to define an honest future comparison:
 - focused tests prove canonical recipe topology and matching live-compiler
   definition counts for the initial graph shapes.
 
-It is not enough to run the comparison today. There is no persistent object or
-manifest to inspect. The first comparison must stay within whatever definition
-family the initial emitter actually supports and must consume the canonical
-recipe rather than infer lowering shape from JIT compilation order. Exact
-recipe-to-lowering parity remains an object-consumer acceptance requirement.
+The complete object emitter now consumes every current recipe family and
+retains per-definition code sizes, materials, local contexts, and relocations
+in the manifest. The current gaps are more precise:
+
+- the artifact planner retains only rejected entry labels, not exact rejection
+  reasons;
+- the manifest does not retain completed CLIF, type-fact consumption, guard or
+  helper decisions, or BEAM-to-machine source ranges;
+- `DREAM_JIT_DUMP_DIR` records MFA, a process-local `FuncId`, pre-codegen CLIF,
+  and finalized bytes when a precise perf-map range is available, but it does
+  not join those values to raw-BEAM, artifact, definition-role, or recipe
+  identity; and
+- the sharing tests compare definition topology and counts, not canonical
+  completed CLIF plus semantic lowering decisions for the same definition.
+
+The implementation already carries original BEAM instruction indices through
+the `source_ips` inputs used by ordinary, recursive, fused, and tail lowering.
+Cranelift leaves compiled code in its `Context` after module definition, while
+DREAM's shared seam currently clears that context immediately. The narrow
+implementation seam is therefore to attach source locations during lowering
+and invoke an optional definition observer after `define_function` and before
+`clear_context`.
+
+## Optimization-transfer boundary
+
+The two tiers do not need one owner for every planning input. The live JIT owns
+hotness, runtime root selection, per-hook caches, and benchmark-only controls.
+AOT owns exhaustive build roots and a fixed reproducible artifact policy. The
+shared contract begins once a root and policy are selected:
+
+| Layer | Transfer expectation |
+| --- | --- |
+| Canonical graph closure, definition roles, recipes, type lattice, helper ABI, materialization, guards, and CLIF lowering | Shared changes should reach both AOT and JIT. |
+| Admission and inlining policy | Compare only under matched policy; JIT hotness and diagnostic controls may deliberately select a different graph. |
+| Cranelift target flags, relocation and code model, object sections, linking, JIT memory placement, and publication | Backend-specific; measure separately and do not infer transfer. |
+| Scheduler, mailbox, GC, term allocation, interpreter fallback, and unsupported native coverage | Outside local code generation; route the finding to the owning subsystem. |
+
+The implementation currently has separate live-JIT planning and
+`ArtifactModulePlanner` orchestration. The first sharing proof should expose
+and compare their canonical definition and decision projections under a
+matched policy. Refactor them to consume one backend-neutral lowered-definition
+set only where that removes duplicated graph, recipe, or lowering decisions;
+do not force JIT hotness or AOT reproducibility into the other tier.
 
 ## Exact reproducible comparison contract
 
@@ -90,8 +135,8 @@ Record all of the following before comparing output:
    contexts, and any planner rejection reason.
 
 A JIT `FuncId`, sanitized MFA filename, process address, or process-unique JIT
-symbol is not a durable join key. A future paired capture must map those live
-values back to the raw source identity and `NativeFunctionIdentity` above.
+symbol is not a durable join key. The paired capture must map those live values
+back to the raw source identity and `NativeFunctionIdentity` above.
 
 ### Inputs, commands, and outputs
 
@@ -100,13 +145,13 @@ build profile, feature/capability set, emitter command, workload command, and
 tool versions. Record `rustc -vV` and the versions of the object-inspection
 tools. Hash the input, manifest, object, and every retained dump.
 
-Once an object and manifest exist, the minimum offline capture for the initial
-x86_64 Linux ELF target is command-shaped as follows. The object-emitter line
-must be copied verbatim from the future internal harness; this note does not
-invent one while AOT is unavailable.
+The minimum offline capture for the initial x86_64 Linux ELF target is
+command-shaped as follows. Copy the exact current generated-build or focused
+emitter invocation into the experiment record rather than treating this
+example as an invocable public AOT interface.
 
 ```console
-# Run the future object-emission harness twice from identical inputs.
+# Run the current internal emission path twice from identical inputs.
 <exact object-emitter command for repeat-a>
 <exact object-emitter command for repeat-b>
 
@@ -154,6 +199,63 @@ Then classify the question before reading a diff:
   counters, and interleaved wall-clock evidence from the existing performance
   rigs.
 
+## Stable evidence and compiler-version evidence
+
+The diagnostic sidecar is versioned independently from the runtime manifest
+and native ABI. It has two deliberately different comparison levels:
+
+- Exact completed CLIF, VCode, machine bytes, source ranges, and relocations
+  are reproducibility evidence only when the complete persistent artifact key
+  matches, including the Cranelift version, flags, target, and codegen policy.
+- Definition identity, emission recipe, admission or rejection reason,
+  available and consumed facts, emitted or elided guards, helper calls,
+  materializations, and semantic exit paths form the stable decision record.
+  A compiler upgrade may be compared through those versioned concepts, but it
+  requires fresh structural and dynamic baselines.
+
+Ordinary CI should validate deterministic capture and AOT/JIT shared-lowering
+equivalence under one compiler identity. It should not carry golden assembly
+or fail merely because a deliberate Cranelift upgrade selects different
+instructions or registers.
+
+## Source attribution and code layout
+
+Each CLIF instruction emitted for a BEAM operation receives that operation's
+original instruction offset as a Cranelift `SourceLoc`. Compiler-generated
+instructions use explicit synthetic classes for entry and wrapper setup,
+guards, reduction accounting, yields, errors, deoptimization, and material or
+context plumbing. The compiled-code observer retains the resulting
+machine-offset ranges, VCode when requested, code bytes, frame layout, and
+relocations before DREAM clears the context.
+
+Cold layout is an optimization decision, not merely diagnostic decoration.
+Error and deopt blocks are candidates only after their source attribution is
+correct. Yield blocks are not cold by default because long-running BEAM loops
+reach them deliberately. Any `set_cold_block` change needs a named workload,
+native activation proof, and dynamic evidence.
+
+## Type and specialization evidence
+
+The diagnostic record distinguishes three evidence classes:
+
+1. **Verified bytecode facts.** Loader or lowering analysis proves the fact
+   from the exact raw BEAM generation. These facts may remove redundant checks
+   when the proof remains valid at every entry and merge.
+2. **Exact-generation facts.** Assembly or whole-module analysis proves a fact
+   only for one committed generation and its guarded call edges. The artifact
+   and dispatch generation guards bound its use; reload never inherits it
+   implicitly.
+3. **Observed profile hints.** Runtime observations may select a guarded
+   specialization, but a miss must replay correctly. The profile identity and
+   collection policy become artifact provenance whenever they can alter
+   persistent AOT output.
+
+Language-provided or application-level metadata that has not been verified
+against bytecode is a hint, not proof. It cannot remove a semantic check.
+Initially, profile-derived specializations stay keyed to one exact raw-BEAM
+generation; cross-generation profile transfer needs a separate measured and
+correctness-reviewed design.
+
 ## What offline artifacts can and cannot prove
 
 | Conclusion | Offline object + manifest | Live JIT required |
@@ -165,7 +267,7 @@ Then classify the question before reading a diff:
 | JIT warmup, admission controls, compile latency, cache behavior, or publication | No | Yes |
 | Native activation, deoptimization, yield, invalidation, and reload behavior | No | Yes |
 | Executed-path instruction counts, cycles, branch misses, and wall time | No | Yes |
-| AOT execution correctness or performance | No; not until a linked executable exists | A future live AOT run, not merely JIT |
+| AOT execution correctness or performance | No | A linked AOT run, not merely JIT |
 
 Offline disassembly can support a static path budget, as in the existing
 [ideal-code study](../ideal/README.md). It cannot establish branch frequency,
@@ -175,21 +277,21 @@ cache behavior, scheduler effects, or a speedup by itself.
 
 Advance only as far as the current optimization question needs:
 
-1. **Manual offline inspection.** After the AOT emitter exists, retain its
-   object and manifest and use `sha256sum`, `readelf`, and `objdump`. This is the
-   default and may be sufficient permanently.
-2. **One-definition extraction.** If manual output is repeatedly ambiguous,
-   add a small deterministic command or script that selects one artifact digest
-   plus entry-label/role and emits its manifest row, CLIF digest, symbol,
-   section bytes, relocations, and tool provenance. Keep the raw object as the
-   authority.
+1. **Manual offline inspection.** Retain the current object and manifest and
+   use `sha256sum`, `readelf`, and `objdump` for an immediate focused question.
+2. **One-definition extraction.** Add the planned deterministic command that
+   selects one artifact digest plus entry-label/role and emits its decision
+   record, CLIF, symbol, attributed section bytes, relocations, and tool
+   provenance. Keep the raw object as the authority.
 3. **Paired live capture.** Only for a JIT-versus-AOT codegen question, extend
    diagnostics enough to map one live JIT definition to the same raw-source and
    typed-definition identity. Reuse `DREAM_JIT_DUMP_DIR`; do not add a service
    or stable application telemetry API.
-4. **Dynamic validation.** Use the existing focused correctness tests,
+4. **Optimization-transfer proof.** Use the existing focused correctness tests,
    activation assertions, counter scripts, and quiet-host runbook to test the
-   mechanism suggested by the static diff.
+   mechanism suggested by the static diff in both AOT and JIT. Record a
+   negative result when the measured cost belongs to runtime, scheduler,
+   allocation, or native coverage instead.
 
 No stage calls for a database, background collector, web UI, generalized query
 language, long-term dump registry, or cross-host observability service.
@@ -209,6 +311,13 @@ lead. Examples include:
   callable catalog text or an internal shared body?
 - Are two identical emissions byte-for-byte stable, with the same symbols,
   section layout, relocations, and manifest graph?
+
+Select the first transfer-proof workload by profile attribution, not solely by
+its DREAM-to-OTP ratio. For example, the current ordinary `call_ext` row retires
+more instructions than OTP but fewer cycles, so instruction count alone does
+not make it a speed priority. Ring and `gen_server` remain dominated by process
+and term machinery. A useful first subject must both execute an admitted native
+definition and place meaningful samples or counters inside the selected code.
 
 Collect the smallest metric set that answers the question:
 
@@ -238,9 +347,9 @@ Stop and record a negative or indeterminate result when any of these holds:
   dashboard, always-on collector, or public diagnostics contract;
 - static inspection has no plausible dynamic consumer or cannot identify a
   specific implementation lever; or
-- the work would widen object emission solely to build introspection tooling
-  beyond the active delivery slice.
+- the work would widen native semantic coverage solely to make a diagnostic
+  example compile.
 
-The artifact is a convenient diagnostic surface only after it exists for the
-AOT product's own correctness and startup goals. Observability is not an
-independent justification for expanding AOT scope.
+The artifact is a diagnostic surface for the shared native compiler, not an
+independent justification for widening native semantic coverage or adding a
+general observability service.

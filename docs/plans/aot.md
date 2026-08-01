@@ -9,6 +9,13 @@ bytecode and relocatable IR for compatibility, tracing, and deoptimization.
 AOT changes startup and execution cost; it does not change BEAM semantics or
 make arbitrary OTP versions interchangeable.
 
+AOT also provides the deterministic inspection surface for DREAM's shared
+native compiler. Maintainers must be able to select one exact native
+definition, relate its generated code to the originating BEAM instructions and
+lowering decisions, and use that evidence to improve shared lowering. C BEAM
+remains the semantic oracle and external performance bar; matching its machine
+code is not an AOT goal.
+
 ADR 0038 owns the native ABI, artifact identity, target, and static-link
 decision. The [native-code scope](../crates/dreamvm-native-code.md) and
 [Cranelift JIT scope](../crates/dreamvm-jit-cranelift.md) own the current
@@ -360,6 +367,62 @@ ownership and publication invariants that C BEAM does not expose.
 - [ ] Decide whether the evidence justifies a supported public AOT workflow;
   until then keep all user-facing capability claims absent.
 
+### A5 - native-code observability and shared optimization loop
+
+The deterministic AOT product is the stable microscope for DREAM's own native
+pipeline. This track does not require AOT and JIT machine bytes to match. It
+requires exact source and definition identity, shared lowering provenance, and
+enough source attribution to explain the code DREAM generated. Improvements
+before the object/JIT backend split should normally reach both tiers; final
+relocation, linking, memory placement, and code-model differences remain
+backend-owned.
+
+- [x] Promote the
+  [AOT/JIT code-generation comparison](../perf/experiments/aot-jit-codegen-comparison.md)
+  from a blocked design note to the current diagnostic contract. Keep the
+  workflow maintainer-only and opt-in.
+- [ ] Add a versioned per-definition diagnostic sidecar without expanding the
+  runtime manifest or native ABI. Record exact raw-BEAM and artifact identity,
+  MFA navigation data, entry label, native role, emission recipe, admission or
+  rejection reason, available and consumed type facts, emitted and elided
+  guards, helper calls, materializations, reduction/yield/deopt paths, CLIF,
+  backend VCode, machine bytes, source ranges, code size, frame information,
+  and relocations when the selected backend exposes them.
+- [ ] Attribute lowered instructions to original BEAM instruction offsets.
+  Reuse the source-IP vectors already carried by ordinary, recursive, fused,
+  and tail lowering, attach Cranelift source locations before instructions are
+  built, and capture the compiled-code metadata after definition but before
+  the shared context is cleared. Compiler-generated prologue, wrapper, guard,
+  reduction, yield, error, and deopt code needs explicit synthetic attribution.
+- [ ] Add a deterministic one-definition inspector selected by exact artifact
+  identity plus entry-label/role, with MFA as a human navigation aid. It should
+  emit the smallest useful BEAM, CLIF, VCode, disassembly, relocation, and
+  decision view and retain hashes plus exact tool/compiler provenance.
+- [ ] Strengthen the sharing proof. For the same raw BEAM, definition identity,
+  emission recipe, shared policy, and compiler identity, compare canonical
+  completed CLIF and the semantic decision record produced through AOT and JIT
+  front halves. Do not compare final object bytes with live JIT bytes. Move
+  toward one backend-neutral lowered-definition set consumed by both adapters
+  when that removes duplicated admission or orchestration decisions.
+- [ ] Prove the workflow on one current code-generation residual: profile a
+  named workload, select an executed native definition, attribute a concrete
+  cost to BEAM and lowering decisions, make one shared change, prove semantic
+  and tier activation, and retain counter plus interleaved wall evidence for
+  both AOT and JIT. A runtime, scheduler, allocation, or native-coverage gap is
+  a valid negative result and must be routed to its owning subsystem rather
+  than forced into generated-code work.
+- [ ] Keep diagnostic stability honest. Exact CLIF, VCode, and bytes are
+  reproducibility evidence only under the same Cranelift version and complete
+  flag set, both already represented by artifact identity. Across compiler
+  upgrades, compare versioned semantic decisions and rebaseline structural and
+  dynamic metrics; do not add golden assembly to ordinary CI.
+- [ ] Classify specialization evidence before it changes lowering. Verified
+  bytecode facts may remove checks. Exact-generation facts may specialize only
+  that generation. Observed runtime types are hints that require guards and
+  correct replay. Any profile or external fact set that can change persistent
+  AOT output must have exact provenance in artifact identity; unverified
+  language metadata cannot justify an unguarded semantic assumption.
+
 ## Current implementation boundary
 
 The codebase has an exact raw-source identity, deterministic persistent key and
@@ -560,9 +623,9 @@ through typed bytecode against pinned C BEAM.
 Broader runtime-semantic certification remains open.
 
 [AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
-defines a bounded maintainer use for deterministic artifacts as an offline
-introspection surface. That note does not reopen this program or make AOT
-available.
+defines the maintainer-only diagnostic contract for deterministic artifacts as
+an offline introspection surface and for focused live-JIT pairing. It does not
+make AOT available to users.
 
 ## Completion gates
 
@@ -575,5 +638,9 @@ available.
   artifacts take a typed non-native fallback without corrupting code state.
 - [ ] Differential tests preserve BEAM behavior and scheduler accounting; AOT never
   becomes the only representation required to run a module.
+- [ ] One exact definition can be traced from BEAM instructions and type facts
+  through shared lowering to annotated native code, and a focused experiment
+  proves that an optimization found through that surface reaches both AOT and
+  JIT or correctly attributes the gap to another subsystem.
 - [ ] Public AOT documentation appears only when a supported build-and-run workflow
   exists. Until then, maintainer docs describe it explicitly as internal.
