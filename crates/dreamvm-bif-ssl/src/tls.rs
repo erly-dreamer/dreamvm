@@ -4404,6 +4404,11 @@ enum SocketVictim {
 ///
 /// OTP releases the fd from the `ssl_connection` owner-monitor terminate path
 /// when the owning process goes down.
+///
+/// # Panics
+///
+/// Panics if `registry`'s socket or listener mutex is poisoned, which only
+/// happens if a prior holder of that lock panicked while it was held.
 pub fn close_owned_sockets_for_owner(
     registry: &TlsRegistry,
     owner: &dreamvm_term::Pid,
@@ -4524,6 +4529,11 @@ pub fn close_owned_sockets_for_owner(
 /// migration-grant predicate ANDs this with the TCP/UDP socket-pins, the
 /// port-pin, and `Process::is_migratable`. Same owner-match scan as
 /// [`close_owned_sockets_for_owner`]; short-circuits on the first match.
+///
+/// # Panics
+///
+/// Panics if `registry`'s socket or listener mutex is poisoned, which only
+/// happens if a prior holder of that lock panicked while it was held.
 pub fn any_socket_owned_by(registry: &TlsRegistry, owner: &dreamvm_term::Pid) -> bool {
     let owns_socket = registry
         .sockets
