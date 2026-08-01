@@ -440,6 +440,39 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   `IfaceProvider::get_ifaces` returns `Vec<if_addrs::Interface>`, which
   the gate will never see because `if_addrs` is not a workspace crate.
 
+  *Measured 2026-08-01, against the committed rustdoc-json corpus.* The
+  blind spot is **total, not partial**: a trait defined in the crate
+  being analysed is fully checked (its methods are ordinary `function`
+  items in the same index), and a foreign re-exported trait is checked
+  not at all -- its body is absent from the re-exporting crate's JSON
+  entirely, and `reexports.rs`'s `crate_id != 0` skip would drop it even
+  if rustdoc inlined it. The same gap covers associated-type bounds and
+  defaults, associated consts, the trait's own generic params, and its
+  supertraits; associated-type bounds alone are 26 of the lines below.
+
+  **69 crates re-export a foreign workspace trait across 84 use-sites;
+  62 carry at least one gap; a naive fix adds 257 ledger lines** -- a
+  16-line ledger becomes ~273. `--write-baseline` cannot absorb that:
+  new entries are stamped `todo:unreviewed`, which `report()` rejects,
+  so all 257 verdicts are hand-written by construction.
+
+  The hard part is policy, not code. The eleven deliberately-left
+  clients above are not eleven any more: **~152 of the 257 (59%)** are
+  BIF clients in exactly that position, and their exemption reasons
+  cannot honestly be copy-pasted -- `erly-cluster-fanout`, whose doctest
+  spells `erly_erldist::Adapter` in full, is not the same case as
+  `erly-cprof-blocking`. The other ~105 are the `NodeSubstrate` family
+  and are genuine authoring surface that should be fixed with root
+  `pub use`s.
+
+  Two constraints on sequencing. A **transitivity depth policy** is
+  needed if a re-exported trait's method returns another workspace
+  trait; depth-1 is the defensible default and is what the 257
+  measures. And the ledger merge-driver below is a **prerequisite, not
+  a sibling** -- landing 257 lines into a file that already conflicts on
+  every rebase, while parallel waves are in flight, is the shape that
+  cost four painful rebases last time.
+
 - **`todo:pre-dates-the-gate` is checked against `main`'s tip, not the
   merge-base.** Any branch whose base predates a ledger change goes red
   reporting entries it did not touch. Two waves of the burn-down each
@@ -468,6 +501,66 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   `-blocking` / `-tokio` pairs, and record it under ADR 0017. Survey the
   other families first -- the majority pattern is evidence about what
   the workspace actually decided.
+
+  *Surveyed 2026-08-01; the policy is now decided and the survey says
+  the majority pattern is drift, not a decision.* ADR 0017 commits to
+  forwarding the sans-io sibling's **typed shapes**. It never mentions
+  encoders or decoders, so `erly-supervisor-blocking`'s citation of it
+  for the `encode_*` / `parse_*` set -- repeated in its scope doc -- is
+  a misattribution. The `encode_*` / `parse_*` question splits 7 crates
+  to 4 across the workspace, but only the minority ever wrote down a
+  reason (`docs/crates/erly-file-blocking.md`), and **no in-tree code,
+  test or doctest calls any of the 393 forwarded function names through
+  a client crate.**
+
+  **The rule**: a client makes nameable at its own root the
+  reflexive-transitive closure of workspace types reachable through its
+  own public API -- every type in its signatures, plus every type
+  reachable as a public field or variant payload of one of those -- and
+  forwards nothing else from its codec. Codec *functions* are not
+  forwarded: a caller driving the codec directly has taken the codec
+  dependency deliberately, which is the point of the split. Forward at
+  the path the client's own signature prints, so the `erly-cluster`
+  two-names-for-one-type test is inherited rather than contradicted.
+
+  Not forwarded, each for its own reason: `RpcEnvelope` (the encoders'
+  return type, in no client signature; 21 crates carry it as pure
+  surplus, three of them while forwarding zero of the encoders that
+  return it); the codec error enum where the client wraps it via `From`
+  and never surfaces it; sans-io-only machinery the client does not
+  drive; and a type already bound at the root by a pinning `pub type`
+  alias, which the nine host-crate ledger entries already settle.
+
+  **`erly-supervisor` is the only BIF-codec family whose siblings
+  disagree, and both are wrong.** `erly-supervisor-blocking` does not
+  forward `ChildStart`, and `ChildSpec`'s only constructor takes one --
+  so a consumer holding only that crate **cannot call
+  `start_child_typed` at all**. `erly-supervisor-tokio` does not forward
+  `ChildModules`, a public field of the forwarded `ChildInfo`, so a
+  consumer cannot destructure one it was handed.
+  `erly-rpc-{blocking,tokio}` is a second instance of the same shape.
+
+  Land it in two commits. **Phase 1 is additive**: the 16
+  closure-reachable names across 10 crates, which are real consumer
+  holes and should not wait behind a policy rollout. **Phase 2 is
+  subtractive**: the 393 function names, the 21 surplus `RpcEnvelope`s
+  and the one surplus `SupervisorError`. Held apart because it removes
+  public API -- permitted pre-1.0, but not something to bury in the same
+  commit as a fix for an unusable function.
+
+  Phase 2 is also not enforceable by `check-reexports` as built: the
+  `crate_id != 0` skip means the fields and variants of a foreign
+  re-exported type are never scanned. That is the **same loader** the
+  trait blind spot above needs, so the two land together, behind the
+  merge-driver. Phase 1 only adds `pub use` lines and cannot make the
+  gate louder, so it is free to go first.
+
+  Three scope docs already state claims their code contradicts and need
+  rewriting under either policy: `erly-supervisor-blocking.md` (both its
+  re-export section and a signature it spells
+  `spec: &erly_supervisor::ChildSpec` where the code has `&ChildSpec`)
+  and `erly-supervisor-tokio.md`, which claims to match the blocking
+  sibling and demonstrably does not.
 
 - **`erly_net_kernel::NodeName` should be renamed.** It is the
   `net_kernel:nodename/0` reply enum (`Named(Atom) | Ignored`), sharing
