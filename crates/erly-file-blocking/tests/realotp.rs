@@ -58,17 +58,23 @@ fn file_live_against_real_otp() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    // -- read_file("/etc/hostname") -> Ok with non-empty bytes ending in '\n' --
+    // -- read_file over a file this test wrote --
+    //
+    // Content assertions belong on a file the test controls. `/etc/hostname`
+    // is still read below, because reading a path OTP resolves rather than
+    // one we just created is worth covering, but nothing here may depend on
+    // what a given host put in it: a container image can ship it empty, and
+    // "non-empty, ends with a newline" was a host fact dressed up as an
+    // invariant.
+    let root = tempfile::tempdir().expect("temporary root");
+    let fixture_path = root.path().join("known.txt");
+    let known: &[u8] = b"first line\nsecond line\n";
+    live.write_file(path_str(&fixture_path), known)
+        .expect("write_file known.txt");
     let bytes = live
-        .read_file("/etc/hostname")
-        .expect("read_file /etc/hostname");
-    eprintln!("read_file /etc/hostname: {} bytes", bytes.len());
-    assert!(!bytes.is_empty(), "/etc/hostname should be non-empty");
-    assert_eq!(
-        bytes.last().copied(),
-        Some(b'\n'),
-        "/etc/hostname should end with a newline"
-    );
+        .read_file(path_str(&fixture_path))
+        .expect("read_file known.txt");
+    assert_eq!(bytes, known, "read_file returns exactly what was written");
 
     // -- read_file("/nonexistent/xyzzy") -> typed Enoent error --
     let err = live
@@ -104,24 +110,40 @@ fn file_live_against_real_otp() {
     // decoder, constructed-input tests that author-chose the field,
     // realotp test the only thing that surfaces the divergence.
     let info = live
-        .read_file_info("/etc/hostname")
-        .expect("read_file_info /etc/hostname");
-    eprintln!("read_file_info /etc/hostname: {info:?}");
+        .read_file_info(path_str(&fixture_path))
+        .expect("read_file_info known.txt");
+    eprintln!("read_file_info known.txt: {info:?}");
     assert_eq!(
         info.file_type,
         Some(FileType::Regular),
+        "a written file is a regular file"
+    );
+    assert_eq!(
+        info.size.expect("OTP should report a size"),
+        known.len() as u64,
+        "size is the exact byte count this test wrote, not merely non-zero"
+    );
+
+    // The same read against a path OTP resolves rather than one we created.
+    // Only the shape is asserted: an empty `/etc/hostname` is legal.
+    let host_info = live
+        .read_file_info("/etc/hostname")
+        .expect("read_file_info /etc/hostname");
+    eprintln!("read_file_info /etc/hostname: {host_info:?}");
+    assert_eq!(
+        host_info.file_type,
+        Some(FileType::Regular),
         "/etc/hostname should be a regular file"
     );
-    let size = info.size.expect("OTP should report /etc/hostname size");
-    assert!(size > 0, "/etc/hostname should have size > 0 (got {size})");
-    // Bytes read by read_file/1 should match the size reported here;
-    // we already retrieved the bytes above.
+    let host_bytes = live
+        .read_file("/etc/hostname")
+        .expect("read_file /etc/hostname");
     assert_eq!(
-        size as usize,
-        bytes.len(),
-        "size from read_file_info ({}) should match bytes read ({})",
-        size,
-        bytes.len()
+        host_info
+            .size
+            .expect("OTP should report /etc/hostname size") as usize,
+        host_bytes.len(),
+        "size from read_file_info should match bytes read"
     );
     // /etc/hostname is owned by root (uid 0) on every distribution we
     // know of. links is 1 for a regular file with no hardlinks. mode
