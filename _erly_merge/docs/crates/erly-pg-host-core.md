@@ -467,7 +467,7 @@ crate docs for the full drive-loop sketches.
 
 ## Test strategy
 
-- **`erly-pg-host-core/tests/membership.rs`** (21 tests): drive `PgHost`
+- **`erly-pg-host-core/tests/membership.rs`** (22 tests): drive `PgHost`
   through `StubSubstrate` (node-agnostic, keeping the core free of any
   concrete-Node dependency even in tests). Covers join, leave, join_many
   (including the empty-batch no-op), leave_many (atomicity + batched
