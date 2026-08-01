@@ -37,3 +37,11 @@ toml = { workspace = true }
 unsafe_code = "deny"
 missing_docs = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(loom)'] }
+
+# A crate with its own [lints.rust] table does not carry `[lints]
+# workspace = true`, so it inherits nothing from [workspace.lints.clippy]
+# either. Restate the doc-comment lints here explicitly; keep in sync with
+# the workspace root.
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
