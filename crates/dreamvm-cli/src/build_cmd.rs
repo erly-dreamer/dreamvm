@@ -4895,6 +4895,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum StaticExecutionExpectation {
         Native,
+        NativeGcRootCertified,
         NativeThreeModeCertified,
         NativeThreeModeReductionCertified,
         Deoptimized,
@@ -5166,19 +5167,34 @@ mod tests {
         }
         let bif_table = crate::build_bif_table();
         let lowered = dreamvm_ir::lower(&repr, &crate::IrAtomLowerer(&atoms), &bif_table).unwrap();
-        let arity = u32::try_from(case.args.len()).expect("static execution case arity fits u32");
-        let retained = lowered
+        let invocation_arity =
+            u32::try_from(case.args.len()).expect("static execution case arity fits u32");
+        let retained_candidates = lowered
             .functions
             .iter()
-            .find(|function| {
-                function.name.atom().as_str() == case.retained_function && function.arity == arity
+            .filter(|function| function.name.atom().as_str() == case.retained_function)
+            .collect::<Vec<_>>();
+        let retained = retained_candidates
+            .iter()
+            .copied()
+            .find(|function| function.arity == invocation_arity)
+            .or(match retained_candidates.as_slice() {
+                [only] => Some(*only),
+                _ => None,
             })
             .unwrap_or_else(|| {
                 panic!(
-                    "{} must contain retained {}/{}",
-                    case.fixture, case.retained_function, arity
+                    "{} must identify one retained {}; invoked arity={}, candidate arities={:?}",
+                    case.fixture,
+                    case.retained_function,
+                    invocation_arity,
+                    retained_candidates
+                        .iter()
+                        .map(|function| function.arity)
+                        .collect::<Vec<_>>(),
                 )
             });
+        let arity = retained.arity;
         let artifact_root = generated.join(".dreamvm/aot");
         let manifest_directory = artifact_root.join("manifests");
         let manifest_paths = if manifest_directory.is_dir() {
@@ -5601,6 +5617,16 @@ mod tests {
                  \x20   assert!(after > before,\n\
                  \x20       \"retained entry invoked but deoptimized\");\n"
             }
+            StaticExecutionExpectation::NativeGcRootCertified => {
+                "\x20   assert!(attempts_after > attempts_before,\n\
+                 \x20       \"retained self-tail entry was not invoked\");\n\
+                 \x20   assert!(after > before,\n\
+                 \x20       \"retained self-tail entry did not complete natively\");\n\
+                 \x20   assert!(\n\
+                 \x20       gc_collections_after > gc_collections_before,\n\
+                 \x20       \"allocation pressure did not complete a scheduler GC\",\n\
+                 \x20   );\n"
+            }
             StaticExecutionExpectation::NativeThreeModeReductionCertified => {
                 "\x20   assert!(attempts_after > attempts_before,\n\
                  \x20       \"retained entry was not invoked\");\n\
@@ -5636,6 +5662,30 @@ mod tests {
             }
         };
         let current_call_source = match case.execution {
+            StaticExecutionExpectation::NativeGcRootCertified => {
+                "\x20   let mut scheduler = vm.build_persistent_scheduler();\n\
+                 \x20   let module_name = scheduler.atom_table()\n\
+                 \x20       .intern(\"__MODULE__\").unwrap();\n\
+                 \x20   let function = scheduler.atom_table()\n\
+                 \x20       .intern(\"__FUNCTION__\").unwrap();\n\
+                 \x20   let module = scheduler.module_table()\n\
+                 \x20       .get(&module_name).unwrap().as_ref().clone();\n\
+                 \x20   let gc_accounting = scheduler\n\
+                 \x20       .vm_registries().gc_accounting.clone();\n\
+                 \x20   let gc_collections_before = gc_accounting.totals().0;\n\
+                 \x20   let pid = scheduler.spawn(\n\
+                 \x20       module,\n\
+                 \x20       dreamvm_sched::EntryPoint {\n\
+                 \x20           function,\n\
+                 \x20           args: vec![\n\
+                 __ARGS__\
+                 \x20           ],\n\
+                 \x20       },\n\
+                 \x20       dreamvm_sched::SpawnOpts::default(),\n\
+                 \x20   );\n\
+                 \x20   let current = scheduler.run_entry(&pid).unwrap();\n\
+                 \x20   let gc_collections_after = gc_accounting.totals().0;\n"
+            }
             StaticExecutionExpectation::NativeThreeModeReductionCertified => {
                 "\x20   let current_insertions_before =\n\
                  \x20       dreamvm_jit_cranelift::jit_cache_insertions();\n\
@@ -5981,6 +6031,23 @@ mod tests {
             local_context_role: None,
             exact_source_fallback: true,
             execution: StaticExecutionExpectation::NativeThreeModeReductionCertified,
+        });
+    }
+
+    #[test]
+    fn generated_static_catalog_preserves_retained_x_roots_across_forced_gc() {
+        generated_static_catalog_executes_case(StaticExecutionCase {
+            fixture: "alloc_pressure_probe",
+            retained_function: "build",
+            run_function: "aot_run",
+            args: &[],
+            expected_result: "20000",
+            artifact: StaticArtifactExpectation::RetainedEntry,
+            required_material_kind: None,
+            entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
+            local_context_role: None,
+            exact_source_fallback: false,
+            execution: StaticExecutionExpectation::NativeGcRootCertified,
         });
     }
 

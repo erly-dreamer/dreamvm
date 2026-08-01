@@ -621,6 +621,18 @@ self-tail backedges contribute hotness observations, so the cold calls stop
 before the backedge rather than compiling during the first scheduler-scale
 invocation.
 
+A separate generated-release proof covers root ownership at the scheduler GC
+boundary. Retained `alloc_pressure_probe:build/2` carries its growing list in
+X1 through a self-tail loop folded into one ordinary retained entry. The
+20,000-cell allocation burst forces slot return and collection; VM accounting
+must record a completed GC, retained attempts and completions must both
+increase, and the stable list length `20000` must match pinned C BEAM.
+Process-local `minor_gcs` values vary with launch context and are not the
+differential oracle. This ordinary entry does not publish the typed-hot fused
+resume handle counted by `static_entry_native_resumes`, so that counter is
+intentionally outside this proof. The result certifies this X-root shape only.
+Heap-in-Y fused continuation roots and broader Y-register coverage remain open.
+
 Recursive SCC execution uses bounded bursts with a conservative per-call cost
 estimate. The bounded `mf/1` and `ta/1` completion paths above are exact. Deeper
 burst and yield paths are preemptible and fair, but their accounting is not yet

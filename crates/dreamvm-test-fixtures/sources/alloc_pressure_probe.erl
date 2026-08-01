@@ -3,10 +3,10 @@
 %% Purpose: build a large list within a single burst of execution (a
 %% tail-recursive cons loop, no yielding BIF calls between cells) so the
 %% process's young generation would grow unbounded mid-slot without the
-%% allocation-pressure trigger.  Returns the minor_gcs count before and after
-%% the build plus the list length, so the oracle can assert that a GC fired
-%% DURING the build (minor_gcs strictly increased) rather than only after the
-%% whole list was consed.
+%% allocation-pressure trigger.  run/0 returns process-local minor_gcs cadence
+%% diagnostics plus the list length.  aot_run/0 returns only the stable list
+%% length for generated-release differential coverage; VM GC accounting proves
+%% independently that DREAM completed a collection during that run.
 %%
 %% C BEAM runs `erts_garbage_collect` from the `test_heap`/`HAlloc` overflow
 %% path whenever a heap allocation would exceed the young generation, not only
@@ -19,12 +19,13 @@
 %%
 %% API:
 %%   run/0 -> {MinorGcsBefore, MinorGcsAfter, ListLen}
+%%   aot_run/0 -> ListLen
 %%
 %% Only uses instructions supported by dreamvm-interp:
 %%   is_eq_exact, is_lt, gc_bif(-), put_list (cons), move, call_only, call_ext
 %%   (process_info/2, length/1), return, get_hd, get_tl.
 -module(alloc_pressure_probe).
--export([run/0]).
+-export([run/0, aot_run/0]).
 
 run() ->
     Pid = self(),
@@ -37,6 +38,11 @@ run() ->
     {garbage_collection, GcInfoAfter} = process_info(Pid, garbage_collection),
     MinGcsAfter = get_minor_gcs(GcInfoAfter),
     {MinGcsBefore, MinGcsAfter, length(List)}.
+
+%% Generated-release proof entry.  OTP's process-local minor_gcs values vary
+%% with launch context, while the complete live-list result is stable.
+aot_run() ->
+    length(build(20000, [])).
 
 %% build(N, Acc) -> list()
 %% Prepend N..1 onto Acc, one cons per step.
