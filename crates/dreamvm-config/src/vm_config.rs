@@ -1832,6 +1832,19 @@ impl EnvOverrides {
     /// Empty variables are treated as unset. A malformed recognized value is
     /// returned as [`ConfigError::BadEnvironmentValue`] instead of quietly
     /// selecting a lower-precedence value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::BadEnvironmentValue`] naming the offending
+    /// variable when: a set variable is not valid UTF-8; `DREAM_LOG_LEVEL`
+    /// is not an OTP logger level; `DREAM_LOG_FORMAT` is not `text` or
+    /// `json`; `ERL_CRASH_DUMP_SECONDS`, `ERL_DIST_PORT`, or
+    /// `ERL_EPMD_PORT` does not parse as the expected integer type;
+    /// `ERL_EPMD_ADDRESS` (combined with `ERL_EPMD_PORT`) does not form a
+    /// valid IPv4 socket address; `RELEASE_DISTRIBUTION` is not `name`,
+    /// `sname`, or `none`; `DREAM_HEALTH_BIND` does not parse as a
+    /// `host:port` socket address; or `DREAM_COOKIE_MODE` /
+    /// `DREAM_EPMD_MODE` does not match a recognized mode name.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_env_with(|name| std::env::var_os(name))
     }
@@ -2089,6 +2102,11 @@ fn pick<T: Clone>(sources: [&Option<T>; 3], default: T) -> T {
 ///
 /// Each field is resolved independently; there is no
 /// "all-or-nothing" coupling between fields.
+///
+/// # Panics
+///
+/// Never panics. The health-probe default-bind fallback parses the fixed
+/// literal `"127.0.0.1:9090"` as a `SocketAddr`, which always succeeds.
 pub fn resolve(
     cli: &CliOverrides,
     env: &EnvOverrides,

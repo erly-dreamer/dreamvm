@@ -566,6 +566,13 @@ fn scheduler_bind_type_arg<'a>(name: &'a str, first_arg: Option<&'a String>) -> 
 ///
 /// OTP's `erlexec.c` emits its own `fprintf(stderr, ...)` warnings on some
 /// unknown flags; this is the DREAM equivalent.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::UnrecognizedVmFlag`] naming the first entry in
+/// `unknown` when `DREAM_STRICT_VM_FLAGS=1` is set in the process
+/// environment. Otherwise every unknown flag is logged and this always
+/// returns `Ok(())`.
 pub fn report_unrecognized_vm_flags(unknown: &[String]) -> Result<(), ConfigError> {
     let strict = std::env::var("DREAM_STRICT_VM_FLAGS")
         .map(|v| v == "1")
@@ -714,6 +721,12 @@ pub fn vm_arg_value<'a>(args: &'a VmArgs, name: &str) -> Option<&'a str> {
 /// conflict as a hard error while quiet paths ignore it. The boot path stores
 /// the `Ok(Some(_))` / `Ok(None)` result into
 /// [`super::DistConfig::epmd_module`].
+///
+/// # Errors
+///
+/// Returns [`ConfigError::EpmdModuleConflict`] when both `-kernel
+/// epmd_module Mod` and `-epmd_module Mod` are present in `args`, mirroring
+/// OTP's `{invalid_configuration, ...}` rejection of specifying both.
 pub fn resolve_epmd_module(args: &VmArgs) -> Result<Option<String>, ConfigError> {
     // `-kernel epmd_module Mod`: scan every `-kernel` flag's args as sequential
     // `Par Val` pairs (OTP's `-Application Par1 Val1 Par2 Val2 ...` form) and

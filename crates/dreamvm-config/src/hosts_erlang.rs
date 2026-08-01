@@ -147,6 +147,14 @@ fn candidate_dirs() -> Vec<PathBuf> {
 /// semantics. A parse error on a found file is also returned.
 ///
 /// The search path is the current directory followed by `$HOME`.
+///
+/// # Errors
+///
+/// Returns [`HostsErlangError::Io`] when reading a candidate path fails with
+/// anything other than "not found" or "not a directory" (those two kinds are
+/// treated as "no file here" and the search continues), and
+/// [`HostsErlangError::Parse`] or [`HostsErlangError::NotAnAtom`] when the
+/// first file found does not parse as a list of dot-terminated atoms.
 pub fn read_hosts_erlang() -> Result<Vec<String>, HostsErlangError> {
     for dir in candidate_dirs() {
         let path = dir.join(".hosts.erlang");
