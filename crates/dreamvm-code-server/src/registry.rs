@@ -840,7 +840,7 @@ impl CodeServer {
         if token.code_server_id != self.code_server_id {
             return Err(PendingModuleError::StaleCandidate { module: name });
         }
-        let (result, interception_module, attributes) = {
+        let (result, interception_module, vsn) = {
             let entry =
                 self.modules
                     .get_mut(&name)
@@ -892,18 +892,24 @@ impl CodeServer {
                 LoadResult::Loaded
             };
             let interception_module = candidate.info.name.as_str().to_owned();
-            let attributes = candidate.module.metadata.attributes.clone();
+            // Extract the version before the module moves, rather than cloning
+            // the whole attributes term to read one field out of it later.
+            let vsn = crate::nif_interception::vsn_from_attributes(
+                candidate
+                    .module
+                    .metadata
+                    .attributes
+                    .as_ref()
+                    .map(|attributes| attributes.as_term()),
+            );
             entry.curr = Some(candidate.module);
             entry.info = Some(candidate.info);
             entry.source_path = candidate.source_path;
             entry.nif = candidate.nif;
-            (result, interception_module, attributes)
+            (result, interception_module, vsn)
         };
 
-        self.note_nif_interception(
-            &interception_module,
-            attributes.as_ref().map(|attributes| attributes.as_term()),
-        );
+        self.note_nif_interception(&interception_module, vsn.as_deref());
         if let Some(started) = started {
             let outcome = match &result {
                 LoadResult::Loaded => "loaded",
@@ -994,7 +1000,7 @@ impl CodeServer {
     ///
     /// No-op for any module not in [`crate::nif_interception`], the common
     /// case, one cheap linear scan of a handful of static entries.
-    fn note_nif_interception(&mut self, module: &str, attributes: Option<&dreamvm_term::Term>) {
+    fn note_nif_interception(&mut self, module: &str, vsn: Option<&str>) {
         let Some(entry) = crate::nif_interception::by_module(module) else {
             return;
         };
@@ -1012,13 +1018,13 @@ impl CodeServer {
         // Drift is a real per-load signal (a drifted reload is worth re-flagging),
         // so it is not gated on first_seen -- but it only fires for a module that
         // carries a range-checkable `-vsn`; an implicit MD5 vsn stays silent.
-        if let Some(vsn) = crate::nif_interception::vsn_from_attributes(attributes)
-            && entry.verified_against.is_drift(&vsn)
+        if let Some(vsn) = vsn
+            && entry.verified_against.is_drift(vsn)
         {
             tracing::warn!(
                 package = entry.package,
                 module,
-                loaded_vsn = vsn.as_str(),
+                loaded_vsn = vsn,
                 verified_against = entry.verified_against.provenance,
                 "Native NIF interception: loaded module version is outside the \
                  verified-against range; native kernels may not match this \

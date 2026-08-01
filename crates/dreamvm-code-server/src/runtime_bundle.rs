@@ -370,24 +370,27 @@ fn validate_parsed_runtime_archive<R: Read + Seek>(
         let entry = zip
             .by_index(position)
             .map_err(|error| RuntimeArchiveError::InvalidZip(error.to_string()))?;
-        let path = entry.name().to_string();
-        if !valid_runtime_path(&path) {
-            return Err(RuntimeArchiveError::InvalidPath(path));
+        let path = entry.name();
+        if !valid_runtime_path(path) {
+            return Err(RuntimeArchiveError::InvalidPath(path.to_owned()));
         }
         let unix_mode = entry.unix_mode().unwrap_or(0);
         if entry.is_dir() || (unix_mode & 0o170000 != 0 && unix_mode & 0o170000 != 0o100000) {
-            return Err(RuntimeArchiveError::NonRegularFile(path));
+            return Err(RuntimeArchiveError::NonRegularFile(path.to_owned()));
         }
-        if !paths.insert(path.clone()) {
-            return Err(RuntimeArchiveError::DuplicatePath(path));
-        }
+        // `lib/<app>/ebin/<file>`, walked rather than collected: a full OTP or
+        // Elixir archive carries tens of thousands of entries and each one was
+        // building a vector to read four slots out of.
+        let mut parts = path.split('/');
+        has_ebin |= parts.next() == Some("lib")
+            && parts.next().is_some_and(|app| !app.is_empty())
+            && parts.next() == Some("ebin")
+            && parts.next().is_some_and(|file| !file.is_empty())
+            && parts.next().is_none();
 
-        let parts: Vec<_> = path.split('/').collect();
-        has_ebin |= parts.len() == 4
-            && parts[0] == "lib"
-            && parts[2] == "ebin"
-            && !parts[1].is_empty()
-            && !parts[3].is_empty();
+        if !paths.insert(path.to_owned()) {
+            return Err(RuntimeArchiveError::DuplicatePath(path.to_owned()));
+        }
     }
 
     if !has_ebin {

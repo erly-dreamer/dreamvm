@@ -65,6 +65,20 @@ impl AsRef<[u8]> for BlobBytes {
 /// The cached, parsed-once ZIP reader over the embedded blob.
 pub(crate) type CachedArchive = zip::ZipArchive<Cursor<BlobBytes>>;
 
+/// Render bytes as lowercase hex into one exactly-sized allocation.
+///
+/// Shared by every digest surface in the crate so provenance strings agree on
+/// their spelling and none of them formats a byte at a time.
+pub(crate) fn hex_lowercase(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[usize::from(byte >> 4)] as char);
+        output.push(DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    output
+}
+
 /// The two entry kinds an embedded archive can expose.
 ///
 /// Runtime and application archives contain regular files. Directories are
@@ -320,12 +334,7 @@ impl EmbeddedArchive {
     /// file tree. Generated build provenance and `dreamvm doctor` use the same
     /// digest so a copied executable can verify which archive it carries.
     pub fn sha256(&self) -> String {
-        let digest = self.sha256_bytes();
-        let mut output = String::with_capacity(64);
-        for byte in digest {
-            output.push_str(&format!("{byte:02x}"));
-        }
-        output
+        hex_lowercase(&self.sha256_bytes())
     }
 
     /// SHA-256 of the exact compressed archive bytes in canonical byte form.
@@ -507,11 +516,19 @@ impl EmbeddedArchive {
         self.with_archive(|zip| {
             let mut dirs = std::collections::BTreeSet::new();
             for name in zip.file_names() {
-                // Match `lib/<app>/ebin/<file>` -> `lib/<app>/ebin`.
-                let parts: Vec<&str> = name.split('/').collect();
-                if parts.len() >= 4 && parts[0] == "lib" && parts[2] == "ebin" {
-                    dirs.insert(format!("lib/{}/ebin", parts[1]));
+                // Match `lib/<app>/ebin/<file>` -> `lib/<app>/ebin`. Walking the
+                // components without collecting them keeps a full OTP archive's
+                // tens of thousands of entries from each allocating a vector
+                // that is read three times and dropped.
+                let mut parts = name.split('/');
+                if parts.next() != Some("lib") {
+                    continue;
                 }
+                let Some(app) = parts.next() else { continue };
+                if parts.next() != Some("ebin") || parts.next().is_none() {
+                    continue;
+                }
+                dirs.insert(format!("lib/{app}/ebin"));
             }
             Some(
                 dirs.into_iter()
@@ -547,11 +564,12 @@ impl EmbeddedArchive {
                 any = true;
                 // The first path component under `prefix` is the immediate child
                 // (a file when it is the whole suffix, else a subdirectory).
-                let child = suffix.split('/').next().unwrap_or(suffix);
-                children.insert(child.to_string());
+                // Borrowed until de-duplication, so a directory holding many
+                // files pays one allocation rather than one per file.
+                children.insert(suffix.split('/').next().unwrap_or(suffix));
             }
             // A path that matches no entry is not a directory in the archive.
-            any.then(|| children.into_iter().collect())
+            any.then(|| children.into_iter().map(str::to_owned).collect())
         })
     }
 
