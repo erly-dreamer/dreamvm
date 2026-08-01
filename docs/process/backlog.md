@@ -990,6 +990,43 @@ trigger.
     `erly_pg_host_tokio::PgHost` is only the alias
     `PgHost<erly_node_tokio::AsyncMailbox>`. DREAM wants
     `erly_pg_host_core::PgHost<HostMailbox>`.
+
+    **The type parameter is not sufficient, and this is the correction that
+    matters most (found 2026-08-01, before any code was written).** `PgHost`'s
+    only constructor is `with_substrate`, which takes its identity from
+    `substrate.spawn_local`. On `DreamSubstrateTx` that call mints an identity
+    and *nothing else* -- no `ProcessTable` slot, no mailbox. Every job this
+    change gives that pid then silently no-ops: `ProcessTable::register_name`
+    returns `ProcessNotAlive` for a non-resident pid and both drain sites
+    discard the error, so the scope-name binding never lands;
+    `apply_host_monitor` bails on `!is_alive(from)`, so `PgHost::join`'s member
+    monitor is dropped on the floor and the `MonitorDown` this whole item is
+    built around never fires; a peer replying to our `self_pid` with
+    `SendTarget::RemotePid` addresses a pid with no table entry; and the
+    `RustHost` inbound seam has no mailbox to bind to.
+
+    `global_host.rs` already states the rule in its drive-loop doc: a
+    substrate-created host "would monitor from an identity with no mailbox and
+    never see a `DOWN`". pg is in the same class as global and supervisor --
+    it monitors, it registers a name, and peers address it at its own
+    `self_pid` -- and those are precisely the two erly host cores that carry a
+    `with_pid` constructor. `erly-pg-host-core` needs the third.
+
+    So this item is **not dreamvm-only**. It needs `PgHost::with_pid(self_pid,
+    mailbox)` in erly first, then a real resident process per scope
+    (`SpawnChildRequest` round-trip, which makes scope creation async), then
+    `DreamSubstrateTx::with_self_pid` per scope so `send_from` is
+    per-scope-correct. One substrate per scope either way: `record_self_pid` is
+    first-wins and feeds `send_from` on every outbound `HostOp::Send`, so a
+    shared substrate would stamp every scope's protocol traffic with the first
+    scope's pid and collapse two scopes into one peer identity on the far side.
+
+    Sequencing consequence: **convert the test harnesses first, as their own
+    chunk.** `mk_dispatch` and `mk_host` build no `ProcessTable` and no
+    `Scheduler`, so nothing drains `HostOp`s. That is survivable while scope
+    creation is synchronous -- the ops pile up unread -- but once it awaits a
+    `SpawnChildRequest` reply those ~20 currently-green tests hang rather than
+    fail.
   - `HostMailbox` is a phantom unit struct, so inbound arrives through
     `handle_event`, whose surface is exactly `SubstrateEvent::{Message, Cast,
     MonitorDown, NodeUp, NodeDown}`.
