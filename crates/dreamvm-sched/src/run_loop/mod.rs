@@ -910,26 +910,29 @@ impl Scheduler {
                 // publisher; the requesting scheduler has already acted on the
                 // request before this poll runs again.
                 //
-                // The kind decides how. An `init:stop` sibling arms a drain and
-                // keeps slotting so its share of the shutdown walk still runs.
-                // An `erlang:halt` sibling stops here: OTP flags every run queue
-                // ERTS_RUNQ_FLG_HALTING, not just the halting scheduler's, so a
-                // sibling must not hand out another process slot either.
+                // The halt's kind is NOT consulted here, and deliberately so.
+                // Arming the drain is what lets the halt surface at the
+                // run-queue-empty gate below; the kind's effect is applied at
+                // the dequeue instead (`dispatch_halted`), by withholding
+                // process slots. An `erlang:halt` sibling therefore reaches the
+                // empty-queue gate on its very next slot and surfaces the halt
+                // at once, while an `init:stop` sibling keeps slotting through
+                // its share of the shutdown walk.
+                //
+                // Surfacing the halt from here directly would be wrong: this
+                // runs near the top of the slot, ahead of the timer, signal,
+                // dist-inbox and fence drains, and a runtime owner tearing down
+                // distribution drives `run_one` precisely to make that
+                // machinery progress. Short-circuiting starved it and the
+                // teardown failed closed.
                 if self.io.halt_drain.is_none()
                     && self.io.pending_halt.is_none()
-                    && let Some((code, kind)) = self.env.halt_cell.get()
+                    && let Some((code, _kind)) = self.env.halt_cell.get()
                 {
-                    match kind {
-                        crate::environment::HaltKind::Immediate => {
-                            return RunResult::HaltRequested(code);
-                        }
-                        crate::environment::HaltKind::Drain => {
-                            self.io.halt_drain = Some(crate::io::HaltDrain {
-                                code,
-                                slots_left: HALT_DRAIN_SLOT_BUDGET,
-                            });
-                        }
-                    }
+                    self.io.halt_drain = Some(crate::io::HaltDrain {
+                        code,
+                        slots_left: HALT_DRAIN_SLOT_BUDGET,
+                    });
                 }
 
                 // Fire any timers due as of now (scheduler-polled expiry, option A).
@@ -1125,7 +1128,30 @@ impl Scheduler {
                 }
             }
 
-            let (erl_pid, task) = if let Some(pid) = continuation_pid.take() {
+            // `erlang:halt` withholds process slots from here on. OTP's
+            // `erts_halt` flags every run queue ERTS_RUNQ_FLG_HALTING and from
+            // that point "no processes will be scheduled, only ports"
+            // (erl_process.c, the erts_halt header comment).
+            //
+            // This is narrower than "stop the VM", and the difference matters:
+            // a runtime owner still drives `run_one` after the halt to finish
+            // port and distribution teardown, which is OTP's ports-only phase.
+            // So the slot proceeds normally through its timer, signal, dist and
+            // fence drains and only the process dispatch is withheld -- the run
+            // queue reads as empty, the quiescence fences settle, and the halt
+            // surfaces at the gate below. Refusing the whole slot instead
+            // starved that teardown and it failed closed.
+            //
+            // `init:stop` is unaffected: its drain is the shutdown walk, which
+            // is ordinary Erlang and must keep getting slots.
+            let dispatch_halted = matches!(
+                self.env.halt_cell.get(),
+                Some((_, crate::environment::HaltKind::Immediate))
+            );
+
+            let (erl_pid, task) = if let Some(pid) =
+                continuation_pid.take().filter(|_| !dispatch_halted)
+            {
                 let Some(task) = self.pool.get_task_mut(&pid) else {
                     if self.native_resource_domain.has_pending_finalizers() {
                         continue;
@@ -1136,7 +1162,7 @@ impl Scheduler {
                 (pid, task)
             } else {
                 loop {
-                    let candidate = match self.pool.dequeue() {
+                    let candidate = match self.pool.dequeue().filter(|_| !dispatch_halted) {
                         Some(pid) => pid,
                         None => {
                             // No runnable processes. Check for spawn intents from

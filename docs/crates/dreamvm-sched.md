@@ -660,6 +660,15 @@ handlers rather than continued Erlang execution. Output written before the
 halt still survives it: `io:format` is synchronous, so the data is handed over
 before `halt` runs.
 
+Withholding process slots is narrower than refusing the slot. A runtime owner
+keeps driving `run_one` after the halt to finish port and distribution
+teardown, which is OTP's ports-only phase, so an immediate halt suppresses
+only the process dispatch: the slot still runs its timer, signal, dist-inbox
+and fence drains, the run queue reads as empty, and the halt surfaces at the
+quiescence gate. A scheduler that refused the whole slot outright would starve
+that teardown, and the on-demand distribution owner fails closed when its
+quiescence cannot progress.
+
 At an empty-queue boundary each scheduler settles or advances
 its pending applied-quiescence fence participation before surfacing
 `HaltRequested`, so a runtime owner which keeps workers driving during teardown
