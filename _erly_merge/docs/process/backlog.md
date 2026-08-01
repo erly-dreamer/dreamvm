@@ -555,6 +555,51 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   merge-driver. Phase 1 only adds `pub use` lines and cannot make the
   gate louder, so it is free to go first.
 
+  **Phase 1 is done.** Sixteen names across ten crates, each verified by
+  rebuilding the gate's surface walk and confirming it reproduces the
+  committed ledger exactly before trusting its transitive extension. Two
+  of the sixteen were not style gaps but unusable API: a consumer holding
+  only `erly-supervisor-blocking` could not call `start_child_typed`
+  (`ChildSpec`'s sole constructor takes a `ChildStart` the crate did not
+  forward), and `SystemInfoKey::CpuTopologyVariant` could not be
+  constructed by an `erly-system-info` client at all. Both now carry a
+  test that names the type through the client root only, because a
+  `pub use` with nothing exercising it is how this regresses.
+
+  Two things phase 1 deliberately left, each wanting its own dispatch:
+
+  - **`erly-erldist-{blocking,tokio}`** carry the same shape -- six
+    un-nameable closure members apiece (`AltactTarget`, `SpawnOption`,
+    `SpawnReplyFlags`, `SpawnResult` under `DistMessage`;
+    `AtomCacheError`, `IdentityKind` under `DistError`), and you cannot
+    build a `DistMessage::SpawnRequest` without `SpawnOption`. But these
+    are transports over the protocol crate rather than a BIF-codec
+    triplet, they forward by curated list rather than whole-surface, and
+    they are the workspace's most-depended-on client pair. The blast
+    radius exceeds the rest of phase 1 combined. `-tls-blocking` matches,
+    so there is no sibling disagreement forcing the question.
+  - **`erly-trace-{blocking,tokio}`** are the strongest phase-1.5
+    candidate: eight names each from `erly-trace-events` reachable
+    through the forwarded `TraceEvent` / `TracerError`, so a consumer
+    iterating the event stream cannot destructure what it is handed.
+    Held only because the family has no `erly-trace` codec crate, so
+    whether `erly-trace-events` counts as the sans-io sibling is a
+    boundary call rather than a mechanical one.
+
+  The unbounded reading of the rule yields around a thousand rows, and
+  the frequency data shows where the workspace has already settled its
+  boundaries: `erly-etf`'s `Term` payloads are reached by 56-60 clients
+  and forwarded by nought to four, so the boundary is `Term` itself;
+  connection-option and error internals from the erldist and epmd
+  families sit the same way. Those are boundaries, not gaps.
+
+  For whoever builds the shared loader: rustdoc spells a *struct
+  variant's* field list as `kind: {"struct": {...}}`, not
+  `{"plain": ...}`. Missing that silently drops every struct-variant
+  payload -- it hid `NameLimitKind` on the first pass. `xtask`'s
+  `struct_field_ids` already handles both; copy it rather than
+  re-deriving.
+
   Three scope docs already state claims their code contradicts and need
   rewriting under either policy: `erly-supervisor-blocking.md` (both its
   re-export section and a signature it spells
