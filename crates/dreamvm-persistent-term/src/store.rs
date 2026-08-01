@@ -271,6 +271,14 @@ impl PersistentTermTable {
     /// process garbage collection can never relocate or reclaim a stored cell
     /// out from under the table. A reader always receives its own copy (see
     /// [`PersistentTermTable::get`]), never an alias into this storage.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key`'s shard [`RwLock`](std::sync::RwLock) is poisoned,
+    /// i.e. another thread panicked while holding that shard's write lock.
+    /// The table has no recovery path for a poisoned shard: a torn insert
+    /// left the map in an unknown state, so continuing would risk handing
+    /// back a stale or partially-written value.
     pub fn put(&self, key: Term, value: Term) -> Option<Term> {
         let shard_index = shard_index(&key);
         let key = OffHeap::detach(&key);
