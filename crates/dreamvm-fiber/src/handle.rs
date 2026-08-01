@@ -194,6 +194,16 @@ impl<T> MultiCallOutcome<T> {
     }
 
     /// Borrow the decoded reply or its complete call failure.
+    ///
+    /// # Errors
+    ///
+    /// Borrows the [`CallError`] this outcome's originating
+    /// [`Fiber::multi_call`] recorded for [`destination`](Self::destination):
+    /// [`CallError::Unroutable`] for a destination the call path cannot
+    /// route, [`CallError::ServerDown`] if the server was unreachable or
+    /// exited mid-call, [`CallError::Decode`] if the reply did not decode
+    /// into `T`, [`CallError::InvalidReply`] if it lacked the expected reply
+    /// shape, and [`CallError::Timeout`] if the deadline elapsed first.
     pub fn result(&self) -> Result<&T, &CallError> {
         self.result.as_ref()
     }
@@ -411,6 +421,11 @@ impl<'y> Fiber<'y> {
     /// `receive .. after`), classified into a typed [`Delivery`], or
     /// `Err(RecvTimeout)` if the timeout elapses first. The first `recv_timeout`
     /// acks init.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout`] if `timeout` elapses before any message
+    /// arrives.
     pub fn recv_timeout<T: Decode>(
         &mut self,
         timeout: impl Into<Timeout>,
@@ -437,6 +452,11 @@ impl<'y> Fiber<'y> {
     ///
     /// The scheduler unwraps its internal `{ok, Msg}` result, so the delivered
     /// term is the matched message itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout`] if `timeout` elapses before a message
+    /// carrying one of `refs` arrives.
     pub fn recv_refs<T: Decode>(
         &mut self,
         refs: &[Ref],
@@ -496,6 +516,12 @@ impl<'y> Fiber<'y> {
     /// normal send routing; remote registered names become distribution
     /// `REG_SEND` operations. `global` and `via` run their documented
     /// `whereis_name/1` callback in BEAM before routing to the returned pid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::UnroutableDestination`] if the scheduler
+    /// could not resolve `dest` to a routable target -- for a `global`/`via`
+    /// destination, the `whereis_name/1` callback found no live pid.
     pub fn send(
         &mut self,
         dest: impl IntoDest,
@@ -562,6 +588,14 @@ impl<'y> Fiber<'y> {
     }
 
     /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::UnroutableDestination`] for a
+    /// `global`/`via` destination (timers cannot run a `whereis_name/1`
+    /// resolver at fire time) and [`ProcessEffectError::RemoteUnsupported`]
+    /// if `dest` names a remote pid or node and this runtime cannot arm a
+    /// remote-delivering timer.
     pub fn start_timer(
         &mut self,
         dest: impl IntoDest,
@@ -577,6 +611,13 @@ impl<'y> Fiber<'y> {
     }
 
     /// Arm a one-shot timer that delivers the bare encoded message.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`start_timer`](Self::start_timer):
+    /// [`ProcessEffectError::UnroutableDestination`] for a `global`/`via`
+    /// destination, [`ProcessEffectError::RemoteUnsupported`] for a remote
+    /// destination this runtime cannot arm.
     pub fn send_after(
         &mut self,
         dest: impl IntoDest,
@@ -615,6 +656,13 @@ impl<'y> Fiber<'y> {
     /// passes between reading the clock and arming.
     ///
     /// A deadline already in the past fires at the next expiry sweep.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`start_timer`](Self::start_timer):
+    /// [`ProcessEffectError::UnroutableDestination`] for a `global`/`via`
+    /// destination, [`ProcessEffectError::RemoteUnsupported`] for a remote
+    /// destination this runtime cannot arm.
     pub fn start_timer_at(
         &mut self,
         dest: impl IntoDest,
@@ -631,6 +679,13 @@ impl<'y> Fiber<'y> {
     /// The counterpart of `erlang:send_after(Deadline, Dest, Msg, [{abs,
     /// true}])`. See [`start_timer_at`](Self::start_timer_at) for when to
     /// prefer an absolute deadline.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`start_timer`](Self::start_timer):
+    /// [`ProcessEffectError::UnroutableDestination`] for a `global`/`via`
+    /// destination, [`ProcessEffectError::RemoteUnsupported`] for a remote
+    /// destination this runtime cannot arm.
     pub fn send_after_at(
         &mut self,
         dest: impl IntoDest,
@@ -669,11 +724,24 @@ impl<'y> Fiber<'y> {
     }
 
     /// Cancel a timer and return how long it had left.
+    ///
+    /// # Errors
+    ///
+    /// In the current scheduler, timer access cannot fail: an unknown or
+    /// already-fired `timer` resolves to `Ok(None)` rather than an error.
+    /// The `Result` return type keeps this call's signature consistent with
+    /// the other process effects, which do have live
+    /// [`ProcessEffectError`] cases.
     pub fn cancel_timer(&mut self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, true)
     }
 
     /// Read a timer's remaining duration without cancelling it.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`cancel_timer`](Self::cancel_timer): cannot fail in the
+    /// current scheduler.
     pub fn read_timer(&mut self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, false)
     }
@@ -695,6 +763,12 @@ impl<'y> Fiber<'y> {
     }
 
     /// Establish a bidirectional link to a process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::NoProcess`] if `target` does not exist,
+    /// and [`ProcessEffectError::RemoteUnsupported`] if `target` is a remote
+    /// pid and this runtime cannot route a remote link.
     pub fn link(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
         channel::record_desire(Desire::Link { target });
         self.yielder.suspend(());
@@ -710,6 +784,11 @@ impl<'y> Fiber<'y> {
     ///
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
     /// that has already exited still succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] if `target` is a
+    /// remote pid and this runtime cannot route a remote unlink.
     pub fn unlink(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
         channel::record_desire(Desire::Unlink { target });
         self.yielder.suspend(());
@@ -730,6 +809,11 @@ impl<'y> Fiber<'y> {
     ///
     /// This method is a scheduling point. A fatal self-exit tears the fiber
     /// down at that boundary, so the call does not return to the body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] if `target` is a
+    /// remote pid and this runtime cannot route a remote exit signal.
     pub fn exit(&mut self, target: Pid, reason: impl Encode) -> Result<(), ProcessEffectError> {
         channel::record_desire(Desire::Exit {
             target,
@@ -746,6 +830,19 @@ impl<'y> Fiber<'y> {
     /// Monitor a process. A dead local target produces an immediate
     /// `Delivery::Down` with reason `noproc`; an unreachable remote target
     /// produces `noconnection` through the distribution driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] if `target` is a
+    /// remote pid and this runtime cannot route a remote monitor.
+    ///
+    /// # Panics
+    ///
+    /// The internal `expect` on the minted reference's words is an internal
+    /// invariant, not a condition reachable through public-API misuse:
+    /// `words` comes from [`dreamvm_term::ref_counter_words`] applied to a
+    /// freshly-allocated counter value, which always produces a valid word
+    /// count for [`VmIdentityDomain::mint_ref`].
     pub fn monitor(&mut self, target: Pid) -> Result<ProcessMonitor, ProcessEffectError> {
         let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
         let reference = self
@@ -765,6 +862,12 @@ impl<'y> Fiber<'y> {
     }
 
     /// Remove a monitor, returning whether it was still active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] if the monitor
+    /// targets a remote pid and this runtime cannot route a remote
+    /// demonitor.
     pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<bool, ProcessEffectError> {
         channel::record_desire(Desire::Demonitor {
             ref_: monitor.as_ref().clone(),
@@ -783,14 +886,23 @@ impl<'y> Fiber<'y> {
     /// The gen_call wire-out (mint the correlation ref, monitor the server, and
     /// send the `{'$gen_call', {self, Mref}, Req}` envelope using OTP's
     /// local-infinity plain-ref From) and the reply await both resolve
-    /// scheduler-side on the same selective mailbox machinery as `recv_refs`. A
-    /// dead or unmonitorable server is [`CallError::ServerDown`] (via the
-    /// monitor `DOWN`), not a hang; the timeout arm is [`CallError::Timeout`].
-    /// For a remote pid, `noconnection` and the remote exit reason are
-    /// preserved in `ServerDown`. A local `{name, node}` resolves through the
-    /// same registry as a bare local name. Remote registered-name calls use a
-    /// name-target distribution monitor. A native-only runtime returns
-    /// [`CallError::Unroutable`] because it has no distribution driver.
+    /// scheduler-side on the same selective mailbox machinery as `recv_refs`.
+    /// A local `{name, node}` resolves through the same registry as a bare
+    /// local name. Remote registered-name calls use a name-target
+    /// distribution monitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError::Unroutable`] if `dest` cannot be routed at all --
+    /// e.g. a `global`/`via`/registered-name destination on a native-only
+    /// runtime with no distribution driver. Returns
+    /// [`CallError::ServerDown`] if the server is dead or unmonitorable (via
+    /// the monitor `DOWN`, not a hang); for a remote pid, `noconnection` and
+    /// the remote exit reason are preserved in `ServerDown`.
+    /// [`CallError::Timeout`] if `timeout` elapses with no reply and no
+    /// `DOWN`. [`CallError::InvalidReply`] if the reply lacked the expected
+    /// gen_call protocol shape. [`CallError::Decode`] if the reply decoded
+    /// but not into `R::Reply`.
     ///
     /// # Cancellation
     ///
@@ -946,8 +1058,12 @@ impl<'y> Fiber<'y> {
     ///
     /// Each occurrence arrives as [`Delivery::Signal`]. The subscription lasts
     /// until the process exits. Multiple calls for the same signal are
-    /// idempotent. A native-only runtime reports
-    /// [`ProcessEffectError::SignalUnsupported`].
+    /// idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::SignalUnsupported`] on a native-only
+    /// runtime with no OS-signal delivery.
     pub fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
         channel::record_desire(Desire::TrapSignal { signal });
         self.yielder.suspend(());
@@ -968,8 +1084,16 @@ impl<'y> Fiber<'y> {
     /// deadline covers execution and reply delivery. A timeout cancels the
     /// runner; a raised BEAM exception is returned without taking down the
     /// calling fiber. Module and function names are validated as BEAM atoms;
-    /// invalid names are returned without parking the fiber. Native-only
-    /// runtimes return [`EvalError::Unavailable`].
+    /// invalid names are returned without parking the fiber.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::InvalidModuleName`] / [`EvalError::InvalidFunctionName`]
+    /// if `module` / `function` do not parse as BEAM atoms.
+    /// [`EvalError::Unavailable`] on a native-only runtime with no BEAM
+    /// engine. [`EvalError::Timeout`] if `timeout` elapses before the runner
+    /// finishes. [`EvalError::Raised`] if the MFA raised a BEAM exception.
+    /// [`EvalError::Decode`] if the return value did not decode into `T`.
     ///
     /// # Cancellation
     ///
@@ -1000,6 +1124,13 @@ impl<'y> Fiber<'y> {
     /// This form avoids reparsing a target that is stored or shared across
     /// call sites. The MFA's arity must match `args.len()`; a mismatch returns
     /// immediately without parking the fiber.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::ArityMismatch`] if `target.arity` does not equal
+    /// `args.len()`. Otherwise the same conditions as [`Self::eval`]:
+    /// [`EvalError::Unavailable`], [`EvalError::Timeout`],
+    /// [`EvalError::Raised`], [`EvalError::Decode`].
     pub fn eval_mfa<T: Decode, A: Encode>(
         &mut self,
         target: &Mfa,
@@ -1025,6 +1156,12 @@ impl<'y> Fiber<'y> {
     /// This is the open-term twin of [`Self::eval`]. It consumes the detached
     /// arguments and returns a detached result with the same timeout,
     /// exception, and cancellation behavior.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::eval`]: [`EvalError::InvalidModuleName`] /
+    /// [`EvalError::InvalidFunctionName`], [`EvalError::Unavailable`],
+    /// [`EvalError::Timeout`], [`EvalError::Raised`].
     pub fn eval_terms(
         &mut self,
         module: &str,
@@ -1044,6 +1181,13 @@ impl<'y> Fiber<'y> {
     ///
     /// This combines [`Self::eval_mfa`]'s reusable target with
     /// [`Self::eval_terms`]'s open-ended argument and return values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::ArityMismatch`] if `target.arity` does not equal
+    /// `args.len()`. Otherwise the same conditions as [`Self::eval_terms`]:
+    /// [`EvalError::Unavailable`], [`EvalError::Timeout`],
+    /// [`EvalError::Raised`].
     pub fn eval_terms_mfa(
         &mut self,
         target: &Mfa,
@@ -1121,6 +1265,14 @@ impl<'y> Fiber<'y> {
     /// The call uses OTP 29's `{subscribe, {group, Group}}` protocol. The
     /// returned reference also tags subsequent
     /// `{Ref, join|leave, Group, Pids}` deliveries.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`CallError`] from the underlying gen_call to `scope`
+    /// (see [`Self::call`]: [`CallError::Unroutable`],
+    /// [`CallError::ServerDown`], [`CallError::Timeout`]). Returns
+    /// [`CallError::InvalidReply`] if the reply did not have pg's
+    /// `{Ref, [Pids]}` subscribe-snapshot shape.
     pub fn pg_monitor(
         &mut self,
         scope: erly_symbols::Atom,
@@ -1284,6 +1436,12 @@ pub fn normal_result_term() -> Term {
 /// propagates directly (the
 /// supervisor/link-propagation shape), where an `error`-class exception would
 /// wrap it in a stacktrace tuple.
+///
+/// # Errors
+///
+/// Always returns `Err(Exception::exit(reason_term))`: this is a
+/// [`FiberOutcome`] constructor for the abnormal-exit case, not a fallible
+/// operation.
 pub fn exit_outcome(reason_term: Term) -> FiberOutcome {
     Err(Exception::exit(reason_term))
 }
