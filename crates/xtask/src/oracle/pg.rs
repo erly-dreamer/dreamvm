@@ -41,6 +41,11 @@ use std::process::Command;
 
 use super::{mise_available, read_pinned_otp_version, workspace_root};
 
+/// Spot-check the committed pg oracle TOML against the pinned OTP.
+///
+/// Exercises the read-only `pg` surface on a single live `erl` node, which is
+/// enough because OTP's `pg` keeps scope state in node-local ETS. This command
+/// does not regenerate the file.
 pub fn gen_pg_oracle() -> Result<(), String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \

@@ -27,6 +27,13 @@ use super::workspace_root;
 /// The integration test that constitutes the reproducible distribution oracle.
 const ROUNDTRIP_TEST: &str = "etf_cross_version_roundtrip";
 
+/// Run the committed ETF round-trip suite, the reproducible half of the
+/// distribution oracle.
+///
+/// Needs no pinned OTP: the suite is a pure-Rust differential against the ETF
+/// wire tags. Nothing is written; handshake conformance is intentionally left
+/// to the `live_node` integration test because handshake nonces are not
+/// reproducible.
 pub fn gen_distribution_oracle() -> Result<(), String> {
     let workspace_root = workspace_root()?;
 

@@ -94,6 +94,12 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
     ]
 }
 
+/// Entry point for `cargo xtask gen-fixtures`.
+///
+/// Recompiles the committed `.beam` fixtures with the OTP version pinned in
+/// `mise.toml` and rewrites each location's `.provenance.toml`. Fixtures whose
+/// source hash, OTP version, and compile-pipeline fingerprint are all unchanged
+/// are left alone, so a clean tree stays clean; `force` recompiles regardless.
 pub fn cmd_gen_fixtures(force: bool) -> Result<(), String> {
     let start = Instant::now();
 

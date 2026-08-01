@@ -19,6 +19,11 @@ use std::process::Command;
 
 use super::{mise_available, read_pinned_otp_version, workspace_root};
 
+/// Spot-check the committed logger oracle TOML against the pinned OTP.
+///
+/// Drives `logger:compare_levels/2` under a single `erl` run and confirms the
+/// committed comparison and allow-set entries still hold. This command does not
+/// regenerate the file.
 pub fn gen_logger_oracle() -> Result<(), String> {
     if !mise_available() {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \

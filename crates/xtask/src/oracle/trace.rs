@@ -62,6 +62,12 @@ const ORACLE_REL: &str = "crates/dreamvm-sched/tests/oracles/trace_oracle.toml";
 /// The fixtures directory holding the committed `.beam` files the escript loads.
 const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
 
+/// Capture the trace-scenario sequences from the pinned OTP and compare them
+/// against the committed trace oracle TOML.
+///
+/// Verifies by default. Pass `--write` in `args` to regenerate the oracle's
+/// events block from the live capture; that is an audited regeneration, so
+/// review the diff and bump the provenance stamp.
 pub fn gen_trace_oracle(args: &[String]) -> Result<(), String> {
     let write = args.iter().any(|a| a == "--write");
 

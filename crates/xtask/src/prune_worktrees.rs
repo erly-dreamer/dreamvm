@@ -74,17 +74,27 @@ pub fn cmd_prune_worktrees(args: &[String]) -> Result<(), String> {
 // CLI options
 // ---------------------------------------------------------------------------
 
+/// Which worktrees a prune run considers stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strategy {
+    /// Prune a worktree whose branch has no commits missing from `main`. The
+    /// default: nothing unmerged is ever removed.
     Merged,
+    /// Prune a worktree whose branch tip (or, failing that, whose directory
+    /// mtime) is older than `ttl_days`, merged or not.
     Ttl,
+    /// Prune a worktree that either strategy selects.
     Both,
 }
 
+/// Parsed `cargo xtask prune-worktrees` arguments.
 #[derive(Debug)]
 pub struct PruneOpts {
+    /// Report what would be pruned without removing anything.
     pub dry_run: bool,
+    /// How a worktree qualifies as stale.
     pub strategy: Strategy,
+    /// Idle-days threshold for [`Strategy::Ttl`] and [`Strategy::Both`].
     pub ttl_days: Option<u64>,
 }
 

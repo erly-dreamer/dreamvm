@@ -93,6 +93,13 @@ struct SdkSurface {
     prelude: BTreeSet<String>,
 }
 
+/// Entry point for `cargo xtask surface-inventory`.
+///
+/// Scans the workspace for BEAM-visible verbs, interpreter interceptions, and
+/// the `dreamvm-native` SDK surface, then renders
+/// `docs/rust-interop/16-surface-inventory.md`. With `write`, the rendered page
+/// replaces the committed one; without it, the committed page must already
+/// match and every public item must name a stability tier.
 pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
     let root = workspace_root()?;
 
