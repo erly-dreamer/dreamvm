@@ -225,6 +225,22 @@ partial value reports its complete-byte count (floor), while a large value
 reports the retained allocation. Other `binary` module operations remain
 whole-byte-only.
 
+### Iolist walks
+
+`erlang:iolist_to_binary/1` and `erlang:iolist_size/1` walk with explicit
+frames, mirroring the `ESTACK` in OTP's `erts_iolist_to_buf` and
+`erts_iolist_size`. OTP imposes no nesting limit there, so neither can DREAM:
+carrying the input's nesting on the scheduler thread's stack would reject
+input OTP accepts, and would do it by aborting the OS process rather than
+raising something a BEAM program can catch.
+
+Both report the cons cells they visited and charge OTP's
+`ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` -- eight cells per reduction, floor of
+one -- including on the exit that found a bad element, because that walk
+happened. The count comes from the body because a `len(argN)` descriptor sees
+neither shape that matters: only the top-level spine of a nested iolist, and a
+binary argument's bytes where OTP visits one element.
+
 ### Read-only binary payloads
 
 A BIF that only reads its binary argument reads it where it already is.

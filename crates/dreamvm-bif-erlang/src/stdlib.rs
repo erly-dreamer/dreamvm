@@ -4445,7 +4445,12 @@ fn parse_integer_string(buf: &str, base: u32) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_binary", arity = 1, cost = 1)]
 pub fn bif_iolist_to_binary(iolist: Term) -> Result<Term, Exception> {
     let mut buf: Vec<u8> = Vec::new();
-    collect_iolist(&iolist, &mut buf)?;
+    let mut cells = 0;
+    let walked = collect_iolist_counted(&iolist, &mut buf, &mut cells);
+    // OTP's `L_return` bumps reductions on the type-error exit too: the walk
+    // that discovered the bad element still happened.
+    charge_iolist_walk(cells);
+    walked?;
     Ok(Term::binary(buf))
 }
 
@@ -4570,7 +4575,10 @@ pub fn bif_list_to_binary(list: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_size", arity = 1, cost = 1)]
 pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
     let mut total: u64 = 0;
-    count_iolist(&iolist, &mut total)?;
+    let mut cells = 0;
+    let walked = count_iolist_counted(&iolist, &mut total, &mut cells);
+    charge_iolist_walk(cells);
+    walked?;
     // OTP promotes to bignum when the size exceeds the small-int
     // range. Practically a u64 byte count is always within i64
     // range (max iolist size is RAM-bounded), but go through
@@ -5005,62 +5013,121 @@ pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Ter
     Ok(acc)
 }
 
-/// Recursive iolist accumulator.
+/// Iolist accumulator.
 ///
-/// OTP's `erts_iolist_to_buf` (erl_iolist.c) walks the same structure
-/// using an explicit `ESTACK`. We mirror the spine traversal iteratively
-/// (so a flat 10MB list does not blow the Rust stack) and only recurse
-/// on nested heads (typical iolist depth is shallow). A list whose
-/// elements may be bytes (0..=255), binaries, or nested iolists; the
-/// tail may be a binary (the `iodata` extension) or must be Nil for a
-/// strict iolist.
+/// A list whose elements may be bytes (0..=255), binaries, or nested
+/// iolists; the tail may be a binary (the `iodata` extension) or must be Nil
+/// for a strict iolist.
 pub(crate) fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
+    let mut cells = 0;
+    collect_iolist_counted(term, buf, &mut cells)
+}
+
+/// [`collect_iolist`], additionally reporting the cons cells it visited.
+///
+/// The count is what OTP's yield counter counts, so it is the input to
+/// [`charge_iolist_walk`]. Callers that do not charge use the plain wrapper.
+///
+/// OTP's `erts_iolist_to_buf` (`erl_iolist.c`) walks this structure with an
+/// explicit `ESTACK`, pushing the tail and continuing into a nested head.
+/// This mirrors that exactly. The earlier shape walked the spine iteratively
+/// but recursed on nested heads, justified as "typical iolist depth is
+/// shallow" -- which is a claim about the callers, not about the input. A
+/// deeply nested iolist put its nesting on the scheduler thread's stack, and
+/// overflowing that aborts the OS process rather than raising anything a BEAM
+/// program can catch. OTP imposes no depth limit here, so neither can this.
+pub(crate) fn collect_iolist_counted(
+    term: &Term,
+    buf: &mut Vec<u8>,
+    cells: &mut u64,
+) -> Result<(), Exception> {
+    let mut pending: Vec<&Term> = Vec::new();
     let mut cur = term;
     loop {
         match cur.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Binary(bytes) => {
-                buf.extend_from_slice(bytes);
-                return Ok(());
-            }
             ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (&cell_h, &cell_t);
-                match head.view() {
+                *cells += 1;
+                match cell_h.view() {
                     ReprView::Int(n) if (0..=255).contains(&n) => buf.push(n as u8),
                     ReprView::Binary(bytes) => buf.extend_from_slice(bytes),
-                    ReprView::Cons(_, _) | ReprView::Nil => collect_iolist(head, buf)?,
+                    ReprView::Cons(_, _) | ReprView::Nil => {
+                        pending.push(cell_t);
+                        cur = cell_h;
+                        continue;
+                    }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
-                cur = tail;
+                cur = cell_t;
+            }
+            // A terminal: `[]` ends this level, a binary is the `iodata`
+            // tail extension. OTP charges one yield-count tick here too.
+            ReprView::Nil | ReprView::Binary(_) => {
+                if let ReprView::Binary(bytes) = cur.view() {
+                    buf.extend_from_slice(bytes);
+                }
+                *cells += 1;
+                match pending.pop() {
+                    Some(next) => cur = next,
+                    None => return Ok(()),
+                }
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
 }
 
-/// Iolist byte counter (mirror of [`collect_iolist`] for size).
+/// Charge OTP's iolist-walk reductions for `cells` visited cons cells.
 ///
-/// Validates the same structure but only accumulates a byte count rather
-/// than copying. Spine walk is iterative for the same stack-safety
-/// reason. Used by `erlang:iolist_size/1`.
-fn count_iolist(term: &Term, total: &mut u64) -> Result<(), Exception> {
+/// `erts_iolist_size` decrements one yield count per cons cell and converts
+/// the total with `(yc - 1) / ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED + 1`
+/// (`erl_iolist.c`), so eight cells per reduction with a one-reduction floor.
+/// `iolist_to_binary/1` reaches the same machinery through
+/// `list_to_bitstring_bif(..., 8)`, which is also where `list_to_binary/1`'s
+/// `len(arg1) / 8` descriptor comes from.
+///
+/// The count comes from the body rather than from a `len(argN)` descriptor
+/// because the descriptor cannot see either shape that matters: it counts
+/// only the top-level spine of a nested iolist, and it counts a binary
+/// argument's *bytes* where OTP visits one element and charges one reduction.
+fn charge_iolist_walk(cells: u64) {
+    let reds = cells.saturating_sub(1) / 8 + 1;
+    charge_extra_reductions(u32::try_from(reds).unwrap_or(u32::MAX));
+}
+
+/// Iolist byte counter (mirror of [`collect_iolist_counted`] for size), also
+/// reporting the cons cells it visited.
+///
+/// Validates the same structure but accumulates a byte count rather than
+/// copying. Same explicit-stack discipline and same reason as
+/// [`collect_iolist_counted`]. Used by `erlang:iolist_size/1`.
+fn count_iolist_counted(term: &Term, total: &mut u64, cells: &mut u64) -> Result<(), Exception> {
+    let mut pending: Vec<&Term> = Vec::new();
     let mut cur = term;
     loop {
         match cur.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Binary(bytes) => {
-                *total += bytes.len() as u64;
-                return Ok(());
-            }
             ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (&cell_h, &cell_t);
-                match head.view() {
+                *cells += 1;
+                match cell_h.view() {
                     ReprView::Int(n) if (0..=255).contains(&n) => *total += 1,
                     ReprView::Binary(bytes) => *total += bytes.len() as u64,
-                    ReprView::Cons(_, _) | ReprView::Nil => count_iolist(head, total)?,
+                    ReprView::Cons(_, _) | ReprView::Nil => {
+                        pending.push(cell_t);
+                        cur = cell_h;
+                        continue;
+                    }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
-                cur = tail;
+                cur = cell_t;
+            }
+            ReprView::Nil | ReprView::Binary(_) => {
+                if let ReprView::Binary(bytes) = cur.view() {
+                    *total += bytes.len() as u64;
+                }
+                *cells += 1;
+                match pending.pop() {
+                    Some(next) => cur = next,
+                    None => return Ok(()),
+                }
             }
             _ => return Err(Exception::badarg_no_interner()),
         }

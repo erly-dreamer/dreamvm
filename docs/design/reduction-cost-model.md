@@ -122,6 +122,11 @@ This path covers, among other operations:
 
 - `phash2/1,2`, using the nodes visited by the hash walk;
 - `binary_to_term/1,2`, using the bytes decoded;
+- `iolist_to_binary/1` and `iolist_size/1`, using the cons cells the walk
+  visited, at OTP's `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` of eight cells per
+  reduction with a one-reduction floor. A `len(argN)` descriptor cannot serve
+  these two: it sees only the top-level spine of a nested iolist, and it counts
+  a binary argument's bytes where OTP visits one element;
 - message-send work that depends on the destination or payload path; and
 - persistent-term enumeration, using the entries visited.
 

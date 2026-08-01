@@ -486,3 +486,82 @@ fn nif_error_1_cost_is_1() {
 fn nif_error_2_cost_is_1() {
     assert_eq!(find_bif("nif_error", 2).cost_model.constant(), Some(1));
 }
+
+// ---------------------------------------------------------------------------
+// iolist depth and reduction charging
+//
+// `erts_iolist_size` and `erts_iolist_to_buf` walk with an explicit `ESTACK`
+// and impose no depth limit, so DREAM cannot impose one either: putting the
+// input's nesting on the scheduler thread's stack aborts the OS process
+// instead of raising something a BEAM program can catch.
+//
+// The same walk decrements one yield count per cons cell and converts the
+// total with `(yc - 1) / ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED + 1`
+// (`erl_iolist.c`), i.e. eight cells per reduction with a one-reduction floor.
+// ---------------------------------------------------------------------------
+
+/// Build `[[[...[<<"x">>]...]]]` nested `depth` levels deep.
+fn nested_iolist(depth: usize) -> Term {
+    let mut t = Term::binary(b"x".to_vec());
+    for _ in 0..depth {
+        t = Term::cons(t, nil());
+    }
+    t
+}
+
+#[test]
+fn iolist_to_binary_deep_nesting_does_not_use_the_native_stack() {
+    let input = nested_iolist(200_000);
+    let result = call("iolist_to_binary", 1, &[input]).expect("deeply nested iolist");
+    match result.view() {
+        dreamvm_term::ReprView::Binary(b) => assert_eq!(b, b"x"),
+        other => panic!("expected <<\"x\">>, got {other:?}"),
+    }
+}
+
+#[test]
+fn iolist_size_deep_nesting_does_not_use_the_native_stack() {
+    let input = nested_iolist(200_000);
+    let result = call("iolist_size", 1, &[input]).expect("deeply nested iolist");
+    assert_eq!(result, int(1));
+}
+
+#[test]
+fn iolist_walk_charges_one_reduction_per_eight_cells() {
+    use dreamvm_error::extra_reductions::take_extra_reductions;
+
+    // A bare binary visits one element whatever its size, so it charges the
+    // floor -- not `byte_size/8`, which a `len(arg1)` descriptor would give.
+    let _ = take_extra_reductions();
+    call("iolist_size", 1, &[Term::binary(vec![0u8; 64 * 1024])]).expect("binary iodata");
+    assert_eq!(take_extra_reductions(), 1);
+
+    // A flat list of 800 bytes visits 800 cons cells plus the terminating
+    // `[]`: (801 - 1) / 8 + 1.
+    let flat = (0..800)
+        .rev()
+        .fold(nil(), |t, i| Term::cons(int(i % 256), t));
+    let _ = take_extra_reductions();
+    call("iolist_size", 1, std::slice::from_ref(&flat)).expect("flat iodata");
+    assert_eq!(take_extra_reductions(), 101);
+
+    // `iolist_to_binary/1` walks the same structure and charges the same.
+    let _ = take_extra_reductions();
+    call("iolist_to_binary", 1, &[flat]).expect("flat iodata");
+    assert_eq!(take_extra_reductions(), 101);
+}
+
+#[test]
+fn iolist_walk_charges_the_work_that_found_a_bad_element() {
+    use dreamvm_error::extra_reductions::take_extra_reductions;
+
+    // OTP's `L_return` bumps reductions on the type-error exit too.
+    let bad = (0..800)
+        .rev()
+        .fold(Term::cons(atom_term("nope"), nil()), |t, i| {
+            Term::cons(int(i % 256), t)
+        });
+    let _ = take_extra_reductions();
+    call("iolist_size", 1, &[bad]).expect_err("atom is not iodata");
+    assert_eq!(take_extra_reductions(), 101);
+}
