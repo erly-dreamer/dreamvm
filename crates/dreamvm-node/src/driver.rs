@@ -181,6 +181,13 @@ impl DreamNode {
     /// The transport still performs its tick and dead-peer checks before its
     /// zero-duration read.
     ///
+    /// # Errors
+    ///
+    /// Same condition as [`Self::drive_scheduler_once`]: returns a receive-side
+    /// polling error after publishing any node state already observed during
+    /// this cycle. Individual outbound peer failures retain their BEAM
+    /// semantics and do not fail the whole node.
+    ///
     /// # Cancellation
     ///
     /// Not cancellation-safe, for the same reason as

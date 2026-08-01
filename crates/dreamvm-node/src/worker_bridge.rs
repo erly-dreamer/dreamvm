@@ -207,6 +207,28 @@ impl DistributionWorkerBridge {
     /// observed the shared identity generation and installed that capability.
     /// A closed or partial transition is rolled back through a newer
     /// quiescence generation before the failure is reported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributionWorkerTransitionError::ForeignPrimary`] if
+    /// `primary` is not this bridge's scheduler-set primary or belongs to a
+    /// different VM. Returns [`DistributionWorkerTransitionError::UnboundRuntime`]
+    /// or [`DistributionWorkerTransitionError::ForeignRuntime`] when `runtime`
+    /// has no dynamic worker binding for this bridge, or is bound to a
+    /// different scheduler-set primary. Returns
+    /// [`DistributionWorkerTransitionError::AlreadyActive`] if a worker
+    /// capability is already installed, [`DistributionWorkerTransitionError::TransitionInFlight`]
+    /// if another transition is running, and
+    /// [`DistributionWorkerTransitionError::GenerationExhausted`] if the
+    /// transition-generation counter has wrapped. These are setup failures
+    /// reported synchronously; per-endpoint failures during the transition
+    /// itself surface later from [`DistributionWorkerTransition::wait`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bridge's internal state mutex is poisoned: a previous
+    /// holder of the lock (elsewhere in this module) panicked while holding
+    /// it. Not reachable through ordinary use of this API.
     pub fn activate(
         &self,
         runtime: &DistributionRuntime,
@@ -276,6 +298,25 @@ impl DistributionWorkerBridge {
     /// batch has entered the primary FIFO. The caller which owns
     /// [`DistributionRuntime`] must drain that FIFO after this transition
     /// succeeds and before releasing peers or visible identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributionWorkerTransitionError::NotActive`] if no worker
+    /// capability is currently active, [`DistributionWorkerTransitionError::TransitionInFlight`]
+    /// if another transition is running, and
+    /// [`DistributionWorkerTransitionError::GenerationExhausted`] if the
+    /// transition-generation counter has wrapped. As with [`Self::activate`],
+    /// these are setup failures; per-endpoint failures surface later from
+    /// [`DistributionWorkerTransition::wait`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bridge's internal state mutex is poisoned (see
+    /// [`Self::activate`]). The second `expect`, recovering the active
+    /// capability, cannot fail in practice: [`Self::begin_transition`]
+    /// already confirmed `active` is `Some` under the same lock, and no other
+    /// transition can run concurrently to clear it while
+    /// `transition_in_flight` stays set.
     pub fn quiesce(
         &self,
     ) -> Result<DistributionWorkerTransition, DistributionWorkerTransitionError> {
@@ -306,6 +347,20 @@ impl DistributionWorkerBridge {
     /// active worker capability. It keeps command ordering generation-tagged
     /// and leaves the bridge inactive so the same scheduler set may activate a
     /// later distribution incarnation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributionWorkerTransitionError::AlreadyActive`] if a
+    /// worker capability is still installed (reset is only valid after
+    /// [`Self::quiesce`] removed it), [`DistributionWorkerTransitionError::TransitionInFlight`]
+    /// if another transition is running, and
+    /// [`DistributionWorkerTransitionError::GenerationExhausted`] if the
+    /// transition-generation counter has wrapped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bridge's internal state mutex is poisoned (see
+    /// [`Self::activate`]).
     pub fn reset_incarnation(
         &self,
     ) -> Result<DistributionWorkerTransition, DistributionWorkerTransitionError> {
@@ -603,6 +658,13 @@ impl DistributionWorkerEndpoint {
     /// assignment. Returns
     /// [`DistributionWorkerEndpointError::CoordinatorStopped`] without taking
     /// pending worker operations when the primary-side receiver lease is gone.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a delayed acknowledgement is pending but this endpoint has
+    /// no installed capability. [`Self::apply`] only ever records a delayed
+    /// acknowledgement together with (or after) installing `self.active`, so
+    /// this does not happen through ordinary drive calls.
     pub fn drive(
         &mut self,
         scheduler: &mut Scheduler,
@@ -820,6 +882,15 @@ impl DistributionWorkerTransition {
     }
 
     /// Wait until the transition, including any required rollback, finishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever `Err` the transition produced: any
+    /// [`DistributionWorkerTransitionError`] variant raised while running
+    /// activate, quiesce, or reset-incarnation (a fence, endpoint, or
+    /// rollback failure), or [`DistributionWorkerTransitionError::CoordinatorStopped`]
+    /// if the transition thread ended without sending a result (for example,
+    /// it panicked).
     pub fn wait(
         self,
     ) -> Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError> {

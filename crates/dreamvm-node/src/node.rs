@@ -743,6 +743,11 @@ impl DreamNode {
     }
 
     /// Start with a custom EPMD address (useful in tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] when the dialer rejects
+    /// `local_name` or `cookie`, same as [`Self::start`].
     pub fn with_epmd(
         local_name: NodeName,
         cookie: &str,
@@ -846,6 +851,12 @@ impl DreamNode {
     /// This is OTP's dynamic-node mode (`-sname undefined` plus
     /// `DFLAG_NAME_ME`), used by an otherwise unnamed `erl -remsh` client. The
     /// node can dial peers but cannot listen or register with EPMD.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `host` does not produce
+    /// a valid `undefined@host` node name, or if `cookie` is rejected while
+    /// building the dynamic-name dialer.
     pub fn start_dynamic(
         host: &str,
         cookie: &str,
@@ -860,6 +871,12 @@ impl DreamNode {
     }
 
     /// Start a dynamic-name client with a custom EPMD address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `host` does not produce
+    /// a valid `undefined@host` node name, or if `cookie` is rejected while
+    /// building the dynamic-name dialer, same as [`Self::start_dynamic`].
     pub fn dynamic_with_epmd(
         host: &str,
         cookie: &str,
@@ -969,6 +986,15 @@ impl DreamNode {
     /// both the listen and connect directions (`inet_tls_dist`);
     /// the cert/key/CA come from `ssl_dist_opts` (`certfile`/`keyfile`/
     /// `cacertfile`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if rebuilding the dialer on the TLS path rejects this node's
+    /// own `local_name`/cookie. That identity was already validated when
+    /// this `DreamNode` was constructed (see [`Self::with_epmd`]), so the
+    /// rebuild cannot fail through ordinary use; a panic here would mean the
+    /// identity was mutated inconsistently between construction and this
+    /// call, which the public API does not allow.
     pub fn with_tls(mut self, tls: DistTlsConfig) -> Self {
         // Rebuild the dialer onto the TLS path, preserving the current
         // visibility. `DistClient::with_tls` consumes the client, so reconstruct
@@ -1225,6 +1251,23 @@ impl DreamNode {
     /// without draining this receiver a peer never learns this node's pg members
     /// and `get_members` stays local-only.
     ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::PgHostAlreadyAttached`] if a pg host is
+    /// already attached. Returns [`NodeCoordError::PgHost`] (wrapping
+    /// [`dreamvm_host_runtime::HostRuntimeError`]) if `handle` does not
+    /// belong to this node's identity domain or active incarnation, or if
+    /// announcing an existing pool peer to the host fails; either failure
+    /// rolls attachment back (the host is shut down and the outbound
+    /// receiver dropped) before returning.
+    ///
+    /// # Panics
+    ///
+    /// Never panics in practice: the internal `expect` recovers `pg_host`
+    /// immediately after this method sets it to `Some`, and nothing between
+    /// that assignment and the recovery can clear it (this method holds the
+    /// only `&mut self` reference).
+    ///
     pub fn attach_pg_host(
         &mut self,
         handle: PgHostHandle,
@@ -1269,8 +1312,13 @@ impl DreamNode {
     /// process (which forwards it into `PgHost::handle_peer_message`).
     ///
     /// `from` is the local sender pid recorded in the REG_SEND (OTP's
-    /// `data_publisher` sends from the scope process's own pid). Returns
-    /// `Err(NoConnection)` if `peer_node` is not in the pool.
+    /// `data_publisher` sends from the scope process's own pid).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::NoConnection`] if `peer_node` is not in the
+    /// pool, and [`NodeCoordError::Transport`] if the REG_SEND itself fails
+    /// on the wire.
     ///
     /// # Why this exists separately from `broadcast`
     ///
@@ -1337,6 +1385,22 @@ impl DreamNode {
     /// re-listening returns
     /// [`NodeCoordError::ListenerRebindWithActivePeers`] instead of assigning
     /// those peers a different local creation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::DynamicNodeCannotListen`] for a dynamic-name
+    /// client. Replacing an existing listener returns
+    /// [`NodeCoordError::ListenerRebindWithActivePeers`] while peers remain
+    /// connected, [`NodeCoordError::ListenerRebindWithDetachedAdmission`]
+    /// while an accept task still owns detached admission, or
+    /// [`NodeCoordError::PgHostRebindRequired`] while a pg host is still
+    /// attached. Returns [`NodeCoordError::IdentityLifecycle`] if the
+    /// identity domain rejects the incarnation transition. Returns
+    /// [`NodeCoordError::CustomEpmdModuleUnsupported`] or
+    /// [`NodeCoordError::EpmdModuleCallbackFailed`] when a custom
+    /// `epmd_module` is configured (see [`Self::listen_via_epmd_module`]).
+    /// Otherwise returns [`NodeCoordError::Transport`] if the EPMD dialog,
+    /// TCP bind, or (for a custom fixed port) the plain bind fails.
     ///
     /// # OTP citation
     ///
@@ -1787,7 +1851,12 @@ impl DreamNode {
     /// This is the per-connection building block; [`DreamNode::accept_loop`]
     /// calls it in a loop to maintain the cluster pool continuously.
     ///
-    /// Returns `Err(NotListening)` if `listen` has not been called.
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::NotListening`] if `listen` has not been
+    /// called. Returns [`NodeCoordError::Transport`] if the accept or
+    /// handshake fails, or if flushing pending pg outbound traffic after the
+    /// peer folds into the pool fails.
     pub async fn accept_one(&mut self) -> Result<NodeName, NodeCoordError> {
         let (acceptor, listener) = match (&mut self.acceptor, &mut self.listener) {
             (Some(a), Some(l)) => (a, l),
@@ -1823,7 +1892,13 @@ impl DreamNode {
     /// supervisor, exactly the shape mirrored here (accept -> fold into the
     /// connection set -> repeat).
     ///
-    /// Returns `Err(NotListening)` if `listen` has not been called.
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::NotListening`] if `listen` has not been
+    /// called, including if the listener is torn down mid-loop by another
+    /// task. Returns [`NodeCoordError::Transport`] if an accept, handshake,
+    /// or timed accept fails, or if flushing pending pg outbound traffic
+    /// after a peer folds into the pool fails.
     pub async fn accept_loop(
         &mut self,
         max: Option<usize>,
@@ -2034,6 +2109,15 @@ impl DreamNode {
     /// `inet_tcp_dist` runs the acceptor in its own process so
     /// a slow handshake never blocks the node. DREAM runs the handshake I/O on a
     /// task and folds the established connection back into the coordinator.
+    ///
+    /// # Panics
+    ///
+    /// Never panics in practice: the internal `assert!` guards against
+    /// detaching twice while the same admission token is still outstanding.
+    /// `self.acceptor` and `self.listener` are only both `Some` again after
+    /// [`Self::reattach_acceptor`] restores them, and that same call drops
+    /// the admission token first, resetting the flag before this method
+    /// could be called again with both fields present.
     pub fn detach_acceptor(&mut self) -> Option<InboundAcceptor> {
         match (self.acceptor.take(), self.listener.take()) {
             (Some(acceptor), Some(listener)) => {
@@ -2070,6 +2154,12 @@ impl DreamNode {
     /// The caller must not restore a listener after it has independently called
     /// [`stop_listening`](Self::stop_listening). [`crate::InboundListenerTask`]
     /// enforces that ordering for the standard runtime path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InboundAcceptorReattachError`](crate::InboundAcceptorReattachError)
+    /// wrapping [`NodeCoordError::ForeignInboundAcceptor`] if `acceptor` was
+    /// detached from a different `DreamNode`.
     pub fn reattach_acceptor(
         &mut self,
         acceptor: InboundAcceptor,
@@ -2112,6 +2202,11 @@ impl DreamNode {
     /// B-dials-A, so both an inbound and an outbound connection to the same peer
     /// can complete at once. Folding deterministically keeps exactly one and
     /// drops the loser cleanly -- no spurious nodedown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if flushing pending pg outbound
+    /// traffic for the newly folded peer fails.
     pub async fn register_inbound_peer(
         &mut self,
         node: NodeName,
@@ -2338,6 +2433,17 @@ impl DreamNode {
     /// the greater-named node's outbound and drops the loser cleanly; a
     /// same-direction collision is a stale-socket reconnect the new connection
     /// supersedes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::IdentityLifecycle`] if a dynamic-name node
+    /// without an incarnation yet cannot begin one. Returns
+    /// [`NodeCoordError::CustomEpmdModuleUnsupported`] or
+    /// [`NodeCoordError::EpmdModuleCallbackFailed`] when a custom
+    /// `epmd_module` is configured (see [`Self::connect_via_epmd_module`]).
+    /// Otherwise returns [`NodeCoordError::Transport`] if EPMD lookup, DNS
+    /// resolution of a fixed-port peer host, the TCP connect, or the dist
+    /// handshake fails.
     ///
     /// # OTP citation
     ///
@@ -2644,6 +2750,12 @@ impl DreamNode {
     /// # OTP citation
     ///
     /// `erts_dsig_send_monitor`: `{DOP_MONITOR_P, Local pid, Remote pid, Ref}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `target`'s node atom
+    /// does not parse as a node name. Returns [`NodeCoordError::Transport`]
+    /// if the wire send fails once a connection to the target's node exists.
     pub async fn send_monitor_p(
         &mut self,
         watcher: &DreamPid,
@@ -2663,6 +2775,12 @@ impl DreamNode {
     }
 
     /// Establish one connection-owned off-VM channel monitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `target`'s node atom
+    /// does not parse as a node name. Returns [`NodeCoordError::Transport`]
+    /// if the wire send fails once a connection to the target's node exists.
     pub async fn send_channel_monitor_p(
         &mut self,
         wire_watcher: &DreamPid,
@@ -2681,6 +2799,11 @@ impl DreamNode {
     }
 
     /// Roll back an established off-VM call monitor by its shared ref.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `target_node` exists.
     pub async fn rollback_channel_monitor_p(
         &mut self,
         target_node: &NodeName,
@@ -2736,6 +2859,11 @@ impl DreamNode {
     /// the reply is sent so a later child exit reaches the requester.
     ///
     /// Returns `Ok(true)` when sent, `Ok(false)` when the peer is not connected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `peer_node` exists.
     ///
     /// # OTP citation
     ///
@@ -2808,6 +2936,11 @@ impl DreamNode {
     /// them to establish the link/monitor on the new child and emit the reverse
     /// `DOP_EXIT` / `DOP_MONITOR_P_EXIT` on its exit.
     ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `target_node` exists.
+    ///
     /// # OTP citation
     ///
     /// `erts_dsig_send_spawn_request`.
@@ -2859,6 +2992,10 @@ impl DreamNode {
     /// `erts_dsig_send_demonitor` (called from the demonitor BIF path and from
     /// `erts_proc_exit_handle_monitor`). Control tuple:
     /// `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::send_demonitor_p_target`].
     pub async fn send_demonitor_p(
         &mut self,
         watcher: &DreamPid,
@@ -2874,6 +3011,12 @@ impl DreamNode {
     }
 
     /// Send `DOP_DEMONITOR_P` for a remote pid or registered-name monitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `target`'s node atom
+    /// does not parse as a node name. Returns [`NodeCoordError::Transport`]
+    /// if the wire send fails once a connection to the target's node exists.
     pub async fn send_demonitor_p_target(
         &mut self,
         watcher: &DreamPid,
@@ -2904,6 +3047,11 @@ impl DreamNode {
     /// # OTP citation
     ///
     /// `erts_dsig_send_link`: `{DOP_LINK, Local, Remote}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `target_node` exists.
     pub async fn send_link(
         &mut self,
         target_node: &NodeName,
@@ -2938,6 +3086,11 @@ impl DreamNode {
 
     /// Send the target-side link cleanup for a successful reply after the
     /// requester abandoned or exited while the request was pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `peer_node` exists.
     pub async fn send_spawn_link_exit(
         &mut self,
         peer_node: &NodeName,
@@ -2963,6 +3116,11 @@ impl DreamNode {
     /// # OTP citation
     ///
     /// `exit_2` -> `erts_dsig_send_exit2`: `{DOP_EXIT2, From, To, Reason}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `target_node` exists.
     pub async fn send_exit2(
         &mut self,
         target_node: &NodeName,
@@ -2990,6 +3148,11 @@ impl DreamNode {
     ///
     /// OTP: `send_exit_signal_bif`'s `is_external_ref(id)` arm ->
     /// `erts_dsig_send_exit2` (the ALTACT exit-alias form).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `target_node` exists.
     pub async fn send_exit2_alias(
         &mut self,
         target_node: &NodeName,
@@ -3019,6 +3182,11 @@ impl DreamNode {
     /// # OTP citation
     ///
     /// `erts_dsig_send_unlink`: `{DOP_UNLINK_ID, Id, Local, Remote}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `target_node` exists.
     pub async fn send_unlink(
         &mut self,
         target_node: &NodeName,
@@ -3055,6 +3223,11 @@ impl DreamNode {
     /// Dead or missing target -> `erts_dsig_send_m_exit(ctx, watcher, watched,
     /// ref, am_noproc)`, where `watched` is the original target: the name atom
     /// for the `is_atom(watched)` branch, else the pid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if the wire send fails once a
+    /// connection to `peer_node` exists.
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
         peer_node: &NodeName,
@@ -3337,6 +3510,13 @@ impl DreamNode {
     /// `erts_dsig_send_msg` selects `DOP_SEND_SENDER_TT` / `DOP_SEND_TT`
     /// (the `_TT` variants) when `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is
     /// true; otherwise plain `DOP_SEND_SENDER` / `DOP_SEND`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `to`'s node atom does
+    /// not parse as a node name, [`NodeCoordError::NoConnection`] if DREAM is
+    /// not connected to that peer, and [`NodeCoordError::Transport`] if the
+    /// wire send itself fails.
     pub async fn send(
         &mut self,
         to: &DreamPid,
@@ -3385,6 +3565,12 @@ impl DreamNode {
     /// `global` propagate cluster-wide state changes: walk the `connections`
     /// table and send to each. `pg` / `:erpc:multicall` are the higher-level
     /// shapes built atop exactly this "for each connected node, send" leg.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] on the first per-peer send
+    /// failure, aborting the fan-out (peers not yet reached are left
+    /// unsent).
     pub async fn broadcast(
         &mut self,
         to_name: &str,
@@ -3413,6 +3599,11 @@ impl DreamNode {
     /// `trace_token` is the sender's active seq_trace token as its detached
     /// 5-tuple, or `None`. It selects `DOP_REG_SEND_TT` (op 16) over
     /// `DOP_REG_SEND` (op 6), the `send_token` branch of `erts_dsig_send_msg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::NoConnection`] if `peer_node` is not
+    /// connected, and [`NodeCoordError::Transport`] if the wire send fails.
     pub async fn send_reg(
         &mut self,
         peer_node: &NodeName,
@@ -3456,6 +3647,13 @@ impl DreamNode {
     /// `is_external_ref(remote)` `DOP_ALIAS_SEND` fallback. `trace_token`
     /// drives the same `send_token` selection there -- `DOP_ALIAS_SEND_TT`
     /// (op 34) for the legacy form, `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` for op 37.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `alias`'s node atom
+    /// does not parse as a node name, [`NodeCoordError::NoConnection`] if
+    /// there is no established connection to that node, and
+    /// [`NodeCoordError::Transport`] if the wire send itself fails.
     pub async fn send_alias(
         &mut self,
         alias: DreamRef,
@@ -3636,6 +3834,14 @@ impl DreamNode {
     /// WATCHER exits: `erts_proc_exit_handle_monitor` walks the origin-monitor
     /// set and calls `erts_dsig_send_demonitor` for each remote entry
     /// (`DOP_DEMONITOR_P`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if encoding `reason` to ETF
+    /// fails, or if any per-peer `DOP_EXIT` / `DOP_MONITOR_P_EXIT` /
+    /// `DOP_DEMONITOR_P` send fails. A per-peer send failure does not stop
+    /// the walk: every peer is still notified, and the first error
+    /// encountered is returned after the full sweep completes.
     pub async fn exit_local_process(
         &mut self,
         pid: &DreamPid,
@@ -3736,6 +3942,13 @@ impl DreamNode {
     /// `erts_proc_exit_handle_link` walks the exiting process's link set;
     /// `erts_proc_sig_send_dist_link_exit` -> `erts_dsig_send_link_exit`
     /// emits `{DOP_EXIT, Local, Remote, Reason}` for each remote link half.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::Transport`] if encoding `reason` to ETF
+    /// fails, or if any per-peer `DOP_EXIT` send fails. A per-peer send
+    /// failure does not stop the walk: every peer is still notified, and the
+    /// first error encountered is returned after the full sweep completes.
     pub async fn flush_local_link_exit(
         &mut self,
         pid: &DreamPid,
@@ -3762,6 +3975,12 @@ impl DreamNode {
 
     /// Send `DOP_EXIT` with reason `noproc` for one queued inbound link and
     /// retire only that connection-table pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `remote`'s node atom
+    /// does not parse as a node name. Returns [`NodeCoordError::Transport`]
+    /// if the wire send fails once a connection to that node exists.
     pub async fn send_queued_link_noproc(
         &mut self,
         local: &DreamPid,
@@ -3779,6 +3998,12 @@ impl DreamNode {
 
     /// Send `DOP_MONITOR_P_EXIT` with reason `noproc` for one queued inbound
     /// monitor and retire its exact connection-table reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] if `watcher`'s node atom
+    /// does not parse as a node name. Returns [`NodeCoordError::Transport`]
+    /// if the wire send fails once a connection to that node exists.
     pub async fn send_queued_monitor_noproc(
         &mut self,
         watcher: &DreamPid,
@@ -3854,6 +4079,14 @@ impl DreamNode {
     /// `Signal::Down { reason: noconnection }` to every local monitor of a remote
     /// pid on it, and `{nodedown, Node}` to `monitor_nodes` subscribers
     /// (`erts_do_net_exits`). Reconnect policy is driven separately.
+    ///
+    /// # Errors
+    ///
+    /// A per-peer connection-level failure (`DistError::Connection`) is
+    /// absorbed into node-down fan-out, not returned as `Err` -- see
+    /// "Node-down handling" above. Returns [`NodeCoordError::Transport`] for
+    /// any other transport error while gathering or routing a peer's events,
+    /// or while flushing the pg host's outbound sends.
     pub async fn poll_all(&mut self, inbox: &DistInboxSender) -> Result<usize, NodeCoordError> {
         self.poll_all_with_read_window(inbox, POLL_READ_WINDOW)
             .await

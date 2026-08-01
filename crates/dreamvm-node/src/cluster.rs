@@ -580,6 +580,12 @@ impl LocalCluster {
 
     /// Blocking twin of [`Self::kill`].
     ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::kill`]: [`LocalClusterMemberError::UnknownMember`]
+    /// for an unknown name and [`LocalClusterMemberError::AlreadyDown`] for a
+    /// member that is not currently running.
+    ///
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
@@ -638,6 +644,13 @@ impl LocalCluster {
     }
 
     /// Blocking twin of [`Self::restart`].
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::restart`]: [`LocalClusterMemberError::UnknownMember`]
+    /// for an unknown name, [`LocalClusterMemberError::AlreadyRunning`] for a
+    /// member that is still up, and [`LocalClusterMemberError::Restart`] for a
+    /// boot, connection, or convergence failure.
     ///
     /// # Panics
     ///
