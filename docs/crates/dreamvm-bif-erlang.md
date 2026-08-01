@@ -117,8 +117,8 @@ OTP's file layout exactly:
   io server and stops at end of input, and a `unicode:characters_to_*`
   codepoint is an out-of-range value reported through `{error, _, Rest}` rather
   than a type error. A term that fails such a guard raises whatever the wrapper
-  raises -- `function_clause` for the `rand` and `io` heads, which carry no
-  fall-through clause -- never a synthesised `badarg`.
+  raises: `function_clause` for the `rand` and `io` heads, which carry no
+  fall-through clause, never a synthesised `badarg`.
 - `process` owns process-table operations such as spawn, send, links, monitors,
   timers, registration, process flags, and process introspection. Its
   `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` paths accept only
@@ -235,8 +235,8 @@ input OTP accepts, and would do it by aborting the OS process rather than
 raising something a BEAM program can catch.
 
 Both report the cons cells they visited and charge OTP's
-`ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` -- eight cells per reduction, floor of
-one -- including on the exit that found a bad element, because that walk
+`ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` (eight cells per reduction, floor of
+one), including on the exit that found a bad element, because that walk
 happened. The count comes from the body because a `len(argN)` descriptor sees
 neither shape that matters: only the top-level spine of a nested iolist, and a
 binary argument's bytes where OTP visits one element.
@@ -249,8 +249,8 @@ first buys nothing and costs the whole payload. `binary:split/2,3`,
 `match/2,3`, `matches/2,3`, `replace/3,4`, `encode_hex/1,2`, `decode_hex/1`,
 `decode_unsigned/1,2`, `copy/2`, `bin_to_list/2,3`, `erlang:binary_to_list/3`,
 `erlang:decode_packet/3`, and the streaming MD5 context readers all take the
-borrow. Where an owned value is genuinely the result -- `binary:copy/1`, or
-`replace/3,4`'s no-match arm returning the subject unchanged -- the copy stays
+borrow. Where an owned value is genuinely the result (`binary:copy/1`, or
+`replace/3,4`'s no-match arm returning the subject unchanged), the copy stays
 on that arm alone.
 
 Argument validation runs before the payload is touched, so an out-of-range
@@ -323,8 +323,8 @@ which is what lets the exit-path cooked-termios snapshot outlive the handle
 that recorded it. The accessors are total: nothing substitutes a standard
 stream for a descriptor it cannot otherwise name, so every `tcgetattr`,
 `tcsetattr`, `poll`, and `tcgetwinsize` addresses the descriptor the handle
-actually holds. `prim_tty:isatty/1` reports the syscall's three outcomes --
-`true`, `false` for `ENOTTY` or `EINVAL`, and `ebadf` for any other errno --
+actually holds. `prim_tty:isatty/1` reports the syscall's three outcomes
+(`true`, `false` for `ENOTTY` or `EINVAL`, and `ebadf` for any other errno)
 and raises `badarg` for an argument that names no stream at all.
 
 ### BEAM environment
