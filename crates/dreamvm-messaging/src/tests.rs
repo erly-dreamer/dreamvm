@@ -563,6 +563,18 @@ fn resolve_pid_is_itself_and_name_goes_through_whereis() {
 
     let by_name = Dest::Name(Atom::known("srv")).resolve(&mut env).unwrap();
     assert_eq!(by_name, dream_pid(42), "Name resolves via whereis");
+
+    // `{Name, Node}` where Node is this node is a local send in OTP: `do_send`
+    // takes `erts_whereis_name_to_id` when the dist entry is this node's.
+    let here = NodeName::from_atom(node()).expect("valid node name");
+    let by_local_tuple = Dest::NameOnNode(Atom::known("srv"), here)
+        .resolve(&mut env)
+        .unwrap();
+    assert_eq!(
+        by_local_tuple,
+        dream_pid(42),
+        "{{Name, node()}} resolves via whereis"
+    );
 }
 
 #[test]

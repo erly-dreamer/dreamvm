@@ -21,6 +21,10 @@ For application examples, see
   type. The crate re-exports `#[derive(Request)]`.
 - `Dest` and `IntoDest` describe the destination forms available inside a
   native process: pids, registered names, `{name, node}`, `global`, and `via`.
+  `Dest::resolve` answers the forms an `Env` can settle on its own: a pid, a
+  registered name, and a `{name, node}` naming this node, which OTP's `do_send`
+  also resolves through the local name table rather than the distribution path.
+  A `{name, node}` naming a peer, `global`, and `via` need a runtime resolver.
 - `gen_call_send` constructs the in-scheduler client request and returns the
   monitor ref used to match either its reply or its `DOWN`.
 - `DownObject` preserves whether a process monitor targeted a pid or a

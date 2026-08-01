@@ -134,12 +134,17 @@ impl Dest {
     /// Resolve a directly addressable destination through the `Env` context.
     ///
     /// A [`Pid`](Dest::Pid) is returned unchanged, including a remote pid. A
-    /// local [`Name`](Dest::Name) goes through `erlang:whereis/1`.
-    /// [`NameOnNode`](Dest::NameOnNode), [`Global`](Dest::Global), and
-    /// [`Via`](Dest::Via) require a runtime resolver and return
+    /// local [`Name`](Dest::Name) goes through `erlang:whereis/1`, and so does
+    /// a [`NameOnNode`](Dest::NameOnNode) whose node is this node.
+    /// A `NameOnNode` naming a peer, plus [`Global`](Dest::Global) and
+    /// [`Via`](Dest::Via), require a runtime resolver and return
     /// [`DestError::NeedsResolver`] here.
     ///
     /// The generic accepts both a concrete environment and `&mut dyn EnvOps`.
+    ///
+    /// OTP source: `bif.c` `do_send`'s tuple branch takes
+    /// `erts_whereis_name_to_id` when `erts_find_dist_entry(Node)` is
+    /// `erts_this_dist_entry`, rather than framing a distribution message.
     ///
     /// # Errors
     ///
@@ -150,7 +155,19 @@ impl Dest {
         match self {
             Dest::Pid(pid) => Ok(pid.clone()),
             Dest::Name(name) => env.whereis(name).ok_or(DestError::NotRegistered),
+            Dest::NameOnNode(name, node) if is_this_node(env, node) => {
+                env.whereis(name).ok_or(DestError::NotRegistered)
+            }
             Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(DestError::NeedsResolver),
         }
     }
+}
+
+/// Whether `node` names the node this process runs on.
+///
+/// The calling process's own pid carries the current node identity, which is
+/// what `node()` reports -- including `nonode@nohost` before distribution
+/// starts, where OTP also resolves `{Name, nonode@nohost}` locally.
+fn is_this_node<E: EnvOps + ?Sized>(env: &mut E, node: &NodeName) -> bool {
+    node.as_atom() == &env.self_pid().node_atom()
 }
