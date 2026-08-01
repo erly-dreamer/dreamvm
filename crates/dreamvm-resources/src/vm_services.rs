@@ -26,7 +26,12 @@ impl VmServices {
 
     /// Attach the VM's logging backend exactly once.
     ///
-    /// Returns the supplied handle on duplicate installation.
+    /// # Errors
+    ///
+    /// Returns `Err` carrying the supplied handle unchanged when a backend is
+    /// already installed. The slot is single-assignment for the life of the VM,
+    /// so a second install is a caller ordering error rather than a transient
+    /// failure; the handle comes back so the caller can drop or reuse it.
     pub fn install_logging<T>(&self, service: Arc<T>) -> Result<(), Arc<T>>
     where
         T: Any + Send + Sync,

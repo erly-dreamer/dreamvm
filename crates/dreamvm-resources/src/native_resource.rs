@@ -271,6 +271,24 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     ///
     /// `reference` is the caller-minted stable identity reused by every typed,
     /// erased, and future term owner of this allocation.
+    ///
+    /// # Errors
+    ///
+    /// - `TypeMismatch`: `T` is not the Rust type the lease was registered
+    ///   for. `value` is dropped through the native drop path before the error
+    ///   returns, so it is not leaked.
+    /// - `FinalizerDomainNotRunning`: the VM has begun stopping and no longer
+    ///   admits allocations that need finalization.
+    /// - `CallbackGenerationNotSearchable`: the destructor's code generation
+    ///   was purged, so the allocation would have no reachable destructor.
+    /// - `FinalizerCapacity`: the VM is already at its hard bound on live
+    ///   finalizable allocations.
+    /// - `FinalizerReservation`: the destructor queue could not reserve
+    ///   storage, so the allocation is refused rather than exposed without a
+    ///   guaranteed slot to be finalized in.
+    ///
+    /// The last four apply only to a lease that requires finalization; a plain
+    /// value allocates unconditionally once its type matches.
     pub fn new(
         value: T,
         lease: NativeResourceTypeLease,
@@ -549,6 +567,12 @@ impl ErasedNativeResource {
     }
 
     /// Borrow the allocation's value when its concrete Rust type matches `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NativeResourceTypeMismatch` naming the requested and actual
+    /// types when the allocation holds some other Rust type. The check is on
+    /// the concrete `TypeId`, so it never fabricates a cast.
     pub fn downcast_ref<T: Send + Sync + 'static>(&self) -> Result<&T, NativeResourceTypeMismatch> {
         let actual = self.allocation.value_type_id();
         self.allocation
@@ -558,6 +582,12 @@ impl ErasedNativeResource {
     }
 
     /// Reconstruct a typed handle when the allocation's Rust type matches `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NativeResourceTypeMismatch` naming the requested and actual
+    /// types when the allocation holds some other Rust type. See
+    /// [`Self::downcast_ref`].
     pub fn downcast<T: Send + Sync + 'static>(
         &self,
     ) -> Result<NativeResourceArc<T>, NativeResourceTypeMismatch> {

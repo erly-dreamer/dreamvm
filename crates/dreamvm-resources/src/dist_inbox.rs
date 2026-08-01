@@ -887,9 +887,11 @@ pub struct DistInboxReceiver {
 impl DistInboxReceiver {
     /// Drain all queued events in one lock acquisition.
     ///
-    /// Uses `std::mem::take` so the vec allocation stays in place for
-    /// the next batch. Returns an empty `Vec` if nothing is queued.
-    /// Never blocks.
+    /// Uses `std::mem::take`, so the queue's buffer travels to the caller and
+    /// the next `push` allocates a fresh one. This holds the lock for a pointer
+    /// swap rather than for a per-event move, which is what the whole-buffer
+    /// drain is for; it does not recycle the allocation. Returns an empty `Vec`
+    /// if nothing is queued. Never blocks.
     pub fn drain(&self) -> Vec<DistEvent> {
         if self.inner.queued.load(Ordering::Acquire) == 0 {
             return Vec::new();

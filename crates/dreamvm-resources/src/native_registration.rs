@@ -1597,6 +1597,13 @@ impl NativeResourceTransaction {
     }
 
     /// Stage all auto declarations owned by this module and linked crate.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first failure from [`Self::register`], leaving the
+    /// declarations staged before it in place. A transaction that fails is
+    /// abandoned rather than committed, so the partial staging is never
+    /// observable through a bound resource set.
     pub fn register_collected(&mut self) -> Result<(), NativeResourceRegistrationError> {
         let module = self.module;
         let native_impl = self.native_impl;
@@ -1609,6 +1616,14 @@ impl NativeResourceTransaction {
     }
 
     /// Stage one manual registration in this attempt.
+    ///
+    /// # Errors
+    ///
+    /// - `DuplicateName`: another Rust type in this generation already claimed
+    ///   the name. Repeating a name for the same Rust type is not an error; it
+    ///   reselects that registration, matching Rustler's `TypeId`-keyed map.
+    /// - `TooManyTypes`: the generation reached its hard bound on distinct
+    ///   registration names.
     pub fn register(
         &mut self,
         registration: NativeResourceRegistration,
