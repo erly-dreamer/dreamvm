@@ -338,7 +338,16 @@ pub struct TraceRegistry {
 
 impl TraceRegistry {
     /// Whether a call to `(module, function, arity)` should be traced.
+    ///
+    /// Matches the exact key only; a wildcard pattern
+    /// (`trace_pattern({M, '_', '_'}, ...)`) does not answer here.
     pub fn is_call_traced(&self, module: &str, function: &str, arity: u32) -> bool {
+        // The overwhelmingly common state is a session with no patterns at
+        // all. Answering it from the map's length costs nothing, where
+        // building the owned key first allocates two `String`s per query.
+        if self.patterns.is_empty() {
+            return false;
+        }
         let key = MfaKey {
             module: module.to_string(),
             function: function.to_string(),
