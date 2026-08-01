@@ -28,10 +28,10 @@
 #                   (not digit-count) since it is a plain integer.
 #     * gen_server ping-pong -- spawn gen_server, loop N times calling
 #       increment/1, then get_count/1 + stop/1. Exercises cross-module lazy
-#       loading (g1_counter + OTP gen_server stack). Requires --pa dirs on
-#       both VMs so the OTP stack is on the code path. gen_server stack
-#       loaded lazily by DREAM's D1b ensure_module_loaded hook (same as
-#       daemon); no pre-loading, just --pa pointing at fixtures + otp dir.
+#       loading (g1_counter + OTP gen_server stack). DREAM prepends its fixture
+#       dirs with --pa; OTP appends them with -pz so the flat directory's
+#       kernel-colliding probes cannot shadow OTP's own modules. The gen_server
+#       stack is loaded lazily by DREAM's D1b ensure_module_loaded hook.
 #     * mutual    -- rec_mutual:mf/1, fib-like MUTUAL (SCC) recursion (S3d).
 #     * tailchain -- jit_tailchain:run/1, a 2-function mutual TAIL cycle (native tail-cycle SCC).
 #     * callext   -- jit_callext_a:run/2, cross-module call_ext per iteration (S7).
@@ -142,7 +142,7 @@ ns_to_ms() { awk -v ns="$1" 'BEGIN { printf "%.2f", ns / 1000000.0 }'; }
 #   erl compute -- erl runners use erlang:monotonic_time in-process instead.
 # ---------------------------------------------------------------------------
 dream_floor_cmd() { "$DREAM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' 0; }
-erl_floor_cmd()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval 'io:format("~p",[ok]), halt().'; }
+erl_floor_cmd()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval 'io:format("~p",[ok]), halt().'; }
 
 echo "perf-throughput: measuring VM start-up floors..." >&2
 DREAM_FLOOR_NS="$(median_ns "$REPS" dream_floor_cmd)"
@@ -191,7 +191,7 @@ CALLEXT_N=5000000              # jit_callext_a:run/2; cross-module call_ext per 
 CALLEXT_BIF_N=5000000          # callext_bif_loop:run/2; BIF call_ext (erlang:++/2) per iteration
 
 dream_ring()  { "$DREAM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
-erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+erl_ring()    { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = ring:run($RING_N, $RING_K),
   T2 = erlang:monotonic_time(microsecond),
@@ -200,7 +200,7 @@ erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
 
 dream_sieve() { "$DREAM_BIN" run "$FIXTURES/sieve.beam" 'sieve:run/1' "$SIEVE_N" \
                   | tr -d '\n ' | awk -F',' '{ print NF }'; }
-erl_sieve()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+erl_sieve()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = length(sieve:run($SIEVE_N)),
   T2 = erlang:monotonic_time(microsecond),
@@ -214,7 +214,7 @@ erl_sieve()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
 # digits): a compact equality check that still depends on the full computation.
 dream_fact()  { "$DREAM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' "$FACT_BIG" \
                   | awk '{ print length($0) }'; }   # digit-count of fact(FACT_BIG)
-erl_fact()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+erl_fact()    { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = length(integer_to_list(factorial:fact($FACT_BIG))),
   T2 = erlang:monotonic_time(microsecond),
@@ -227,7 +227,7 @@ erl_fact()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
 # verbatim (no digit-count trick needed -- it is a plain small integer).
 # Isolates function-call / recursion cost without the bignum confound.
 dream_fib()   { "$DREAM_BIN" run "$FIXTURES/fib.beam" 'fib:fib/1' "$FIB_N"; }
-erl_fib()     { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+erl_fib()     { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = fib:fib($FIB_N),
   T2 = erlang:monotonic_time(microsecond),
@@ -236,15 +236,16 @@ erl_fib()     { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
 
 # gen_server ping-pong: spawn a gen_server-backed counter (g1_counter), loop
 # GENSERVER_N times calling increment/1, then get_count/1, then stop/1.
-# Returns the final count (= GENSERVER_N). Both VMs need --pa pointing at the
-# fixtures flat dir (for g1_counter.beam + ping_pong_bench.beam) AND the otp
-# subdir (for gen_server, gen, proc_lib, etc.).  The result is the integer
-# GENSERVER_N on both VMs; compared verbatim (no digit-count needed).
+# Returns the final count (= GENSERVER_N). DREAM prepends the fixtures flat dir
+# (for g1_counter.beam + ping_pong_bench.beam) and the otp subdir (for
+# gen_server, gen, proc_lib, etc.). OTP appends both so its kernel modules keep
+# precedence over the flat directory's deliberately colliding probes. The
+# result is the integer GENSERVER_N on both VMs; compared verbatim.
 dream_genserver() { "$DREAM_BIN" run "$FIXTURES/ping_pong_bench.beam" \
                       'ping_pong_bench:run/1' "$GENSERVER_N" \
                       --pa "$FIXTURES" --pa "$FIXTURES/otp"; }
 erl_genserver()   { mise exec -- erl -noshell \
-                      -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval "
+                      -pz "$FIXTURES" -pz "$FIXTURES/otp" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = ping_pong_bench:run($GENSERVER_N),
   T2 = erlang:monotonic_time(microsecond),
@@ -256,7 +257,7 @@ erl_genserver()   { mise exec -- erl -noshell \
 # bounded depth (~N), so mf(32) clears DREAM's ~4ms floor safely. Isolates the
 # S3d native mutual-recursion lever. Result is a plain fixnum (mf(32)=2178309).
 dream_mutual() { "$DREAM_BIN" run "$FIXTURES/rec_mutual.beam" 'rec_mutual:mf/1' "$MUTUAL_N"; }
-erl_mutual()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+erl_mutual()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = rec_mutual:mf($MUTUAL_N),
   T2 = erlang:monotonic_time(microsecond),
@@ -270,7 +271,7 @@ erl_mutual()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
 # distinct from the S3b self-tail loop. run(N)=N; a tight tail cycle with zero
 # frame growth, so a large N is stack-safe and clears the floor.
 dream_tailchain() { "$DREAM_BIN" run "$FIXTURES/jit_tailchain.beam" 'jit_tailchain:run/1' "$TAILCHAIN_N"; }
-erl_tailchain()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+erl_tailchain()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = jit_tailchain:run($TAILCHAIN_N),
   T2 = erlang:monotonic_time(microsecond),
@@ -286,7 +287,7 @@ erl_tailchain()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
 # call quality plus the scheduler region re-entry seam.
 dream_callext() { "$DREAM_BIN" run "$FIXTURES/jit_callext_a.beam" 'jit_callext_a:run/2' \
                     "$CALLEXT_N" 0 --pa "$FIXTURES"; }
-erl_callext()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+erl_callext()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = jit_callext_a:run($CALLEXT_N, 0),
   T2 = erlang:monotonic_time(microsecond),
@@ -302,7 +303,7 @@ erl_callext()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
 # (Acc ++ [] is identity), so the body is trivial.
 dream_callext_bif() { "$DREAM_BIN" run "$FIXTURES/callext_bif_loop.beam" \
                         'callext_bif_loop:run/2' "$CALLEXT_BIF_N" "[0]"; }
-erl_callext_bif()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+erl_callext_bif()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = callext_bif_loop:run($CALLEXT_BIF_N, [0]),
   T2 = erlang:monotonic_time(microsecond),
