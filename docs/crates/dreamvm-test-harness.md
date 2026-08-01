@@ -74,7 +74,19 @@ oracle files into `Term` values. It supports:
 - bare and single-quoted atoms;
 - proper and improper lists, including `[head | tail]`;
 - tuples;
+- maps such as `#{}` and `#{a => 1}`, whose keys are sorted into BEAM term
+  order with a later duplicate key winning, matching `maps:from_list/1`;
 - byte-oriented binaries such as `<<1, 2, 255>>` and `<<"GET">>`.
+
+Quoted atoms and the string segments of a binary accept the escape grammar
+`erl_scan` defines, which is the grammar OTP's `~p` emits: the named escapes
+`\n`, `\r`, `\t`, `\v`, `\b`, `\f`, `\e`, `\s` and `\d`, one to three octal
+digits, `\xHH`, `\x{H...}`, `\^X`, and a backslash before any other character
+yielding that character. Each character of a string segment contributes one
+byte, as it does in Erlang, so `<<"é">>` is `<<233>>`. A character above U+00FF
+returns a `ParseError` rather than truncating to its low byte the way OTP does;
+binaries that are not printable ASCII are written in the numeric form the oracle
+generators author.
 
 `parse_term_with_bindings` adds `Pid(N)` and `Ref(N)` placeholders. The caller
 supplies their concrete values through `TermBindings`. Plain
@@ -82,9 +94,9 @@ supplies their concrete values through `TermBindings`. Plain
 silently.
 
 The notation intentionally covers oracle needs rather than all Erlang syntax.
-It does not currently parse maps, bitstring segments, strings as charlists, or
-general Erlang expressions. Add a form when an executable oracle needs it and
-pin both successful and malformed inputs in parser tests.
+It does not currently parse bitstring segments, strings as charlists, or general
+Erlang expressions. Add a form when an executable oracle needs it and pin both
+successful and malformed inputs in parser tests.
 
 Parsing failures return `ParseError`; malformed oracle text must not panic the
 test process before the caller can report which entry failed.

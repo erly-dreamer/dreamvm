@@ -624,8 +624,24 @@ impl TermBindings {
 /// - **Lists**: `[1, 2, 3]`, `[]`, nested lists, and improper lists such as
 ///   `[head | tail]`.
 /// - **Tuples**: `{ok, 42}`, `{}`, nested tuples.
-/// - **Binaries**: byte segments and double-quoted UTF-8 string segments, for
+/// - **Maps**: `#{}`, `#{a => 1, <<"k">> => [v]}`.  Keys are sorted into BEAM
+///   term order and duplicates resolve to the last value, matching
+///   `maps:from_list/1`.
+/// - **Binaries**: byte segments and double-quoted string segments, for
 ///   example `<<1, 2, 255>>` or `<<"GET">>`.
+///
+/// Quoted atoms and the string segments of a binary accept the escape grammar
+/// `erl_scan` defines, which is the grammar OTP's `~p` emits: `\n`, `\r`, `\t`,
+/// `\v`, `\b`, `\f`, `\e`, `\s`, `\d`, one to three octal digits (`\101`),
+/// `\xHH`, `\x{H...}`, `\^X` for a control character, and a backslash before
+/// any other character yielding that character (so `\"`, `\'`, and `\\` all
+/// work).
+///
+/// Each character of a binary's string segment contributes one byte, as it does
+/// in Erlang: `<<"é">>` is `<<233>>`, not the two UTF-8 bytes `<<"é"/utf8>>`
+/// gives. A character above U+00FF has no single-byte segment and returns a
+/// [`ParseError`]; write the numeric `<<194,169>>` form the oracle generators
+/// author for any binary that is not printable ASCII.
 /// - **Pid / Ref placeholders**: `Pid(N)` and `Ref(N)` require
 ///   [`TermBindings`]; use [`parse_term_with_bindings`] to supply them.
 ///   When called without bindings, `Pid(N)` and `Ref(N)` return a
@@ -735,6 +751,9 @@ impl<'a> Parser<'a> {
 
             // Tuple
             Some(b'{') => self.parse_tuple(),
+
+            // Map: `#{...}`
+            Some(b'#') => self.parse_map(),
 
             // Binary: `<<...>>`
             Some(b'<') if self.input.as_bytes().get(self.pos + 1) == Some(&b'<') => {
@@ -879,19 +898,128 @@ impl<'a> Parser<'a> {
 
             match ch {
                 '\'' => break, // closing quote
-                '\\' => {
-                    // Only \' is recognized; everything else is a literal backslash.
-                    if self.peek() == Some(b'\'') {
-                        self.advance();
-                        name.push('\'');
-                    } else {
-                        name.push('\\');
-                    }
-                }
+                '\\' => name.push(self.scan_escape()?),
                 other => name.push(other),
             }
         }
         make_atom_term(&name)
+    }
+
+    // -----------------------------------------------------------------------
+    // Escape sequences
+    // -----------------------------------------------------------------------
+
+    /// Scan the body of a backslash escape and return the character it denotes.
+    ///
+    /// The leading backslash has already been consumed. This implements
+    /// `erl_scan:scan_escape/2` and `erl_scan:escape_char/1`
+    /// (`lib/stdlib/src/erl_scan.erl`), which is the grammar the notation is
+    /// written in: OTP's `~p` emits `\n`-style names, three-digit octal for
+    /// other control characters, and `\x{...}` for wide codepoints
+    /// (`io_lib:string_char/4` and `io_lib:needs_escape/2`,
+    /// `lib/stdlib/src/io_lib.erl`).
+    ///
+    /// A backslash before any other character yields that character, so `\"`,
+    /// `\'`, and `\\` need no special case. The one shape `erl_scan` rejects,
+    /// and so does this, is `\x` not followed by two hex digits or `{`.
+    fn scan_escape(&mut self) -> Result<char, ParseError> {
+        let start = self.pos;
+        let ch = self
+            .next_char()
+            .ok_or_else(|| ParseError(format!("unterminated escape sequence at column {start}")))?;
+        match ch {
+            '0'..='7' => {
+                // One to three octal digits, greedily.
+                let mut value = ch as u32 - '0' as u32;
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(d @ b'0'..=b'7') => {
+                            self.pos += 1;
+                            value = value * 8 + u32::from(d - b'0');
+                        }
+                        _ => break,
+                    }
+                }
+                self.escape_codepoint(value, start)
+            }
+            'x' if self.peek() == Some(b'{') => {
+                self.pos += 1;
+                let digits_start = self.pos;
+                while matches!(self.peek(), Some(d) if d.is_ascii_hexdigit()) {
+                    self.pos += 1;
+                }
+                let digits = &self.input[digits_start..self.pos];
+                if digits.is_empty() || self.peek() != Some(b'}') {
+                    return Err(ParseError(format!(
+                        "malformed \\x{{...}} escape at column {start}"
+                    )));
+                }
+                self.pos += 1; // closing brace
+                let value = u32::from_str_radix(digits, 16).map_err(|_| {
+                    ParseError(format!("\\x{{{digits}}} at column {start} is out of range"))
+                })?;
+                self.escape_codepoint(value, start)
+            }
+            'x' => {
+                let digits_start = self.pos;
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(d) if d.is_ascii_hexdigit() => self.pos += 1,
+                        _ => {
+                            return Err(ParseError(format!(
+                                "\\x escape at column {start} needs two hex digits or {{...}}"
+                            )));
+                        }
+                    }
+                }
+                let value = u32::from_str_radix(&self.input[digits_start..self.pos], 16)
+                    .expect("two hex digits parse");
+                self.escape_codepoint(value, start)
+            }
+            '^' => {
+                // `erl_scan:caret_char_code/1`: `?` is DEL, `@`..`_` and `a`..`z`
+                // mask to their low five bits, anything else is illegal.
+                let c = self.next_char().ok_or_else(|| {
+                    ParseError(format!("unterminated \\^ escape at column {start}"))
+                })?;
+                match c {
+                    '?' => Ok('\u{7f}'),
+                    '@'..='_' | 'a'..='z' => self.escape_codepoint(c as u32 & 0x1f, start),
+                    other => Err(ParseError(format!(
+                        "\\^{other} at column {start} is not a control-character escape"
+                    ))),
+                }
+            }
+            'n' => Ok('\n'),
+            'r' => Ok('\r'),
+            't' => Ok('\t'),
+            'v' => Ok('\u{b}'),
+            'b' => Ok('\u{8}'),
+            'f' => Ok('\u{c}'),
+            'e' => Ok('\u{1b}'),
+            's' => Ok(' '),
+            'd' => Ok('\u{7f}'),
+            other => Ok(other),
+        }
+    }
+
+    /// Turn a numeric escape's value into a `char`, rejecting non-scalar values.
+    fn escape_codepoint(&self, value: u32, start: usize) -> Result<char, ParseError> {
+        char::from_u32(value).ok_or_else(|| {
+            ParseError(format!(
+                "escape at column {start} denotes {value:#x}, which is not a Unicode scalar value"
+            ))
+        })
+    }
+
+    /// Decode and consume the next Unicode scalar value.
+    ///
+    /// `self.input` is a `&str` and `self.pos` only ever lands on a character
+    /// boundary, so the decode cannot fail.
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.input[self.pos..].chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
     }
 
     // -----------------------------------------------------------------------
@@ -1037,6 +1165,53 @@ impl<'a> Parser<'a> {
     }
 
     // -----------------------------------------------------------------------
+    // Map
+    // -----------------------------------------------------------------------
+
+    /// Parse `#{}` or `#{K => V, ...}`, the shape OTP's `~p` prints a map in.
+    ///
+    /// Keys go through [`Term::map_from_pairs`], which sorts into BEAM term
+    /// order and lets a later duplicate key win, matching `maps:from_list/1`.
+    fn parse_map(&mut self) -> Result<Term, ParseError> {
+        self.expect_byte(b'#')?;
+        self.expect_byte(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Term::map_from_pairs(Vec::new()));
+        }
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        loop {
+            let key = self.parse_term()?;
+            self.skip_ws();
+            self.expect_byte(b'=')?;
+            // `=>` is the only association operator a printed map uses; `:=`
+            // belongs to update syntax, which `~p` never emits.
+            self.expect_byte(b'>')?;
+            let value = self.parse_term()?;
+            pairs.push((key, value));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(b) => {
+                    return Err(ParseError(format!(
+                        "expected ',' or '}}' in map at column {}, found '{}'",
+                        self.pos, b as char
+                    )));
+                }
+                None => return Err(ParseError("unterminated map: expected '}'".to_string())),
+            }
+        }
+        Ok(Term::map_from_pairs(pairs))
+    }
+
+    // -----------------------------------------------------------------------
     // Binary: `<<>>`, `<<1,2,3>>`, `<<"text">>`, or a mix `<<"GET", 32>>`
     // -----------------------------------------------------------------------
 
@@ -1074,14 +1249,18 @@ impl<'a> Parser<'a> {
                                 self.advance();
                                 break;
                             }
+                            Some(b'\\') => {
+                                let start = self.pos;
+                                self.pos += 1;
+                                let ch = self.scan_escape()?;
+                                bytes.push(string_segment_byte(ch, start)?);
+                            }
                             Some(_) => {
-                                let ch = self.input[self.pos..]
-                                    .chars()
-                                    .next()
-                                    .expect("pos within str bounds");
-                                self.pos += ch.len_utf8();
-                                let mut buf = [0u8; 4];
-                                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                let start = self.pos;
+                                let ch = self
+                                    .next_char()
+                                    .expect("peek returned a byte, so a char follows");
+                                bytes.push(string_segment_byte(ch, start)?);
                             }
                             None => {
                                 return Err(ParseError(
@@ -1176,6 +1355,29 @@ fn make_atom_term(name: &str) -> Result<Term, ParseError> {
         .map_err(|e| ParseError(format!("invalid atom {name:?}: {e}")))?;
     let idx = dreamvm_term::AtomIndex::pack(atom, 0, 0);
     Ok(Term::from(idx))
+}
+
+/// The byte one character of a binary string segment contributes.
+///
+/// A `<<"...">>` string segment is a sequence of default-sized (8-bit) binary
+/// segments, so each character contributes its low byte. Verified on the pinned
+/// OTP 29.0.1: `<<"é">>` is `<<233>>` and `<<"\377">>` is `<<255>>`. The source
+/// file's `utf8` encoding decides how bytes become characters; it does not make
+/// the segment itself UTF-8, which is what `<<"é"/utf8>>` (`<<195,169>>`) asks
+/// for.
+///
+/// A character above U+00FF returns a `ParseError`. OTP truncates it to the low
+/// byte instead (`<<"a\x{263A}b">>` is `<<97,58,98>>`), and taking a smiley for
+/// a colon in an oracle value is the kind of silent substitution a differential
+/// corpus cannot afford. Write the numeric `<<194,169>>` form, which is what the
+/// oracle generators author for any binary that is not printable ASCII.
+fn string_segment_byte(ch: char, column: usize) -> Result<u8, ParseError> {
+    u8::try_from(ch as u32).map_err(|_| {
+        ParseError(format!(
+            "character {ch:?} at column {column} is above U+00FF and has no \
+             single-byte binary segment; write the numeric <<B1,B2,...>> form"
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1931,14 +2133,27 @@ expected_exception = "error"
     }
 
     #[test]
-    fn parse_term_notation_string_segment_is_utf8_matching_default_otp() {
-        // Default OTP source encoding is utf8 (epp:default_encoding() == utf8),
-        // so a string segment packs each codepoint's UTF-8 bytes. Verified on
-        // OTP 29.0.1: <<"é">> =:= <<195,169>> is true (and =:= <<233>> is
-        // false). The harness must reproduce the default-encoding bytes, not
-        // the latin-1 coding-pragma bytes.
+    fn parse_term_notation_string_segment_is_one_byte_per_character() {
+        // A `<<"...">>` string segment is a sequence of default-sized (8-bit)
+        // segments, so each character contributes its low byte. Compiled and
+        // run on the pinned OTP 29.0.1: `<<"é">>` prints as `<<233>>`. The
+        // source file's utf8 encoding decides how bytes become characters; it
+        // does not make the segment itself UTF-8, which is what `<<"é"/utf8>>`
+        // (`<<195,169>>`) asks for.
         let result = parse_term_notation("<<\"é\">>").unwrap();
-        assert_eq!(result, Term::binary(vec![195u8, 169]));
+        assert_eq!(result, Term::binary(vec![233u8]));
+    }
+
+    #[test]
+    fn parse_term_notation_string_segment_rejects_wide_character() {
+        // OTP truncates to the low byte here (`<<"a\x{263A}b">>` is
+        // `<<97,58,98>>` on 29.0.1). Reading a smiley as a colon in an oracle
+        // value is a silent substitution, so the harness errors instead.
+        let err = parse_term_notation("<<\"a\u{263A}b\">>").unwrap_err();
+        assert!(
+            err.to_string().contains("above U+00FF"),
+            "a wide character must be named in the error, got: {err}"
+        );
     }
 
     #[test]
@@ -1970,6 +2185,153 @@ expected_exception = "error"
         assert!(
             parse_term_notation("<<foo>>").is_err(),
             "non-integer non-string segment in binary must return Err"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Escape sequences (erl_scan grammar; what OTP's ~p emits)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_term_notation_binary_string_segment_handles_escaped_quote() {
+        // OTP 29.0.1: io:format("~p", [<<"a\"b">>]) prints <<"a\"b">>.
+        let result = parse_term_notation("<<\"a\\\"b\">>").unwrap();
+        assert_eq!(result, Term::binary(b"a\"b".to_vec()));
+    }
+
+    #[test]
+    fn parse_term_notation_binary_string_segment_handles_escaped_backslash() {
+        // OTP 29.0.1: io:format("~p", [<<"a\\b">>]) prints <<"a\\b">>.
+        let result = parse_term_notation("<<\"a\\\\b\">>").unwrap();
+        assert_eq!(result, Term::binary(b"a\\b".to_vec()));
+    }
+
+    #[test]
+    fn parse_term_notation_binary_string_segment_handles_named_escapes() {
+        // The set io_lib:string_char/4 emits for a printable binary:
+        // \n \r \t \v \b \f \e \d, plus \s from erl_scan:escape_char/1.
+        let result = parse_term_notation("<<\"\\n\\r\\t\\v\\b\\f\\e\\d\\s\">>").unwrap();
+        assert_eq!(
+            result,
+            Term::binary(vec![0x0a, 0x0d, 0x09, 0x0b, 0x08, 0x0c, 0x1b, 0x7f, 0x20])
+        );
+    }
+
+    #[test]
+    fn parse_term_notation_binary_string_segment_handles_numeric_escapes() {
+        // erl_scan:scan_escape/2: one to three octal digits, \xHH, \x{H...}.
+        // Verified on OTP 29.0.1: <<"\101\x41\x{41}">> is <<65,65,65>>.
+        let result = parse_term_notation("<<\"\\101\\x41\\x{41}\">>").unwrap();
+        assert_eq!(result, Term::binary(vec![65u8, 65, 65]));
+    }
+
+    #[test]
+    fn parse_term_notation_binary_string_segment_handles_caret_escape() {
+        // erl_scan:caret_char_code/1: \^A is 1, \^? is DEL.
+        let result = parse_term_notation("<<\"\\^A\\^?\">>").unwrap();
+        assert_eq!(result, Term::binary(vec![1u8, 0x7f]));
+    }
+
+    #[test]
+    fn parse_term_notation_unknown_escape_yields_the_character() {
+        // erl_scan:escape_char/1 falls through to the character itself, so
+        // <<"\z">> is <<"z">> on OTP 29.0.1.
+        let result = parse_term_notation("<<\"\\z\">>").unwrap();
+        assert_eq!(result, Term::binary(b"z".to_vec()));
+    }
+
+    #[test]
+    fn parse_term_notation_incomplete_hex_escape_errors() {
+        // erl_scan rejects \x that is not followed by two hex digits or `{`.
+        let err = parse_term_notation("<<\"\\xZZ\">>").unwrap_err();
+        assert!(
+            err.to_string().contains("two hex digits"),
+            "an incomplete \\x escape must say what it needed, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_term_notation_quoted_atom_handles_named_escape() {
+        // io_lib:needs_escape/2 emits the same named set inside a quoted atom.
+        let result = parse_term_notation("'a\\nb'").unwrap();
+        assert_eq!(result, make_atom_term("a\nb").unwrap());
+    }
+
+    #[test]
+    fn parse_term_notation_quoted_atom_handles_escaped_backslash() {
+        let result = parse_term_notation("'a\\\\b'").unwrap();
+        assert_eq!(result, make_atom_term("a\\b").unwrap());
+    }
+
+    // -----------------------------------------------------------------------
+    // Maps
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_term_notation_parses_empty_map() {
+        let result = parse_term_notation("#{}").unwrap();
+        assert_eq!(result, Term::map_from_pairs(Vec::new()));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_map_with_atom_keys() {
+        let result = parse_term_notation("#{a => 1, b => 2}").unwrap();
+        let expected = Term::map_from_pairs(vec![
+            (make_atom_term("a").unwrap(), Term::from(1i64)),
+            (make_atom_term("b").unwrap(), Term::from(2i64)),
+        ]);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn parse_term_notation_map_key_order_does_not_matter() {
+        // map_from_pairs sorts into BEAM term order, so the two spellings of
+        // the same map compare equal.
+        let a = parse_term_notation("#{b => 2, a => 1}").unwrap();
+        let b = parse_term_notation("#{a => 1, b => 2}").unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn parse_term_notation_parses_nested_and_binary_keyed_map() {
+        let result = parse_term_notation("#{<<\"k\">> => #{inner => [1, 2]}}").unwrap();
+        let inner = Term::map_from_pairs(vec![(
+            make_atom_term("inner").unwrap(),
+            Term::cons(Term::from(1i64), Term::cons(Term::from(2i64), Term::nil())),
+        )]);
+        let expected = Term::map_from_pairs(vec![(Term::binary(b"k".to_vec()), inner)]);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn parse_term_notation_map_duplicate_key_takes_the_last_value() {
+        // maps:from_list/1 semantics: the later value wins.
+        let result = parse_term_notation("#{a => 1, a => 2}").unwrap();
+        let expected = Term::map_from_pairs(vec![(make_atom_term("a").unwrap(), Term::from(2i64))]);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn parse_term_notation_map_missing_arrow_errors() {
+        assert!(
+            parse_term_notation("#{a : 1}").is_err(),
+            "a map association without '=>' must return Err"
+        );
+    }
+
+    #[test]
+    fn parse_term_notation_unterminated_map_errors() {
+        assert!(
+            parse_term_notation("#{a => 1").is_err(),
+            "unterminated map must return Err"
+        );
+    }
+
+    #[test]
+    fn parse_term_notation_bare_hash_errors() {
+        assert!(
+            parse_term_notation("#a").is_err(),
+            "a '#' with no map body must return Err"
         );
     }
 
