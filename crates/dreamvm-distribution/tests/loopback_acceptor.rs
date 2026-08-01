@@ -765,7 +765,11 @@ async fn dop_exit_tt_token_installed_on_receiver() {
             link_exit,
             false, // normal_kills
             &atom_table,
-            token_for_deliver,
+            // EEP-76 priority is never carried by a DOP_EXIT_TT.
+            dreamvm_process::ExitEnvelope {
+                trace_token: token_for_deliver,
+                priority: false,
+            },
         );
     }
 
