@@ -262,7 +262,7 @@ mod tests {
     /// global registration). cargo-nextest runs each test in its OWN process,
     /// so the global-subscriber contamination vanishes automatically: this test
     /// no longer needs to be `#[ignore]`d. Running it in its own process is
-    /// also the only honest way to assert "the FIRST init wins".
+    /// also the only way to assert "the FIRST init wins".
     #[test]
     fn second_init_is_a_no_op() {
         // The first init in this process installs the subscriber; a subsequent

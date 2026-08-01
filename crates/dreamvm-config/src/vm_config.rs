@@ -227,7 +227,7 @@ fn subst_opt(s: Option<String>) -> Option<String> {
 /// This is the post-precedence view the rest of the VM consumes. Use
 /// [`resolve`] to build it from the layered sources; [`VmConfig::default`]
 /// gives the built-in defaults alone (each field's own `Default`, which for
-/// the logging/crashdump knobs carries OTP-faithful values, not blank ones).
+/// the logging/crashdump knobs carries OTP's own defaults, not blank ones).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VmConfig {
     /// The Erlang node name (`-name` / `-sname` in `vm.args`; `node` in

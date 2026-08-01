@@ -1307,7 +1307,7 @@ mod tests {
         }
     }
 
-    /// `crashdump_to_text` emits OTP-faithful field names inside `=proc:`
+    /// `crashdump_to_text` emits OTP's field names inside `=proc:`
     /// sections: State, Name (if registered), Spawned as, Current call,
     /// Message queue length, Reductions, Stack+heap.
     ///
