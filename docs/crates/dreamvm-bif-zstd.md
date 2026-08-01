@@ -1,5 +1,7 @@
 # dreamvm-bif-zstd
 
+Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
+
 ## What this crate is
 
 The OTP `zstd` stdlib module, answered natively over libzstd. DREAM implements

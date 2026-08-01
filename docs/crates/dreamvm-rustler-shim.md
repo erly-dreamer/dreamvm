@@ -1,5 +1,7 @@
 # dreamvm-rustler-shim (package `rustler`) + dreamvm-rustler-macros
 
+Layer: exempt (compile-time compatibility shim, package name `rustler`; see ADR 0001 and `layer_excluded_crates`)
+
 ## Purpose
 
 A `rustler`-named drop-in compatibility shim so an **unmodified** high-level

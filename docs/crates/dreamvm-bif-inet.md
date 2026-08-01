@@ -1,5 +1,7 @@
 # `dreamvm-bif-inet`
 
+Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
+
 `dreamvm-bif-inet` is DREAM's native host for Erlang's socket APIs. It backs
 the classic `gen_tcp`, `gen_udp`, and `inet` modules, the modern `socket` API
 through `prim_socket`, and the modern `net` API through `prim_net`.

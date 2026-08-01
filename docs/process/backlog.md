@@ -1057,11 +1057,6 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   the double-hyphen rule: do it as one scheduled sweep with the lints
   turned on at the end so it cannot regress, not opportunistically.
 
-- **Thirteen crate scope docs still lack the `Layer: N` header ADR 0005
-  requires**: bif-inet, bif-macro, bif-ssl, bif-zstd, fiber, liveview,
-  liveview-macro, nif, rustler-shim, sched, term, test,
-  test-toolchain.
-
 - **`binary_to_term`'s decoder pays a malloc/free per small tuple.**
   `decode.rs`'s tuple build frame accumulates children into a `Vec`
   that `Term::tuple` then copies into its inline `SmallVec<[Term; 4]>`

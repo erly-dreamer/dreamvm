@@ -1,5 +1,7 @@
 # dreamvm-liveview
 
+Layer: 10 (see `crates/xtask/src/main.rs::layer_map`)
+
 The Rust surface for Phoenix LiveView applications whose application code is
 100% Rust. Phoenix's channels, transport, and diff engine keep running as
 BEAM bytecode; this crate supplies the typed Rust side and the

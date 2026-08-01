@@ -1,5 +1,7 @@
 # dreamvm-test
 
+Layer: exempt (test infrastructure; see ADR 0001 and `layer_excluded_crates`)
+
 `dreamvm-test` is the public test facade for code that crosses the Rust and
 BEAM boundary. External crates add it to `[dev-dependencies]` to load BEAM
 modules, run inline Erlang or Elixir expressions, start typed test servers, and

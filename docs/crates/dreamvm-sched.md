@@ -1,5 +1,7 @@
 # dreamvm-sched
 
+Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+
 Layer 7. `dreamvm-sched` is the runtime composition point between DREAM's
 process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning

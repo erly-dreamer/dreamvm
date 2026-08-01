@@ -1,5 +1,7 @@
 # dreamvm-bif-macro
 
+Layer: exempt (compile-time macro crate; see ADR 0001 and `layer_excluded_crates`)
+
 `dreamvm-bif-macro` provides the `#[bif]` attribute used to expose Rust
 functions as BEAM built-in functions. It generates argument conversion,
 registry shims, cost callbacks, metadata, and inventory registration. The

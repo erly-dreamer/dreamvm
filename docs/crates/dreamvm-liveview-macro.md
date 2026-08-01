@@ -1,5 +1,7 @@
 # dreamvm-liveview-macro
 
+Layer: exempt (compile-time macro crate; see ADR 0001 and `layer_excluded_crates`)
+
 Proc-macros for `dreamvm-liveview` (see that crate's scope doc and
 `docs/design/rust-liveview.md`).
 

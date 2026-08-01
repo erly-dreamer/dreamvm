@@ -1,5 +1,7 @@
 # dreamvm-nif
 
+Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
+
 - Layer: 5
 - Companion proc-macro crate: `dreamvm-nif-derive`
 

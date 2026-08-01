@@ -1,5 +1,7 @@
 # dreamvm-fiber
 
+Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
+
 `dreamvm-fiber` runs blocking-style Rust process bodies on VM-owned coroutine
 stacks. A fiber has a normal BEAM pid and mailbox, but waiting parks the
 coroutine rather than an operating-system thread.

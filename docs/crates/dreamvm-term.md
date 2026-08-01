@@ -1,5 +1,7 @@
 # `dreamvm-term`
 
+Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
+
 ## Purpose
 
 `dreamvm-term` owns DREAM's in-VM representation of BEAM values. The

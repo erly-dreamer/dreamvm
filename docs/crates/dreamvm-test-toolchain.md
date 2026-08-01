@@ -1,5 +1,7 @@
 # dreamvm-test-toolchain
 
+Layer: exempt (test infrastructure; see ADR 0001 and `layer_excluded_crates`)
+
 `dreamvm-test-toolchain` gives workspace tests one way to find and inspect
 installed OTP and Elixir toolchains. It exists separately from `dreamvm-test`
 so low-level crates such as `dreamvm` can use discovery without creating a

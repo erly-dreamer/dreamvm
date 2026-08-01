@@ -1,5 +1,7 @@
 # dreamvm-bif-ssl
 
+Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+
 `dreamvm-bif-ssl` provides the native operations used by OTP's `ssl`
 application. It supports TLS 1.2 and TLS 1.3 through rustls and integrates
 network waits with DREAM's scheduler.
