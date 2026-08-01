@@ -492,6 +492,19 @@ impl SupervisorHandle {
 
     /// Add and start a child under this running supervisor.
     ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::Stopped`] if the supervisor's drive
+    /// task is gone. Returns [`SupervisorOperationError::InvalidChildSpec`]
+    /// when `child`'s shutdown configuration is invalid or, for a nested
+    /// supervisor child, when its own spec fails validation. Returns
+    /// [`SupervisorOperationError::AlreadyPresent`] when `child`'s id is
+    /// already registered, and [`SupervisorOperationError::TerminationInProgress`]
+    /// while another child's termination is still in flight. Returns
+    /// [`SupervisorOperationError::StartFailed`] when the child's factory or
+    /// initialization fails. [`SupervisorOperationError::Runtime`] carries any
+    /// other rejection from the supervisor core.
+    ///
     /// # Cancellation
     ///
     /// The supervisor owns the new child, so dropping the future after the
@@ -506,6 +519,11 @@ impl SupervisorHandle {
     }
 
     /// Blocking twin of [`Self::start_child`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SupervisorOperationError`] variants as
+    /// [`Self::start_child`].
     ///
     /// # Panics
     ///
@@ -526,6 +544,13 @@ impl SupervisorHandle {
     /// Non-temporary child specifications remain registered and can be passed
     /// to [`Self::restart_child`] or [`Self::delete_child`].
     ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::Stopped`] if the supervisor's drive
+    /// task is gone, [`SupervisorOperationError::NotFound`] when `id` is not a
+    /// registered child, and [`SupervisorOperationError::TerminationInProgress`]
+    /// when another child termination is already in flight.
+    ///
     /// # Cancellation
     ///
     /// Dropping the future after the drive task accepts the request does not
@@ -537,6 +562,11 @@ impl SupervisorHandle {
 
     /// Blocking twin of [`Self::terminate_child`].
     ///
+    /// # Errors
+    ///
+    /// Returns the same [`SupervisorOperationError`] variants as
+    /// [`Self::terminate_child`].
+    ///
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
@@ -546,6 +576,16 @@ impl SupervisorHandle {
     }
 
     /// Start a retained, stopped child specification again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::Stopped`] if the supervisor's drive
+    /// task is gone, [`SupervisorOperationError::NotFound`] when `id` is not a
+    /// registered child, [`SupervisorOperationError::Running`] when the child
+    /// already has a live process, and [`SupervisorOperationError::Restarting`]
+    /// when it is already in the automatic restart state machine. Returns
+    /// [`SupervisorOperationError::StartFailed`] when the retained factory
+    /// fails to produce a new process.
     ///
     /// # Cancellation
     ///
@@ -558,6 +598,11 @@ impl SupervisorHandle {
     }
 
     /// Blocking twin of [`Self::restart_child`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SupervisorOperationError`] variants as
+    /// [`Self::restart_child`].
     ///
     /// # Panics
     ///
@@ -577,6 +622,14 @@ impl SupervisorHandle {
     ///
     /// Use [`Self::terminate_child`] first when the child is still running.
     ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::Stopped`] if the supervisor's drive
+    /// task is gone, [`SupervisorOperationError::NotFound`] when `id` is not a
+    /// registered child, [`SupervisorOperationError::Running`] when the child
+    /// still has a live process, and [`SupervisorOperationError::Restarting`]
+    /// when it is mid-restart.
+    ///
     /// # Cancellation
     ///
     /// Dropping the future after the drive task accepts the request does not
@@ -588,6 +641,11 @@ impl SupervisorHandle {
 
     /// Blocking twin of [`Self::delete_child`].
     ///
+    /// # Errors
+    ///
+    /// Returns the same [`SupervisorOperationError`] variants as
+    /// [`Self::delete_child`].
+    ///
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
@@ -597,6 +655,11 @@ impl SupervisorHandle {
     }
 
     /// Read a consistent snapshot of the supervisor's children.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::Stopped`] if the supervisor's drive
+    /// task is gone; that is the only failure this read can produce.
     ///
     /// # Cancellation
     ///
@@ -608,6 +671,11 @@ impl SupervisorHandle {
     }
 
     /// Blocking twin of [`Self::children`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SupervisorOperationError`] variant as
+    /// [`Self::children`].
     ///
     /// # Panics
     ///
@@ -621,6 +689,11 @@ impl SupervisorHandle {
     }
 
     /// Count retained specifications and currently running children.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::Stopped`] if the supervisor's drive
+    /// task is gone; that is the only failure this read can produce.
     ///
     /// # Cancellation
     ///
@@ -637,6 +710,11 @@ impl SupervisorHandle {
     }
 
     /// Blocking twin of [`Self::child_counts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SupervisorOperationError`] variant as
+    /// [`Self::child_counts`].
     ///
     /// # Panics
     ///
@@ -729,6 +807,12 @@ impl ProcessHandle {
     ///
     /// Returns `Ok(None)` when the process is no longer alive.
     ///
+    /// # Errors
+    ///
+    /// Returns [`IntrospectionError::VmStopped`] if the VM stops accepting
+    /// external work before the scheduler answers; that is the only failure
+    /// this read can produce.
+    ///
     /// # Cancellation
     ///
     /// Dropping the future only abandons the snapshot; it does not change
@@ -744,6 +828,10 @@ impl ProcessHandle {
     }
 
     /// Blocking counterpart to [`Self::summary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`IntrospectionError`] variant as [`Self::summary`].
     ///
     /// # Panics
     ///
@@ -766,6 +854,14 @@ impl ProcessHandle {
     /// process has already exited before the monitor is registered, the result
     /// is `noproc`; a monitor registered first observes the process's later
     /// reason. Use [`Self::wait_timeout`] when the wait needs a deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WaitError::VmStopped`] if the VM stops accepting external
+    /// work while minting the monitor alias, registering the monitor, or
+    /// waiting for the reply. Returns
+    /// [`WaitError::UnexpectedCompletion`] when the monitor-only reply route
+    /// receives an ordinary completion instead of a `DOWN`.
     ///
     /// # Cancellation
     ///
@@ -807,6 +903,12 @@ impl ProcessHandle {
     /// The deadline covers monitor registration and the exit wait. A timeout
     /// unregisters the monitor and does not stop the target process.
     ///
+    /// # Errors
+    ///
+    /// Returns [`WaitError::Timeout`] once `timeout` elapses, and otherwise
+    /// the same [`WaitError`] variants as [`Self::wait`]
+    /// ([`WaitError::VmStopped`], [`WaitError::UnexpectedCompletion`]).
+    ///
     /// # Cancellation
     ///
     /// Dropping this future unregisters its monitor and does not stop the
@@ -819,6 +921,11 @@ impl ProcessHandle {
     }
 
     /// Blocking counterpart to [`Self::wait`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`WaitError`] variants as [`Self::wait`]
+    /// ([`WaitError::VmStopped`], [`WaitError::UnexpectedCompletion`]).
     ///
     /// # Panics
     ///
@@ -860,6 +967,12 @@ impl ProcessHandle {
     ///
     /// The deadline covers both monitor registration and the exit wait. A
     /// timeout unregisters the monitor and does not stop the target process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WaitError::Timeout`] once `timeout` elapses, and otherwise
+    /// the same [`WaitError`] variants as [`Self::wait`]
+    /// ([`WaitError::VmStopped`], [`WaitError::UnexpectedCompletion`]).
     ///
     /// # Panics
     ///
@@ -908,6 +1021,18 @@ impl ProcessHandle {
 
     /// Call this process and decode its typed reply within `timeout`.
     ///
+    /// # Errors
+    ///
+    /// The destination is this handle's own process, so resolution always
+    /// succeeds: [`CallError::Resolve`] and [`CallError::Destination`] cannot
+    /// occur here. Returns [`CallError::VmStopped`] if the VM stops accepting
+    /// external work, [`CallError::Timeout`] once `timeout` elapses,
+    /// [`CallError::ServerDown`] with the exact BEAM monitor reason if the
+    /// process exits before replying, [`CallError::InvalidReply`] when the
+    /// reply is not the `{Tag, Reply}` gen-call shape, and
+    /// [`CallError::Decode`] when a shaped reply does not decode into
+    /// `R::Reply`.
+    ///
     /// # Cancellation
     ///
     /// Dropping this future unregisters its reply alias and monitor. A late
@@ -917,6 +1042,10 @@ impl ProcessHandle {
     }
 
     /// Blocking counterpart to [`Self::call`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`CallError`] variants as [`Self::call`].
     ///
     /// # Panics
     ///
@@ -930,6 +1059,14 @@ impl ProcessHandle {
     }
 
     /// Send a message to this process without waiting for a reply.
+    ///
+    /// # Errors
+    ///
+    /// The destination is this handle's own process, so
+    /// [`SendError::Resolve`] and [`SendError::Destination`] cannot occur
+    /// here. Returns [`SendError::VmStopped`] if the VM stops accepting
+    /// external work before the send is queued, and [`SendError::Transfer`]
+    /// if `msg` encodes an identity that cannot safely enter this VM.
     ///
     /// # Cancellation
     ///
@@ -946,6 +1083,14 @@ impl ProcessHandle {
     /// cannot be recalled. On cancellation before ingress or on `Err`, the
     /// consumed owner is dropped and cannot be recovered.
     ///
+    /// # Errors
+    ///
+    /// The destination is this handle's own process, so
+    /// [`SendError::Resolve`] and [`SendError::Destination`] cannot occur
+    /// here. Returns [`SendError::VmStopped`] if the VM stops accepting
+    /// external work before the send is queued, and [`SendError::Transfer`]
+    /// when `msg` carries an identity that cannot safely enter this VM.
+    ///
     /// # Cancellation
     ///
     /// Dropping this future before VM ingress accepts the send abandons it and
@@ -955,6 +1100,10 @@ impl ProcessHandle {
     }
 
     /// Blocking counterpart to [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::send`].
     ///
     /// # Panics
     ///
@@ -968,6 +1117,10 @@ impl ProcessHandle {
     /// The consumed message is dropped on `Err`; after `Ok(())`, ownership has
     /// moved into the VM's ingress queue.
     ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::send_owned`].
+    ///
     /// # Panics
     ///
     /// Follows [`Node::send_owned_blocking`]'s runtime-context contract.
@@ -980,6 +1133,14 @@ impl ProcessHandle {
     /// A gen_server receives the encoded payload through `handle_cast`, unlike
     /// [`Self::send`], which delivers a bare message through `handle_info`.
     ///
+    /// # Errors
+    ///
+    /// The destination is this handle's own process, so
+    /// [`SendError::Resolve`] and [`SendError::Destination`] cannot occur
+    /// here. Returns [`SendError::VmStopped`] if the VM stops accepting
+    /// external work before the cast is queued, and [`SendError::Transfer`]
+    /// if `msg` encodes an identity that cannot safely enter this VM.
+    ///
     /// # Cancellation
     ///
     /// Dropping this future before VM ingress accepts the cast abandons it.
@@ -989,6 +1150,10 @@ impl ProcessHandle {
     }
 
     /// Blocking counterpart to [`Self::cast`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::cast`].
     ///
     /// # Panics
     ///
@@ -1189,6 +1354,13 @@ impl<T> MultiCallOutcome<T> {
     }
 
     /// Borrow the reply or its complete call failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact [`CallError`] this destination's call attempt
+    /// produced -- any variant [`Node::call`] can return, since
+    /// [`Node::multi_call`] dispatches each destination through the same
+    /// per-destination call machinery.
     pub fn result(&self) -> Result<&T, &CallError> {
         self.result.as_ref()
     }
@@ -1426,6 +1598,12 @@ impl Node {
     /// These totals cover VM-managed process heaps and mailbox lengths. They do
     /// not include Rust allocations, ETS storage, or binary carrier memory.
     ///
+    /// # Errors
+    ///
+    /// Returns [`IntrospectionError::VmStopped`] if the VM stops accepting
+    /// external work before the scheduler answers; that is the only failure
+    /// this read can produce.
+    ///
     /// # Cancellation
     ///
     /// Dropping the future only abandons the snapshot; it does not change
@@ -1440,6 +1618,11 @@ impl Node {
     }
 
     /// Blocking counterpart to [`Self::memory_stats`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`IntrospectionError`] variant as
+    /// [`Self::memory_stats`].
     ///
     /// # Panics
     ///
@@ -1467,6 +1650,14 @@ impl Node {
     /// that names this node's current incarnation must satisfy the VM's local
     /// identity bounds; invalid current-local fields return an explicit
     /// classification error instead of being silently downgraded to external.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_term::IdentityClassificationError::Terminal`] if
+    /// this VM's identity domain has reached final teardown, and
+    /// [`dreamvm_term::IdentityClassificationError::PidNumberOutOfRange`] when
+    /// `pid` names this node's current incarnation but its process number
+    /// exceeds OTP's internal 28-bit bound.
     pub fn try_assume_pid_scope(
         &self,
         pid: Pid,
@@ -1517,6 +1708,13 @@ impl Node {
     /// Blocking counterpart to [`Self::reply`]. It waits for VM ingress
     /// capacity and returns once the reply is queued.
     ///
+    /// # Errors
+    ///
+    /// Returns the same [`DetachedReplyError`] variants as [`Self::reply`]:
+    /// [`DetachedReplyError::Scope`] when `reply_to` was parsed from a raw
+    /// term or belongs to another VM, and [`DetachedReplyError::VmStopped`]
+    /// if the VM stops accepting external work before the reply is queued.
+    ///
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
@@ -1547,6 +1745,17 @@ impl Node {
     /// atoms; invalid names return [`EvalError::InvalidModuleName`] or
     /// [`EvalError::InvalidFunctionName`] without dispatching a request.
     ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::InvalidModuleName`] or
+    /// [`EvalError::InvalidFunctionName`] when `module` or `function` cannot
+    /// parse as a BEAM atom. Returns [`EvalError::VmStopped`] if the VM stops
+    /// accepting external work, [`EvalError::Timeout`] once `timeout`
+    /// elapses, and [`EvalError::Raised`] when the target raises. Returns
+    /// [`EvalError::InvalidReply`] when the runner's reply does not have the
+    /// tagged eval-result shape, and [`EvalError::Decode`] when a successful
+    /// value does not decode into `T`.
+    ///
     /// # Cancellation
     ///
     /// Dropping the returned future unregisters its reply alias and cancels the
@@ -1571,6 +1780,14 @@ impl Node {
     /// shared by several call sites. Its atoms are already canonical, so DREAM
     /// does not parse the module and function again. The MFA's arity must match
     /// `args.len()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::ArityMismatch`] when `args.len()` does not match
+    /// `target.arity`, without dispatching a request. Otherwise returns the
+    /// same [`EvalError`] variants as [`Self::eval`], except
+    /// [`EvalError::InvalidModuleName`] and [`EvalError::InvalidFunctionName`]
+    /// cannot occur here since `target`'s atoms are already canonical.
     ///
     /// # Cancellation
     ///
@@ -1638,6 +1855,16 @@ impl Node {
     ///
     /// This combines [`Self::eval_mfa`]'s reusable typed target with
     /// [`Self::eval_terms`]'s open-ended argument and return values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::ArityMismatch`] when `args.len()` does not match
+    /// `target.arity`, without dispatching a request. Otherwise preserves the
+    /// same [`EvalError`] variants as [`Self::eval_terms`]: the success value
+    /// is returned as a detached [`OwnedTerm`], so [`EvalError::Decode`] is
+    /// not produced, and `target`'s atoms are already canonical, so
+    /// [`EvalError::InvalidModuleName`] / [`EvalError::InvalidFunctionName`]
+    /// cannot occur here.
     ///
     /// # Cancellation
     ///
@@ -1739,6 +1966,10 @@ impl Node {
     /// VM ingress, runner execution, and the reply wait. A timeout unregisters
     /// the reply alias and kills the transient runner.
     ///
+    /// # Errors
+    ///
+    /// Returns the same [`EvalError`] variants as [`Self::eval`].
+    ///
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
@@ -1762,6 +1993,10 @@ impl Node {
     ///
     /// This is the blocking counterpart to [`Self::eval_mfa`]. It has the same
     /// runtime-context contract as [`Self::eval_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`EvalError`] variants as [`Self::eval_mfa`].
     #[cfg(feature = "beam")]
     pub fn eval_mfa_blocking<T: Decode, A: Encode>(
         &self,
@@ -1793,6 +2028,12 @@ impl Node {
     /// The arguments and result are detached [`OwnedTerm`] values, never bare
     /// VM term words. Crash classification and blocking behavior match
     /// [`Self::eval_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Preserves the same [`EvalError`] variants as [`Self::eval_terms`]: the
+    /// success value is returned as a detached [`OwnedTerm`], so
+    /// [`EvalError::Decode`] is not produced.
     #[cfg(feature = "beam")]
     pub fn eval_terms_blocking(
         &self,
@@ -1816,6 +2057,10 @@ impl Node {
     ///
     /// This is the blocking counterpart to [`Self::eval_terms_mfa`] and follows
     /// [`Self::eval_blocking`]'s runtime-context contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`EvalError`] variants as [`Self::eval_terms_mfa`].
     #[cfg(feature = "beam")]
     pub fn eval_terms_mfa_blocking(
         &self,
@@ -2097,6 +2342,19 @@ impl Node {
     /// Dropping the returned future unregisters its reply alias and monitor. A
     /// remote call also sends `DEMONITOR_P` after monitor establishment. A later
     /// reply is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError::Resolve`] when a `global` or `via` destination's
+    /// registry lookup fails or returns a non-pid, and
+    /// [`CallError::Destination`] when `to` is a process handle from another
+    /// VM. Returns [`CallError::VmStopped`] if the VM stops accepting
+    /// external work, [`CallError::Timeout`] once `timeout` elapses,
+    /// [`CallError::ServerDown`] with the exact BEAM monitor reason if the
+    /// resolved server exits before replying, [`CallError::InvalidReply`]
+    /// when the reply is not the `{Tag, Reply}` gen-call shape, and
+    /// [`CallError::Decode`] when a shaped reply does not decode into
+    /// `R::Reply`.
     pub async fn call<R: Request>(
         &self,
         to: impl IntoNodeDest,
@@ -2189,6 +2447,10 @@ impl Node {
     /// VM ingress, and the reply wait. A timeout unregisters the
     /// reply alias, so a late reply is dropped. Local and remote targets use the
     /// same monitored `ServerDown` contract as [`Self::call`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`CallError`] variants as [`Self::call`].
     ///
     /// # Panics
     ///
@@ -2446,6 +2708,15 @@ impl Node {
     /// five-second lookup bound. That bound does not cover the later wait for
     /// VM ingress capacity.
     ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::Resolve`] when a `global` or `via` destination's
+    /// registry lookup fails or returns a non-pid, and
+    /// [`SendError::Destination`] when `to` is a process handle from another
+    /// VM. Returns [`SendError::VmStopped`] if the VM stops accepting
+    /// external work before the send is queued, and [`SendError::Transfer`]
+    /// if `msg` encodes an identity that cannot safely enter this VM.
+    ///
     /// # Cancellation
     ///
     /// Dropping the returned future before the send is accepted abandons the
@@ -2463,6 +2734,15 @@ impl Node {
     /// same as [`Self::send`]. Same-VM resource and binary owners remain shared;
     /// identities that cannot safely enter this VM return
     /// [`SendError::Transfer`] before the operation is queued.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::Resolve`] when a `global` or `via` destination's
+    /// registry lookup fails or returns a non-pid, [`SendError::Destination`]
+    /// when `to` is a process handle from another VM,
+    /// [`SendError::VmStopped`] if the VM stops accepting external work
+    /// before the send is queued, and [`SendError::Transfer`] when `message`
+    /// carries an identity that cannot safely enter this VM.
     ///
     /// # Cancellation
     ///
@@ -2496,6 +2776,10 @@ impl Node {
     /// [`Self::send`]. That bound covers only `whereis_name/1`; after lookup,
     /// this method waits normally for VM ingress capacity.
     ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::send`].
+    ///
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
@@ -2510,6 +2794,10 @@ impl Node {
     /// It consumes the detached owner and waits only for destination
     /// resolution and VM ingress capacity. The message is dropped on `Err`;
     /// after `Ok(())`, it is queued and cannot be recalled.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::send_owned`].
     ///
     /// # Panics
     ///
@@ -2545,6 +2833,13 @@ impl Node {
     /// Global and `via` destinations use the same five-second registry lookup
     /// bound as [`Self::send`].
     ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::send`]:
+    /// [`SendError::Resolve`], [`SendError::Destination`],
+    /// [`SendError::VmStopped`], and [`SendError::Transfer`] when `msg`
+    /// encodes an identity that cannot safely enter this VM.
+    ///
     /// # Cancellation
     ///
     /// Dropping the returned future before the cast is accepted abandons the
@@ -2561,6 +2856,10 @@ impl Node {
     /// Global and `via` names use the same five-second registry lookup bound as
     /// [`Self::cast`]. That bound covers only `whereis_name/1`; after lookup,
     /// this method waits normally for VM ingress capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::cast`].
     ///
     /// # Panics
     ///
@@ -2741,6 +3040,22 @@ impl Node {
     /// The specification carries registration, hibernation, construction, and
     /// pending-work policy. The returned handle remains bound to this VM.
     ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::VmStopped`] if the VM's spawn channel is gone or
+    /// closes before replying. Forwards the scheduler's rejection of the spawn
+    /// request as [`SpawnError::AlreadyStarted`] when `spec`'s registered name
+    /// is already taken, or as [`SpawnError::ThreadPoolSaturated`],
+    /// [`SpawnError::ProcessLimitReached`], [`SpawnError::ForeignProcessHandle`],
+    /// [`SpawnError::ThreadCreation`], or [`SpawnError::FiberStackAllocation`]
+    /// depending on why the scheduler could not create the process; a panic
+    /// inside `spec`'s factory surfaces as [`SpawnError::FactoryPanicked`].
+    /// After the process starts, returns [`SpawnError::InitInterrupted`] if
+    /// its initialization channel closes before reporting,
+    /// [`SpawnError::InitTimeout`] if `spec`'s configured init timeout elapses
+    /// first, and [`SpawnError::InitFailed`] with the constructor's exact
+    /// rejection reason when it declines to start.
+    ///
     /// # Cancellation
     ///
     /// Cancelling the future before it returns reaps any service process the
@@ -2763,6 +3078,10 @@ impl Node {
     }
 
     /// Blocking twin of [`Self::spawn_service`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SpawnError`] variants as [`Self::spawn_service`].
     ///
     /// # Panics
     ///
@@ -2792,6 +3111,21 @@ impl Node {
     /// Unlike [`Self::spawn_service`], this consumes a move-only
     /// [`ServiceStart`](crate::ServiceStart) and cannot be reused for a restart.
     ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::VmStopped`] if the VM's spawn channel is gone or
+    /// closes before replying, [`SpawnError::AlreadyStarted`] when `start`'s
+    /// registered name is already taken, [`SpawnError::ProcessLimitReached`]
+    /// when the VM has reached its configured process-count limit, and
+    /// [`SpawnError::InitFailed`] with the constructor's exact rejection
+    /// reason when it declines to start. `start`'s constructor runs
+    /// synchronously inside the spawn request, so
+    /// [`SpawnError::InitTimeout`] and [`SpawnError::InitInterrupted`] cannot
+    /// occur here, and it never touches the OS-thread pool or a fiber's
+    /// coroutine stack, so [`SpawnError::ThreadPoolSaturated`],
+    /// [`SpawnError::ThreadCreation`], and [`SpawnError::FiberStackAllocation`]
+    /// cannot occur either.
+    ///
     /// # Cancellation
     ///
     /// Cancelling the future before it returns reaps any service process the
@@ -2808,6 +3142,10 @@ impl Node {
     }
 
     /// Blocking twin of [`Self::spawn_service_once`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SpawnError`] variants as [`Self::spawn_service_once`].
     ///
     /// # Panics
     ///
@@ -2832,6 +3170,11 @@ impl Node {
     /// supervised state, or [`ServiceStart::typed`](crate::ServiceStart::typed)
     /// when a preconstructed value needs registration or pending-work policy.
     ///
+    /// # Errors
+    ///
+    /// Returns the same [`SpawnError`] variants as [`Self::spawn_service_once`],
+    /// which this method wraps.
+    ///
     /// # Cancellation
     ///
     /// Cancelling the future before it returns reaps any child the scheduler
@@ -2845,6 +3188,11 @@ impl Node {
     }
 
     /// Blocking twin of [`Self::spawn_typed_gen_server`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SpawnError`] variants as
+    /// [`Self::spawn_typed_gen_server`].
     ///
     /// # Panics
     ///
@@ -2941,6 +3289,14 @@ impl Node {
     /// during the start request. Runtime failures retain their typed source
     /// chain through [`SupervisorStartError`].
     ///
+    /// # Panics
+    ///
+    /// Panics if the started supervisor comes back without its dynamic child
+    /// control. Every start through this method installs one internally, so
+    /// the panic is not reachable through this public API; it guards the
+    /// invariant that a returned [`SupervisorHandle`] never exists without
+    /// live child control.
+    ///
     /// # Cancellation
     ///
     /// Cancelling the future before the initial tree is ready reaps the
@@ -3007,6 +3363,10 @@ impl Node {
     }
 
     /// Blocking twin of [`Self::spawn_supervisor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SpecError`] variants as [`Self::spawn_supervisor`].
     ///
     /// # Panics
     ///
@@ -3092,6 +3452,27 @@ impl Node {
     /// The future returns after the process body acknowledges initialization,
     /// bounded by the spec's `init_timeout` when configured.
     ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::VmStopped`] if the VM's spawn channel is gone or
+    /// closes before replying, and [`SpawnError::ForeignProcessHandle`] when
+    /// `spec`'s link parent belongs to another VM. Forwards the scheduler's
+    /// rejection of the spawn request as [`SpawnError::AlreadyStarted`] when
+    /// `spec`'s registered name is already taken, or
+    /// [`SpawnError::ProcessLimitReached`] when the VM has reached its
+    /// configured process-count limit; a panic in the process body surfaces
+    /// as [`SpawnError::FactoryPanicked`]. [`ProcessSpec::thread`] specs
+    /// additionally return [`SpawnError::ThreadPoolSaturated`] when the
+    /// bounded OS-thread home has no free admission permit, or
+    /// [`SpawnError::ThreadCreation`] when the OS rejects creating the
+    /// thread. [`ProcessSpec::fiber`] specs additionally return
+    /// [`SpawnError::FiberStackAllocation`] when the OS rejects allocating
+    /// the fiber's coroutine stack. After the process starts, returns
+    /// [`SpawnError::InitInterrupted`] if its initialization channel closes
+    /// before reporting, [`SpawnError::InitTimeout`] if `spec`'s configured
+    /// `init_timeout` elapses first, and [`SpawnError::InitFailed`] with the
+    /// process body's exact rejection reason when it declines to start.
+    ///
     /// # Cancellation
     ///
     /// Cancelling the future while it is queued or waiting for initialization
@@ -3105,6 +3486,10 @@ impl Node {
     }
 
     /// Blocking twin of [`Self::spawn_process`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SpawnError`] variants as [`Self::spawn_process`].
     ///
     /// # Panics
     ///
