@@ -77,7 +77,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use dreamvm_ets::{EtsRegistry, TableOptions, TableType, WriteConcurrency, compile_match_spec};
+use dreamvm_ets::{
+    EtsRegistry, TableOptions, TableType, WriteConcurrency, compile_match_spec,
+    compile_match_spec_cached,
+};
 use dreamvm_term::{Pid as ErlPid, Term, VmIdentityDomain};
 use erly_symbols::Atom;
 
@@ -394,12 +397,18 @@ fn bench_mixed(c: &mut Criterion) {
 // `compile_match_spec` re-parse (DREAM stores the SOURCE spec, not a compiled
 // program, and re-parses every call) may now be the DOMINANT cost of a keyed
 // query. Three bars isolate it:
-//   match_spec/compile_only -- just `compile_match_spec(&spec)`, the re-parse.
-//   match_spec/keyed_select -- full `select/2`: compile + bound_key + lookup
-//                              + run guards/body on the matched object.
-//   match_spec/lookup_floor -- raw `lookup/2`, the spec-free keyed floor.
-// If compile_only is a large fraction of (keyed_select - lookup_floor), a
-// compiled-spec memo is worth building; if it is noise, the item closes.
+//   match_spec/compile_only        -- `compile_match_spec(&spec)`, a full
+//                                     re-parse. What every `select` used to do.
+//   match_spec/cached_compile_only -- `compile_match_spec_cached(&spec)` on a
+//                                     warm memo. What `select` does now.
+//   match_spec/keyed_select        -- full `select/2`: cached compile +
+//                                     bound_key + lookup + run guards/body on
+//                                     the matched object.
+//   match_spec/lookup_floor        -- raw `lookup/2`, the spec-free keyed floor.
+// compile_only minus cached_compile_only is what the memo saves per call;
+// cached_compile_only over keyed_select is what the spec handling still costs a
+// keyed query. Both belong in the memo's doc comment, and neither should be
+// stated from memory -- run the bars.
 // ---------------------------------------------------------------------------
 fn bench_match_spec(c: &mut Criterion) {
     let mut group = c.benchmark_group("match_spec");
@@ -426,6 +435,17 @@ fn bench_match_spec(c: &mut Criterion) {
     group.bench_function("compile_only", |b| {
         b.iter(|| {
             let ms = compile_match_spec(black_box(&spec)).expect("compiles");
+            black_box(ms);
+        });
+    });
+    // The memo hit. `select` and its siblings all go through
+    // `compile_match_spec_cached`, so THIS -- not `compile_only` -- is the spec
+    // cost inside `keyed_select`; the pair is what says how much the memo saves.
+    group.bench_function("cached_compile_only", |b| {
+        // Warm the thread-local memo so the timed loop measures hits.
+        black_box(compile_match_spec_cached(&spec).expect("compiles"));
+        b.iter(|| {
+            let ms = compile_match_spec_cached(black_box(&spec)).expect("compiles");
             black_box(ms);
         });
     });

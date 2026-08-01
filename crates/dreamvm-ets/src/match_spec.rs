@@ -1369,9 +1369,40 @@ thread_local! {
     ///
     /// ETS stores the SOURCE spec term, not a compiled program, so `select` /
     /// `match` re-parse it on every call. Once the keyed fast path removed the
-    /// O(n) scan, that re-parse became ~41% of a keyed query's cost (measured,
-    /// `benches/ets_ops.rs`). This memo amortizes it: MRU-ordered (hot spec at
-    /// the back), keyed by STRUCTURAL spec equality (`Term: PartialEq`).
+    /// O(n) scan, that re-parse became a large share of a keyed query's cost.
+    /// This memo is the attempt to amortize it: MRU-ordered (hot spec at the
+    /// back), keyed by STRUCTURAL spec equality (`Term: PartialEq`).
+    ///
+    /// # What it actually delivers, on the pattern it was built for
+    ///
+    /// It does not currently pay for itself on a small spec. Release build,
+    /// medians of three runs, `benches/ets_ops.rs` `match_spec` group, over the
+    /// Phoenix.Registry-shaped keyed spec that group uses:
+    ///
+    ///   compile_only         157 ns   a full re-parse
+    ///   cached_compile_only  193 ns   a warm hit on this memo
+    ///   keyed_select         434 ns   `select/2` end to end
+    ///   lookup_floor         159 ns   `lookup/2`, the spec-free floor
+    ///
+    /// A hit costs 36 ns MORE than simply recompiling. The re-parse it replaces
+    /// is real -- 157 ns is 36% of the 434 ns keyed query, and 57% of the 275 ns
+    /// that query spends above the spec-free floor -- but this memo does not
+    /// remove it, it adds to it. The hit path walks the cache comparing an
+    /// `OffHeapTerm` key against the spec by structural term equality, then
+    /// promotes the entry with a `Vec::remove` plus `push`; on a spec this small
+    /// one such compare and the vector churn already outweigh the whole parse.
+    /// Cache occupancy is not the variable: MRU means `rposition` finds the hot
+    /// spec on its first compare whether the cache holds 1 entry or 16.
+    ///
+    /// The measurement is honest about the workload it names, not a strawman:
+    /// the bench's spec IS the Phoenix.Registry / mnesia hot pattern this cache
+    /// cites as its motivation. A larger spec would move the balance, since the
+    /// parse grows with the spec while the compare grows with it too. Whether
+    /// the memo should be reshaped (identity-keyed rather than
+    /// structural-equality-keyed, or dropped for specs below a size threshold)
+    /// is a design question these four numbers open and do not settle, and it is
+    /// deliberately left open here rather than decided on one bench. What is
+    /// settled is that the doc must not claim a saving the bars do not show.
     ///
     /// Correctness: `compile_match_spec` is a pure function of the spec term
     /// (the caller pid and keypos enter LATER, at the call site), so returning a
@@ -1397,11 +1428,14 @@ thread_local! {
 
 /// Compile a match spec, memoized in a scheduler-thread-local cache.
 ///
-/// A drop-in, behaviour-identical optimization over [`compile_match_spec`] that
-/// returns a shared [`Rc<MatchSpec>`]: the parse is amortized across repeated
-/// identical specs (the Phoenix.Registry / mnesia hot pattern). A cache miss
-/// compiles exactly as [`compile_match_spec`] would; a hit returns a program
-/// compiled from a structurally-equal spec, which is the same program.
+/// A drop-in, behaviour-identical alternative to [`compile_match_spec`] that
+/// returns a shared [`Rc<MatchSpec>`]: the parse is meant to be amortized across
+/// repeated identical specs (the Phoenix.Registry / mnesia hot pattern). A cache
+/// miss compiles exactly as [`compile_match_spec`] would; a hit returns a
+/// program compiled from a structurally-equal spec, which is the same program.
+///
+/// Measured, a hit is currently slower than a fresh compile on a small spec --
+/// see the [`SPEC_CACHE`] doc comment for the numbers and why.
 pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, String> {
     // Structural hit: return the memoized program and promote it to MRU.
     let hit = SPEC_CACHE.with(|c| {
