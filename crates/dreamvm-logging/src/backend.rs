@@ -49,6 +49,12 @@ impl Backend {
     }
 
     /// Configure this backend's ring capacity and primary threshold.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal filter-writer or ring-buffer mutex is
+    /// poisoned, i.e. another thread holding one of them panicked earlier.
+    /// This method never panics while holding either lock itself.
     pub fn configure(&self, capacity: usize, primary: Threshold) {
         self.update_filter(|filter| filter.primary = primary);
         let mut ring = self.ring.lock().expect("logger ring lock poisoned");
@@ -76,6 +82,12 @@ impl Backend {
     }
 
     /// Register or replace a BEAM handler configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `handler_configs` lock is poisoned, i.e.
+    /// another thread holding it panicked earlier. This method never
+    /// panics while holding the lock itself.
     pub fn register_handler_config(&self, id: &str, level: Threshold) {
         let mut handlers = self
             .handler_configs
@@ -89,6 +101,12 @@ impl Backend {
     }
 
     /// Return a BEAM handler's configured threshold.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `handler_configs` lock is poisoned, i.e.
+    /// another thread holding it panicked earlier. This method never
+    /// panics while holding the lock itself.
     #[must_use]
     pub fn handler_config(&self, id: &str) -> Option<Threshold> {
         self.handler_configs
@@ -100,6 +118,12 @@ impl Backend {
     }
 
     /// Remove a BEAM handler configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `handler_configs` lock is poisoned, i.e.
+    /// another thread holding it panicked earlier. This method never
+    /// panics while holding the lock itself.
     pub fn unregister_handler_config(&self, id: &str) -> bool {
         let mut handlers = self
             .handler_configs
@@ -131,6 +155,12 @@ impl Backend {
     }
 
     /// Register or replace an additional Rust-side handler.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `handlers` lock is poisoned, i.e. another
+    /// thread holding it panicked earlier. This method never panics while
+    /// holding the lock itself.
     pub fn add_handler(&self, handler: Box<dyn crate::handler::LogHandler>) {
         let mut handlers = self
             .handlers
@@ -145,6 +175,12 @@ impl Backend {
     }
 
     /// Remove an additional handler by id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `handlers` lock is poisoned, i.e. another
+    /// thread holding it panicked earlier. This method never panics while
+    /// holding the lock itself.
     pub fn remove_handler(&self, id: &str) -> bool {
         let mut handlers = self
             .handlers
@@ -156,6 +192,12 @@ impl Backend {
     }
 
     /// Return the number of additional handlers attached to this VM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `handlers` lock is poisoned, i.e. another
+    /// thread holding it panicked earlier. This method never panics while
+    /// holding the lock itself.
     #[must_use]
     pub fn handler_count(&self) -> usize {
         self.handlers
@@ -165,6 +207,12 @@ impl Backend {
     }
 
     /// Emit an event through this VM's handlers, ring, and host broker.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal `handlers` or ring-buffer lock is poisoned,
+    /// i.e. another thread holding one of them panicked earlier. This
+    /// method never panics while holding either lock itself.
     pub fn emit(&self, event: LogEvent) {
         bridge_to_tracing(&event);
         {
@@ -183,6 +231,12 @@ impl Backend {
     }
 
     /// Snapshot recent events oldest-first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal ring-buffer mutex is poisoned, i.e. another
+    /// thread holding it panicked earlier. This method never panics while
+    /// holding the lock itself.
     #[must_use]
     pub fn recent_events(&self) -> Vec<LogEvent> {
         self.ring
@@ -192,6 +246,12 @@ impl Backend {
     }
 
     /// Return the number of buffered events.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal ring-buffer mutex is poisoned, i.e. another
+    /// thread holding it panicked earlier. This method never panics while
+    /// holding the lock itself.
     #[must_use]
     pub fn buffered_count(&self) -> usize {
         self.ring.lock().expect("logger ring lock poisoned").len()
