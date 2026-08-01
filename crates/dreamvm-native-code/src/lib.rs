@@ -63,6 +63,8 @@
 //! - [`NativeDiagnosticRecord`] persists definition, rejection, semantic
 //!   decision, source-attribution, and compiler evidence without extending the
 //!   runtime manifest or native ABI.
+//! - [`NativeDiagnosticDirectory`] explicitly opens or creates one opt-in
+//!   sidecar directory and atomically persists canonical diagnostic records.
 //! - [`TargetSpec::support`] classifies a target against the initial contract.
 //! - [`StaticArtifactRegistration`] is an inert description of statically linked
 //!   text; it installs no registry and calls no entry.
@@ -79,10 +81,10 @@
 //!
 //! ## Runtime stance
 //!
-//! Synchronous and sans-I/O. The crate allocates only while constructing or
-//! decoding value-owned keys, manifests, and diagnostic identity data, and
-//! performs no async work, global registration, native invocation, object
-//! loading, or executable-memory management. It contains no `unsafe` block:
+//! Synchronous, with filesystem I/O confined to the explicitly constructed
+//! [`NativeDiagnosticDirectory`]. The crate performs no async work, global
+//! registration, native invocation, object loading, or executable-memory
+//! management. It contains no `unsafe` block:
 //! the unsafe [`NativeEntry`] type records the caller's obligation, but this
 //! crate never invokes it. Only the deterministic baseline x86_64 Linux ELF
 //! target is initially supported.
@@ -91,6 +93,7 @@
 
 mod abi;
 mod artifact;
+mod diagnostic_storage;
 mod diagnostics;
 mod helper;
 mod manifest;
@@ -107,6 +110,11 @@ pub use artifact::{
     ARTIFACT_KEY_ENCODING_VERSION, ArtifactDimensions, ArtifactKeyDecodeError, ArtifactKeyDigest,
     ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint, PersistentArtifactError,
     PersistentArtifactKey, RuntimeIdentity,
+};
+pub use diagnostic_storage::{
+    NATIVE_DIAGNOSTIC_STORAGE_MAX_FILE_NAME_BYTES, NATIVE_DIAGNOSTIC_STORAGE_MAX_RECORD_BYTES,
+    NativeDiagnosticDirectory, NativeDiagnosticFileName, NativeDiagnosticStorageError,
+    NativeDiagnosticWrite, NativeDiagnosticWriteStatus, native_diagnostic_file_name,
 };
 pub use diagnostics::{
     NATIVE_DIAGNOSTIC_ENCODING_VERSION, NATIVE_DIAGNOSTIC_SCHEMA_VERSION, NativeCodePlacement,

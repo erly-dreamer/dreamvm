@@ -14,7 +14,9 @@ entry/context vocabulary, stable helper identifiers, deterministic persistent
 artifact keys and artifact-local function symbols, the initial target-support
 decision, the deterministic per-module object-manifest format, and inert
 descriptors for statically linked entries, embedded manifests, and exact
-material blobs. It does not compile, publish, or execute code.
+material blobs. It also owns the opt-in filesystem boundary for canonical
+per-definition diagnostic sidecars. It does not compile, publish, or execute
+native code.
 
 ## Scope
 
@@ -48,6 +50,12 @@ material blobs. It does not compile, publish, or execute code.
   contract. It never claims to have produced live JIT bytes. Rejection records
   retain a typed product, phase, and reason. Diagnostic records do not extend
   the runtime ABI or object manifest.
+- `NativeDiagnosticDirectory`, deterministic `.ndg` filenames, and typed
+  storage errors for opt-in sidecar publication. Opening never creates a path;
+  explicit creation is separate. A completed same-directory temporary file is
+  synced and atomically hard-linked under its final create-new name. Identical
+  retries are idempotent, while a different payload or non-file at the same
+  exact identity fails closed without replacing it.
 - Typed rejection of `BeamSourceIdentity::Synthetic` for persistent artifacts;
   `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
 - Target representation and a typed support result for the initial baseline
@@ -178,6 +186,21 @@ material blobs. It does not compile, publish, or execute code.
   product. It is excluded from canonical CLIF and semantic-decision comparison
   so address-space layout randomization and code-arena placement cannot create
   false AOT/JIT differences.
+- Diagnostic filenames use fixed ASCII identity components: schema version,
+  exact raw-BEAM digest, live or static product, exact producer fingerprint,
+  static artifact or optional live comparison digest, entry label, and native
+  role for definitions. Rejections use a distinct role-free prefix because
+  schema 1 carries no rejection role. Names are bounded below common
+  filesystem component limits and never include MFA text, paths, addresses,
+  or traversal order.
+- The diagnostic directory writer admits only canonical records within the
+  strict decoder's default complete-record bound. One final file contains one
+  canonical record. Atomic create-new publication never exposes partial bytes;
+  an existing byte-identical file is a successful retry, and an identity
+  collision with different bytes is a typed error. On the baseline Linux
+  filesystem contract, the writer removes its temporary link and fsyncs the
+  directory before reporting creation. A byte-identical retry repeats that
+  directory sync, so a caller can recover after a post-link sync failure.
 - The maintainer-only `cargo xtask inspect-native-code` command consumes one
   strict record through this crate's decoder. It requires the exact entry
   label and native role, plus the artifact or comparison digest whenever one
@@ -189,7 +212,8 @@ material blobs. It does not compile, publish, or execute code.
 ## Performance budget
 
 - Workload: one canonical-key encode and SHA-256 at artifact lookup/build
-  boundaries.
+  boundaries. Opt-in diagnostic persistence additionally encodes and syncs one
+  bounded record outside scheduler dispatch.
 - Budget: linear in the bounded strings, flags, features, and capabilities in
   the key; no code from this crate runs in the scheduler dispatch loop.
 - Benchmarks: no benchmark is required before the first cache/build consumer.
@@ -225,6 +249,10 @@ material blobs. It does not compile, publish, or execute code.
   full live and static definition records plus rejection records, then damage
   every header, ordering, bound, attribution, and content-address axis that the
   strict decoder protects.
+- Diagnostic storage tests: pin deterministic filesystem-safe names, keep
+  definition and rejection namespaces distinct, require explicit directory
+  creation, accept identical retries, reject conflicting identity payloads,
+  and prove invalid input or conflicts publish no partial file.
 - Negative tests: reject Synthetic persistence and every unsupported initial
   target/profile.
 - Differential tests against C BEAM: not applicable because this crate neither
@@ -233,7 +261,7 @@ material blobs. It does not compile, publish, or execute code.
 
 ## Runtime stance
 
-Synchronous and sans-I/O. The crate allocates only while constructing or
-decoding value-owned artifact keys, manifests, and diagnostic records. It
-performs no async work, global registration, native invocation, object loading,
-or executable-memory management.
+Synchronous. Filesystem I/O is confined to an explicitly opened or created
+`NativeDiagnosticDirectory`; ordinary value construction and decoding remain
+sans-I/O. The crate performs no async work, global registration, native
+invocation, object loading, or executable-memory management.

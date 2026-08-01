@@ -2181,6 +2181,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-test-fixtures",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

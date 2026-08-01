@@ -199,6 +199,20 @@ fixed zero address and retains the selected tool's complete version output.
 The default tool is `objdump`; use `--objdump` to pin an experiment tool.
 MFA text appears only as navigation and does not select a definition.
 
+Compiler adapters persist records only through an explicitly opened or
+created diagnostic directory. The storage name is fixed ASCII derived from
+the diagnostic schema, exact raw-BEAM source, live or static product, producer
+fingerprint, artifact or live comparison identity, entry label, and definition
+role. Rejections occupy a distinct role-free namespace. The writer completes
+and syncs a create-new temporary file in the same directory, then atomically
+creates the final `.ndg` name without replacement. Repeating the exact payload
+is idempotent. A different payload or non-file under the same identity is an
+error, and no final path exposes partial bytes. On the baseline Linux
+filesystem, the writer removes the temporary link and fsyncs the directory
+before success. An identical retry repeats the directory sync after any
+post-link sync failure. The storage contract does not alter the runtime
+manifest, native ABI, or artifact identity.
+
 ### Valid pairings
 
 Compare only outputs that name the same raw BEAM digest and typed definition.
