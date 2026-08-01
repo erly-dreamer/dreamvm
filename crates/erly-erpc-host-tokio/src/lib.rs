@@ -87,7 +87,7 @@
 //! `drain_results`) are synchronous because they execute inside the substrate
 //! guard your drive loop already holds.
 //!
-//! A handler returns an [`ErpcOutcome`] (or a bare [`Term`](erly_etf::Term), taken as
+//! A handler returns an [`ErpcOutcome`] (or a bare [`Term`], taken as
 //! `ErpcOutcome::Return`) so it can select the exit-reason class the caller
 //! observes: `return`, `throw`, `exit`, an erpc protocol error, or an
 //! application error
@@ -113,5 +113,17 @@ pub use host::{DEFAULT_REPLY_CHANNEL_CAPACITY, ErpcHost};
 // The workspace vocabulary this crate's own public surface hands back,
 // re-exported so a caller does not need a second dependency to name
 // something it was given.
-pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
+//
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
+// `SpawnOptions`, `SpawnResponse`, `TimerError`, `Term`, `Atom`,
+// `MonitorTarget`, `Pid` and `Ref`.
+pub use erly_etf::Term;
+pub use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    SubstrateEvent, TimerError,
+};
 pub use erly_node_tokio::NodeEvent;
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};

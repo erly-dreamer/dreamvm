@@ -187,7 +187,17 @@ on the defining crate:
 - `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
   bound on `ChildSpec<S>` / `SupervisorHost<S>`, which nobody can write down
   without spelling, and the event type `handle_event` takes.
-- `Atom`, `Pid` (from `erly-symbols`) -- `ChildSpec::id` and the pid
+- `GenCallEnvelope`, `LinkTarget`, `SendTarget`, `SpawnOptions`,
+  `SpawnResponse`, `TimerError` (from `erly-node-substrate`) -- the
+  vocabulary `NodeSubstrate`'s own methods speak in. The trait is
+  re-exported here as an *authoring* surface -- a bring-your-own-runtime
+  caller writes `impl NodeSubstrate for MyNode` against this root -- so an
+  implementor has to be able to spell every one of them.
+- `Term` (from `erly-supervisor-host-core`, which re-exports `erly-etf`'s)
+  -- the payload half of that same vocabulary, routed through the `-core`
+  sibling because `erly-etf` is a dev-dependency here, not a runtime one.
+- `Atom`, `MonitorTarget`, `Pid`, `Ref` (from `erly-symbols`) --
+  `ChildSpec::id` and the pid
   `start_dynamic_child` returns.
 
 ### Idle precondition on mutating ops
@@ -270,8 +280,9 @@ operations the core does not yet support.
 | `erly-symbols` | 1 | `Atom`, `Pid`, `Ref` |
 
 `Term` appears on the public surface re-exported via
-`erly-supervisor-host-core`; this crate has no direct runtime
-`erly-etf` dependency.
+`erly-supervisor-host-core` -- it is part of the vocabulary the
+re-exported `NodeSubstrate`'s own methods speak in; this crate has no
+direct runtime `erly-etf` dependency.
 
 Dev: `erly-etf` (`Term` construction in `events.rs` / `strategies.rs`
 tests), `erly-epmd-blocking` (test `NodeConfig` construction).
@@ -306,8 +317,11 @@ state machine:
   private `drive_pending` blocking pump with kill-escalation deadline.
 - `handle_node_event` free function for uniform drive-loop pattern.
 - Re-exports: `Node`, `NodeError`, `NodeEvent`, `MailboxEvent` (from
-  `erly-node-blocking`); `NodeSubstrate`, `SubstrateEvent` (from
-  `erly-node-substrate`); `Atom`, `Pid` (from `erly-symbols`).
+  `erly-node-blocking`); `GenCallEnvelope`, `LinkTarget`, `NodeSubstrate`,
+  `SendTarget`, `SpawnOptions`, `SpawnResponse`, `SubstrateEvent`,
+  `TimerError` (from `erly-node-substrate`); `Term` (from
+  `erly-supervisor-host-core`); `Atom`, `MonitorTarget`, `Pid`, `Ref` (from
+  `erly-symbols`).
 - Full bridge integration tests covering all four strategies, intensity,
   deferred retry, `auto_shutdown`, synchronous shutdown (kill escalation),
   `SupervisorEvent` surface, and `MailboxEvent::Killed` intercept.

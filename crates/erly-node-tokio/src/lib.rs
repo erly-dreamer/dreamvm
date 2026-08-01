@@ -121,8 +121,13 @@ pub use node::{Node, NodePeerHandle};
 pub use outbound_capture::{CapturedMessage, CapturedSend};
 // Re-export MonitorTarget so callers can use it without depending on erly-erldist directly.
 pub use erly_erldist::{DistMessage, MonitorTarget};
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `SpawnOptions` and `TimerError`.
 pub use erly_node_substrate::{
-    LinkTarget, MonitorDownTarget, NodeSubstrate, SendTarget, SystemMessage,
+    LinkTarget, MonitorDownTarget, NodeSubstrate, SendTarget, SpawnOptions, SystemMessage,
+    TimerError,
 };
 
 // `decode_gen_call` and the raw-send path take `Term`s; the error and

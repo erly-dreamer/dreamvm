@@ -131,14 +131,20 @@ mod host;
 
 pub use error::GlobalHostError;
 pub use host::GlobalHost;
-// Re-exported at the root: `SubstrateEvent` is the argument type of the
-// public `GlobalHost::handle_event`, so a consumer must be able to name
-// it without depending on `erly-node-substrate` directly.
-pub use erly_node_substrate::SubstrateEvent;
-
 // The workspace vocabulary this crate's own public surface hands back,
 // re-exported so a caller does not need a second dependency to name
-// something it was given.
+// something it was given -- `SubstrateEvent` is the argument type of the
+// public `GlobalHost::handle_event`.
+//
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
+// `SpawnOptions`, `SpawnResponse`, `TimerError`, `Atom`,
+// `MonitorTarget` and `Ref`.
 pub use erly_etf::Term;
-pub use erly_node_substrate::NodeSubstrate;
-pub use erly_symbols::Pid;
+pub use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    SubstrateEvent, TimerError,
+};
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};

@@ -84,7 +84,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub use erly_file_host_core::{FileHostConfig, FileHostError, FileRoot};
+pub use erly_file_host_core::{FileHostConfig, FileHostError, FileRoot, Term};
 
 use erly_file_host_core::CompletedFileEvent;
 use erly_node_substrate::SubstrateEvent;
@@ -92,9 +92,18 @@ use erly_node_substrate::SubstrateEvent;
 // The workspace vocabulary this crate's own public surface hands back,
 // re-exported so a caller does not need a second dependency to name
 // something it was given.
-pub use erly_node_substrate::NodeSubstrate;
+//
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
+// `SpawnOptions`, `SpawnResponse`, `TimerError`, `Atom`,
+// `MonitorTarget` and `Ref`.
+pub use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse, TimerError,
+};
 pub use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError};
-pub use erly_symbols::Pid;
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 use tokio::task::JoinHandle;
 
 /// A `file_server_2` host bound to the tokio node.

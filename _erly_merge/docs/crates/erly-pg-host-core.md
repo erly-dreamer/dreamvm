@@ -200,8 +200,15 @@ spell something they were given (enforced by
 - `NodeSubstrate`, `SubstrateEvent` (from `erly-node-substrate`) -- the
   substrate trait and event types this crate's public methods are generic
   over.
-- `Atom`, `NodeName`, `Pid`, `Ref` (from `erly-symbols`) -- the identity
-  types this crate's public signatures take and return.
+- `Atom`, `MonitorTarget`, `NodeName`, `Pid`, `Ref` (from `erly-symbols`) --
+  the identity types this crate's public signatures take and return, plus
+  the target `NodeSubstrate::monitor` names.
+- `GenCallEnvelope`, `LinkTarget`, `SendTarget`, `SpawnOptions`,
+  `SpawnResponse`, `TimerError` (from `erly-node-substrate`) -- the
+  vocabulary `NodeSubstrate`'s own methods speak in. The trait is
+  re-exported here as an *authoring* surface -- a bring-your-own-runtime
+  caller writes `impl NodeSubstrate for MyNode` against this root -- so an
+  implementor has to be able to spell every one of them.
 
 ## Out of scope
 

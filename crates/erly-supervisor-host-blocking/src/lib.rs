@@ -117,11 +117,10 @@ use std::time::{Duration, Instant};
 
 use erly_node_blocking::{MailboxError, node_down_reason_term};
 use erly_supervisor_host_core::killed_term;
-use erly_symbols::Ref;
 
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildStatus, ChildType, Modules, PendingAwait, RestartStrategy,
-    RestartType, Shutdown, StartError, StartOutcome, SupervisorEvent, SupervisorHostError,
+    RestartType, Shutdown, StartError, StartOutcome, SupervisorEvent, SupervisorHostError, Term,
     WhichChild,
 };
 
@@ -131,8 +130,11 @@ pub use erly_supervisor_host_core::{
 // specialised to, and `MailboxEvent` / `NodeEvent` / `NodeError` are what the
 // caller's poll loop feeds in and gets back out.
 pub use erly_node_blocking::{MailboxEvent, Node, NodeError, NodeEvent};
-pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
-pub use erly_symbols::{Atom, Pid};
+pub use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    SubstrateEvent, TimerError,
+};
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 /// Shorthand for the crate error specialised to a substrate's error type.
 type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;

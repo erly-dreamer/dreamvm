@@ -100,6 +100,16 @@ pub use protocol::IoRequest;
 // The workspace vocabulary this crate's own public surface hands back,
 // re-exported so a caller does not need a second dependency to name
 // something it was given.
+//
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
+// `SpawnOptions`, `SpawnResponse`, `TimerError`, `Atom`,
+// `MonitorTarget` and `Ref`.
 pub use erly_etf::Term;
-pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
-pub use erly_symbols::Pid;
+pub use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    SubstrateEvent, TimerError,
+};
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};

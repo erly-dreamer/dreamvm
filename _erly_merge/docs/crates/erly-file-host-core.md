@@ -361,8 +361,15 @@ the defining crate:
   substrate contract the drive methods are bounded on, and the event
   `handle_event` / `handle_device_event` take.
 - `Term` (from `erly-etf`) -- `apply_result_message`'s argument and return.
-- `Pid` (from `erly-symbols`) -- the device pid `handle_device_event` routes
-  by.
+- `Atom`, `MonitorTarget`, `Pid`, `Ref` (from `erly-symbols`) -- the device
+  pid `handle_device_event` routes by, plus the identity half of the
+  substrate vocabulary below.
+- `GenCallEnvelope`, `LinkTarget`, `SendTarget`, `SpawnOptions`,
+  `SpawnResponse`, `TimerError` (from `erly-node-substrate`) -- the
+  vocabulary `NodeSubstrate`'s own methods speak in. The trait is
+  re-exported here as an *authoring* surface -- a bring-your-own-runtime
+  caller writes `impl NodeSubstrate for MyNode` against this root -- so an
+  implementor has to be able to spell every one of them.
 
 ### Runtime execution seam
 

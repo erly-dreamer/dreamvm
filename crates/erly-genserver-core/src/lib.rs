@@ -143,16 +143,21 @@ pub use dispatch::{
 pub use error::GenServerError;
 pub use timeout::{Timeout, TimeoutTimer, TimerVerdict};
 
-// Re-export `SystemMessage` so callers implementing `GenServer::handle_sys`
-// can name the parameter type without taking a direct dep on
-// `erly-node-substrate`.
-pub use erly_node_substrate::SystemMessage;
-
-// The rest of the vocabulary the `GenServer` callbacks and the dispatch
-// surface take and hand back: `init` / `handle_cast` / `handle_info`
-// take `Term`s, `handle_call` a `GenCallEnvelope` (whose reply is keyed
-// by `GenCallTag`), `dispatch_event` a `SubstrateEvent` over a
-// `NodeSubstrate`, and the server is named by `Pid` / `Atom`.
+// The vocabulary the `GenServer` callbacks and the dispatch surface take
+// and hand back: `init` / `handle_cast` / `handle_info` take `Term`s,
+// `handle_call` a `GenCallEnvelope` (whose reply is keyed by
+// `GenCallTag`), `handle_sys` a `SystemMessage`, `dispatch_event` a
+// `SubstrateEvent` over a `NodeSubstrate`, and the server is named by
+// `Pid` / `Atom`.
+//
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `LinkTarget`, `SendTarget`, `SpawnOptions`,
+// `SpawnResponse`, `TimerError`, `MonitorTarget` and `Ref`.
 pub use erly_etf::Term;
-pub use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
-pub use erly_symbols::{Atom, Pid};
+pub use erly_node_substrate::{
+    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
+    SpawnResponse, SubstrateEvent, SystemMessage, TimerError,
+};
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};

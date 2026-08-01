@@ -139,6 +139,15 @@ pub use subject::ConformanceSubject;
 // identity vocabulary of `EchoHost::start` / `pid`, `StubSubstrateOp`, and
 // `StubSubstrate`'s monitor model (`monitor_watcher`, `monitor_target`,
 // `is_monitored`).
+//
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
+// `SpawnOptions`, `SpawnResponse` and `TimerError`.
 pub use erly_etf::Term;
-pub use erly_node_substrate::{MonitorDownTarget, NodeSubstrate, SubstrateEvent};
+pub use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, MonitorDownTarget, NodeSubstrate, SendTarget, SpawnOptions,
+    SpawnResponse, SubstrateEvent, TimerError,
+};
 pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};

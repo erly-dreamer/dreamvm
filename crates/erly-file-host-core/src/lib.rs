@@ -118,7 +118,17 @@ pub use host::{CompletedFileEvent, FileHost, PreparedFileEvent};
 // `NodeSubstrate` / `SubstrateEvent` are the substrate contract the drive
 // methods are bounded on; the `erly-file` trio is what every `fs_ops`
 // signature speaks in.
+//
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
+// `SpawnOptions`, `SpawnResponse`, `TimerError`, `Atom`,
+// `MonitorTarget` and `Ref`.
 pub use erly_etf::Term;
 pub use erly_file::{FileInfo, FileTimeFormat, PosixError};
-pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
-pub use erly_symbols::Pid;
+pub use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    SubstrateEvent, TimerError,
+};
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};

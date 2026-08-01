@@ -168,17 +168,27 @@ enum GenServerError<E> { Substrate(#[source] E), InitFailed { reason: Term } }
 
 // lib.rs (re-exports)
 pub use erly_etf::Term;
-pub use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent, SystemMessage};
-pub use erly_symbols::{Atom, Pid};
+pub use erly_node_substrate::{
+    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
+    SpawnResponse, SubstrateEvent, SystemMessage, TimerError,
+};
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 ```
 
-All of these appear on this crate's own surface: `init` /
+Most of these appear on this crate's own surface: `init` /
 `handle_cast` / `handle_info` take `Term`s, `handle_call` a
-`GenCallEnvelope` (whose reply is keyed by `GenCallTag`),
-`dispatch_event` a `SubstrateEvent` over a `NodeSubstrate`, and the
-server is named by `Pid` / `Atom`. A caller implementing `GenServer`
-should not need direct dependencies on `erly-etf`, `erly-symbols` or
-`erly-node-substrate` to spell them.
+`GenCallEnvelope` (whose reply is keyed by `GenCallTag`), `handle_sys` a
+`SystemMessage`, `dispatch_event` a `SubstrateEvent` over a
+`NodeSubstrate`, and the server is named by `Pid` / `Atom`. A caller
+implementing `GenServer` should not need direct dependencies on
+`erly-etf`, `erly-symbols` or `erly-node-substrate` to spell them.
+
+`LinkTarget`, `SendTarget`, `SpawnOptions`, `SpawnResponse`,
+`TimerError`, `MonitorTarget` and `Ref` come with `NodeSubstrate`
+rather than from this crate's own signatures: the trait is re-exported
+here as an *authoring* surface -- a bring-your-own-runtime caller writes
+`impl NodeSubstrate for MyNode` against this root -- and an implementor
+has to be able to spell every type the trait's own methods mention.
 
 ## Out of scope
 

@@ -261,6 +261,12 @@ no direct dependency on the defining crate:
   `erly-node-substrate`) -- the contract `EchoHost` is bounded on,
   the event `handle_event` takes, and the target carried by
   `EchoObservation::MonitorDown`.
+- `GenCallEnvelope`, `LinkTarget`, `SendTarget`, `SpawnOptions`,
+  `SpawnResponse`, `TimerError` (from `erly-node-substrate`) -- the
+  vocabulary `NodeSubstrate`'s own methods speak in. The trait is
+  re-exported here as an *authoring* surface -- a bring-your-own-runtime
+  caller writes `impl NodeSubstrate for MyNode` against this root -- so an
+  implementor has to be able to spell every one of them.
 - `Term` (from `erly-etf`) -- the payload of `Observed::Message`
   and the reasons the battery asserts on.
 - `Atom`, `MonitorTarget`, `NodeName`, `Pid`, `Ref` (from

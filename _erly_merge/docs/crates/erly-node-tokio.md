@@ -422,7 +422,10 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 
 Beyond the substrate and protocol types already re-exported
 (`LinkTarget`, `MonitorTarget`, `NodeSubstrate`, `SendTarget`,
-`SystemMessage`), the crate root names:
+`SpawnOptions`, `SystemMessage`, `TimerError` -- `SpawnOptions` and
+`TimerError` because `NodeSubstrate` is re-exported here as an
+*authoring* surface, so every type its own methods mention has to be
+spellable from this root), the crate root names:
 
 - `DistMessage` (`Node::send_raw`), `MonitorDownTarget`
   (`MailboxEvent::MonitorDown`), `Term` (`decode_gen_call`), and

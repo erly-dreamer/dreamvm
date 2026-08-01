@@ -127,6 +127,15 @@ pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown};
 // `NodeSubstrate` and `SubstrateEvent` are the substrate contract every
 // generic method is bounded on; the rest are the payloads carried by
 // `SupervisorEvent`, `PendingAwait` and `killed_term`.
+//
+// `NodeSubstrate` is re-exported as an *authoring* surface -- a
+// bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
+// against this root -- so the vocabulary of the trait's own methods
+// comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
+// `SpawnOptions`, `SpawnResponse`, `TimerError` and `MonitorTarget`.
 pub use erly_etf::Term;
-pub use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
-pub use erly_symbols::{Atom, Pid, Ref};
+pub use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    SubstrateEvent, TimerError,
+};
+pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
