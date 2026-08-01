@@ -131,6 +131,15 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 ///   The one field the macro cannot derive; a per-crate `bif_module!` block can
 ///   hoist it so each function omits it.
 ///
+///   A const path is also accepted in place of the literal
+///   (`module = crate::__BIF_MODULE`, `module = path::to::CONST`): the value is
+///   bound once at the crate root and every `#[bif]` names it. This is how the
+///   statement form `bif_module!("<erlang-module>");` and the Rustler shim's
+///   `init!` hoist the module without the attribute reading a sibling item.
+///   Omitting `module` entirely defaults to `crate::__BIF_MODULE`, so a crate
+///   with neither the key nor a `bif_module!` fails to compile with
+///   "cannot find value `__BIF_MODULE`".
+///
 /// ## Derived attributes (optional overrides)
 ///
 /// - `name = "<function-name>"`: the BEAM function name. Defaults to the Rust
@@ -207,6 +216,28 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// An explicit per-fn key overrides the header for that function, so a mixed-
 /// module group writes the exception on the outlier (`#[bif(module = "...")]`)
 /// and hoists the rest.
+///
+/// ## Header keys
+///
+/// The header is a leading run of `key: "value",` pairs (`key = "value",` is
+/// accepted too). Two keys exist:
+///
+/// - `module: "<erlang-module>"` (required): stamped onto every contained
+///   `#[bif]` that does not carry its own `module`.
+/// - `capability: "<tag>"` (optional): stamped as `capability = "<tag>"` onto
+///   the same functions, gating them on a VM construction-time capability tag.
+///
+/// Any other key is a compile error.
+///
+/// ```ignore
+/// bif_module! {
+///     module: "dreamvm_test",
+///     capability: "clock",
+///
+///     #[bif]
+///     fn freeze_time(millis: i64) { /* ... */ }
+/// }
+/// ```
 ///
 /// ## Statement form (one-module-per-crate)
 ///
