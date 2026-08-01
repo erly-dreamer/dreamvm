@@ -334,20 +334,7 @@ fn readwrite_buffer_len(limit: u64) -> usize {
 // Errno mapping
 // ---------------------------------------------------------------------------
 
-/// Map a `rustix::io::Errno` to a `PosixError`.
-fn errno_to_posix(e: rustix::io::Errno) -> PosixError {
-    use rustix::io::Errno;
-    match e {
-        Errno::AGAIN => PosixError::Eagain,
-        Errno::BADF => PosixError::Ebadf,
-        Errno::INVAL => PosixError::Einval,
-        Errno::IO => PosixError::Eio,
-        Errno::NXIO => PosixError::Enxio,
-        Errno::NOSPC => PosixError::Enospc,
-        Errno::XDEV => PosixError::Exdev,
-        _ => PosixError::Eio,
-    }
-}
+use crate::errno::errno_to_posix;
 
 // ---------------------------------------------------------------------------
 // Term constructors

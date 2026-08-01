@@ -85,6 +85,25 @@ option produces `{error, badarg}` even for a missing path. A bare `time` atom in
 the options list resolves to the flag value `true`, which is not a time type;
 it therefore reaches the same `{error, badarg}` as an unknown `{time, Value}`.
 
+A filename whose bytes contain a NUL is rejected before any syscall runs, in
+every accepted name shape. Both of C BEAM's filename encoders check for it, so
+`prim_file:read_file(<<"foo\0bar">>)` and its charlist form are `{error,
+badarg}`; passing the name through would hand the kernel a name silently
+truncated at the zero byte.
+
+Handle operations that receive something other than a `#file_descriptor{}`
+raise `error:function_clause`. That is what `prim_file` does: its operations
+reach the descriptor through `get_fd_data/1`, whose only clause heads on the
+record, and a `function_clause` is not caught by the surrounding
+`catch error:badarg`. The `{error, badarg}` value is the `file` module's own
+wrapper answer, not `prim_file`'s.
+
+Every `{error, Reason}` that reports an OS failure names the errno the syscall
+actually set, the way `erl_errno_id()` does for C BEAM. A socket error crossing
+`sendfile/8` therefore stays `econnreset` rather than collapsing to `eio`, and
+an errno the platform does not name becomes `errno_<N>` rather than a
+plausible-looking neighbour.
+
 One known divergence remains. OTP's `prim_file` rejects a bare atom filename
 outright, so `prim_file:read_file(foo)` is `{error, badarg}`; DREAM instead
 reads the file named `foo`. Atom filenames belong to the `file` module, whose

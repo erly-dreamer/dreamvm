@@ -307,34 +307,7 @@ fn ok_binary(bytes: Vec<u8>) -> Term {
     ])
 }
 
-/// Map a `rustix::io::Errno` to a posix `Atom` for use in `{error, Atom}` terms.
-///
-/// Covers the errno values that `read(2)`, `lseek(2)`, and `ftruncate(2)`
-/// can plausibly return. Unknown codes fall through to `eio` (consistent with
-/// the fallback in `sendfile.rs`).
-fn errno_to_atom(e: rustix::io::Errno) -> Atom {
-    use rustix::io::Errno;
-    let s = match e {
-        Errno::ACCESS => "eacces",
-        Errno::AGAIN => "eagain",
-        Errno::BADF => "ebadf",
-        Errno::FBIG => "efbig",
-        Errno::INVAL => "einval",
-        Errno::IO => "eio",
-        Errno::ISDIR => "eisdir",
-        Errno::NOBUFS => "enobufs",
-        Errno::NOSPC => "enospc",
-        Errno::NOSYS => "enosys",
-        Errno::NXIO => "enxio",
-        Errno::OVERFLOW => "eoverflow",
-        Errno::PERM => "eperm",
-        Errno::PIPE => "epipe",
-        Errno::ROFS => "erofs",
-        Errno::SPIPE => "espipe",
-        _ => "eio",
-    };
-    Atom::from_utf8(s.as_bytes()).expect("posix atom")
-}
+use crate::errno::errno_to_atom;
 
 // ---------------------------------------------------------------------------
 // Unit tests

@@ -80,6 +80,7 @@ mod advise_allocate;
 mod copy;
 mod dispatch;
 mod encoding;
+mod errno;
 mod handles;
 mod io_progress;
 mod iolist;

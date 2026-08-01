@@ -243,27 +243,7 @@ fn badarg_value() -> Term {
     error_term(Atom::from_utf8(b"badarg").expect("static atom"))
 }
 
-/// Map a `rustix::io::Errno` to a posix `Atom`.
-///
-/// Covers the errno values `posix_fadvise(2)` / `fallocate(2)` plausibly
-/// return. Unknown codes fall through to `eio`.
-fn errno_to_atom(e: rustix::io::Errno) -> Atom {
-    use rustix::io::Errno;
-    let s = match e {
-        Errno::BADF => "ebadf",
-        Errno::INVAL => "einval",
-        Errno::FBIG => "efbig",
-        Errno::IO => "eio",
-        Errno::NODEV => "enodev",
-        Errno::NOSPC => "enospc",
-        Errno::NOSYS => "enosys",
-        Errno::OPNOTSUPP => "eopnotsupp",
-        Errno::PERM => "eperm",
-        Errno::SPIPE => "espipe",
-        _ => "eio",
-    };
-    Atom::from_utf8(s.as_bytes()).expect("posix atom")
-}
+use crate::errno::errno_to_atom;
 
 // ---------------------------------------------------------------------------
 // Unit tests
@@ -325,8 +305,8 @@ mod tests {
     }
 
     /// True when the exception's reason term is the `badarg` atom.
-    fn is_badarg(err: &Exception) -> bool {
-        matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg")
+    fn is_function_clause(err: &Exception) -> bool {
+        matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "function_clause")
     }
 
     fn term_tag(t: &Term) -> String {
@@ -439,11 +419,17 @@ mod tests {
     }
 
     #[test]
-    fn advise_malformed_fd_raises_badarg() {
+    fn advise_malformed_fd_raises_function_clause() {
         let _guard = rt().enter();
         let err = advise(&atom("not_an_fd"), &int(0), &int(0), &atom("normal"))
             .expect_err("malformed fd must raise");
-        assert!(is_badarg(&err), "malformed fd term -> badarg");
+        // OTP 29.0.1: prim_file:advise(foo, 0, 0, normal) and
+        // prim_file:allocate(foo, 0, 1) both raise error:function_clause --
+        // `get_fd_data/1` has no clause for a non-descriptor.
+        assert!(
+            is_function_clause(&err),
+            "malformed fd term -> function_clause"
+        );
     }
 
     // -- allocate/3 ---------------------------------------------------------
@@ -537,10 +523,16 @@ mod tests {
     }
 
     #[test]
-    fn allocate_malformed_fd_raises_badarg() {
+    fn allocate_malformed_fd_raises_function_clause() {
         let _guard = rt().enter();
         let err =
             allocate(&atom("not_an_fd"), &int(0), &int(4096)).expect_err("malformed fd must raise");
-        assert!(is_badarg(&err), "malformed fd term -> badarg");
+        // OTP 29.0.1: prim_file:advise(foo, 0, 0, normal) and
+        // prim_file:allocate(foo, 0, 1) both raise error:function_clause --
+        // `get_fd_data/1` has no clause for a non-descriptor.
+        assert!(
+            is_function_clause(&err),
+            "malformed fd term -> function_clause"
+        );
     }
 }

@@ -2596,3 +2596,139 @@ fn prim_file_open_append_mode_appends() {
 
     assert_eq!(fs::read(&path).unwrap(), b"initial_appended");
 }
+
+// ---------------------------------------------------------------------------
+// Embedded NUL in a filename
+//
+// Both of C BEAM's filename encoders reject a name containing a zero byte: the
+// charlist walk bails on a zero code point (`erl_unicode.c:2313-2316`) and the
+// binary path scans the bytes (`erl_unicode.c:2667-2668`). Probed on OTP
+// 29.0.1:
+//
+//   prim_file:read_file(<<"foo\0bar">>)    -> {error, badarg}
+//   prim_file:read_file("foo\0bar")        -> {error, badarg}
+//   prim_file:list_dir("foo\0bar")         -> {error, badarg}
+//   file:read_file_info("foo\0bar")        -> {error, badarg}
+//   prim_file:internal_name2native("f\0o") -> error:badarg (raise)
+//
+// Accepting the NUL would hand the kernel a name silently truncated at the
+// zero byte, so a read of `<<"secret\0decoy">>` would open `secret`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_path_bifs_reject_an_embedded_nul_byte() {
+    let want = tuple([atom_term("error"), atom_term("badarg")]);
+
+    // Both accepted name shapes carry the NUL: a binary and a charlist.
+    for name in [
+        binary_term(b"foo\0bar"),
+        list("foo\0bar".bytes().map(|b| Term::from(b as i64))),
+    ] {
+        for (module, function, arity) in [
+            ("prim_file", "read_file", 1),
+            ("prim_file", "read_file_info", 1),
+            ("prim_file", "read_link_info", 1),
+            ("prim_file", "del_dir", 1),
+            ("prim_file", "delete", 1),
+            ("prim_file", "make_dir", 1),
+            ("prim_file", "set_cwd", 1),
+        ] {
+            let bif = lookup(module, function, arity);
+            let reply = expect_term((bif.func)(std::slice::from_ref(&name)));
+            assert_eq!(
+                reply, want,
+                "{module}:{function}/{arity} on a NUL-bearing name must yield \
+                 {{error, badarg}}"
+            );
+        }
+
+        assert_eq!(
+            call_list_dir(name.clone()),
+            want,
+            "prim_file:list_dir/1 on a NUL-bearing name must yield {{error, badarg}}"
+        );
+    }
+}
+
+#[test]
+fn prim_file_open_rejects_an_embedded_nul_byte() {
+    let bif = lookup("prim_file", "open", 2);
+    let reply = expect_term((bif.func)(&[
+        binary_term(b"foo\0bar"),
+        list([atom_term("read")]),
+    ]));
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+}
+
+// ---------------------------------------------------------------------------
+// Handle operations on a non-descriptor argument
+//
+// `prim_file`'s handle operations reach the descriptor through `get_fd_data/1`,
+// whose only clause heads on `#file_descriptor{}`. `function_clause` is not
+// caught by the surrounding `catch error:badarg`, so it reaches the caller.
+// Probed on OTP 29.0.1, every one of these raises `error:function_clause`:
+//
+//   prim_file:read(foo, 10) / position(foo, bof) / truncate(foo) / close(foo)
+//   prim_file:read_line(foo) / sync(foo) / datasync(foo) / advise(foo,0,0,normal)
+//   prim_file:allocate(foo,0,1) / pread(foo,0,1) / pwrite(foo,0,<<1>>)
+//   prim_file:write(foo,<<1>>)
+//
+// `{error, badarg}` is the `file` module's wrapper answer (`file:close(foo)`),
+// not `prim_file`'s.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_handle_bifs_raise_function_clause_on_a_non_descriptor() {
+    let bad = || atom_term("foo");
+    for (module, function, arity, args) in [
+        ("prim_file", "read", 2, vec![bad(), Term::from(10_i64)]),
+        ("prim_file", "position", 2, vec![bad(), atom_term("bof")]),
+        ("prim_file", "truncate", 1, vec![bad()]),
+        ("prim_file", "close", 1, vec![bad()]),
+        ("prim_file", "read_line", 1, vec![bad()]),
+        ("prim_file", "sync", 1, vec![bad()]),
+        ("prim_file", "datasync", 1, vec![bad()]),
+        (
+            "prim_file",
+            "advise",
+            4,
+            vec![
+                bad(),
+                Term::from(0_i64),
+                Term::from(0_i64),
+                atom_term("normal"),
+            ],
+        ),
+        (
+            "prim_file",
+            "allocate",
+            3,
+            vec![bad(), Term::from(0_i64), Term::from(1_i64)],
+        ),
+        (
+            "prim_file",
+            "pread",
+            3,
+            vec![bad(), Term::from(0_i64), Term::from(1_i64)],
+        ),
+        (
+            "prim_file",
+            "pwrite",
+            3,
+            vec![bad(), Term::from(0_i64), binary_term(b"x")],
+        ),
+        ("prim_file", "write", 2, vec![bad(), binary_term(b"x")]),
+    ] {
+        let bif = lookup(module, function, arity);
+        match (bif.func)(&args) {
+            NativeOutcome::Except(exc) => assert!(
+                format!("{exc:?}").contains("function_clause"),
+                "{module}:{function}/{arity} on a non-descriptor must raise \
+                 function_clause, got {exc:?}"
+            ),
+            other => {
+                panic!("{module}:{function}/{arity} on a non-descriptor must raise, got {other:?}")
+            }
+        }
+    }
+}

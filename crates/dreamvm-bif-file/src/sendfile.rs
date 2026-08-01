@@ -337,26 +337,7 @@ fn is_nil(t: &Term) -> bool {
     matches!(t.view(), ReprView::Nil)
 }
 
-/// Map a `rustix::io::Errno` to a `PosixError`.
-///
-/// Covers the errno values that `sendfile(2)` and `pread(2)` / `write(2)`
-/// can plausibly return on the sendfile path. `PosixError` does not include
-/// socket-specific codes (e.g. `ECONNRESET`); those fall through to `Eio`,
-/// which surfaces as `{error, eio}` to the caller (OTP's sendfile path
-/// delivers any error as-is; the caller pattern-matches
-/// `{error, Reason}` without inspecting the exact atom, so `eio` is safe).
-fn rustix_errno_to_posix(e: rustix::io::Errno) -> PosixError {
-    use rustix::io::Errno;
-    match e {
-        Errno::AGAIN => PosixError::Eagain,
-        Errno::BADF => PosixError::Ebadf,
-        Errno::INVAL => PosixError::Einval,
-        Errno::IO => PosixError::Eio,
-        Errno::NXIO => PosixError::Enxio,
-        Errno::PIPE => PosixError::Epipe,
-        _ => PosixError::Eio,
-    }
-}
+use crate::errno::errno_to_posix as rustix_errno_to_posix;
 
 // ---------------------------------------------------------------------------
 // Term constructors

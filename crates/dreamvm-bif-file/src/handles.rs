@@ -359,44 +359,53 @@ pub(crate) fn close(fd_term: &Term) -> Result<Term, Exception> {
 /// tuple, element 1 = `file_descriptor` atom, element 2 = `prim_file` atom,
 /// element 3 = our `Repr::Resource(PrimFileHandle)`).
 ///
-/// Returns `Err(badarg)` for any other shape.
+/// Every other shape raises `error:function_clause`, which is what C BEAM
+/// does: `prim_file`'s handle operations reach the descriptor through
+/// `get_fd_data/1`, whose only clause heads on `#file_descriptor{}`
+/// (`erts/preloaded/src/prim_file.erl`), and the surrounding
+/// `catch error:badarg` does not swallow a `function_clause`. Probed on OTP
+/// 29.0.1: `prim_file:read(foo, 10)`, `position/2`, `truncate/1`, `close/1`,
+/// `read_line/1`, `sync/1`, `advise/4`, `allocate/3`, `pread/3`, `pwrite/3`,
+/// `write/2` and `sendfile/8` all raise `error:function_clause` on a
+/// non-descriptor argument. `{error, badarg}` is the `file` module's own
+/// wrapper answer, not `prim_file`'s.
 pub(crate) fn extract_handle(term: &Term) -> Result<&PrimFileHandle, Exception> {
     extract_handle_resource(term)?
         .as_erased_any()
         .downcast_ref::<PrimFileHandle>()
-        .ok_or_else(Exception::badarg_no_interner)
+        .ok_or_else(Exception::function_clause_no_interner)
 }
 
 fn extract_handle_owned(term: &Term) -> Result<Arc<PrimFileHandle>, Exception> {
     Arc::downcast::<PrimFileHandle>(extract_handle_resource(term)?.clone_any_arc())
-        .map_err(|_| Exception::badarg_no_interner())
+        .map_err(|_| Exception::function_clause_no_interner())
 }
 
 fn extract_handle_resource(term: &Term) -> Result<&ResourceRef, Exception> {
     let ReprView::Tuple(elems) = term.view() else {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     };
     if elems.len() != 3 {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     let ReprView::Atom(tag) = elems[0].view() else {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     };
     if tag.atom().as_str() != "file_descriptor" {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     // element 2 must be `prim_file` (DREAM's module name in the fd).
     let ReprView::Atom(module) = elems[1].view() else {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     };
     if module.atom().as_str() != "prim_file" {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     let ReprView::Resource(res_ref) = elems[2].view() else {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     };
     if res_ref.type_name() != std::any::type_name::<PrimFileHandle>() {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     Ok(res_ref)
 }

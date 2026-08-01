@@ -118,23 +118,7 @@ fn error_term(reason: Atom) -> Term {
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
 }
 
-/// Map a `rustix::io::Errno` to a posix `Atom`.
-///
-/// Covers the errno values that `fsync(2)` and `fdatasync(2)` can plausibly
-/// return. Unknown codes fall through to `eio`.
-fn errno_to_atom(e: rustix::io::Errno) -> Atom {
-    use rustix::io::Errno;
-    let s = match e {
-        Errno::BADF => "ebadf",
-        Errno::IO => "eio",
-        Errno::INVAL => "einval",
-        Errno::NOSPC => "enospc",
-        Errno::NOSYS => "enosys",
-        Errno::ROFS => "erofs",
-        _ => "eio",
-    };
-    Atom::from_utf8(s.as_bytes()).expect("posix atom")
-}
+use crate::errno::errno_to_atom;
 
 // ---------------------------------------------------------------------------
 // Unit tests

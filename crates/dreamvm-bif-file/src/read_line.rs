@@ -245,23 +245,8 @@ fn error_term(reason: Atom) -> Term {
     ])
 }
 
-fn errno_to_str(e: rustix::io::Errno) -> &'static str {
-    use rustix::io::Errno;
-    match e {
-        Errno::ACCESS => "eacces",
-        Errno::AGAIN => "eagain",
-        Errno::BADF => "ebadf",
-        Errno::INVAL => "einval",
-        Errno::IO => "eio",
-        Errno::ISDIR => "eisdir",
-        Errno::NOBUFS => "enobufs",
-        Errno::NOSPC => "enospc",
-        Errno::NXIO => "enxio",
-        Errno::OVERFLOW => "eoverflow",
-        Errno::PERM => "eperm",
-        Errno::PIPE => "epipe",
-        _ => "eio",
-    }
+fn errno_to_str(e: rustix::io::Errno) -> String {
+    crate::errno::errno_to_atom(e).as_str().to_owned()
 }
 
 #[cfg(test)]

@@ -95,7 +95,25 @@ pub(crate) fn extract_path(arg: &Term) -> Result<PathBuf, Exception> {
 /// any other Term shape. An atom nested *inside* the list is rejected by the
 /// element match below, matching the final `else` in OTP's
 /// `erts_native_filename_need`.
+///
+/// A name whose bytes contain a NUL is rejected too. C BEAM checks for it in
+/// both encoders: the charlist walk bails out on a zero code point
+/// (`erl_unicode.c:2313-2316`) and the binary path scans the bytes
+/// (`erl_unicode.c:2667-2668`), both landing on `BADARG`. Probed on OTP 29.0.1,
+/// `prim_file:read_file(<<"foo\0bar">>)`, `prim_file:read_file("foo\0bar")`,
+/// `prim_file:list_dir("foo\0bar")` and `file:read_file_info("foo\0bar")` all
+/// answer `{error, badarg}`, and `prim_file:internal_name2native("foo\0bar")`
+/// raises `error:badarg`. Accepting the NUL instead would hand the kernel a
+/// silently truncated name.
 fn path_bytes(arg: &Term) -> Option<Vec<u8>> {
+    let bytes = path_bytes_unchecked(arg)?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn path_bytes_unchecked(arg: &Term) -> Option<Vec<u8>> {
     match arg.view() {
         ReprView::Binary(bytes) => Some(bytes.to_vec()),
         ReprView::Atom(a) => Some(a.atom().as_str().as_bytes().to_vec()),
