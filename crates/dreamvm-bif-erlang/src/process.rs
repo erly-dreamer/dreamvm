@@ -11680,14 +11680,25 @@ mod tests {
     fn pid_to_list_remote_uses_atom_table_index() {
         // Remote pid: channel_no is the atom-table index of the node atom.
         let mut pt = make_named_table("n1@127.0.0.1");
+        // Intern the LOCAL node atom first so the remote one cannot land on
+        // index 0. A fresh table hands out 0, and 0 is also the channel number
+        // a local pid renders, so without this the expected string collapses
+        // to "<0.7.1>" and the assertion below passes for a local pid too --
+        // precisely the case this test exists to rule out.
+        let _ = pt.atom_table().intern("n1@127.0.0.1");
         let remote_idx = pt
             .atom_table()
             .intern("n3@127.0.0.1")
             .expect("intern must succeed")
             .index();
+        assert_ne!(
+            remote_idx, 0,
+            "a remote node atom at index 0 is indistinguishable from a local \
+             pid's channel number, which would make this test unfalsifiable"
+        );
         let node: erly_symbols::Atom = "n3@127.0.0.1".parse().unwrap();
         let pid = erly_symbols::Pid::new(node, 7, 1, 1);
-        let term = Term::pid(internal_pid(pid));
+        let term = Term::pid(external_pid(pid));
         let caller = make_pid();
         let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
         assert_eq!(charlist_to_string(&result), format!("<{}.7.1>", remote_idx));
