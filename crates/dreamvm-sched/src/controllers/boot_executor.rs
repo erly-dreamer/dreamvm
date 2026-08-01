@@ -348,6 +348,16 @@ impl<'a> BootExecutor<'a> {
     ///
     /// Returns [`BootExecError`] when the script is invalid, a directive fails,
     /// the driver fails, or a liveness bound is reached.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interning `BOOT_DRIVER_MODULE` or `BOOT_DRIVER_FUNCTION`
+    /// fails; both are short fixed ASCII literals, so the only reachable
+    /// cause is this VM's atom table already sitting at its configured cap.
+    /// Also panics if the driver pid this call just spawned via
+    /// `scheduler.spawn` does not resolve to a local pid under this VM's own
+    /// identity domain -- a freshly spawned pid belonging to another VM
+    /// would mean `Scheduler::spawn` itself is broken.
     pub fn run(self, script: &BootScript) -> Result<(), BootExecError> {
         let Self {
             scheduler,

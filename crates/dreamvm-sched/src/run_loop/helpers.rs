@@ -453,6 +453,16 @@ pub(super) fn check_long_msgq(
 /// OTP: `monitor_busy_port` / `monitor_busy_dist_port`
 /// (`erl_trace.c:1928-1953`) -> `monitor_generic(p, am_busy_port|
 /// am_busy_dist_port, spec)` -> `TUPLE4(am_monitor, p->common.id, tag, Port)`.
+///
+/// # Panics
+///
+/// Panics if interning `tag` (`"busy_port"`/`"busy_dist_port"`) or
+/// `"monitor"` fails. Both are short fixed ASCII literals well under the
+/// 255-character cap, so the only reachable cause is `atom_table` already
+/// sitting at its configured cap; `"monitor"` in particular backs every
+/// `system_monitor` message this module builds (see
+/// [`check_long_msgq`]), so it is ordinarily resident long before a
+/// `busy_port` suspend can fire.
 pub fn build_busy_port_monitor_msg(
     sus_pid: &DreamPid,
     port: Term,

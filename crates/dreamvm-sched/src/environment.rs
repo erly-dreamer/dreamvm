@@ -614,6 +614,17 @@ impl Environment {
     /// Called once from `Scheduler::build`. The atom table, BIF tables, and
     /// registries are all pre-built by the caller; this just bundles them
     /// together under the `Environment` seam.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vm_registries.services` already has a logging backend
+    /// installed, i.e. if this `vm_registries` was already consumed by an
+    /// earlier `Environment::new` call.
+    /// [`dreamvm_resources::vm_services::VmServices::install_logging`] is a
+    /// single-assignment `OnceLock`; the normal caller (`Scheduler::build`)
+    /// always hands in a freshly constructed `VmRegistries`, so this only
+    /// fires if a caller reuses the same `Arc<VmRegistries>` across two
+    /// `Environment::new` calls.
     // These are distinct pre-built VM services. A construction options bag
     // would only obscure their ownership and add another assembly type.
     #[allow(clippy::too_many_arguments)]

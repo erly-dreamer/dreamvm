@@ -800,10 +800,27 @@ impl ProcessKernel {
     }
 
     /// Build the local off-VM handle used for sends and native gen calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`dreamvm_term::VmIdentityDomain::mint_pid`] rejects the
+    /// freshly generated `(id, serial)` pair.
+    /// [`dreamvm_process::PidGenerator::next`] only
+    /// ever issues an `id` within the 28-bit range `mint_pid`'s numeric
+    /// check enforces, so in practice this can only fire via
+    /// `mint_pid`'s other failure mode: the identity domain's distribution
+    /// lifecycle has already reached `Terminal` (this VM's distributed
+    /// identity retired, e.g. after `net_kernel:stop/0`). Calling
+    /// `eval_handle` on a process kernel whose node has already gone through
+    /// that transition is reachable from ordinary shutdown-time use of this
+    /// public API, not only from an internal wiring bug.
     #[must_use]
     pub fn eval_handle(&self) -> EvalHandle {
         self.external_ingress_active.store(true, Ordering::Relaxed);
         let caller_number = self.table.arc_pid_gen().next();
+        // NOTE: this can panic if the identity domain's distribution
+        // lifecycle has reached `Terminal` (see this function's `# Panics`)
+        // -- reachable during ordinary shutdown, not only internal misuse.
         let caller = self
             .table
             .identity_domain()
@@ -1008,6 +1025,14 @@ impl ProcessKernel {
     /// Set the native-only per-process pending-message backstop. Zero disables
     /// the limit. A process at or above the limit exits through the ordinary
     /// cascade with `{message_queue_overflow, Limit}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_process::PendingWorkLimitError`] when `cap` is
+    /// nonzero and exceeds [`dreamvm_process::PendingWorkLimit::MAX`]
+    /// (`i64::MAX`), the largest value the `{message_queue_overflow, N}` exit
+    /// reason can carry. A `cap` of `0` always succeeds (it disables the
+    /// limit and never reaches the range check).
     pub fn set_max_message_queue_len(
         &self,
         cap: u64,
@@ -1036,6 +1061,14 @@ impl ProcessKernel {
     /// Set the native-only per-process pending-signal backstop. Zero disables
     /// the limit. A process at or above the limit exits through the ordinary
     /// cascade with `{signal_queue_overflow, Limit}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_process::PendingWorkLimitError`] when `cap` is
+    /// nonzero and exceeds [`dreamvm_process::PendingWorkLimit::MAX`]
+    /// (`i64::MAX`), the largest value the `{signal_queue_overflow, N}` exit
+    /// reason can carry. A `cap` of `0` always succeeds (it disables the
+    /// limit and never reaches the range check).
     pub fn set_max_signal_queue_len(
         &self,
         cap: u64,
@@ -1158,6 +1191,17 @@ impl ProcessKernel {
     pub fn apply_kernel_shutdown_timeout(&self, _timeout_ms: &mut Option<u64>) {}
 
     /// Begin native shutdown by delivering a normal exit to every installed host.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interning the fixed literal `"normal"` fails. The only
+    /// reachable cause is this VM's atom table already sitting at its
+    /// configured cap: `"normal"` is a short ASCII literal well under the
+    /// 255-character limit, and it is BEAM's default process-exit reason, so
+    /// in practice every VM has already interned it (via an ordinary process
+    /// exit) long before shutdown reaches this call. A VM configured with a
+    /// pathologically small atom-table cap that shuts down before any
+    /// process ever exits normally could still observe this panic.
     pub fn begin_shutdown_drain(&mut self) {
         let pids = self.rust_host_pids();
         let normal = Term::from(

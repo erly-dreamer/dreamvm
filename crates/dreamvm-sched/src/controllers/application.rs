@@ -77,7 +77,25 @@ pub enum AppKeysLoadError {
 /// The property list matches `systools_make:pack_app/1`. The `mod` and
 /// `start_phases` properties are omitted when the application does not define
 /// them, matching OTP's `behave/1` filter.
+///
+/// # Panics
+///
+/// Panics if interning any atom this function builds fails: the fixed
+/// property-name and `"application"`/`"infinity"` literals, `name`, every
+/// entry of `keys.modules`/`registered`/`dependencies`/
+/// `optional_applications`/`included_applications`, and every start-phase
+/// name in `keys.start_phases`. Every one of those strings can originate
+/// from a parsed `.app` resource ([`load_app_keys_from_bytes`]) or from a
+/// caller-built [`AppKeys`], so a name longer than 255 characters
+/// (`dreamvm_atom_table::AtomTableError::NameTooLong`) or an atom table
+/// already at its configured cap
+/// (`dreamvm_atom_table::AtomTableError::CapExceeded`) both reach this
+/// panic rather than a typed error -- a hostile or malformed `.app` file can
+/// crash the VM here instead of failing packing gracefully.
 pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -> Term {
+    // NOTE: `name` here ranges over caller- and `.app`-sourced strings (see
+    // this function's `# Panics`); an intern failure (name too long, or the
+    // atom table at cap) panics instead of returning a typed error.
     let atom = |name: &str| {
         Term::atom_indexed(atoms.intern(name).expect("application descriptor atom cap"))
     };
@@ -144,12 +162,33 @@ pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -
 }
 
 /// Build the ETF form of [`pack_app_descriptor_term`].
+///
+/// # Panics
+///
+/// Inherits every panic condition of [`pack_app_descriptor_term`] (atom
+/// interning on caller- or `.app`-sourced strings). Additionally panics if
+/// the built descriptor contains a shape [`dreamvm_etf::dream_to_etf`]
+/// cannot serialise -- in practice a `Repr::Resource` or other internal-only
+/// leaf reached through `keys.env`'s values or `keys.callback`'s
+/// `start_args`, both caller-supplied `Term`s that an `AppKeys` built by
+/// hand (rather than via [`load_app_keys_from_bytes`]) could populate with
+/// an unencodable term.
 pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys, atoms: &AtomTable) -> erly_etf::Term {
     dreamvm_etf::dream_to_etf(&pack_app_descriptor_term(name, keys, atoms))
         .expect("application descriptors contain only ETF-encodable terms")
 }
 
 /// Parse an OTP `.app` or `.app.src` source byte stream.
+///
+/// # Errors
+///
+/// Returns [`AppKeysLoadError::Parse`] when `bytes` is not a valid `.app`
+/// resource, wrapping whatever [`erly_app_resource::from_source_bytes`]
+/// reports. Returns [`AppKeysLoadError::Term`] when an environment key, an
+/// environment value, or the `mod` callback's start argument cannot be
+/// interned or converted -- an atom-table failure from
+/// [`AtomTable::intern`] or an [`dreamvm_etf::EtfError`] from
+/// [`dreamvm_etf::etf_to_dream`], both stringified into the variant.
 pub fn load_app_keys_from_bytes(
     bytes: &[u8],
     atoms: &AtomTable,
@@ -218,6 +257,16 @@ pub fn load_app_keys_from_bytes(
 ///
 /// Embedded code-path entries are checked before the filesystem so a bundled
 /// OTP runtime does not require an installation on the host.
+///
+/// # Errors
+///
+/// Returns [`AppKeysLoadError::NotOnPath`] when no `kernel.app` is found
+/// (embedded or on disk) across every directory in `code_path`. Returns
+/// whatever [`load_app_keys_from_bytes`] returns
+/// (`AppKeysLoadError::Parse`/`Term`) for the first `kernel.app` this finds,
+/// even if a later code-path directory holds a valid one -- a filesystem
+/// read error (permissions, races) other than "not found" is treated the
+/// same as "absent" and the search continues to the next directory.
 pub fn kernel_app_keys_from_code_path(
     code_path: &dreamvm_code_server::CodePath,
     atoms: &AtomTable,

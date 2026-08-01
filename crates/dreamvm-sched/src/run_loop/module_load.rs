@@ -641,6 +641,27 @@ impl Scheduler {
     /// - `Err(reason)` -- the `.beam` was found but failed to read/parse/lower;
     ///   the string is a diagnostic (the caller surfaces it as a load error).
     ///
+    /// # Errors
+    ///
+    /// The `Err(String)` variant above is one of, all rendered as a diagnostic
+    /// string rather than a typed enum:
+    /// - The module's `on_load` function returned a non-`ok` value or its
+    ///   process crashed; the staged load is rolled back to the prior
+    ///   generation (or removed on a fresh load) before this returns.
+    /// - A module already in the code server has current wrapper code with
+    ///   no committed native binding (`module_nif_interception_ready ==
+    ///   Some(false)`).
+    /// - [`Self::register_import_validated_module`] fails because
+    ///   [`Self::try_register_module_mirror`] rejects the module under
+    ///   strict native-import validation
+    ///   ([`dreamvm_nif::imports::StrictImportViolation`], stringified); the
+    ///   staged load is rolled back the same way as an `on_load` failure.
+    /// - [`dreamvm_code_server::CodeServerError`] from the underlying
+    ///   `ensure_loaded` for any reason other than
+    ///   [`dreamvm_code_server::CodeServerError::NoFile`] (which maps to
+    ///   `Ok(false)` instead) -- a read/parse/lowering failure, rendered via
+    ///   its `Display`.
+    ///
     /// Lowering needs the VM's atom table + BIF resolver, both of which the
     /// scheduler already owns, so it threads them into the code server's
     /// `ensure_loaded` lowering closure directly.

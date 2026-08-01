@@ -433,6 +433,22 @@ impl Scheduler {
     /// An embedder that keeps its own module store, such as `dreamvm::Vm`,
     /// spawns through this entry so starting a process does not copy every
     /// instruction of the entry module.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process this call just registered via
+    /// `self.kernel.table.spawn(opts)` is not resident when looked back up
+    /// one line later -- an internal invariant of `ProcessTable::spawn`
+    /// itself, not something a caller can trigger. Also panics if `entry`
+    /// does not resolve to a function in `module` (the `undef` case, mirrored
+    /// on OTP's own `call_error_handler`/`EXC_UNDEF` path) AND interning the
+    /// fixed literal `"undef"` fails; `"undef"` is one of BEAM's most common
+    /// exit reasons, so in practice it is already resident in this VM's atom
+    /// table well before any caller can reach a missing-function spawn, but a
+    /// VM configured with a pathologically small atom-table cap could still
+    /// observe this -- ordinary misuse (spawning against a stale or
+    /// mistyped MFA) reaches the `undef` branch, even though the panic
+    /// itself needs the atom table exhausted too.
     pub fn spawn_module_arc(
         &mut self,
         module: Arc<DreamModule>,
@@ -4647,14 +4663,27 @@ impl Scheduler {
     /// the entry has exited and no process is currently runnable; parked workers
     /// may outlive the entry process.
     ///
-    /// Returns `Ok(result)` when `entry_pid` exits normally. Returns
-    /// `Err(InterpError)` if `entry_pid` raises an uncaught exception or if the
-    /// pool drains without `entry_pid` having exited (indicates a scheduler bug).
-    ///
     /// Worker processes that exit abnormally do not abort the call; their
     /// exception is silently consumed. This mirrors BEAM's default: a worker
     /// that raises terminates unless its links or monitors make the failure
     /// observable elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns the propagated `InterpError` unchanged when `entry_pid` itself
+    /// raises an uncaught exception (`RunResult::Exception` for `entry_pid`).
+    /// Returns `InterpError::Exception` wrapping an exit-class
+    /// `{application_terminated, App, Reason}` term when the node goes down
+    /// (a permanent/transient application's master died) while this call is
+    /// still driving. Returns `InterpError::Exception` wrapping the halt exit
+    /// code when `init:stop`/reboot is requested mid-drive
+    /// (`RunResult::HaltRequested`). Returns
+    /// `InterpError::UnsupportedInstruction { opcode: 0, name:
+    /// "scheduler_drain_without_entry_exit" }` as a fail-fast sentinel if the
+    /// run queue and pending timers both drain without `entry_pid` ever
+    /// exiting -- not a real unsupported opcode, but a scheduler-invariant
+    /// violation reusing that variant's shape to signal "this should be
+    /// unreachable."
     pub fn run_entry(&mut self, entry_pid: &DreamPid) -> Result<Term, InterpError> {
         let _vm_global_guard = self.install_vm_globals();
         let mut entry_result: Option<Term> = None;

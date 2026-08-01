@@ -1343,6 +1343,15 @@ impl Scheduler {
     ///
     /// Used by [`SchedulerSet::build`]; not a hot path (called N-1 times at VM
     /// construction).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the sibling's freshly spawned runtime-helper task is not
+    /// resident in the `ProcessTable` immediately after `table.spawn` returns
+    /// its key. `spawn` and the lookup happen back to back on a table this
+    /// call just created and no other thread can yet observe, so a miss here
+    /// means the table's own spawn/lookup invariant is broken, not that the
+    /// caller did anything wrong.
     pub fn new_sibling(&self, id: SchedulerId) -> Self {
         let env = Arc::clone(&self.env);
         let slot_context_cache = SlotContextCache::new(&env);
@@ -1710,6 +1719,14 @@ impl Scheduler {
     /// Returns an error without changing policy when `cap` is too large to be
     /// represented in the overflow reason. Takes `&self`; the shared defaults
     /// store provides interior mutability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_process::PendingWorkLimitError`] when `cap` is
+    /// nonzero and exceeds [`dreamvm_process::PendingWorkLimit::MAX`]
+    /// (`i64::MAX`), the largest value the `{message_queue_overflow, N}` exit
+    /// reason can carry. A `cap` of `0` always succeeds (it disables the
+    /// limit and never reaches the range check).
     pub fn set_max_message_queue_len(
         &self,
         cap: u64,
@@ -1749,6 +1766,14 @@ impl Scheduler {
     ///
     /// Returns an error without changing policy when `cap` is too large to be
     /// represented in the overflow reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_process::PendingWorkLimitError`] when `cap` is
+    /// nonzero and exceeds [`dreamvm_process::PendingWorkLimit::MAX`]
+    /// (`i64::MAX`), the largest value the `{signal_queue_overflow, N}` exit
+    /// reason can carry. A `cap` of `0` always succeeds (it disables the
+    /// limit and never reaches the range check).
     pub fn set_max_signal_queue_len(
         &self,
         cap: u64,
@@ -1825,6 +1850,17 @@ impl Scheduler {
     /// pool still creates all `N` scheduler workers; workers with ids above `M`
     /// enter through [`Self::run_one_gated`] and remain parked until
     /// `system_flag(schedulers_online, ...)` raises the online count.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `total` is `0`, if `online` is `0`, or if `online` exceeds
+    /// `total`. These are caller-supplied pool-construction parameters, not
+    /// values derived from BEAM code: the scheduler-set builder computes them
+    /// once from `+S`/`+S N:M` at boot, before any process runs, so a
+    /// violation here is a VM-configuration bug rather than something
+    /// reachable from `system_flag(schedulers_online, ...)` at runtime (that
+    /// path clamps to the already-validated `total` instead of calling back
+    /// in here).
     pub fn set_scheduler_counts(&self, total: u32, online: u32) {
         assert!(total >= 1, "scheduler count must be at least one");
         assert!(online >= 1, "online scheduler count must be at least one");
@@ -2015,6 +2051,18 @@ impl Scheduler {
     /// Register a loaded module after revalidating this VM's linked imports.
     /// Strict mode returns structured context and leaves the dispatch table on
     /// its prior generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_nif::imports::StrictImportViolation`] when this VM
+    /// runs with strict native-import validation on (the default) and
+    /// `module`'s exports leave one or more Rust-native imports linked
+    /// against it without a matching `module:function/arity`; the previous
+    /// module generation stays active and the dispatch table is not swapped.
+    /// With strict validation off, this call never fails: a violation is
+    /// instead logged and the new generation is registered anyway (see
+    /// [`Self::register_module`], which downgrades this same error to a
+    /// `tracing::error!`).
     pub fn try_register_module(
         &mut self,
         module: Arc<DreamModule>,
@@ -3082,11 +3130,28 @@ impl Scheduler {
     }
 
     /// Return whether OTP's application controller reports `app` as running.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interning `"ac_tab"`, `"application_master"`, or `app`
+    /// fails. The two fixed literals only fail via
+    /// [`dreamvm_atom_table::AtomTableError::CapExceeded`] (an atom table at
+    /// its configured cap); `app` is caller-supplied and can additionally
+    /// fail via `AtomTableError::NameTooLong` if it is longer than 255
+    /// characters. Unlike the sibling lookup in [`Self::application_env_value`],
+    /// which treats a failed intern as "no such env value" via `.ok()?`, this
+    /// path panics on the same condition -- calling this with an
+    /// attacker-influenced or unbounded `app` string can exhaust the atom
+    /// table and crash the VM rather than returning `false`.
     pub fn is_application_running(&self, app: &str) -> bool {
         let atoms = &self.env.atom_table;
         let table = Term::atom_indexed(atoms.intern("ac_tab").expect("atom table cap"));
         let key = Term::tuple2(
             Term::atom_indexed(atoms.intern("application_master").expect("atom table cap")),
+            // NOTE: `app` is caller-supplied; unlike `application_env_value`'s
+            // `.ok()?`, an intern failure here (name too long, or the atom
+            // table at cap) panics instead of returning a typed result. See
+            // the `# Panics` section on this function.
             Term::atom_indexed(atoms.intern(app).expect("atom table cap")),
         );
         self.env
@@ -3221,6 +3286,17 @@ impl Scheduler {
     /// `logger_server:start_link` can still create it for the full OTP path).
     ///
     /// OTP source: `logger_server.erl:init/1` (ETS + primary config creation).
+    ///
+    /// # Panics
+    ///
+    /// Panics if interning any of the fixed literal atoms this function
+    /// creates (`"logger"`, `"level"`, `"notice"`, `"filter_default"`,
+    /// `"$primary_config$"`, and friends) fails. Every name is a short,
+    /// hardcoded ASCII literal, so the only failure mode is
+    /// [`dreamvm_atom_table::AtomTableError::CapExceeded`] -- this VM's atom
+    /// table already at its configured cap when this boot-time call runs.
+    /// Reached automatically once per VM (see above), before user code can
+    /// register enough distinct atoms to threaten a realistic cap.
     pub fn init_otp_logger_ets(&mut self) {
         use dreamvm_ets::{TableOptions, TableType, WriteConcurrency};
         use dreamvm_term::Term;
@@ -3364,6 +3440,15 @@ impl Scheduler {
     ///
     /// OTP source: `kernel/src/application_controller.erl::get_env/2`,
     /// `kernel/src/global.erl::init/1` (lines 826-855).
+    ///
+    /// # Panics
+    ///
+    /// Panics if interning any of the fixed literal atoms this function
+    /// creates (`"ac_tab"`, `"env"`, `"kernel"`, `"connect_all"`,
+    /// `"prevent_overlapping_partitions"`, `"true"`) fails. Every name is a
+    /// short, hardcoded ASCII literal, so the only failure mode is
+    /// [`dreamvm_atom_table::AtomTableError::CapExceeded`] -- this VM's atom
+    /// table already at its configured cap when this boot-time call runs.
     pub fn init_otp_ac_tab_ets(&mut self) {
         use dreamvm_ets::{AccessMode, TableOptions, TableType};
         use dreamvm_term::Term;

@@ -4918,6 +4918,17 @@ impl Scheduler {
     /// signal drain in OTP). DREAM matches that: a spurious DOWN arriving in
     /// this window is silently ignored by the local monitor-resolve logic
     /// (unknown ref is dropped). Confirmed BEAM-compat.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [`DistEvent::MonitorPName`] if re-parsing `name` (a
+    /// `String`) back into an `erly_symbols::Atom` fails. `name` originates
+    /// as `MonitorTarget::Name(Atom)` (an already-validated atom: at or
+    /// under the 255-character cap, valid UTF-8) and is only ever
+    /// stringified with `Atom::as_str().to_owned()` before reaching this
+    /// event, so re-parsing those same bytes can never trip either of
+    /// `Atom::from_utf8`'s failure modes (`TooLong`, `InvalidUtf8`) -- this
+    /// is a round-trip identity, not an independent validation.
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub fn apply_dist_events(&mut self, events: Vec<DistEvent>) {
         use dreamvm_process::signal_queue::Signal;

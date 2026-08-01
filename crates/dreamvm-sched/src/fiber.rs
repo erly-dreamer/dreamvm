@@ -129,6 +129,19 @@ pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> 
 }
 
 /// Spawn a fiber with process-local spawn policy.
+///
+/// # Panics
+///
+/// Panics if interning `FIBER_BOOT_FN` (`"boot"`) fails, or if the pid this
+/// call just spawned via `sched.spawn` does not resolve to a local pid under
+/// `sched`'s own identity domain. Neither is reachable in practice:
+/// [`install_fiber_module`] interns `FIBER_BOOT_FN` once at scheduler
+/// construction (required wiring order, see the module docs), and
+/// [`AtomTable::intern`](dreamvm_atom_table::AtomTable::intern)'s fast path
+/// for an already-known name succeeds even when the table is otherwise at
+/// its cap -- so this call can never be the one that first exhausts it. The
+/// pid check mirrors `Scheduler::spawn`'s own local-identity guarantee for a
+/// pid it just minted.
 pub fn spawn_fiber_with_opts(
     sched: &mut Scheduler,
     fiber: dreamvm_fiber::FiberFuture,
