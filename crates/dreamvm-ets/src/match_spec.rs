@@ -1436,6 +1436,13 @@ thread_local! {
 ///
 /// Measured, a hit is currently slower than a fresh compile on a small spec --
 /// see the `SPEC_CACHE` doc comment for the numbers and why.
+///
+/// # Errors
+///
+/// On a cache miss, returns whatever [`compile_match_spec`] returns: the
+/// spec is not a list, a clause is not a 3-tuple, or a head, guard, or body
+/// expression fails to compile. A cache hit cannot fail -- see the
+/// correctness note above.
 pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, String> {
     // Structural hit: return the memoized program and promote it to MRU.
     let hit = SPEC_CACHE.with(|c| {

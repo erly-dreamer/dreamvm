@@ -294,6 +294,14 @@ impl EtsRegistry {
     /// - [`EtsError::AlreadyExists`] if `named_table` is set and a table with
     ///   that name already exists.
     /// - [`EtsError::BadArg`] if the name is not an atom.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the table it just inserted into `self.tables` is missing
+    /// when it looks the entry back up to stamp the tid ref (`arc.set_tid_ref`).
+    /// This is an internal invariant -- the insert happens unconditionally a
+    /// few lines above with no intervening code that could remove it -- not a
+    /// condition reachable through any public-API misuse.
     pub fn new_table(
         &mut self,
         name: Term,
@@ -411,6 +419,13 @@ impl EtsRegistry {
     /// Accepts a reference tid (the value `ets:new/2` hands user code, N5),
     /// an integer tid (the internal round-trip form in-VM controllers build
     /// from a `TableId`), or (for named tables) an atom name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid_term` is a reference tid
+    /// minted by a different VM identity domain, a reference/integer tid that
+    /// does not resolve to a live table, an atom that does not name a live
+    /// table, or a term of some other shape entirely.
     pub fn resolve(&self, tid_term: &Term) -> Result<Arc<Table>, EtsError> {
         // Try the reference tid first (the OTP-faithful external form).
         if let ReprView::Ref(r) = tid_term.view() {
@@ -455,6 +470,16 @@ impl EtsRegistry {
     /// Destroy a table, removing it from the registry.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `id` does not refer to a live
+    /// table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixation index `Mutex` or the removed table's `name`
+    /// `RwLock` is poisoned by an earlier panic elsewhere in the registry.
     pub fn delete_table(&mut self, id: TableId) -> Result<(), EtsError> {
         let arc = self.tables.remove(&id).ok_or(EtsError::NoSuchTable)?;
         // Registry writers are exclusive with `safe_fixtable/2`, so pruning
@@ -514,6 +539,14 @@ impl EtsRegistry {
     /// `db_get_table_aux` -> `handle_lacking_permission` (`!(status & what)`
     /// yields `EXI_ACCESS` for a non-owner; `DB_WRITE == DB_PUBLIC` in
     /// `erl_db_util.h:450`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve (see
+    /// [`Self::resolve`]), or [`EtsError::AccessDenied`] if `caller` is not
+    /// local to this registry's identity domain, or lacks write access to a
+    /// `protected`/`private` table it does not own (see
+    /// `Table::check_write`).
     pub fn delete(&mut self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         {
@@ -548,6 +581,15 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::db_proc_dead`
     /// (lines 1550-1650), called from the process exit path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixation index `Mutex`, a table's `fixation` `Mutex`, or
+    /// a table's `owner`/`heir` `RwLock` is poisoned by an earlier panic
+    /// elsewhere in the registry. Also panics if a `TableId` collected into
+    /// `owned_ids` is missing from `self.tables` by the time the loop below
+    /// looks it up again -- an internal invariant, since `&mut self` excludes
+    /// any concurrent removal between the collection and the lookup.
     pub fn handle_owner_exit(&mut self, owner: &DreamPid) -> Vec<(DreamPid, Term)> {
         if owner.local_parts(&self.identity_domain).is_none() {
             return Vec::new();
@@ -627,6 +669,10 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_give_away_3`
     /// (lines 1400-1450).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::give_away_with_transfer`], which this delegates to.
     pub fn give_away(
         &self,
         tid: &Term,
@@ -655,6 +701,19 @@ impl EtsRegistry {
     /// the table is being given to its current owner -- OTP raises `badarg`
     /// with cause `not_owner` / `owner` respectively (`erl_db.c::ets_give_away_3`,
     /// `EXI_NOT_OWNER` / `EXI_OWNER`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `caller` or `new_owner` is not local
+    /// to this registry's identity domain, [`EtsError::NoSuchTable`] if `tid`
+    /// does not resolve (see [`Self::resolve`]), [`EtsError::NotOwner`] if
+    /// `caller` does not currently own the table, or [`EtsError::Owner`] if
+    /// `new_owner` already owns the table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the table's `owner` `RwLock` is poisoned by an earlier panic
+    /// elsewhere in the registry.
     pub fn give_away_with_transfer(
         &self,
         tid: &Term,
@@ -697,6 +756,11 @@ impl EtsRegistry {
     /// ordering is unspecified (OTP itself does not guarantee an order).
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_all_0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a table's `name` `RwLock` is poisoned by an earlier panic
+    /// elsewhere in the registry.
     pub fn all_table_terms(&self) -> Vec<Term> {
         let mut out: Vec<Term> = Vec::with_capacity(self.tables.len());
         for (id, arc) in &self.tables {
@@ -733,6 +797,11 @@ impl EtsRegistry {
     /// site, which converts each entry to `dreamvm_logging::crashdump::
     /// EtsTableInfo`. Layering: the raw snapshot lives here at L7 (no dep on
     /// dreamvm-logging); the conversion to the schema type happens at L9.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a table's `name` or `owner` `RwLock` is poisoned by an
+    /// earlier panic elsewhere in the registry.
     pub fn ets_snapshot(&self) -> Vec<EtsTableSnapshot> {
         let mut out = Vec::with_capacity(self.tables.len());
         for arc in self.tables.values() {
@@ -773,6 +842,16 @@ impl EtsRegistry {
     /// `objects` may be a single tuple or a list of tuples.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_insert_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve,
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access (see
+    /// `Table::check_write`),
+    /// [`EtsError::BadArg`] if `objects` is neither a tuple nor a proper list,
+    /// [`EtsError::NotATuple`] if a list element is not a tuple, or
+    /// [`EtsError::BadKeyPos`] if an object is shorter than the table's
+    /// `keypos`.
     pub fn insert(&self, tid: &Term, caller: &DreamPid, objects: Term) -> Result<(), EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -799,6 +878,12 @@ impl EtsRegistry {
     /// atomically").
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_insert_new_2`.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::insert`]: [`EtsError::NoSuchTable`],
+    /// [`EtsError::AccessDenied`], [`EtsError::BadArg`],
+    /// [`EtsError::NotATuple`], or [`EtsError::BadKeyPos`].
     pub fn insert_new(
         &self,
         tid: &Term,
@@ -827,6 +912,12 @@ impl EtsRegistry {
     /// Returns a BEAM list of objects.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_lookup_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access (see
+    /// `Table::check_read`).
     pub fn lookup(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -842,6 +933,13 @@ impl EtsRegistry {
     /// Return the `pos`-th element of the first object matching `key`.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_lookup_element_3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve,
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access,
+    /// [`EtsError::ElementNotFound`] if `pos` is `0` or past the arity of a
+    /// matching object, or [`EtsError::BadKey`] if no object matches `key`.
     pub fn lookup_element(
         &self,
         tid: &Term,
@@ -862,6 +960,11 @@ impl EtsRegistry {
     /// Return the atom `true` or `false` for key membership.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_member_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn member(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -880,6 +983,11 @@ impl EtsRegistry {
     /// Returns atom `true`.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn delete_key(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -897,6 +1005,13 @@ impl EtsRegistry {
     /// Returns atom `true`.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_object_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve,
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access,
+    /// [`EtsError::NotATuple`] if `obj` is not a tuple, or
+    /// [`EtsError::BadKeyPos`] if `obj` is shorter than the table's `keypos`.
     pub fn delete_object(
         &self,
         tid: &Term,
@@ -917,6 +1032,11 @@ impl EtsRegistry {
     /// Return the first key or `'$end_of_table'`.
     ///
     /// OTP source: `erl_db.c::ets_first_1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn first(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -927,6 +1047,11 @@ impl EtsRegistry {
     /// Return the next key after `key`, or `'$end_of_table'`.
     ///
     /// OTP source: `erl_db.c::ets_next_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn next(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -937,6 +1062,11 @@ impl EtsRegistry {
     /// Return the last key or `'$end_of_table'`.
     ///
     /// OTP source: `erl_db.c::ets_last_1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn last(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -947,6 +1077,11 @@ impl EtsRegistry {
     /// Return the previous key before `key`, or `'$end_of_table'`.
     ///
     /// OTP source: `erl_db.c::ets_prev_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn prev(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -975,6 +1110,11 @@ impl EtsRegistry {
     /// Return `{Key, [Object]}` for the first key, or `'$end_of_table'`.
     ///
     /// OTP source: `ets.erl::first_lookup/1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn first_lookup(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -985,6 +1125,11 @@ impl EtsRegistry {
     /// Return `{Key, [Object]}` for the last key, or `'$end_of_table'`.
     ///
     /// OTP source: `ets.erl::last_lookup/1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn last_lookup(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1000,6 +1145,11 @@ impl EtsRegistry {
     /// ordered tables).
     ///
     /// OTP source: `ets.erl::next_lookup/2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn next_lookup(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1011,6 +1161,11 @@ impl EtsRegistry {
     /// `'$end_of_table'`.
     ///
     /// OTP source: `ets.erl::prev_lookup/2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn prev_lookup(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1031,6 +1186,11 @@ impl EtsRegistry {
     ///
     /// OTP source: `ets.erl::delete_all_objects/1` (line 387) -> the
     /// `ets:internal_delete_all/2` BIF -> `erl_db.c::ets_internal_delete_all_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn delete_all_objects(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1046,6 +1206,11 @@ impl EtsRegistry {
     /// Return all objects as a BEAM list.
     ///
     /// OTP source: `erl_db.c::ets_tab2list_1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn tab2list(&self, tid: &Term, caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1066,6 +1231,16 @@ impl EtsRegistry {
     ///
     /// `size` is the object count captured under the same read lock, matching
     /// OTP's `ets:info(Tab)` snapshot taken before the dump (`ets.erl:2880`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the table's `name` `RwLock` is poisoned by an earlier panic
+    /// elsewhere in the registry.
     pub fn tab2file_meta(
         &self,
         tid: &Term,
@@ -1101,6 +1276,10 @@ impl EtsRegistry {
     /// Return a keyword list of table info.
     ///
     /// OTP source: `erl_db.c::ets_info_1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve.
     pub fn info_all(&self, tid: &Term, _caller: &DreamPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1124,6 +1303,11 @@ impl EtsRegistry {
     ///
     /// Verified on OTP 29.0.1:
     ///   T = ets:new(t,[]), catch ets:info(T, no_such_key) -> {'EXIT',{badarg,...}}
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::BadArg`] if `key` is not a recognised info key.
     pub fn info_item(&self, tid: &Term, _caller: &DreamPid, key: &str) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1142,6 +1326,13 @@ impl EtsRegistry {
     ///
     /// OTP source: `erl_db.c::ets_select_2`; per-backend
     /// `db_select_hash` / `db_select_tree`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
+    /// match spec (see [`compile_match_spec_cached`]), [`EtsError::NoSuchTable`]
+    /// if `tid` does not resolve, or [`EtsError::AccessDenied`] if `caller`
+    /// lacks read access.
     pub fn select(
         &self,
         tid: &Term,
@@ -1188,6 +1379,13 @@ impl EtsRegistry {
     /// observable batching contract is identical to OTP's.
     ///
     /// OTP source: `erl_db.c::ets_select_3`; per-backend `db_select_chunk`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
+    /// match spec or `limit` is not positive, [`EtsError::NoSuchTable`] if
+    /// `tid` does not resolve, or [`EtsError::AccessDenied`] if `caller`
+    /// lacks read access.
     pub fn select3(
         &self,
         tid: &Term,
@@ -1232,6 +1430,12 @@ impl EtsRegistry {
     /// (using the same batching helper as the initial selection).
     ///
     /// OTP source: `erl_db.c::ets_select_1` (the `select/1` continuation BIF).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `cont` is not `'$end_of_table'` and
+    /// does not decode as a continuation produced by this registry (see
+    /// `decode_continuation`).
     pub fn select_continue(&self, cont: &Term) -> Result<Term, EtsError> {
         if atom_name_str(cont) == Some("$end_of_table") {
             return Ok(atom_term("$end_of_table"));
@@ -1259,6 +1463,12 @@ impl EtsRegistry {
     /// `ordered_set` traversing is done starting at the last object in Erlang
     /// term order and moves to the first. For all other table types, the return
     /// value is identical to that of `select/2`."
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
+    /// match spec, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn select_reverse(
         &self,
         tid: &Term,
@@ -1301,6 +1511,13 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_select_reverse_3` (NIF).
     /// OTP doc: `lib/stdlib/src/ets.erl:1962-1970`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `limit` is not positive or `spec_term`
+    /// does not compile as a match spec, [`EtsError::NoSuchTable`] if `tid`
+    /// does not resolve, or [`EtsError::AccessDenied`] if `caller` lacks read
+    /// access.
     pub fn select_reverse3(
         &self,
         tid: &Term,
@@ -1345,6 +1562,10 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_select_reverse_1` (NIF).
     /// OTP doc: `lib/stdlib/src/ets.erl:1998-2003`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::select_continue`], which this delegates to.
     pub fn select_reverse_continue(&self, cont: &Term) -> Result<Term, EtsError> {
         // The continuation format is identical to select/1; the data is already
         // ordered correctly (reversed at select_reverse3 time).
@@ -1379,6 +1600,13 @@ impl EtsRegistry {
     ///   key order; `slot == NITEMS` -> `am_EOT`; else badarg.
     ///
     /// OTP doc: `lib/stdlib/src/ets.erl:2027-2054`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `slot_term` is not a non-negative
+    /// integer or is past the table's sentinel slot, [`EtsError::NoSuchTable`]
+    /// if `tid` does not resolve, or [`EtsError::AccessDenied`] if `caller`
+    /// lacks read access.
     pub fn slot(&self, tid: &Term, caller: &DreamPid, slot_term: &Term) -> Result<Term, EtsError> {
         // OTP: non-integer or negative slot raises badarg immediately.
         let slot_idx = match slot_term.view() {
@@ -1404,6 +1632,12 @@ impl EtsRegistry {
     /// OTP source: `erl_db.c::ets_internal_select_delete_2`; the deletion rule
     /// (body result must be `am_true`) lives in
     /// `erl_db_hash.c::select_delete_on_match_res` (line 2622).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
+    /// match spec, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn select_delete(
         &self,
         tid: &Term,
@@ -1428,6 +1662,12 @@ impl EtsRegistry {
     /// Equivalent to `ets:select_delete(Tab, [{Pattern, [], [true]}])`.
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::match_delete/2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if the derived match spec does not
+    /// compile, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn match_delete(
         &self,
         tid: &Term,
@@ -1455,6 +1695,11 @@ impl EtsRegistry {
     /// order. This is the same as `select/2` with a `'$$'` result expression.
     ///
     /// OTP source: `erl_db.c::ets_match_2`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::select`], which this delegates to after lifting `pattern`
+    /// into a match spec.
     pub fn match_pattern(
         &self,
         tid: &Term,
@@ -1476,6 +1721,11 @@ impl EtsRegistry {
     /// variable bindings.
     ///
     /// OTP source: `erl_db.c::ets_match_object_2`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::select`], which this delegates to after lifting `pattern`
+    /// into a match spec.
     pub fn match_object(
         &self,
         tid: &Term,
@@ -1505,6 +1755,11 @@ impl EtsRegistry {
     /// OTP source: `lib/stdlib/src/ets.erl::match/3` (line 1397): delegates to
     /// `ets:select/3` with the `[{Pattern,[],['$$']}]` spec built by
     /// `ms_from_pattern('$$', Pattern)`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::select3`], which this delegates to after lifting `pattern`
+    /// into a match spec.
     pub fn match3(
         &self,
         tid: &Term,
@@ -1524,6 +1779,10 @@ impl EtsRegistry {
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::match/1` (line 1389): delegates to
     /// `ets:select/1` (`select_continue`).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::select_continue`], which this delegates to.
     pub fn match_continue(&self, cont: &Term) -> Result<Term, EtsError> {
         self.select_continue(cont)
     }
@@ -1542,6 +1801,11 @@ impl EtsRegistry {
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::match_object/3` (line 1448):
     /// delegates to `ets:select/3` with `[{Pattern,[],['$_']}]`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::select3`], which this delegates to after lifting `pattern`
+    /// into a match spec.
     pub fn match_object3(
         &self,
         tid: &Term,
@@ -1559,6 +1823,10 @@ impl EtsRegistry {
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::match_object/1` (line 1440):
     /// delegates to `ets:select/1`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::select_continue`], which this delegates to.
     pub fn match_object_continue(&self, cont: &Term) -> Result<Term, EtsError> {
         self.select_continue(cont)
     }
@@ -1577,6 +1845,13 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_lookup_element_4`
     /// (lines 2972-3000).  The key difference from `lookup_element/3`: a
     /// missing key returns `BIF_ARG_4` rather than raising `badarg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve,
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access, or
+    /// [`EtsError::ElementNotFound`] if `pos` is `0` or past the arity of a
+    /// matching object.
     pub fn lookup_element_default(
         &self,
         tid: &Term,
@@ -1611,6 +1886,15 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_update_element_3` and
     /// `do_update_element` (lines 1371-1460).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `pos_val` is not a `{Pos, Value}`
+    /// tuple or list of such tuples, or the table is a `bag`/`duplicate_bag`,
+    /// [`EtsError::KeyPos`] if a position equals the table's `keypos`,
+    /// [`EtsError::BadPosition`] if a position is out of range,
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn update_element(
         &self,
         tid: &Term,
@@ -1642,6 +1926,16 @@ impl EtsRegistry {
     /// overridden by the lookup key (the default tuple's own key value is
     /// irrelevant), matching `update_counter/4`. Verified against OTP 29.0.1:
     ///   ets:update_element(T, k, {2,a}, {other,x,y,z}) -> true, tab=[{k,a,y,z}]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `pos_val` is not a `{Pos, Value}`
+    /// tuple or list of such tuples, the table is a `bag`/`duplicate_bag`,
+    /// `default` is not a tuple, or `default` is shorter than the table's
+    /// `keypos`; [`EtsError::KeyPos`] if a position equals `keypos`;
+    /// [`EtsError::BadPosition`] if a position is out of range;
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve; or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn update_element_default(
         &self,
         tid: &Term,
@@ -1688,6 +1982,26 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_update_counter_3`,
     /// `ets_update_counter_4`, and `do_update_counter` (lines 1494-1680).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::WrongTableType`] if the table is a
+    /// `bag`/`duplicate_bag`; [`EtsError::BadArg`] if `upop` is not an
+    /// integer, a counter-op tuple, or a list of such tuples, or if
+    /// `default_obj` is not a tuple or is shorter than the table's `keypos`;
+    /// [`EtsError::KeyPos`] if an op's position equals `keypos`;
+    /// [`EtsError::BadPosition`] if an op's position is out of range;
+    /// [`EtsError::BadKey`] if the key is absent and `default_obj` is `None`;
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve; or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the counter update reports success (`Some(vals)`) with an
+    /// empty `vals` while a single (non-list) `upop` was supplied. This is an
+    /// internal invariant: `parse_counter_ops` always produces exactly one
+    /// `CounterOp` for a non-list `upop`, and the table's update path returns
+    /// one value per op.
     pub fn update_counter(
         &self,
         tid: &Term,
@@ -1760,6 +2074,12 @@ impl EtsRegistry {
     /// That snapshot is what lets the fold fun re-enter the dispatch loop
     /// with the full `ProcessBifCtx` -- it can call other ETS ops, `send`,
     /// `self`, etc. without aliasing the table borrow.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::snapshot_foldl`]: returns [`EtsError::NoSuchTable`] if
+    /// `tid` does not resolve, or [`EtsError::AccessDenied`] if `caller`
+    /// lacks read access.
     pub fn foldl<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
@@ -1787,6 +2107,12 @@ impl EtsRegistry {
     /// As with `foldl`, the table is snapshotted up front (concurrent
     /// modification during traversal is unspecified per OTP), so the fold
     /// fun can re-enter the dispatch loop with the full `ProcessBifCtx`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::snapshot_foldr`]: returns [`EtsError::NoSuchTable`] if
+    /// `tid` does not resolve, or [`EtsError::AccessDenied`] if `caller`
+    /// lacks read access.
     pub fn foldr<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
@@ -1813,6 +2139,11 @@ impl EtsRegistry {
     /// owned `Vec<Term>` and releases the table borrow. Separated from the
     /// fold loop so the caller can drop the `&EtsRegistry` borrow before
     /// invoking the fold fun (which may re-enter and touch ETS again).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn snapshot_foldl(&self, tid: &Term, caller: &DreamPid) -> Result<Vec<Term>, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1823,6 +2154,11 @@ impl EtsRegistry {
     /// Snapshot the table's objects in `foldr` (reverse) iteration order.
     ///
     /// See [`EtsRegistry::snapshot_foldl`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn snapshot_foldr(&self, tid: &Term, caller: &DreamPid) -> Result<Vec<Term>, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -1850,6 +2186,12 @@ impl EtsRegistry {
     /// `erl_db_tree.c`.  The body-must-be-`true` rule mirrors
     /// `select_delete` (`erl_db_hash.c::select_count_on_match_res`,
     /// line 2700: `if (match_res != am_true) return 0;`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
+    /// match spec, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
     pub fn select_count(
         &self,
         tid: &Term,
@@ -1907,6 +2249,13 @@ impl EtsRegistry {
     /// (line 4185); the key-keeps validation is `db_match_keeps_key`
     /// (`erl_db_util.c:1422`), wired as the per-clause `on_match_validation`
     /// hook in `db_select_replace_hash`/`db_select_replace_tree`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if the table is a `bag`, `spec_term`
+    /// would change a clause's key element, or `spec_term` does not compile
+    /// as a match spec; [`EtsError::NoSuchTable`] if `tid` does not resolve;
+    /// or [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn select_replace(
         &self,
         tid: &Term,
@@ -1955,6 +2304,20 @@ impl EtsRegistry {
     /// - Named table: removes the old name from `meta_name_tab`, inserts the
     ///   new one; returns `NewName`.
     /// - Non-named table: only updates `the_name`; returns the tid (BIF_ARG_1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `caller` is not local to this
+    /// registry's identity domain or `new_name` is not an atom,
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve,
+    /// [`EtsError::AccessDenied`] if `caller` does not own the table, or
+    /// [`EtsError::AlreadyExists`] if `new_name` is already claimed by a
+    /// different named table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the table's `owner` or `name` `RwLock` is poisoned by an
+    /// earlier panic elsewhere in the registry.
     pub fn rename(
         &mut self,
         tid: &Term,
@@ -2029,6 +2392,11 @@ impl EtsRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_take_2` (line 1355);
     /// per-backend `db_take` in `erl_db_hash.c` / `erl_db_tree.c`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access.
     pub fn take(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
@@ -2060,6 +2428,18 @@ impl EtsRegistry {
     /// `Fix` must be the atom `true` or `false`; any other value raises
     /// `error:badarg` matching OTP (`ets_safe_fixtable_2` line 1162:
     /// `BIF_ERROR(BIF_P, BADARG)` on the non-boolean branch).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `caller` is not local to this
+    /// registry's identity domain or `fix` is not the atom `true`/`false`,
+    /// [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixation index `Mutex` or the table's `fixation` `Mutex`
+    /// is poisoned by an earlier panic elsewhere in the registry.
     pub fn safe_fixtable(
         &self,
         tid: &Term,
@@ -2137,6 +2517,20 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_setopts_2` (line 3146).
     /// Only the table owner may call `setopts/2` (OTP line 3202:
     /// `if (tb->common.owner != BIF_P->common.id) goto badarg`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `caller` is not local to this
+    /// registry's identity domain, `opts_term` is neither an option tuple nor
+    /// a list of option tuples, an option tuple has an unrecognised key or
+    /// malformed value, or a `{heir, Pid, _}` / `{heir, Pid}` pid is not
+    /// local; [`EtsError::NoSuchTable`] if `tid` does not resolve; or
+    /// [`EtsError::AccessDenied`] if `caller` does not own the table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the table's `owner` `RwLock` is poisoned by an earlier panic
+    /// elsewhere in the registry.
     pub fn setopts(
         &self, // does not modify the directory (tables/named/next_id); only per-table fields
         tid: &Term,
@@ -2294,6 +2688,19 @@ impl EtsRegistry {
     /// the actual compilation is in `erts/emulator/beam/erl_db_util.c::db_match_compile`.
     /// OTP itself states "the compiled form is only valid in the current
     /// session" (docs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `spec_term` does not compile as a
+    /// match spec (see [`compile_match_spec`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if this VM identity domain rejects the freshly-minted magic
+    /// reference's counter words (an internal invariant -- the words are
+    /// generated by this same domain's counter, so they are always valid for
+    /// it), or if the compiled-match-spec index `Mutex` is poisoned by an
+    /// earlier panic elsewhere in the registry.
     pub fn match_spec_compile(&mut self, spec_term: &Term) -> Result<Term, EtsError> {
         let source = dreamvm_term::OffHeapTerm::detach(spec_term);
         compile_match_spec(source.as_term()).map_err(|_| EtsError::BadArg)?;
@@ -2398,6 +2805,13 @@ impl EtsRegistry {
     /// `match_spec_run(List, CompiledMS) -> lists:reverse(match_spec_run_r(List, CompiledMS, []))`.
     /// `match_spec_run_r/3` is a BIF (`erts/emulator/beam/erl_db_util.c`);
     /// DREAM re-uses the existing match-spec engine with caller context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `compiled_ms` is not a live
+    /// compiled-match-spec handle, its retained source no longer compiles,
+    /// `list_term` is not a proper list, or `caller` is not local to this
+    /// registry's identity domain.
     pub fn match_spec_run(
         &self,
         list_term: &Term,
@@ -2417,6 +2831,13 @@ impl EtsRegistry {
     /// Results are accumulated in reverse input order. The accumulator is an
     /// arbitrary term, so an empty input returns it unchanged and a non-list
     /// accumulator becomes the tail of an improper result list.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::match_spec_run`]: returns [`EtsError::BadArg`] if
+    /// `compiled_ms` is not a live compiled-match-spec handle, its retained
+    /// source no longer compiles, `list_term` is not a proper list, or
+    /// `caller` is not local to this registry's identity domain.
     pub fn match_spec_run_r(
         &self,
         list_term: &Term,
@@ -2460,6 +2881,12 @@ impl EtsRegistry {
     /// - `cont` is neither a valid DREAM continuation nor `'$end_of_table'`.
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::repair_continuation/2` (line 2348).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `ms` is neither a live compiled-MS
+    /// reference nor a match spec that compiles, or if `cont` is neither
+    /// `'$end_of_table'` nor a well-formed DREAM continuation.
     pub fn repair_continuation(&self, cont: &Term, ms: &Term) -> Result<Term, EtsError> {
         // Validate the match-spec. A compiled-MS ref (`match_spec_compile/1`
         // result) is an opaque handle and is accepted as-is; only a raw spec
@@ -2496,6 +2923,11 @@ impl EtsRegistry {
     ///
     /// The hook is passed to the process scheduler and called when `owner`
     /// exits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::BadArg`] if `owner` is not local to this
+    /// registry's identity domain.
     pub fn make_owner_exit_hook(&self, owner: DreamPid) -> Result<EtsOwnerExitHook, EtsError> {
         Ok(EtsOwnerExitHook {
             owner: self.local_pid(&owner)?,
@@ -2593,6 +3025,12 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
 /// If the process adapter cannot enter the closure, the current accumulator is
 /// returned. The interpreter adapter handles ordinary local and resolved
 /// external funs; lightweight test adapters can use the fallback.
+///
+/// # Errors
+///
+/// Propagates whatever [`Exception`](dreamvm_error::Exception)
+/// `P::setup_closure_entry` raises when `fun_term` is invalid (`badarity` or
+/// `badfun`) for the next `Fun(Object, Acc)` call.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_ets_fold<P: BifProcess + ?Sized>(
     proc: &mut P,
@@ -3156,6 +3594,14 @@ fn parse_single_counter_op(elems: &[Term]) -> Result<CounterOp, EtsError> {
 /// Parse `ets:new/2` option list into `TableOptions`.
 ///
 /// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` option-parsing loop.
+///
+/// # Errors
+///
+/// Returns [`EtsError::BadArg`] if `opts_term` is not a proper list, an
+/// option atom or tuple key is unrecognised, an option value has the wrong
+/// shape (non-boolean, non-pid heir, etc.), or `write_concurrency` requests
+/// explicit lock counts on an `ordered_set`. Returns
+/// [`EtsError::BadKeyPos`] if `{keypos, N}` gives `N < 1`.
 pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
     let opts_list = term_to_list(opts_term).ok_or(EtsError::BadArg)?;
     let mut opts = TableOptions::default();

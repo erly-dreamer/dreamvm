@@ -1952,6 +1952,22 @@ impl EtsBifTable {
     /// Invokes `ETS_BIF_REGISTRY[idx].func` with `caller`, `args`, and
     /// the mutable `EtsRegistry`. Panics if `idx` is out of range (a
     /// programming error; the interpreter only passes valid indices).
+    ///
+    /// # Errors
+    ///
+    /// Propagates whatever [`Exception`] the invoked BIF returns -- each
+    /// `ETS_BIF_REGISTRY` entry's `func` converts its
+    /// [`EtsError`](crate::error::EtsError) via
+    /// [`EtsError::into_exception`](crate::error::EtsError::into_exception),
+    /// so the shape is the same `error:badarg` / `error:system_limit`
+    /// mapping documented on [`EtsError`](crate::error::EtsError).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of range for `ETS_BIF_REGISTRY`. This is an
+    /// internal invariant: `idx` must come from a prior
+    /// [`Self::lookup`] call against this same table, not from arbitrary
+    /// caller-supplied input.
     pub fn dispatch(
         &self,
         idx: usize,
@@ -2106,7 +2122,12 @@ impl EtsHoBifTable {
     /// Callers use this to take the correctly-ordered snapshot from the
     /// `EtsRegistry` *before* invoking [`EtsHoBifTable::fold`], so the
     /// registry borrow is released before the fold fun re-enters dispatch.
-    /// Panics if `idx` is out of range (a programming error).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of range for `ETS_HO_BIF_REGISTRY`. This is an
+    /// internal invariant: `idx` must come from a prior [`Self::lookup`] call
+    /// against this same table, not from arbitrary caller-supplied input.
     pub fn kind(&self, idx: usize) -> FoldKind {
         ETS_HO_BIF_REGISTRY
             .get(idx)
@@ -2137,6 +2158,15 @@ impl EtsHoBifTable {
     /// Returns [`NativeOutcome::ApplyFunCall`] when running inside a real
     /// interpreter (the trap-and-resume path), or [`NativeOutcome::Return`]
     /// when all objects have been processed synchronously by a test adapter.
+    ///
+    /// # Errors
+    ///
+    /// On the synchronous test-adapter fallback path, propagates
+    /// [`EtsError::BadArg`](crate::error::EtsError::BadArg) (converted to an
+    /// [`Exception`] via
+    /// [`EtsError::into_exception`](crate::error::EtsError::into_exception))
+    /// when `P::apply_fun` fails to apply `Fun` to an object/accumulator
+    /// pair.
     pub fn fold<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
