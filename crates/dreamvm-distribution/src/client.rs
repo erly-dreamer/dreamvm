@@ -432,6 +432,11 @@ impl PeerConnection {
     }
 
     /// Gracefully close this connection, including a quarantined NameMe dial.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::Connection` (plaintext) or `DistError::Tls` (TLS)
+    /// if the underlying transport's close-flush write fails.
     pub async fn close(self) -> Result<(), DistError> {
         self.conn.close().await
     }
@@ -534,6 +539,13 @@ impl PeerConnection {
     /// TLS via the rustls non-blocking flush (which drives rustls' encrypt path
     /// with WouldBlock tolerated). A transport write error surfaces as `Err`; the
     /// caller folds it to a peer close exactly as a failed `poll`/`send` would.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Otherwise
+    /// returns `DistError::Connection` (plaintext) or `DistError::Tls` (TLS)
+    /// if the non-blocking transport write fails.
     pub fn backstop_flush(&mut self) -> Result<(), DistError> {
         self.ensure_routable()?;
         self.conn.try_flush()?;
@@ -560,6 +572,17 @@ impl PeerConnection {
     /// [`crate::server::DistServer::poll_all`] (via the private `poll_peer`
     /// helper), so direction (inbound-accepted vs outbound-dialed) is irrelevant
     /// to routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Otherwise
+    /// propagates `DistError::Connection`/`DistError::Tls` if the inbound
+    /// transport read fails, or whatever [`Self::route_events`] returns for
+    /// a non-close routing failure (a wire-level reply send that fails for a
+    /// reason other than a clean close, or an identity/control-field error
+    /// while applying a routed event). A peer close is reported as
+    /// `Ok(None)`, not `Err`.
     pub async fn poll(
         &mut self,
         proc_table: &mut ProcessTable,
@@ -587,6 +610,14 @@ impl PeerConnection {
     /// deadline are serviced on every call regardless (erly clamps the window to
     /// the tick interval), so polling each peer once per cycle keeps the
     /// connection net-tick-alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Otherwise
+    /// returns `DistError::Connection` (plaintext) or `DistError::Tls` (TLS)
+    /// if the underlying transport read fails. A read timeout returns
+    /// `Ok(vec![])`, not `Err`.
     pub async fn poll_events(
         &mut self,
         read_timeout: std::time::Duration,
@@ -1007,6 +1038,24 @@ impl PeerConnection {
     /// inbox (one per wire message that produced a `DreamDistEvent`). Events
     /// for which `collect_dist_events` returned `false` (deferred ops,
     /// conversion errors) do not count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Returns
+    /// `DistError::PeerSourceMismatch` if a LINK/UNLINK_ID/UNLINK_ID_ACK/
+    /// MONITOR_P/DEMONITOR_P/EXIT/PAYLOAD_EXIT/EXIT2/PAYLOAD_EXIT2 message's
+    /// source pid names a node other than this connection's negotiated peer.
+    /// Returns `DistError::IdentityClassification` if a control message
+    /// carries a malformed wire pid or reference. Otherwise propagates
+    /// whatever [`collect_dist_events_for_recipient`] returns for a given
+    /// message, EXCEPT `DistError::AtomCapExceeded`: that variant is caught
+    /// here and folded into `Ok(PollOutcome { closed: Some(..), .. })`
+    /// instead of an `Err`, closing the connection to bound atom-table
+    /// growth from a flooding peer. A transport error while sending the
+    /// optimistic `UNLINK_ID_ACK` reply is folded the same way when it is
+    /// `DistError::Connection`; any other kind of send failure there
+    /// propagates.
     pub async fn route_events_to_inbox(
         &mut self,
         events: Vec<DistEvent>,
@@ -1272,6 +1321,13 @@ impl PeerConnection {
     }
 
     /// Send `DOP_MONITOR_P` whose local completion belongs to a channel alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Otherwise
+    /// returns `DistError::Connection` (plaintext) or `DistError::Tls` (TLS)
+    /// if the wire send fails.
     pub async fn send_channel_monitor_p(
         &mut self,
         wire_watcher: &DreamPid,
@@ -1355,6 +1411,13 @@ impl PeerConnection {
     }
 
     /// Send `DOP_DEMONITOR_P`, projecting the retained target role at the wire.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Otherwise
+    /// returns `DistError::Connection` (plaintext) or `DistError::Tls` (TLS)
+    /// if the wire send fails.
     pub async fn send_demonitor_p_target(
         &mut self,
         watcher: &DreamPid,
@@ -1407,6 +1470,14 @@ impl PeerConnection {
     /// connection-loss completion to target an alias the caller has cancelled.
     /// Returns `Ok(false)` without sending when the ref is absent or belongs to
     /// an ordinary process monitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Otherwise
+    /// returns `DistError::Connection` (plaintext) or `DistError::Tls` (TLS)
+    /// if the `DOP_DEMONITOR_P` wire send fails; the local channel-alias
+    /// record is removed regardless of whether the send succeeded.
     pub async fn rollback_channel_monitor_p(&mut self, ref_: &DreamRef) -> Result<bool, DistError> {
         self.ensure_routable()?;
         let Some(entry) = self.local_monitors.entry(ref_).cloned() else {
@@ -1476,6 +1547,14 @@ impl PeerConnection {
     /// reason `abandoned` after explicit abandon, or with the requester's actual
     /// exit reason when the requester died while the request was pending. The
     /// initiator retains no connection link.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Returns
+    /// `DistError::UnsupportedTermShape` if `reason` contains a term shape
+    /// ETF cannot encode. Otherwise returns `DistError::Connection`
+    /// (plaintext) or `DistError::Tls` (TLS) if the wire send fails.
     pub async fn send_spawn_link_exit(
         &mut self,
         requester: &DreamPid,
@@ -1633,6 +1712,21 @@ impl PeerConnection {
     /// ordinary local-exit fanout cannot later send the process's actual exit
     /// reason for the same queued operation. A failed write is resolved by
     /// connection teardown rather than by reviving the retired relationship.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Otherwise
+    /// returns `DistError::Connection` (plaintext) or `DistError::Tls` (TLS)
+    /// if the wire send fails. Returns `Ok(false)` without sending when
+    /// `(local, remote)` names no queued link (already resolved or never
+    /// queued).
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the `expect("noproc is a valid atom")` on
+    /// `Atom::from_utf8(b"noproc")` only fires if that literal is not valid
+    /// UTF-8, which it always is.
     pub async fn send_queued_link_noproc(
         &mut self,
         local: &DreamPid,
@@ -1659,6 +1753,20 @@ impl PeerConnection {
     /// The monitor table supplies the original watched pid or registered name
     /// and the remote watcher. Removing the ref before transport keeps the
     /// later actual-reason fanout from observing the queued monitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
+    /// a quarantined NameMe dial still awaiting identity adoption. Otherwise
+    /// returns `DistError::Connection` (plaintext) or `DistError::Tls` (TLS)
+    /// if the wire send fails. Returns `Ok(false)` without sending when
+    /// `ref_` names no queued monitor (already resolved or never queued).
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the `expect("noproc is a valid atom")` on
+    /// `Atom::from_utf8(b"noproc")` only fires if that literal is not valid
+    /// UTF-8, which it always is.
     pub async fn send_queued_monitor_noproc(&mut self, ref_: &DreamRef) -> Result<bool, DistError> {
         self.ensure_routable()?;
         let noproc = EtfTerm::Atom(
@@ -1694,6 +1802,12 @@ impl PeerConnection {
     ///
     /// Returns `Err` if the wire send fails; the caller folds a transport
     /// error into a peer close exactly as it would for any other send.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the `expect("noproc is a valid atom")` on
+    /// `Atom::from_utf8(b"noproc")` only fires if that literal is not valid
+    /// UTF-8, which it always is.
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
         watched: &DistMonitorTarget,
@@ -1948,6 +2062,14 @@ impl PeerConnection {
     /// # Errors
     ///
     /// Returns `Err` if the wire send fails.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: when `result_pid` is `None`, `error_reason` is
+    /// parsed as an atom and, if that fails (only when it exceeds OTP's
+    /// 255-character atom cap), falls back to the literal `error` atom via
+    /// `expect("error")`; `b"error"` is valid UTF-8, so that fallback always
+    /// succeeds.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_reply(
         &mut self,
@@ -2290,7 +2412,13 @@ impl DistClient {
     /// secret for dist authentication.  The `atom_table` is shared with the
     /// process table and scheduler.
     ///
-    /// Returns `Err` if `local_node` is not a syntactically valid node name.
+    /// # Errors
+    ///
+    /// Returns `DistError::Connection` (wrapping
+    /// `DistTokioError::PeerNotRegistered { name: local_node.to_string() }`)
+    /// if `local_node` is not a syntactically valid `name@host` node name.
+    /// This reuses the peer-not-registered wire variant to report a
+    /// pre-dial syntax failure; no connection was attempted.
     pub fn new(
         local_node: &str,
         cookie: &str,
@@ -2307,6 +2435,14 @@ impl DistClient {
     /// Construct a `DistClient` with a custom EPMD address.
     ///
     /// Useful in tests where EPMD runs on a non-standard port.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::Connection` (wrapping
+    /// `DistTokioError::PeerNotRegistered { name: local_node.to_string() }`)
+    /// if `local_node` is not a syntactically valid `name@host` node name.
+    /// This reuses the peer-not-registered wire variant to report a
+    /// pre-dial syntax failure; no connection was attempted.
     pub fn with_epmd(
         local_node: &str,
         cookie: &str,
@@ -2351,6 +2487,14 @@ impl DistClient {
     /// connect methods therefore reject dynamic mode before network I/O.
     /// The `dreamvm-node` coordinator owns the identity-incarnation token and
     /// the commit-before-routing sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::Connection` (wrapping
+    /// `DistTokioError::PeerNotRegistered`) if the synthesised
+    /// `undefined@host` local node name is not syntactically valid (only
+    /// possible if `host` itself contains characters `NodeName::parse`
+    /// rejects, e.g. an embedded `@`).
     pub fn dynamic(
         host: &str,
         cookie: &str,
@@ -2365,6 +2509,24 @@ impl DistClient {
     }
 
     /// Construct a dynamic-name client with a custom EPMD address.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::Connection` (wrapping
+    /// `DistTokioError::PeerNotRegistered`) if the synthesised
+    /// `undefined@host` local node name is not syntactically valid (only
+    /// possible if `host` itself contains characters `NodeName::parse`
+    /// rejects, e.g. an embedded `@`); propagated from the internal
+    /// [`Self::with_epmd`] call.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the `expect("with_epmd already validated the
+    /// dynamic name")` re-parses the exact same `local_node` string that
+    /// [`Self::with_epmd`] just parsed successfully two lines above (the
+    /// call this function makes returns `Err` and short-circuits via `?`
+    /// otherwise), and `NodeName::parse` is a pure function of its input, so
+    /// the second parse cannot fail when the first one did not.
     pub fn dynamic_with_epmd(
         host: &str,
         cookie: &str,
@@ -2814,6 +2976,17 @@ impl DistClient {
     ///
     /// When a `DistEvent::Closed` is received, the connection is removed from
     /// the registry. Reconnect policy belongs to the node coordinator.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::DynamicNameAdoptionPending` if any polled
+    /// connection is a quarantined NameMe dial still awaiting identity
+    /// adoption. Otherwise propagates the first non-close error any polled
+    /// connection's [`PeerConnection::poll`] raises (a transport read
+    /// failure, or an identity/control-field error while routing an event);
+    /// the remaining connections in this cycle are left unpolled when that
+    /// happens. A peer closing cleanly is not an error: it is removed from
+    /// the registry and excluded from the routed count.
     pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
         let mut routed = 0usize;
         let mut closed_nodes: Vec<NodeName> = Vec::new();

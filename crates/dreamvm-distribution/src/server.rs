@@ -158,7 +158,13 @@ impl DistServer {
     /// node is discoverable; the flag only controls `nodes/0` vs
     /// `nodes(connected)` membership.
     ///
-    /// Returns `Err` if `local_node` is not a syntactically valid node name.
+    /// # Errors
+    ///
+    /// Returns `DistError::Connection` (wrapping
+    /// `DistTokioError::PeerNotRegistered { name: local_node.to_string() }`)
+    /// if `local_node` is not a syntactically valid `name@host` node name.
+    /// This reuses the peer-not-registered wire variant to report a
+    /// pre-bind syntax failure; no listener was created.
     pub fn new(
         local_node: &str,
         cookie: &str,
@@ -174,6 +180,14 @@ impl DistServer {
     /// peer sees DREAM in `nodes/0` once `bind` performs the EPMD registration.
     /// The EPMD address defaults to `127.0.0.1:4369`; use [`DistServer::with_epmd`]
     /// to target a non-standard daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DistError::Connection` (wrapping
+    /// `DistTokioError::PeerNotRegistered { name: local_node.to_string() }`)
+    /// if `local_node` is not a syntactically valid `name@host` node name.
+    /// This reuses the peer-not-registered wire variant to report a
+    /// pre-bind syntax failure; no listener was created.
     pub fn with_visibility(
         local_node: &str,
         cookie: &str,
@@ -195,7 +209,13 @@ impl DistServer {
     /// `bind` registers against (useful in tests that run a private `epmd` on an
     /// ephemeral port, and for the node coordinator when EPMD is non-default).
     ///
-    /// Returns `Err` if `local_node` is not a syntactically valid node name.
+    /// # Errors
+    ///
+    /// Returns `DistError::Connection` (wrapping
+    /// `DistTokioError::PeerNotRegistered { name: local_node.to_string() }`)
+    /// if `local_node` is not a syntactically valid `name@host` node name.
+    /// This reuses the peer-not-registered wire variant to report a
+    /// pre-bind syntax failure; no listener was created.
     pub fn with_epmd(
         local_node: &str,
         cookie: &str,

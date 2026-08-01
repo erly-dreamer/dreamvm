@@ -490,6 +490,33 @@ pub fn collect_dist_events(
 /// then retires that entry only after this function successfully pushes the
 /// event. Standalone router callers leave it `None` and retain ordinary process
 /// delivery.
+///
+/// # Errors
+///
+/// Returns `DistError::PeerSourceMismatch` if `msg` is one of the
+/// connection-bound opcodes (LINK, UNLINK_ID, UNLINK_ID_ACK, MONITOR_P,
+/// DEMONITOR_P, EXIT, PAYLOAD_EXIT, EXIT2, PAYLOAD_EXIT2) and its source pid
+/// names a node other than `peer_node`. Returns `DistError::AtomCapExceeded`
+/// when the local atom table is full and this message would intern a new
+/// atom (a name pre-filter avoids this for most message shapes, but not
+/// every decode path). Returns `DistError::IdentityClassification` if a wire
+/// pid or reference embedded in the message is malformed. Returns
+/// `DistError::NonLocalControlIdentity` if a control field OTP requires to
+/// resolve locally (e.g. an alias ref) classifies as foreign. Returns
+/// `DistError::UnsupportedTermShape` if the message payload contains a term
+/// shape DREAM cannot represent. Any other conversion failure (a stale pid,
+/// an unregistered name, a benign decode mismatch) is mapped to `Ok(false)`
+/// rather than an error, so routing of subsequent messages in the caller's
+/// batch is not aborted.
+///
+/// # Panics
+///
+/// Never in practice: the three `expect("exit sender classified above")`
+/// calls in the `AltactSigSend` exit arms (`is_exit = true`) read back
+/// `exit_from`, which is computed unconditionally at the top of the
+/// `AltactSigSend` handler whenever `is_exit` is true, with `?` already
+/// returning early on a classification failure. By the time an `is_exit =
+/// true` match arm runs, `exit_from` is therefore always `Some`.
 pub fn collect_dist_events_for_recipient(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
@@ -1485,6 +1512,19 @@ pub struct ApplyOutcome {
 /// surface during application are folded into the `delivered` count (a
 /// dropped event is not counted). Atom-cap errors are observed at collect
 /// time, not here.
+///
+/// # Panics
+///
+/// Never in practice: the two `expect("noproc is a valid atom")` calls (one
+/// synthesising a `MonitorPExit` noproc reply when a `DistEvent::MonitorP`
+/// target pid is absent, one for the equivalent `DistEvent::MonitorPName`
+/// reply) build the `noproc` atom from `Atom::from_utf8(b"noproc")`, which
+/// only fails on invalid UTF-8; the literal always is. The `MonitorPName`
+/// arm also re-encodes the wire-decoded registered name as an atom via
+/// `Atom::from_utf8(name.as_bytes())`, falling back to the atom `undefined`
+/// (`.unwrap()`) if that fails; `name` is a `String` (already valid UTF-8),
+/// so only OTP's 255-character atom cap could trip it, and ETF decoding
+/// already rejects an over-cap atom before the event reaches this function.
 pub fn apply_events_to_table(
     events: Vec<DistEvent>,
     table: &mut ProcessTable,
