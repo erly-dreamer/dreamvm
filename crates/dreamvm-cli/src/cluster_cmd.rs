@@ -4,7 +4,7 @@
 //!
 //! DREAM has no node-local control-plane socket yet, so `cluster` cannot attach
 //! to a *separately running* `dreamvm daemon` and ask it for its peer list.
-//! What it can do honestly is the `net_adm:ping` shape: bring up a transient
+//! What it does instead is the `net_adm:ping` shape: bring up a transient
 //! hidden node of its own, dial a named peer, and report whether the dist
 //! handshake succeeded and which nodes that connection then sees. That is a
 //! genuine cluster probe (it exercises EPMD lookup + the real dist handshake),

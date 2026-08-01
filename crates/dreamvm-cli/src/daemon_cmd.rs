@@ -96,7 +96,7 @@ const BLOCKING_POOL_SIZE: usize = 512;
 /// `user_drv:init_shell/2`), a blank line, the `Eshell V...` line, and the
 /// prompt. DREAM's `system_version` already reads `DREAM x.y.z --
 /// BEAM-compatible VM (OTP-x.y.z compatible)`, so the one DREAM-identifying
-/// banner the user sees arrives through the BEAM-faithful OTP path -- the
+/// banner the user sees arrives through the OTP path itself -- the
 /// CLI's own operator-facing progress lines are demoted to `tracing` and
 /// recoverable via `DREAM_LOG=info`.
 ///
@@ -446,7 +446,7 @@ pub(crate) fn run_with_bundle(
 /// The entire argv (everything after `argv[0]`) is treated as OTP-style flags
 /// -- no clap subcommand prefix required. This is exactly the `daemon` path
 /// but with all flags fed into `erl_flags` so the existing `erl_flags_to_vm_args`
-/// + `run_erl_shim_flags` machinery processes them faithfully.
+/// + `run_erl_shim_flags` machinery processes them unchanged.
 ///
 /// Gleam uses two forms:
 ///   (a) `erl +B -noshell -boot start_clean -run escript start -extra ...`
@@ -915,7 +915,7 @@ fn tokenize_erlexec_string(input: &str, allow_comments: bool) -> Vec<String> {
 /// via the same recursive reader used for vm.args files (`read_vm_args_recursive`
 /// with cycle detection).
 ///
-/// ## Splice semantics (OTP-faithful)
+/// ## Splice semantics (as OTP splices them)
 ///
 /// Given `["-name", "n@h", "-args_file", "foo.args", "-mode", "embedded"]` and
 /// `foo.args` containing `-noshell`, the result is
@@ -3258,7 +3258,7 @@ fn read_vm_args_recursive(
 /// one logical line; the round-trip split it in two and raised `MalformedFlag`,
 /// aborting the boot. OTP never serialises argv to `vm.args` for these flags
 /// either -- `erlexec` keeps the argv vector verbatim -- so building the typed
-/// model directly is the faithful path.
+/// model directly is what matches it.
 fn erl_flags_to_vm_args(tokens: &[String]) -> erly_config::VmArgs {
     use erly_config::{VmArgs, VmFlag};
 
@@ -3556,7 +3556,7 @@ struct SchedulerCounts {
 /// fork-bomb. It does NOT change the production (release) default, which stays
 /// N=cores.
 ///
-/// The honest-reporting guard test needs to observe the real cores default, so
+/// The reporting guard test needs to observe the real cores default, so
 /// it sets `DREAM_SCHEDULERS_NO_TEST_PIN=1` to opt OUT of the debug pin (the
 /// pin is the ONLY thing that env disables; the explicit-`+S` and
 /// `DREAM_SCHEDULERS` precedence is unaffected).
@@ -5487,7 +5487,7 @@ fn parse_command_env_term(
 
 /// Assemble the runtime code search path (D1b) and install it on the scheduler.
 ///
-/// The BEAM-faithful precedence (`code_server.erl::add_loader_path/2`, ADR
+/// The precedence BEAM uses (`code_server.erl::add_loader_path/2`, ADR
 /// 0010) is `-pa` ++ `ERL_LIBS`(`*/ebin`) ++ `dream.toml [code] paths` ++
 /// `-pz`. `-pa`/`-pz` come from the forward-compat OTP flags + `--vm-args`
 /// file; `ERL_LIBS` from the environment; the file-level `[code] paths` from
@@ -6291,13 +6291,13 @@ fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
 /// hostname and a long `-name` name with the host's *fully-qualified* domain
 /// name, both derived from `inet:gethostname/0` (`gethostname(2)`) plus, for
 /// long names, the resolver's domain (`lib/kernel/src/net_kernel.erl` /
-/// `inet_config`). DREAM mirrors the short-name case faithfully; the long-name
+/// `inet_config`). DREAM mirrors the short-name case exactly; the long-name
 /// case uses the full kernel hostname (no `inet`-driver resolver is wired in
 /// the native dist path, so the box's `/proc` hostname is the resolvable
 /// identity). The short-name case truncates that value at the first dot,
 /// matching `inet_config:set_hostname/1`.
 ///
-/// Source precedence for the hostname (all short-name-faithful):
+/// Source precedence for the hostname (each matching the short-name case):
 /// 1. `/proc/sys/kernel/hostname` -- the Linux kernel's live hostname, exactly
 ///    what `gethostname(2)` (and thus `inet:gethostname/0`) returns.
 /// 2. `$HOSTNAME` -- the shell-exported fallback when `/proc` is unreadable.
@@ -7575,7 +7575,7 @@ fn spawn_erl_shim_flags_concurrent(
     Ok(())
 }
 
-/// Build the OTP-faithful MFA for a `-s M [F [A1 A2...]]` entry.
+/// Build the MFA OTP builds for a `-s M [F [A1 A2...]]` entry.
 ///
 /// OTP `init.erl::run_args_to_mfa/1` semantics (verified against OTP source):
 ///
@@ -7653,7 +7653,7 @@ fn shim_atom(flag: &str, token: &str) -> Result<erly_symbols::Atom, DaemonError>
     })
 }
 
-/// Build the OTP-faithful MFA for a `-run M [F [A1 A2...]]` entry.
+/// Build the MFA OTP builds for a `-run M [F [A1 A2...]]` entry.
 ///
 /// OTP `init.erl::bs2ss/1` converts each argument to a charlist string:
 /// - `-run M`         -> `M:start()`        (no args at all)
@@ -7792,7 +7792,7 @@ fn terminal_s_flag_to_mfa(raw_args: &[String]) -> Result<ShimMfa, DaemonError> {
 /// and `-boot no_dot_erlang` (the Elixir family / erlc / escript) deliberately
 /// omits it -- both cases set `--boot`, so this hook must not double-fire.
 ///
-/// Faithful to OTP, the boot driver's `handle_apply/3` discards the applied
+/// As in OTP, the boot driver's `handle_apply/3` discards the applied
 /// return value (mirroring `init.erl::eval_script`), so the common absent-file
 /// `{error, enoent}` is a no-op. Only a raised exception surfaces as a
 /// `BootExecError`, which we log and swallow -- `.erlang` evaluation is never
@@ -12979,9 +12979,9 @@ fn reopen_stderr_log_fd() -> std::io::Result<bool> {
 ///
 /// - **SIGUSR2** -- the `heart` binary uses SIGUSR2 for VM communication
 ///   (`erts/emulator/sys/unix/sys.c`, `os_signal_handler`: sets
-///   `SIGFLG_USR2`). DREAM logs and ignores it with a TODO note. A noop is
-///   correct here: ignoring SIGUSR2 (the default SIG_IGN is not set, just
-///   no-op handler) does not crash the process.
+///   `SIGFLG_USR2`). DREAM has no `heart` support, so the signal is logged
+///   and ignored. Installing a no-op handler rather than leaving the default
+///   disposition keeps SIGUSR2 from terminating the process.
 ///
 /// - **SIGHUP** -- `logrotate postrotate` sends SIGHUP to ask the process to
 ///   reopen its log file. DREAM implements full fd reopen for the common
@@ -13046,7 +13046,7 @@ pub fn install_signal_handlers(
             // TODO(v0.6): wire the heart protocol when heart support lands.
             tracing::info!(
                 "SIGUSR2 received (heart protocol signal) -- \
-                 not yet implemented, ignoring (TODO: heart protocol)"
+                 heart is not supported, ignoring"
             );
         }
     });
@@ -16487,7 +16487,7 @@ mod tests {
 
     /// `-smpdisable` (and `-smp disable`) is a flag OTP 29 itself rejects with
     /// `usage_notsup` ("Use \"+S 1\" instead."). DREAM is always SMP, so the
-    /// faithful response is the same loud refusal -- raise and record.
+    /// matching response is the same loud refusal -- raise and record.
     #[test]
     fn compat_support_raises_smpdisable() {
         let err = check_compat_flag_support("erl", &flags(&["-smpdisable"]))
@@ -16562,7 +16562,7 @@ mod tests {
     /// background detached from the terminal and injects `-noshell -noinput`.
     /// DREAM owns its own process lifecycle and honours the no-shell intent via
     /// `erl_shim_wants_shell` (`-detached` forces no-shell/no-input), so the
-    /// faithful response is to accept it, not refuse it. The peer-node
+    /// matching response is to accept it, not refuse it. The peer-node
     /// default-distribution path spawns the child with `-detached -peer_detached`.
     #[test]
     fn compat_support_accepts_detached() {

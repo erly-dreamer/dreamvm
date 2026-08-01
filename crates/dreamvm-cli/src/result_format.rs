@@ -4,7 +4,7 @@
 //!
 //! `dreamvm run <mod> <mfa>` prints the returned term with `println!("{result}")`,
 //! which routes through `dreamvm_term`'s flat `Display` impl. That impl is
-//! byte-faithful to OTP's `~p` term *grammar* (atom quoting, string detection,
+//! byte-for-byte identical to OTP's `~p` term *grammar* (atom quoting, string detection,
 //! map/tuple/list rendering) but always emits the term on a single line. Bare
 //! `erl -noshell -eval 'io:format("~p~n",[T])'` runs the term through
 //! `io_lib_pretty`, which line-*wraps* any term whose flat width exceeds the
