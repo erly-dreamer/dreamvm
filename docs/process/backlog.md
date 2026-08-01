@@ -993,17 +993,34 @@ Changing these boundaries requires a fresh ADR and a real trigger.
 
 ## Recurring maintenance and research
 
-- Bump the Elixir pin deliberately: 1.20.0 went final 2026-06-03 (1.20.2
-  current) while `mise.toml` pins 1.20.0-rc.6-otp-29. The release completes
-  type inference of all constructs including cross-dependency inference, so
-  compiler-throughput rows must be re-baselined at the bump —
+- Re-baseline the compiler-throughput rows now that Elixir is 1.20.2. The
+  release completes type inference of all constructs including
+  cross-dependency inference, so the EEx-200 and Plug.Debugger rows measure
+  something different than when they were taken.
   `Kernel.ParallelCompiler` `profile: :time` now reports per-module
-  type-checking time, which splits the inference share out of our EEx-200
-  and Plug.Debugger rows for free. Also evaluate the new
-  `module_definition: :interpreted` compiler option for fixture compiles
-  and the assembly producer (faster high-core builds, weaker stacktraces,
-  anonymous-fun arity cap 20). Coordinate with erly's pin per the bump
-  procedure; regenerate fixtures.
+  type-checking time, which splits the inference share out for free. Also
+  evaluate the new `module_definition: :interpreted` compiler option for
+  fixture compiles and the assembly producer (faster high-core builds,
+  weaker stacktraces, anonymous-fun arity cap 20).
+- Committed `.beam` fixtures embed the absolute path of the machine that
+  compiled them. `Elixir.DreamVM.LiveView.Adapter.beam` carries a
+  `slot-2` path under this machine's home; `Elixir.DreamVM.Test.Clock.beam`
+  carries one under `/home/devuser`, a different user's home directory,
+  shipped inside the DREAM binary via `include_bytes!`. `@compile
+  :deterministic` clears `CInf` only; Elixir still writes the path into
+  `Dbgi` and `Docs`, so a fix needs a canonical build path or a
+  post-compile chunk rewrite. Both fixtures also sit outside
+  `fixture_locations`, so nothing detects them drifting from their `.ex`
+  sources -- fix that in the same change or the next drift is silent too.
+- `mix hex.audit` reports bandit 1.11.1 in `plug_bandit`'s lock as
+  HIGH-severity vulnerable (EEF-CVE-2026-65623: quadratic CPU blow-up
+  reassembling fragmented WebSocket frames). Bump the lock.
+- `embedded-child-tools::mix_can_reenter_the_embedding_binary_without_host_tools`
+  is load-marginal by construction: a fixed 5s eval deadline around work
+  that decompresses a 41.9 MB OTP archive and a 6.9 MB Elixir archive
+  twice, in a debug binary. It fails under heavy parallel load and passes
+  otherwise. Either raise the deadline to something the work can meet on a
+  loaded machine or stop timing decompression inside the assertion.
 - On every OTP bump, run `cargo xtask bif-gap-sweep`, update
   `INTERP_DISPATCH_BIFS` if intercepts changed, and recheck
   `process_info`, `statistics`, `port_info`, and `system_info` keys.
