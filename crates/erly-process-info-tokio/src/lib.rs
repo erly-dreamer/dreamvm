@@ -105,11 +105,15 @@ pub use error::ProcessInfoTokioClientError;
 
 // Re-export the sans-io sibling's typed shapes so live-client callers
 // do not need a second dep just to name `ProcessInfo`, `Item`, etc.
+//
+// `LastCall` is here because it is the payload of `LastCalls::Enabled`:
+// without it a caller cannot match the entries out of the `last_calls`
+// result this crate hands back.
 pub use erly_process_info::{
-    BinaryRef, DictionaryEntry, GarbageCollection, Item, LastCalls, LinkTarget, MaxHeapSize,
-    MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessInfoError,
-    ProcessPriority, ProcessStatus, RpcEnvelope, StackFrame, StackFrameArity, Suspending,
-    TermDescription,
+    BinaryRef, DictionaryEntry, GarbageCollection, Item, LastCall, LastCalls, LinkTarget,
+    MaxHeapSize, MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo,
+    ProcessInfoError, ProcessPriority, ProcessStatus, RpcEnvelope, StackFrame, StackFrameArity,
+    Suspending, TermDescription,
 };
 
 // Re-export upstream dist / connection types callers compose with.

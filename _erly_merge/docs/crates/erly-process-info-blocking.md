@@ -119,10 +119,15 @@ What this crate adds on top of the codec:
 ### Re-exports
 
 Every workspace type this crate's public surface hands a caller is
-nameable from the crate root, so nobody needs a second dependency to
-spell something they were given (enforced by
-`cargo xtask check-reexports`).
+nameable from the crate root -- including the types reachable one
+step further in, as a public field or variant payload of a type the
+client itself hands over -- so nobody needs a second dependency to
+spell something they were given (`cargo xtask check-reexports`
+enforces the first step of that; the second is reviewed).
 
+- The `erly-process-info` typed shapes, including `LastCall` -- the
+  payload of `LastCalls::Enabled`, so matching the entries out of a
+  `last_calls` result this crate returns needs it.
 - `ConnectOptions`, `DistBlockingError`, `DistConnection` (from
   `erly-erldist-blocking`) -- `DistBlockingError` is the `Connect` error
   payload; `DistConnection` is what the client's own generic parameter

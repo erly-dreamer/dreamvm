@@ -133,7 +133,7 @@ contains `DFlag::Spawn`.
 
 The crate re-exports all typed shapes from `erly-process-info` (`Item`,
 `ProcessInfo`, `ProcessInfoError`, `TermDescription`, and the sub-shapes
-`BinaryRef`, `DictionaryEntry`, `GarbageCollection`, `LastCalls`,
+`BinaryRef`, `DictionaryEntry`, `GarbageCollection`, `LastCall`, `LastCalls`,
 `LinkTarget`, `MaxHeapSize`, `MessageQueueData`, `Mfa`, `MfaLocation`,
 `MonitorBy`, `MonitorTarget`, `ProcessPriority`, `ProcessStatus`,
 `RpcEnvelope`, `StackFrame`, `StackFrameArity`, `Suspending`) so
@@ -142,10 +142,15 @@ live-client callers do not need a second dep to name these types.
 ### Re-exports
 
 Every workspace type this crate's public surface hands a caller is
-nameable from the crate root, so nobody needs a second dependency to
-spell something they were given (enforced by
-`cargo xtask check-reexports`).
+nameable from the crate root -- including the types reachable one
+step further in, as a public field or variant payload of a type the
+client itself hands over -- so nobody needs a second dependency to
+spell something they were given (`cargo xtask check-reexports`
+enforces the first step of that; the second is reviewed).
 
+- The `erly-process-info` typed shapes, including `LastCall` -- the
+  payload of `LastCalls::Enabled`, so matching the entries out of a
+  `last_calls` result this crate returns needs it.
 - `ConnectOptions`, `DistTokioError` (from `erly-erldist-tokio`) --
   `DistTokioError` is the `Connect` error payload; `ConnectOptions` is a
   `connect` argument.
