@@ -294,6 +294,8 @@ The useful focused commands are:
 cargo test -p dreamvm-ets --lib
 cargo test -p dreamvm-ets --test oracle
 cargo test -p dreamvm-ets --test concurrent_stress
+cargo test -p dreamvm-ets --test insert_new_and_all
+cargo test -p dreamvm-ets --test match_spec_allocations
 cargo test -p dreamvm-ets --doc
 cargo xtask check-compat-matrix
 ```

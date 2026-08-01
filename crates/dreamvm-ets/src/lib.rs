@@ -96,7 +96,7 @@
 //! The `write_concurrency` and `decentralized_counters` options are parsed,
 //! retained, restored from snapshots, and reported by `ets:info/2`, but they do
 //! not select distinct storage or counter implementations. The table count
-//! limit defaults to OTP's 8 192 and is raised with the `+e` flag.
+//! limit defaults to OTP's 8192 and is raised with the `+e` flag.
 
 #![forbid(unsafe_code)]
 
@@ -113,13 +113,22 @@ pub use ets_bif_table::{
     ETS_BIF_REGISTRY, ETS_HO_BIF_REGISTRY, EtsBifEntry, EtsBifFn, EtsBifTable, EtsHoBifEntry,
     EtsHoBifTable, FoldKind,
 };
+// `Pattern` and `Expr` are the field types of `MatchSpecClause`'s public
+// `head` / `guards` / `result`, so they are nameable here rather than only
+// inside the private module that defines them.
 pub use match_spec::{
-    MatchEnv, MatchSpec, MatchSpecClause, TraceActions, TraceFlagAction, TraceMatchResult,
-    compile_match_spec, compile_match_spec_cached, compile_trace_match_spec, term_to_list,
-    vec_to_list,
+    Expr, MatchEnv, MatchSpec, MatchSpecClause, Pattern, TraceActions, TraceFlagAction,
+    TraceMatchResult, compile_match_spec, compile_match_spec_cached, compile_trace_match_spec,
+    term_to_list, vec_to_list,
 };
 pub use owner_exit::EtsOwnerExitHook;
-pub use registry::{EtsRegistry, EtsTableSnapshot, TableId, parse_table_options, resume_ets_fold};
+// `Tab2FileMeta` is `EtsRegistry::tab2file_meta`'s return type.
+pub use registry::{
+    EtsRegistry, EtsTableSnapshot, Tab2FileMeta, TableId, parse_table_options, resume_ets_fold,
+};
+// `HeirConfig` is `TableOptions::heir`'s type and `Stored` is the type of that
+// variant's `data` field, so both are nameable from the root.
 pub use table::{
-    AccessMode, Table, TableOptions, TableType, WriteConcurrency, effective_write_concurrency,
+    AccessMode, HeirConfig, Stored, Table, TableOptions, TableType, WriteConcurrency,
+    effective_write_concurrency,
 };

@@ -679,7 +679,10 @@ pub enum Expr {
     /// flag atom yields `FAIL_TERM` with no flag change (probed: a normal `call`
     /// event, no flag mutation).
     EnableTrace {
+        /// Expression yielding the trace-flag atom to set.
         flag: Box<Expr>,
+        /// Expression yielding the target process spec; `None` is the 2-arg
+        /// form, which targets the calling process.
         proc: Option<Box<Expr>>,
     },
 
@@ -690,7 +693,10 @@ pub enum Expr {
     /// OTP: `dmc_disable_trace` (`erl_db_util.c:5209`) -> `matchDisableTrace` /
     /// `matchDisableTrace2` (`erl_db_util.c:2850-2879`).
     DisableTrace {
+        /// Expression yielding the trace-flag atom to clear.
         flag: Box<Expr>,
+        /// Expression yielding the target process spec; `None` is the 2-arg
+        /// form, which targets the calling process.
         proc: Option<Box<Expr>>,
     },
 
@@ -713,8 +719,13 @@ pub enum Expr {
     /// `erl_db_util.c:3023`) / `matchTrace3` (looked-up process,
     /// `erl_db_util.c:3058`). Arity 2 and 3 only; arity 1 is a compile error.
     Trace {
+        /// Expression yielding the target process spec; `None` is the 2-arg
+        /// form, which targets the calling process.
         proc: Option<Box<Expr>>,
+        /// List expression of trace flags to clear, applied first.
         disable: Box<Expr>,
+        /// List expression of trace flags to set, applied after `disable` so an
+        /// enable wins a same-call conflict.
         enable: Box<Expr>,
     },
 
