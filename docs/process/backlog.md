@@ -947,9 +947,9 @@ trigger.
 ## North star: erly NodeSubstrate convergence
 
 - **Move the pg host onto `DreamSubstrateTx`.** The one host still driven by a
-  Mode-A `erly_node_tokio::Node`, and the reason twelve tests fail today: three
-  in `dreamvm-bif-pg::host_bif_dispatch`, seven in `dreamvm-host-runtime`,
-  `dreamvm-node::pg_cross_node_convergence`, and
+  Mode-A `erly_node_tokio::Node`, and the reason its pg tests fail today. The
+  failures span `dreamvm-bif-pg::host_bif_dispatch`,
+  `dreamvm-host-runtime`, `dreamvm-node::pg_cross_node_convergence`, and
   `dreamvm-acceptance::dynamic_member`. `PgHost::join` monitors each member
   through its substrate, which the crate assumes is authoritative for member
   liveness. That Node is not: the members are DREAM *scheduler* pids it has
@@ -988,10 +988,10 @@ trigger.
   falls back to the default scope name. Sends originating from each scope's own
   registered resident pid do not need the guess.
 
-  Until this lands, the twelve tests are held out of the default nextest run
+  Until this lands, the affected tests are held out of the default nextest run
   by the quarantine block in `.config/nextest.toml`, so parallel work on
   unrelated subsystems has a green baseline. That filter is deleted in the same
-  commit as this work; if any of the twelve still fail afterwards they are new
+  commit as this work; if any still fail afterwards they are new
   bugs, not candidates for re-quarantining. Nothing ships before this lands, so
   the exposure is to DREAM's own development rather than to any caller -- but
   anyone touching pg, process groups, or the host runtime in the meantime
