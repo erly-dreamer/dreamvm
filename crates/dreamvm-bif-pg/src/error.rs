@@ -1,6 +1,7 @@
 //! Error type for `dreamvm-bif-pg`.
 
 use dreamvm_error::Exception;
+use dreamvm_etf::EtfError;
 use dreamvm_term::Term;
 use erly_pg_tokio::PgClientError;
 
@@ -21,10 +22,25 @@ pub enum PgBifError {
     #[error("pg:which_groups/1 scope argument must be an atom (function_clause)")]
     ScopeNotAtomFunctionClause,
 
-    /// The `Group` argument carried a term shape the group-term converter does
-    /// not encode.
-    #[error("pg BIF group argument contains unsupported term shape: {0}")]
-    UnsupportedGroupShape(&'static str),
+    /// The `Group` argument carried a term shape the canonical DREAM-to-ETF
+    /// converter cannot encode, or a group name returned by the scope did not
+    /// decode back into a DREAM term.
+    ///
+    /// OTP's `-type group() :: term().` admits every term, so this is not an
+    /// argument-validation rejection but the small set of DREAM values with no
+    /// faithful ETF encoding: resources, the `NonValue` sentinel, binary match
+    /// contexts, non-finite floats, and local funs whose closure lost its
+    /// 16-byte module MD5 or its creator pid.
+    #[error("pg BIF group term is not ETF-representable: {0}")]
+    UnsupportedGroupShape(#[from] EtfError),
+
+    /// A pid or reference returned by the pg scope failed identity
+    /// classification against this VM's identity domain.
+    ///
+    /// A host-protocol fault, not a caller mistake: the scope answered with an
+    /// identity whose node, creation, or id words this VM rejects.
+    #[error("pg host returned an unclassifiable identity: {0}")]
+    IdentityClassification(#[from] dreamvm_term::IdentityClassificationError),
 
     /// Atom table capacity exceeded while interning a result atom.
     #[error("atom table capacity exceeded during pg BIF result conversion")]
@@ -84,8 +100,14 @@ pub enum PgBifError {
 impl PgBifError {
     /// Convert this error to a BEAM `Exception`.
     ///
-    /// - Argument shape errors (`ScopeNotAtom`, `UnsupportedGroupShape`) map
-    ///   to `error:badarg`, matching OTP `pg` argument-validation behaviour.
+    /// - `ScopeNotAtom` maps to `error:badarg`, matching OTP `pg`
+    ///   argument-validation behaviour.
+    /// - `UnsupportedGroupShape` maps to `error:badarg` for the mutating BIFs.
+    ///   The read-only BIFs never reach this conversion: they answer `[]` for
+    ///   an unencodable group, matching OTP's guard-free `try`/`catch`.
+    /// - `IdentityClassification` maps to `error:{pg_error, Reason}`: a scope
+    ///   answering with an unclassifiable pid or reference is a host-protocol
+    ///   fault, not a caller mistake.
     /// - `ScopeNotAtomFunctionClause` and `PidOrPidsGuardMiss` map to
     ///   `error:function_clause`, matching the `when is_atom(Scope)` clause
     ///   guard miss in `pg:which_groups/1` and the
@@ -109,6 +131,11 @@ impl PgBifError {
                 Exception::function_clause_no_interner()
             }
             Self::AtomTableFull => Exception::badarg_no_interner(),
+            // The scope answered with an identity this VM cannot classify:
+            // a host-protocol fault with no OTP `pg` counterpart, so it takes
+            // the same DREAM-extension tuple as the other infra faults rather
+            // than masquerading as a caller argument error.
+            Self::IdentityClassification(ref error) => pg_error_exception(&error.to_string()),
             // A non-pid / non-list element or a non-local pid handed to
             // `join/3` / `leave/3` is rejected by `ensure_local/1` with
             // `error:{nolocal, Bad}` (`pg.erl::ensure_local/1` lines 657-668).

@@ -50,14 +50,21 @@ These cover Phoenix.PubSub's pg-based broadcast membership query surface.
   state is reached through the host command lane, so `dispatch` takes `&self`
   and one table can be shared by concurrent scheduler workers without an
   exclusive wrapper lock.
-- `term_conv`: minimal DREAM<->ETF converter for pg BIF arguments and
-  results. Covers atoms, integers, binaries, tuples, lists, pids. Fixed-width
-  integers outside ETF's signed 32-bit form trim their stack magnitude directly
-  into the final digit vector rather than allocating a second temporary vector.
-- `error`: `PgBifError` type; Scope/group shape errors map to `badarg`,
+- `term_conv`: pg BIF argument and result conversion. Group names route
+  through the canonical `dreamvm_etf::dream_to_etf` /
+  `dreamvm_etf::etf_to_dream_in_domain` rather than a crate-local converter:
+  OTP's `-type group() :: term().` is unguarded, so every term DREAM can
+  serialise is a legal group name, including funs and native records. The
+  canonical pair also walks compound terms on an explicit worklist instead of
+  the Rust call stack, and emits OTP's canonical wire shape for small integers
+  so a locally minted group name and the same name decoded from a peer are the
+  same `erly_etf::Term` (the pg host keys its group table by that term).
+- `error`: `PgBifError` type; a non-atom Scope maps to `badarg`,
   `join/3` / `leave/3` PidOrPids guard misses to `function_clause`, non-local
-  pids / non-pid list elements to `error:{nolocal, Bad}`, client errors to
-  `error:{pg_error, Msg}`.
+  pids / non-pid list elements to `error:{nolocal, Bad}`, an unclassifiable
+  host identity and client errors to `error:{pg_error, Msg}`. A group with no
+  ETF encoding raises `badarg` from the mutating BIFs and answers `[]` from
+  the read-only ones (see the `group()` note under Notes).
 
 ### Design note: why not `BIF_REGISTRY` / `BifFn` (ADR 0003 permanent exemption)
 
@@ -87,7 +94,10 @@ C BEAM peer (`tests/bif_dispatch.rs`). The host surface (v0.5) drives
 Across the suite the coverage is:
 - `extract_scope_atom` / `extract_pids` / `extract_ref` arg extraction
 - `dream_to_etf_group` DREAM -> ETF group encode (atom, binary, integer, float,
-  bigint, ref, port, map, list, tuple; unsupported shapes raise)
+  bigint, ref, port, map, list, tuple, complete local fun; the shapes with no
+  faithful encoding raise)
+- `dream_to_etf_group_for_read` answers `None` for those shapes so the
+  read-only BIFs return `[]`
 - `etf_to_dream_group` ETF -> DREAM group decode, symmetric with encode
   (round-trips map and port keys)
 - `etf_pids_to_dream_list` / `etf_groups_to_dream_list` result conversion
@@ -196,6 +206,17 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 
 ### Notes
 
+- **`group()` is every term, and the read BIFs never raise.** OTP declares
+  `-type group() :: term().` and guards the group argument nowhere:
+  `join/3` accepts a fun or a reference as a group name, and `get_members/2` /
+  `get_local_members/2` wrap their whole ETS read in `catch error:badarg -> []`
+  (`pg.erl`), so no argument shape raises out of them. DREAM therefore encodes
+  group names with the canonical converter rather than a narrower local one,
+  and answers `[]` from the two read BIFs for the residual shapes that have no
+  faithful ETF encoding (resources, the `NonValue` sentinel, binary match
+  contexts, non-finite floats, and a local closure that lost its module MD5 or
+  creator pid). `[]` is also the true answer there: a group name DREAM cannot
+  encode is a group name `join/3` could never have registered.
 - **Differential oracle**: committed at `tests/oracles/pg_oracle.toml` (13
   entries) and asserted entry-by-entry by `tests/oracle.rs` against the live
   pg host, per ADR 0008; `cargo xtask gen-pg-oracle` separately spot-checks the
@@ -280,24 +301,30 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - `dreamvm-error` (workspace, layer 5). `Exception`.
 - `dreamvm-atom-table` (workspace, layer 5). `AtomTable` for atom interning.
 - `dreamvm-resources` (workspace, layer 5). Shared native trap completion.
-- `dreamvm-distribution` (workspace, layer 8). Term conversion helpers.
+- `dreamvm-etf` (workspace, layer 5). Canonical DREAM<->ETF term conversion
+  for group names.
 - `dreamvm-host-runtime` (workspace, layer 8). `PgHostHandle`: the supervised
   host-side pg scope server backing the v0.5 host BIFs.
 - `erly-symbols` (workspace). `Atom`, `Pid` identity types.
 - `erly-etf` (workspace). `Term` (wire-level ETF term).
 - `erly-pg-tokio` (workspace). `PgClient` async query surface.
 - `erly-erldist-tokio` (workspace). `DistConnection` type for `PgScope`.
-- `num-bigint` (workspace). BigInt conversion in group arg encoding.
 - `thiserror` (workspace). `PgBifError` derive.
 - `tokio` (workspace). Async client synchronization and test runtime support.
 - Dev: `dreamvm-test-harness`, `serde`, `toml` (oracle loading);
-  `erly-otp-harness` (mock adapter).
+  `erly-otp-harness` (mock adapter); `num-bigint` (reference bigint for the
+  group-name digit-shape test).
 
 ## OTP citations
 
 - `pg:which_groups/1`: `lib/kernel/src/pg.erl` lines 406-413.
 - `pg:get_members/2`: `lib/kernel/src/pg.erl` lines 357-375.
 - `pg:get_local_members/2`: `lib/kernel/src/pg.erl` lines 380-398.
+- `-type group() :: term().`: `lib/kernel/src/pg.erl` line 167. Neither
+  `join/3` nor the read BIFs guard the group argument, so every term is a legal
+  group name. Verified on the pinned OTP 29.0.1: `pg:join(s, fun() -> ok end,
+  self())` followed by `pg:get_members(s, F)` returns the member, and
+  `pg:which_groups(s)` lists the fun.
 - `pg:join/3` local-only semantics (`ensure_local` + `data_publisher:update`):
   `lib/kernel/src/pg.erl` lines 235-238 and 657-668.
 - `pg:which_groups/1` unknown-scope asymmetry (no `try`/`catch` around

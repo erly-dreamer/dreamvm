@@ -96,5 +96,9 @@ pub mod term_conv;
 
 pub use dispatch::{PgBifDispatch, PgBifDispatchProd, PgBifId};
 pub use error::PgBifError;
+// `PgBifError` hands both of these out as public payloads, so both are nameable
+// from this crate's own root rather than only through a direct dependency.
+pub use dreamvm_etf::EtfError;
+pub use dreamvm_term::IdentityClassificationError;
 pub use host_dispatch::{PgHostBifDispatch, PgHostBifId};
 pub use scope::{PgScope, PgScopeProd};

@@ -199,6 +199,28 @@ fn join_then_get_members_reflects_the_member() {
     handle.shutdown();
 }
 
+/// The two read-only BIFs answer `[]` for a group with no ETF encoding.
+///
+/// OTP's `get_members/2` and `get_local_members/2` carry no clause guard and
+/// wrap their whole ETS read in `catch error:badarg -> []`
+/// (`lib/kernel/src/pg.erl`), so no group argument raises out of them. `[]` is
+/// also the true answer: a group name DREAM cannot encode is a group name
+/// `join/3` could never have registered, so it has no members.
+#[test]
+fn read_only_bifs_answer_empty_for_an_unencodable_group() {
+    let rt = runtime();
+    let (mut d, handle, _at) = mk_dispatch(&rt);
+    let get_members = lookup(&d, "get_members", 2);
+    let get_local_members = lookup(&d, "get_local_members", 2);
+    for bif in [get_members, get_local_members] {
+        let res = d
+            .dispatch_as_caller(bif, &[atom_term("pg"), Term::NON_VALUE])
+            .expect("an unencodable group must not raise");
+        assert_eq!(res, Term::nil(), "unencodable group has no members");
+    }
+    handle.shutdown();
+}
+
 #[test]
 fn join_list_of_pids_adds_all() {
     let rt = runtime();

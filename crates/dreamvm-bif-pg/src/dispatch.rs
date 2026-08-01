@@ -48,8 +48,8 @@ use erly_erldist_tokio::AsyncAdapter;
 use crate::error::PgBifError;
 use crate::scope::PgScope;
 use crate::term_conv::{
-    dream_to_etf_group, etf_groups_to_dream_list, etf_pids_to_dream_list, extract_scope_atom,
-    scope_atom_opt,
+    dream_to_etf_group_for_read, etf_groups_to_dream_list, etf_pids_to_dream_list,
+    extract_scope_atom, scope_atom_opt,
 };
 
 // ---------------------------------------------------------------------------
@@ -206,7 +206,11 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         let Some(scope_atom) = scope_atom_opt(&args[0]) else {
             return Ok(NativeOutcome::Return(Term::nil()));
         };
-        let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
+        // An unencodable group has no members; OTP's guard-free `try`/`catch`
+        // answers `[]` for every argument shape (`dream_to_etf_group_for_read`).
+        let Some(group_etf) = dream_to_etf_group_for_read(&args[1]) else {
+            return Ok(NativeOutcome::Return(Term::nil()));
+        };
 
         let scope = Arc::clone(&self.scope);
 
@@ -238,7 +242,11 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         let Some(scope_atom) = scope_atom_opt(&args[0]) else {
             return Ok(NativeOutcome::Return(Term::nil()));
         };
-        let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
+        // An unencodable group has no members; OTP's guard-free `try`/`catch`
+        // answers `[]` for every argument shape (`dream_to_etf_group_for_read`).
+        let Some(group_etf) = dream_to_etf_group_for_read(&args[1]) else {
+            return Ok(NativeOutcome::Return(Term::nil()));
+        };
 
         let scope = Arc::clone(&self.scope);
 

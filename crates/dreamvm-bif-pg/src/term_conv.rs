@@ -1,59 +1,37 @@
 //! Term converter for the pg BIF surface.
 //!
-//! Converts the subset of `dreamvm_term::Term` needed to construct pg BIF
-//! arguments (`Scope` atom, `Group` arbitrary term) and decode pg BIF results
+//! Converts between `dreamvm_term::Term` and `erly_etf::Term` for the pg BIF
+//! arguments (`Scope` atom, `Group` arbitrary term) and the pg BIF results
 //! (pid lists, group-name lists).
 //!
-//! This is not a general-purpose DREAM-to-ETF converter; that lives in
-//! `dreamvm-distribution::term_conv`. It covers only the group-name argument
-//! shapes and the pid/group-name result shapes the pg BIF surface needs. OTP
-//! defines `-type group() :: term()`, so any encodable term is a valid group
-//! name; in practice Phoenix.PubSub uses atom or binary names.
+//! ## Group names use the canonical converter
 //!
-//! ## Supported shapes (dream -> etf)
+//! OTP defines `-type group() :: term().` (`lib/kernel/src/pg.erl`) and neither
+//! `join/3` nor `get_members/2` guards the group argument, so every term is a
+//! legal group name: `pg:join(Scope, fun() -> ok end, self())` followed by
+//! `pg:get_members(Scope, Fun)` returns the member on OTP 29.
 //!
-//! - `Repr::Nil` -> `Term::Nil`
-//! - `Repr::Int(i64)` -> `Term::Integer`, or `Term::BigInt` out of i32 range
-//! - `Repr::BigInt` -> `Term::BigInt` (SMALL_BIG_EXT / LARGE_BIG_EXT)
-//! - `Repr::Float` -> `Term::Float` (NEW_FLOAT_EXT; non-finite is an error)
-//! - `Repr::Atom(AtomIndex)` -> `Term::Atom`
-//! - `Repr::Binary(Vec<u8>)` -> `Term::Binary`
-//! - `Repr::Tuple(Vec<Term>)` -> `Term::Tuple`
-//! - `Repr::Cons(Box<(Term, Term)>)` -> `Term::List`
-//! - `Repr::Map` -> `Term::Map` (MAP_EXT)
-//! - `Repr::Pid(Pid)` -> `Term::Pid`
-//! - `Repr::Ref(Ref)` -> `Term::Reference` (NEWER_REFERENCE_EXT)
-//! - `Repr::Port(Port)` -> `Term::Port` (V4_PORT_EXT)
+//! The group encode and decode paths therefore delegate to the workspace's
+//! canonical converters, [`dreamvm_etf::dream_to_etf`] and
+//! [`dreamvm_etf::etf_to_dream`], rather than carrying a narrower private copy
+//! that rejects terms OTP accepts. The canonical
+//! pair covers funs, bit binaries and native records, walks compound terms on
+//! an explicit worklist instead of the Rust call stack, and emits OTP's
+//! canonical wire shape for small integers, so a group name minted locally and
+//! the same group name decoded from a peer are the same `erly_etf::Term`.
 //!
-//! `Repr::Fun` is an error: NEW_FUN_EXT requires an MD5 `uniq` and creator pid
-//! that `FunClosure` does not carry, so no correct encoding exists and a
-//! synthesized one would diverge from OTP. `Repr::Resource` and `Repr::NonValue`
-//! are DREAM-internal with no OTP ETF representation. All three raise
-//! [`PgBifError::UnsupportedGroupShape`].
+//! ## Shapes with no ETF encoding
 //!
-//! ## Supported shapes (etf -> dream, result conversion)
-//!
-//! The decode path mirrors the encode path: every shape
-//! [`dream_to_etf_group`] emits decodes back, so a group key survives a
-//! `which_groups/1` / `monitor_scope/1` round-trip.
-//!
-//! - `Term::Nil` -> `Repr::Nil`
-//! - `Term::{SmallInteger,Integer}` / `Term::BigInt` -> `Repr::Int` / `BigInt`
-//! - `Term::Float` -> `Repr::Float`
-//! - `Term::Atom(Atom)` -> `Repr::Atom(AtomIndex)` via atom table lookup/intern
-//! - `Term::Binary` -> `Repr::Binary`
-//! - `Term::Pid(Pid)` -> `Repr::Pid(dreamvm_term::Pid)`
-//! - `Term::Port(Port)` -> `Repr::Port(dreamvm_term::Port)`
-//! - `Term::Reference(Ref)` -> `Repr::Ref(dreamvm_term::Ref)`
-//! - `Term::Tuple` -> `Repr::Tuple`
-//! - `Term::List { elements, tail }` -> proper/improper list as a `Cons` chain
-//! - `Term::Map` -> a DREAM map via `Term::map_from_pairs` (canonical key order)
-//!
-//! Used for `which_groups` results (list of group-name terms) and for building
-//! the pid-list result from `get_members` / `get_local_members`.
+//! `Repr::Resource`, `Repr::NonValue`, `Repr::MatchContext`, a non-finite
+//! `Repr::Float`, and a local fun whose closure carries neither its 16-byte
+//! module MD5 nor its creator pid have no faithful ETF encoding. They surface
+//! as [`PgBifError::UnsupportedGroupShape`], which the mutating BIFs raise as
+//! `error:badarg`. The read-only BIFs answer `[]` instead: OTP wraps their ETS
+//! read in a bare `catch error:badarg -> []`, and a group DREAM cannot encode
+//! is a group DREAM cannot have joined, so `[]` is also the true answer.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Ref as ErlRef};
 
@@ -65,183 +43,32 @@ use crate::error::PgBifError;
 
 /// Convert a DREAM `Term` to an `erly_etf::Term` for use as a pg group name.
 ///
-/// Covers atoms, integers, binaries, tuples, lists, and pids: the shapes that
-/// appear as group names in practice (Phoenix.PubSub uses binaries and atoms).
+/// Delegates to the canonical [`dreamvm_etf::dream_to_etf`], so every term
+/// shape DREAM can serialise is a legal group name, matching OTP's unguarded
+/// `-type group() :: term().`
 ///
 /// # Errors
 ///
-/// Returns `Err(PgBifError::UnsupportedGroupShape)` for shapes the converter
-/// does not encode (funs, resources, non-values, match contexts, bit binaries,
-/// native records).
+/// Returns `Err(PgBifError::UnsupportedGroupShape)` for the shapes with no
+/// faithful ETF encoding: resources, the `NonValue` sentinel, binary match
+/// contexts, non-finite floats, and local funs whose closure lost its module
+/// MD5 or creator pid.
 pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
-    match term.view() {
-        ReprView::Nil => Ok(EtfTerm::Nil),
-
-        ReprView::Int(n) => {
-            if let Ok(s) = i32::try_from(n) {
-                Ok(EtfTerm::Integer(s))
-            } else {
-                // Represent as a BigInt in ETF for values outside i32.
-                // erly_etf::BigInt is little-endian base-256 magnitude + sign.
-                let (sign, magnitude) = if n < 0 {
-                    (erly_etf::Sign::Negative, n.unsigned_abs())
-                } else {
-                    (erly_etf::Sign::Positive, n as u64)
-                };
-                let bytes = magnitude.to_le_bytes();
-                let digits_len = bytes
-                    .iter()
-                    .rposition(|&byte| byte != 0)
-                    .map_or(0, |index| index + 1);
-                Ok(EtfTerm::BigInt(erly_etf::BigInt {
-                    sign,
-                    digits: bytes[..digits_len].to_vec(),
-                }))
-            }
-        }
-
-        ReprView::Atom(idx) => {
-            let atom = idx.atom().clone();
-            Ok(EtfTerm::Atom(atom))
-        }
-
-        ReprView::Binary(bytes) => Ok(EtfTerm::Binary(bytes.to_vec())),
-
-        ReprView::Tuple(elems) => {
-            let converted: Result<Vec<EtfTerm>, PgBifError> =
-                elems.iter().map(dream_to_etf_group).collect();
-            Ok(EtfTerm::Tuple(converted?))
-        }
-
-        ReprView::Cons(_, _) => {
-            // Flatten the cons chain into elements + tail for EtfTerm::List.
-            let mut elems = Vec::new();
-            let mut cursor: &Term = term;
-            loop {
-                match cursor.view() {
-                    ReprView::Cons(c_h, c_t) => {
-                        elems.push(dream_to_etf_group(c_h)?);
-                        cursor = c_t;
-                    }
-                    ReprView::Nil => {
-                        return Ok(EtfTerm::List {
-                            elements: elems,
-                            tail: Box::new(EtfTerm::Nil),
-                        });
-                    }
-                    _ => {
-                        // Improper list: encode the non-Nil, non-Cons tail directly.
-                        // `cursor` is the tail term; it matches neither Nil nor Cons.
-                        let tail = dream_to_etf_group(cursor)?;
-                        return Ok(EtfTerm::List {
-                            elements: elems,
-                            tail: Box::new(tail),
-                        });
-                    }
-                }
-            }
-        }
-
-        ReprView::Pid(p) => Ok(EtfTerm::Pid(p.to_erly())),
-
-        // OTP defines `-type group() :: term()` (`pg.erl` line 168): any term
-        // is a valid group name. The shapes below have no `is_atom`/`is_*`
-        // guard at the pg layer and are valid ETS keys, so DREAM must encode
-        // them rather than rejecting with badarg.
-
-        // NEW_FLOAT_EXT (tag 70). `EtfFloat::try_from` rejects NaN/Infinity,
-        // which OTP's term graph never produces; a non-finite ReprView::Float is a
-        // DREAM-internal anomaly with no faithful ETF encoding, so it stays an
-        // error. OTP source: `external.c` enc_term NEW_FLOAT_EXT arm.
-        ReprView::Float(f) => erly_etf::EtfFloat::try_from(f)
-            .map(EtfTerm::Float)
-            .map_err(|_| PgBifError::UnsupportedGroupShape("non-finite Float")),
-
-        // SMALL_BIG_EXT (tag 110) / LARGE_BIG_EXT (tag 111): sign byte plus
-        // little-endian base-256 magnitude. erly-etf selects the tag by digit
-        // count at encode time. OTP source: `external.c` enc_big.
-        ReprView::BigInt(n) => Ok(num_bigint_to_etf(n)),
-
-        // NEWER_REFERENCE_EXT (tag 90). The canonical `erly_symbols::Ref` is
-        // carried verbatim (ADR 0004).
-        ReprView::Ref(r) => Ok(EtfTerm::Reference(r.to_erly())),
-
-        // V4_PORT_EXT (tag 120). The canonical `erly_symbols::Port` carried
-        // verbatim (ADR 0004).
-        ReprView::Port(p) => Ok(EtfTerm::Port(p.to_erly())),
-
-        // MAP_EXT (tag 116). Keys and values converted recursively. DREAM
-        // stores map pairs in term-sorted key order; OTP's map iteration order
-        // is implementation-defined, so the emitted pair order is a documented
-        // BEAM-safe choice. OTP source: `external.c` enc_term MAP_EXT arm.
-        ReprView::Map(sm) => {
-            let converted: Result<Vec<(EtfTerm, EtfTerm)>, PgBifError> = sm
-                .iter()
-                .map(|(k, v)| Ok((dream_to_etf_group(k)?, dream_to_etf_group(v)?)))
-                .collect();
-            Ok(EtfTerm::Map(converted?))
-        }
-        ReprView::HamtMap(hamt) => {
-            // Large map: encode in sorted-key order for deterministic ETF output.
-            let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
-            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            let converted: Result<Vec<(EtfTerm, EtfTerm)>, PgBifError> = pairs
-                .iter()
-                .map(|(k, v)| Ok((dream_to_etf_group(k)?, dream_to_etf_group(v)?)))
-                .collect();
-            Ok(EtfTerm::Map(converted?))
-        }
-
-        // Funs are not faithfully ETF-encodable from DREAM's representation:
-        // NEW_FUN_EXT carries a 16-byte MD5 `uniq` over the compiled fun body
-        // and the creator pid (`external.c` enc_term NEW_FUN_EXT; erly-etf
-        // `write_new_fun`), neither of which `FunClosure` tracks. Fabricating
-        // them would emit bytes that diverge from C BEAM for the same fun, a
-        // silent BEAM-compat violation. A fun group name is exotic in practice
-        // (Phoenix.PubSub uses atoms/binaries), so this stays an error rather
-        // than a fabricated encoding.
-        ReprView::Fun(_) => Err(PgBifError::UnsupportedGroupShape("Fun")),
-
-        // Resources are DREAM-internal (NIF-style opaque handles) with no OTP
-        // ETF representation -- OTP's `erts_encode_ext` fails on them too.
-        ReprView::Resource(_) => Err(PgBifError::UnsupportedGroupShape("Resource")),
-
-        // NonValue is an internal sentinel and must never be serialised.
-        ReprView::NonValue => Err(PgBifError::UnsupportedGroupShape("NonValue")),
-
-        // A binary match context is a transient internal interpreter value and
-        // must never be serialised.
-        ReprView::MatchContext(_) => Err(PgBifError::UnsupportedGroupShape("MatchContext")),
-
-        // A sub-byte bitstring group name is encodable as BIT_BINARY_EXT
-        // (tag 77); wiring that path is bit-binary chunk 5 (the ETF consumer-
-        // surface sweep). The canonical-repr invariant means no sub-byte
-        // BitBinary can exist as of chunk 1, so this is unreachable; it returns
-        // the same shaped error as the other not-yet-encoded shapes until
-        // chunk 5 lands.
-        ReprView::BitBinary(_) => Err(PgBifError::UnsupportedGroupShape("BitBinary")),
-        // Native records (OTP 29 typed records) are not `pg`-group-encodable.
-        ReprView::NativeRecord(_) => Err(PgBifError::UnsupportedGroupShape("NativeRecord")),
-    }
+    Ok(dreamvm_etf::dream_to_etf(term)?)
 }
 
-/// Convert a `num_bigint::BigInt` to an `erly_etf::Term::BigInt`.
+/// Encode a `Group` argument for one of the read-only pg BIFs.
 ///
-/// erly-etf's encoder selects SMALL_BIG_EXT (tag 110) when the digit count
-/// fits in u8, else LARGE_BIG_EXT (tag 111); the body is a sign byte plus
-/// little-endian base-256 magnitude in both cases.
-fn num_bigint_to_etf(n: &num_bigint::BigInt) -> EtfTerm {
-    use num_bigint::Sign as NumSign;
-    let (sign, bytes) = n.to_bytes_le();
-    let etf_sign = match sign {
-        NumSign::Minus => erly_etf::Sign::Negative,
-        // Plus and NoSign (zero) are both positive on the wire.
-        NumSign::Plus | NumSign::NoSign => erly_etf::Sign::Positive,
-    };
-    EtfTerm::BigInt(erly_etf::BigInt {
-        sign: etf_sign,
-        digits: bytes,
-    })
+/// Returns `None` when the group term has no ETF encoding, which the caller
+/// answers with `[]` rather than raising.
+///
+/// OTP's `get_members/2` and `get_local_members/2` carry no clause guard and
+/// wrap their whole ETS read in `catch error:badarg -> []`
+/// (`lib/kernel/src/pg.erl`), so no group argument can raise out of them. `[]`
+/// is also the true answer for DREAM: a group name that does not encode is a
+/// group name `join/3` could never have registered, so it has no members.
+pub fn dream_to_etf_group_for_read(term: &Term) -> Option<EtfTerm> {
+    dream_to_etf_group(term).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -268,9 +95,7 @@ pub(crate) fn etf_pids_to_dream_list_in_domain(
 ) -> Result<Term, PgBifError> {
     let mut acc = Term::nil();
     for pid in pids.into_iter().rev() {
-        let pid = identity_domain
-            .classify_pid(pid, None)
-            .map_err(|_| PgBifError::UnsupportedGroupShape("invalid Pid identity"))?;
+        let pid = identity_domain.classify_pid(pid, None)?;
         acc = Term::cons(Term::pid(pid), acc);
     }
     Ok(acc)
@@ -323,9 +148,10 @@ pub(crate) fn etf_groups_to_dream_list_in_domain(
 /// Convert a single `erly_etf::Term` group name to a `dreamvm_term::Term`.
 ///
 /// The inverse of [`dream_to_etf_group`]: every shape the encoder emits decodes
-/// here, so a group key survives the round-trip. `Fun` / `Export` group keys
-/// are the one gap (NEW_FUN_EXT decode is not supported); they raise
-/// [`PgBifError::UnsupportedGroupShape`].
+/// back here, so a group key survives a `which_groups/1` / `monitor_scope/1`
+/// round-trip. Delegates to the canonical
+/// [`dreamvm_etf::etf_to_dream_in_domain`], which classifies peer identities
+/// under this VM's identity domain.
 pub(crate) fn etf_to_dream_group_in_domain(
     etf: &EtfTerm,
     atom_table: &AtomTable,
@@ -334,117 +160,19 @@ pub(crate) fn etf_to_dream_group_in_domain(
     etf_to_dream_group_in(etf, atom_table, Some(identity_domain))
 }
 
+/// Decode a group name, optionally under a VM identity domain.
+///
+/// Without a domain, peer identities stay External (the sidecar-scope path);
+/// with one, exact-current identities become Internal capabilities.
 fn etf_to_dream_group_in(
     etf: &EtfTerm,
     atom_table: &AtomTable,
     identity_domain: Option<&VmIdentityDomain>,
 ) -> Result<Term, PgBifError> {
-    match etf {
-        EtfTerm::Nil => Ok(Term::nil()),
-
-        EtfTerm::SmallInteger(n) => Ok(Term::int(*n as i64)),
-
-        EtfTerm::Integer(n) => Ok(Term::int(*n as i64)),
-
-        EtfTerm::Atom(a) => {
-            let idx = intern_atom(a, atom_table)?;
-            Ok(Term::atom_indexed(idx))
-        }
-
-        EtfTerm::Binary(bytes) => Ok(Term::binary(bytes.clone())),
-
-        EtfTerm::Pid(p) => Ok(Term::pid(match identity_domain {
-            Some(domain) => domain
-                .classify_pid(p.clone(), None)
-                .map_err(|_| PgBifError::UnsupportedGroupShape("invalid Pid identity"))?,
-            None => DreamPid::external(p.clone()),
-        })),
-
-        EtfTerm::Tuple(elems) => {
-            let converted: Result<Vec<Term>, PgBifError> = elems
-                .iter()
-                .map(|e| etf_to_dream_group_in(e, atom_table, identity_domain))
-                .collect();
-            Ok(Term::tuple(converted?))
-        }
-
-        EtfTerm::List { elements, tail } => {
-            let tail_term = etf_to_dream_group_in(tail, atom_table, identity_domain)?;
-            let head_terms: Result<Vec<Term>, PgBifError> = elements
-                .iter()
-                .map(|e| etf_to_dream_group_in(e, atom_table, identity_domain))
-                .collect();
-            let mut result = tail_term;
-            for h in head_terms?.into_iter().rev() {
-                result = Term::cons(h, result);
-            }
-            Ok(result)
-        }
-
-        EtfTerm::Float(f) => Ok(Term::float(f.value())),
-
-        EtfTerm::BigInt(b) => {
-            use num_bigint::{BigInt, Sign};
-            let sign = match b.sign {
-                erly_etf::Sign::Positive => Sign::Plus,
-                erly_etf::Sign::Negative => Sign::Minus,
-            };
-            let n = BigInt::from_bytes_le(sign, &b.digits);
-            // Demote to Int when the value fits in i64, matching OTP's
-            // small-integer normalisation. Term::bigint_or_int enforces the
-            // invariant that Repr::BigInt only holds values outside i64 range.
-            // OTP source: `external.c` dec_term tag 110, IS_SSMALL check.
-            Ok(Term::bigint_or_int(n))
-        }
-
-        EtfTerm::Reference(r) => Ok(Term::reference(match identity_domain {
-            Some(domain) => domain
-                .classify_ref(r.clone(), None)
-                .map_err(|_| PgBifError::UnsupportedGroupShape("invalid Reference identity"))?,
-            None => DreamRef::external(r.clone()),
-        })),
-
-        // V4_PORT_EXT (tag 120) -> Repr::Port. The encode path emits ports for
-        // `Repr::Port` group keys, so the decode path must rebuild them or a
-        // port group key would be lost from `which_groups/1` / `monitor_scope/1`.
-        EtfTerm::Port(p) => Ok(Term::port(match identity_domain {
-            Some(domain) => domain
-                .classify_port(p.clone(), None)
-                .map_err(|_| PgBifError::UnsupportedGroupShape("invalid Port identity"))?,
-            None => dreamvm_term::Port::external(p.clone()),
-        })),
-
-        // MAP_EXT (tag 116) -> a DREAM map. Keys and values decode recursively;
-        // `Term::map_from_pairs` re-imposes DREAM's term-sorted key order (the
-        // same canonical order the encode path reads from), so a map group key
-        // round-trips. OTP returns map group keys verbatim from `which_groups/1`
-        // (`pg.erl` `-type group() :: term().`).
-        EtfTerm::Map(pairs) => {
-            let mut converted = Vec::with_capacity(pairs.len());
-            for (k, v) in pairs {
-                converted.push((
-                    etf_to_dream_group_in(k, atom_table, identity_domain)?,
-                    etf_to_dream_group_in(v, atom_table, identity_domain)?,
-                ));
-            }
-            Ok(Term::map_from_pairs(converted))
-        }
-
-        _ => Err(PgBifError::UnsupportedGroupShape(
-            "unsupported ETF group shape",
-        )),
-    }
-}
-
-/// Intern an `erly_symbols::Atom` into the DREAM atom table.
-///
-/// # Errors
-///
-/// Returns `Err(PgBifError::AtomTableFull)` if the atom table is at capacity.
-pub fn intern_atom(atom: &ErlAtom, atom_table: &AtomTable) -> Result<AtomIndex, PgBifError> {
-    atom_table
-        .intern(atom.as_str())
-        .map_err(|_| PgBifError::AtomTableFull)
+    Ok(match identity_domain {
+        Some(domain) => dreamvm_etf::etf_to_dream_in_domain(etf, atom_table, domain, None)?,
+        None => dreamvm_etf::etf_to_dream(etf, atom_table)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -604,9 +332,5 @@ pub fn erl_ref_to_dream(
     ref_: &ErlRef,
     identity_domain: &VmIdentityDomain,
 ) -> Result<DreamRef, PgBifError> {
-    identity_domain
-        .classify_ref(ref_.clone(), None)
-        .map_err(|error| {
-            PgBifError::Host(format!("invalid pg host subscription reference: {error}"))
-        })
+    Ok(identity_domain.classify_ref(ref_.clone(), None)?)
 }

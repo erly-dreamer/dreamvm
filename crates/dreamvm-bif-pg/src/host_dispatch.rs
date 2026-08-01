@@ -35,9 +35,9 @@ use erly_symbols::Atom as ErlAtom;
 
 use crate::error::PgBifError;
 use crate::term_conv::{
-    dream_to_etf_group, erl_ref_to_dream, etf_groups_to_dream_list_in_domain,
-    etf_pids_to_dream_list_in_domain, etf_to_dream_group_in_domain, extract_pids, extract_ref,
-    extract_scope_atom,
+    dream_to_etf_group, dream_to_etf_group_for_read, erl_ref_to_dream,
+    etf_groups_to_dream_list_in_domain, etf_pids_to_dream_list_in_domain,
+    etf_to_dream_group_in_domain, extract_pids, extract_ref, extract_scope_atom,
 };
 
 // ---------------------------------------------------------------------------
@@ -407,7 +407,7 @@ impl PgHostBifDispatch {
     /// `try`/`catch` shape).
     fn bif_get_members(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
-        let Some((scope, group)) = self.optional_scope_group(args)? else {
+        let Some((scope, group)) = self.optional_scope_group(args) else {
             return Ok(NativeOutcome::Return(Term::nil()));
         };
         let identity_domain = self.identity_domain.clone();
@@ -426,7 +426,7 @@ impl PgHostBifDispatch {
     /// only, from the merged overlay. A non-atom Scope yields `[]`.
     fn bif_get_local_members(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
-        let Some((scope, group)) = self.optional_scope_group(args)? else {
+        let Some((scope, group)) = self.optional_scope_group(args) else {
             return Ok(NativeOutcome::Return(Term::nil()));
         };
         let identity_domain = self.identity_domain.clone();
@@ -468,20 +468,20 @@ impl PgHostBifDispatch {
     // helpers
     // -----------------------------------------------------------------------
 
-    /// Shared `get_members` / `get_local_members` argument handling: a non-atom
-    /// Scope yields `Ok(None)` (the caller returns `[]`), an atom Scope decodes
-    /// the group into ETF and is returned alongside it so the read routes to the
-    /// named scope's overlay. Mirrors OTP's guard-free `try`/`catch` behaviour.
-    fn optional_scope_group(
-        &self,
-        args: &[Term],
-    ) -> Result<Option<(ErlAtom, erly_etf::Term)>, Exception> {
+    /// Shared `get_members` / `get_local_members` argument handling: `None`
+    /// means the caller returns `[]`, an atom Scope plus an encodable group is
+    /// returned so the read routes to the named scope's overlay.
+    ///
+    /// Mirrors OTP's guard-free `try`/`catch`: neither a non-atom Scope nor an
+    /// unencodable Group can raise out of these two BIFs
+    /// (`lib/kernel/src/pg.erl` `get_members/2`, `get_local_members/2`).
+    fn optional_scope_group(&self, args: &[Term]) -> Option<(ErlAtom, erly_etf::Term)> {
         let ReprView::Atom(idx) = args[0].view() else {
-            return Ok(None);
+            return None;
         };
         let scope = idx.atom().clone();
-        let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
-        Ok(Some((scope, group)))
+        let group = dream_to_etf_group_for_read(&args[1])?;
+        Some((scope, group))
     }
 }
 

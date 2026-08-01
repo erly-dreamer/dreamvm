@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_pg::term_conv::{
-    dream_to_etf_group, etf_groups_to_dream_list, etf_pids_to_dream_list, extract_scope_atom,
+    dream_to_etf_group, dream_to_etf_group_for_read, etf_groups_to_dream_list,
+    etf_pids_to_dream_list, extract_scope_atom,
 };
 use dreamvm_bif_pg::{PgBifDispatch, PgScope};
 use dreamvm_error::{Class, NativeOutcome};
@@ -242,12 +243,23 @@ fn dream_to_etf_group_atom() {
     assert_eq!(etf, etf_atom("workers"));
 }
 
-/// Integer term converts to ETF Integer.
+/// A small integer takes OTP's canonical SMALL_INTEGER_EXT wire shape.
+///
+/// `erly_etf::Term` compares and hashes by variant, and the pg host keys its
+/// group table by that term, so a group name minted here must land on the same
+/// key as the same group name decoded from a peer. OTP encodes `42` as
+/// SMALL_INTEGER_EXT (`term_to_binary(42)` is `<<131,97,42>>`), so the encoder
+/// has to as well or `pg:join(Scope, 42, Pid)` on DREAM and on a C BEAM peer
+/// would address two different groups.
 #[test]
 fn dream_to_etf_group_integer() {
     let t = Term::int(42);
     let etf = dream_to_etf_group(&t).expect("convert integer group");
-    assert_eq!(etf, EtfTerm::Integer(42));
+    assert_eq!(etf, EtfTerm::SmallInteger(42));
+
+    // Above the SMALL_INTEGER_EXT byte range, INTEGER_EXT.
+    let etf = dream_to_etf_group(&Term::int(300)).expect("convert integer group");
+    assert_eq!(etf, EtfTerm::Integer(300));
 }
 
 /// Fixed-width integers outside INTEGER_EXT use one canonical magnitude.
@@ -305,17 +317,31 @@ fn dream_to_etf_group_proper_list() {
         EtfTerm::List { elements, tail } => {
             assert_eq!(elements.len(), 2);
             assert_eq!(elements[0], etf_atom("workers"));
-            assert_eq!(elements[1], EtfTerm::Integer(42));
+            assert_eq!(elements[1], EtfTerm::SmallInteger(42));
             assert_eq!(tail.as_ref(), &EtfTerm::Nil);
         }
         other => panic!("expected List, got {other:?}"),
     }
 }
 
+/// The read-only group encoder answers `None` instead of an error.
+///
+/// `get_members/2` / `get_local_members/2` turn that into `[]`, matching OTP's
+/// guard-free `try`/`catch` (`lib/kernel/src/pg.erl`).
+#[test]
+fn dream_to_etf_group_for_read_is_none_for_an_unencodable_group() {
+    assert!(dream_to_etf_group_for_read(&Term::NON_VALUE).is_none());
+    assert_eq!(
+        dream_to_etf_group_for_read(&atom_term("workers")),
+        Some(etf_atom("workers")),
+        "an encodable group still encodes"
+    );
+}
+
 /// DREAM-internal sentinel (NonValue) returns UnsupportedGroupShape.
 ///
-/// Most term shapes are valid `group()` names and now convert (Float, BigInt,
-/// Ref, Port, Map -- see the F-0003 tests below). The `NonValue` sentinel has
+/// Every Erlang term is a valid `group()` name and converts through the
+/// canonical converter. The `NonValue` sentinel is not an Erlang term: it has
 /// no OTP equivalent and must never be serialised, so it remains an error.
 #[test]
 fn dream_to_etf_group_non_value_is_unsupported() {
@@ -324,9 +350,11 @@ fn dream_to_etf_group_non_value_is_unsupported() {
     assert!(
         matches!(
             err,
-            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape("NonValue")
+            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape(
+                dreamvm_bif_pg::EtfError::UnsupportedTermShape { .. }
+            )
         ),
-        "expected UnsupportedGroupShape(NonValue), got {err:?}"
+        "expected UnsupportedGroupShape(UnsupportedTermShape), got {err:?}"
     );
 }
 
@@ -655,7 +683,11 @@ fn pg_bif_error_scope_not_atom_maps_to_badarg() {
 /// UnsupportedGroupShape maps to error:badarg.
 #[test]
 fn pg_bif_error_unsupported_shape_maps_to_badarg() {
-    let err = dreamvm_bif_pg::PgBifError::UnsupportedGroupShape("Float");
+    let err = dreamvm_bif_pg::PgBifError::UnsupportedGroupShape(
+        dreamvm_bif_pg::EtfError::UnsupportedTermShape {
+            reason: "non-finite float cannot be encoded in ETF",
+        },
+    );
     let exc = err.into_exception();
     let msg = format!("{exc:?}");
     assert!(
@@ -873,9 +905,13 @@ fn dream_to_etf_group_non_finite_float_is_unsupported() {
     assert!(
         matches!(
             err,
-            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape("non-finite Float")
+            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape(
+                dreamvm_bif_pg::EtfError::UnsupportedTermShape {
+                    reason: "non-finite float cannot be encoded in ETF"
+                }
+            )
         ),
-        "expected UnsupportedGroupShape(non-finite Float), got {err:?}"
+        "expected UnsupportedGroupShape(non-finite float), got {err:?}"
     );
 }
 
@@ -938,7 +974,7 @@ fn dream_to_etf_group_map_converts() {
         EtfTerm::Map(pairs) => {
             assert_eq!(pairs.len(), 1);
             assert_eq!(pairs[0].0, etf_atom("workers"));
-            assert_eq!(pairs[0].1, EtfTerm::Integer(1));
+            assert_eq!(pairs[0].1, EtfTerm::SmallInteger(1));
         }
         other => panic!("expected Map, got {other:?}"),
     }
@@ -994,35 +1030,83 @@ fn etf_to_dream_group_round_trips_port_key() {
     }
 }
 
-/// Fun group name stays unsupported: NEW_FUN_EXT needs an MD5 uniq + creator
-/// pid that DREAM's FunClosure does not carry, so a faithful encoding is
-/// impossible.
+/// A fun is a legal group name on OTP, so a complete closure encodes.
+///
+/// OTP 29.0.1, verified directly:
+///
+/// ```erlang
+/// {ok, _} = pg:start_link(s), F = fun() -> ok end,
+/// ok = pg:join(s, F, self()), [_] = pg:get_members(s, F).
+/// ```
+///
+/// `pg:join/3` and `pg:get_members/2` carry no guard on the group argument and
+/// `-type group() :: term().`, so DREAM must encode a fun rather than raise.
 #[test]
-fn dream_to_etf_group_fun_is_unsupported() {
-    use dreamvm_term::FunClosure;
-    let module = atom_index("m");
-    let function = atom_index("f");
-    let closure = FunClosure {
-        module,
-        function,
+fn dream_to_etf_group_complete_fun_converts() {
+    let t = Term::fun(local_closure(
+        Some(Box::new([0x5a; 16])),
+        Some(test_creator()),
+    ));
+    let etf = dream_to_etf_group(&t).expect("a complete local closure is a valid group name");
+    match &etf {
+        EtfTerm::NewFun(fun) => {
+            assert_eq!(
+                fun.uniq, [0x5a; 16],
+                "module MD5 travels as NEW_FUN_EXT uniq"
+            );
+            assert_eq!(fun.arity, 0);
+        }
+        other => panic!("expected NEW_FUN_EXT for a local fun group, got {other:?}"),
+    }
+}
+
+/// A closure that lost its module MD5 has no faithful NEW_FUN_EXT encoding.
+///
+/// `new_uniq` is the 16-byte MD5 NEW_FUN_EXT carries as `Uniq`. Synthesising
+/// one would emit bytes that diverge from C BEAM for the same fun, so the
+/// converter fails loud instead.
+#[test]
+fn dream_to_etf_group_fun_without_module_md5_is_unsupported() {
+    let t = Term::fun(local_closure(None, Some(test_creator())));
+    let err = dream_to_etf_group(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape(
+                dreamvm_bif_pg::EtfError::UnsupportedTermShape { .. }
+            )
+        ),
+        "expected UnsupportedGroupShape(UnsupportedTermShape), got {err:?}"
+    );
+}
+
+/// A local closure for the fun group-name tests.
+fn local_closure(
+    new_uniq: Option<Box<[u8; 16]>>,
+    creator: Option<dreamvm_term::Pid>,
+) -> dreamvm_term::FunClosure {
+    dreamvm_term::FunClosure {
+        module: atom_index("m"),
+        function: atom_index("f"),
         arity: 0,
         fun_label: 0,
         env: vec![],
         index: 0,
         old_uniq: 0,
-        new_uniq: None,
+        new_uniq,
         kind: dreamvm_term::FunKind::Local,
-        creator: None,
-    };
-    let t = Term::fun(closure);
-    let err = dream_to_etf_group(&t).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            dreamvm_bif_pg::PgBifError::UnsupportedGroupShape("Fun")
-        ),
-        "expected UnsupportedGroupShape(Fun), got {err:?}"
-    );
+        creator,
+    }
+}
+
+/// The VM identity a well-formed local closure carries.
+fn test_creator() -> dreamvm_term::Pid {
+    dreamvm_term::Pid::external(ErlPid::new(
+        "nonode@nohost".parse().expect("valid node atom"),
+        7,
+        0,
+        0,
+    ))
 }
 
 // ---------------------------------------------------------------------------
