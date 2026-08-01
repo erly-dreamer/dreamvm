@@ -73,10 +73,17 @@ pub fn bif_decode_packet_3(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    // Bin must be a binary (nil is the empty buffer for convenience).
+    // `Bin` must be a whole-byte binary. OTP guards `is_bitstring(BIF_ARG_2)`
+    // and then requires byte alignment to extract the bytes, so `[]` -- which
+    // is not a bitstring -- and a partial-byte bitstring are both `badarg`.
+    // Probed on the pinned OTP 29.0.1: `erlang:decode_packet(raw, [], [])` and
+    // `erlang:decode_packet(raw, <<1:4>>, [])` are both `error:badarg`.
+    // Accepting `[]` as an empty buffer meant a caller who reached for the
+    // charlist form got `{ok, <<>>, <<>>}` on DREAM and a crash on OTP.
+    //
+    // OTP source: `erts/emulator/beam/erl_bif_port.c` `decode_packet_3`.
     let bytes: Vec<u8> = match bin_term.view() {
         ReprView::Binary(b) => b.to_vec(),
-        ReprView::Nil => Vec::new(),
         _ => return Err(Exception::badarg_no_interner()),
     };
 

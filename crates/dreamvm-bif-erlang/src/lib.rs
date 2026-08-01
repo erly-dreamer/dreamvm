@@ -104,6 +104,7 @@ mod erts_debug;
 mod erts_internal;
 mod exc;
 pub mod export_registry;
+mod extensions;
 mod int_fast;
 pub(crate) mod io_format;
 // VM-owned state named by `erlang:prepare_loading/2` reference handles.

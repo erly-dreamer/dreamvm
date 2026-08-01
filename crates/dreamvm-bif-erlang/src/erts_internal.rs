@@ -1387,7 +1387,14 @@ pub fn bif_erts_internal_system_monitor_1(session: Term) -> Result<Term, Excepti
 /// Writes to the current VM's legacy monitor store. Custom-session storage is
 /// tracked separately in the backlog.
 ///
-/// OTP source: `erlang.erl::system_monitor/2` -> `erts_internal:system_monitor(legacy, Pid, Opts)`.
+/// This is the seam `erlang:system_monitor/1,2` funnel through in OTP, so it
+/// shares their body ([`crate::trace::apply_system_monitor`]) rather than
+/// carrying a second, looser copy of the rules: previously this entry point
+/// stored its `Options` without validating them at all, so an option list the
+/// `erlang:` arity rejected was accepted here.
+///
+/// OTP source: `erlang.erl::system_monitor/2` -> `erts_internal:system_monitor(legacy, Pid, Opts)`,
+/// whose C body is `erl_bif_trace.c` `system_monitor/4`.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "system_monitor",
@@ -1403,19 +1410,7 @@ pub fn bif_erts_internal_system_monitor_3(
     table: &mut dreamvm_process::ProcessTable,
 ) -> Result<Term, Exception> {
     validate_monitor_session(&session)?;
-    if matches!(opts.view(), ReprView::Nil) {
-        return Ok(crate::trace::set_system_monitor(None, Term::nil()));
-    }
-    match pid.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
-            Ok(crate::trace::set_system_monitor(None, Term::nil()))
-        }
-        ReprView::Pid(p) => Ok(crate::trace::set_system_monitor(
-            Some(crate::trace::live_local_pid(table, p)?),
-            opts,
-        )),
-        _ => Err(Exception::badarg_no_interner()),
-    }
+    crate::trace::apply_system_monitor(&pid, &opts, table)
 }
 
 fn validate_monitor_session(session: &Term) -> Result<(), Exception> {

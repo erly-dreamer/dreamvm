@@ -50,9 +50,11 @@ use libz_sys::{
     zlibVersion,
 };
 
-/// zlib `memLevel`. Mirrors OTP's `?DEFAULT_MEMLEVEL`; required for
-/// byte-identity with OTP.
-const DEFAULT_MEM_LEVEL: c_int = 8;
+/// zlib `memLevel`. Mirrors OTP's `?DEFAULT_MEMLEVEL`, the value
+/// `deflateInit/1,2` supply; `deflateInit/6` forwards the caller's. Required
+/// for byte-identity with OTP -- memLevel selects zlib's internal hash-table
+/// size and changes the compressed output.
+pub(crate) const DEFAULT_MEM_LEVEL: c_int = 8;
 
 /// zlib `windowBits` for the default zlib (header + Adler-32) format, used by
 /// `deflateInit/1,2`. Mirrors OTP's `?DEFAULT_WBITS`.
@@ -115,7 +117,12 @@ unsafe impl Send for RawDeflate {}
 impl RawDeflate {
     /// Initialise a deflate stream. `window_bits` follows zlib's convention:
     /// positive = zlib (header + Adler-32), negative = raw, `+16` = gzip.
-    pub(crate) fn new(level: c_int, window_bits: c_int, strategy: c_int) -> Result<Self, ()> {
+    pub(crate) fn new(
+        level: c_int,
+        window_bits: c_int,
+        mem_level: c_int,
+        strategy: c_int,
+    ) -> Result<Self, ()> {
         let mut strm: Box<MaybeUninit<z_stream>> = Box::new(MaybeUninit::zeroed());
         let p = strm.as_mut_ptr();
         // SAFETY: `p` points at a zeroed, heap-stable z_stream (zalloc/zfree NULL
@@ -127,7 +134,7 @@ impl RawDeflate {
                 level,
                 Z_DEFLATED,
                 window_bits,
-                DEFAULT_MEM_LEVEL,
+                mem_level,
                 strategy,
                 zlibVersion(),
                 size_of::<z_stream>() as c_int,

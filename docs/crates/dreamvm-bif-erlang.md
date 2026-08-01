@@ -100,6 +100,17 @@ OTP's file layout exactly:
   Text-to-integer conversion accepts the complete BEAM integer domain but
   retains OTP's architecture-sized bignum ceiling: oversized list and binary
   representations raise `system_limit` after sign and leading-zero handling.
+  `binary:copy/2` reads its count with OTP's `term_to_Uint` bound (up to
+  `2^64 - 1`; wider is `badarg`) and raises `system_limit` when the result's
+  bit length would reach `ERTS_UINT_MAX` -- never a wrapped length or an
+  allocator abort. Every `crc32*` / `adler32*` integer argument, including the
+  `Len2` of the `*_combine/3` pair, must fit 32 unsigned bits.
+  `adler32_combine/3` short-circuits `Len2 = 0` to `Adler1`, because zlib's
+  `adler32_combine_` folds `(adler2 & 0xffff) - 1` in unconditionally and OTP
+  carries an explicit C workaround for it; `crc32_combine/3` needs no such
+  shortcut. `erlang:decode_packet/3` requires a whole-byte binary subject --
+  OTP guards `is_bitstring/1` and then byte alignment, so both `[]` and a
+  partial-byte bitstring are `badarg`.
 - `process` owns process-table operations such as spawn, send, links, monitors,
   timers, registration, process flags, and process introspection. Its
   `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` paths accept only
@@ -126,6 +137,14 @@ OTP's file layout exactly:
 - `trace`, `seq_trace`, `system_profile`, `scheduler_wall_time`, `msacc`,
   `erts_internal`, `erts_debug`, and debugger modules provide the runtime
   observability surface over `dreamvm-trace` and scheduler-owned state.
+  `erlang:system_monitor/1,2` and `erts_internal:system_monitor/3` share one
+  body, because in OTP the first two funnel through the third. Its two clearing
+  paths are easy to miss: `undefined` is a legal *receiver*, and so is an empty
+  option list whatever the receiver -- and because clearing rewrites both
+  arguments before the validation loop runs, neither the receiver nor the
+  options are checked once clearing is selected. `erlang:system_monitor/1`'s
+  tuple clause does not require a pid either, so `{undefined, Options}` clears.
+  The one guard that runs first is `Options` being a list or `[]`.
 - `re`, `zlib_mod`, `prim_buffer`, `prim_tty`, and `io_format` implement
   stateful or host-facing runtime modules using explicit resources.
   `io_format` converts DREAM terms through the generic erly formatter with an
@@ -164,8 +183,12 @@ worklist. It checks an external fun before its captured environment and visits
 tuple, list, map, and record children in the same short-circuit order as the
 recursive definition, without consuming native stack per nesting level. Direct
 BIF and NIF decoding retains the 32 MiB default size bound but has no default
-depth ceiling. `erlang:binary_to_term/2` can still select an explicit
-`{max_term_depth, N}` bound.
+depth ceiling. `erlang:binary_to_term/2` can select an explicit
+`{max_term_depth, N}` or `{max_term_size, M}` bound *only* on a VM constructed
+with the `dream_extensions` capability (ADR 0037). OTP's option list is exactly
+`safe | used` and rejects anything else, so a default VM rejects these two the
+same way; without the gate, code written against DREAM would pass an option
+that crashes on production OTP.
 
 The helper accepts uncompressed `LOCAL_EXT` only when its block hash matches
 the exact VM identity domain supplied by the calling environment. It preserves
@@ -284,6 +307,21 @@ The native tests exercise fragmented headers, resets, dictionaries, reused
 streams, and incomplete endings. `dream_file_compressed_diff` compares the
 same streaming state machines with the pinned OTP release, including gzip and
 zlib reuse on one auto-detect resource.
+
+Argument rejection follows `zlib.erl`'s `arg_*/1` family, not `badarg`. Each of
+`arg_level`, `arg_method`, `arg_bitsz`, `arg_mem`, `arg_strategy`, `arg_flush`,
+and `arg_eos_behavior` is total: its catch-all clause raises a descriptor atom
+(`bad_compression_level`, `bad_compression_method`, `bad_windowbits`,
+`bad_memlevel`, `bad_compression_strategy`, `bad_flush_mode`,
+`bad_eos_behavior`) naming the offending option, and a non-atom is not a
+special case -- it reaches the same clause an unrecognised atom does.
+`deflateInit/6` validates in the wrapper's argument order, so the first invalid
+option is the one that names itself.
+
+`MemLevel` is forwarded to `deflateInit2`, not just validated. It selects
+zlib's internal hash-table size and therefore changes the compressed bytes;
+`tests/oracles/zlib_memlevel.txt` pins OTP's output at each of the nine legal
+levels.
 
 ## Regular expressions
 
@@ -423,8 +461,9 @@ The most useful focused suites are:
   runs the CRC32 observable projection unchanged on pinned C BEAM and DREAM;
 - `arith_bifs`, `cmp_bifs`, `type_test_bifs`, `data_bifs`, and the integer,
   binary, iolist, math, and string differential sweeps for term behavior;
-- `zlib_oracle`, `zlib_edge_gaps`, and `zlib_deflate_params_oracle` for stream
-  compatibility;
+- `zlib_oracle`, `zlib_edge_gaps`, `zlib_deflate_params_oracle`, and
+  `zlib_arg_family` for stream compatibility, argument rejection, and MemLevel
+  byte-identity;
 - `re_oracle`, `re_differential_sweep`, and
   `re_c_pcre2_differential` for regex behavior;
 - `process_introspection_differential`, `erts_internal_bifs`,

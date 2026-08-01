@@ -76,8 +76,8 @@ use std::io::Read;
 use std::os::raw::c_int;
 
 use crate::zlib_deflate_ffi::{
-    DEFAULT_WINDOW_BITS, DeflateFlush, LEVEL_DEFAULT, RawDeflate, STRATEGY_DEFAULT,
-    STRATEGY_FILTERED, STRATEGY_HUFFMAN_ONLY, STRATEGY_RLE,
+    DEFAULT_MEM_LEVEL, DEFAULT_WINDOW_BITS, DeflateFlush, LEVEL_DEFAULT, RawDeflate,
+    STRATEGY_DEFAULT, STRATEGY_FILTERED, STRATEGY_HUFFMAN_ONLY, STRATEGY_RLE,
 };
 
 use dreamvm_error::Exception;
@@ -165,42 +165,94 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// Level / flush argument parsing
+// The `arg_*` argument family
+//
+// Every `zlib` entry point routes its options through a small `arg_X/1` helper
+// in `erts/preloaded/src/zlib.erl` before the NIF sees them, and each of those
+// helpers is TOTAL: its last clause is a bare `arg_X(_) -> erlang:error(Atom)`
+// with a descriptor atom naming the offending option. There is no `badarg`
+// anywhere in the family, and a non-atom is not a special case -- it falls into
+// the same catch-all clause an unrecognised atom does.
+//
+//     arg_flush(_)         -> erlang:error(bad_flush_mode).
+//     arg_level(_)         -> erlang:error(bad_compression_level).
+//     arg_strategy(_)      -> erlang:error(bad_compression_strategy).
+//     arg_method(_)        -> erlang:error(bad_compression_method).
+//     arg_eos_behavior(_)  -> erlang:error(bad_eos_behavior).
+//     arg_bitsz(_)         -> erlang:error(bad_windowbits).
+//     arg_mem(_)           -> erlang:error(bad_memlevel).
+//
+// All seven probed on the pinned OTP 29.0.1, with both an unrecognised atom
+// and a non-atom for each.
 // ---------------------------------------------------------------------------
 
-/// Parse a compression level atom/integer to a zlib level `c_int`.
+/// `arg_level/1`: a compression level atom or integer to a zlib level `c_int`.
 ///
-/// OTP `arg_level`: `none` (0), `default` (`Z_DEFAULT_COMPRESSION` = -1),
-/// `best_speed` (1), `best_compression` (9), or any integer 0..9. `default`
-/// maps to -1 (not 6) to match OTP byte-for-byte; zlib resolves -1 to level 6.
-fn parse_level_int(level: &Term) -> Result<c_int, Exception> {
+/// `none` (0), `default` (`Z_DEFAULT_COMPRESSION` = -1), `best_speed` (1),
+/// `best_compression` (9), or any integer 0..9. `default` maps to -1 (not 6)
+/// to match OTP byte-for-byte; zlib resolves -1 to level 6.
+fn arg_level(level: &Term) -> Result<c_int, Exception> {
     match level.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "none" => Ok(0),
             "default" => Ok(LEVEL_DEFAULT),
             "best_speed" => Ok(1),
             "best_compression" => Ok(9),
-            _ => Err(badarg()),
+            _ => Err(zlib_error_atom(b"bad_compression_level")),
         },
         ReprView::Int(n) if (0..=9).contains(&n) => Ok(n as c_int),
-        _ => Err(badarg()),
+        _ => Err(zlib_error_atom(b"bad_compression_level")),
     }
 }
 
-/// Parse a compression strategy atom to a zlib strategy `c_int`.
-///
-/// OTP `arg_strategy`: `default`, `filtered`, `huffman_only`, `rle`. Any other
-/// atom raises `error:bad_compression_strategy`; a non-atom is `badarg`.
-fn parse_strategy_int(strategy: &Term) -> Result<c_int, Exception> {
+/// `arg_strategy/1`: `default`, `filtered`, `huffman_only`, or `rle`.
+fn arg_strategy(strategy: &Term) -> Result<c_int, Exception> {
     match strategy.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "default" => Ok(STRATEGY_DEFAULT),
             "filtered" => Ok(STRATEGY_FILTERED),
             "huffman_only" => Ok(STRATEGY_HUFFMAN_ONLY),
             "rle" => Ok(STRATEGY_RLE),
-            _ => Err(bad_compression_strategy()),
+            _ => Err(zlib_error_atom(b"bad_compression_strategy")),
         },
-        _ => Err(badarg()),
+        _ => Err(zlib_error_atom(b"bad_compression_strategy")),
+    }
+}
+
+/// `arg_method/1`: `deflated` is the only compression method zlib defines.
+///
+/// The argument was previously accepted and dropped, so
+/// `zlib:deflateInit(Z, 6, badmethod, 15, 8, default)` succeeded on DREAM and
+/// raised `bad_compression_method` on OTP.
+fn arg_method(method: &Term) -> Result<(), Exception> {
+    match method.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "deflated" => Ok(()),
+        _ => Err(zlib_error_atom(b"bad_compression_method")),
+    }
+}
+
+/// `arg_bitsz/1`: `8 =< Bits < 48` or `-15 =< Bits =< -8`.
+///
+/// The positive range spans plain zlib (8..15), gzip (`+16`), and
+/// auto-detect (`+32`); the negative range selects a raw stream.
+fn arg_bitsz(bits: &Term) -> Result<c_int, Exception> {
+    match bits.view() {
+        ReprView::Int(n) if (8..48).contains(&n) || (-15..=-8).contains(&n) => Ok(n as c_int),
+        _ => Err(zlib_error_atom(b"bad_windowbits")),
+    }
+}
+
+/// `arg_mem/1`: `1 =< Level =< 9`.
+///
+/// `MemLevel` is not cosmetic: it selects zlib's internal hash-table size and
+/// therefore changes the compressed bytes. Probed on the pinned OTP 29.0.1,
+/// compressing the same 88,000-byte input at `MemLevel` 1 and 9 produces 286
+/// and 259 bytes respectively -- so hardcoding 8 broke the byte-identity this
+/// module exists to hold.
+fn arg_mem(level: &Term) -> Result<c_int, Exception> {
+    match level.view() {
+        ReprView::Int(n) if (1..=9).contains(&n) => Ok(n as c_int),
+        _ => Err(zlib_error_atom(b"bad_memlevel")),
     }
 }
 
@@ -215,16 +267,17 @@ pub(crate) enum FlushKind {
     Finish,
 }
 
-fn parse_flush(flush_term: &Term) -> Result<FlushKind, Exception> {
+/// `arg_flush/1`.
+fn arg_flush(flush_term: &Term) -> Result<FlushKind, Exception> {
     match flush_term.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "none" => Ok(FlushKind::None),
             "sync" => Ok(FlushKind::Sync),
             "full" => Ok(FlushKind::Full),
             "finish" => Ok(FlushKind::Finish),
-            _ => Err(badarg()),
+            _ => Err(zlib_error_atom(b"bad_flush_mode")),
         },
-        _ => Err(badarg()),
+        _ => Err(zlib_error_atom(b"bad_flush_mode")),
     }
 }
 
@@ -639,9 +692,10 @@ fn make_deflate_stream(
     mode: ZlibMode,
     level: c_int,
     window_bits: c_int,
+    mem_level: c_int,
     strategy: c_int,
 ) -> Result<DeflateStream, Exception> {
-    let enc = RawDeflate::new(level, window_bits, strategy).map_err(|_| badarg())?;
+    let enc = RawDeflate::new(level, window_bits, mem_level, strategy).map_err(|_| badarg())?;
     Ok(DeflateStream {
         mode,
         enc,
@@ -671,6 +725,7 @@ pub fn bif_zlib_deflate_init_1(z: Term) -> Result<Term, Exception> {
         ZlibMode::Zlib,
         LEVEL_DEFAULT,
         DEFAULT_WINDOW_BITS,
+        DEFAULT_MEM_LEVEL,
         STRATEGY_DEFAULT,
     )?;
     install_deflate_stream(&z, ds)
@@ -683,8 +738,14 @@ pub fn bif_zlib_deflate_init_1(z: Term) -> Result<Term, Exception> {
 /// OTP: `deflateInit/2` calls `deflateInit(Z, Level, deflated, 15, 8, default)`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateInit", arity = 2, cost = 5)]
 pub fn bif_zlib_deflate_init_2(z: Term, level: Term) -> Result<Term, Exception> {
-    let level = parse_level_int(&level)?;
-    let ds = make_deflate_stream(ZlibMode::Zlib, level, DEFAULT_WINDOW_BITS, STRATEGY_DEFAULT)?;
+    let level = arg_level(&level)?;
+    let ds = make_deflate_stream(
+        ZlibMode::Zlib,
+        level,
+        DEFAULT_WINDOW_BITS,
+        DEFAULT_MEM_LEVEL,
+        STRATEGY_DEFAULT,
+    )?;
     install_deflate_stream(&z, ds)
 }
 
@@ -692,29 +753,40 @@ pub fn bif_zlib_deflate_init_2(z: Term, level: Term) -> Result<Term, Exception> 
 ///
 /// Full 6-argument deflate initializer.
 ///
-/// `Method` must be `deflated` (accepted, not separately validated). `MemLevel`
-/// is accepted but `8` (OTP default) is always used. `Strategy` and
-/// `WindowBits` ARE forwarded to the live `z_stream` (positive = zlib, negative
-/// = raw, 16+wbits = gzip).
+/// Every argument is validated and forwarded. OTP's wrapper is
+///
+/// ```erlang
+/// deflateInit(Z, Level, Method, WindowBits, MemLevel, Strategy) ->
+///     deflateInit_nif(Z, arg_level(Level), arg_method(Method),
+///                     arg_bitsz(WindowBits), arg_mem(MemLevel),
+///                     arg_strategy(Strategy)).
+/// ```
+///
+/// so each argument gets its own descriptor-atom error, and `MemLevel` reaches
+/// `deflateInit2` where it selects the internal hash-table size and therefore
+/// changes the compressed bytes.
+///
+/// `WindowBits` drives both the deflate format (passed straight to zlib) and
+/// the dictionary adler seed: raw streams use seed 0, see
+/// `deflateSetDictionary`.
 ///
 /// OTP source: `erts/preloaded/src/zlib.erl` `deflateInit/6`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateInit", arity = 6, cost = 5)]
 pub fn bif_zlib_deflate_init_6(
     z: Term,
     level: Term,
-    _method: Term,
+    method: Term,
     window_bits: Term,
-    _mem_level: Term,
+    mem_level: Term,
     strategy: Term,
 ) -> Result<Term, Exception> {
-    let level = parse_level_int(&level)?;
-    let strategy = parse_strategy_int(&strategy)?;
-    // Parse WindowBits: drives both the deflate format (passed straight to zlib)
-    // and the dictionary adler seed (raw streams use seed 0, see deflateSetDictionary).
-    let wbits: i32 = match window_bits.view() {
-        ReprView::Int(n) => n as i32,
-        _ => return Err(badarg()),
-    };
+    // Argument order matches the wrapper's, so the FIRST invalid option is the
+    // one whose descriptor atom is raised.
+    let level = arg_level(&level)?;
+    arg_method(&method)?;
+    let wbits = arg_bitsz(&window_bits)?;
+    let mem_level = arg_mem(&mem_level)?;
+    let strategy = arg_strategy(&strategy)?;
     let mode = if wbits < 0 {
         ZlibMode::Raw
     } else if wbits >= 16 {
@@ -722,7 +794,7 @@ pub fn bif_zlib_deflate_init_6(
     } else {
         ZlibMode::Zlib
     };
-    let ds = make_deflate_stream(mode, level, wbits as c_int, strategy)?;
+    let ds = make_deflate_stream(mode, level, wbits, mem_level, strategy)?;
     install_deflate_stream(&z, ds)
 }
 
@@ -823,7 +895,7 @@ pub fn bif_zlib_deflate_2(z: Term, data: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/zlib.erl` `deflate/3`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflate", arity = 3, cost = 20)]
 pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exception> {
-    let flush_kind = parse_flush(&flush)?;
+    let flush_kind = arg_flush(&flush)?;
     let input = flatten_iodata(&data)?;
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -933,10 +1005,7 @@ pub fn bif_zlib_inflate_init_1(z: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/zlib.erl` `inflateInit/2`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "inflateInit", arity = 2, cost = 5)]
 pub fn bif_zlib_inflate_init_2(z: Term, window_bits: Term) -> Result<Term, Exception> {
-    let wbits: i32 = match window_bits.view() {
-        ReprView::Int(n) => n as i32,
-        _ => return Err(badarg()),
-    };
+    let wbits = arg_bitsz(&window_bits)?;
     let mode = if wbits < 0 {
         InflateMode::Raw
     } else if (16..32).contains(&wbits) {
@@ -985,30 +1054,17 @@ pub fn bif_zlib_inflate_init_3(
     window_bits: Term,
     eos_behavior_term: Term,
 ) -> Result<Term, Exception> {
-    let wbits: i32 = match window_bits.view() {
-        ReprView::Int(n) => n as i32,
-        _ => return Err(badarg()),
-    };
-    // Validate and parse EosBehavior atom.  OTP's `arg_eos_behavior/1` raises
-    // `error:bad_eos_behavior` for unrecognised atoms (not `badarg`).
+    let wbits = arg_bitsz(&window_bits)?;
+    // `arg_eos_behavior/1`, like every other member of the family, is total:
+    // an unrecognised atom and a non-atom both raise `bad_eos_behavior`.
     let eos_behavior = match eos_behavior_term.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "cut" => EosBehavior::Cut,
             "reset" => EosBehavior::Reset,
             "error" => EosBehavior::Error,
-            _ => {
-                static BAD_EOS: std::sync::OnceLock<erly_symbols::Atom> =
-                    std::sync::OnceLock::new();
-                let atom = BAD_EOS
-                    .get_or_init(|| {
-                        erly_symbols::Atom::from_utf8(b"bad_eos_behavior")
-                            .expect("bad_eos_behavior atom")
-                    })
-                    .clone();
-                return Err(Exception::error(Term::atom(atom)));
-            }
+            _ => return Err(zlib_error_atom(b"bad_eos_behavior")),
         },
-        _ => return Err(badarg()),
+        _ => return Err(zlib_error_atom(b"bad_eos_behavior")),
     };
     // Window-bits -> mode + header flag, same logic as inflateInit/2.
     let mode = if wbits < 0 {
@@ -1431,9 +1487,10 @@ pub fn bif_zlib_inflate_reset(z: Term) -> Result<Term, Exception> {
 /// NIF.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateParams", arity = 3, cost = 10)]
 pub fn bif_zlib_deflate_params(z: Term, level: Term, strategy: Term) -> Result<Term, Exception> {
-    let level = parse_level_int(&level)?;
-    // OTP: unknown strategy atom -> error:bad_compression_strategy; non-atom -> badarg.
-    let strategy = parse_strategy_int(&strategy)?;
+    let level = arg_level(&level)?;
+    // OTP: `arg_strategy/1` is total -- an unrecognised atom and a non-atom
+    // both raise `error:bad_compression_strategy`.
+    let strategy = arg_strategy(&strategy)?;
 
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1709,16 +1766,17 @@ fn need_dictionary_error_2(adler: u32) -> Exception {
     Exception::error(reason)
 }
 
-/// Return the `bad_compression_strategy` error (OTP `arg_strategy/1` on an
-/// unknown strategy atom).
-fn bad_compression_strategy() -> Exception {
-    static BAD_STRATEGY: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-    let atom = BAD_STRATEGY
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"bad_compression_strategy")
-                .expect("bad_compression_strategy atom")
-        })
-        .clone();
+/// Build one of the `zlib.erl` `arg_*/1` descriptor-atom errors
+/// (`bad_flush_mode`, `bad_compression_level`, `bad_compression_strategy`,
+/// `bad_compression_method`, `bad_windowbits`, `bad_memlevel`,
+/// `bad_eos_behavior`).
+///
+/// These are `erlang:error(Atom)` in the preloaded Erlang wrapper, so the class
+/// is `error` and the reason is the bare descriptor atom -- never `badarg`.
+/// Argument rejection is a cold path, so this interns the name per call rather
+/// than carrying a `OnceLock` for each of the seven.
+fn zlib_error_atom(name: &'static [u8]) -> Exception {
+    let atom = erly_symbols::Atom::from_utf8(name).expect("zlib error atom is valid ASCII");
     Exception::error(Term::atom(atom))
 }
 

@@ -10,6 +10,7 @@
 //! `{max_term_depth, N}` and `{max_term_size, N}` limits. OTP's external-term
 //! implementation is the behavioral authority.
 
+use crate::extensions::dream_extensions_enabled;
 use dreamvm_bif_traits::ExportLookup;
 use dreamvm_error::Exception;
 use dreamvm_etf::DecodeLimits;
@@ -636,11 +637,17 @@ pub fn bif_binary_to_term_1(
 ///   `export.c::erts_find_export_entry`.
 ///
 /// - `{max_term_depth, N}`: reject the payload if its nesting depth exceeds `N`.
-///   DREAM-specific extension; OTP's bound is the C-stack depth.
+///   A DREAM extension, and therefore gated behind the `dream_extensions`
+///   capability (ADR 0037): OTP's option list is exactly `safe | used`, and
+///   `erlang:binary_to_term(B, [{max_term_depth, 10}])` is `error:badarg` on
+///   the pinned OTP 29.0.1. On a default VM DREAM rejects it the same way, so
+///   code written against DREAM cannot silently "work" here and crash on
+///   production OTP.
 ///
-/// - `{max_term_size, M}`: reject the payload if its raw byte count exceeds `M`.
-///   DREAM-specific extension; OTP analogues the 32 MB COMPRESSED_EXT guard
-///   (`dest_len > 32*1024*1024` in `external.c`).
+/// - `{max_term_size, M}`: reject the payload if its raw byte count exceeds
+///   `M`. Same status and the same gate as `max_term_depth`. OTP's nearest
+///   analogue is the 32 MB `COMPRESSED_EXT` guard
+///   (`dest_len > 32*1024*1024` in `external.c`), which is not caller-settable.
 ///
 /// - `used`: return `{Term, BytesUsed}` instead of `Term`, where `BytesUsed` is
 ///   the number of input bytes the decode consumed (the version byte plus the
@@ -651,7 +658,8 @@ pub fn bif_binary_to_term_1(
 ///
 /// `[]` or missing options: same as `binary_to_term/1`, including its 32 MiB
 /// default size bound and default-unbounded nesting depth.
-/// Any other option or a non-proper option list is `badarg`.
+/// Any other option or a non-proper option list is `badarg`, matching OTP's
+/// `else { goto error; }` on the first unrecognised element.
 ///
 /// OTP source: `external.c` `binary_to_term_2`.
 ///
@@ -686,6 +694,7 @@ pub fn bif_binary_to_term_2(
             used = true;
         } else if let ReprView::Tuple(elems) = opt.view()
             && elems.len() == 2
+            && dream_extensions_enabled()
         {
             if atom_is(&elems[0], "max_term_depth") {
                 match as_int(&elems[1]) {
@@ -2755,10 +2764,51 @@ mod tests {
         );
     }
 
+    /// Install a thread-local VM context with the `dream_extensions`
+    /// capability set (ADR 0037), so the read path
+    /// (`vm_settings::with_current_or_fallback`) observes it. Each libtest
+    /// test runs on its own thread and the slot is thread-local, so this is
+    /// test-local.
+    fn install_extensions_vm(enabled: bool) {
+        use std::sync::Arc;
+        let settings = Arc::new(dreamvm_resources::vm_settings::VmSettings::new());
+        settings.set_dream_extensions(enabled);
+        dreamvm_resources::vm_settings::set_current(
+            settings,
+            Arc::new(dreamvm_resources::vm_services::VmServices::new()),
+            Arc::new(dreamvm_resources::cacerts_cache::CaCertsCache::default()),
+            Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        );
+    }
+
+    /// A default VM is OTP-faithful: OTP's `binary_to_term/2` option list is
+    /// exactly `safe | used`, and anything else is `badarg` (`external.c`
+    /// `binary_to_term_2`, whose loop ends `else { goto error; }`). Probed on
+    /// the pinned OTP 29.0.1:
+    /// `erlang:binary_to_term(term_to_binary(hello), [{max_term_depth, 10}])`
+    /// is `error:badarg`.
+    #[test]
+    fn b2t_2_extension_options_are_badarg_on_a_default_vm() {
+        install_extensions_vm(false);
+        for key in ["max_term_depth", "max_term_size"] {
+            let bin = bif_term_to_binary_1_inner(atom("hello")).unwrap();
+            let result = b2t_2(bin, list(vec![tuple(vec![atom(key), Term::from(64i64)])]));
+            assert!(
+                result.is_err(),
+                "{{{key}, N}} must be badarg without dream_extensions, got: {result:?}"
+            );
+        }
+    }
+
     /// `{max_term_depth, N}` accepts exactly N nested containers and rejects
     /// N+1 even though the default path is unbounded.
+    ///
+    /// Gated behind `dream_extensions` (ADR 0037) -- see the default-VM test
+    /// above for the ungated behaviour.
     #[test]
     fn b2t_2_max_term_depth_accepts_n_and_rejects_n_plus_one() {
+        install_extensions_vm(true);
         const LIMIT: usize = 64;
         let options = || {
             list(vec![tuple(vec![
@@ -2787,9 +2837,11 @@ mod tests {
 
     /// {max_term_size, M} rejects payloads whose raw byte count exceeds M.
     ///
-    /// OTP analogy: `dest_len > 32*1024*1024` in external.c for COMPRESSED_EXT.
+    /// Gated behind `dream_extensions` (ADR 0037). OTP analogy:
+    /// `dest_len > 32*1024*1024` in external.c for COMPRESSED_EXT.
     #[test]
     fn b2t_2_max_term_size_rejects_large_binary() {
+        install_extensions_vm(true);
         // 100 KB binary.
         let big: Vec<u8> = vec![0u8; 100 * 1024];
         let bin = bif_term_to_binary_1_inner(Term::binary(big)).unwrap();

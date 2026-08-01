@@ -19,7 +19,47 @@ main([]) ->
         ["# Reused-stream deflate input oracle (pinned OTP, raw -15, sync chunks)\n",
          "# Regenerate from the workspace root with: mise exec -- escript crates/dreamvm-bif-erlang/tests/oracles/generate_zlib_stream_oracles.escript\n",
          deflate_reuse_rows()]
+    ),
+    ok = file:write_file(
+        Base ++ "zlib_memlevel.txt",
+        [memlevel_header(), memlevel_rows()]
     ).
+
+memlevel_header() ->
+    "# OTP deflate output per memLevel, for the zlib:deflateInit/6 MemLevel\n"
+    "# differential. Each line: <mem_level> <otp_compressed_hex>.\n"
+    "#\n"
+    "# Produced by the mise-pinned OTP:\n"
+    "#   zlib:deflateInit(Z, default, deflated, 15, MemLevel, default)\n"
+    "#   zlib:deflate(Z, Orig, finish)\n"
+    "# where Orig is the deterministic byte sequence the Rust test regenerates\n"
+    "# (see memlevel_input/0 and its Rust twin).\n"
+    "#\n"
+    "# MemLevel selects zlib's internal hash-table size and therefore CHANGES\n"
+    "# the compressed bytes -- it is not a hint. The rows below differ from one\n"
+    "# another, which is exactly what makes them a proof that DREAM forwards the\n"
+    "# caller's MemLevel rather than substituting the default 8.\n"
+    "#\n"
+    "# Regenerate from the workspace root with:\n"
+    "#   mise exec -- escript crates/dreamvm-bif-erlang/tests/oracles/generate_zlib_stream_oracles.escript\n".
+
+memlevel_rows() ->
+    Input = memlevel_input(),
+    [io_lib:format("~B ~s~n", [Mem, hex(memlevel_deflate(Input, Mem))])
+     || Mem <- lists:seq(1, 9)].
+
+%% A moderately repetitive 40 KB input: large enough that the hash-table size
+%% changes the match choices, small enough to keep the committed hex readable.
+memlevel_input() ->
+    binary:copy(<<"the quick brown fox jumps over the lazy dog 0123456789">>, 760).
+
+memlevel_deflate(Input, MemLevel) ->
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z, default, deflated, 15, MemLevel, default),
+    Output = iolist_to_binary(zlib:deflate(Z, Input, finish)),
+    ok = zlib:deflateEnd(Z),
+    ok = zlib:close(Z),
+    Output.
 
 boundary_header() ->
     "# OTP raw-deflate oracle for zlib:inflate boundary-size differential test.\n"

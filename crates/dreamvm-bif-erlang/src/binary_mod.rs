@@ -529,17 +529,54 @@ pub fn bif_binary_copy_1(subject: Term) -> Result<Term, Exception> {
 }
 
 /// `binary:copy(Subject, N) -> binary()`.
+///
+/// `N` is an unsigned integer up to `2^64 - 1` (OTP reads it with
+/// `term_to_Uint`, so a negative or wider value is `badarg`), and a result
+/// whose bit length would reach `ERTS_UINT_MAX` is `error:system_limit`, not a
+/// wrapped length or a host allocation abort.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c` `do_binary_copy`:
+///
+/// ```c
+/// if (duplicate_count == 0 || cbs.source_size == 0) { ...empty... }
+/// if (duplicate_count >= (ERTS_UINT_MAX / cbs.source_size)) {
+///     BIF_ERROR(p, SYSTEM_LIMIT);
+/// }
+/// ```
+///
+/// `source_size` there is in BITS. Probed on the pinned OTP 29.0.1:
+/// `binary:copy(<<0,1>>, 1 bsl 62)` is `system_limit`,
+/// `binary:copy(<<0,1>>, 1 bsl 70)` is `badarg` (past `Uint`),
+/// `binary:copy(<<>>, 99)` and `binary:copy(<<0>>, 0)` are both `<<>>`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 2, cost = 1)]
 pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
         ReprView::Binary(b) => b.to_vec(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let count = match n.view() {
-        ReprView::Int(n) if n >= 0 => n as usize,
+    let count: u64 = match n.view() {
+        ReprView::Int(v) if v >= 0 => v as u64,
+        ReprView::BigInt(b) => {
+            use num_traits::ToPrimitive;
+            b.to_u64().ok_or_else(Exception::badarg_no_interner)?
+        }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let mut out = Vec::with_capacity(bytes.len() * count);
+    if count == 0 || bytes.is_empty() {
+        return Ok(Term::binary(Vec::new()));
+    }
+    let source_bits = (bytes.len() as u64) * 8;
+    if count >= u64::MAX / source_bits {
+        return Err(Exception::system_limit_no_interner());
+    }
+    // Within OTP's limit but still past what this host can address is the same
+    // resource failure, so it takes the same exception rather than aborting in
+    // the allocator.
+    let total = (bytes.len() as u64)
+        .checked_mul(count)
+        .and_then(|t| usize::try_from(t).ok())
+        .ok_or_else(Exception::system_limit_no_interner)?;
+    let mut out = Vec::with_capacity(total);
     for _ in 0..count {
         out.extend_from_slice(&bytes);
     }
@@ -2580,5 +2617,73 @@ mod tests {
             bif_binary_referenced_byte_size_1_inner(large).unwrap(),
             Term::int(1024)
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // binary:copy/2 -- the system_limit boundary
+    //
+    // `do_binary_copy` reads N with `term_to_Uint` (so up to 2^64-1; wider is
+    // badarg) and rejects a result whose BIT length would reach ERTS_UINT_MAX
+    // with system_limit. Probed on the pinned OTP 29.0.1:
+    //   binary:copy(<<0,1>>, 1 bsl 62) -> system_limit
+    //   binary:copy(<<0,1>>, 1 bsl 70) -> badarg
+    //   binary:copy(<<>>,    99)       -> <<>>
+    //   binary:copy(<<0>>,   0)        -> <<>>
+    //   binary:copy(<<0>>,   -1)       -> badarg
+    // -----------------------------------------------------------------------
+
+    fn reason_atom(e: &Exception) -> Option<String> {
+        match e.value.view() {
+            ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn binary_copy_2_overflowing_result_is_system_limit() {
+        // 2 bytes = 16 bits; u64::MAX / 16 is just under 2^60, so 2^62 is past
+        // the limit. Nothing is allocated -- the bound is checked first.
+        let err = bif_binary_copy_2_inner(bin(&[0, 1]), Term::int(1i64 << 62))
+            .expect_err("an unbuildable copy must raise");
+        assert_eq!(reason_atom(&err).as_deref(), Some("system_limit"));
+    }
+
+    #[test]
+    fn binary_copy_2_count_past_uint_is_badarg() {
+        // `term_to_Uint` fails past 2^64-1, which is badarg rather than
+        // system_limit -- the argument never became a count at all.
+        let huge = Term::bigint(num_bigint::BigInt::from(1u8) << 70);
+        let err =
+            bif_binary_copy_2_inner(bin(&[0, 1]), huge).expect_err("a count past Uint must raise");
+        assert_eq!(reason_atom(&err).as_deref(), Some("badarg"));
+    }
+
+    #[test]
+    fn binary_copy_2_bignum_count_within_uint_is_system_limit() {
+        // A bignum count that DOES fit Uint reaches the limit check, so it is
+        // system_limit -- not the badarg a strict small-int-only parse gave.
+        let big = Term::bigint(num_bigint::BigInt::from(1u8) << 62);
+        let err =
+            bif_binary_copy_2_inner(bin(&[0, 1]), big).expect_err("an unbuildable copy must raise");
+        assert_eq!(reason_atom(&err).as_deref(), Some("system_limit"));
+    }
+
+    #[test]
+    fn binary_copy_2_empty_source_or_zero_count_is_empty() {
+        assert_eq!(
+            bif_binary_copy_2_inner(bin(b""), Term::int(99)).unwrap(),
+            Term::binary(Vec::new())
+        );
+        assert_eq!(
+            bif_binary_copy_2_inner(bin(&[0]), Term::int(0)).unwrap(),
+            Term::binary(Vec::new())
+        );
+    }
+
+    #[test]
+    fn binary_copy_2_negative_count_is_badarg() {
+        let err = bif_binary_copy_2_inner(bin(&[0]), Term::int(-1))
+            .expect_err("a negative count must raise");
+        assert_eq!(reason_atom(&err).as_deref(), Some("badarg"));
     }
 }

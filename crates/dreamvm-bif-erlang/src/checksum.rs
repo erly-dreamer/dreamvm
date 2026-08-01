@@ -656,17 +656,23 @@ impl YieldingBifContinuation for Crc32Continuation {
 /// Combine two CRC32 values. `CRC1` is CRC over sequence A, `CRC2` is CRC
 /// over sequence B of length `Len2` bytes. Returns CRC over A || B.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_combine_3` calls
+/// All three arguments go through `term_to_Uint` plus a
+/// `((u >> 16) >> 16) != 0` rejection, so each must fit in 32 unsigned bits;
+/// `erlang:crc32_combine(100, 200, 4294967296)` is `badarg` on the pinned OTP
+/// 29.0.1.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c` `crc32_combine_3` calls
 /// zlib's `crc32_combine`. DREAM transcribes that zlib GF(2) algorithm in
 /// [`crc32_combine`] (below) rather than using `crc32fast::Hasher::combine`,
 /// whose zero-length semantics diverge from zlib (it returns CRC1 unchanged
-/// where zlib returns `CRC1 ^ CRC2`).
+/// where zlib returns `CRC1 ^ CRC2`; OTP 29.0.1 gives `172` for
+/// `crc32_combine(100, 200, 0)`, which is `100 bxor 200`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
 pub fn bif_crc32_combine_3(crc1: Term, crc2: Term, len2: Term) -> Result<Term, Exception> {
     let c1 = term_to_u32(&crc1)?;
     let c2 = term_to_u32(&crc2)?;
-    let len = term_to_u64(&len2)?;
-    Ok(Term::int(crc32_combine(c1, c2, len) as i64))
+    let len = term_to_u32(&len2)?;
+    Ok(Term::int(crc32_combine(c1, c2, len as u64) as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -788,14 +794,42 @@ pub fn bif_adler32_2(prev_adler: Term, data: Term) -> Result<Term, Exception> {
 ///
 /// Combine two Adler-32 values.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:adler32_combine_3`.
-/// Formula from zlib `adler32.c:adler32_combine_`.
+/// `Len2` is validated the same way the two checksums are -- `term_to_Uint`
+/// followed by `((u >> 16) >> 16) != 0`, i.e. it must fit in 32 unsigned bits.
+///
+/// `Len2 = 0` takes an explicit shortcut. zlib's `adler32_combine_` folds
+/// `(adler2 & 0xffff) - 1` into the accumulator unconditionally, so combining
+/// with a zero-length sequence returns a value that is not `Adler1`; OTP works
+/// around it in C:
+///
+/// ```c
+/// if (length == 0) { /* Workaround for unexpected behaviour in zlib. */
+///     res = (Uint32) chksum1;
+/// } else {
+///     res = (Uint32) adler32_combine(chksum1, chksum2, length);
+/// }
+/// ```
+///
+/// Without it `erlang:adler32_combine(100, 200, 0)` is 299 rather than 100 --
+/// a silently wrong checksum, not an error. Probed on the pinned OTP 29.0.1:
+/// `adler32_combine(100, 200, 0)` is `100`,
+/// `adler32_combine(100, 200, 4294967295)` is `1453326635`, and
+/// `adler32_combine(100, 200, 4294967296)` is `badarg`.
+///
+/// `crc32_combine/3` needs no such shortcut: zlib's `crc32_combine` is correct
+/// at zero length. It shares the 32-bit `Len2` bound.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c` `adler32_combine_3`.
+/// Formula from zlib `adler32.c` `adler32_combine_`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "adler32_combine", arity = 3, cost = 5)]
 pub fn bif_adler32_combine_3(adler1: Term, adler2: Term, len2: Term) -> Result<Term, Exception> {
     let a1 = term_to_u32(&adler1)?;
     let a2 = term_to_u32(&adler2)?;
-    let len = term_to_u64(&len2)?;
-    let result = adler32_combine(a1, a2, len);
+    let len = term_to_u32(&len2)?;
+    if len == 0 {
+        return Ok(Term::int(a1 as i64));
+    }
+    let result = adler32_combine(a1, a2, len as u64);
     Ok(Term::int(result as i64))
 }
 
@@ -879,20 +913,16 @@ fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
 // Argument parsing helpers
 // ---------------------------------------------------------------------------
 
+/// Every `crc32*` / `adler32*` integer argument -- both checksums and the
+/// `Len2` of the `*_combine/3` pair -- is read as an unsigned value that must
+/// fit in 32 bits.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c`, which spells the bound
+/// `if (!term_to_Uint(BIF_ARG_N, &u) || ((u >> 16) >> 16) != 0)
+/// BIF_ERROR(BIF_P, BADARG);` at every one of those argument positions.
 fn term_to_u32(t: &Term) -> Result<u32, Exception> {
     match t.view() {
         ReprView::Int(n) if n >= 0 && n <= u32::MAX as i64 => Ok(n as u32),
-        _ => Err(badarg()),
-    }
-}
-
-fn term_to_u64(t: &Term) -> Result<u64, Exception> {
-    match t.view() {
-        ReprView::Int(n) if n >= 0 => Ok(n as u64),
-        ReprView::BigInt(b) => {
-            use num_traits::ToPrimitive;
-            b.to_u64().ok_or_else(badarg)
-        }
         _ => Err(badarg()),
     }
 }

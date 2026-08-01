@@ -911,6 +911,66 @@ args = ["{foo, 1}", "42", "2"]
 expected_exception = "error"
 
 # ---------------------------------------------------------------------------
+# erlang:adler32_combine/3 and erlang:crc32_combine/3
+#
+# erl_bif_chksum.c reads all three arguments with
+#   term_to_Uint(BIF_ARG_N, &u) && ((u >> 16) >> 16) == 0
+# so each must fit in 32 unsigned bits -- a Len2 of 2^32 is badarg.
+#
+# adler32_combine additionally special-cases a zero length:
+#   if (length == 0) { /* Workaround for unexpected behaviour in zlib. */
+#       res = (Uint32) chksum1;
+#   }
+# because zlib's adler32_combine_ folds (adler2 & 0xffff) - 1 into the
+# accumulator even at len2 == 0. crc32_combine needs no such workaround; its
+# zero-length result is CRC1 bxor CRC2.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "adler32_combine_3_zero_length_returns_first"
+function = "adler32_combine"
+args = ["100", "200", "0"]
+expected_value = "100"
+
+[[entries]]
+name = "adler32_combine_3_max_32bit_length"
+function = "adler32_combine"
+args = ["100", "200", "4294967295"]
+expected_value = "1453326635"
+
+[[entries]]
+name = "adler32_combine_3_length_past_32_bits_raises"
+function = "adler32_combine"
+args = ["100", "200", "4294967296"]
+expected_exception = "error"
+
+[[entries]]
+name = "crc32_combine_3_zero_length_is_xor"
+function = "crc32_combine"
+args = ["100", "200", "0"]
+expected_value = "172"
+
+[[entries]]
+name = "crc32_combine_3_length_past_32_bits_raises"
+function = "crc32_combine"
+args = ["100", "200", "4294967296"]
+expected_exception = "error"
+
+# ---------------------------------------------------------------------------
+# erlang:decode_packet/3
+#
+# erl_bif_port.c guards `if (!is_bitstring(BIF_ARG_2) || ...) BIF_ERROR(BADARG)`.
+# `[]` is not a bitstring, so the charlist form of an empty buffer is badarg
+# rather than an empty packet.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "decode_packet_3_nil_subject_raises"
+function = "decode_packet"
+args = ["raw", "[]", "[]"]
+expected_exception = "error"
+
+# ---------------------------------------------------------------------------
 # Note: erlang:++/2 and erlang:--/2 are implemented in dreamvm-bif-lists as
 # lists:append/2 and lists:subtract/2. Their oracle entries live in
 # crates/dreamvm-bif-lists/tests/oracles/lists_oracle.toml.
