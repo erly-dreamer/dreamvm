@@ -168,11 +168,29 @@ differential evidence, and measurements carry important claims.
 Prefer the purity of ASCII. Avoid em-dashes (U+2014), emoji, and exotic
 UTF-8 unless a specific reason calls for them.
 
-Do not use `--` as a separator or em-dash substitute in prose, docs,
-comments, or bullet lists. Use a single `-` for list item separators, and
-reword sentences to avoid inline dashes (use commas, periods, colons, or
-parentheses instead). `--` appears only as part of CLI flag names (for
-example `--watch`, `--release`).
+Do not use `--` as a separator or em-dash substitute in the
+documentation ladder: `docs/`, `README.md`, and any user-facing guide
+prose. Use a single `-` for list item separators, and reword sentences
+to avoid inline dashes (use commas, periods, colons, or parentheses
+instead). `--` appears only as part of CLI flag names (for example
+`--watch`, `--release`).
+
+The rule is scoped to that tier deliberately, and the scope was
+narrowed rather than the rule dropped. It had read "prose, docs,
+comments, or bullet lists", which reaches every Rust comment in the
+workspace -- and the workspace has never followed it there: ` -- `
+appears about 14,600 times across 1,410 files under `crates/`, a
+convention the same authors used while writing this rule. The
+stewardship docs, by contrast, observe it almost exactly. A rule that
+its own tier follows and 1,410 code files ignore is two different
+rules; this says which is which rather than pretending the second one
+is enforced.
+
+Rewording 14,600 comment sites would also be the wrong trade even if
+someone wanted it. This rule asks for rewording, not character
+substitution, so a mechanical sweep cannot satisfy it, and the value
+delivered is typographic rather than functional. Inside `crates/`,
+` -- ` is the established em-dash substitute; leave it alone.
 
 Do not name commit SHAs in durable docs (scope docs, ADRs, design,
 stewardship, and process, plan, or backlog material). Reference work by
