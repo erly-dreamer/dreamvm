@@ -160,7 +160,11 @@ impl PgHostBifDispatch {
             PgHostBifId::GET_MEMBERS => self.bif_get_members(args),
             PgHostBifId::GET_LOCAL_MEMBERS => self.bif_get_local_members(args),
             PgHostBifId::WHICH_GROUPS => self.bif_which_groups(args),
-            _ => Err(PgBifError::NotAPid.into_exception()),
+            // `PgHostBifId` is opaque and only `lookup` mints one, so this arm
+            // is unreachable through the public API. If it is ever reached the
+            // honest report is "no such BIF", which is what `error:undef` says;
+            // the sibling `PgBifDispatch::dispatch` answers the same way.
+            _ => Err(Exception::error(atom("undef"))),
         }
     }
 

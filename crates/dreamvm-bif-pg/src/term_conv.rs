@@ -214,23 +214,6 @@ pub fn scope_atom_opt(scope: &Term) -> Option<ErlAtom> {
 // Host-side BIF helpers (v0.5 C7): pid / pid-list / ref extraction
 // ---------------------------------------------------------------------------
 
-/// Extract a single `erly_symbols::Pid` from a DREAM `Term` expected to be a
-/// pid.
-///
-/// Used outside the `join`/`leave` argument path (which has its own
-/// `{nolocal, _}` / `function_clause` shaping via [`extract_pids`]).
-///
-/// # Errors
-///
-/// Returns `Err(PgBifError::NotAPid)` (which maps to `error:badarg`) for any
-/// non-pid term.
-pub fn extract_pid(term: &Term) -> Result<ErlPid, PgBifError> {
-    match term.view() {
-        ReprView::Pid(p) => Ok(p.to_erly()),
-        _ => Err(PgBifError::NotAPid),
-    }
-}
-
 /// Extract the `pid() | [pid()]` argument of `pg:join/3` / `pg:leave/3` into a
 /// `Vec<DreamPid>`, shaping the OTP error classes the head guard and
 /// `ensure_local/1` produce, validating locality against `self_node` in list

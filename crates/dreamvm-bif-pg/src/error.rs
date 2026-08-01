@@ -71,13 +71,6 @@ pub enum PgBifError {
     #[error("pg:join/3 / leave/3 argument is not a node-local pid (nolocal)")]
     NotLocal(Term),
 
-    /// A `pid()` argument (to a context that wants a single pid) was not a pid.
-    ///
-    /// Used by the single-pid extractor outside the `join`/`leave` path. Maps
-    /// to `error:badarg`.
-    #[error("pg BIF pid argument must be a pid")]
-    NotAPid,
-
     /// A `reference()` argument (to `demonitor/2`) was not a reference.
     ///
     /// OTP `pg:demonitor(Scope, Ref)` expects a monitor ref; a non-ref raises
@@ -142,7 +135,7 @@ impl PgBifError {
             Self::NotLocal(bad) => nolocal_exception(bad),
             // A non-ref argument to `demonitor/2` fails the ref shape and
             // raises `error:badarg` (`pg:demonitor/2`).
-            Self::NotAPid | Self::NotARef => Exception::badarg_no_interner(),
+            Self::NotARef => Exception::badarg_no_interner(),
             // Any host failure other than a locality rejection (host gone,
             // etc.) is an infra fault with no OTP counterpart, so it surfaces
             // as the DREAM-extension `{pg_error, <<msg>>}` tuple.

@@ -376,3 +376,20 @@ layer-8 BIF adapter crate.
       entry-by-entry by `tests/oracle.rs` (ADR 0008).
 - [x] Scope doc at `Status: ready`.
 - [x] All five preflight gates green (fmt, clippy, check-layers, test, build).
+
+## Verification
+
+The pg host is a real supervised task, and the committed oracle is asserted
+against a live pg scope, so the useful focused commands are:
+
+```bash
+cargo test -p dreamvm-bif-pg --test bif_dispatch
+cargo test -p dreamvm-bif-pg --test host_bif_dispatch
+cargo test -p dreamvm-bif-pg --test oracle
+cargo test -p dreamvm-bif-pg --lib
+cargo test -p dreamvm-bif-pg --doc
+```
+
+`cargo xtask gen-pg-oracle` spot-checks the committed oracle against a live
+single-node pg scope on the pinned OTP; it needs the `mise install` toolchain
+and is not part of `just gate`.
