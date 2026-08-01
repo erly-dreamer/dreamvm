@@ -324,8 +324,9 @@ impl SchedulerRuntime {
     /// [`spawn`](Self::spawn) with an explicit thread-tier pool ceiling.
     ///
     /// The ceiling is the maximum number of concurrent
-    /// [`Node::spawn_process`](crate::Node) OS-thread processes. Further spawns
-    /// return `ThreadPoolSaturated`. [`spawn`](Self::spawn) uses `128`.
+    /// [`Node::spawn_process`](crate::Node::spawn_process) OS-thread
+    /// processes. Further spawns return `ThreadPoolSaturated`.
+    /// [`spawn`](Self::spawn) uses `128`.
     ///
     /// # Errors
     ///
@@ -1293,22 +1294,37 @@ impl Drop for SchedulerRuntime {
     }
 }
 
+/// Build a test scheduler, optionally giving it a distribution identity.
+///
+/// `node_prefix` is a prefix rather than the finished name. The registry behind
+/// [`dreamvm_term::NodeIdentityReservation::exact`] is process-global, and
+/// `cargo test` runs `#[tokio::test]` functions as threads of one process, so
+/// two tests that name the same node race and the loser panics with
+/// `NodeIdentityCollision`. Each call therefore reserves
+/// `<prefix>-<n>@127.0.0.1` with a counter unique within the process; no test
+/// asserts on the name, only on having a live identity to address.
 #[cfg(all(test, feature = "beam"))]
 fn scheduler_on_node(
     atom_table: dreamvm_atom_table::AtomTable,
     bif_table: dreamvm_bif_erlang::BifTable,
-    node: Option<&str>,
+    node_prefix: Option<&str>,
 ) -> Scheduler {
+    static NEXT_TEST_NODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     let scheduler = Scheduler::new(atom_table, bif_table);
-    let Some(node) = node else {
+    let Some(prefix) = node_prefix else {
         return scheduler;
     };
+    let node = format!(
+        "{prefix}-{}@127.0.0.1",
+        NEXT_TEST_NODE.fetch_add(1, Ordering::Relaxed)
+    );
     let domain = scheduler.process_table().identity_domain();
     let incarnation = domain
         .begin_distribution_incarnation()
         .expect("test scheduler reserves its distribution incarnation");
     let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
-        erly_symbols::NodeName::parse(node).expect("test node name is valid"),
+        erly_symbols::NodeName::parse(&node).expect("test node name is valid"),
         0,
     )
     .expect("test node identity is not already live");

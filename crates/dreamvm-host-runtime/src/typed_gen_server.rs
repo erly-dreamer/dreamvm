@@ -2,7 +2,7 @@
 //!
 //! [`TypedGenServer`] owns its state and receives decoded calls, casts, and info
 //! messages through `&mut self`. The same [`Request`] type can be used by the
-//! service, a Rust [`Node::call`](crate::Node), and an Elixir
+//! service, a Rust [`Node::call`](crate::Node::call), and an Elixir
 //! `GenServer.call/3`. The callback body does not need to unpack raw ETF terms.
 //!
 //! [`Node::spawn_typed_gen_server`](crate::Node::spawn_typed_gen_server) shares

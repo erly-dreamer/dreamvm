@@ -26,7 +26,7 @@ use super::{RuntimeCancellationState, SchedulerRuntime};
 use crate::{CallError, NodeDest, ProcessSpec, WaitError, spawn_gen_server};
 
 #[cfg(feature = "beam")]
-const NODE: &str = "cancel@127.0.0.1";
+const NODE_PREFIX: &str = "cancel";
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
 }
@@ -366,7 +366,7 @@ impl GenServer for ReplyThenExit {
 fn scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
     {
-        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE))
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX))
     }
     #[cfg(not(feature = "beam"))]
     {
@@ -590,7 +590,8 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
         .expect("blocking multi-call sender poisoned") = Some(envelope_tx);
 
     #[cfg(feature = "beam")]
-    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler =
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_gen_server::<BlockingDeferredServer>(
@@ -678,7 +679,8 @@ async fn blocking_multi_call_preserves_input_order_after_out_of_order_replies() 
         .expect("ordered immediate sender poisoned") = Some(immediate_tx);
 
     #[cfg(feature = "beam")]
-    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler =
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_gen_server::<OrderedDeferredServer>(
@@ -745,7 +747,8 @@ async fn blocking_multi_call_reports_vm_stop_while_a_reply_is_pending() {
         .expect("shutdown multi-call sender poisoned") = Some(envelope_tx);
 
     #[cfg(feature = "beam")]
-    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler =
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_gen_server::<ShutdownMultiCallServer>(
@@ -790,7 +793,8 @@ async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
         .expect("deferred-call sender poisoned") = Some(envelope_tx);
 
     #[cfg(feature = "beam")]
-    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler =
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_gen_server::<DeferredServer>(

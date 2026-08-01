@@ -19,7 +19,7 @@ use crate::{
 };
 
 #[cfg(feature = "beam")]
-const NODE: &str = "idle-wake@127.0.0.1";
+const NODE_PREFIX: &str = "idle-wake";
 
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
@@ -66,7 +66,8 @@ fn typed_gen_server_reply_wakes_an_idle_scheduler() {
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     #[cfg(feature = "beam")]
-    let mut scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut scheduler =
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX));
     #[cfg(not(feature = "beam"))]
     let mut scheduler = Scheduler::new();
     spawn_typed_gen_server(
@@ -134,7 +135,8 @@ fn fiber_reply_continuation_does_not_wait_for_the_idle_backstop() {
         .build()
         .expect("runtime builds");
     #[cfg(feature = "beam")]
-    let scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let scheduler =
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX));
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
     let (park_tx, park_rx) = std::sync::mpsc::channel();
@@ -189,7 +191,8 @@ fn fiber_receive_timeout_does_not_wait_for_the_idle_backstop() {
         .build()
         .expect("runtime builds");
     #[cfg(feature = "beam")]
-    let scheduler = super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let scheduler =
+        super::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE_PREFIX));
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
     let (park_tx, park_rx) = std::sync::mpsc::channel();
