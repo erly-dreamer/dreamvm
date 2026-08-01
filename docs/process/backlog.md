@@ -970,7 +970,12 @@ trigger.
   Mode-A `erly_node_tokio::Node`, and the reason its pg tests fail today. The
   failures span `dreamvm-bif-pg::host_bif_dispatch`,
   `dreamvm-host-runtime`, `dreamvm-node::pg_cross_node_convergence`, and
-  `dreamvm-acceptance::dynamic_member`. `PgHost::join` monitors each member
+  `dreamvm-acceptance::dynamic_member`. (Deliberately described by scope
+  rather than counted: an earlier revision named twelve tests, seven of them
+  in `dreamvm-host-runtime`, and the quarantine had to be widened to that
+  crate's whole `tests::` module because several fail intermittently. A list
+  built from one sweep's failures is incomplete by construction, and a count
+  goes stale the moment the set moves.) `PgHost::join` monitors each member
   through its substrate, which the crate assumes is authoritative for member
   liveness. That Node is not: the members are DREAM *scheduler* pids it has
   never heard of. It was invisible while erly recorded monitors for unknown
@@ -1023,10 +1028,10 @@ trigger.
   substrate parameter into separate protocol and liveness substrates -- that
   reads as the right diagnosis, but once DREAM is on `DreamSubstrateTx` one
   substrate is authoritative for both, so the split would mean passing the same
-  value twice forever. The documentation half of it is still owed: erly's
-  `PgHost` requires a substrate authoritative for member liveness, and that
-  requirement belongs in `erly-pg-host-core`'s scope doc, which is where it
-  should have been written down before anything depended on it.
+  value twice forever. The documentation half is done: erly's
+  `docs/crates/erly-pg-host-core.md` now carries a "What the substrate must be
+  authoritative for" section stating the requirement, citing this incident, and
+  recording the rejected split.
 
 - Converge DREAM's VM substrate with erly's OTP service hosts on the
   `NodeSubstrate` seam after 1.0. ADR 0011,
