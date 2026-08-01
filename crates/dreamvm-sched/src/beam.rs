@@ -43,7 +43,7 @@ pub use dreamvm_node_substrate::{
     BreakInfoKind, ProcessKillEntry, SubstrateQuery, query_break_info, query_kill_process,
     query_process_killer_list,
 };
-pub use environment::{BifDispatch, Environment};
+pub use environment::{BifDispatch, Environment, HaltKind};
 pub use io::SchedulerIo;
 pub(crate) use migration::MigratableProcess;
 pub use module_registry::ModuleRegistry;
@@ -1794,14 +1794,20 @@ impl Scheduler {
 
     /// Trigger a VM-wide halt.
     ///
-    /// Publishes `code` into the shared `Environment` halt cell (first-writer-
-    /// wins). Every scheduler polls the cell at slot entry, so at N>1 this halts
-    /// the whole VM regardless of which thread calls it. Returns `true` if this
-    /// call set the cell (it was previously unset), `false` if a halt was
-    /// already pending. Takes `&self` (interior atomic) so it is callable on a
-    /// shared `Arc<Environment>` and from any scheduler thread.
-    pub fn request_global_halt(&self, code: i32) -> bool {
-        self.env.halt_cell.request(code)
+    /// Publishes `code` and `kind` into the shared `Environment` halt cell
+    /// (first-writer-wins). Every scheduler polls the cell at slot entry, so at
+    /// N>1 this halts the whole VM regardless of which thread calls it. Returns
+    /// `true` if this call set the cell (it was previously unset), `false` if a
+    /// halt was already pending. Takes `&self` (interior atomic) so it is
+    /// callable on a shared `Arc<Environment>` and from any scheduler thread.
+    ///
+    /// `kind` decides whether schedulers may keep handing out process slots
+    /// while the VM winds down: [`HaltKind::Drain`] for the `init:stop` shape,
+    /// [`HaltKind::Immediate`] for the `erlang:halt` shape. It is explicit
+    /// rather than defaulted because conflating the two is precisely what let
+    /// `erlang:halt` run other processes on past the halt.
+    pub fn request_global_halt(&self, code: i32, kind: crate::environment::HaltKind) -> bool {
+        self.env.halt_cell.request(code, kind)
     }
 
     /// Set the runtime BEAM-scheduler count (`+S`) that

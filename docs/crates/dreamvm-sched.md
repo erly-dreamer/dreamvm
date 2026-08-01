@@ -643,9 +643,24 @@ remain consistent.
 
 Any scheduler may request a VM halt. `Environment::halt_cell` is a
 first-writer-wins latch observed by every sibling, so `init:stop`, reboot, and
-`erlang:halt` stop the VM rather than one worker. A scheduler drains already
-runnable shutdown work before returning `HaltRequested`, subject to a bounded
-slot backstop. At an empty-queue boundary each scheduler settles or advances
+`erlang:halt` stop the VM rather than one worker. The latch carries a
+`HaltKind` alongside the exit code, and the two shutdown entry points get
+opposite answers from it.
+
+`init:stop/{0,1}` and `init:reboot/0` are `HaltKind::Drain`. The scheduler
+drains already runnable shutdown work before returning `HaltRequested`,
+subject to a bounded slot backstop. OTP's `init:stop` is asynchronous and its
+shutdown walk is ordinary Erlang, so those processes must keep getting slots.
+
+`erlang:halt/0,1,2` is `HaltKind::Immediate`. No further process slots run on
+any scheduler. OTP's `erts_halt` flags every run queue `ERTS_RUNQ_FLG_HALTING`
+and schedules only ports from that point, and the `{flush, true}` contract
+covers output, ports, async threads, NIF on-halt callbacks, and atexit
+handlers rather than continued Erlang execution. Output written before the
+halt still survives it: `io:format` is synchronous, so the data is handed over
+before `halt` runs.
+
+At an empty-queue boundary each scheduler settles or advances
 its pending applied-quiescence fence participation before surfacing
 `HaltRequested`, so a runtime owner which keeps workers driving during teardown
 cannot strand an admitted fence.

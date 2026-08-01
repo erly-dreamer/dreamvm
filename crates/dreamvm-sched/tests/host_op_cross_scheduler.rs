@@ -15,7 +15,7 @@ use dreamvm_node_substrate::{
     HostOp, ProcessEffectAck, ProcessEffectError, QuiescenceAck, SendDest, SubstrateQuery,
 };
 use dreamvm_process::{MsgToken, SeqTraceToken, SpawnOpts, signal_queue::Signal};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_sched::{EntryPoint, HaltKind, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -863,7 +863,7 @@ fn quiescence_fence_fails_when_a_participating_scheduler_has_stopped() {
 fn quiescence_fence_applies_after_global_halt_is_requested() {
     let (mut schedulers, _, _) = pinned_pair();
     assert!(
-        schedulers[SENDER_SCHED].request_global_halt(17),
+        schedulers[SENDER_SCHED].request_global_halt(17, HaltKind::Drain),
         "the first VM-wide halt request wins"
     );
 

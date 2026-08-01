@@ -77,6 +77,32 @@ impl AtomicBootMode {
 // SharedHaltCell -- VM-global halt trigger
 // ---------------------------------------------------------------------------
 
+/// Whether a pending halt may keep scheduling processes.
+///
+/// The two shutdown entry points need opposite answers, and for a long time
+/// they shared one channel that could not express the difference -- which is
+/// why `erlang:halt` inherited `init:stop`'s drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltKind {
+    /// `erlang:halt/0,1,2` on the flush=true integer-status path.
+    ///
+    /// No further process slots run. OTP flags every run queue
+    /// `ERTS_RUNQ_FLG_HALTING` and from that point "no processes will be
+    /// scheduled, only ports" (`erts/emulator/beam/erl_process.c`, the
+    /// `erts_halt` header comment). The flush contract in
+    /// `erts/preloaded/src/erlang.erl` is a closed list -- output, port exit
+    /// signals, async threads, NIF on-halt callbacks, atexit handlers -- and
+    /// running more Erlang is not on it.
+    Immediate,
+    /// `init:stop/{0,1}` and `init:reboot/0`.
+    ///
+    /// Processes keep running until the run queue quiesces. OTP's `init:stop`
+    /// is asynchronous: its caller returns `ok`, and the halt sits behind
+    /// init's orderly shutdown walk, which is ordinary Erlang. The drain is
+    /// DREAM's approximation of that walk.
+    Drain,
+}
+
 /// VM-global halt trigger shared across every scheduler thread.
 ///
 /// At N>1 any scheduler can run `init:stop/{0,1}`, `init:reboot/0`, or
@@ -85,53 +111,89 @@ impl AtomicBootMode {
 /// observes a halt request publishes the code here (first-writer-wins, matching
 /// OTP's "first `init:stop` wins" semantics -- later requests land in a dead
 /// init mailbox), and every scheduler polls it at slot entry so a sibling's
-/// halt arms a local drain on each of them.
+/// halt winds it down too.
+///
+/// The cell carries the [`HaltKind`] alongside the code so a sibling learns
+/// not just *that* the VM is halting but whether it may keep running
+/// processes while it does. Both move in one CAS, so first-writer-wins covers
+/// the pair and a reader can never see one without the other.
 ///
 /// Encoded as an `AtomicI64`: the halt code is an `i32` (`>= 0` exit code, `-1`
 /// reboot), so the full negative `i32` range is a valid code and cannot serve
-/// as the "unset" sentinel. We reserve `i64::MIN` as `UNSET` and store codes
-/// widened from `i32`. Load/store/CAS are `Relaxed`: a halt is a one-way latch,
+/// as the "unset" sentinel. We reserve `i64::MIN` as `UNSET`, store the code
+/// zero-extended in the low 32 bits, and carry the kind in bit 32 -- the high
+/// half is otherwise unused, and no encoded value can reach `i64::MIN`.
+/// Load/store/CAS are `Relaxed`: a halt is a one-way latch,
 /// there is no other state to order against it, and the slot-boundary poll on
 /// every scheduler bounds the publication-to-observation latency to one slot
 /// (the same bound the existing dist-inbox / signal-wakeup drains accept).
 ///
 /// At **N=1** this cell is published *and* read by the same scheduler that runs
-/// the halt, and that scheduler's existing `pending_halt -> halt_drain` path
-/// already armed the drain before the poll runs -- so the poll is a strict
-/// no-op and N=1 behaviour is unchanged. Sibling schedulers have no local
+/// the halt, and that scheduler's local path has already acted on the request
+/// before the poll runs again -- so the poll is a strict no-op and N=1
+/// behaviour comes from the local path. Sibling schedulers have no local
 /// `pending_halt` and learn of the halt through this poll.
 pub struct SharedHaltCell(AtomicI64);
 
 impl SharedHaltCell {
-    /// The "no halt requested" sentinel. `i64::MIN` is outside the `i32` code
-    /// range, so it can never collide with a real halt code.
+    /// The "no halt requested" sentinel. `i64::MIN` is outside the range any
+    /// `encode` output can reach, so it can never collide with a real halt.
     const UNSET: i64 = i64::MIN;
+
+    /// Bit 32 marks [`HaltKind::Immediate`]. The code occupies bits 0..32.
+    const IMMEDIATE_BIT: i64 = 1 << 32;
 
     /// A cell with no halt requested.
     pub fn new() -> Self {
         Self(AtomicI64::new(Self::UNSET))
     }
 
-    /// Publish a halt code, first-writer-wins. Returns `true` if this call set
-    /// the cell (it was previously unset), `false` if a halt was already
-    /// pending (the earlier code stands -- OTP's first-`init:stop`-wins).
-    pub fn request(&self, code: i32) -> bool {
+    /// Pack a code and kind into the cell's `i64` representation.
+    ///
+    /// The code is zero-extended through `u32` rather than sign-extended, so a
+    /// negative code (the `-1` reboot sentinel) cannot flood the high bits and
+    /// collide with the kind bit or the sentinel.
+    fn encode(code: i32, kind: HaltKind) -> i64 {
+        let bits = i64::from(code as u32);
+        match kind {
+            HaltKind::Immediate => bits | Self::IMMEDIATE_BIT,
+            HaltKind::Drain => bits,
+        }
+    }
+
+    /// Publish a halt code and kind, first-writer-wins. Returns `true` if this
+    /// call set the cell (it was previously unset), `false` if a halt was
+    /// already pending (the earlier request stands in full, code and kind --
+    /// OTP's first-`init:stop`-wins).
+    pub fn request(&self, code: i32, kind: HaltKind) -> bool {
         self.0
             .compare_exchange(
                 Self::UNSET,
-                code as i64,
+                Self::encode(code, kind),
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             )
             .is_ok()
     }
 
-    /// Read the pending halt code, or `None` if no halt is pending.
-    pub fn get(&self) -> Option<i32> {
+    /// Read the pending halt code and kind, or `None` if no halt is pending.
+    pub fn get(&self) -> Option<(i32, HaltKind)> {
         match self.0.load(Ordering::Relaxed) {
             Self::UNSET => None,
-            code => Some(code as i32),
+            bits => {
+                let kind = if bits & Self::IMMEDIATE_BIT != 0 {
+                    HaltKind::Immediate
+                } else {
+                    HaltKind::Drain
+                };
+                Some((bits as u32 as i32, kind))
+            }
         }
+    }
+
+    /// Whether any halt is pending, without decoding it.
+    pub fn is_pending(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != Self::UNSET
     }
 }
 
@@ -664,19 +726,29 @@ const _: fn() = || {
 
 #[cfg(test)]
 mod tests {
-    use super::SharedHaltCell;
+    use super::{HaltKind, SharedHaltCell};
 
     #[test]
     fn halt_cell_starts_unset() {
         let cell = SharedHaltCell::new();
         assert_eq!(cell.get(), None, "a fresh halt cell must report no halt");
+        assert!(!cell.is_pending(), "a fresh cell does not read as pending");
     }
 
     #[test]
     fn halt_cell_request_publishes_code() {
         let cell = SharedHaltCell::new();
-        assert!(cell.request(0), "the first request must win");
-        assert_eq!(cell.get(), Some(0), "exit code 0 must be readable");
+        assert!(
+            cell.request(0, HaltKind::Immediate),
+            "the first request must win"
+        );
+        assert_eq!(
+            cell.get(),
+            Some((0, HaltKind::Immediate)),
+            "exit code 0 must be readable, and carry the kind it was published \
+             with -- code 0 with the kind bit set must not decode as unset"
+        );
+        assert!(cell.is_pending(), "a requested halt reads as pending");
     }
 
     #[test]
@@ -685,9 +757,17 @@ mod tests {
         // mailbox and the earlier code stands. The cell mirrors that: the first
         // `request` wins, a second returns `false` and leaves the code intact.
         let cell = SharedHaltCell::new();
-        assert!(cell.request(7), "first request wins");
-        assert!(!cell.request(42), "second request must NOT overwrite");
-        assert_eq!(cell.get(), Some(7), "the first code stands");
+        assert!(cell.request(7, HaltKind::Drain), "first request wins");
+        assert!(
+            !cell.request(42, HaltKind::Immediate),
+            "second request must NOT overwrite"
+        );
+        assert_eq!(
+            cell.get(),
+            Some((7, HaltKind::Drain)),
+            "the first code AND kind stand together; a later request must not \
+             upgrade the kind under the earlier code"
+        );
     }
 
     #[test]
@@ -696,10 +776,10 @@ mod tests {
         // sentinel (`i64::MIN`). It must round-trip as `Some(-1)`, proving the
         // sentinel choice does not collide with a real code.
         let cell = SharedHaltCell::new();
-        assert!(cell.request(-1), "reboot request wins");
+        assert!(cell.request(-1, HaltKind::Drain), "reboot request wins");
         assert_eq!(
             cell.get(),
-            Some(-1),
+            Some((-1, HaltKind::Drain)),
             "reboot (-1) must not be mistaken for the unset sentinel"
         );
     }
@@ -707,14 +787,23 @@ mod tests {
     #[test]
     fn halt_cell_roundtrips_extreme_codes() {
         // The full i32 range is a valid code; none may collide with the
-        // i64::MIN unset sentinel.
+        // i64::MIN unset sentinel, and none may bleed into the kind bit --
+        // a negative code zero-extends through u32 rather than filling the
+        // high half, which is what keeps `Immediate` distinguishable.
         for code in [i32::MIN, i32::MIN + 1, -2, 0, 255, i32::MAX] {
-            let cell = SharedHaltCell::new();
-            assert!(
-                cell.request(code),
-                "request({code}) must win on a fresh cell"
-            );
-            assert_eq!(cell.get(), Some(code), "code {code} must round-trip");
+            for kind in [HaltKind::Drain, HaltKind::Immediate] {
+                let cell = SharedHaltCell::new();
+                assert!(
+                    cell.request(code, kind),
+                    "request({code}, {kind:?}) must win on a fresh cell"
+                );
+                assert_eq!(
+                    cell.get(),
+                    Some((code, kind)),
+                    "code {code} with {kind:?} must round-trip"
+                );
+                assert!(cell.is_pending(), "a requested halt reads as pending");
+            }
         }
     }
 }

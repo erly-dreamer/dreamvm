@@ -160,7 +160,7 @@ impl Drop for VmGlobalGuard {
 #[cfg(feature = "unsafe-jit")]
 fn fast_resume_env_quiet(env: &crate::Environment) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    if env.halt_cell.get().is_some() {
+    if env.halt_cell.is_pending() {
         return false;
     }
     if env
@@ -656,7 +656,7 @@ impl Scheduler {
         }
         if self.io.halt_drain.is_some()
             || self.io.pending_halt.is_some()
-            || self.env.halt_cell.get().is_some()
+            || self.env.halt_cell.is_pending()
             || self.native_resource_domain.has_pending_finalizers()
         {
             return false;
@@ -901,23 +901,35 @@ impl Scheduler {
                 self.drain_native_resource_finalizers();
 
                 // Poll the VM-wide halt cell. If another worker published a halt
-                // and this scheduler has no local halt activity, arm its drain so
-                // it also winds down toward `HaltRequested`.
+                // and this scheduler has no local halt activity, wind down too.
                 //
                 // Distinct from the cross-scheduler signal-inbox drain
                 // (`drain_scheduler_inbox`) and from the local `pending_halt` arming in
                 // the post-slot epilogue: the halt latch is VM-global state in
                 // `Environment`, not a per-scheduler signal. At N=1 there is no sibling
-                // publisher; the requesting scheduler has already armed its own
-                // drain before this poll runs again.
+                // publisher; the requesting scheduler has already acted on the
+                // request before this poll runs again.
+                //
+                // The kind decides how. An `init:stop` sibling arms a drain and
+                // keeps slotting so its share of the shutdown walk still runs.
+                // An `erlang:halt` sibling stops here: OTP flags every run queue
+                // ERTS_RUNQ_FLG_HALTING, not just the halting scheduler's, so a
+                // sibling must not hand out another process slot either.
                 if self.io.halt_drain.is_none()
                     && self.io.pending_halt.is_none()
-                    && let Some(code) = self.env.halt_cell.get()
+                    && let Some((code, kind)) = self.env.halt_cell.get()
                 {
-                    self.io.halt_drain = Some(crate::io::HaltDrain {
-                        code,
-                        slots_left: HALT_DRAIN_SLOT_BUDGET,
-                    });
+                    match kind {
+                        crate::environment::HaltKind::Immediate => {
+                            return RunResult::HaltRequested(code);
+                        }
+                        crate::environment::HaltKind::Drain => {
+                            self.io.halt_drain = Some(crate::io::HaltDrain {
+                                code,
+                                slots_left: HALT_DRAIN_SLOT_BUDGET,
+                            });
+                        }
+                    }
                 }
 
                 // Fire any timers due as of now (scheduler-polled expiry, option A).
@@ -1175,7 +1187,9 @@ impl Scheduler {
                                     .console_input_eof
                                     .swap(false, std::sync::atomic::Ordering::AcqRel)
                             {
-                                self.env.halt_cell.request(0);
+                                self.env
+                                    .halt_cell
+                                    .request(0, crate::environment::HaltKind::Drain);
                                 self.io.halt_drain = Some(crate::io::HaltDrain {
                                     code: 0,
                                     slots_left: HALT_DRAIN_SLOT_BUDGET,
@@ -2148,27 +2162,50 @@ impl Scheduler {
                 return RunResult::Exited(erl_pid, ExitReason::Abnormal(reason), Term::from(0i64));
             }
 
-            // init:stop/{0,1} / init:reboot/0 intercept: if the slot set a halt
-            // request, ARM a drain rather than surfacing it immediately. OTP's
-            // `init:stop/0` is asynchronous; the halt sits behind init's orderly
-            // shutdown walk, so every already-runnable process gets its slots
-            // first -- in particular the shell's synchronous io round-trip after
-            // `q().` (the `ok` echo + next prompt). The armed halt surfaces in
-            // the Drained branch above once the run queue empties, or via the
+            // Halt intercept: the slot may have set a halt request through
+            // either shutdown entry point, and they want opposite things.
+            //
+            // `init:stop/{0,1}` and `init:reboot/0` ARM a drain rather than
+            // surfacing the halt immediately. OTP's `init:stop/0` is
+            // asynchronous; the halt sits behind init's orderly shutdown walk,
+            // so every already-runnable process gets its slots first -- in
+            // particular the shell's synchronous io round-trip after `q().`
+            // (the `ok` echo + next prompt). The armed halt surfaces in the
+            // Drained branch above once the run queue empties, or via the
             // slot-budget backstop below. First stop wins (OTP's init consumes
             // one `{stop, stop}`; later ones land in a dead mailbox).
+            //
+            // `erlang:halt/0,1,2` must NOT drain. OTP's `erts_halt` flags every
+            // run queue ERTS_RUNQ_FLG_HALTING and from that point "no processes
+            // will be scheduled, only ports" (erl_process.c, the erts_halt
+            // header comment). A drain here let a busy process run on for the
+            // whole backstop after its own VM was told to stop.
+            //
+            // The two are told apart by this slot's dispatch outcome, with no
+            // extra state: `InterpError::HaltCalled` is reached only by
+            // `erlang:halt` (via `ProcessBifCtx::halt_caller` ->
+            // `DispatchStep::HaltCaller`). `init:stop`'s caller returns `ok` and
+            // runs on, exactly as OTP's `init.erl` does, so it never lands here.
+            // The drain is still armed for the immediate case: the arm that
+            // handles `HaltCalled` below takes it after the halting process has
+            // released its ports, ETS tables, and other owned resources.
             //
             // The runtime owner applies kernel hooks and begins the application
             // drain after this loop reports the halt request.
             if let Some(code) = self.io.pending_halt.take() {
-                // Publish to the VM-wide halt cell so sibling workers arm
-                // their own drains via the slot-entry poll. First-writer-wins
-                // (OTP's first-`init:stop` wins); a later request finds the cell
-                // already set and the earlier code stands. At N=1 this is the same
-                // scheduler that arms the local drain just below, so the cell is
-                // published and (next slot) re-read by self -- a no-op given the
-                // drain is already armed.
-                self.env.halt_cell.request(code);
+                let kind = if matches!(result, Err(InterpError::HaltCalled)) {
+                    crate::environment::HaltKind::Immediate
+                } else {
+                    crate::environment::HaltKind::Drain
+                };
+                // Publish to the VM-wide halt cell so sibling workers wind down
+                // via the slot-entry poll -- draining or stopping to match this
+                // kind. First-writer-wins (OTP's first-`init:stop` wins); a
+                // later request finds the cell already set and the earlier code
+                // and kind stand. At N=1 this is the same scheduler that acts on
+                // the request locally, so the cell is published and (next slot)
+                // re-read by self -- a no-op given it has already acted.
+                self.env.halt_cell.request(code, kind);
                 if self.io.halt_drain.is_none() {
                     self.io.halt_drain = Some(crate::io::HaltDrain {
                         code,
@@ -3948,6 +3985,21 @@ impl Scheduler {
                     self.cleanup_owned_ets_tables(&erl_pid);
                     self.cleanup_owned_resources(&erl_pid);
                     self.kernel.remove_process_halted(&erl_pid);
+                    // The VM stops here rather than draining. OTP's `erts_halt`
+                    // flags the run queues ERTS_RUNQ_FLG_HALTING and schedules
+                    // only ports from this point, so no other process gets
+                    // another slot -- a busy loop cannot outlive the halt that
+                    // was called on it. The epilogue armed the drain earlier
+                    // this slot; taking it now, after the owned-resource
+                    // cleanup just above, is what converts it to an exit.
+                    //
+                    // Returning here skips the post-match autoload / code-
+                    // operation hooks, which is what the run-queue-empty and
+                    // slot-budget halt gates upstream already do -- halting is
+                    // not a slot outcome those hooks have ever observed.
+                    if let Some(drain) = self.io.halt_drain.take() {
+                        return RunResult::HaltRequested(drain.code);
+                    }
                     RunResult::Exited(erl_pid, ExitReason::Normal, Term::nil())
                 }
                 Err(other_err) => {
@@ -5392,7 +5444,7 @@ mod native_resume_probe_tests {
             scheduler_quiet(&sched),
             "precondition: idle worker is quiet"
         );
-        sched.env.halt_cell.request(0);
+        sched.env.halt_cell.request(0, crate::environment::HaltKind::Drain);
         assert!(
             !scheduler_quiet(&sched),
             "a pending halt must break the batch so shutdown drains promptly"

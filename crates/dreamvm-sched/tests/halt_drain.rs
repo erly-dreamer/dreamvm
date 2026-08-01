@@ -22,7 +22,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, HaltKind, RunResult, Scheduler};
 
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
@@ -137,25 +137,33 @@ fn runnable_processes_drain_before_halt_surfaces() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erlang:halt/0` (flush=true, the OTP default) must drain pending io before
-/// the VM exits -- exactly like `init:stop/0` -- *without* running the
-/// application-shutdown walk. This is the BEAM-compat divergence the chunk
-/// fixes: before the interpreter's halt intercept, `erlang:halt()` called
-/// `std::process::exit(0)` directly, which (a) would tear down this very test
-/// binary instead of returning a `RunResult`, and (b) dropped any output a
-/// still-runnable process had pending (`io:format("bye~n"), halt().` printed
-/// nothing under DREAM but "bye" under OTP).
+/// `erlang:halt/0` (flush=true, the OTP default) stops scheduling processes at
+/// the halt site. It is NOT `init:stop/0`, and this is the difference between
+/// them.
 ///
-/// The test mirrors `runnable_processes_drain_before_halt_surfaces` but calls
-/// `erlang:halt()` instead of `init:stop()`. A child spawned before the halt
-/// must still get its slot (two `Exited` before `HaltRequested(0)`). If the
-/// intercept regresses to the immediate `process::exit` path, the test binary
-/// aborts mid-run rather than asserting -- a loud failure.
+/// OTP's `erts_halt` flags every run queue `ERTS_RUNQ_FLG_HALTING`, and from
+/// that point "no processes will be scheduled, only ports"
+/// (`erts/emulator/beam/erl_process.c`, the `erts_halt` header comment). The
+/// flush contract in `erts/preloaded/src/erlang.erl` is a closed list --
+/// output, port exit signals, async threads, NIF on-halt callbacks, atexit
+/// handlers -- and running more Erlang is not on it. So a process spawned
+/// before the halt never gets a slot.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `halt_2` (flush=true ->
-/// `erts_halt`); the drain is io-quiescence only, no `init:stop` shutdown.
+/// This test previously asserted the opposite: that the child DID drain, on
+/// the reasoning that flush=true had to protect pending output. Flushing is
+/// real, but it is the emulator's job, not something earned by giving Erlang
+/// processes more slots -- `io:format` is synchronous, so output handed over
+/// before the halt survives without them. Read against a live OTP the old
+/// assertion was measurably wrong: a busy process kept running for seconds
+/// past a halt under DREAM and stopped immediately under OTP.
+///
+/// The other half of the original concern still stands and is still asserted:
+/// `erlang:halt()` must surface a `RunResult` rather than calling
+/// `std::process::exit` directly, which would tear down this very test binary
+/// instead of returning. Output survival is covered end-to-end by the escript
+/// differential in `dreamvm-cli/tests/dream_halt_semantics_diff.rs`.
 #[test]
-fn erlang_halt_flush_true_drains_before_halt_surfaces() {
+fn erlang_halt_stops_scheduling_processes_at_the_halt_site() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -214,13 +222,15 @@ fn erlang_halt_flush_true_drains_before_halt_surfaces() {
     assert_eq!(
         halt_code,
         Some(0),
-        "erlang:halt() must surface HaltRequested(0) via the flush-drain, not \
+        "erlang:halt() must surface HaltRequested(0) as a RunResult, not call \
          std::process::exit"
     );
     assert_eq!(
-        exited, 2,
-        "the child spawned before erlang:halt() must drain before the halt \
-         surfaces (flush=true gives runnable processes their slots)"
+        exited, 0,
+        "the child spawned before erlang:halt() must NOT get a slot: OTP flags \
+         the run queues ERTS_RUNQ_FLG_HALTING and schedules only ports from the \
+         halt site onward. The halting parent leaves through the halt path \
+         rather than as an Exited result, so neither process reports one"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -353,7 +363,7 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
     // Publish a halt into the shared cell (simulating a sibling scheduler's
     // `init:stop` at N>1). This call did NOT set any local `pending_halt`.
     assert!(
-        sched.request_global_halt(3),
+        sched.request_global_halt(3, HaltKind::Drain),
         "the first global-halt request must win"
     );
 
@@ -382,6 +392,96 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The sibling half of the halt-kind split: a scheduler that learns of an
+/// `erlang:halt` through the shared cell must stop handing out process slots
+/// too, not merely start draining toward the backstop.
+///
+/// OTP flags EVERY run queue `ERTS_RUNQ_FLG_HALTING`, not just the one
+/// belonging to the scheduler that ran the halt, so a sibling running a busy
+/// process must not give it another slot either. This is the same setup as
+/// `shared_halt_cell_poll_surfaces_halt_without_local_pending` above -- a live
+/// spinner that never lets the run queue empty -- but published as
+/// `HaltKind::Immediate`. The distinguishing assertion is the slot budget: the
+/// drain path needs `HALT_DRAIN_SLOT_BUDGET` (100k) slots to reach the
+/// backstop, so surfacing within a handful of slots is only possible if the
+/// kind was honoured.
+#[test]
+fn shared_halt_cell_immediate_kind_surfaces_without_burning_the_backstop() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sharedhaltnow");
+
+    compile(
+        &erlc,
+        &dir,
+        "spinner_now",
+        "-module(spinner_now).\n\
+         -export([run/0]).\n\
+         run() -> run().\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("spinner_now.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let _entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    for _ in 0..3 {
+        match sched.run_one() {
+            RunResult::Yielded(_) => {}
+            other => panic!("spinner must yield each slot before any halt; got {other:?}"),
+        }
+    }
+
+    assert!(
+        sched.request_global_halt(9, HaltKind::Immediate),
+        "the first global-halt request must win"
+    );
+
+    // Deliberately far below HALT_DRAIN_SLOT_BUDGET: reaching the halt inside
+    // this budget is the whole assertion. A drain would still be counting down
+    // when this loop gives up.
+    let mut halt_code = None;
+    let mut slots = 0usize;
+    for _ in 0..64 {
+        slots += 1;
+        match sched.run_one() {
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Yielded(_) => {}
+            RunResult::Drained => panic!("a live spinner must not drain"),
+            other => panic!("unexpected slot result: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        halt_code,
+        Some(9),
+        "an Immediate halt published by a sibling must surface at the next \
+         slot-entry poll. Still spinning after {slots} slots means the kind was \
+         dropped and the sibling armed a drain instead"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:halt()` invoked through a *dynamic* `apply(M, F, [])` (variable
 /// M/F) must also route through the flush-drain. This is the path that
 /// actually matters for the REPL: `erl_eval` evaluates every shell call via
@@ -397,7 +497,7 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
 /// cannot fold the dynamic call into a literal `call_ext` (OTP 29 folds
 /// literal-module dynamic calls).
 #[test]
-fn erlang_halt_via_dynamic_apply_drains_before_halt_surfaces() {
+fn erlang_halt_via_dynamic_apply_also_stops_scheduling_processes() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -456,14 +556,13 @@ fn erlang_halt_via_dynamic_apply_drains_before_halt_surfaces() {
     assert_eq!(
         halt_code,
         Some(0),
-        "apply(erlang, halt, []) must surface HaltRequested(0) via the \
-         flush-drain, not std::process::exit (the apply path resolves the \
-         static BIF first)"
+        "apply(erlang, halt, []) must surface HaltRequested(0) as a RunResult, \
+         not std::process::exit (the apply path resolves the static BIF first)"
     );
     assert_eq!(
-        exited, 2,
-        "the child spawned before apply(erlang, halt, []) must drain before \
-         the halt surfaces"
+        exited, 0,
+        "the child spawned before apply(erlang, halt, []) must NOT get a slot: \
+         reaching halt dynamically does not make it a drain"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -560,12 +659,15 @@ fn erlang_halt_terminates_caller_at_halt_site() {
     assert_eq!(
         halt_code,
         Some(0),
-        "erlang:halt(0) must still surface HaltRequested(0) via the flush-drain"
+        "erlang:halt(0) must still surface HaltRequested(0)"
     );
     assert_eq!(
-        exited, 2,
-        "the caller exits normally at the halt site (1) and the child spawned \
-         before the halt still drains (1): 2 normal exits, no exception"
+        exited, 0,
+        "the caller is removed at the halt site and the slot reports the halt \
+         itself rather than an exit, and the child spawned before the halt \
+         never gets a slot -- so no RunResult::Exited is produced at all. What \
+         this test is really pinning is `saw_exception` above: the caller must \
+         not run the code after its own halt"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -725,9 +827,15 @@ fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
         "erlang:halt(0) inside lists:filtermap/2 must still surface HaltRequested(0)"
     );
     assert_eq!(
-        exited, 2,
-        "the caller exits normally at the HO halt site and the child spawned \
-         before the halt still drains"
+        exited, 1,
+        "the child's one exit lands BEFORE the halt is reached, not after: \
+         DREAM's native higher-order BIF yields on entry, so the child takes a \
+         slot while `filtermap` is still walking toward its first callback. \
+         Once that callback calls halt, the halt is classified Immediate and \
+         surfaces in the same slot, so nothing can be scheduled between the \
+         halt and its surfacing. The caller itself is removed at the halt site \
+         and reports the halt rather than an exit -- which is why this is 1 and \
+         not 2. What this test pins is `saw_exception` above"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -845,12 +953,14 @@ fn halt_caller_must_not_deliver_down_to_monitor_observer() {
     assert_eq!(
         halt_code,
         Some(0),
-        "erlang:halt(0) must surface HaltRequested(0) via the flush-drain"
+        "erlang:halt(0) must surface HaltRequested(0)"
     );
     assert_eq!(
-        exited, 1,
-        "only the halter exits before HaltRequested surfaces; the observer \
-         must stay blocked in its receive (no spurious DOWN from halt-caller)"
+        exited, 0,
+        "no process reports an exit before HaltRequested surfaces. The halter \
+         is removed at the halt site and its slot reports the halt itself; the \
+         observer must stay parked in its receive. A spurious DOWN would \
+         unblock the observer and show up here as a count of 1"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
