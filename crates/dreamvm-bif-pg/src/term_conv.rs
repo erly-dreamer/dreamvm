@@ -311,6 +311,13 @@ pub fn extract_ref(
 /// The host response is a source-erased erly value, so retain its complete
 /// node, creation, and id identity through the domain classifier instead of
 /// minting a new local reference from only its id words.
+///
+/// # Errors
+///
+/// Returns [`PgBifError::IdentityClassification`] if `identity_domain`
+/// rejects `ref_`'s node, creation, or id words -- a host-protocol fault
+/// (the scope answered with an identity this VM does not accept), not a
+/// caller mistake.
 pub fn erl_ref_to_dream(
     ref_: &ErlRef,
     identity_domain: &VmIdentityDomain,

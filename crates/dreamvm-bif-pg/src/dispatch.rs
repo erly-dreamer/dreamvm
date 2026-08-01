@@ -129,6 +129,12 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// async RPC failures surface through the trap outcome's `Err` arm as a
     /// BEAM exception (`badarg` for a stopped/unknown scope, `{pg_error, Msg}`
     /// for a connection failure).
+    ///
+    /// # Panics
+    ///
+    /// Never panics in practice: the fallback `undef` arm interns the fixed
+    /// short ASCII literal `"undef"`, which `Atom::from_utf8` always accepts
+    /// (it only fails on invalid UTF-8 or a decode over 255 codepoints).
     pub fn dispatch(&self, id: PgBifId, args: &[Term]) -> Result<NativeOutcome, Exception> {
         match id {
             PgBifId::WHICH_GROUPS => self.bif_which_groups(args),
