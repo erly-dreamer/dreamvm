@@ -256,12 +256,11 @@ impl EvalHandle {
     ///
     /// # Cancellation
     ///
-    /// If the future is dropped while waiting for ingress capacity, the request
-    /// is not queued and the reply sender deposited under `alias` remains in the
-    /// eval registry. Cancel it with [`Self::cancel`] or
-    /// [`EvalCancellationGuard`] to reclaim the sender. Once the request is
-    /// queued the eval runs to completion and its outcome arrives through
-    /// `alias` unless cancelled.
+    /// The wait for ingress capacity happens before anything is deposited, so
+    /// dropping the future there leaves no registry entry behind. Once the
+    /// request is queued the eval runs to completion and its outcome arrives
+    /// through `alias` unless cancelled with [`Self::cancel`] or
+    /// [`EvalCancellationGuard`].
     pub async fn request(
         &self,
         alias: Ref,
@@ -271,13 +270,10 @@ impl EvalHandle {
         args: Vec<OffHeapTerm>,
     ) -> Result<(), EvalDispatchError> {
         let args = self.transfer_args(args)?;
-        let op = self.deposit(alias.clone(), reply, module, function, args);
-        let result = self.ingress.send(op).await;
+        let permit = self.reserve_ingress().await?;
+        permit.send(self.deposit(alias, reply, module, function, args));
         self.wake();
-        result.map_err(|_| {
-            self.reclaim(&alias);
-            EvalDispatchError::SchedulerGone
-        })
+        Ok(())
     }
 
     /// The non-blocking sibling of [`Self::request`]. It returns
@@ -351,22 +347,19 @@ impl EvalHandle {
     ///
     /// # Cancellation
     ///
-    /// Same drop behavior as [`Self::request`]: dropping the future while
-    /// waiting for ingress capacity leaves the reply sender deposited under
-    /// `alias`. Cancel it to reclaim the sender and remove the monitor.
+    /// Same drop behavior as [`Self::request`]: the capacity wait precedes the
+    /// deposit, so dropping the future there leaves no registry entry and no
+    /// monitor behind.
     pub async fn request_wait(
         &self,
         alias: Ref,
         reply: CompletionSender,
         target: Pid,
     ) -> Result<(), EvalDispatchError> {
-        let op = self.deposit_wait(alias.clone(), reply, target);
-        let result = self.ingress.send(op).await;
+        let permit = self.reserve_ingress().await?;
+        permit.send(self.deposit_wait(alias, reply, target));
         self.wake();
-        result.map_err(|_| {
-            self.reclaim(&alias);
-            EvalDispatchError::SchedulerGone
-        })
+        Ok(())
     }
 
     /// Blocking sibling of [`Self::request_wait`].
@@ -404,10 +397,10 @@ impl EvalHandle {
     ///
     /// # Cancellation
     ///
-    /// Same drop behavior as [`Self::request`]: dropping the future while
-    /// waiting for ingress capacity leaves the reply sender deposited under
-    /// `alias`. Cancel it to reclaim the sender; once the call is queued, reply,
-    /// server exit, or cancellation consumes its single alias route.
+    /// Same drop behavior as [`Self::request`]: the capacity wait precedes the
+    /// deposit, so dropping the future there leaves no registry entry behind.
+    /// Once the call is queued, reply, server exit, or cancellation consumes
+    /// its single alias route.
     pub async fn request_call(
         &self,
         alias: Ref,
@@ -416,13 +409,10 @@ impl EvalHandle {
         envelope: OffHeapTerm,
     ) -> Result<(), EvalDispatchError> {
         let envelope = transfer_off_heap_term_to_vm(envelope, self.vm_identity_domain())?;
-        let op = self.deposit_call(alias.clone(), reply, dest, envelope);
-        let result = self.ingress.send(op).await;
+        let permit = self.reserve_ingress().await?;
+        permit.send(self.deposit_call(alias, reply, dest, envelope));
         self.wake();
-        result.map_err(|_| {
-            self.reclaim(&alias);
-            EvalDispatchError::SchedulerGone
-        })
+        Ok(())
     }
 
     /// The non-blocking sibling of [`Self::request_call`].
@@ -566,6 +556,22 @@ impl EvalHandle {
         }
     }
 
+    /// Reserve one slot on the bounded external-ingress lane.
+    ///
+    /// Every awaiting dispatch takes its capacity wait here, *before* it
+    /// deposits a completion sender, so a caller whose future is dropped mid-
+    /// wait leaves nothing in the eval registry. `Permit::send` is synchronous
+    /// and infallible, which is what lets the deposit and the queue happen with
+    /// no suspension point between them.
+    async fn reserve_ingress(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Permit<'_, HostOp>, EvalDispatchError> {
+        self.ingress
+            .reserve()
+            .await
+            .map_err(|_| EvalDispatchError::SchedulerGone)
+    }
+
     /// Deposit the reply sender under `alias` and build the op. The deposit
     /// happens-before the op is visible to the drain (same `Mutex`), so the
     /// drain always finds the sender.
@@ -669,6 +675,96 @@ mod cancellation_guard_tests {
             ),
             cleanup_rx,
         )
+    }
+
+    /// Build a handle whose bounded ingress lane stays open, returning the
+    /// receiver so the test controls when capacity frees up.
+    fn handle_with_ingress(capacity: usize) -> (EvalHandle, tokio::sync::mpsc::Receiver<HostOp>) {
+        let (ingress, ingress_rx) = tokio::sync::mpsc::channel(capacity);
+        let (cleanup, _cleanup_rx) = std::sync::mpsc::channel();
+        let node = Atom::from_utf8(b"reserve@localhost").expect("valid node atom");
+        let caller = erly_symbols::Pid::new(node.clone(), 1, 0, 0);
+        let domain = VmIdentityDomain::new();
+        let caller = domain
+            .classify_pid(caller, None)
+            .expect("an unnamed test domain classifies its caller");
+        let reply_scope = ReplyScope::from_domain(domain.clone());
+        (
+            EvalHandle::with_live_node(
+                ingress,
+                cleanup,
+                EvalPending::default(),
+                LiveNodeIdentity::from_domain(domain),
+                caller,
+                Arc::new(tokio::sync::Notify::new()),
+                reply_scope,
+            ),
+            ingress_rx,
+        )
+    }
+
+    /// An awaiting dispatch takes its capacity wait before depositing, so a
+    /// caller that gives up mid-wait (a timeout, a cancelled Tokio task) leaves
+    /// nothing behind in the eval registry.
+    #[tokio::test]
+    async fn dropping_a_dispatch_awaiting_ingress_capacity_deposits_nothing() {
+        let (handle, mut ingress_rx) = handle_with_ingress(1);
+        let alias = handle.mint_alias().expect("mint live alias");
+
+        // Fill the single ingress slot so the next dispatch must wait.
+        handle
+            .send(
+                SendDest::LocalPid(handle.caller().clone()),
+                dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1)),
+            )
+            .await
+            .expect("the first send takes the only ingress slot");
+
+        {
+            let mut dispatch = std::pin::pin!(handle.request(
+                alias.clone(),
+                CompletionSender::new(|_| {}),
+                Atom::known("m"),
+                Atom::known("f"),
+                Vec::new(),
+            ));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut dispatch)
+                    .await
+                    .is_err(),
+                "a saturated ingress lane must keep the dispatch waiting"
+            );
+        } // the abandoned dispatch future is dropped here
+
+        assert!(
+            handle
+                .pending
+                .lock()
+                .expect("eval registry poisoned")
+                .is_empty(),
+            "a cancelled capacity wait must not leave a completion sender behind"
+        );
+
+        // The slot frees up and a retried dispatch deposits normally.
+        ingress_rx.recv().await.expect("the queued send drains");
+        handle
+            .request(
+                alias.clone(),
+                CompletionSender::new(|_| {}),
+                Atom::known("m"),
+                Atom::known("f"),
+                Vec::new(),
+            )
+            .await
+            .expect("a retried dispatch queues once capacity frees");
+        assert!(
+            handle
+                .pending
+                .lock()
+                .expect("eval registry poisoned")
+                .contains_key(&alias),
+            "a queued dispatch deposits its completion sender"
+        );
     }
 
     #[test]
