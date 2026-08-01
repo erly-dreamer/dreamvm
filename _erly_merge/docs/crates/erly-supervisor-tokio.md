@@ -196,10 +196,20 @@ variants. Explicit `match` arm (not `#[from]`) per the family convention.
 
 ### Re-exports
 
-Matching the blocking sibling: everything the client's own surface hands
-a caller is nameable from this crate's root.
+Everything the client's own surface hands a caller is nameable from this
+crate's root, including the types reachable one step further in, as a
+public field or variant payload of a type the client itself hands over.
+The forwarded set is not identical to the blocking sibling's: this crate
+forwards the codec's typed shapes only, where the blocking sibling also
+forwards the `encode_*` / `parse_*` functions, `SupervisorError` and
+`RpcEnvelope`.
 
-- The `erly-supervisor` codec surface (typed shapes, `TermDescription`).
+- The `erly-supervisor` codec typed shapes, including `TermDescription`,
+  `ChildStart` (the argument of `ChildSpec`'s only constructor) and
+  `ChildModules` (a public field of the `ChildInfo` that
+  `which_children` / `which_child` return, so matching on a returned
+  value needs it). The latter is exercised by
+  `tests/reply_unwrapping.rs::which_children_modules_field_is_matchable_through_this_crate_alone`.
 - `AsyncAdapter`, `DFlags`, `HandshakeIdentity`, `HandshakeRole`,
   `PeerInfo` (from `erly-erldist`) and `ConnectOptions`,
   `DistTokioError` (from `erly-erldist-tokio`) -- `AsyncAdapter` is the
@@ -259,7 +269,7 @@ a caller is nameable from this crate's root.
   `From<SupervisorError>`; lifts `BadRpc` top-level; adds `Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`, `DriverGone`,
   `SpawnNotNegotiated`.
-- [x] `tests/reply_unwrapping.rs` (22 async tests): happy-path drive-loop
+- [x] `tests/reply_unwrapping.rs` (30 async tests): happy-path drive-loop
   sanity tests for all eight BIFs, `get_childspec` not-found (`Ok(None)`),
   malformed reply paths for the three query BIFs, adapter send error
   (`NodeDown`), per-destructive-verb `ChildMutationFailed` and `BadRpc`
@@ -292,7 +302,7 @@ that surfaces a perf-sensitive workload).
 
 ## Test strategy
 
-**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`, 22 async tests).
+**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`, 30 async tests).
 Happy-path drive-loop sanity tests for each of the eight BIFs via
 `MockAsyncAdapter`. Mirrors the blocking sibling's `tests/reply_unwrapping.rs`
 with async shapes. Also covers:

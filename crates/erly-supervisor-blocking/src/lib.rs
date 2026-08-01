@@ -103,10 +103,15 @@ pub use error::SupervisorClientError;
 // Re-export the sans-io sibling's public surface so live-client callers
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
+//
+// `ChildStart` is here because `ChildSpec::new(id, start)` is the only
+// constructor `ChildSpec` has: without it `start_child_typed` cannot be
+// called at all by a consumer holding this crate alone.
 pub use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpec,
-    ChildSpecType, ChildSpecValidation, ChildState, ChildType, Modules, Restart, RestartChildOk,
-    RpcEnvelope, Shutdown, StartChildResult, SupervisorError, SupervisorTimeout, TermDescription,
+    ChildSpecType, ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart,
+    RestartChildOk, RpcEnvelope, Shutdown, StartChildResult, SupervisorError, SupervisorTimeout,
+    TermDescription,
     encode_check_childspecs_call, encode_check_childspecs_with_auto_shutdown_call,
     encode_count_children_call, encode_get_callback_module_call, encode_get_childspec_call,
     encode_start_child_call, encode_start_child_call_typed, encode_which_child_call,

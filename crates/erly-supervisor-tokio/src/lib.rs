@@ -91,12 +91,16 @@ pub mod error;
 pub use client::SupervisorClient;
 pub use error::SupervisorClientError;
 
-// Re-export codec types tool builders routinely need so they don't have to
-// depend on `erly-supervisor` directly for the common cases.
+// Re-export the codec types this client's own surface hands a caller, so
+// they don't have to depend on `erly-supervisor` directly to name one.
+//
+// `ChildModules` is here because it is a public field of the `ChildInfo`
+// that `which_children` / `which_child` return: without it a consumer
+// cannot match on the `modules` field of a value this crate handed them.
 pub use erly_supervisor::{
-    AutoShutdown, ChildCounts, ChildInfo, ChildMutationReason, ChildSpec, ChildSpecType,
-    ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart, RestartChildOk,
-    Shutdown, StartChildResult, SupervisorTimeout, TermDescription,
+    AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpec,
+    ChildSpecType, ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart,
+    RestartChildOk, Shutdown, StartChildResult, SupervisorTimeout, TermDescription,
 };
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /

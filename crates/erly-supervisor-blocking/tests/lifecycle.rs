@@ -231,3 +231,48 @@ fn channel_close_after_send_surfaces_as_nodedown() {
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
+
+/// Compile-level proof that `start_child_typed` is reachable by a consumer
+/// holding only this crate.
+///
+/// Every type the call needs -- `ChildSpec`, the `ChildStart` its only
+/// constructor takes, `Restart`, `Shutdown`, `ChildSpecType`, `Atom`,
+/// `Term`, `StartChildResult` -- is named through `erly_supervisor_blocking`
+/// and nothing else. `ChildSpec::new(id, start)` is `ChildSpec`'s only
+/// constructor, so while `ChildStart` was not re-exported here the method
+/// could not be called at all without a second `erly-supervisor`
+/// dependency. A `pub use` with nothing exercising it is how that
+/// regresses, so this test spells every name the long way on purpose.
+#[test]
+fn start_child_typed_is_callable_through_this_crate_alone() {
+    let start = erly_supervisor_blocking::ChildStart::new(
+        erly_supervisor_blocking::Atom::known("my_module"),
+        erly_supervisor_blocking::Atom::known("start_link"),
+        vec![erly_supervisor_blocking::Term::Nil],
+    );
+    let spec = erly_supervisor_blocking::ChildSpec::new(
+        erly_supervisor_blocking::Term::Atom(erly_supervisor_blocking::Atom::known("worker1")),
+        start,
+    )
+    .with_restart(erly_supervisor_blocking::Restart::Permanent)
+    .with_shutdown(erly_supervisor_blocking::Shutdown::Millis(5000))
+    .with_child_type(erly_supervisor_blocking::ChildSpecType::Worker);
+
+    // `{ok, undefined}` -- the ignore case, so the proof needs no Pid.
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("undefined")]);
+    let (mut live, sent) = build_live_with_replies(vec![reply]);
+
+    let result = live
+        .start_child_typed(atom_term("my_sup"), &spec)
+        .expect("start_child_typed ok");
+
+    assert_eq!(
+        result,
+        erly_supervisor_blocking::StartChildResult::Started { child: None }
+    );
+    assert_eq!(
+        sent.lock().expect("sent lock").len(),
+        1,
+        "the typed spec encoded into exactly one outgoing envelope"
+    );
+}

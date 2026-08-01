@@ -147,9 +147,9 @@ impl<A: Adapter> SupervisorClient<A> {
     pub fn stop_with_reason(&mut self, sup_ref: Term, reason: Term, timeout: SupervisorTimeout) -> Result<(), SupervisorClientError>;
     pub fn start_child(&mut self, sup_ref: Term, child_spec_or_args: Term) -> Result<StartChildResult, SupervisorClientError>;
     /// Typed variant of `start_child`: constructs the wire envelope from a
-    /// typed `erly_supervisor::ChildSpec` via `encode_start_child_call_typed`.
+    /// typed `ChildSpec` via `encode_start_child_call_typed`.
     /// Returns the same `StartChildResult` as the raw-term path.
-    pub fn start_child_typed(&mut self, sup_ref: Term, spec: &erly_supervisor::ChildSpec) -> Result<StartChildResult, SupervisorClientError>;
+    pub fn start_child_typed(&mut self, sup_ref: Term, spec: &ChildSpec) -> Result<StartChildResult, SupervisorClientError>;
 }
 ```
 
@@ -157,11 +157,16 @@ impl<A: Adapter> SupervisorClient<A> {
 
 Everything the client's own surface hands a caller is nameable from this
 crate's root, so no caller needs a second dependency to spell a type it
-was given:
+was given -- including the types reachable one step further in, as a
+public field or variant payload of a type the client itself hands over:
 
 - The `erly-supervisor` codec surface (typed shapes, encoders, parsers,
   `SupervisorError`, `TermDescription`, `RpcEnvelope`) per ADR 0017's
   API-stability commitment.
+- `ChildStart` specifically, because `ChildSpec::new(id, start)` is
+  `ChildSpec`'s only constructor: without it `start_child_typed` cannot
+  be called at all by a caller holding this crate alone. Exercised by
+  `tests/lifecycle.rs::start_child_typed_is_callable_through_this_crate_alone`.
 - `Adapter`, `ConnectOptions`, `DistBlockingError`, `DistConnection`
   (from `erly-erldist-blocking`) and `DFlags`, `HandshakeIdentity`,
   `HandshakeRole`, `PeerInfo` (from `erly-erldist`) -- the connection

@@ -613,3 +613,31 @@ async fn get_callback_module_badrpc_surfaces_bad_rpc() {
         "expected BadRpc, got {err:?}"
     );
 }
+
+/// Compile-level proof that a `ChildInfo` this crate hands back can be
+/// destructured by a consumer holding only this crate.
+///
+/// `ChildInfo::modules` is a public field of type `ChildModules`, so
+/// matching on it means naming `ChildModules` -- which, while it was not
+/// re-exported here, meant a second `erly-supervisor` dependency just to
+/// read a field of a value this crate returned. Named the long way on
+/// purpose: a `pub use` with nothing exercising it is how that regresses.
+#[tokio::test]
+async fn which_children_modules_field_is_matchable_through_this_crate_alone() {
+    let pid = make_pid();
+    let live = build_live(vec![single_worker_reply(pid)]);
+    let children: Vec<erly_supervisor_tokio::ChildInfo> = live
+        .which_children(atom_term("sup"))
+        .await
+        .expect("which_children");
+
+    let modules = &children.first().expect("one child").modules;
+    match modules {
+        erly_supervisor_tokio::ChildModules::Static(mods) => {
+            assert_eq!(mods.as_slice(), &[atom("my_mod")]);
+        }
+        erly_supervisor_tokio::ChildModules::Dynamic => {
+            panic!("reply carried a static module list, got Dynamic")
+        }
+    }
+}
