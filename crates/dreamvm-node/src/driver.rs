@@ -274,17 +274,34 @@ where
 {
     tokio::pin!(fut);
     loop {
-        tokio::task::block_in_place(|| {
+        let drained = tokio::task::block_in_place(|| {
             for _ in 0..256 {
                 if matches!(scheduler.run_one(), RunResult::Drained) {
-                    break;
+                    return true;
                 }
             }
+            false
         });
-        tokio::select! {
-            biased;
-            output = &mut fut => return output,
-            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        if drained {
+            // No runnable BEAM work. Whatever `fut` waits on is off-VM, so
+            // parking is right: re-running an empty scheduler would spin.
+            tokio::select! {
+                biased;
+                output = &mut fut => return output,
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+        } else {
+            // The batch ran out before the scheduler did, so there is more
+            // BEAM work queued -- and on the `epmd_module` dial path that
+            // work is what produces the callback reply `fut` awaits. Sleeping
+            // here would quantise the dial to 256 reductions per millisecond.
+            // Yield instead: the reactor gets its turn, then the next batch
+            // runs immediately.
+            tokio::select! {
+                biased;
+                output = &mut fut => return output,
+                () = tokio::task::yield_now() => {}
+            }
         }
     }
 }

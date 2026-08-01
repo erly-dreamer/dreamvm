@@ -241,16 +241,18 @@ fn normalise_epmd_module(module: Option<&str>) -> Option<String> {
 /// not export `address_please/3`. An IP literal resolves directly; a name goes
 /// through the OS resolver. Returns a rendered reason on failure.
 ///
-/// This is a blocking name lookup, but it runs on the connect path (not a
-/// scheduler thread) exactly where OTP's `inet:getaddr` blocks too.
-fn resolve_host_ip(host: &str) -> Result<IpAddr, String> {
-    use std::net::ToSocketAddrs;
+/// The lookup runs through [`tokio::net::lookup_host`], which moves the
+/// blocking OS resolver call onto the blocking pool. `std::net::ToSocketAddrs`
+/// would resolve on the calling thread, and this is a dial path: on a
+/// current-thread runtime an unreachable resolver would stall the whole node,
+/// scheduler drive loop included, for the resolver's timeout.
+async fn resolve_host_ip(host: &str) -> Result<IpAddr, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }
     // Port 0 is a placeholder: we only need the resolved address.
-    (host, 0u16)
-        .to_socket_addrs()
+    tokio::net::lookup_host((host, 0u16))
+        .await
         .map_err(|e| format!("host resolution failed for {host:?}: {e}"))?
         .next()
         .map(|sa| sa.ip())
@@ -1641,7 +1643,7 @@ impl DreamNode {
             }
             AddressResolution::Fallback => {
                 // erl_epmd default: resolve Host with the OS resolver.
-                let ip = resolve_host_ip(&host).map_err(|reason| {
+                let ip = resolve_host_ip(&host).await.map_err(|reason| {
                     NodeCoordError::EpmdModuleCallbackFailed {
                         module: module.clone(),
                         callback: "address_please/3",
@@ -2358,8 +2360,8 @@ impl DreamNode {
                 let peer_host = peer_node.host();
                 // Resolve `peer_host:fixed_port` to a `SocketAddr`. The `host` may
                 // be an IP literal or a DNS name; try the literal path first, then
-                // fall back to a blocking-compatible resolution. `connect_peer_at`
-                // itself also resolves, but we need a concrete `SocketAddr` for it.
+                // fall back to the async OS resolver. `connect_peer_at` itself
+                // also resolves, but we need a concrete `SocketAddr` for it.
                 //
                 // A host that resolves to nothing aborts the setup. OTP does the
                 // same: `inet_tcp_dist:fam_setup` treats an `inet:getaddr`
@@ -2370,10 +2372,12 @@ impl DreamNode {
                     match format!("{peer_host}:{fixed_port}").parse() {
                         Ok(addr) => addr,
                         Err(_) => {
-                            // Host is a name, not an IP literal; use blocking ToSocketAddrs.
-                            use std::net::ToSocketAddrs;
-                            (peer_host, fixed_port)
-                                .to_socket_addrs()
+                            // Host is a name, not an IP literal. `lookup_host`
+                            // runs the OS resolver on the blocking pool; the
+                            // `std` form would block this task's thread, and on
+                            // a current-thread runtime that is the whole node.
+                            tokio::net::lookup_host((peer_host, fixed_port))
+                                .await
                                 .ok()
                                 .and_then(|mut it| it.next())
                                 .ok_or_else(|| NodeCoordError::ConnectFailed {
