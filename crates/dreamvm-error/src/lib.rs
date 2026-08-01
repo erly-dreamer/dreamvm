@@ -905,6 +905,13 @@ impl MailboxAwait {
     /// `default` is the existing BEAM-facing result for the raw and built-in
     /// protocols. A resumed native continuation instead receives `event` and
     /// supplies the final value or exception.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever `Err(Exception)` the resumed continuation produces
+    /// when this await was built via [`Self::resume`] -- the continuation,
+    /// not this method, decides the exception. Returns `Ok(default)` for the
+    /// `Raw` and `GetState` policies, which cannot fail here.
     pub fn finish(
         self,
         event: MailboxAwaitEvent,
@@ -978,6 +985,11 @@ impl NativeOutcome {
     /// Convenience for callers (chiefly tests and the differential oracle
     /// harness) that dispatch a known-synchronous BIF and want the classic
     /// value-or-raise shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(e)` when the outcome is `Except(e)` -- the BIF raised
+    /// instead of returning a value.
     ///
     /// # Panics
     ///

@@ -342,6 +342,11 @@ impl Exception {
     /// ```
     /// This constructor produces the post-promotion shape. The promotion
     /// itself is a dispatch-loop mechanic in `dreamvm-interp`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"nocatch"` is fixed ASCII well under the atom table's
+    /// 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn nocatch(v: Term) -> Self {
         use std::sync::OnceLock;
         static NOCATCH_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -377,6 +382,11 @@ impl Exception {
     /// OTP: `EXC_BADRECORD` (index 20); `error.h` line 170.
     /// Emitted when the compiler's record check fails at a `badrecord`
     /// instruction site.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badrecord"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badrecord(v: Term) -> Self {
         use std::sync::OnceLock;
         static BADRECORD_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -393,6 +403,11 @@ impl Exception {
     /// is the OTP `{{Module, Name}, Field}` shape.
     ///
     /// OTP: `EXC_BADFIELD` (index 21); `error.h` line 172.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badfield"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badfield(fvalue: Term) -> Self {
         use std::sync::OnceLock;
         static BADFIELD_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -408,6 +423,11 @@ impl Exception {
     /// `{{Module, Name}, Field}` shape.
     ///
     /// OTP: `EXC_NOVALUE` (index 22); `error.h` line 174.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"novalue"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn novalue(fvalue: Term) -> Self {
         use std::sync::OnceLock;
         static NOVALUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -422,6 +442,11 @@ impl Exception {
     ///
     /// OTP: `EXC_FUNCTION_CLAUSE` (index 6), `error_atom[6] = am_function_clause`.
     /// `erts/emulator/beam/error.h` and `beam_emu.c::func_info`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"function_clause"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn function_clause() -> Self {
         use std::sync::OnceLock;
         static FUNCTION_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -439,6 +464,11 @@ impl Exception {
     ///
     /// OTP: `EXC_BADARITH` (index 4), `error_atom[4] = am_badarith`.
     /// `erts/emulator/beam/error.h` line 137.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badarith"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badarith() -> Self {
         use std::sync::OnceLock;
         static BADARITH_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -458,6 +488,11 @@ impl Exception {
     ///
     /// OTP: `EXC_UNDEF` (index 9), `error_atom[9] = am_undef`.
     /// `erts/emulator/beam/error.h` line 147; `beam_common.c:392`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"undef"` is fixed ASCII well under the atom table's
+    /// 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn undef() -> Self {
         use std::sync::OnceLock;
         static UNDEF_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -569,6 +604,11 @@ impl Exception {
     /// `erts/emulator/beam/error.h` line 154; `beam_common.c:395`. The raise
     /// path is `wait.src` in `emu/msg_instrs.tab`
     /// (`c_p->freason = EXC_TIMEOUT_VALUE; goto find_func_info;`).
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"timeout_value"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn timeout_value() -> Self {
         use std::sync::OnceLock;
         static TIMEOUT_VALUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -585,6 +625,11 @@ impl Exception {
     /// `error:noproc` -- a requested process or port does not exist.
     ///
     /// OTP: `EXC_NOPROC` (index 13), `error_atom[13] = am_noproc`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"noproc"` is fixed ASCII well under the atom table's
+    /// 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn noproc() -> Self {
         use std::sync::OnceLock;
         static NOPROC_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -597,6 +642,11 @@ impl Exception {
     /// `error:notalive` -- the local node is not alive for distribution.
     ///
     /// OTP: `EXC_NOTALIVE` (index 14), `error_atom[14] = am_notalive`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"notalive"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn notalive() -> Self {
         use std::sync::OnceLock;
         static NOTALIVE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -610,6 +660,11 @@ impl Exception {
     ///
     /// OTP: `EXC_BADARG` (index 3), `error_atom[3] = am_badarg`.
     /// `erts/emulator/beam/error.h` line 135.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badarg"` is fixed ASCII well under the atom table's
+    /// 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badarg() -> Self {
         use std::sync::OnceLock;
         static BADARG_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -627,6 +682,11 @@ impl Exception {
     ///
     /// OTP: `EXC_SYSTEM_LIMIT` (index 15), `error_atom[15] = am_system_limit`.
     /// `erts/emulator/beam/error.h:160`, `beam_common.c:398`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"system_limit"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn system_limit() -> Self {
         use std::sync::OnceLock;
         static SYSTEM_LIMIT_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -643,6 +703,11 @@ impl Exception {
     /// `error:notsup` -- the requested operation is not supported.
     ///
     /// OTP: `EXC_NOTSUP` (index 17), `error_atom[17] = am_notsup`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"notsup"` is fixed ASCII well under the atom table's
+    /// 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn notsup() -> Self {
         use std::sync::OnceLock;
         static NOTSUP_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -657,6 +722,11 @@ impl Exception {
     /// OTP: `EXC_BADMATCH` (index 5); `expand_error_value` wraps in
     /// `TUPLE2(am_badmatch, Value)`.
     /// `erts/emulator/beam/beam_common.c:754`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badmatch"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badmatch(v: Term) -> Self {
         use std::sync::OnceLock;
         static BADMATCH_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -673,6 +743,11 @@ impl Exception {
     /// OTP: `EXC_CASE_CLAUSE` (index 7); `expand_error_value` wraps in
     /// `TUPLE2(am_case_clause, Value)`.
     /// `erts/emulator/beam/beam_common.c:755`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"case_clause"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn case_clause(v: Term) -> Self {
         use std::sync::OnceLock;
         static CASE_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -695,6 +770,11 @@ impl Exception {
     /// wraps the saved value in `TUPLE2(am_try_clause, Value)`
     /// (`beam_common.c:759-768`); slot 16 of `error_atom` is `am_try_clause`
     /// (`beam_common.c:382`).
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"try_clause"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn try_clause(v: Term) -> Self {
         use std::sync::OnceLock;
         static TRY_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -712,6 +792,11 @@ impl Exception {
     /// are true.
     ///
     /// OTP source: `erts/emulator/beam/beam_common.c`, opcode 73 handler.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"if_clause"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn if_clause() -> Self {
         use std::sync::OnceLock;
         static IF_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -726,6 +811,11 @@ impl Exception {
     /// `error:{badfun, V}` -- attempted to call a non-fun value `V`.
     ///
     /// OTP: `EXC_BADFUN` (index 10); `beam_common.c:1617-1621`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badfun"` is fixed ASCII well under the atom table's
+    /// 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badfun(v: Term) -> Self {
         use std::sync::OnceLock;
         static BADFUN_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -740,6 +830,11 @@ impl Exception {
     /// `error:{badarity, {Fun, Args}}` -- fun called with wrong arity.
     ///
     /// OTP: `EXC_BADARITY` (index 11); `beam_common.c:1669-1674`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badarity"` is fixed ASCII well under the atom
+    /// table's 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badarity(fun: Term, args: Term) -> Self {
         use std::sync::OnceLock;
         static BADARITY_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -759,6 +854,11 @@ impl Exception {
     /// `BADKEY`; `expand_error_value` wraps the saved key in
     /// `TUPLE2(am_badkey, Value)` (`beam_common.c:759-768`), and slot 19 of
     /// `error_atom` is `am_badkey` (`beam_common.c:382`).
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badkey"` is fixed ASCII well under the atom table's
+    /// 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badkey(key: Term) -> Self {
         use std::sync::OnceLock;
         static BADKEY_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -777,6 +877,11 @@ impl Exception {
     /// the map instructions when their map operand is not a map.
     /// `erts/emulator/beam/erl_map.c:152,241,1189` set `BIF_P->fvalue` then
     /// `BIF_ERROR(BIF_P, BADMAP)`; `error.h:166` defines `EXC_BADMAP` index 18.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: `"badmap"` is fixed ASCII well under the atom table's
+    /// 255-codepoint cap, so `Atom::from_utf8` always succeeds.
     pub fn badmap(val: Term) -> Self {
         use std::sync::OnceLock;
         static BADMAP_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
