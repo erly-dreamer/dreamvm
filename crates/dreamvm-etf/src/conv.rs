@@ -344,14 +344,20 @@ fn etf_to_dream_with(
                 );
             }
             EtfToDreamWork::FinishTuple(count) => {
-                let elements = take_last(&mut values, count);
-                values.push(Term::tuple(elements));
+                let start = values
+                    .len()
+                    .checked_sub(count)
+                    .expect("conversion finish frame has all child results");
+                let tuple = Term::tuple_from_iter(values.drain(start..));
+                values.push(tuple);
             }
             EtfToDreamWork::FinishList(element_count) => {
-                let mut children = take_last(&mut values, element_count + 1);
-                let tail = children.pop().expect("list finish frame has tail");
-                let mut list = tail;
-                for head in children.into_iter().rev() {
+                // The children sit on `values` as `[e0, .., e(n-1), tail]`.
+                // Cons from the top down: each pop is the next head, so the
+                // chain is built without materialising the children first.
+                let mut list = values.pop().expect("list finish frame has tail");
+                for _ in 0..element_count {
+                    let head = values.pop().expect("list finish frame has all elements");
                     list = Term::cons(head, list);
                 }
                 values.push(list);
