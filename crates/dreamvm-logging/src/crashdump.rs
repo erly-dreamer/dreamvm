@@ -114,6 +114,13 @@ pub struct CrashDump {
     /// OTP `Atoms: <number>`. Absent (serialized as null) when the capture site
     /// cannot obtain it.
     pub atom_count: Option<u64>,
+    /// The atom-table names interned at dump time, in atom-index order.
+    ///
+    /// OTP's `=atoms` section body, one name per line
+    /// (`erl_crash_dump.c`'s `dump_atoms`). `crashdump_viewer`'s atom page
+    /// reads it. Empty when the capture site could not reach the atom table.
+    #[serde(default)]
+    pub atoms: Vec<String>,
     /// Node / distribution info, if the node was alive.
     ///
     /// OTP "Distribution Information". `None` mirrors OTP's `no_distribution`
@@ -186,6 +193,7 @@ impl CrashDump {
             system_version: system_version.into(),
             triggering_thread: None,
             atom_count: None,
+            atoms: Vec::new(),
             node: None,
             schedulers: Vec::new(),
             processes: Vec::new(),
@@ -545,8 +553,11 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
 /// - [`CrashDump::schedulers`] -> [`ErlySchedulerInfo`] (`.schedulers`).
 /// - [`CrashDump::node`] -> [`DistributionSummary`] (`.distribution`) and the
 ///   builder's `.local_node(...)`; absent node maps to `=no_distribution`.
-/// - [`CrashDump::atom_count`] -> `header.atom_count` (DREAM holds the count,
-///   not the atom-name list, so the `=atoms` body stays empty).
+/// - [`CrashDump::atom_count`] -> `header.atom_count` and
+///   [`CrashDump::atoms`] -> the `=atoms` body. OTP writes the table from the
+///   highest index down (`dump_atoms` walks `erts_atom_table` backwards), and
+///   `crashdump_viewer:get_atoms1/4` numbers the lines from `Atoms:` down to 1,
+///   so the captured index order is reversed on the way out.
 /// - `.truncated(false)`: DREAM's producer builds the whole dump before
 ///   writing, so it always emits a complete (`=end`-terminated) dump.
 ///
@@ -773,7 +784,20 @@ fn render_otp_text(dump: &CrashDump) -> String {
         .and_then(|n| Atom::from_str(&n.name).ok())
         .unwrap_or_else(|| Atom::from_str("nonode@nohost").expect("nonode@nohost is a valid atom"));
 
+    // OTP's `dump_atoms` walks the atom table from the last index down, and
+    // `crashdump_viewer` numbers the lines it reads from `Atoms:` down to 1.
+    // The capture stores admission order, so reverse it here. A name that is
+    // not a valid atom cannot have come from the atom table, so it is dropped
+    // rather than fabricated.
+    let atoms: Vec<Atom> = dump
+        .atoms
+        .iter()
+        .rev()
+        .filter_map(|name| Atom::from_str(name).ok())
+        .collect();
+
     let built = erly_crashdump::CrashDump::builder(header)
+        .atoms(atoms)
         .processes(processes)
         .loaded_modules(loaded_modules)
         .ets_tables(ets_tables)
@@ -1416,6 +1440,36 @@ mod tests {
                 old_size_bytes: None,
             }];
             d
+        }
+
+        /// The `=atoms` body carries the names, in OTP's descending order.
+        ///
+        /// `erl_crash_dump.c` writes `=atoms` and then calls `dump_atoms`,
+        /// which walks `erts_atom_table` from its last index down, one name
+        /// per line. `crashdump_viewer:get_atoms1/4` reads them back numbering
+        /// from `Atoms:` down to 1, so the last-admitted atom is the first
+        /// line. An empty body left the viewer's atom page blank.
+        #[test]
+        fn emit_text_writes_the_atom_table_in_otp_order() {
+            let mut dump = dump_with_atom_count();
+            dump.atom_count = Some(3);
+            dump.atoms = vec!["first".into(), "second".into(), "third".into()];
+
+            let text = crashdump_to_text(&dump);
+            let body = text
+                .split("=atoms\n")
+                .nth(1)
+                .expect("the =atoms section is present");
+            let lines: Vec<&str> = body
+                .lines()
+                .take_while(|line| !line.starts_with('='))
+                .collect();
+            assert_eq!(lines, vec!["third", "second", "first"]);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("erly-crashdump parses the populated =atoms section");
+            let parsed: Vec<&str> = cd.atoms.atoms.iter().map(|a| a.as_str()).collect();
+            assert_eq!(parsed, vec!["third", "second", "first"]);
         }
 
         /// The full round-trip: `emit_text` -> `erly_crashdump::from_bytes`.

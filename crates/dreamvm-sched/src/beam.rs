@@ -3432,8 +3432,16 @@ impl Scheduler {
     pub fn fill_crashdump(&self, dump: &mut dreamvm_logging::CrashDump) {
         use dreamvm_logging::crashdump::{EtsTableInfo, ModuleInfo, ProcessInfo};
 
-        // Atom count: the atom table carries a len() via Arc.
+        // Atom table: the count for OTP's `Atoms:` header line and the names
+        // for its `=atoms` section body (`erl_crash_dump.c`'s `dump_atoms`).
         dump.atom_count = Some(self.env.atom_table.len() as u64);
+        dump.atoms = self
+            .env
+            .atom_table
+            .names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
 
         // This method is called on the scheduler that initiated capture. OTP's
         // header reports that scheduler's real 1-based id; do not substitute

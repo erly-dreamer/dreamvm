@@ -71,6 +71,7 @@ impl CrashDumpHandle {
         }
 
         dump.atom_count = None;
+        dump.atoms.clear();
         dump.schedulers.clear();
         dump.processes.clear();
         dump.modules.clear();
@@ -80,6 +81,7 @@ impl CrashDumpHandle {
 
         let shared = self.capture_shared(deadline);
         dump.atom_count = shared.atom_count;
+        dump.atoms = shared.atoms;
         dump.modules = shared.modules;
         dump.ets_tables = shared.ets_tables;
 
@@ -160,8 +162,19 @@ impl CrashDumpHandle {
     }
 
     fn capture_shared(&self, deadline: Option<Instant>) -> SharedSnapshot {
+        // OTP's `=atoms` section carries the names, not only the count
+        // (`erl_crash_dump.c` calls `dump_atoms` right after writing the
+        // header), and `crashdump_viewer`'s atom page reads them back.
         let mut snapshot = SharedSnapshot {
             atom_count: Some(self.inner.env.atom_table.len() as u64),
+            atoms: self
+                .inner
+                .env
+                .atom_table
+                .names()
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
             ..SharedSnapshot::default()
         };
         if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -256,6 +269,7 @@ mod tests {
 #[derive(Default)]
 struct SharedSnapshot {
     atom_count: Option<u64>,
+    atoms: Vec<String>,
     modules: Vec<ModuleInfo>,
     modules_captured: bool,
     ets_tables: Vec<EtsTableInfo>,
