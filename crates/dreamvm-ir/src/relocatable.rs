@@ -91,6 +91,12 @@ impl<'a, L> RecordingAtomLowerer<'a, L> {
     }
 
     /// Snapshot the unique atom plan in first-attempt order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned, which only happens if a
+    /// prior call to [`RecordingAtomLowerer::plan`] or the `AtomLowerer`
+    /// impl's `record` helper panicked while holding the lock.
     pub fn plan(&self) -> AtomAdmissionPlan {
         let state = self.state.lock().expect("atom-plan recorder poisoned");
         AtomAdmissionPlan {
