@@ -89,6 +89,11 @@ workers:
 - disk data uses OTP's string, KiB, and integer-percentage shapes; and
 - configuration parsing preserves OTP units and validation.
 
+Every one of these is a plain helper the native workers call. The crate exposes
+no metric entry point named as if it were a BIF: `cpu_sup`, `memsup`, and
+`disksup` reach the workers through OTP bytecode and `os_mon:call/3`, so a
+`bif_`-prefixed metric function here would be unreachable by construction.
+
 The host counters are unsigned machine words, but OTP folds disk and extended
 memory sizes as arbitrary-precision Erlang integers. DREAM therefore uses wide
 exact intermediates for disk sizes, memory-tag aggregation, and CPU-jiffy

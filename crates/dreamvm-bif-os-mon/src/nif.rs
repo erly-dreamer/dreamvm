@@ -41,27 +41,6 @@ fn string_term(s: &str) -> Term {
     list_of(s.bytes().map(|b| Term::int(b as i64)).collect())
 }
 
-/// Decode an Erlang string (a proper list of byte-range integers) back to a
-/// Rust `String`. Returns `None` if the term is not a proper list of bytes
-/// (so `disksup:get_disk_info/1` can raise `badarg` on a non-string path).
-fn string_from_term(t: &Term) -> Option<String> {
-    let mut bytes = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return String::from_utf8(bytes).ok(),
-            ReprView::Cons(h, tl) => {
-                match h.view() {
-                    ReprView::Int(n) if (0..=255).contains(&n) => bytes.push(n as u8),
-                    _ => return None,
-                }
-                cur = tl.clone();
-            }
-            _ => return None,
-        }
-    }
-}
-
 /// kB (as `/proc/meminfo` reports) converted to bytes, matching `memsup`'s
 /// `value * pagesize` with `pagesize = 1024`.
 fn kb_to_bytes(kb: u64) -> i64 {
@@ -240,60 +219,9 @@ pub fn config_from_env(env: OsMonitorEnv) -> OsMonitorConfig {
 // cpu_sup -- load averages (O-2)
 // ===========================================================================
 
-/// Read the host `/proc/loadavg`, or `None` if unreadable / non-Linux.
-fn loadavg() -> Option<proc::LoadAvg> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    proc::read_loadavg().ok()
-}
-
-/// `cpu_sup:avg1() -> integer()` = `round(Load1 * 256)`
-/// (`cpu_sup:sunify/1` over the value `get_uint32_measurement/2` reads from
-/// `/proc/loadavg`). On a read failure returns the `dummy_reply(?avg1)` value
-/// `0`.
-pub fn bif_cpu_sup_avg1_0() -> Result<Term, Exception> {
-    Ok(Term::int(loadavg().map_or(0, |la| proc::sunify(la.load1))))
-}
-
-/// `cpu_sup:avg5() -> integer()` = `round(Load5 * 256)`.
-pub fn bif_cpu_sup_avg5_0() -> Result<Term, Exception> {
-    Ok(Term::int(loadavg().map_or(0, |la| proc::sunify(la.load5))))
-}
-
-/// `cpu_sup:avg15() -> integer()` = `round(Load15 * 256)`.
-pub fn bif_cpu_sup_avg15_0() -> Result<Term, Exception> {
-    Ok(Term::int(loadavg().map_or(0, |la| proc::sunify(la.load15))))
-}
-
-/// `cpu_sup:nprocs() -> integer()` = the `/`-denominator field of
-/// `/proc/loadavg`. On a read failure returns the `dummy_reply(?nprocs)`
-/// value `0`.
-pub fn bif_cpu_sup_nprocs_0() -> Result<Term, Exception> {
-    Ok(Term::int(loadavg().map_or(0, |la| la.total as i64)))
-}
-
 // ===========================================================================
 // memsup -- system memory (O-3)
 // ===========================================================================
-
-/// `memsup:get_system_memory_data() -> [{atom(), bytes::integer()}]`.
-///
-/// The proplist `memsup`'s `extended_show_mem` emits and its `?EXT_MEM_MAP`
-/// maps to atoms. All sizes are in bytes (`kB * 1024`). Only fields the
-/// kernel exposes are included; `extended_show_mem` guards each emit on the
-/// field's presence flag. `cached_memory` folds `Cached + SReclaimable`
-/// together, since OTP maps both `MEM_CACHED` and `MEM_CACHED_X` to the same
-/// atom and sums equal keys. On a read failure returns the `dummy_reply`
-/// shape `[]`.
-///
-/// OTP emits the proplist in C-emitter order; the docs guarantee neither
-/// order nor a fixed key set, so DREAM emits a stable order (total, free,
-/// available, buffered, cached, total_swap, free_swap, system_total).
-/// Callers pattern-match by key, not position.
-pub fn bif_memsup_get_system_memory_data_0() -> Result<Term, Exception> {
-    Ok(memsup_system_memory_data())
-}
 
 /// Read and shape the current extended system-memory sample.
 pub fn memsup_system_memory_data() -> Term {
@@ -366,135 +294,6 @@ pub fn memsup_memory_data_tuple(worst: Term) -> Term {
         Some((total, alloc)) => Term::tuple(vec![Term::int(total), Term::int(alloc), worst]),
         None => Term::tuple(vec![Term::int(0), Term::int(0), atom("undefined")]),
     }
-}
-
-/// `memsup:get_memory_data() -> {Total, Allocated, Worst}`.
-///
-/// This standalone helper yields `Worst = undefined` because it has no access
-/// to a scheduler process table. The native memsup worker calls
-/// [`memsup_memory_data_tuple`] with its asynchronous largest-process result.
-pub fn bif_memsup_get_memory_data_0() -> Result<Term, Exception> {
-    Ok(memsup_memory_data_tuple(atom("undefined")))
-}
-
-/// `memsup:get_os_wordsize() -> 32 | 64`
-/// (`memsup:get_os_wordsize_with_uname/0` maps `x86_64`/`aarch64`/... ->
-/// 64). DREAM targets 64-bit headless Linux, so this returns the host pointer
-/// width directly rather than shelling out to `uname -m`.
-pub fn bif_memsup_get_os_wordsize_0() -> Result<Term, Exception> {
-    Ok(Term::int((usize::BITS) as i64))
-}
-
-/// `memsup:get_check_interval() -> Milliseconds`. The value initializes from
-/// `memory_check_interval` in the `os_mon` application environment; its OTP
-/// default is one minute (`60_000` ms).
-///
-/// The value lives in the per-VM state shared with the native memsup worker,
-/// so public wrappers and direct `gen_server` clients agree on a single
-/// source of truth.
-pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
-    Ok(Term::bigint_or_int(
-        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-            state.memsup_check_interval_ms()
-        }),
-    ))
-}
-
-/// `memsup:set_check_interval(Minutes) -> ok`.
-///
-/// # Errors
-///
-/// Returns `badarg` if `minutes` is not a positive integer.
-pub fn bif_memsup_set_check_interval_1(minutes: Term) -> Result<Term, Exception> {
-    let milliseconds =
-        positive_integer_scaled(&minutes, 60_000).ok_or_else(Exception::badarg_no_interner)?;
-    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        state.set_memsup_check_interval_ms(milliseconds);
-    });
-    Ok(ok())
-}
-
-/// `memsup:get_sysmem_high_watermark() -> integer()` returns the system-memory
-/// high watermark as an integer percent. OTP routes this through
-/// `os_mon:call(memsup, ...)` and the memsup gen_server's
-/// `handle_call(get_sysmem_high_watermark, ...)` returns
-/// `trunc(100 * system_memory_high_watermark)`; the default config
-/// `system_memory_high_watermark = 0.80` yields `trunc(80.0) = 80`.
-///
-/// The per-VM value is shared with the registered native memsup worker.
-pub fn bif_memsup_get_sysmem_high_watermark_0() -> Result<Term, Exception> {
-    Ok(Term::int(
-        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-            state.sysmem_high_watermark_percent()
-        }),
-    ))
-}
-
-/// `memsup:set_sysmem_high_watermark(Ratio) -> ok`.
-///
-/// # Errors
-///
-/// Returns `badarg` if `value` is not a number in the closed interval
-/// `[0.0, 1.0]`.
-pub fn bif_memsup_set_sysmem_high_watermark_1(value: Term) -> Result<Term, Exception> {
-    let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
-    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        state.set_sysmem_high_watermark(value);
-    });
-    Ok(ok())
-}
-
-/// `memsup:get_procmem_high_watermark() -> integer()` returns the per-process
-/// memory high watermark as an integer percent. The memsup gen_server returns
-/// `trunc(100 * process_memory_high_watermark)`; the default
-/// `process_memory_high_watermark = 0.05` yields `trunc(5.0) = 5`.
-///
-/// The per-VM value is shared with the registered native memsup worker.
-pub fn bif_memsup_get_procmem_high_watermark_0() -> Result<Term, Exception> {
-    Ok(Term::int(
-        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-            state.procmem_high_watermark_percent()
-        }),
-    ))
-}
-
-/// `memsup:set_procmem_high_watermark(Ratio) -> ok`.
-///
-/// # Errors
-///
-/// Returns `badarg` if `value` is not a number in the closed interval
-/// `[0.0, 1.0]`.
-pub fn bif_memsup_set_procmem_high_watermark_1(value: Term) -> Result<Term, Exception> {
-    let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
-    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        state.set_procmem_high_watermark(value);
-    });
-    Ok(ok())
-}
-
-/// `memsup:get_helper_timeout() -> integer()` returns the configured memsup
-/// helper timeout in seconds. The OTP default is `30`.
-///
-/// The per-VM value is shared with the registered native memsup worker.
-pub fn bif_memsup_get_helper_timeout_0() -> Result<Term, Exception> {
-    Ok(Term::bigint_or_int(
-        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-            state.memsup_helper_timeout_seconds()
-        }),
-    ))
-}
-
-/// `memsup:set_helper_timeout(Seconds) -> ok`.
-///
-/// # Errors
-///
-/// Returns `badarg` if `seconds` is not a positive integer.
-pub fn bif_memsup_set_helper_timeout_1(seconds: Term) -> Result<Term, Exception> {
-    let seconds = positive_integer_scaled(&seconds, 1).ok_or_else(Exception::badarg_no_interner)?;
-    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        state.set_memsup_helper_timeout_seconds(seconds);
-    });
-    Ok(ok())
 }
 
 // ===========================================================================
@@ -672,38 +471,6 @@ pub fn cpu_sup_util_for_process(
     }
 }
 
-/// `cpu_sup:util() -> number()` returns the busy percentage of the
-/// `{all, Busy, _, _}` descriptor `util([])` returns. On a read failure
-/// returns `0` (the `Busy` of `dummy_reply`). The result is the delta since
-/// the previous `util` call within the current VM (see [`crate::util`]).
-pub fn bif_cpu_sup_util_0() -> Result<Term, Exception> {
-    match util::sample(false, false) {
-        Some(UtilResult::One(d)) => Ok(util_value_term(&d.busy)),
-        // sample(false,false) always yields One; treat anything else as dummy.
-        Some(_) => Ok(Term::int(0)),
-        None => Ok(Term::int(0)),
-    }
-}
-
-/// `cpu_sup:util(Opts) -> util_desc() | [util_desc()]`.
-///
-/// `Opts` is a list of `detailed` / `per_cpu`; an unrecognised option is
-/// `badarg`. Percentages are the delta since the previous `util` call. On a
-/// `/proc/stat` read failure returns
-/// `dummy_reply({?util,_,_}) = {all, 0, 0, []}`.
-///
-/// # Errors
-///
-/// Returns `badarg` if `opts` is not a proper list, or contains any element
-/// other than the atoms `detailed` and `per_cpu`.
-pub fn bif_cpu_sup_util_1(opts: Term) -> Result<Term, Exception> {
-    let (detailed, per_cpu) = parse_util_opts(&opts)?;
-    match util::sample(detailed, per_cpu) {
-        Some(r) => Ok(util_result_term(&r)),
-        None => Ok(util_dummy()),
-    }
-}
-
 // ===========================================================================
 // disksup -- local disk usage (O-5)
 // ===========================================================================
@@ -728,15 +495,6 @@ fn disk_info_tuple(u: &DiskUsage) -> Term {
     ])
 }
 
-/// `disksup:get_disk_data() -> [{Id::string(), KiBTotal, Capacity}]`.
-///
-/// One entry per local mount; sizes in KiB; `Capacity` is the integer percent
-/// used. On a read failure or non-Linux host returns
-/// `dummy_reply(get_disk_data) = [{"none", 0, 0}]`.
-pub fn bif_disksup_get_disk_data_0() -> Result<Term, Exception> {
-    Ok(disksup_disk_data())
-}
-
 /// Read local filesystems and shape the cached `disksup` data value.
 pub fn disksup_disk_data() -> Term {
     let disks = disksup::enumerate_local_disks();
@@ -754,13 +512,6 @@ pub fn disksup_disk_data_from(disks: &[DiskUsage]) -> Term {
         ])]);
     }
     list_of(disks.iter().map(disk_data_tuple).collect())
-}
-
-/// `disksup:get_disk_info() -> [{Id, KiBTotal, KiBAvailable, Capacity}]`
-/// (OTP 26+). On a read failure returns
-/// `dummy_reply(get_disk_info) = [{"none", 0, 0, 0}]`.
-pub fn bif_disksup_get_disk_info_0() -> Result<Term, Exception> {
-    Ok(disksup_disk_info())
 }
 
 /// Read local filesystems and shape the immediate `get_disk_info/0` value.
@@ -782,19 +533,6 @@ pub fn disksup_disk_info_from(disks: &[DiskUsage]) -> Term {
     list_of(disks.iter().map(disk_info_tuple).collect())
 }
 
-/// `disksup:get_disk_info(Path) -> [{Id, KiBTotal, KiBAvailable, Capacity}]`
-/// (OTP 26+). Stats the single given path. On an invalid path or read
-/// failure returns `dummy_reply({get_disk_info, Path}) = [{Path, 0, 0, 0}]`.
-///
-/// # Errors
-///
-/// Returns `badarg` if `path` is not an Erlang string (a proper list of
-/// byte-range integers).
-pub fn bif_disksup_get_disk_info_1(path: Term) -> Result<Term, Exception> {
-    let path_str = string_from_term(&path).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(disksup_disk_info_path(&path_str))
-}
-
 /// Shape the immediate `get_disk_info/1` value for one filesystem path.
 pub fn disksup_disk_info_path(path: &str) -> Term {
     let usage = disksup::statvfs_usage(path).ok();
@@ -812,57 +550,6 @@ pub fn disksup_disk_info_path_from(path: &str, usage: Option<&DiskUsage>) -> Ter
             Term::int(0),
         ])]),
     }
-}
-
-/// `disksup:get_check_interval() -> Milliseconds`. The OTP default
-/// `disk_space_check_interval = 30` minutes yields `minutes_to_ms(30) =
-/// 30 * 60000 = 1_800_000` ms.
-pub fn bif_disksup_get_check_interval_0() -> Result<Term, Exception> {
-    Ok(Term::bigint_or_int(
-        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-            state.disksup_check_interval_ms()
-        }),
-    ))
-}
-
-/// `disksup:set_check_interval(Minutes | {TimeUnit, Time}) -> ok`.
-///
-/// # Errors
-///
-/// Returns `badarg` if `value` is neither a positive integer (interpreted as
-/// minutes) nor a `{TimeUnit, Time}` tuple that resolves to a positive
-/// millisecond count.
-pub fn bif_disksup_set_check_interval_1(value: Term) -> Result<Term, Exception> {
-    let milliseconds = disksup_interval_ms(&value).ok_or_else(Exception::badarg_no_interner)?;
-    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        state.set_disksup_check_interval_ms(milliseconds);
-    });
-    Ok(ok())
-}
-
-/// `disksup:get_almost_full_threshold() -> Percent::integer()`. The OTP
-/// default `disk_almost_full_threshold = 0.80` yields `round(0.80 * 100) =
-/// 80`.
-pub fn bif_disksup_get_almost_full_threshold_0() -> Result<Term, Exception> {
-    Ok(Term::int(
-        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-            state.disksup_almost_full_percent()
-        }),
-    ))
-}
-
-/// `disksup:set_almost_full_threshold(Ratio) -> ok`.
-///
-/// # Errors
-///
-/// Returns `badarg` if `value` is not a number in the closed interval
-/// `[0.0, 1.0]`.
-pub fn bif_disksup_set_almost_full_threshold_1(value: Term) -> Result<Term, Exception> {
-    let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
-    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        state.set_disksup_almost_full_percent((value * 100.0).round() as i64);
-    });
-    Ok(ok())
 }
 
 #[cfg(test)]
@@ -910,38 +597,8 @@ mod tests {
     }
 
     #[test]
-    fn avg_bifs_return_non_negative_integers() {
-        // These read the live host; pin the SHAPE + invariant (non-negative
-        // integer), not an exact load value.
-        for v in [
-            bif_cpu_sup_avg1_0(),
-            bif_cpu_sup_avg5_0(),
-            bif_cpu_sup_avg15_0(),
-        ] {
-            match v.unwrap().view() {
-                ReprView::Int(n) => assert!(n >= 0, "avg must be non-negative, got {n}"),
-                other => panic!("avg must be an integer, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn nprocs_returns_a_positive_integer_on_linux() {
-        match bif_cpu_sup_nprocs_0().unwrap().view() {
-            ReprView::Int(n) => {
-                if cfg!(target_os = "linux") {
-                    assert!(n >= 1, "a live system has at least one process, got {n}");
-                } else {
-                    assert_eq!(n, 0, "non-Linux dummy_reply is 0");
-                }
-            }
-            other => panic!("nprocs must be an integer, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn get_system_memory_data_is_a_byte_proplist_with_required_keys() {
-        let term = bif_memsup_get_system_memory_data_0().unwrap();
+        let term = memsup_system_memory_data();
         let pairs = proplist_pairs(&term);
         if !cfg!(target_os = "linux") {
             assert!(pairs.is_empty(), "non-Linux dummy_reply is []");
@@ -998,7 +655,7 @@ mod tests {
 
     #[test]
     fn get_memory_data_is_a_triple() {
-        let term = bif_memsup_get_memory_data_0().unwrap();
+        let term = memsup_memory_data_tuple(atom("undefined"));
         match term.view() {
             ReprView::Tuple(elems) if elems.len() == 3 => {
                 let total = match elems[0].view() {
@@ -1020,14 +677,6 @@ mod tests {
                 }
             }
             o => panic!("get_memory_data must be a 3-tuple, got {o:?}"),
-        }
-    }
-
-    #[test]
-    fn get_os_wordsize_is_64_on_a_64bit_host() {
-        match bif_memsup_get_os_wordsize_0().unwrap().view() {
-            ReprView::Int(n) => assert!(n == 64 || n == 32, "wordsize is 32 or 64, got {n}"),
-            o => panic!("wordsize must be an integer, got {o:?}"),
         }
     }
 
