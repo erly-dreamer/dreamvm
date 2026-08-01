@@ -41,10 +41,18 @@ dispatch table, which evaluates costs and isolates panics in one place.
 ```rust
 pub trait ExportLookup: Send + Sync {
     fn is_exported(&self, module: &Atom, function: &Atom, arity: u32) -> bool;
+    // ETF EXPORT_EXT decode staging. An error-handler stub created by a
+    // trusted decode is accepted by binary_to_term without making
+    // function_exported/3 true, so the active view is separate.
+    fn is_etf_export_entry_active(&self, module: &Atom, function: &Atom, arity: u32) -> bool { false }
+    fn stage_etf_export_entries(&self, entries: &[(Atom, Atom, u32)]) {}
+    fn commit_etf_export_entries(&self, entries: &[(Atom, Atom, u32)]) {}
     fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]);
     // Full function set (exported + local), the source for trace_pattern/3's
     // match count. Default no-op / 0 so empty + mock impls need not track it.
     fn register_module_functions(&self, module: &Atom, functions: &[(Atom, u32)]) {}
+    // Mirror of register_module_exports, called in-slot from code:delete/1.
+    fn unregister_module(&self, module: &Atom) {}
     fn count_matching_functions(
         &self,
         module: &Atom,
@@ -78,7 +86,7 @@ pub trait BifProcess {
         fun_term: &Term,
         args: &[Term],
         ctx: Option<&mut Self::Ctx<'_>>,
-    ) -> Result<Option<()>, Exception> { Ok(None) }
+    ) -> Result<Option<ApplyFunExecution>, Exception> { Ok(None) }
 }
 
 pub trait SchedulingPolicy: Send + Sync + 'static {
@@ -357,9 +365,10 @@ the host-runtime registration adapter owns that policy.
     BIFs trap by setting `freason = TRAP` and returning `THE_NON_VALUE`;
     the dispatch loop tests for the trap bit after the call and reschedules
     via the continuation pointer rather than treating `NON_VALUE` as an
-    exception. DREAM currently bounds long HO-BIF recursion with a depth
-    cap (`APPLY_FUN_MAX_DEPTH`, a crash-to-typed-error guard), which is a
-    correctness bound, not yield fidelity. The intended shape replaces the
+    exception. DREAM currently bounds the residual synchronous HO-BIF
+    recursion by native-stack headroom (`apply_fun_stack_exhausted`, a
+    crash-to-typed-error guard), which is a correctness bound, not yield
+    fidelity. The intended shape replaces the
     bare `Term`/`Result<Term, Exception>` convention with a three-way
     `BifOutcome` (`Return(Term)` / `Exception(Exception)` / `Yield(..)`)
     that the interp dispatch loop pattern-matches. OTP source:
