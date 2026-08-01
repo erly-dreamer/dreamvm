@@ -281,7 +281,7 @@ impl PendingWorkDefaultsStore {
         let _guard = self
             .writer
             .lock()
-            .expect("pending-work defaults writer poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.current.store(std::sync::Arc::new(limits));
         self.generation.fetch_add(1, Ordering::Release);
     }
@@ -301,7 +301,7 @@ impl PendingWorkDefaultsStore {
         let _guard = self
             .writer
             .lock()
-            .expect("pending-work defaults writer poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = **self.current.load();
         let result = update(&mut next);
         self.current.store(std::sync::Arc::new(next));

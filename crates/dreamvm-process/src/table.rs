@@ -1297,7 +1297,7 @@ impl DistSpawnCleanupRegistry {
         let mut state = self
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.migrations_in_flight = state
             .migrations_in_flight
             .checked_add(1)
@@ -1315,7 +1315,7 @@ impl DistSpawnCleanupRegistry {
         let mut state = self
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.entries.clear();
         state.quarantined_peers.clear();
         state.pending_quarantines.clear();
@@ -1350,7 +1350,7 @@ impl Drop for DistSpawnMigrationReservation {
             .registry
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.migrations_in_flight = state
             .migrations_in_flight
             .checked_sub(1)
@@ -2610,7 +2610,7 @@ impl ProcessTable {
         self.pending_dist_name_monitor_binds.clear();
         self.inbound_dist_name_monitors
             .write()
-            .expect("inbound distribution name-monitor registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.pending_dist_demonitors.clear();
         self.pending_dist_links.clear();
@@ -2894,7 +2894,7 @@ impl ProcessTable {
     ) {
         self.inbound_dist_name_monitors
             .write()
-            .expect("inbound distribution name-monitor registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert((peer_node.clone(), ref_.clone()), target.clone());
         self.pending_dist_name_monitor_binds
             .push(PendingDistNameMonitorBind {
@@ -2918,7 +2918,7 @@ impl ProcessTable {
     ) {
         self.inbound_dist_name_monitors
             .write()
-            .expect("inbound distribution name-monitor registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert((peer_node, ref_), target);
     }
 
@@ -2934,7 +2934,7 @@ impl ProcessTable {
         let target = self
             .inbound_dist_name_monitors
             .write()
-            .expect("inbound distribution name-monitor registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(peer_node.clone(), ref_.clone()));
         self.pending_dist_name_monitor_binds
             .retain(|binding| &binding.peer_node != peer_node || &binding.ref_ != ref_);
@@ -2954,7 +2954,7 @@ impl ProcessTable {
         let mut monitors = self
             .inbound_dist_name_monitors
             .write()
-            .expect("inbound distribution name-monitor registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let refs = monitors
             .iter()
             .filter(|((peer, _), _)| peer == peer_node)
@@ -2980,7 +2980,7 @@ impl ProcessTable {
         let monitors = self
             .inbound_dist_name_monitors
             .read()
-            .expect("inbound distribution name-monitor registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending
             .into_iter()
             .filter(|entry| {
@@ -3180,7 +3180,7 @@ impl ProcessTable {
             .dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(
             registry.entries.is_empty()
                 && registry.migrations_in_flight == 0
@@ -3202,7 +3202,7 @@ impl ProcessTable {
             .dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(
             registry.entries.is_empty()
                 && registry.migrations_in_flight == 0
@@ -3247,7 +3247,7 @@ impl ProcessTable {
             .dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (requester_key, request_ref_key);
         if let Some(existing) = registry.entries.get_mut(&key) {
             *existing = state;
@@ -3282,7 +3282,7 @@ impl ProcessTable {
         self.dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .remove(&key)
     }
@@ -3433,7 +3433,7 @@ impl ProcessTable {
             .dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         registry.entries.retain(|_, state| &state.peer_node != node);
         if let Some(homes) = registry.quarantined_peers.get_mut(node) {
             homes.insert(scheduler_home);
@@ -3451,7 +3451,7 @@ impl ProcessTable {
             .dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         registry.pending_quarantines.drain().collect()
     }
 
@@ -3461,7 +3461,7 @@ impl ProcessTable {
         self.dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending_quarantines
             .remove(node)
     }
@@ -3472,7 +3472,7 @@ impl ProcessTable {
         self.dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .quarantined_peers
             .contains_key(node)
     }
@@ -3484,7 +3484,7 @@ impl ProcessTable {
         self.dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .quarantined_peers
             .keys()
             .cloned()
@@ -3497,7 +3497,7 @@ impl ProcessTable {
         self.dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .len()
     }
@@ -3570,7 +3570,7 @@ impl ProcessTable {
         self.dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .contains_key(&(pid_key, ref_key))
     }
@@ -7994,7 +7994,7 @@ impl ProcessTable {
         // the reverse MONITOR_P_EXIT and retires its corresponding entries.
         self.inbound_dist_name_monitors
             .write()
-            .expect("inbound distribution name-monitor registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, target| target != &exact_pid);
 
         // A remote monitor's connection half must not outlive its watcher.

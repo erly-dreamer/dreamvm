@@ -2217,7 +2217,7 @@ pub fn record_scheduler_binding(scheduler_no: usize, core_id: u32) {
     };
     let mut map = SCHEDULER_BINDINGS
         .lock()
-        .expect("scheduler-bindings poisoned");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if map.len() <= idx {
         map.resize(idx + 1, None);
     }
@@ -2232,7 +2232,7 @@ pub fn record_scheduler_binding(scheduler_no: usize, core_id: u32) {
 pub fn scheduler_bindings() -> Vec<Option<u32>> {
     SCHEDULER_BINDINGS
         .lock()
-        .expect("scheduler-bindings poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
 
@@ -2241,7 +2241,7 @@ pub fn scheduler_bindings() -> Vec<Option<u32>> {
 pub fn clear_scheduler_bindings() {
     SCHEDULER_BINDINGS
         .lock()
-        .expect("scheduler-bindings poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
 }
 
