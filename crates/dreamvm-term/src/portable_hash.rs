@@ -176,18 +176,43 @@ impl<'a> TermSource<'a> for DreamTermSource<'a> {
 }
 
 /// Compute the full 32-bit OTP `make_hash2` word and visited-node count.
+///
+/// # Errors
+///
+/// Returns [`HashError::UnsupportedTerm`] for a term family with no OTP
+/// portable hash reachable from ordinary BEAM code -- a `resource`, the
+/// internal non-value sentinel, or an internal binary match context. Returns
+/// [`HashError::NonPortableNativeRecordOrder`] when a multi-field native
+/// record's fields are not in OTP's VM-local atom-table index order, since
+/// that order is what makes the hash reproducible across runs. Returns
+/// [`HashError::InvalidSource`] if the term graph violates the adapter
+/// contract this module implements against `erly-term-hash` (e.g. a
+/// `BitBinary` whose bit length does not fit `usize`).
 pub fn make_hash2(term: &Term) -> Result<HashOutcome, HashError> {
     let source = DreamTermSource::new(term);
     erly_term_hash::make_hash2(&source)
 }
 
 /// Compute the full 32-bit OTP legacy `make_hash` word.
+///
+/// # Errors
+///
+/// Returns [`HashError::UnsupportedTerm`] for the same non-portable term
+/// families as [`make_hash2`]. Returns [`HashError::LegacyNativeRecord`] for
+/// ANY native record, portable order or not: legacy `phash` cannot
+/// reconstruct OTP's internal record-definition layout at all. Returns
+/// [`HashError::InvalidSource`] on the same adapter-contract violations as
+/// [`make_hash2`].
 pub fn make_hash(term: &Term) -> Result<u32, HashError> {
     let source = DreamTermSource::new(term);
     erly_term_hash::make_hash(&source)
 }
 
 /// Compute `erlang:phash2/1`, the low 27 bits of [`make_hash2`].
+///
+/// # Errors
+///
+/// Propagates every [`HashError`] [`make_hash2`] can return.
 pub fn phash2(term: &Term) -> Result<u32, HashError> {
     let source = DreamTermSource::new(term);
     erly_term_hash::phash2(&source)
@@ -196,6 +221,12 @@ pub fn phash2(term: &Term) -> Result<u32, HashError> {
 /// Compute `erlang:phash2/2` for a range in `1..=2^32`.
 ///
 /// Returns `Ok(None)` for an invalid range.
+///
+/// # Errors
+///
+/// Propagates every [`HashError`] [`make_hash2`] can return (an invalid
+/// `range` short-circuits to `Ok(None)` before hashing runs, so it is never
+/// itself an error case).
 pub fn phash2_range(term: &Term, range: u64) -> Result<Option<u32>, HashError> {
     let source = DreamTermSource::new(term);
     erly_term_hash::phash2_range(&source, range)
@@ -204,6 +235,12 @@ pub fn phash2_range(term: &Term, range: u64) -> Result<Option<u32>, HashError> {
 /// Compute the one-based `erlang:phash/2` result for a range in `1..=2^32`.
 ///
 /// Returns `Ok(None)` for an invalid range.
+///
+/// # Errors
+///
+/// Propagates every [`HashError`] [`make_hash`] can return (an invalid
+/// `range` short-circuits to `Ok(None)` before hashing runs, so it is never
+/// itself an error case).
 pub fn phash_range(term: &Term, range: u64) -> Result<Option<u64>, HashError> {
     let source = DreamTermSource::new(term);
     erly_term_hash::phash_range(&source, range)

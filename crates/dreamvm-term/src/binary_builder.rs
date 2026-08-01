@@ -249,6 +249,12 @@ impl BinaryBuilder {
     /// bytes reversed (little); negative values use two's complement, so a
     /// negative `value` and the equivalent unsigned value produce identical
     /// bits, exactly as BEAM does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Badarg`] with [`ValueFail::Type`] if `value` is
+    /// not an integer term. Returns [`BuildError::SystemLimit`] if `num_bits`
+    /// would push the builder's cumulative size past `MAX_BITS`.
     pub fn push_integer(
         &mut self,
         value: &Term,
@@ -381,6 +387,16 @@ impl BinaryBuilder {
     /// `size % unit != 0` -> badarg). Both read the source via
     /// `ERTS_GET_BITSTRING(base, offset, size)`, so a sub-byte bitstring source
     /// copies from its bit offset exactly like DREAM's `BitBinary` view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Badarg`] with [`ValueFail::Type`] if `value` is
+    /// neither a binary nor a bitstring. With [`ValueFail::Unit`] if
+    /// `size_bits` is `None` (the `all` case) and the source's bit length is
+    /// not a multiple of `unit`. With [`ValueFail::Short`] if `size_bits` is
+    /// `Some(n)` and `n` exceeds the source's available bits. Returns
+    /// [`BuildError::SystemLimit`] if the taken bits would push the builder's
+    /// cumulative size past `MAX_BITS`.
     pub fn push_binary(
         &mut self,
         value: &Term,
@@ -442,6 +458,14 @@ impl BinaryBuilder {
     /// a valid Unicode codepoint.
     ///
     /// OTP source: `erts_bs_put_utf8`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Badarg`] with [`ValueFail::Type`] if `value` is
+    /// not an integer, or is an integer outside the valid Unicode codepoint
+    /// range (`> 0x10FFFF` or a UTF-16 surrogate). Returns
+    /// [`BuildError::SystemLimit`] if the encoded bytes would push the
+    /// builder's cumulative size past `MAX_BITS`.
     pub fn push_utf8(&mut self, value: &Term) -> Result<(), BuildError> {
         let cp = codepoint(value)?;
         let mut buf = [0u8; 4];
@@ -452,6 +476,14 @@ impl BinaryBuilder {
     /// Append a UTF-16 encoded codepoint in the requested byte order.
     ///
     /// OTP source: `erts_bs_put_utf16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Badarg`] with [`ValueFail::Type`] if `value` is
+    /// not an integer, or is an integer outside the valid Unicode codepoint
+    /// range (`> 0x10FFFF` or a UTF-16 surrogate). Returns
+    /// [`BuildError::SystemLimit`] if the encoded bytes would push the
+    /// builder's cumulative size past `MAX_BITS`.
     pub fn push_utf16(&mut self, value: &Term, flags: BuildFlags) -> Result<(), BuildError> {
         let cp = codepoint(value)?;
         let little = flags.resolved_little();
@@ -473,6 +505,14 @@ impl BinaryBuilder {
     ///
     /// OTP source: OTP's UTF-32 put path (the 32-bit sibling of
     /// `erts_bs_put_utf16`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Badarg`] with [`ValueFail::Type`] if `value` is
+    /// not an integer, or is an integer outside the valid Unicode codepoint
+    /// range (`> 0x10FFFF` or a UTF-16 surrogate). Returns
+    /// [`BuildError::SystemLimit`] if the encoded bytes would push the
+    /// builder's cumulative size past `MAX_BITS`.
     pub fn push_utf32(&mut self, value: &Term, flags: BuildFlags) -> Result<(), BuildError> {
         let cp = codepoint(value)?;
         let little = flags.resolved_little();
@@ -489,6 +529,17 @@ impl BinaryBuilder {
     /// The value may be a float or an integer (BEAM coerces integers).
     ///
     /// OTP source: `erts_bs_put_float`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Badarg`] with [`ValueFail::Type`] if `value` is
+    /// neither a float, an integer, nor a bignum that converts to a finite
+    /// `f64`; if `num_bits` is not `16`, `32`, or `64`; or if `value` is a
+    /// bignum whose magnitude exceeds the `f64` range (mirroring OTP's
+    /// `big_to_double` -> `am_no_float` -> `badarg`, not a silent infinity --
+    /// see the module's `float_bignum_f64_overflow_is_badarg` test). Returns
+    /// [`BuildError::SystemLimit`] if the encoded bytes would push the
+    /// builder's cumulative size past `MAX_BITS`.
     pub fn push_float(
         &mut self,
         value: &Term,
@@ -547,11 +598,18 @@ impl BinaryBuilder {
     /// from a string literal like `<<"hello">>`). Always byte-aligned input.
     ///
     /// OTP source: `erts_bs_put_string`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::SystemLimit`] if `bytes` would push the
+    /// builder's cumulative size past `MAX_BITS`. `bytes` is always wrapped
+    /// as a fresh whole-source [`Term::binary`], so the [`BuildError::Badarg`]
+    /// cases of the underlying [`Self::push_binary`] call cannot occur here.
     pub fn push_string(&mut self, bytes: &[u8]) -> Result<(), BuildError> {
         self.push_binary(&Term::binary(bytes.to_vec()), None, 1)
     }
 
-    /// Reject a cumulative or per-segment size that exceeds [`MAX_BITS`].
+    /// Reject a cumulative or per-segment size that exceeds `MAX_BITS`.
     fn check_capacity(&self, add_bits: u64) -> Result<(), BuildError> {
         let total = (self.bit_len as u64)
             .checked_add(add_bits)

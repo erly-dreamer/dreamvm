@@ -124,6 +124,12 @@ impl OffHeapTerm {
     /// This is the only mutation used by ETS `update_element` and
     /// `update_counter`. Invalid term types and positions are reported without
     /// changing the stored value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TupleElementError::NotTuple`] if the stored term is not a
+    /// tuple, or [`TupleElementError::OutOfBounds`] if `pos` (one-based) is
+    /// not in `1..=arity`.
     #[inline]
     pub fn set_tuple_element(&mut self, pos: usize, val: &Term) -> Result<(), TupleElementError> {
         let crate::repr_view::ReprView::Tuple(elems) = self.0.view() else {

@@ -345,6 +345,15 @@ fn try_next_ref_counter(counter: &core::sync::atomic::AtomicU64) -> Option<u64> 
 /// Returns a fresh `u64` shared across all ref spaces in the node. Callers
 /// that need the OTP wire shape split it into id words with
 /// [`ref_counter_words`].
+///
+/// # Panics
+///
+/// Panics if the counter has already issued `u64::MAX` (every representable
+/// `u64` value has been drawn). As the module docs above explain, reusing a
+/// live reference identity would be unsound once magic-resource recovery
+/// keys allocations by reference, so this treats exhaustion of the
+/// effectively unreachable `2^64`-value space as a fatal VM invariant rather
+/// than wrapping back to a value already in use.
 pub fn next_ref_counter() -> u64 {
     try_next_ref_counter(&REF_COUNTER)
         .expect("DREAM reference identity space exhausted before counter reuse")
@@ -523,6 +532,14 @@ impl Ref {
     }
 
     /// Project the current canonical BEAM value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stored word count falls outside `1..=REF_MAX_IDS`. Every
+    /// `Ref` is built through the private `from_parts` constructor, which
+    /// asserts that bound at construction time, so this is an internal
+    /// storage invariant rather than a condition reachable through this
+    /// method's own arguments (it takes none).
     #[must_use]
     pub fn to_erly(&self) -> erly_symbols::Ref {
         let (node, creation) = self.origin.node_creation();

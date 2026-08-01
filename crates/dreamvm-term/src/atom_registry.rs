@@ -254,6 +254,12 @@ pub fn intern(name: &str) -> AtomIndex {
 /// VM-owned atom tables use this path so process-wide immediate-term capacity
 /// exhaustion remains a typed error. Fixed protocol atoms may keep using the
 /// infallible constructor because an invalid fixed name is a programming error.
+///
+/// # Errors
+///
+/// Returns [`AtomRegistryError::InvalidName`] if `name` does not parse as a
+/// valid `erly_symbols::Atom`, or [`AtomRegistryError::CapacityExceeded`] if
+/// the registry's 24-bit index space is already full.
 #[inline]
 pub fn try_intern(name: &str) -> Result<AtomIndex, AtomRegistryError> {
     global().try_intern(name)
@@ -268,6 +274,12 @@ pub fn intern_atom(atom: &Atom) -> AtomIndex {
 }
 
 /// Fallibly intern a dynamic canonical atom into the global registry.
+///
+/// # Errors
+///
+/// Returns [`AtomRegistryError::CapacityExceeded`] if the registry's 24-bit
+/// index space is already full. `atom` is already a valid canonical [`Atom`],
+/// so [`AtomRegistryError::InvalidName`] cannot occur on this path.
 #[inline]
 pub fn try_intern_atom(atom: &Atom) -> Result<AtomIndex, AtomRegistryError> {
     global().try_intern_atom(atom)
@@ -322,6 +334,13 @@ impl AtomRegistry {
     }
 
     /// Intern a dynamic name without panicking on invalid input or exhaustion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AtomRegistryError::InvalidName`] if `name` does not parse as
+    /// a valid `erly_symbols::Atom`, or [`AtomRegistryError::CapacityExceeded`]
+    /// if the registry is full (see
+    /// [`try_intern_atom`](Self::try_intern_atom)).
     pub fn try_intern(&self, name: &str) -> Result<AtomIndex, AtomRegistryError> {
         let atom = name
             .parse::<Atom>()
@@ -346,6 +365,22 @@ impl AtomRegistry {
     }
 
     /// Intern a dynamic canonical atom without panicking on exhaustion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AtomRegistryError::CapacityExceeded`] when every index in
+    /// this registry's `capacity` has already been reserved by a prior
+    /// intern.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a name shard's `RwLock` is poisoned -- i.e. another thread
+    /// panicked while holding the same shard's lock -- or if an internal
+    /// bookkeeping invariant is violated (a just-reserved index fails to
+    /// resolve, or the append-only segment store observes its monotonic index
+    /// already published). Both are internal consistency invariants of the
+    /// registry, not conditions `name` or `atom` can trigger through ordinary
+    /// use.
     pub fn try_intern_atom(&self, atom: &Atom) -> Result<AtomIndex, AtomRegistryError> {
         let name = atom.as_str();
         let shard = &self.interns[self.shard_index(name)];

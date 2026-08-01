@@ -223,6 +223,13 @@ impl HamtIterationSnapshotBuilder {
     /// is once-only and race-safe: if another builder won the race, its
     /// snapshot is returned. A builder's caller must use the same positive
     /// `limit` for every slice; that value becomes the immutable chunk width.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` is `0` (a slice must make progress toward
+    /// completion), or if `limit` differs from the value an earlier call on
+    /// this same builder used (the first call's `limit` fixes the chunk
+    /// width for the whole snapshot; every later call must reuse it).
     #[must_use]
     pub fn advance(&mut self, limit: usize) -> Option<Arc<HamtIterationSnapshotData>> {
         assert!(limit > 0, "a snapshot slice must make progress");
@@ -1666,6 +1673,11 @@ impl Term {
     ///
     /// This has the same canonicalization behavior as [`Term::bitstring`], but
     /// reports malformed offset/length pairs instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BitstringBoundsError`] when `bit_offset + bit_len`
+    /// extends past the end of `data` (measured in bits, `data.len() * 8`).
     #[inline]
     pub fn try_bitstring(
         data: Arc<[u8]>,

@@ -231,6 +231,11 @@ impl BinaryMatchContext {
     ///
     /// The end position is valid and represents an exhausted context.
     /// Positions past the end are rejected without changing the cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BitPositionError`] if `pos` is past this context's end
+    /// position; the cursor is left unchanged.
     #[inline]
     pub fn set_bit_pos(&mut self, pos: usize) -> Result<(), BitPositionError> {
         if pos > self.bit_end {
@@ -271,6 +276,11 @@ impl BinaryMatchContext {
     /// accumulation entirely. Wider fields fall back to the arbitrary-precision
     /// path ([`Self::get_integer_bigint`]), which is also retained as the
     /// differential reference the fast path is validated against.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BitExtractError::NotEnoughBits`] if fewer than `num_bits`
+    /// bits remain between the current position and the context's end.
     pub fn get_integer(
         &mut self,
         num_bits: usize,
@@ -376,6 +386,16 @@ impl BinaryMatchContext {
     /// (binary16) is converted to `f64` by hand-decoding the IEEE-754
     /// sign/exponent/mantissa fields; the OTP source uses the same approach
     /// (`bin_to_double_16`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BitExtractError::NotEnoughBits`] if fewer than `num_bits`
+    /// bits remain. Returns [`BitExtractError::InvalidFloatSize`] if
+    /// `num_bits` is not `0`, `16`, `32`, or `64`. Returns
+    /// [`BitExtractError::NonFiniteFloat`] if the decoded value is NaN or
+    /// +/-infinity, mirroring OTP's `erts_bs_get_float_2` match-failure (not
+    /// exception) on a non-finite decode; the position is left unchanged in
+    /// this case.
     pub fn get_float(
         &mut self,
         num_bits: usize,
@@ -581,6 +601,11 @@ impl BinaryMatchContext {
     /// [`Term::bitstring`]: a byte-aligned, whole-byte result is demoted to the
     /// `Repr::Binary` fast path, a genuine sub-byte slice becomes a
     /// `Repr::BitBinary` view over the shared base.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BitExtractError::NotEnoughBits`] if fewer than `num_bits`
+    /// bits remain between the current position and the context's end.
     pub fn get_binary(&mut self, num_bits: usize) -> Result<Term, BitExtractError> {
         if self.bits_remaining() < num_bits {
             return Err(BitExtractError::NotEnoughBits);
@@ -596,6 +621,14 @@ impl BinaryMatchContext {
     /// OTP analogue: `i_bs_get_tail` (`bs_instrs.tab`). Returns a sub-byte
     /// `Repr::BitBinary` when the remaining bits are not a whole number of
     /// bytes, a `Repr::Binary` otherwise (via [`Term::bitstring`] demotion).
+    ///
+    /// # Errors
+    ///
+    /// Always succeeds today: every bit consumed is already known to remain
+    /// in the context, so there is no bounds check that can fail. The
+    /// `Result` return type exists for signature symmetry with the other
+    /// bit-extraction methods ([`Self::get_binary`], [`Self::get_integer`],
+    /// ...), all of which share [`BitExtractError`] as their failure type.
     pub fn get_tail(&mut self) -> Result<Term, BitExtractError> {
         let remaining = self.bits_remaining();
         let term = self.slice_bits(self.bit_pos, remaining);
@@ -630,7 +663,9 @@ impl BinaryMatchContext {
     /// not overlong (`0xE0 < 0xA0`, `0xF0 < 0x90`); the result is not a
     /// UTF-16 surrogate (`0xD800..=0xDFFF`) and not above `0x10FFFF`.
     ///
-    /// Returns the decoded code point as a `Term::int`. Failure modes:
+    /// Returns the decoded code point as a `Term::int`.
+    ///
+    /// # Errors
     ///
     /// - [`BitExtractError::NotEnoughBits`] when fewer than `8 * sequence_len`
     ///   bits remain (including the initial 8-bit check before the lead byte
@@ -718,7 +753,9 @@ impl BinaryMatchContext {
     /// is resolved to a concrete LE/BE at the call site, and UTF-16 has no
     /// signed form.
     ///
-    /// Returns the decoded code point as a `Term::int`. Failure modes:
+    /// Returns the decoded code point as a `Term::int`.
+    ///
+    /// # Errors
     ///
     /// - [`BitExtractError::NotEnoughBits`] when fewer than 16 bits remain,
     ///   or when the first word is a high surrogate and fewer than 32 bits
@@ -781,7 +818,7 @@ impl BinaryMatchContext {
     /// (the validate step would reject any negative value anyway), but is
     /// carried through `FieldFlags` for shape uniformity.
     ///
-    /// Failure modes:
+    /// # Errors
     ///
     /// - [`BitExtractError::NotEnoughBits`] when fewer than 32 bits remain.
     /// - [`BitExtractError::InvalidUtf8`] when the 32-bit value is out of
@@ -824,6 +861,11 @@ impl BinaryMatchContext {
     /// Skip `num_bits` bits, advancing the position.
     ///
     /// OTP analogue: `i_bs_skip` (`bs_instrs.tab`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BitExtractError::NotEnoughBits`] if fewer than `num_bits`
+    /// bits remain; the position is left unchanged.
     pub fn skip(&mut self, num_bits: usize) -> Result<(), BitExtractError> {
         if self.bits_remaining() < num_bits {
             return Err(BitExtractError::NotEnoughBits);
@@ -838,12 +880,17 @@ impl BinaryMatchContext {
     /// Used by the `bs_match_string` opcode: the matcher reads `num_bits`
     /// bits from the match context and asserts they equal the leading
     /// `num_bits` of `string`. On match the position advances; on
-    /// mismatch returns `Ok(false)` without advancing. `NotEnoughBits`
-    /// surfaces when the context has fewer than `num_bits` remaining.
+    /// mismatch returns `Ok(false)` without advancing.
     ///
     /// `string`'s byte buffer is interpreted as the bit stream with the
     /// MSB of byte 0 first; for non-byte-aligned `num_bits` the lower
     /// `(8 - num_bits % 8)` bits of the last byte are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BitExtractError::NotEnoughBits`] if the context has fewer
+    /// than `num_bits` bits remaining; the position is left unchanged. A
+    /// content mismatch is not an error -- it returns `Ok(false)`.
     pub fn match_bytes(&mut self, num_bits: usize, string: &[u8]) -> Result<bool, BitExtractError> {
         if self.bits_remaining() < num_bits {
             return Err(BitExtractError::NotEnoughBits);
@@ -915,6 +962,12 @@ impl BinaryMatchContext {
     /// `{'=:=',nil,Bits,Value}`): the matcher reads `Bits` bits and checks
     /// they equal `Value`. Advances the position on a successful compare;
     /// returns `Ok(false)` (no advance) on mismatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BitExtractError::NotEnoughBits`] if fewer than `num_bits`
+    /// bits remain; the position is left unchanged. A value mismatch is not
+    /// an error -- it returns `Ok(false)`.
     pub fn match_eq(&mut self, num_bits: usize, value: i64) -> Result<bool, BitExtractError> {
         if self.bits_remaining() < num_bits {
             return Err(BitExtractError::NotEnoughBits);

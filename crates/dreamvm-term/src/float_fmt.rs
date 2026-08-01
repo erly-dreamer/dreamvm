@@ -60,6 +60,16 @@
 /// them deterministically (`"nan"`, `"inf"`, `"-inf"`) rather than panic, so a
 /// stray value never crashes a `Display`. OTP would raise `badarg` on
 /// `float_to_list/2` for these; matching that is out of scope for a `Display` impl.
+///
+/// # Panics
+///
+/// Does not panic for any `f64` input. NaN and the infinities are handled by
+/// the early-return branches above; every finite value takes the shortest-
+/// digits path below, whose internal `.expect()` calls (the `{:e}` formatter
+/// always emitting an `'e'` and a parseable exponent, and Rust's shortest
+/// round-trip digit count for `f64` always fitting `u64`) encode invariants
+/// of Rust's own formatter and IEEE-754 `f64`, not conditions a caller's
+/// input can violate.
 pub fn format_float(f: f64) -> String {
     if f.is_nan() {
         return "nan".to_string();
