@@ -387,6 +387,55 @@ definition in the complete graph. Its consumer projection also retains the
 planner's rejected-entry inventory so bytecode-only fallback remains explicit
 in the manifest.
 
+### Opt-in native diagnostics
+
+Native diagnostic capture is compile-scoped and caller-owned. A
+`NativeDiagnosticBatch` selects one exact raw-BEAM entry-label/role identity
+and carries the complete `PersistentArtifactKey` used as the AOT/JIT
+comparison contract. The observed static and live entry points thread that
+batch through lowering and backend definition. Existing public compilation
+and artifact APIs pass `None`; normal compilation does not allocate a source
+table, semantic log, CLIF copy, VCode, or machine-code copy.
+
+The first producer slice covers the ordinary entry definition selected for
+`jit_bitmatch:sum32/2`, entry label 2. It interns existing source-IP vectors
+into dense BEAM source identities. Compiler-generated identities are interned
+separately by exact `(kind, nearest BEAM offset)`; a genuinely shared deopt
+block uses `(Deopt, None)` rather than choosing a false predecessor. Lowering
+restores the BEAM source after attributed prologue, material lookup, guard,
+reduction, yield, deopt, and epilogue ranges. Semantic decisions come from the
+lowering arms that actually emit a helper, material reference, guard, fact
+elision, or exit. A bit-syntax material decision uses the retained store's
+actual ordinal. Available type facts are not marked consumed unless the
+existing `IsInteger` fact-elision branch reads them.
+
+The backend observer runs after `define_function` and before context clear. It
+owns the raw completed CLIF, a comparison CLIF whose definition name and every
+user external-name table entry are structurally rewritten to typed native
+identities, optional VCode, exact machine bytes, attributed machine ranges,
+frame-to-FP offset, alignment, and relocations. Product-local `FuncId` values
+never survive in canonical CLIF. Relocation targets resolve to typed native
+definitions when the module binding arena knows them. Schema 1 cannot retain
+a nonzero intra-function `FinalizedRelocTarget::Func` offset, so capture rejects
+that evidence instead of stringifying it or folding it into the relocation
+addend.
+
+Producer provenance describes the backend that actually emitted each record.
+The live producer reports the host-detected ISA, all effective shared and ISA
+settings, non-PIC code, no optimization, frame pointers, and unwind metadata.
+The static producer reports the deterministic baseline ISA, complete effective
+settings, PIC speed code, frame pointers, no unwind metadata, and per-function
+sections. Both may carry the same comparison key without assigning static
+policy to live bytes. Live placement is joined after finalization; static
+placement is joined to the inspected ELF section and offset without replacing
+the compiler-owned bytes.
+
+These compiler APIs return validated owned records. They do not choose output
+paths or write sidecars. A maintainer capture command remains responsible for
+constructing the comparison key from the exact raw module and runtime identity,
+selecting tier-appropriate roots, invoking the observed producer, and writing
+the record's canonical bytes for `cargo xtask inspect-native-code`.
+
 Every planned definition carries a complete value-only emission recipe. The
 recipe distinguishes ordinary lowering, the list-filter specialization chosen
 before SCC analysis, recursion bodies with canonical member order and calling

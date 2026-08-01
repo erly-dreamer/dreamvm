@@ -56,13 +56,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cranelift_codegen::Context;
+use cranelift_codegen::FinalizedRelocTarget;
+use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, ExternalName, Function, InstBuilder, LibCall, MemFlagsData, SigRef,
-    Signature, UserFuncName, Value,
+    Signature, SourceLoc, UserExternalName, UserFuncName, Value,
 };
-use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
@@ -76,12 +78,21 @@ use dreamvm_native_code::{
     ARTIFACT_MANIFEST_ENCODING_VERSION, AbiKind, AbiLayout, AbiRequirement,
     ArtifactAbiRequirements, ArtifactCallConvention as ManifestCallConvention, ArtifactDefinition,
     ArtifactDefinitionLinkage, ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest,
-    ArtifactManifest, ArtifactManifestError, ArtifactMaterial, ArtifactObjectIdentity,
-    ArtifactRelocation, ArtifactRelocationEncoding as ManifestRelocationEncoding,
-    ArtifactRelocationKind, ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity,
-    HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION, NativeFunctionIdentity, NativeFunctionRole,
-    NativeHelper, PersistentArtifactError, PersistentArtifactKey, RuntimeHelperBinding,
-    RuntimeIdentity, TargetSpec, UnsupportedTarget,
+    ArtifactManifest, ArtifactManifestError, ArtifactMaterial, ArtifactMaterialKind,
+    ArtifactObjectIdentity, ArtifactRelocation,
+    ArtifactRelocationEncoding as ManifestRelocationEncoding, ArtifactRelocationKind,
+    ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, CpuProfile, Endianness,
+    HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION, NativeCodePlacement, NativeCompilerEvidence,
+    NativeDefinitionDiagnostic, NativeDiagnosticArtifactKey, NativeDiagnosticBackend,
+    NativeDiagnosticBytes, NativeDiagnosticDefinition, NativeDiagnosticMfa,
+    NativeDiagnosticProducerIdentity, NativeDiagnosticRecord, NativeDiagnosticRelocation,
+    NativeDiagnosticRelocationKind, NativeDiagnosticRelocationTarget, NativeDiagnosticText,
+    NativeDiagnosticValue, NativeEmissionRecipe, NativeExitKind, NativeFunctionIdentity,
+    NativeFunctionRole, NativeGuardDisposition, NativeGuardKind, NativeHelper,
+    NativeMachineSourceRange, NativeSemanticDecision, NativeSourceId, NativeSourceLocation,
+    NativeSourceSite, NativeTypeFact, NativeTypeFactId, ObjectFormat, PersistentArtifactError,
+    PersistentArtifactKey, RuntimeHelperBinding, RuntimeIdentity, SyntheticSourceKind, TargetSpec,
+    UnsupportedTarget,
 };
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
@@ -97,6 +108,7 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::{
     BsMatchCommand, DreamModule, FunctionIr, Instruction, Label, Operand, OperandRole, Register,
+    TypeFactKind,
 };
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
@@ -213,6 +225,486 @@ pub enum JitError {
         /// The original panic payload (typically a `String` from an unwrap).
         message: String,
     },
+
+    /// An opt-in native diagnostic could not preserve the schema's complete
+    /// evidence contract. Normal compilation never enters this path.
+    #[error("native diagnostic capture failed: {message}")]
+    DiagnosticCapture {
+        /// Exact capture invariant that could not be represented truthfully.
+        message: String,
+    },
+}
+
+// Opt-in native diagnostic capture.
+
+/// Compile-scoped collector for one exact native definition.
+///
+/// The collector owns no global or thread-local state. Existing compiler and
+/// artifact APIs do not allocate diagnostic data; their inner calls pass
+/// `None`. The observed entry points accept this batch explicitly and append a
+/// record only when the selected entry-label/role is emitted.
+pub struct NativeDiagnosticBatch {
+    selected: NativeFunctionIdentity,
+    comparison: NativeDiagnosticArtifactKey,
+    records: Vec<NativeDiagnosticRecord>,
+}
+
+impl NativeDiagnosticBatch {
+    /// Select one exact definition and the static artifact used only as the
+    /// matched AOT/JIT comparison key.
+    pub fn new(selected: NativeFunctionIdentity, comparison: &PersistentArtifactKey) -> Self {
+        Self {
+            selected,
+            comparison: NativeDiagnosticArtifactKey::new(comparison),
+            records: Vec::new(),
+        }
+    }
+
+    /// Return the exact selected entry-label/role identity.
+    pub const fn selected(&self) -> NativeFunctionIdentity {
+        self.selected
+    }
+
+    /// Return the canonical static comparison identity.
+    pub const fn comparison_artifact(&self) -> &NativeDiagnosticArtifactKey {
+        &self.comparison
+    }
+
+    /// Return records captured by observed compiler invocations.
+    pub fn records(&self) -> &[NativeDiagnosticRecord] {
+        &self.records
+    }
+
+    /// Consume the compile-scoped collector.
+    pub fn into_records(self) -> Vec<NativeDiagnosticRecord> {
+        self.records
+    }
+
+    fn wants(
+        &self,
+        source: dreamvm_ir::BeamSourceIdentity,
+        function: NativeFunctionIdentity,
+    ) -> bool {
+        function == self.selected
+            && matches!(source, dreamvm_ir::BeamSourceIdentity::RawBeam(raw) if raw == self.comparison.raw_beam())
+    }
+
+    fn push(&mut self, capture: DiagnosticDefinitionCapture) -> Result<(), JitError> {
+        let record = capture.finish()?;
+        // Run the strict standalone validator while the producer still owns
+        // every piece of evidence. This catches noncanonical construction at
+        // the compiler boundary instead of persisting a record no reader can
+        // accept.
+        let bytes = record
+            .canonical_bytes()
+            .map_err(|error| JitError::DiagnosticCapture {
+                message: error.to_string(),
+            })?;
+        NativeDiagnosticRecord::decode(&bytes).map_err(|error| JitError::DiagnosticCapture {
+            message: error.to_string(),
+        })?;
+        self.records.push(record);
+        Ok(())
+    }
+}
+
+struct DiagnosticDefinitionCapture {
+    definition: NativeDiagnosticDefinition,
+    producer: NativeDiagnosticProducerIdentity,
+    comparison_artifact: NativeDiagnosticArtifactKey,
+    recipe: NativeEmissionRecipe,
+    symbol: String,
+    catalog_entry: Option<u32>,
+    function_names: BTreeMap<u32, NativeFunctionIdentity>,
+    lowering: DiagnosticLoweringCapture,
+    pending_evidence: Option<PendingCompilerEvidence>,
+    placement: Option<NativeCodePlacement>,
+}
+
+struct PendingCompilerEvidence {
+    raw_clif: NativeDiagnosticText,
+    canonical_clif: NativeDiagnosticText,
+    vcode: Option<NativeDiagnosticText>,
+    machine_code: NativeDiagnosticBytes,
+    source_ranges: Vec<NativeMachineSourceRange>,
+    frame_to_fp_offset: u32,
+    alignment: u32,
+    relocations: Vec<NativeDiagnosticRelocation>,
+}
+
+impl DiagnosticDefinitionCapture {
+    #[allow(clippy::too_many_arguments)]
+    fn live(
+        module: &DreamModule,
+        func_ir: &FunctionIr,
+        function: NativeFunctionIdentity,
+        producer: NativeDiagnosticProducerIdentity,
+        comparison_artifact: NativeDiagnosticArtifactKey,
+        recipe: NativeEmissionRecipe,
+        symbol: String,
+        source_ips: &[usize],
+        function_names: BTreeMap<u32, NativeFunctionIdentity>,
+    ) -> Self {
+        Self {
+            definition: NativeDiagnosticDefinition::live_jit(
+                module.metadata.source_identity,
+                function,
+                diagnostic_navigation(module, func_ir),
+            ),
+            producer,
+            comparison_artifact,
+            recipe,
+            symbol,
+            catalog_entry: None,
+            function_names,
+            lowering: DiagnosticLoweringCapture::new(source_ips),
+            pending_evidence: None,
+            placement: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn static_artifact(
+        module: &DreamModule,
+        func_ir: &FunctionIr,
+        function: NativeFunctionIdentity,
+        artifact: ArtifactKeyDigest,
+        producer: NativeDiagnosticProducerIdentity,
+        comparison_artifact: NativeDiagnosticArtifactKey,
+        recipe: NativeEmissionRecipe,
+        symbol: String,
+        catalog_entry: Option<u32>,
+        source_ips: &[usize],
+        function_names: BTreeMap<u32, NativeFunctionIdentity>,
+    ) -> Result<Self, JitError> {
+        let dreamvm_ir::BeamSourceIdentity::RawBeam(raw) = module.metadata.source_identity else {
+            return Err(JitError::DiagnosticCapture {
+                message: "static diagnostic source is synthetic".to_owned(),
+            });
+        };
+        Ok(Self {
+            definition: NativeDiagnosticDefinition::static_artifact(
+                raw,
+                artifact,
+                function,
+                diagnostic_navigation(module, func_ir),
+            ),
+            producer,
+            comparison_artifact,
+            recipe,
+            symbol,
+            catalog_entry,
+            function_names,
+            lowering: DiagnosticLoweringCapture::new(source_ips),
+            pending_evidence: None,
+            placement: None,
+        })
+    }
+
+    fn finish(self) -> Result<NativeDiagnosticRecord, JitError> {
+        let pending = self
+            .pending_evidence
+            .ok_or_else(|| JitError::DiagnosticCapture {
+                message: format!(
+                    "definition {:?} has no compiled evidence",
+                    self.definition.shared()
+                ),
+            })?;
+        let placement = self.placement.ok_or_else(|| JitError::DiagnosticCapture {
+            message: format!(
+                "definition {:?} has no final placement",
+                self.definition.shared()
+            ),
+        })?;
+        Ok(NativeDiagnosticRecord::Definition(
+            NativeDefinitionDiagnostic {
+                definition: self.definition,
+                producer: self.producer,
+                comparison_artifact: Some(self.comparison_artifact),
+                backend: NativeDiagnosticBackend::Cranelift,
+                recipe: self.recipe,
+                symbol: self.symbol,
+                catalog_entry: self.catalog_entry,
+                sources: self.lowering.sources,
+                decisions: self.lowering.decisions,
+                evidence: Box::new(NativeCompilerEvidence {
+                    raw_clif: pending.raw_clif,
+                    canonical_clif: pending.canonical_clif,
+                    vcode: pending.vcode,
+                    machine_code: pending.machine_code,
+                    placement,
+                    source_ranges: pending.source_ranges,
+                    frame_to_fp_offset: pending.frame_to_fp_offset,
+                    alignment: pending.alignment,
+                    relocations: pending.relocations,
+                }),
+            },
+        ))
+    }
+}
+
+fn diagnostic_navigation(module: &DreamModule, func_ir: &FunctionIr) -> Vec<NativeDiagnosticMfa> {
+    vec![NativeDiagnosticMfa::new(
+        module.name.atom().as_str(),
+        func_ir.name.atom().as_str(),
+        func_ir.arity,
+        func_ir.entry.0,
+    )]
+}
+
+struct DiagnosticLoweringCapture {
+    sources: Vec<NativeSourceSite>,
+    beam_sources: HashMap<usize, NativeSourceId>,
+    synthetic_sources: HashMap<(SyntheticSourceKind, Option<usize>), NativeSourceId>,
+    decisions: Vec<NativeSemanticDecision>,
+    fact_ids: HashMap<(usize, OperandRole), NativeTypeFactId>,
+    next_fact: usize,
+}
+
+fn live_jit_isa() -> Result<OwnedTargetIsa, cranelift_module::ModuleError> {
+    let mut flags = settings::builder();
+    flags.set("preserve_frame_pointers", "true")?;
+    // Keep these explicit here because `JITBuilder::with_flags` used to set
+    // them internally. Moving ISA ownership into DREAM must not change the
+    // shipped relocation policy.
+    flags.set("use_colocated_libcalls", "false")?;
+    flags.set("is_pic", "false")?;
+    let isa_builder = cranelift_native::builder().unwrap_or_else(|message| {
+        panic!("host machine is not supported: {message}");
+    });
+    Ok(isa_builder.finish(settings::Flags::new(flags))?)
+}
+
+fn diagnostic_producer(
+    comparison: &NativeDiagnosticArtifactKey,
+    isa: &dyn TargetIsa,
+    cpu_profile: CpuProfile,
+    per_function_sections: bool,
+) -> NativeDiagnosticProducerIdentity {
+    let key = comparison.decode_key();
+    let mut dimensions = key.dimensions().clone();
+    dimensions.compiler = CompilerIdentity {
+        backend: "cranelift".to_owned(),
+        version: cranelift_codegen::VERSION.to_owned(),
+        shared_flags: isa
+            .flags()
+            .iter()
+            .map(|value| (value.name.to_owned(), value.value_string()))
+            .collect(),
+    };
+    dimensions.target = TargetSpec {
+        triple: isa.triple().to_string(),
+        object_format: ObjectFormat::Elf,
+        endianness: if isa.endianness() == cranelift_codegen::ir::Endianness::Little {
+            Endianness::Little
+        } else {
+            Endianness::Big
+        },
+        pointer_width: isa.pointer_type().bits() as u8,
+        cpu_profile,
+        isa_flags: isa
+            .isa_flags()
+            .into_iter()
+            .map(|value| (value.name.to_owned(), value.value_string()))
+            .collect(),
+    };
+    let flags = isa.flags();
+    dimensions.codegen = CodegenPolicy {
+        optimization_level: flags.opt_level().to_string(),
+        calling_convention: match isa.default_call_conv() {
+            CallConv::SystemV => "system_v".to_owned(),
+            other => format!("{other:?}").to_ascii_lowercase(),
+        },
+        relocation_model: if flags.is_pic() {
+            "pic".to_owned()
+        } else {
+            "non_pic".to_owned()
+        },
+        code_model: "small".to_owned(),
+        preserve_frame_pointers: flags.preserve_frame_pointers(),
+        unwind: flags.unwind_info(),
+        per_function_sections,
+        use_colocated_libcalls: flags.use_colocated_libcalls(),
+    };
+    NativeDiagnosticProducerIdentity::new(comparison.raw_beam(), dimensions)
+}
+
+impl DiagnosticLoweringCapture {
+    fn new(source_ips: &[usize]) -> Self {
+        let mut sources = Vec::new();
+        let mut beam_sources = HashMap::new();
+        for &offset in source_ips {
+            if beam_sources.contains_key(&offset) {
+                continue;
+            }
+            let id = NativeSourceId::from_index(sources.len())
+                .expect("one native definition source table fits u32");
+            sources.push(NativeSourceSite::new(
+                id,
+                NativeSourceLocation::BeamInstruction {
+                    offset: offset as u64,
+                },
+            ));
+            beam_sources.insert(offset, id);
+        }
+        Self {
+            sources,
+            beam_sources,
+            synthetic_sources: HashMap::new(),
+            decisions: Vec::new(),
+            fact_ids: HashMap::new(),
+            next_fact: 0,
+        }
+    }
+
+    fn beam(&self, offset: usize) -> NativeSourceId {
+        self.beam_sources[&offset]
+    }
+
+    fn synthetic(
+        &mut self,
+        kind: SyntheticSourceKind,
+        nearest_beam_offset: Option<usize>,
+    ) -> NativeSourceId {
+        let key = (kind, nearest_beam_offset);
+        if let Some(&id) = self.synthetic_sources.get(&key) {
+            return id;
+        }
+        let id = NativeSourceId::from_index(self.sources.len())
+            .expect("one native definition source table fits u32");
+        self.sources.push(NativeSourceSite::new(
+            id,
+            NativeSourceLocation::Synthetic {
+                kind,
+                nearest_beam_offset: nearest_beam_offset.map(|offset| offset as u64),
+            },
+        ));
+        self.synthetic_sources.insert(key, id);
+        id
+    }
+
+    fn set_beam_source(&self, builder: &mut FunctionBuilder<'_>, offset: usize) {
+        builder.set_srcloc(SourceLoc::new(self.beam(offset).cranelift_bits()));
+    }
+
+    fn set_synthetic_source(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        kind: SyntheticSourceKind,
+        nearest_beam_offset: Option<usize>,
+    ) {
+        let source = self.synthetic(kind, nearest_beam_offset);
+        builder.set_srcloc(SourceLoc::new(source.cranelift_bits()));
+    }
+
+    fn record_available_facts(&mut self, module: &DreamModule, instr: &Instruction, offset: usize) {
+        let source = self.beam(offset);
+        for role in [
+            OperandRole::A,
+            OperandRole::B,
+            OperandRole::C,
+            OperandRole::Src,
+            OperandRole::Dst,
+        ] {
+            let Some(fact) = module.operand_type_facts.get(offset, role) else {
+                continue;
+            };
+            let Some(value) = diagnostic_operand_value(instr, role) else {
+                continue;
+            };
+            let fact_id = NativeTypeFactId::from_index(self.next_fact)
+                .expect("one native definition fact table fits u32");
+            self.next_fact += 1;
+            self.fact_ids.insert((offset, role), fact_id);
+            self.decisions
+                .push(NativeSemanticDecision::TypeFactAvailable {
+                    fact_id,
+                    source,
+                    value,
+                    fact: match fact.kind {
+                        TypeFactKind::SmallInteger => NativeTypeFact::SmallInteger,
+                        TypeFactKind::Integer => NativeTypeFact::Integer,
+                        TypeFactKind::Float => NativeTypeFact::Float,
+                    },
+                });
+        }
+    }
+
+    fn guard(&mut self, source: NativeSourceId, kind: NativeGuardKind) {
+        self.decisions.push(NativeSemanticDecision::Guard {
+            source,
+            kind,
+            disposition: NativeGuardDisposition::Emitted,
+        });
+    }
+
+    fn helper(&mut self, source: NativeSourceId, helper: NativeHelper) {
+        self.decisions
+            .push(NativeSemanticDecision::HelperCall { source, helper });
+    }
+
+    fn exit(&mut self, source: NativeSourceId, kind: NativeExitKind) {
+        self.decisions
+            .push(NativeSemanticDecision::Exit { source, kind });
+    }
+
+    fn consume_fact(&mut self, offset: usize, role: OperandRole) {
+        let fact_id = self.fact_ids[&(offset, role)];
+        self.decisions
+            .push(NativeSemanticDecision::TypeFactConsumed {
+                fact_id,
+                source: self.beam(offset),
+            });
+        let guard = self.synthetic(SyntheticSourceKind::Guard, Some(offset));
+        self.decisions.push(NativeSemanticDecision::Guard {
+            source: guard,
+            kind: NativeGuardKind::Type,
+            disposition: NativeGuardDisposition::Elided,
+        });
+    }
+
+    fn materialization(
+        &mut self,
+        offset: usize,
+        kind: ArtifactMaterialKind,
+        ordinal: usize,
+    ) -> Result<(), JitError> {
+        let ordinal = u32::try_from(ordinal).map_err(|_| JitError::DiagnosticCapture {
+            message: "diagnostic material ordinal does not fit u32".to_owned(),
+        })?;
+        let source = self.synthetic(SyntheticSourceKind::Material, Some(offset));
+        self.decisions
+            .push(NativeSemanticDecision::Materialization {
+                source,
+                kind,
+                ordinal,
+            });
+        Ok(())
+    }
+}
+
+fn diagnostic_operand_value(
+    instr: &Instruction,
+    role: OperandRole,
+) -> Option<NativeDiagnosticValue> {
+    let operand = match (instr, role) {
+        (Instruction::GcBif2 { a, .. } | Instruction::Bif2 { a, .. }, OperandRole::A) => Some(a),
+        (Instruction::GcBif2 { b, .. } | Instruction::Bif2 { b, .. }, OperandRole::B) => Some(b),
+        (Instruction::IsInteger { src, .. }, OperandRole::Src) => Some(src),
+        (
+            Instruction::BsStartMatch3 { src, .. } | Instruction::BsStartMatch4 { src, .. },
+            OperandRole::Src,
+        ) => Some(src),
+        _ => None,
+    };
+    if role == OperandRole::Dst {
+        return Some(NativeDiagnosticValue::Result);
+    }
+    match operand? {
+        Operand::Register(Register::X(index)) => Some(NativeDiagnosticValue::X(u32::from(*index))),
+        Operand::Register(Register::Y(index)) => Some(NativeDiagnosticValue::Y(u32::from(*index))),
+        Operand::Literal(_) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -847,6 +1339,9 @@ const JIT_ARENA_RESERVE_BYTES: usize = 1 << 30;
 /// The Cranelift-backed JIT compiler.
 pub struct JitCompiler {
     jit_module: JITModule,
+    /// Exact effective ISA retained for opt-in producer provenance. The
+    /// executable module owns another `Arc` to the same immutable ISA.
+    producer_isa: OwnedTargetIsa,
     /// The BIF table, held for COMPILE-TIME classification only (Tier-2): the
     /// `GcBif2`/`GcBif1` lowering consults `BifTable::int_fast_op` to decide
     /// whether a BIF has an inline small-integer form worth specialising. `BifRef`
@@ -879,10 +1374,11 @@ impl JitCompiler {
         // Cranelift's x86_64 `return_call` lowering requires frame pointers.
         // Tail-cycle SCCs use `return_call`; release A/B keeps fib and mutual
         // recursion neutral while cutting `jit_tailchain` roughly in half.
-        let mut jit_builder = JITBuilder::with_flags(
-            &[("preserve_frame_pointers", "true")],
+        let producer_isa = live_jit_isa()?;
+        let mut jit_builder = JITBuilder::with_isa(
+            Arc::clone(&producer_isa),
             cranelift_module::default_libcall_names(),
-        )?;
+        );
 
         // Place ALL generated code in one contiguous up-front reservation.
         // The default `SystemMemoryProvider` mmaps segments independently, so
@@ -902,6 +1398,7 @@ impl JitCompiler {
         let jit_module = JITModule::new(jit_builder);
         Ok(Self {
             jit_module,
+            producer_isa,
             bif_table,
             poisoned: false,
         })
@@ -942,6 +1439,41 @@ impl JitCompiler {
             &ExtView::new(),
             None,
             &mut scratch_dispatch,
+            None,
+        ) {
+            Ok(compiled) => Ok(compiled),
+            Err(JitError::FinalizePanicked { message }) => {
+                self.poisoned = true;
+                Err(JitError::FinalizePanicked { message })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Compile one function while collecting an opt-in diagnostic for one
+    /// exact entry-label/role selection.
+    ///
+    /// Existing compilation APIs always pass `None` to the shared inner path,
+    /// so normal compilation pays only that option branch.
+    pub fn compile_function_with_diagnostics(
+        &mut self,
+        module: &DreamModule,
+        name: AtomIndex,
+        arity: u32,
+        diagnostics: &mut NativeDiagnosticBatch,
+    ) -> Result<CompiledFunction, JitError> {
+        if self.poisoned {
+            return Err(JitError::CompilerPoisoned);
+        }
+        let mut scratch_dispatch = DispatchTable::default();
+        match self.compile_function_with_ext_inner(
+            module,
+            name,
+            arity,
+            &ExtView::new(),
+            None,
+            &mut scratch_dispatch,
+            Some(diagnostics),
         ) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
@@ -992,6 +1524,7 @@ impl JitCompiler {
             ext_view,
             Some(code_load_epoch),
             dispatch,
+            None,
         ) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
@@ -1073,6 +1606,7 @@ impl JitCompiler {
         ext_view: &ExtView,
         code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
         dispatch: &mut DispatchTable,
+        mut diagnostics: Option<&mut NativeDiagnosticBatch>,
     ) -> Result<CompiledFunction, JitError> {
         let func_ir = module
             .functions
@@ -1151,6 +1685,7 @@ impl JitCompiler {
                         &ext,
                         true,
                         self.bif_table.as_ref(),
+                        None,
                     )?;
                     compiled._native_callees = owned_callees;
                     // `compile_one_ext` set `has_ext_calls` from the non-empty ext
@@ -1221,6 +1756,22 @@ impl JitCompiler {
             false,
         )?;
 
+        let function_identity =
+            NativeFunctionIdentity::new(func_ir.entry.0, NativeFunctionRole::Entry);
+        let diagnostic_request = diagnostics
+            .take()
+            .filter(|batch| batch.wants(module.metadata.source_identity, function_identity))
+            .map(|batch| LiveDiagnosticRequest {
+                producer: diagnostic_producer(
+                    &batch.comparison,
+                    self.producer_isa.as_ref(),
+                    CpuProfile::HostDetected {
+                        detector: "cranelift-native".to_owned(),
+                    },
+                    false,
+                ),
+                batch,
+            });
         let mut compiled = compile_one(
             &mut self.jit_module,
             module,
@@ -1228,6 +1779,7 @@ impl JitCompiler {
             instrs,
             &native_map,
             self.bif_table.as_ref(),
+            diagnostic_request,
         )?;
         compiled._native_callees = owned_callees;
         // Classify this function as a cross-module `CallExt` TARGET (P2): safe to
@@ -1352,6 +1904,7 @@ impl JitCompiler {
                     ext_view,
                     code_load_epoch,
                     &mut local_scratch_dispatch,
+                    None,
                 )?;
                 let context_ordinal = owned_callees.len();
                 native_plan.edges.insert(
@@ -1467,6 +2020,7 @@ impl JitCompiler {
                 ext_view,
                 code_load_epoch,
                 &mut callout_scratch_dispatch,
+                None,
             ) {
                 Ok(c) => c,
                 Err(_) => return Ok(None), // callee not JIT-compilable -> fall back
@@ -2212,6 +2766,8 @@ impl From<StaticArtifactEmissionErrorInner> for StaticArtifactEmissionError {
 struct InspectedArtifactDefinition {
     code_size: u64,
     materials: Vec<ArtifactMaterial>,
+    section: String,
+    section_offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2492,7 +3048,9 @@ fn inspect_artifact_module_object(
             || symbol.is_weak()
             || symbol.size() == 0
             || !expected_linkage
-            || text_section.is_none_or(|section| section.kind() != SectionKind::Text)
+            || text_section
+                .as_ref()
+                .is_none_or(|section| section.kind() != SectionKind::Text)
         {
             return Err(ArtifactObjectError::IncompatibleDefinition {
                 symbol: definition.symbol.clone(),
@@ -2501,6 +3059,14 @@ fn inspect_artifact_module_object(
         let section = symbol
             .section_index()
             .expect("a validated text definition has a section");
+        let text_section = text_section.expect("validated text definition has a section");
+        let section_name = text_section.name()?.to_owned();
+        let section_offset = symbol
+            .address()
+            .checked_sub(text_section.address())
+            .ok_or_else(|| ArtifactObjectError::IncompatibleDefinition {
+                symbol: definition.symbol.clone(),
+            })?;
         if definitions_by_section
             .insert(
                 section,
@@ -2518,6 +3084,8 @@ fn inspect_artifact_module_object(
             InspectedArtifactDefinition {
                 code_size: symbol.size(),
                 materials: Vec::new(),
+                section: section_name,
+                section_offset,
             },
         );
     }
@@ -2805,6 +3373,7 @@ fn lower_artifact_definition(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     bif_table: &BifTable,
+    diagnostics: Option<&mut DiagnosticDefinitionCapture>,
 ) -> Result<(Context, MaterializationStore), ArtifactObjectError> {
     let bound = arena.definitions.get(&definition_identity).ok_or(
         ArtifactObjectError::UnknownDefinition {
@@ -2851,6 +3420,7 @@ fn lower_artifact_definition(
                 None,
                 Some(&source_ips),
                 false,
+                diagnostics.map(|capture| &mut capture.lowering),
             )?;
             Ok((context, state.materials))
         }
@@ -2957,6 +3527,7 @@ fn lower_artifact_definition(
                 tail.then_some(CallConv::Tail),
                 None,
                 false,
+                None,
             )?;
             Ok((context, state.materials))
         }
@@ -3050,6 +3621,7 @@ fn lower_artifact_definition(
                 None,
                 Some(&source_ips),
                 false,
+                None,
             )?;
             Ok((context, state.materials))
         }
@@ -3115,6 +3687,7 @@ fn lower_artifact_definition(
                 None,
                 Some(&source_ips),
                 false,
+                None,
             )?;
             Ok((context, state.materials))
         }
@@ -3207,6 +3780,7 @@ fn lower_artifact_definition(
                 None,
                 Some(&source_ips),
                 false,
+                None,
             )?;
             Ok((context, state.materials))
         }
@@ -3318,10 +3892,28 @@ fn emit_artifact_module_product_with_key(
     bif_table: &BifTable,
     key: &PersistentArtifactKey,
 ) -> Result<StaticModuleArtifact, ArtifactObjectError> {
+    emit_artifact_module_product_with_key_and_diagnostics(plan, module, bif_table, key, None)
+}
+
+fn emit_artifact_module_product_with_key_and_diagnostics(
+    plan: &ArtifactConsumerPlan,
+    module: &DreamModule,
+    bif_table: &BifTable,
+    key: &PersistentArtifactKey,
+    diagnostics: Option<&mut NativeDiagnosticBatch>,
+) -> Result<StaticModuleArtifact, ArtifactObjectError> {
     if plan.artifact_key.digest() != key.digest() {
         return Err(ArtifactObjectError::ArtifactIdentityMismatch);
     }
     let mut object_module = baseline_object_module(key)?;
+    let producer = diagnostics.as_ref().map(|batch| {
+        diagnostic_producer(
+            &batch.comparison,
+            object_module.isa(),
+            CpuProfile::Baseline,
+            true,
+        )
+    });
     let arena = ArtifactModuleBindingArena::declare(&mut object_module, plan)?;
     let label_map: HashMap<u32, &FunctionIr> = module
         .functions
@@ -3330,6 +3922,19 @@ fn emit_artifact_module_product_with_key(
         .collect();
     let artifact = plan.artifact_key.digest();
     let mut serialized_materials = SerializedArtifactInventory::new();
+    let catalog_entries: BTreeMap<NativeFunctionIdentity, u32> = plan
+        .definitions
+        .values()
+        .filter(|definition| definition.linkage == ArtifactConsumerLinkage::CatalogEntry)
+        .enumerate()
+        .map(|(ordinal, definition)| {
+            (
+                definition.identity,
+                u32::try_from(ordinal).expect("artifact catalog fits u32"),
+            )
+        })
+        .collect();
+    let mut diagnostic_captures = Vec::new();
 
     for (&definition_identity, definition) in &plan.definitions {
         let canonical_symbol =
@@ -3340,6 +3945,50 @@ fn emit_artifact_module_product_with_key(
             });
         }
         let bound = &arena.definitions[&definition_identity];
+        let mut capture = if diagnostics
+            .as_ref()
+            .is_some_and(|batch| batch.wants(module.metadata.source_identity, definition_identity))
+        {
+            match &definition.recipe {
+                ArtifactEmissionRecipe::Ordinary { entry_label } => {
+                    let function = label_map.get(entry_label).copied().ok_or(
+                        ArtifactObjectError::MissingRecipeEntry {
+                            definition: definition_identity,
+                            entry_label: *entry_label,
+                        },
+                    )?;
+                    let (start, end) = function_instruction_range(module, function);
+                    Some(DiagnosticDefinitionCapture::static_artifact(
+                        module,
+                        function,
+                        definition_identity,
+                        artifact,
+                        producer
+                            .clone()
+                            .expect("observed artifact retains producer identity"),
+                        diagnostics
+                            .as_ref()
+                            .expect("observed artifact retains batch")
+                            .comparison
+                            .clone(),
+                        NativeEmissionRecipe::Ordinary {
+                            entry_label: *entry_label,
+                        },
+                        definition.symbol.clone(),
+                        catalog_entries.get(&definition_identity).copied(),
+                        &(start..end).collect::<Vec<_>>(),
+                        arena
+                            .identities_by_func_id
+                            .iter()
+                            .map(|(func_id, identity)| (func_id.as_u32(), *identity))
+                            .collect(),
+                    )?)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (mut context, materials) = lower_artifact_definition(
             &mut object_module,
             &arena,
@@ -3348,6 +3997,7 @@ fn emit_artifact_module_product_with_key(
             module,
             &label_map,
             bif_table,
+            capture.as_mut(),
         )?;
         let materials = materials
             .serialize_artifact_materials()
@@ -3368,11 +4018,84 @@ fn emit_artifact_module_product_with_key(
             serialized_materials.insert(definition_identity, materials);
         }
         arena.validate_completed_clif(definition_identity, &context.func)?;
-        define_shared_clif(&mut object_module, bound.func_id, &mut context)?;
+        define_shared_clif(
+            &mut object_module,
+            bound.func_id,
+            &mut context,
+            capture.as_mut(),
+        )?;
+        if let Some(capture) = capture {
+            diagnostic_captures.push(capture);
+        }
     }
 
     let object = object_module.finish().emit()?;
     let inspected = inspect_artifact_module_object(&object, plan, &serialized_materials)?;
+    if let Some(batch) = diagnostics {
+        let file = object::File::parse(object.as_slice())?;
+        for mut capture in diagnostic_captures {
+            let definition = inspected
+                .definitions
+                .get(&capture.definition.shared().function())
+                .ok_or(ArtifactObjectError::UnknownDefinition {
+                    definition: capture.definition.shared().function(),
+                })?;
+            let machine_code = capture
+                .pending_evidence
+                .as_ref()
+                .ok_or_else(|| JitError::DiagnosticCapture {
+                    message: "static placement join has no compiled machine bytes".to_owned(),
+                })?
+                .machine_code
+                .value();
+            if machine_code.len() as u64 != definition.code_size {
+                return Err(JitError::DiagnosticCapture {
+                    message: format!(
+                        "static placement size {} differs from compiled byte length {}",
+                        definition.code_size,
+                        machine_code.len()
+                    ),
+                }
+                .into());
+            }
+            let section = file.section_by_name(&definition.section).ok_or_else(|| {
+                JitError::DiagnosticCapture {
+                    message: format!(
+                        "inspected static placement section {} is absent",
+                        definition.section
+                    ),
+                }
+            })?;
+            let start = usize::try_from(definition.section_offset).map_err(|_| {
+                JitError::DiagnosticCapture {
+                    message: "static placement offset does not fit usize".to_owned(),
+                }
+            })?;
+            let end = start.checked_add(machine_code.len()).ok_or_else(|| {
+                JitError::DiagnosticCapture {
+                    message: "static placement byte range overflows usize".to_owned(),
+                }
+            })?;
+            let placed =
+                section
+                    .data()?
+                    .get(start..end)
+                    .ok_or_else(|| JitError::DiagnosticCapture {
+                        message: "static placement byte range exceeds its section".to_owned(),
+                    })?;
+            if placed != machine_code {
+                return Err(JitError::DiagnosticCapture {
+                    message: "final static section bytes differ from compiled evidence".to_owned(),
+                }
+                .into());
+            }
+            capture.placement = Some(NativeCodePlacement::ObjectSection {
+                section: definition.section.clone(),
+                offset: definition.section_offset,
+            });
+            batch.push(capture)?;
+        }
+    }
     let manifest = artifact_manifest_from_inspection(key, &object, plan, &inspected)?;
     debug_assert_eq!(manifest.artifact(), artifact);
     Ok(StaticModuleArtifact { object, manifest })
@@ -3413,6 +4136,43 @@ pub fn emit_static_module_artifact(
         .map_err(StaticArtifactEmissionErrorInner::from)
         .map_err(StaticArtifactEmissionError::from)
         .map(Some)
+}
+
+/// Emit one static module artifact while collecting an opt-in diagnostic for
+/// one exact admitted definition.
+///
+/// The diagnostic is joined to its final object section only after the same
+/// object inspection that constructs the manifest. Existing static emission
+/// remains on the `None` path.
+///
+/// # Errors
+///
+/// Returns the same fail-closed errors as [`emit_static_module_artifact`], plus
+/// a lowering error if complete schema-versioned evidence cannot be retained.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn emit_static_module_artifact_with_diagnostics(
+    module: &DreamModule,
+    key: &PersistentArtifactKey,
+    bif_table: &BifTable,
+    diagnostics: &mut NativeDiagnosticBatch,
+) -> Result<Option<StaticModuleArtifact>, StaticArtifactEmissionError> {
+    let graph = ArtifactModulePlan::new(module, key, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
+    if graph.definitions.is_empty() {
+        return Ok(None);
+    }
+    let plan =
+        ArtifactConsumerPlan::from_plan(&graph).map_err(StaticArtifactEmissionErrorInner::from)?;
+    emit_artifact_module_product_with_key_and_diagnostics(
+        &plan,
+        module,
+        bif_table,
+        key,
+        Some(diagnostics),
+    )
+    .map_err(StaticArtifactEmissionErrorInner::from)
+    .map_err(StaticArtifactEmissionError::from)
+    .map(Some)
 }
 
 /// Construct the exact persistent key accepted by the static Cranelift
@@ -5224,7 +5984,17 @@ fn lower_body(
     call_conv: Option<CallConv>,
     source_ips: Option<&[usize]>,
     process_mode: bool,
+    mut diagnostics: Option<&mut DiagnosticLoweringCapture>,
 ) -> Result<(State, Context), JitError> {
+    let diagnostic_entry_ip = source_ips.and_then(|ips| ips.first()).copied();
+    let diagnostic_yield_ip = instrs.iter().enumerate().find_map(|(index, instr)| {
+        matches!(
+            instr,
+            Instruction::CallOnly { label, arity }
+                if label.0 == func_ir.entry.0 && *arity == func_ir.arity
+        )
+        .then(|| process_source_ip(source_ips, index))
+    });
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
     // resolves a local `Call { label }` to the callee IR through this so the
     // callee's instruction slice can be spliced into the head's native region.
@@ -5241,6 +6011,13 @@ fn lower_body(
     let mut state = State::new();
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    if let Some(capture) = diagnostics.as_mut() {
+        capture.set_synthetic_source(
+            &mut builder,
+            SyntheticSourceKind::EntrySetup,
+            diagnostic_entry_ip,
+        );
+    }
     let helper_abi = HelperCallAbi {
         signature: builder.import_signature(helper_sig(jit_module)),
     };
@@ -5264,6 +6041,13 @@ fn lower_body(
     let ctx_ptr = builder.block_params(entry_block)[1];
 
     // Convenience: constants.
+    if let Some(capture) = diagnostics.as_mut() {
+        capture.set_synthetic_source(
+            &mut builder,
+            SyntheticSourceKind::Prologue,
+            diagnostic_entry_ip,
+        );
+    }
     let zero = builder.ins().iconst(I64, 0);
 
     // For multi-member recursion SCCs (e.g. mutual recursion), load the
@@ -5366,11 +6150,21 @@ fn lower_body(
         charge,
         process_mode,
         &[],
+        diagnostics.as_deref_mut(),
     )?;
 
     // Deopt block.
     builder.switch_to_block(deopt_block);
     builder.seal_block(deopt_block);
+    // This shared block has several predecessor sites. Its code is deopt
+    // plumbing, but no one predecessor is the truthful nearest instruction.
+    // The block therefore uses `(Deopt, None)` while predecessor decisions
+    // retain exact `(Deopt, Some(offset))` identities.
+    if let Some(capture) = diagnostics.as_mut() {
+        capture.set_synthetic_source(&mut builder, SyntheticSourceKind::Deopt, None);
+    } else {
+        builder.set_srcloc(SourceLoc::default());
+    }
     let dv = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
     builder.ins().return_(&[dv]);
 
@@ -5381,6 +6175,13 @@ fn lower_body(
     // (sealed + terminated).
     builder.switch_to_block(yield_block);
     builder.seal_block(yield_block);
+    if let Some(capture) = diagnostics.as_mut() {
+        capture.set_synthetic_source(
+            &mut builder,
+            SyntheticSourceKind::Yield,
+            diagnostic_yield_ip,
+        );
+    }
     let yv = builder.ins().iconst(I64, JITFRAME_YIELD as i64);
     builder.ins().return_(&[yv]);
 
@@ -5417,6 +6218,42 @@ fn emit_body(
     source_ips: Option<&[usize]>,
     process_mode: bool,
 ) -> Result<State, JitError> {
+    emit_body_with_diagnostics(
+        module_backend,
+        module,
+        func_ir,
+        instrs,
+        native_map,
+        ext,
+        rec,
+        y_depth,
+        func_id,
+        bif_table,
+        call_conv,
+        source_ips,
+        process_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_body_with_diagnostics(
+    module_backend: &mut impl Module,
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+    native_map: &NativeMap,
+    ext: &ExtCallCtx,
+    rec: Option<RecursionCtx>,
+    y_depth: &[usize],
+    func_id: FuncId,
+    bif_table: &BifTable,
+    call_conv: Option<CallConv>,
+    source_ips: Option<&[usize]>,
+    process_mode: bool,
+    diagnostics: Option<&mut DiagnosticDefinitionCapture>,
+) -> Result<State, JitError> {
+    let mut diagnostics = diagnostics;
     let (state, mut context) = lower_body(
         module_backend,
         module,
@@ -5431,8 +6268,9 @@ fn emit_body(
         call_conv,
         source_ips,
         process_mode,
+        diagnostics.as_mut().map(|capture| &mut capture.lowering),
     )?;
-    define_shared_clif(module_backend, func_id, &mut context)?;
+    define_shared_clif(module_backend, func_id, &mut context, diagnostics)?;
     Ok(state)
 }
 
@@ -5782,7 +6620,7 @@ fn emit_main_wrapper(
     body_id: FuncId,
 ) -> Result<(), JitError> {
     let mut ctx = lower_main_wrapper(jit_module, wrapper_id, body_id);
-    define_shared_clif(jit_module, wrapper_id, &mut ctx)?;
+    define_shared_clif(jit_module, wrapper_id, &mut ctx, None)?;
     Ok(())
 }
 
@@ -5826,7 +6664,7 @@ fn emit_entry_label_wrapper(
     entry_label: u32,
 ) -> Result<(), JitError> {
     let mut ctx = lower_entry_label_wrapper(jit_module, wrapper_id, body_id, entry_label);
-    define_shared_clif(jit_module, wrapper_id, &mut ctx)?;
+    define_shared_clif(jit_module, wrapper_id, &mut ctx, None)?;
     Ok(())
 }
 
@@ -5894,12 +6732,209 @@ fn define_shared_clif(
     module_backend: &mut impl Module,
     func_id: FuncId,
     context: &mut Context,
+    diagnostics: Option<&mut DiagnosticDefinitionCapture>,
 ) -> Result<(), JitError> {
     #[cfg(test)]
     capture_shared_clif(&context.func);
+    let raw_function = diagnostics.as_ref().map(|_| context.func.clone());
+    let alignment = diagnostics
+        .as_ref()
+        .map(|_| module_backend.isa().function_alignment().minimum);
+    if diagnostics.is_some() {
+        context.set_disasm(true);
+    }
     module_backend.define_function(func_id, context)?;
+    if let Some(capture) = diagnostics {
+        let function = raw_function.expect("observed definition retains pre-define CLIF");
+        capture.pending_evidence = Some(capture_compiler_evidence(
+            &function,
+            context,
+            capture.definition.shared().function(),
+            &capture.function_names,
+            capture.lowering.sources.len(),
+            alignment.expect("observed definition retains ISA alignment"),
+        )?);
+    }
     module_backend.clear_context(context);
     Ok(())
+}
+
+fn capture_compiler_evidence(
+    function: &Function,
+    context: &Context,
+    identity: NativeFunctionIdentity,
+    function_names: &BTreeMap<u32, NativeFunctionIdentity>,
+    source_count: usize,
+    alignment: u32,
+) -> Result<PendingCompilerEvidence, JitError> {
+    if !function.sized_stack_slots.is_empty() || !function.dynamic_stack_slots.is_empty() {
+        return Err(JitError::DiagnosticCapture {
+            message: "schema 1 cannot represent CLIF stack slots".to_owned(),
+        });
+    }
+    let compiled = context
+        .compiled_code()
+        .ok_or_else(|| JitError::DiagnosticCapture {
+            message: "Cranelift returned no compiled code after define_function".to_owned(),
+        })?;
+    let frame_to_fp_offset = if let Some(frame) = compiled.buffer.frame_layout() {
+        if !frame.stackslots.is_empty() {
+            return Err(JitError::DiagnosticCapture {
+                message: "schema 1 cannot represent machine stack slots".to_owned(),
+            });
+        }
+        frame.frame_to_fp_offset
+    } else {
+        0
+    };
+
+    let mut canonical = function.clone();
+    canonical.name = UserFuncName::User(UserExternalName::new(
+        u32::from(identity.role().code()),
+        identity.entry_label(),
+    ));
+    let user_names: Vec<_> = canonical
+        .params
+        .user_named_funcs()
+        .iter()
+        .map(|(reference, name)| (reference, name.clone()))
+        .collect();
+    for (reference, name) in user_names {
+        if name.namespace != 0 {
+            return Err(JitError::DiagnosticCapture {
+                message: format!(
+                    "cannot canonicalize product-specific user name u{}:{}",
+                    name.namespace, name.index
+                ),
+            });
+        }
+        let target =
+            function_names
+                .get(&name.index)
+                .ok_or_else(|| JitError::DiagnosticCapture {
+                    message: format!(
+                        "no typed native identity resolves product function id {}",
+                        name.index
+                    ),
+                })?;
+        canonical.params.reset_user_func_name(
+            reference,
+            UserExternalName::new(u32::from(target.role().code()), target.entry_label()),
+        );
+    }
+
+    let mut source_ranges = Vec::new();
+    for range in compiled.buffer.get_srclocs_sorted() {
+        let Some(source) = NativeSourceId::from_cranelift_bits(range.loc.bits()) else {
+            continue;
+        };
+        if source.index() >= source_count {
+            return Err(JitError::DiagnosticCapture {
+                message: format!(
+                    "machine source id {} is outside the definition source table",
+                    source.index()
+                ),
+            });
+        }
+        if range.start < range.end {
+            source_ranges.push(NativeMachineSourceRange {
+                start: range.start,
+                end: range.end,
+                source,
+            });
+        }
+    }
+
+    let mut relocations = Vec::new();
+    for relocation in compiled.buffer.relocs() {
+        let (kind, width) = diagnostic_relocation_kind(relocation.kind)?;
+        relocations.push(NativeDiagnosticRelocation {
+            offset: relocation.offset,
+            width,
+            kind,
+            backend_kind: format!("{:?}", relocation.kind),
+            target: diagnostic_relocation_target(
+                &relocation.target,
+                function,
+                identity,
+                function_names,
+            )?,
+            addend: relocation.addend,
+        });
+    }
+
+    Ok(PendingCompilerEvidence {
+        raw_clif: NativeDiagnosticText::new(function.display().to_string()),
+        canonical_clif: NativeDiagnosticText::new(canonical.display().to_string()),
+        vcode: compiled.vcode.clone().map(NativeDiagnosticText::new),
+        machine_code: NativeDiagnosticBytes::new(compiled.code_buffer().to_vec()),
+        source_ranges,
+        frame_to_fp_offset,
+        alignment,
+        relocations,
+    })
+}
+
+fn diagnostic_relocation_target(
+    target: &FinalizedRelocTarget,
+    function: &Function,
+    identity: NativeFunctionIdentity,
+    function_names: &BTreeMap<u32, NativeFunctionIdentity>,
+) -> Result<NativeDiagnosticRelocationTarget, JitError> {
+    match target {
+        FinalizedRelocTarget::ExternalName(ExternalName::User(reference)) => {
+            let name = function
+                .params
+                .user_named_funcs()
+                .get(*reference)
+                .ok_or_else(|| JitError::DiagnosticCapture {
+                    message: format!("relocation names missing user reference {reference}"),
+                })?;
+            if name.namespace != 0 {
+                return Err(JitError::DiagnosticCapture {
+                    message: format!(
+                        "relocation uses unsupported user namespace u{}:{}",
+                        name.namespace, name.index
+                    ),
+                });
+            }
+            let target = function_names.get(&name.index).copied().ok_or_else(|| {
+                JitError::DiagnosticCapture {
+                    message: format!(
+                        "relocation function id {} has no typed native identity",
+                        name.index
+                    ),
+                }
+            })?;
+            Ok(NativeDiagnosticRelocationTarget::Definition(target))
+        }
+        FinalizedRelocTarget::ExternalName(name) => Ok(NativeDiagnosticRelocationTarget::Symbol(
+            name.display(Some(&function.params)).to_string(),
+        )),
+        FinalizedRelocTarget::Func(0) => Ok(NativeDiagnosticRelocationTarget::Definition(identity)),
+        FinalizedRelocTarget::Func(offset) => Err(JitError::DiagnosticCapture {
+            message: format!(
+                "diagnostic schema 1 cannot retain intra-function relocation target offset {offset}"
+            ),
+        }),
+    }
+}
+
+fn diagnostic_relocation_kind(
+    relocation: Reloc,
+) -> Result<(NativeDiagnosticRelocationKind, u8), JitError> {
+    match relocation {
+        Reloc::Abs4 => Ok((NativeDiagnosticRelocationKind::Absolute, 4)),
+        Reloc::Abs8 => Ok((NativeDiagnosticRelocationKind::Absolute, 8)),
+        Reloc::X86PCRel4 | Reloc::X86SecRel => Ok((NativeDiagnosticRelocationKind::PcRelative, 4)),
+        Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4 => {
+            Ok((NativeDiagnosticRelocationKind::Call, 4))
+        }
+        Reloc::X86GOTPCRel4 => Ok((NativeDiagnosticRelocationKind::GotRelative, 4)),
+        other => Err(JitError::DiagnosticCapture {
+            message: format!("schema 1 has no relocation family for {other:?}"),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -6401,7 +7436,7 @@ fn emit_list_filter_rem_ne_zero(
     plan: ListFilterRemNeZeroPlan,
 ) -> Result<(), JitError> {
     let mut ctx = lower_list_filter_rem_ne_zero(jit_module, func_id, plan);
-    define_shared_clif(jit_module, func_id, &mut ctx)?;
+    define_shared_clif(jit_module, func_id, &mut ctx, None)?;
     Ok(())
 }
 
@@ -6467,6 +7502,7 @@ fn compile_one(
     instrs: &[Instruction],
     native_plan: &JitNativeCalleePlan,
     bif_table: &BifTable,
+    diagnostics: Option<LiveDiagnosticRequest<'_>>,
 ) -> Result<CompiledFunction, JitError> {
     let ext = ExtCallCtx::default();
     compile_one_ext(
@@ -6478,7 +7514,13 @@ fn compile_one(
         &ext,
         false,
         bif_table,
+        diagnostics,
     )
+}
+
+struct LiveDiagnosticRequest<'a> {
+    producer: NativeDiagnosticProducerIdentity,
+    batch: &'a mut NativeDiagnosticBatch,
 }
 
 fn compile_process_one(
@@ -6567,6 +7609,7 @@ fn compile_one_ext(
     ext: &ExtCallCtx,
     ext_caller: bool,
     bif_table: &BifTable,
+    diagnostics: Option<LiveDiagnosticRequest<'_>>,
 ) -> Result<CompiledFunction, JitError> {
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
@@ -6597,16 +7640,46 @@ fn compile_one_ext(
     }
     let y_depth = leaf_y_depth(instrs).map_err(|name| JitError::UnsupportedOpcode { name })?;
 
+    let namespace = JitSymbolNamespace::fresh();
     let func_id = declare_jit_function(
         jit_module,
-        JitSymbolNamespace::fresh(),
+        namespace,
         func_ir,
         NativeFunctionRole::Entry,
         None,
     )?;
     let (start_ip, _) = function_instruction_range(module, func_ir);
     let source_ips: Vec<usize> = (start_ip..start_ip + instrs.len()).collect();
-    let state = emit_body(
+    let function_names = std::iter::once((
+        func_id.as_u32(),
+        NativeFunctionIdentity::new(func_ir.entry.0, NativeFunctionRole::Entry),
+    ))
+    .chain(
+        native_plan
+            .edges
+            .values()
+            .map(|edge| (edge.func_id.as_u32(), edge.identity)),
+    )
+    .collect();
+    let mut capture = diagnostics.as_ref().map(|request| {
+        DiagnosticDefinitionCapture::live(
+            module,
+            func_ir,
+            NativeFunctionIdentity::new(func_ir.entry.0, NativeFunctionRole::Entry),
+            request.producer.clone(),
+            request.batch.comparison.clone(),
+            NativeEmissionRecipe::Ordinary {
+                entry_label: func_ir.entry.0,
+            },
+            namespace.function_name(NativeFunctionIdentity::new(
+                func_ir.entry.0,
+                NativeFunctionRole::Entry,
+            )),
+            &source_ips,
+            function_names,
+        )
+    });
+    let state = emit_body_with_diagnostics(
         jit_module,
         module,
         func_ir,
@@ -6620,9 +7693,16 @@ fn compile_one_ext(
         None,
         Some(&source_ips),
         false,
+        capture.as_mut(),
     )?;
     finalize_definitions_checked(jit_module)?;
     let code_ptr = jit_module.get_finalized_function(func_id);
+    if let Some(capture) = capture.as_mut() {
+        capture.placement = Some(NativeCodePlacement::LiveAddress(code_ptr as u64));
+    }
+    if let (Some(request), Some(capture)) = (diagnostics, capture) {
+        request.batch.push(capture)?;
+    }
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
     let code_binding = CodeBinding::batch(vec![
@@ -7576,6 +8656,7 @@ fn emit_instrs(
     charge: bool,
     process_mode: bool,
     inline_unwind: &[InlineUnwindFrame],
+    mut diagnostics: Option<&mut DiagnosticLoweringCapture>,
 ) -> Result<(), JitError> {
     // Recursion-mode unwind blocks to fill after the main emission: each spills
     // the live activation frame (`shim_spill_frame` with a compile-time
@@ -7847,6 +8928,18 @@ fn emit_instrs(
         if idx < skip_until {
             continue;
         }
+        let diagnostic_source = (inst_id == 0)
+            .then(|| process_source_ip(source_ips, idx))
+            .and_then(|offset| diagnostics.as_deref().map(|capture| (capture, offset)));
+        if let Some((capture, offset)) = diagnostic_source {
+            capture.set_beam_source(builder, offset);
+        }
+        if inst_id == 0
+            && let Some(capture) = diagnostics.as_deref_mut()
+        {
+            let offset = process_source_ip(source_ips, idx);
+            capture.record_available_facts(module, instr, offset);
+        }
         // Recursion mode: shadow the shared `deopt_block` with a per-instruction
         // cold UNWIND block. Any arm that would branch to `deopt_block` (a fixnum
         // guard miss, an unguarded BIF raise, a data-access shape mismatch, a
@@ -8023,12 +9116,27 @@ fn emit_instrs(
         // for a zero-cost guard/comparison op.
         if charge && !block_terminated && !matches!(instr, Instruction::Label { .. }) {
             let cost = StandardCost::cost(instr) as i32;
+            if inst_id == 0
+                && cost > 0
+                && let Some(capture) = diagnostics.as_deref_mut()
+            {
+                capture.set_synthetic_source(
+                    builder,
+                    SyntheticSourceKind::Reduction,
+                    Some(process_source_ip(source_ips, idx)),
+                );
+            }
             if typed_hot_state {
                 typed_budget.charge(cost);
             } else if raw_tail_budget_state {
                 raw_tail_budget.charge(cost);
             } else {
                 charge_reductions(builder, frame_ptr, cost);
+            }
+            if inst_id == 0
+                && let Some(capture) = diagnostics.as_deref()
+            {
+                capture.set_beam_source(builder, process_source_ip(source_ips, idx));
             }
         }
         match instr {
@@ -8253,6 +9361,19 @@ fn emit_instrs(
                         match cont {
                             // Head region: a real return from the whole native body.
                             None => {
+                                if inst_id == 0
+                                    && let Some(capture) = diagnostics.as_deref_mut()
+                                {
+                                    let offset = process_source_ip(source_ips, idx);
+                                    let epilogue = capture
+                                        .synthetic(SyntheticSourceKind::Epilogue, Some(offset));
+                                    capture.exit(epilogue, NativeExitKind::Return);
+                                    capture.set_synthetic_source(
+                                        builder,
+                                        SyntheticSourceKind::Epilogue,
+                                        Some(offset),
+                                    );
+                                }
                                 if raw_tail_budget_state {
                                     let fcalls = raw_tail_budget.value(builder);
                                     emit_store_fcalls(builder, frame_ptr, fcalls);
@@ -8598,6 +9719,41 @@ fn emit_instrs(
                     && let (Some(fa), Some(fb)) =
                         (classify_fixnum_operand(a), classify_fixnum_operand(b))
                 {
+                    let runtime_guard = [&fa, &fb].into_iter().any(|operand| match operand {
+                        FixnumOperand::XReg(index) => !lattice.vals.contains_key(index),
+                        FixnumOperand::YReg(index) => !lattice.y_vals.contains_key(index),
+                        FixnumOperand::LitValue(_) => false,
+                    });
+                    let overflow_guard = match op {
+                        IntFastOp::Add => lattice.active,
+                        IntFastOp::Sub => {
+                            lattice.active && !sub_literal_cannot_overflow(&lattice, &fa, &fb)
+                        }
+                        IntFastOp::Mul => true,
+                        _ => false,
+                    };
+                    let mut diagnostic_machine_sources = None;
+                    if inst_id == 0
+                        && let Some(capture) = diagnostics.as_deref_mut()
+                    {
+                        let offset = process_source_ip(source_ips, idx);
+                        let guard = capture.synthetic(SyntheticSourceKind::Guard, Some(offset));
+                        if runtime_guard {
+                            capture.guard(guard, NativeGuardKind::SmallInteger);
+                        }
+                        if overflow_guard {
+                            capture.guard(guard, NativeGuardKind::Overflow);
+                        }
+                        if runtime_guard || overflow_guard {
+                            let deopt = capture.synthetic(SyntheticSourceKind::Deopt, Some(offset));
+                            capture.exit(deopt, NativeExitKind::Deopt);
+                            diagnostic_machine_sources = Some(DiagnosticMachineSources {
+                                guard: SourceLoc::new(guard.cranelift_bits()),
+                                deopt: SourceLoc::new(deopt.cranelift_bits()),
+                                beam: SourceLoc::new(capture.beam(offset).cranelift_bits()),
+                            });
+                        }
+                    }
                     emit_fixnum_arith(
                         builder,
                         helper_abi,
@@ -8610,6 +9766,7 @@ fn emit_instrs(
                         &fb,
                         *dst_x as usize,
                         &mut lattice,
+                        diagnostic_machine_sources,
                     );
                     block_terminated = false;
                     continue;
@@ -8973,6 +10130,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                let source_offset = process_source_ip(source_ips, idx);
                 // Type-chunk consumer (plumbing Step 2a): when the compiler
                 // proved `src` is an integer, the whole runtime test is
                 // statically true -- elide it exactly like the
@@ -8985,9 +10143,14 @@ fn emit_instrs(
                 // matching the lattice fast-path `continue`s just below).
                 if module
                     .operand_type_facts
-                    .get(process_source_ip(source_ips, idx), OperandRole::Src)
+                    .get(source_offset, OperandRole::Src)
                     .is_some_and(|f| f.proves_integer())
                 {
+                    if inst_id == 0
+                        && let Some(capture) = diagnostics.as_deref_mut()
+                    {
+                        capture.consume_fact(source_offset, OperandRole::Src);
+                    }
                     block_terminated = false;
                     continue;
                 }
@@ -9721,6 +10884,14 @@ fn emit_instrs(
                 let dst_enc = encode_register(*dst);
                 let src_v = emit_material_operand(builder, ctx_ptr, src_enc);
                 let dst_v = builder.ins().iconst(I64, dst_enc as i64);
+                let offset = process_source_ip(source_ips, idx);
+                if inst_id == 0
+                    && let Some(capture) = diagnostics.as_deref_mut()
+                {
+                    capture.helper(capture.beam(offset), NativeHelper::BsStartMatch);
+                    let guard = capture.synthetic(SyntheticSourceKind::Guard, Some(offset));
+                    capture.guard(guard, NativeGuardKind::Type);
+                }
                 let ret = call_helper!(
                     builder,
                     helper_abi,
@@ -9734,10 +10905,20 @@ fn emit_instrs(
                 let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 // ret == 0: context seeded/resumed -> continue; else -> fail.
+                if inst_id == 0
+                    && let Some(capture) = diagnostics.as_deref_mut()
+                {
+                    capture.set_synthetic_source(builder, SyntheticSourceKind::Guard, Some(offset));
+                }
                 let is_ok = builder.ins().icmp_imm(IntCC::Equal, ret, 0);
                 builder.ins().brif(is_ok, cont, &[], fail_block, &[]);
                 builder.switch_to_block(cont);
                 builder.seal_block(cont);
+                if inst_id == 0
+                    && let Some(capture) = diagnostics.as_deref()
+                {
+                    capture.set_beam_source(builder, offset);
+                }
                 block_terminated = false;
             }
 
@@ -9758,8 +10939,34 @@ fn emit_instrs(
                 let ctx_enc = encode_process_operand(state, ctx);
                 let (cmds_ptr, cmds_len) = state.pin_bs_commands(commands.clone());
                 let ctx_v = emit_material_operand(builder, ctx_ptr, ctx_enc);
+                let offset = process_source_ip(source_ips, idx);
+                if inst_id == 0
+                    && let Some(capture) = diagnostics.as_deref_mut()
+                {
+                    capture.materialization(
+                        offset,
+                        ArtifactMaterialKind::BitSyntaxCommands,
+                        cmds_ptr.ordinal(),
+                    )?;
+                    capture.helper(capture.beam(offset), NativeHelper::BsMatch);
+                    let guard = capture.synthetic(SyntheticSourceKind::Guard, Some(offset));
+                    capture.guard(guard, NativeGuardKind::Bounds);
+                    capture.guard(guard, NativeGuardKind::Shape);
+                    let deopt = capture.synthetic(SyntheticSourceKind::Deopt, Some(offset));
+                    capture.exit(deopt, NativeExitKind::Deopt);
+                    capture.set_synthetic_source(
+                        builder,
+                        SyntheticSourceKind::Material,
+                        Some(offset),
+                    );
+                }
                 let cptr_v = load_material_address(builder, ctx_ptr, cmds_ptr);
                 let clen_v = builder.ins().iconst(I64, cmds_len as i64);
+                if inst_id == 0
+                    && let Some(capture) = diagnostics.as_deref()
+                {
+                    capture.set_beam_source(builder, offset);
+                }
                 let ret = call_helper!(
                     builder,
                     helper_abi,
@@ -9772,6 +10979,11 @@ fn emit_instrs(
                 );
                 // ret == 2: invariant violation -> deopt (status already set).
                 let after_err = builder.create_block();
+                if inst_id == 0
+                    && let Some(capture) = diagnostics.as_deref_mut()
+                {
+                    capture.set_synthetic_source(builder, SyntheticSourceKind::Deopt, Some(offset));
+                }
                 let is_err = builder.ins().icmp_imm(IntCC::Equal, ret, 2);
                 builder.ins().brif(is_err, deopt_block, &[], after_err, &[]);
                 builder.switch_to_block(after_err);
@@ -9779,10 +10991,20 @@ fn emit_instrs(
                 // ret == 0: matched -> continue; ret == 1: mismatch -> fail label.
                 let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
+                if inst_id == 0
+                    && let Some(capture) = diagnostics.as_deref_mut()
+                {
+                    capture.set_synthetic_source(builder, SyntheticSourceKind::Guard, Some(offset));
+                }
                 let is_ok = builder.ins().icmp_imm(IntCC::Equal, ret, 0);
                 builder.ins().brif(is_ok, cont, &[], fail_block, &[]);
                 builder.switch_to_block(cont);
                 builder.seal_block(cont);
+                if inst_id == 0
+                    && let Some(capture) = diagnostics.as_deref()
+                {
+                    capture.set_beam_source(builder, offset);
+                }
                 block_terminated = false;
             }
 
@@ -10827,6 +12049,7 @@ fn emit_instrs(
                                 charge,
                                 false,
                                 &callee_unwind,
+                                None,
                             )?;
                             builder.switch_to_block(cont_block);
                             builder.seal_block(cont_block);
@@ -10865,6 +12088,16 @@ fn emit_instrs(
             Instruction::CallOnly { label, arity } => {
                 if block_terminated {
                     continue;
+                }
+                if inst_id == 0
+                    && label.0 == self_loop.label
+                    && *arity == self_loop.arity
+                    && rec.is_none()
+                    && let Some(capture) = diagnostics.as_deref_mut()
+                {
+                    let offset = process_source_ip(source_ips, idx);
+                    let source = capture.synthetic(SyntheticSourceKind::Yield, Some(offset));
+                    capture.exit(source, NativeExitKind::Yield);
                 }
                 // RECURSION MODE member tail-call (Shape-1 / SCC tail cycle).
                 // Admission guarantees a `CallOnly` in a recursion member
@@ -11190,6 +12423,7 @@ fn emit_instrs(
                         &FixnumOperand::XReg(raw.b_x),
                         raw.dst_x,
                         &mut lattice,
+                        None,
                     );
                     block_terminated = false;
                     continue;
@@ -13868,6 +15102,13 @@ enum FixnumOperand {
     LitValue(i64),
 }
 
+#[derive(Clone, Copy)]
+struct DiagnosticMachineSources {
+    guard: SourceLoc,
+    deopt: SourceLoc,
+    beam: SourceLoc,
+}
+
 /// Classify a `GcBif2`/`Bif2` operand for the fixnum fast path, or `None` to
 /// fall back to the generic shim.
 ///
@@ -13907,12 +15148,18 @@ fn fixnum_operand_value(
     deopt_block: Block,
     fo: &FixnumOperand,
     lattice: &UnboxedLattice,
+    diagnostics: Option<DiagnosticMachineSources>,
 ) -> (
     cranelift_codegen::ir::Value,
     Option<cranelift_codegen::ir::Value>,
 ) {
     match fo {
-        FixnumOperand::LitValue(n) => (builder.ins().iconst(I64, *n), None),
+        FixnumOperand::LitValue(n) => {
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.beam);
+            }
+            (builder.ins().iconst(I64, *n), None)
+        }
         FixnumOperand::XReg(i) => {
             // Lattice hit: the register's raw i64 SSA value is already known
             // (it was guarded at the loop-header PHI entry, or it is the result
@@ -13922,6 +15169,9 @@ fn fixnum_operand_value(
                 && let Some(&v) = lattice.vals.get(i)
             {
                 return (v, None);
+            }
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.guard);
             }
             let x_base = builder
                 .ins()
@@ -13940,6 +15190,9 @@ fn fixnum_operand_value(
             {
                 return (v, None);
             }
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.guard);
+            }
             let y_len = builder
                 .ins()
                 .load(I64, MemFlagsData::trusted(), frame_ptr, Y_LEN_OFFSET);
@@ -13950,9 +15203,15 @@ fn fixnum_operand_value(
                 .ins()
                 .icmp_imm(IntCC::UnsignedGreaterThan, y_len, *i as i64);
             let ok = builder.create_block();
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.deopt);
+            }
             builder.ins().brif(in_bounds, ok, &[], deopt_block, &[]);
             builder.seal_block(ok);
             builder.switch_to_block(ok);
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.guard);
+            }
             let y_base = builder
                 .ins()
                 .load(I64, MemFlagsData::trusted(), frame_ptr, Y_REGS_OFFSET);
@@ -14097,9 +15356,10 @@ fn emit_fixnum_arith(
     b: &FixnumOperand,
     dst_x: usize,
     lattice: &mut UnboxedLattice,
+    diagnostics: Option<DiagnosticMachineSources>,
 ) {
-    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice);
-    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice);
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice, diagnostics);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice, diagnostics);
     let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
 
     if !guards.is_empty() {
@@ -14112,10 +15372,16 @@ fn emit_fixnum_arith(
             } else {
                 fast
             };
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.deopt);
+            }
             builder.ins().brif(*g, next, &[], deopt_block, &[]);
             // `next`'s only predecessor is this guard's branch, known now.
             builder.seal_block(next);
             builder.switch_to_block(next);
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.guard);
+            }
         }
     }
 
@@ -14123,6 +15389,9 @@ fn emit_fixnum_arith(
     // literals -- the original current block).
     record_lattice_operand(lattice, a, va);
     record_lattice_operand(lattice, b, vb);
+    if let Some(sources) = diagnostics {
+        builder.set_srcloc(sources.beam);
+    }
     let r = match op {
         // For two freshly-guarded i61 operands the sum/difference cannot
         // overflow i64, so NO overflow check is needed when the lattice is
@@ -14139,9 +15408,15 @@ fn emit_fixnum_arith(
                 // interpreter builds the bignum.
                 let (sum, overflow) = builder.ins().sadd_overflow(va, vb);
                 let ok = builder.create_block();
+                if let Some(sources) = diagnostics {
+                    builder.set_srcloc(sources.deopt);
+                }
                 builder.ins().brif(overflow, deopt_block, &[], ok, &[]);
                 builder.seal_block(ok);
                 builder.switch_to_block(ok);
+                if let Some(sources) = diagnostics {
+                    builder.set_srcloc(sources.beam);
+                }
                 sum
             } else {
                 // Two freshly-guarded i61 operands: the sum is exact in i64.
@@ -14156,9 +15431,15 @@ fn emit_fixnum_arith(
                 // builds the bignum.
                 let (diff, overflow) = builder.ins().ssub_overflow(va, vb);
                 let ok = builder.create_block();
+                if let Some(sources) = diagnostics {
+                    builder.set_srcloc(sources.deopt);
+                }
                 builder.ins().brif(overflow, deopt_block, &[], ok, &[]);
                 builder.seal_block(ok);
                 builder.switch_to_block(ok);
+                if let Some(sources) = diagnostics {
+                    builder.set_srcloc(sources.beam);
+                }
                 diff
             } else {
                 builder.ins().isub(va, vb)
@@ -14178,11 +15459,17 @@ fn emit_fixnum_arith(
             let sign = builder.ins().sshr_imm(lo, 63);
             let overflow = builder.ins().icmp(IntCC::NotEqual, hi, sign);
             let no_overflow = builder.create_block();
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.deopt);
+            }
             builder
                 .ins()
                 .brif(overflow, deopt_block, &[], no_overflow, &[]);
             builder.seal_block(no_overflow);
             builder.switch_to_block(no_overflow);
+            if let Some(sources) = diagnostics {
+                builder.set_srcloc(sources.beam);
+            }
             lo
         }
         // Bitwise band/bor/bxor: NO overflow check. A bitwise op on two i64
@@ -14386,7 +15673,7 @@ fn emit_small_int_select_val(
     typed_budget: &mut HotBudget,
     typed_cont_len: Option<Value>,
 ) {
-    let (value, guard) = fixnum_operand_value(builder, frame_ptr, deopt_block, src, lattice);
+    let (value, guard) = fixnum_operand_value(builder, frame_ptr, deopt_block, src, lattice, None);
     if let Some(guard) = guard {
         let ok = builder.create_block();
         builder.ins().brif(guard, ok, &[], deopt_block, &[]);
@@ -14456,8 +15743,8 @@ fn emit_fixnum_cmp_bool(
     dst_x: usize,
     lattice: &mut UnboxedLattice,
 ) {
-    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice);
-    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice);
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice, None);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice, None);
     let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
 
     if !guards.is_empty() {
@@ -14539,8 +15826,8 @@ fn emit_fixnum_cmp(
     b: &FixnumOperand,
     lattice: &mut UnboxedLattice,
 ) {
-    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice);
-    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice);
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice, None);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice, None);
     let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
 
     if !guards.is_empty() {
@@ -17992,6 +19279,164 @@ mod tests {
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("committed fixture must parse");
         lower(&repr, &TableLowerer(&atoms), bif_table).expect("committed fixture must lower")
+    }
+
+    #[test]
+    fn matched_sum32_aot_and_jit_diagnostics_preserve_complete_evidence() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_bitmatch", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.entry.0 == 2
+                    && function.name.atom().as_str() == "sum32"
+                    && function.arity == 2
+            })
+            .expect("jit_bitmatch:sum32/2 has entry label 2");
+        let identity = NativeFunctionIdentity::new(2, NativeFunctionRole::Entry);
+
+        let mut aot_batch = NativeDiagnosticBatch::new(identity, &key);
+        let artifact =
+            emit_static_module_artifact_with_diagnostics(&module, &key, &bif_table, &mut aot_batch)
+                .expect("matched static artifact emission")
+                .expect("jit_bitmatch contains admitted definitions");
+        artifact
+            .manifest()
+            .validate_object(artifact.object())
+            .expect("observed artifact remains valid");
+
+        let mut jit_batch = NativeDiagnosticBatch::new(identity, &key);
+        let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("test compiler");
+        let _compiled = compiler
+            .compile_function_with_diagnostics(
+                &module,
+                function.name.clone(),
+                function.arity,
+                &mut jit_batch,
+            )
+            .expect("matched live JIT compilation");
+
+        let [NativeDiagnosticRecord::Definition(aot)] = aot_batch.records() else {
+            panic!("static observation must emit exactly one definition record");
+        };
+        let [NativeDiagnosticRecord::Definition(jit)] = jit_batch.records() else {
+            panic!("live observation must emit exactly one definition record");
+        };
+
+        assert_eq!(aot.definition.shared(), jit.definition.shared());
+        assert_eq!(aot.definition.shared().function(), identity);
+        assert_eq!(aot.comparison_artifact, jit.comparison_artifact);
+        assert_eq!(
+            aot.recipe,
+            NativeEmissionRecipe::Ordinary { entry_label: 2 }
+        );
+        assert_eq!(aot.recipe, jit.recipe);
+        assert_eq!(aot.sources, jit.sources);
+        assert_eq!(aot.decisions, jit.decisions);
+        assert_eq!(aot.evidence.canonical_clif, jit.evidence.canonical_clif);
+        assert!(aot.catalog_entry.is_some());
+        assert_eq!(jit.catalog_entry, None);
+
+        let aot_dimensions = aot.producer.dimensions();
+        let jit_dimensions = jit.producer.dimensions();
+        assert_eq!(aot_dimensions.compiler.version, cranelift_codegen::VERSION);
+        assert_eq!(jit_dimensions.compiler.version, cranelift_codegen::VERSION);
+        assert!(!aot_dimensions.compiler.shared_flags.is_empty());
+        assert!(!jit_dimensions.compiler.shared_flags.is_empty());
+        assert!(!aot_dimensions.target.isa_flags.is_empty());
+        assert!(!jit_dimensions.target.isa_flags.is_empty());
+        assert_eq!(aot_dimensions.target.cpu_profile, CpuProfile::Baseline);
+        assert!(matches!(
+            jit_dimensions.target.cpu_profile,
+            CpuProfile::HostDetected { ref detector } if detector == "cranelift-native"
+        ));
+        assert_eq!(aot_dimensions.codegen.optimization_level, "speed");
+        assert_eq!(jit_dimensions.codegen.optimization_level, "none");
+        assert_eq!(aot_dimensions.codegen.relocation_model, "pic");
+        assert_eq!(jit_dimensions.codegen.relocation_model, "non_pic");
+        assert!(!aot_dimensions.codegen.unwind);
+        assert!(jit_dimensions.codegen.unwind);
+        assert!(aot_dimensions.codegen.per_function_sections);
+        assert!(!jit_dimensions.codegen.per_function_sections);
+        assert!(matches!(
+            &aot.evidence.placement,
+            NativeCodePlacement::ObjectSection { section, .. } if !section.is_empty()
+        ));
+        let NativeCodePlacement::ObjectSection { section, offset } = &aot.evidence.placement else {
+            unreachable!("static diagnostic has object placement");
+        };
+        let object_file = object::File::parse(artifact.object()).expect("observed object parses");
+        let object_section = object_file
+            .section_by_name(section)
+            .expect("observed placement section exists");
+        let start = usize::try_from(*offset).expect("placement offset fits usize");
+        let end = start + aot.evidence.machine_code.value().len();
+        assert_eq!(
+            &object_section.data().expect("placement section bytes")[start..end],
+            aot.evidence.machine_code.value()
+        );
+        assert!(matches!(
+            &jit.evidence.placement,
+            NativeCodePlacement::LiveAddress(address) if *address != 0
+        ));
+
+        for diagnostic in [aot, jit] {
+            assert!(!diagnostic.evidence.raw_clif.value().is_empty());
+            assert!(!diagnostic.evidence.canonical_clif.value().is_empty());
+            assert!(diagnostic.evidence.vcode.is_some());
+            assert!(!diagnostic.evidence.machine_code.value().is_empty());
+            assert!(!diagnostic.evidence.source_ranges.is_empty());
+            assert!(diagnostic.evidence.alignment.is_power_of_two());
+            assert!(
+                diagnostic
+                    .evidence
+                    .relocations
+                    .iter()
+                    .all(|relocation| !relocation.backend_kind.is_empty())
+            );
+            assert!(diagnostic.sources.iter().any(|source| matches!(
+                source.origin(),
+                NativeSourceLocation::BeamInstruction { .. }
+            )));
+            assert!(
+                diagnostic.sources.iter().any(|source| matches!(
+                    source.origin(),
+                    NativeSourceLocation::Synthetic { .. }
+                ))
+            );
+            assert!(diagnostic.decisions.iter().any(|decision| matches!(
+                decision,
+                NativeSemanticDecision::HelperCall {
+                    helper: NativeHelper::BsStartMatch | NativeHelper::BsMatch,
+                    ..
+                }
+            )));
+            assert!(diagnostic.decisions.iter().any(|decision| matches!(
+                decision,
+                NativeSemanticDecision::Materialization {
+                    kind: ArtifactMaterialKind::BitSyntaxCommands,
+                    ..
+                }
+            )));
+            assert!(diagnostic.decisions.iter().any(|decision| matches!(
+                decision,
+                NativeSemanticDecision::TypeFactAvailable { .. }
+            )));
+            assert!(diagnostic.decisions.iter().any(|decision| matches!(
+                decision,
+                NativeSemanticDecision::Exit {
+                    kind: NativeExitKind::Return,
+                    ..
+                }
+            )));
+
+            let encoded = NativeDiagnosticRecord::Definition((*diagnostic).clone())
+                .canonical_bytes()
+                .expect("diagnostic encoding");
+            NativeDiagnosticRecord::decode(&encoded).expect("strict diagnostic decoding");
+        }
     }
 
     const AOT_DETERMINISM_CHILD_OUTPUT: &str = "DREAM_AOT_DETERMINISM_CHILD_OUTPUT";
