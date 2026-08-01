@@ -44,11 +44,21 @@ const REDUCTIONS_PER_ASSOCIATION: u32 = 4;
 /// comprehension entry. A map delegates to `map_next(0, Map, iterator)`; an
 /// iterator of the form `[Path | Map]` delegates to
 /// `map_next(Path, Map, iterator)` and returns `[]` on a `badarg`; an
-/// already-valid iterator (`{K, V, Iter}` or `none`) is returned unchanged.
+/// already-used iterator (`{K, V, Iter}` or `none`) is returned unchanged
+/// *only when it validates*, otherwise `[]`.
 ///
 /// Non-map, non-iterator inputs return the empty list `[]` rather than raising,
 /// so an empty map, an exhausted iterator, and a non-iterable value all surface
 /// as "no iterations."
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl` `mc_iterator/1` and its
+/// helper `is_map_iter/1`. The `{K, V, Iter}` clause is **not** a bare arity
+/// check -- `is_map_iter({_, _, Iter}) -> is_map_iter(Iter)` recurses into the
+/// continuation and only `none` or a `[Path | Map]` that `map_next/3` accepts
+/// terminates it as `true`. Probed on the pinned OTP 29.0.1:
+/// `erts_internal:mc_iterator({1, 2, bad})` is `[]`, and
+/// `erts_internal:mc_iterator({1, 2, [99 | #{a => 1}]})` is `[]`, while
+/// `{1, 2, none}` and `{1, 2, [0 | #{a => 1}]}` come back unchanged.
 // `arity` is derived from the signature; `cost` of 1 is the macro default.
 // `name` stays because the Rust ident is arity-decorated (`bif_mc_iterator`),
 // not the BEAM name.
@@ -63,29 +73,59 @@ pub fn bif_mc_iterator(arg: Term) -> Result<NativeOutcome, Exception> {
         let zero = Term::int(0);
         return map_next_outcome(zero, arg, iterator_atom());
     }
-    // `[Path | Map]` improper-list iterator form.
-    if let ReprView::Cons(cell_h, cell_t) = arg.view()
-        && map_repr(cell_t).is_some()
-    {
+    // `[Path | Map]` improper-list iterator form. OTP's clause head matches any
+    // cons and catches the `map_next/3` badarg, so a non-map tail is `[]` too.
+    if let ReprView::Cons(cell_h, cell_t) = arg.view() {
         let path = cell_h.clone();
         let map = cell_t.clone();
         // OTP catches badarg here and returns []; we do the same.
         return Ok(map_next_outcome(path, map, iterator_atom())
             .unwrap_or_else(|_| NativeOutcome::Return(Term::nil())));
     }
-    // `{K, V, Iter}` triple form: valid iterator -- return as-is.
-    if let ReprView::Tuple(elems) = arg.view()
-        && elems.len() == 3
-    {
-        return Ok(NativeOutcome::Return(arg));
-    }
-    // `none`: valid iterator (exhausted).
-    if matches!(arg.view(), ReprView::Atom(a) if a.atom().as_str() == "none") {
+    // A "used" iterator: `{K, V, Iter}` nest or `none`. Valid only when the
+    // whole chain validates (OTP's `is_map_iter/1`).
+    if is_map_iter(&arg) {
         return Ok(NativeOutcome::Return(arg));
     }
     // Anything else: surface as `[]` (no iterations). Matches OTP's
     // `is_map_iter -> false -> []` fall-through.
     Ok(NativeOutcome::Return(Term::nil()))
+}
+
+/// OTP's `erts_internal:is_map_iter/1`: does this term denote a live map
+/// iterator?
+///
+/// ```erlang
+/// is_map_iter({_, _, Iter}) -> is_map_iter(Iter);
+/// is_map_iter(Iter) ->
+///     case Iter of
+///         [Path | Map] ->
+///             try erts_internal:map_next(Path, Map, iterator) of _ -> true
+///             catch error:badarg -> false end;
+///         none -> true;
+///         _ -> false
+///     end.
+/// ```
+///
+/// The `{_, _, Iter}` recursion is a loop here rather than a Rust call: the
+/// nesting depth is the *input's*, and OTP walks it on a heap stack with no
+/// depth ceiling, so a native recursive walk would reject input OTP accepts.
+fn is_map_iter(term: &Term) -> bool {
+    let mut cursor = term.clone();
+    loop {
+        let next = match cursor.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => elems[2].clone(),
+            ReprView::Cons(cell_h, cell_t) => {
+                // The probe is the same one OTP performs: build the chunk and
+                // discard it, so validity is decided by `map_next/3` itself
+                // rather than by a re-derived copy of its argument rules.
+                return map_next_outcome(cell_h.clone(), cell_t.clone(), iterator_atom()).is_ok();
+            }
+            ReprView::Atom(a) if a.atom().as_str() == "none" => return true,
+            _ => return false,
+        };
+        cursor = next;
+    }
 }
 
 /// `erts_internal:mc_refill/1`: advance a map-comprehension iterator.
@@ -94,22 +134,31 @@ pub fn bif_mc_iterator(arg: Term) -> Result<NativeOutcome, Exception> {
 /// `[Path | Map]` to fetch the next batch. It delegates to
 /// `map_next(Path, Map, iterator)`.
 ///
-/// Raises `error:badarg` for any argument that is not a `[Path | Map]` pair,
-/// matching OTP's single-clause definition.
+/// OTP source: `erts/preloaded/src/erts_internal.erl`:
+///
+/// ```erlang
+/// mc_refill([Path | Map]) ->
+///     erts_internal:map_next(Path, Map, iterator).
+/// ```
+///
+/// That is the only clause, and its head matches *any* cons -- the map-ness of
+/// the tail is decided by `map_next/3`, which raises `error:badarg`. A non-cons
+/// argument matches no clause and raises `error:function_clause`. Probed on the
+/// pinned OTP 29.0.1: `erts_internal:mc_refill(42)` and
+/// `erts_internal:mc_refill(#{})` are both `error:function_clause`;
+/// `erts_internal:mc_refill([0 | notamap])` is `error:badarg`.
 #[bif(
     module = "erts_internal",
     name = "mc_refill",
     charge_owner = "continuation"
 )]
 pub fn bif_mc_refill(arg: Term) -> Result<NativeOutcome, Exception> {
-    if let ReprView::Cons(cell_h, cell_t) = arg.view()
-        && map_repr(cell_t).is_some()
-    {
+    if let ReprView::Cons(cell_h, cell_t) = arg.view() {
         let path = cell_h.clone();
         let map = cell_t.clone();
         return map_next_outcome(path, map, iterator_atom());
     }
-    Err(Exception::badarg_no_interner())
+    Err(Exception::function_clause_no_interner())
 }
 
 /// `erts_internal:map_next/3`: the iterator-protocol primitive.
@@ -828,5 +877,90 @@ mod tests {
             assert_eq!(seen.len(), size);
             assert!((0..size as i64).all(|key| seen.get(&key) == Some(&(key * 10))));
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // mc_refill/1 and mc_iterator/1 clause shapes
+    //
+    // Expected values probed against the pinned OTP 29.0.1 (see the doc
+    // comments on `bif_mc_refill` / `bif_mc_iterator` for the exact probes).
+    // -----------------------------------------------------------------------
+
+    fn reason_atom(e: &Exception) -> Option<String> {
+        match e.value.view() {
+            ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+            _ => None,
+        }
+    }
+
+    fn refill(arg: Term) -> Result<Term, Exception> {
+        complete(bif_mc_refill_inner(arg)?)
+    }
+
+    fn iterator(arg: Term) -> Term {
+        complete(bif_mc_iterator_inner(arg).expect("mc_iterator never raises"))
+            .expect("mc_iterator never raises")
+    }
+
+    #[test]
+    fn mc_refill_non_cons_is_function_clause() {
+        // OTP: `mc_refill([Path | Map])` is the only clause, so a non-cons
+        // matches nothing. `erts_internal:mc_refill(42)` -> function_clause.
+        for arg in [int(42), atom("none"), map_of(vec![]), Term::nil()] {
+            let err = refill(arg.clone()).expect_err("non-cons must raise");
+            assert_eq!(
+                reason_atom(&err).as_deref(),
+                Some("function_clause"),
+                "mc_refill({arg:?}) must be function_clause, not badarg"
+            );
+        }
+    }
+
+    #[test]
+    fn mc_refill_cons_with_non_map_tail_is_badarg() {
+        // OTP: the clause head matches, then `map_next/3` raises badarg.
+        let err = refill(Term::cons(int(0), atom("notamap"))).expect_err("non-map tail raises");
+        assert_eq!(reason_atom(&err).as_deref(), Some("badarg"));
+    }
+
+    #[test]
+    fn mc_refill_cons_with_map_tail_advances() {
+        let m = map_of(vec![(atom("a"), int(1))]);
+        let r = refill(Term::cons(int(0), m)).expect("valid iterator refills");
+        let ReprView::Tuple(parts) = r.view() else {
+            panic!("expected a 3-tuple, got {r:?}");
+        };
+        assert_eq!(parts[0], atom("a"));
+        assert_eq!(parts[1], int(1));
+    }
+
+    #[test]
+    fn mc_iterator_validates_a_used_iterator_chain_recursively() {
+        // `{1, 2, bad}` -> [] (is_map_iter(bad) is false).
+        assert_eq!(
+            iterator(Term::tuple3(int(1), int(2), atom("bad"))),
+            Term::nil()
+        );
+        // `{1, 2, none}` -> unchanged.
+        let ok = Term::tuple3(int(1), int(2), atom("none"));
+        assert_eq!(iterator(ok.clone()), ok);
+        // Nested triples recurse to the terminal `none`.
+        let nested = Term::tuple3(int(1), int(2), Term::tuple3(int(3), int(4), atom("none")));
+        assert_eq!(iterator(nested.clone()), nested);
+        // A triple whose tail is a valid `[Path | Map]` continuation is kept ...
+        let m = map_of(vec![(atom("a"), int(1))]);
+        let live = Term::tuple3(int(1), int(2), Term::cons(int(0), m.clone()));
+        assert_eq!(iterator(live.clone()), live);
+        // ... and one whose continuation `map_next/3` rejects is dropped.
+        let stale = Term::tuple3(int(1), int(2), Term::cons(int(99), m));
+        assert_eq!(iterator(stale), Term::nil());
+    }
+
+    #[test]
+    fn mc_iterator_bare_none_and_non_iterators() {
+        assert_eq!(iterator(atom("none")), atom("none"));
+        assert_eq!(iterator(int(42)), Term::nil());
+        // A cons whose tail is not a map is `[]` (OTP catches the badarg).
+        assert_eq!(iterator(Term::cons(int(0), atom("notamap"))), Term::nil());
     }
 }

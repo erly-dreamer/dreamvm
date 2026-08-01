@@ -99,6 +99,13 @@ Behavior must match the `maps` module from the OTP version pinned in
   not reproduce ERTS' private trie-nibble encoding.
 - undefined order is genuinely unspecified for HAMTs. Callers needing stable
   BEAM term order use `iterator(Map, ordered)`.
+- `mc_refill/1` has one OTP clause, `mc_refill([Path | Map])`. Any cons matches
+  it, so a non-map tail is decided by `map_next/3` and raises `badarg`; a
+  non-cons argument matches no clause and raises `function_clause`.
+- `mc_iterator/1` validates a "used" iterator the whole way down. A `{K, V,
+  Iter}` triple is returned unchanged only when the chain it heads terminates in
+  `none` or in a `[Path | Map]` continuation `map_next/3` accepts; otherwise the
+  result is `[]`. Arity alone is not the test.
 
 Do not infer an exception reason or guard order from a neighboring function.
 Check the pinned `maps.erl` or `erl_map.c` implementation and add a
