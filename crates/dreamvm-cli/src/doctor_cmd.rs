@@ -84,12 +84,31 @@ pub fn run(
     let mut out = stdout.lock();
 
     let mut any_fail = false;
+    // A closed stdout (`dreamvm doctor | head -1`) surfaces as `EPIPE` from
+    // `writeln!`, because Rust installs `SIG_IGN` for `SIGPIPE`. Record the
+    // first write failure and keep tallying so the exit code still reflects
+    // every check, rather than taking the process down mid-report.
+    let mut write_error: Option<std::io::Error> = None;
     for c in &checks {
         let status = if c.pass { "PASS" } else { "FAIL" };
-        writeln!(out, "{status:4}  {}: {}", c.name, c.reason).expect("write to stdout");
+        if write_error.is_none()
+            && let Err(error) = writeln!(out, "{status:4}  {}: {}", c.name, c.reason)
+        {
+            write_error = Some(error);
+        }
         if !c.pass {
             any_fail = true;
         }
+    }
+
+    match write_error {
+        // A reader that stopped listening is not a doctor failure.
+        Some(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Some(error) => {
+            eprintln!("error: cannot write doctor report to stdout: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+        None => {}
     }
 
     if any_fail {

@@ -7264,7 +7264,7 @@ fn run_erl_shim_inner(
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_sched::{BootExecError, BootExecutor};
 
-    let mfas = shim_entries_to_mfas(entries);
+    let mfas = shim_entries_to_mfas(entries)?;
     if mfas.is_empty() {
         return Ok(None);
     }
@@ -7369,9 +7369,7 @@ fn run_erl_shim_inner(
 /// gives the ordered applies to one spawned boot driver), so the `-eval`
 /// dot-terminator handling and the `-s`/`-run` argument shaping live in one
 /// place.
-fn shim_entries_to_mfas(
-    entries: &[(String, Vec<String>)],
-) -> Vec<(erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>)> {
+fn shim_entries_to_mfas(entries: &[(String, Vec<String>)]) -> Result<Vec<ShimMfa>, DaemonError> {
     let mut mfas = Vec::new();
 
     for (flag, raw_args) in entries {
@@ -7445,7 +7443,7 @@ fn shim_entries_to_mfas(
                 // With zero args: -s M -> M:start([])
                 // With one arg:   -s M F -> M:F([])
                 // With 2+ args:   -s M F A1 A2 -> M:F([[A1, A2]])
-                mfas.push(s_flag_to_mfa(raw_args));
+                mfas.extend(s_flag_to_mfa(raw_args)?);
             }
             "-run" => {
                 // -run M [F [A1 A2 ...]] -- M:F(A1, A2, ...)
@@ -7453,19 +7451,19 @@ fn shim_entries_to_mfas(
                 // With zero args: -run M -> M:start()
                 // With one arg:   -run M F -> M:F()
                 // With 2+ args:   -run M F A1 A2 -> M:F([A1, A2]) as charlists
-                mfas.push(run_flag_to_mfa(raw_args));
+                mfas.extend(run_flag_to_mfa(raw_args)?);
             }
             "-S" => {
                 // Command-line -S consumes the rest of argv and always calls
                 // the selected function with one list of string arguments,
                 // including an empty list when only M or M:F was supplied.
-                mfas.push(terminal_s_flag_to_mfa(raw_args));
+                mfas.push(terminal_s_flag_to_mfa(raw_args)?);
             }
             _ => {}
         }
     }
 
-    mfas
+    Ok(mfas)
 }
 
 /// Spawn the deferred `-eval`/`-s`/`-run` shim MFAs on the DISTRIBUTED path, to
@@ -7503,7 +7501,7 @@ fn spawn_erl_shim_flags_concurrent(
     use erly_symbols::Atom;
 
     let entries = collect_shim_entries(args, effective_vm_args)?;
-    let mfas = shim_entries_to_mfas(&entries);
+    let mfas = shim_entries_to_mfas(&entries)?;
     if mfas.is_empty() {
         return Ok(());
     }
@@ -7595,20 +7593,21 @@ fn spawn_erl_shim_flags_concurrent(
 /// - `-s M`         -> `apply(M, start, [])` i.e. `M:start()`    (arity 0)
 /// - `-s M F`       -> `apply(M, F,     [])` i.e. `M:F()`        (arity 0)
 /// - `-s M F A1...` -> `apply(M, F, [[atom(A1), ...]])` i.e. `M:F([atom(A1), ...])` (arity 1)
-fn s_flag_to_mfa(
-    raw_args: &[String],
-) -> (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>) {
+fn s_flag_to_mfa(raw_args: &[String]) -> Result<Option<ShimMfa>, DaemonError> {
     use erly_etf::Term as EtfTerm;
-    use erly_symbols::Atom;
 
-    let module = raw_args
-        .first()
-        .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
-        .unwrap_or_else(|| Atom::from_utf8(b"undefined").expect("static atom"));
-    let function = raw_args
-        .get(1)
-        .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
-        .unwrap_or_else(|| Atom::from_utf8(b"start").expect("static atom"));
+    // `-s` with no tokens emits nothing. OTP's
+    // `run_args_to_start_instructions([], _)` returns `[]`, so there is no
+    // `{apply, M, F, A}` instruction for `init:start_em/1` to run.
+    if raw_args.is_empty() {
+        return Ok(None);
+    }
+
+    let module = shim_atom("-s", &raw_args[0])?;
+    let function = match raw_args.get(1) {
+        Some(name) => shim_atom("-s", name)?,
+        None => erly_symbols::Atom::from_utf8(b"start").expect("static atom"),
+    };
 
     // Extra args beyond M and F.
     let extra: &[String] = raw_args.get(2..).unwrap_or(&[]);
@@ -7618,7 +7617,7 @@ fn s_flag_to_mfa(
         // OTP: run_args_to_mfa([M]) -> {M, start, []}
         //      run_args_to_mfa([M, F]) -> {M, F, []}
         // apply(M, F, []) dispatches M:F() with arity 0.
-        (module, function, vec![])
+        Ok(Some((module, function, vec![])))
     } else {
         // `-s M F A1 A2...`: arity-1 call with a single atom-list argument.
         // OTP: run_args_to_mfa([M, F | A]) -> {M, F, [A]}
@@ -7626,15 +7625,32 @@ fn s_flag_to_mfa(
         // apply(M, F, [[atom(A1), ...]]) dispatches M:F([atom(A1), ...]) with arity 1.
         let atom_list: Vec<EtfTerm> = extra
             .iter()
-            .filter_map(|s| Atom::from_utf8(s.as_bytes()).ok())
-            .map(EtfTerm::Atom)
-            .collect();
+            .map(|s| shim_atom("-s", s).map(EtfTerm::Atom))
+            .collect::<Result<_, _>>()?;
         let arg = EtfTerm::List {
             elements: atom_list,
             tail: Box::new(EtfTerm::Nil),
         };
-        (module, function, vec![arg])
+        Ok(Some((module, function, vec![arg])))
     }
+}
+
+/// One `{Module, Function, Args}` shim entry, ready for `BootInstruction::Apply`.
+type ShimMfa = (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>);
+
+/// Convert one `-s` / `-S` command-line token into an atom, or report why not.
+///
+/// OTP converts these tokens with `init:b2a/1`, which is `list_to_atom/1`:
+/// a token longer than the 255-character atom limit raises `system_limit`
+/// inside `init:parse_boot_args/4` and the node never finishes booting.
+/// Dropping the token instead would hand `M:F/1` a short argument list and run
+/// the wrong call, so DREAM refuses the boot and names the token.
+fn shim_atom(flag: &str, token: &str) -> Result<erly_symbols::Atom, DaemonError> {
+    erly_symbols::Atom::from_utf8(token.as_bytes()).map_err(|error| {
+        DaemonError::usage(format!(
+            "{flag} argument {token:?} is not a valid atom: {error}"
+        ))
+    })
 }
 
 /// Build the OTP-faithful MFA for a `-run M [F [A1 A2...]]` entry.
@@ -7645,20 +7661,20 @@ fn s_flag_to_mfa(
 /// - `-run M F A1...` -> `M:F([A1, A2, ...])` (args as charlist list)
 ///
 /// Reference: `init.erl::run_args_to_mfa/1` with `bs2ss/1`.
-fn run_flag_to_mfa(
-    raw_args: &[String],
-) -> (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>) {
+fn run_flag_to_mfa(raw_args: &[String]) -> Result<Option<ShimMfa>, DaemonError> {
     use erly_etf::Term as EtfTerm;
-    use erly_symbols::Atom;
 
-    let module = raw_args
-        .first()
-        .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
-        .unwrap_or_else(|| Atom::from_utf8(b"undefined").expect("static atom"));
-    let function = raw_args
-        .get(1)
-        .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
-        .unwrap_or_else(|| Atom::from_utf8(b"start").expect("static atom"));
+    // As for `-s`: no tokens means no instruction
+    // (`run_args_to_start_instructions([], _) -> []`).
+    if raw_args.is_empty() {
+        return Ok(None);
+    }
+
+    let module = shim_atom("-run", &raw_args[0])?;
+    let function = match raw_args.get(1) {
+        Some(name) => shim_atom("-run", name)?,
+        None => erly_symbols::Atom::from_utf8(b"start").expect("static atom"),
+    };
 
     // For `-run M F A1 A2 ...` the args are passed as a list of charlists.
     // For `-run M` / `-run M F`, there are no args (OTP calls M:start() / M:F()).
@@ -7677,7 +7693,7 @@ fn run_flag_to_mfa(
         vec![]
     };
 
-    (module, function, args)
+    Ok(Some((module, function, args)))
 }
 
 fn etf_charlist(value: &str) -> erly_etf::Term {
@@ -7704,20 +7720,30 @@ fn etf_charlist(value: &str) -> erly_etf::Term {
 /// Unlike `-run`, `-S` consumes every remaining argv token and always calls
 /// the selected function with one list of strings. With no explicit arguments
 /// that list is empty: `-S M F` invokes `M:F([])`, not `M:F()`.
-fn terminal_s_flag_to_mfa(
-    raw_args: &[String],
-) -> (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>) {
+///
+/// `-S` with no module at all is a usage error. OTP's `init:run_args_to_mfa/1`
+/// has an explicit `[]` clause that prints "The -S option must be followed by
+/// at least a module to start" and calls `halt()`. The erlexec frontend path
+/// answers that shape before the VM is assembled (see
+/// [`terminal_s_missing_module`], which reproduces OTP's message and exit
+/// status). A `-S` reaching here came from a `vm.args` file, which the
+/// frontend check does not read, so it is reported as a startup usage error
+/// with the same diagnostic.
+fn terminal_s_flag_to_mfa(raw_args: &[String]) -> Result<ShimMfa, DaemonError> {
     use erly_etf::Term as EtfTerm;
     use erly_symbols::Atom;
 
-    let module = raw_args
-        .first()
-        .and_then(|value| Atom::from_utf8(value.as_bytes()).ok())
-        .expect("a normalized -S entry has a module");
-    let function = raw_args
-        .get(1)
-        .and_then(|value| Atom::from_utf8(value.as_bytes()).ok())
-        .unwrap_or_else(|| Atom::from_utf8(b"start").expect("static atom"));
+    let Some(module) = raw_args.first() else {
+        return Err(DaemonError::usage(
+            "the -S option must be followed by at least a module to start, such as \
+             `-S Module` or `-S Module Function` to start with a function",
+        ));
+    };
+    let module = shim_atom("-S", module)?;
+    let function = match raw_args.get(1) {
+        Some(name) => shim_atom("-S", name)?,
+        None => Atom::from_utf8(b"start").expect("static atom"),
+    };
     let elements = raw_args
         .get(2..)
         .unwrap_or(&[])
@@ -7732,14 +7758,14 @@ fn terminal_s_flag_to_mfa(
         })
         .collect();
 
-    (
+    Ok((
         module,
         function,
         vec![EtfTerm::List {
             elements,
             tail: Box::new(EtfTerm::Nil),
         }],
-    )
+    ))
 }
 
 /// Evaluate the OTP per-user startup file `$HOME/.erlang` on the lazy-load boot
@@ -16041,7 +16067,9 @@ mod tests {
 
     #[test]
     fn run_flag_mfa_receives_charlist_arguments() {
-        let (module, function, args) = run_flag_to_mfa(&flags(&["runner", "main", "one", "€!"]));
+        let (module, function, args) = run_flag_to_mfa(&flags(&["runner", "main", "one", "€!"]))
+            .expect("valid tokens")
+            .expect("a non-empty -run entry yields an MFA");
         assert_eq!(module.as_str(), "runner");
         assert_eq!(function.as_str(), "main");
         assert_eq!(
@@ -16068,14 +16096,17 @@ mod tests {
             }]
         );
 
-        let (_, _, args) = run_flag_to_mfa(&flags(&["runner", "main"]));
+        let (_, _, args) = run_flag_to_mfa(&flags(&["runner", "main"]))
+            .expect("valid tokens")
+            .expect("a non-empty -run entry yields an MFA");
         assert!(args.is_empty());
     }
 
     #[test]
     fn terminal_s_mfa_always_receives_one_string_list() {
         let (module, function, args) =
-            terminal_s_flag_to_mfa(&flags(&["runner", "main", "one", "--", "-two"]));
+            terminal_s_flag_to_mfa(&flags(&["runner", "main", "one", "--", "-two"]))
+                .expect("valid tokens");
         assert_eq!(module.as_str(), "runner");
         assert_eq!(function.as_str(), "main");
         assert_eq!(
@@ -16111,7 +16142,8 @@ mod tests {
             }]
         );
 
-        let (_, _, args) = terminal_s_flag_to_mfa(&flags(&["runner", "main"]));
+        let (_, _, args) =
+            terminal_s_flag_to_mfa(&flags(&["runner", "main"])).expect("valid tokens");
         assert_eq!(
             args,
             vec![erly_etf::Term::List {
@@ -16123,7 +16155,8 @@ mod tests {
 
     #[test]
     fn terminal_s_mfa_preserves_unicode_codepoints() {
-        let (_, _, args) = terminal_s_flag_to_mfa(&flags(&["runner", "main", "€!"]));
+        let (_, _, args) =
+            terminal_s_flag_to_mfa(&flags(&["runner", "main", "€!"])).expect("valid tokens");
         assert_eq!(
             args,
             vec![erly_etf::Term::List {
@@ -16136,6 +16169,72 @@ mod tests {
                 }],
                 tail: Box::new(erly_etf::Term::Nil),
             }]
+        );
+    }
+
+    /// An argument token that cannot become an atom fails the boot rather than
+    /// disappearing from the call.
+    ///
+    /// OTP converts every `-s` token with `init:b2a/1` (`list_to_atom/1`),
+    /// which raises `system_limit` past the 255-character cap and takes the
+    /// node down inside `init:parse_boot_args/4`. Silently dropping the token
+    /// would call `M:F/1` with a shorter list than the operator wrote.
+    #[test]
+    fn an_over_long_s_token_is_refused_rather_than_dropped() {
+        let long = "a".repeat(256);
+        let error = s_flag_to_mfa(&flags(&["runner", "main", "one", &long]))
+            .expect_err("an over-long token is not a valid atom");
+        assert_eq!(error.code, EXIT_USAGE);
+        assert!(
+            error.message.contains("is not a valid atom"),
+            "message names the rejection: {}",
+            error.message
+        );
+
+        // The same rule covers the module and function positions.
+        assert!(s_flag_to_mfa(&flags(&[&long])).is_err());
+        assert!(s_flag_to_mfa(&flags(&["runner", &long])).is_err());
+        assert!(run_flag_to_mfa(&flags(&[&long])).is_err());
+        assert!(terminal_s_flag_to_mfa(&flags(&[&long])).is_err());
+    }
+
+    /// `-s` / `-run` with no tokens emit no instruction at all.
+    ///
+    /// OTP's `init:run_args_to_start_instructions([], _)` returns `[]`, so
+    /// there is nothing for `init:start_em/1` to apply. Defaulting to
+    /// `undefined:start()` would boot the node into an `undef` crash.
+    #[test]
+    fn a_bare_s_or_run_flag_contributes_no_mfa() {
+        assert!(
+            s_flag_to_mfa(&flags(&[]))
+                .expect("no tokens is not an error")
+                .is_none()
+        );
+        assert!(
+            run_flag_to_mfa(&flags(&[]))
+                .expect("no tokens is not an error")
+                .is_none()
+        );
+        assert!(
+            shim_entries_to_mfas(&[("-s".to_string(), Vec::new())])
+                .expect("no tokens is not an error")
+                .is_empty()
+        );
+    }
+
+    /// `-S` with no module is OTP's one `run_args_to_mfa([])` clause: a
+    /// diagnostic, not a call. The erlexec frontend answers it earlier; an
+    /// entry arriving from a `vm.args` file is reported here.
+    #[test]
+    fn a_bare_terminal_s_flag_reports_otps_diagnostic() {
+        let error = terminal_s_flag_to_mfa(&flags(&[])).expect_err("-S needs a module");
+        assert_eq!(error.code, EXIT_USAGE);
+        assert!(
+            error
+                .message
+                .contains("must be followed by at least a module to start"),
+            "message mirrors OTP's: {}",
+            error.message
         );
     }
 

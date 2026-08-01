@@ -2205,14 +2205,32 @@ pub(crate) fn logging_file_target(
 /// treated as a module name and resolved against `path` the way
 /// `code:which/1` does: the first `ebin` on the path holding `<module>.beam`
 /// wins. Returns `None` if neither resolves.
-fn resolve_run_target(arg: &Path, path: &dreamvm_code_server::CodePath) -> Option<PathBuf> {
+fn resolve_run_target(
+    arg: &Path,
+    path: &dreamvm_code_server::CodePath,
+) -> Option<(RunTarget, PathBuf)> {
     if arg.is_file() {
-        return Some(arg.to_path_buf());
+        return Some((RunTarget::File, arg.to_path_buf()));
     }
     // Treat the argument as a module name (its file stem, sans any extension).
     let module_name = arg.file_stem().and_then(|s| s.to_str())?;
     let atom = erly_symbols::Atom::from_utf8(module_name.as_bytes()).ok()?;
-    path.which(&atom)
+    let resolved = path.which(&atom)?;
+    Some((RunTarget::Module(atom), resolved))
+}
+
+/// How `dreamvm run`'s positional argument resolved.
+///
+/// The module name is carried out of [`resolve_run_target`] rather than
+/// re-derived from the path at the load site: the atom conversion can fail
+/// (over-long or non-UTF-8 file stem) and there is exactly one place where
+/// that failure is a clean miss.
+enum RunTarget {
+    /// The argument named a `.beam` file on disk.
+    File,
+    /// The argument named a module resolved through the code path; the
+    /// resolved path may be virtual (inside an archive or an embedded set).
+    Module(erly_symbols::Atom),
 }
 
 struct RunCodeSources {
@@ -2326,8 +2344,8 @@ fn cmd_run(
     code_path.add_paths(pz);
     code_sources.bundle.register_archives(&mut code_path);
 
-    let resolved = match resolve_run_target(&beam_file, &code_path) {
-        Some(p) => p,
+    let (run_target, resolved) = match resolve_run_target(&beam_file, &code_path) {
+        Some(target) => target,
         None => {
             if beam_file.exists() {
                 // Existed but is not a regular file (e.g. a directory).
@@ -2350,24 +2368,20 @@ fn cmd_run(
         vm.configure_logging(vm_config.logging.ring_capacity, threshold);
     }
 
-    let load_result = if resolved.is_file() {
-        vm.load(&resolved)
-    } else {
-        let module_name = beam_file
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let module = erly_symbols::Atom::from_utf8(module_name.as_bytes())
-            .expect("resolved module name is a valid atom");
-        match code_path.resolve_module(&module) {
-            Ok(Some(resolved)) => vm.load_bytes(&resolved.bytes),
-            Ok(None) => {
-                eprintln!("error: bundled module {module_name:?} disappeared during load");
-                return ExitCode::from(EXIT_LOAD_ERROR);
-            }
-            Err(error) => {
-                eprintln!("error: could not read bundled module {module_name:?}: {error}");
-                return ExitCode::from(EXIT_LOAD_ERROR);
+    let load_result = match &run_target {
+        RunTarget::File => vm.load(&resolved),
+        RunTarget::Module(target_module) => {
+            let module_name = target_module.as_str();
+            match code_path.resolve_module(target_module) {
+                Ok(Some(resolved)) => vm.load_bytes(&resolved.bytes),
+                Ok(None) => {
+                    eprintln!("error: bundled module {module_name:?} disappeared during load");
+                    return ExitCode::from(EXIT_LOAD_ERROR);
+                }
+                Err(error) => {
+                    eprintln!("error: could not read bundled module {module_name:?}: {error}");
+                    return ExitCode::from(EXIT_LOAD_ERROR);
+                }
             }
         }
     };

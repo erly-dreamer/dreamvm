@@ -418,8 +418,11 @@ impl BuildManifest {
     /// Parse + validate a `dream.build.toml`. Every entry must name exactly one
     /// source.
     pub fn parse(text: &str) -> Result<Self, BuildError> {
-        let value: toml::Value = toml::from_str(text)?;
-        let table = value.as_table().expect("a TOML document is a table");
+        // Deserialize the document straight into a `toml::Table` rather than a
+        // `toml::Value` that is then asserted to be a table: a manifest whose
+        // top level is not a table is then a `BuildError::Toml` from the
+        // parser, not a panic.
+        let table: toml::Table = toml::from_str(text)?;
         if table.contains_key("application") {
             return Err(BuildError::RetiredApplicationShape);
         }
