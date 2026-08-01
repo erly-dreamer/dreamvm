@@ -1036,6 +1036,42 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   unsafe path does not earn its place -- so the outcome to plan for is
   either evidence or turning the default off, not an open-ended deferral.
 
+- **A `git checkout` inside an agent-pool slot silently destroys its
+  build isolation.** The slot's `[build] target-dir` lives in a local
+  edit to the *committed* `.cargo/config.toml`, held with
+  `--assume-unchanged`; checking out any other commit restores the
+  committed file and cargo then writes a full workspace target inside
+  the worktree. Two slots hit this in one pass and one grew a 25 GB
+  directory before `just gate`'s isolation guard noticed -- the guard
+  runs too late to prevent it. `scripts/init-worktree-cargo.sh` repairs
+  it, but the mechanism should not be losable: carry the override
+  somewhere a checkout cannot reach (a `CARGO_TARGET_DIR` the slot's
+  environment exports, or an untracked config path cargo also reads)
+  rather than as an unchanged-marked edit to a tracked file.
+
+- **`# Errors` and `# Panics` are a workspace sweep, not scattered
+  gaps.** `clippy::missing_errors_doc` and `missing_panics_doc` are not
+  in `[workspace.lints.clippy]`. Enabling them reports roughly 460
+  missing `# Errors` and 290 missing `# Panics` workspace-wide (74 of
+  the former in the distribution-and-node crates alone). Same shape as
+  the double-hyphen rule: do it as one scheduled sweep with the lints
+  turned on at the end so it cannot regress, not opportunistically.
+
+- **Thirteen crate scope docs still lack the `Layer: N` header ADR 0005
+  requires**: bif-inet, bif-macro, bif-ssl, bif-zstd, fiber, liveview,
+  liveview-macro, nif, rustler-shim, sched, term, test,
+  test-toolchain.
+
+- **`binary_to_term`'s decoder pays a malloc/free per small tuple.**
+  `decode.rs`'s tuple build frame accumulates children into a `Vec`
+  that `Term::tuple` then copies into its inline `SmallVec<[Term; 4]>`
+  store and frees -- the same shape fixed on the `etf_to_dream` side,
+  where it measured 2 allocations down to 1 for a 3-tuple and 6 down to
+  3 for a `$gen_call` envelope. Left because the clean fix needs
+  `dreamvm-term` to expose its `SmallVec`-backed store publicly, which
+  couples the public API to `smallvec`'s semver. Worth its own decision
+  with a profile behind it.
+
 ## Recurring maintenance and research
 
 - Re-baseline the compiler-throughput rows now that Elixir is 1.20.2. The
