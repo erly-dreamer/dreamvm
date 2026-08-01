@@ -82,9 +82,15 @@ impl NodeInfo {
     pub(crate) fn decode(info: &Term) -> Option<NodeInfo> {
         let mut out = NodeInfo::default();
         match info.view() {
-            ReprView::Map(_) | ReprView::HamtMap(_) => {
-                // Flat-map form: walk the key/value pairs.
-                for (k, v) in map_pairs(info)? {
+            // Flat-map form: walk the key/value pairs in place. Both map
+            // representations iterate borrowed pairs, so nothing is collected.
+            ReprView::Map(small) => {
+                for (k, v) in small.iter() {
+                    out.apply(k, v);
+                }
+            }
+            ReprView::HamtMap(hamt) => {
+                for (k, v) in hamt.iter() {
                     out.apply(k, v);
                 }
             }
@@ -127,15 +133,5 @@ impl NodeInfo {
             Some("nodedown_reason") => self.reason = Some(NodeDownReason::from_term(value)),
             _ => {}
         }
-    }
-}
-
-/// Collect a map term's key/value pairs (small sorted map or HAMT), or `None`
-/// if the term is not a map.
-fn map_pairs(term: &Term) -> Option<Vec<(&Term, &Term)>> {
-    match term.view() {
-        ReprView::Map(sm) => Some(sm.iter().map(|(k, v)| (k, v)).collect()),
-        ReprView::HamtMap(hm) => Some(hm.iter().collect()),
-        _ => None,
     }
 }
