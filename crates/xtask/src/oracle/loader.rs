@@ -4,10 +4,18 @@
 //! This oracle deliberately stops at the `dreamvm-loader` assembly boundary.
 //! The lower-level `erly-beam-disasm` oracle compares every instruction and
 //! operand; repeating that adapter here would make the two tests fail for the
-//! same reason. Instead, this projection covers the module identity, ordered
-//! exports in OTP's canonical MFA order, and ordered function table (including
-//! entry labels and body sizes) that `dreamvm_loader::ModuleRepr` assembles
-//! from the format and disassembly crates.
+//! same reason. Instead, this projection covers what
+//! `dreamvm_loader::ModuleRepr` assembles from the format and disassembly
+//! crates: module identity, ordered exports in OTP's canonical MFA order, the
+//! ordered function table (including entry labels and body sizes), the import
+//! and local tables, module attributes, compile info, and the literal table.
+//!
+//! Terms -- attributes, compile info, literals -- are compared through a
+//! canonical rendering emitted identically by `beam_lib`'s side here and by
+//! `ModuleRepr`'s side in the test. It spells integers in hex and floats as
+//! IEEE-754 bits so neither side has to agree about decimal formatting, and it
+//! never uses Erlang's printable-list heuristic, so `"abc"` and `[97,98,99]`
+//! render the same on both sides because they are the same term.
 
 use std::path::Path;
 use std::process::Command;
@@ -29,6 +37,26 @@ const FIXTURES: &[Fixture] = &[
         name: "exceptions",
         purpose: "Exception paths and imported error BIF calls",
     },
+    Fixture {
+        name: "arith",
+        purpose: "Arithmetic guard BIFs and integer literals",
+    },
+    Fixture {
+        name: "compare",
+        purpose: "Term comparison across every type ordering",
+    },
+    Fixture {
+        name: "guards",
+        purpose: "Guard sequences and type tests",
+    },
+    Fixture {
+        name: "native_records",
+        purpose: "OTP 29 native records: local functions, a literal table, and a Recs chunk",
+    },
+    Fixture {
+        name: "on_load_ok",
+        purpose: "A compiler-emitted -on_load entry",
+    },
 ];
 
 struct Fixture {
@@ -40,6 +68,11 @@ struct Projection {
     module: String,
     exports: Vec<Export>,
     functions: Vec<Function>,
+    imports: Vec<Import>,
+    locals: Vec<Local>,
+    attributes: String,
+    compile_info: String,
+    literals: Vec<String>,
 }
 
 struct Export {
@@ -53,6 +86,17 @@ struct Function {
     arity: u32,
     entry: u32,
     instruction_count: usize,
+}
+
+struct Import {
+    module: String,
+    name: String,
+    arity: u32,
+}
+
+struct Local {
+    name: String,
+    arity: u32,
 }
 
 /// Regenerate the entire committed loader oracle from pinned OTP output.
@@ -124,8 +168,32 @@ fn project_fixture(path: &Path) -> Result<Projection, String> {
         .ok_or_else(|| format!("fixture path is not UTF-8: {}", path.display()))?;
     let path = erlang_string(path);
     let eval = format!(
-        r#"case beam_disasm:file({path}) of
-  {{beam_file, Module, Exports, _Attributes, _CompileInfo, Functions}} ->
+        r#"J = fun(Xs) -> lists:flatten(lists:join(",", Xs)) end,
+Hex = fun(Bin) -> lists:flatten([io_lib:format("~2.16.0b", [X]) || <<X>> <= Bin]) end,
+Canon = fun C(A) when is_atom(A) -> "a(" ++ atom_to_list(A) ++ ")";
+            C(I) when is_integer(I), I < 0 -> "i(-" ++ integer_to_list(-I, 16) ++ ")";
+            C(I) when is_integer(I) -> "i(" ++ integer_to_list(I, 16) ++ ")";
+            C(F) when is_float(F) ->
+              <<Bits:64>> = <<F/float>>,
+              "f(" ++ integer_to_list(Bits, 16) ++ ")";
+            C(T) when is_tuple(T) ->
+              "t(" ++ J([C(E) || E <- tuple_to_list(T)]) ++ ")";
+            C(M) when is_map(M) ->
+              "m(" ++ J(lists:sort([C(K) ++ "=>" ++ C(V) || K := V <- M])) ++ ")";
+            C(B) when is_binary(B) -> "b(" ++ Hex(B) ++ ")";
+            C(B) when is_bitstring(B) ->
+              N = bit_size(B),
+              Pad = (8 - N rem 8) rem 8,
+              "s(" ++ Hex(<<B/bitstring, 0:Pad>>) ++ "," ++ integer_to_list(N) ++ ")";
+            C(L) when is_list(L) ->
+              W = fun W2([H | T], Acc) -> W2(T, [C(H) | Acc]);
+                      W2([], Acc) -> "l(" ++ J(lists:reverse(Acc)) ++ ")";
+                      W2(Tail, Acc) -> "l(" ++ J(lists:reverse(Acc)) ++ "|" ++ C(Tail) ++ ")"
+                  end,
+              W(L, [])
+        end,
+case beam_disasm:file({path}) of
+  {{beam_file, Module, Exports, Attributes, CompileInfo, Functions}} ->
     io:format("module\t~s~n", [atom_to_list(Module)]),
     lists:foreach(
       fun({{Name, Arity, Entry}}) ->
@@ -137,8 +205,35 @@ fn project_fixture(path: &Path) -> Result<Projection, String> {
         io:format("function\t~s\t~B\t~B\t~B~n",
                   [atom_to_list(Name), Arity, Entry, length(Code)])
       end,
-      Functions)
+      Functions),
+    io:format("attributes\t~s~n", [Canon(Attributes)]),
+    io:format("compile_info\t~s~n", [Canon(CompileInfo)])
 end,
+{{ok, {{_, Chunks}}}} =
+  beam_lib:chunks({path}, [indexed_imports, locals, literals], [allow_missing_chunks]),
+lists:foreach(
+  fun({{_, missing_chunk}}) ->
+        ok;
+     ({{indexed_imports, Imports}}) ->
+        %% `beam_lib` sorts every symbol table it extracts, so only the
+        %% indexed projection still carries ImpT order.
+        lists:foreach(
+          fun({{_Index, M, F, A}}) ->
+            io:format("import\t~s\t~s\t~B~n", [atom_to_list(M), atom_to_list(F), A])
+          end,
+          lists:sort(Imports));
+     ({{locals, Locals}}) ->
+        lists:foreach(
+          fun({{F, A}}) -> io:format("local\t~s\t~B~n", [atom_to_list(F), A]) end,
+          lists:sort(Locals));
+     ({{literals, Literals}}) ->
+        lists:foreach(
+          fun({{Index, Term}}) ->
+            io:format("literal\t~B\t~s~n", [Index, Canon(Term)])
+          end,
+          lists:sort(Literals))
+  end,
+  Chunks),
 halt()."#
     );
 
@@ -163,6 +258,11 @@ fn parse_projection(path: &str, output: &str) -> Result<Projection, String> {
     let mut module = None;
     let mut exports = Vec::new();
     let mut functions = Vec::new();
+    let mut imports = Vec::new();
+    let mut locals = Vec::new();
+    let mut attributes = None;
+    let mut compile_info = None;
+    let mut literals = Vec::new();
 
     for (line_number, line) in output.lines().enumerate() {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -184,6 +284,32 @@ fn parse_projection(path: &str, output: &str) -> Result<Projection, String> {
                     instruction_count,
                 )?,
             }),
+            ["import", module_name, name, arity] => imports.push(Import {
+                module: (*module_name).to_string(),
+                name: (*name).to_string(),
+                arity: parse_number(path, line_number, "import arity", arity)?,
+            }),
+            ["local", name, arity] => locals.push(Local {
+                name: (*name).to_string(),
+                arity: parse_number(path, line_number, "local arity", arity)?,
+            }),
+            ["attributes", term] if attributes.is_none() => {
+                attributes = Some((*term).to_string());
+            }
+            ["compile_info", term] if compile_info.is_none() => {
+                compile_info = Some((*term).to_string());
+            }
+            ["literal", index, term] => {
+                let index: usize = parse_number(path, line_number, "literal index", index)?;
+                if index != literals.len() {
+                    return Err(format!(
+                        "literal table for {path} is not densely indexed: expected {} but found \
+                         {index}",
+                        literals.len()
+                    ));
+                }
+                literals.push((*term).to_string());
+            }
             _ => {
                 return Err(format!(
                     "unexpected beam_disasm projection line {} for {path}: {line:?}",
@@ -200,10 +326,16 @@ fn parse_projection(path: &str, output: &str) -> Result<Projection, String> {
             "beam_disasm projection for {path} had no functions"
         ));
     }
+    let missing = |what: &str| format!("beam_disasm projection for {path} had no {what}");
     Ok(Projection {
         module,
         exports,
         functions,
+        imports,
+        locals,
+        attributes: attributes.ok_or_else(|| missing("attributes"))?,
+        compile_info: compile_info.ok_or_else(|| missing("compile info"))?,
+        literals,
     })
 }
 
@@ -226,13 +358,42 @@ fn render_oracle(otp_version: &str, projections: &[(&Fixture, Projection)]) -> S
     out.push_str("[provenance]\n");
     out.push_str(&format!("otp_version = {}\n", toml_string(otp_version)));
     out.push_str("generator = \"cargo xtask gen-loader-oracle\"\n");
-    out.push_str("source = \"OTP beam_disasm:file/1 over committed BEAM fixtures\"\n");
+    out.push_str(
+        "source = \"OTP beam_disasm:file/1 and beam_lib:chunks/3 over committed BEAM \
+         fixtures\"\n",
+    );
 
     for (fixture, projection) in projections {
         out.push_str(&format!("\n# {}.\n", fixture.purpose));
         out.push_str("[[fixtures]]\n");
         out.push_str(&format!("fixture = {}\n", toml_string(fixture.name)));
         out.push_str(&format!("module = {}\n", toml_string(&projection.module)));
+        out.push_str(&format!(
+            "attributes = {}\n",
+            toml_string(&projection.attributes)
+        ));
+        out.push_str(&format!(
+            "compile_info = {}\n",
+            toml_string(&projection.compile_info)
+        ));
+        out.push_str("literals = [\n");
+        for literal in &projection.literals {
+            out.push_str(&format!("  {},\n", toml_string(literal)));
+        }
+        out.push_str("]\n");
+
+        for import in &projection.imports {
+            out.push_str("\n[[fixtures.imports]]\n");
+            out.push_str(&format!("module = {}\n", toml_string(&import.module)));
+            out.push_str(&format!("name = {}\n", toml_string(&import.name)));
+            out.push_str(&format!("arity = {}\n", import.arity));
+        }
+
+        for local in &projection.locals {
+            out.push_str("\n[[fixtures.locals]]\n");
+            out.push_str(&format!("name = {}\n", toml_string(&local.name)));
+            out.push_str(&format!("arity = {}\n", local.arity));
+        }
 
         for export in &projection.exports {
             out.push_str("\n[[fixtures.exports]]\n");

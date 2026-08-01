@@ -146,11 +146,14 @@ installed-generation metadata including compiler-emitted `on_load`, and OTP 29
 native records. Real-fixture mutations prove that an unknown `Line` version
 loads without line data while a malformed version-0 table is rejected. A valid
 ignored-chunk variant proves that two inputs may share OTP module MD5 while
-retaining different raw identities. Its
-committed differential oracle projects module names, exports, and
-function metadata from pinned OTP's `beam_disasm:file/1`, then compares each
-field with `ModuleRepr`. `cargo xtask gen-loader-oracle` is the authoritative
-way to refresh that projection.
+retaining different raw identities. Its committed differential oracle projects
+module names, exports, function metadata, the import and local tables, module
+attributes, compile info, and the literal table from pinned OTP's
+`beam_disasm:file/1` and `beam_lib:chunks/3`, then compares each field with
+`ModuleRepr`. Terms are compared through a canonical rendering both sides
+emit: integers in hex, floats as IEEE-754 bits, and no printable-list
+heuristic, so a term has exactly one spelling. `cargo xtask
+gen-loader-oracle` is the authoritative way to refresh that projection.
 
 Constructed inputs cover container errors, disassembly errors, the obsolete
 atom-table policy, and native-record structural invariants.

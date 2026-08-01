@@ -3,12 +3,36 @@
 [provenance]
 otp_version = "29.0.1"
 generator = "cargo xtask gen-loader-oracle"
-source = "OTP beam_disasm:file/1 over committed BEAM fixtures"
+source = "OTP beam_disasm:file/1 and beam_lib:chunks/3 over committed BEAM fixtures"
 
 # Ordinary calls, branches, and compiler-generated module_info functions.
 [[fixtures]]
 fixture = "factorial"
 module = "factorial"
+attributes = "l(t(a(vsn),l(i(76E1CCB5F3BC3B471BD17DA68FBA4F53))))"
+compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(31))))"
+literals = [
+]
+
+[[fixtures.imports]]
+module = "erlang"
+name = "-"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "*"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 2
 
 [[fixtures.exports]]
 name = "fact"
@@ -47,6 +71,27 @@ instruction_count = 7
 [[fixtures]]
 fixture = "bin_match"
 module = "bin_match"
+attributes = "l(t(a(vsn),l(i(9C773D1A225A3BF28D16AD5917DC7035))))"
+compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(31))))"
+literals = [
+  "l(a(signed))",
+  "l(a(little))",
+]
+
+[[fixtures.imports]]
+module = "erlang"
+name = "+"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 2
 
 [[fixtures.exports]]
 name = "call_sum_words"
@@ -162,6 +207,46 @@ instruction_count = 7
 [[fixtures]]
 fixture = "exceptions"
 module = "exceptions"
+attributes = "l(t(a(vsn),l(i(A190CDEC02C6781F022EC550707728A))))"
+compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(31))))"
+literals = [
+  "l(i(1),i(2))",
+]
+
+[[fixtures.imports]]
+module = "erlang"
+name = "error"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "throw"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "exit"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "div"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "error"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 2
 
 [[fixtures.exports]]
 name = "divide"
@@ -238,4 +323,989 @@ instruction_count = 6
 name = "module_info"
 arity = 1
 entry = 15
+instruction_count = 7
+
+# Arithmetic guard BIFs and integer literals.
+[[fixtures]]
+fixture = "arith"
+module = "arith"
+attributes = "l(t(a(vsn),l(i(7EEA93B9C84C1DED8B64136B6A03A3B6))))"
+compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(31))))"
+literals = [
+]
+
+[[fixtures.imports]]
+module = "erlang"
+name = "+"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "-"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "*"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "div"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "rem"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 2
+
+[[fixtures.exports]]
+name = "add"
+arity = 2
+entry = 2
+
+[[fixtures.exports]]
+name = "div_"
+arity = 2
+entry = 8
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 0
+entry = 12
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 1
+entry = 14
+
+[[fixtures.exports]]
+name = "mul"
+arity = 2
+entry = 6
+
+[[fixtures.exports]]
+name = "rem_"
+arity = 2
+entry = 10
+
+[[fixtures.exports]]
+name = "sub"
+arity = 2
+entry = 4
+
+[[fixtures.functions]]
+name = "add"
+arity = 2
+entry = 2
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "sub"
+arity = 2
+entry = 4
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "mul"
+arity = 2
+entry = 6
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "div_"
+arity = 2
+entry = 8
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "rem_"
+arity = 2
+entry = 10
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 0
+entry = 12
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 1
+entry = 14
+instruction_count = 7
+
+# Term comparison across every type ordering.
+[[fixtures]]
+fixture = "compare"
+module = "compare"
+attributes = "l(t(a(vsn),l(i(5F992FFC2E7E4D03432610D409FDB9BE))))"
+compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(31))))"
+literals = [
+]
+
+[[fixtures.imports]]
+module = "erlang"
+name = "=="
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "/="
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "<"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = ">="
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "=:="
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 2
+
+[[fixtures.exports]]
+name = "eq"
+arity = 2
+entry = 2
+
+[[fixtures.exports]]
+name = "exact_eq"
+arity = 2
+entry = 14
+
+[[fixtures.exports]]
+name = "ge"
+arity = 2
+entry = 12
+
+[[fixtures.exports]]
+name = "gt"
+arity = 2
+entry = 8
+
+[[fixtures.exports]]
+name = "le"
+arity = 2
+entry = 10
+
+[[fixtures.exports]]
+name = "lt"
+arity = 2
+entry = 6
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 0
+entry = 16
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 1
+entry = 18
+
+[[fixtures.exports]]
+name = "neq"
+arity = 2
+entry = 4
+
+[[fixtures.functions]]
+name = "eq"
+arity = 2
+entry = 2
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "neq"
+arity = 2
+entry = 4
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "lt"
+arity = 2
+entry = 6
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "gt"
+arity = 2
+entry = 8
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "le"
+arity = 2
+entry = 10
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "ge"
+arity = 2
+entry = 12
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "exact_eq"
+arity = 2
+entry = 14
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 0
+entry = 16
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 1
+entry = 18
+instruction_count = 7
+
+# Guard sequences and type tests.
+[[fixtures]]
+fixture = "guards"
+module = "guards"
+attributes = "l(t(a(vsn),l(i(2D52A6116527BD00F87635B420B865AC))))"
+compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(31))))"
+literals = [
+]
+
+[[fixtures.imports]]
+module = "erlang"
+name = "is_integer"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "is_atom"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "make_ref"
+arity = 0
+
+[[fixtures.imports]]
+module = "erlang"
+name = "is_boolean"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 2
+
+[[fixtures.exports]]
+name = "boolean_guard"
+arity = 1
+entry = 41
+
+[[fixtures.exports]]
+name = "classify"
+arity = 1
+entry = 6
+
+[[fixtures.exports]]
+name = "classify_strict"
+arity = 1
+entry = 10
+
+[[fixtures.exports]]
+name = "is_atom_"
+arity = 1
+entry = 4
+
+[[fixtures.exports]]
+name = "is_binary_false"
+arity = 0
+entry = 31
+
+[[fixtures.exports]]
+name = "is_binary_true"
+arity = 0
+entry = 29
+
+[[fixtures.exports]]
+name = "is_boolean_false"
+arity = 0
+entry = 47
+
+[[fixtures.exports]]
+name = "is_boolean_false_atom"
+arity = 0
+entry = 45
+
+[[fixtures.exports]]
+name = "is_boolean_true"
+arity = 0
+entry = 43
+
+[[fixtures.exports]]
+name = "is_float_false"
+arity = 0
+entry = 19
+
+[[fixtures.exports]]
+name = "is_float_true"
+arity = 0
+entry = 17
+
+[[fixtures.exports]]
+name = "is_int"
+arity = 1
+entry = 2
+
+[[fixtures.exports]]
+name = "is_list_false"
+arity = 0
+entry = 23
+
+[[fixtures.exports]]
+name = "is_list_true"
+arity = 0
+entry = 21
+
+[[fixtures.exports]]
+name = "is_map_false"
+arity = 0
+entry = 51
+
+[[fixtures.exports]]
+name = "is_map_true"
+arity = 0
+entry = 49
+
+[[fixtures.exports]]
+name = "is_number_false"
+arity = 0
+entry = 15
+
+[[fixtures.exports]]
+name = "is_number_true"
+arity = 0
+entry = 13
+
+[[fixtures.exports]]
+name = "is_pid_false"
+arity = 0
+entry = 35
+
+[[fixtures.exports]]
+name = "is_pid_true"
+arity = 0
+entry = 33
+
+[[fixtures.exports]]
+name = "is_port_false"
+arity = 0
+entry = 53
+
+[[fixtures.exports]]
+name = "is_reference_false"
+arity = 0
+entry = 39
+
+[[fixtures.exports]]
+name = "is_reference_true"
+arity = 0
+entry = 37
+
+[[fixtures.exports]]
+name = "is_tuple_false"
+arity = 0
+entry = 27
+
+[[fixtures.exports]]
+name = "is_tuple_true"
+arity = 0
+entry = 25
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 0
+entry = 55
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 1
+entry = 57
+
+[[fixtures.functions]]
+name = "is_int"
+arity = 1
+entry = 2
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_atom_"
+arity = 1
+entry = 4
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "classify"
+arity = 1
+entry = 6
+instruction_count = 14
+
+[[fixtures.functions]]
+name = "classify_strict"
+arity = 1
+entry = 10
+instruction_count = 11
+
+[[fixtures.functions]]
+name = "is_number_true"
+arity = 0
+entry = 13
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_number_false"
+arity = 0
+entry = 15
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_float_true"
+arity = 0
+entry = 17
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_float_false"
+arity = 0
+entry = 19
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_list_true"
+arity = 0
+entry = 21
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_list_false"
+arity = 0
+entry = 23
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_tuple_true"
+arity = 0
+entry = 25
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_tuple_false"
+arity = 0
+entry = 27
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_binary_true"
+arity = 0
+entry = 29
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_binary_false"
+arity = 0
+entry = 31
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_pid_true"
+arity = 0
+entry = 33
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_pid_false"
+arity = 0
+entry = 35
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_reference_true"
+arity = 0
+entry = 37
+instruction_count = 9
+
+[[fixtures.functions]]
+name = "is_reference_false"
+arity = 0
+entry = 39
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "boolean_guard"
+arity = 1
+entry = 41
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_boolean_true"
+arity = 0
+entry = 43
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_boolean_false_atom"
+arity = 0
+entry = 45
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_boolean_false"
+arity = 0
+entry = 47
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_map_true"
+arity = 0
+entry = 49
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_map_false"
+arity = 0
+entry = 51
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "is_port_false"
+arity = 0
+entry = 53
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 0
+entry = 55
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 1
+entry = 57
+instruction_count = 7
+
+# OTP 29 native records: local functions, a literal table, and a Recs chunk.
+[[fixtures]]
+fixture = "native_records"
+module = "native_records"
+attributes = "l(t(a(vsn),l(i(EE551FB77A8A19F2819CA4A592DD885C))))"
+compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(31))))"
+literals = [
+  "t(a(not_a),a(record))",
+  "t(a(a),a(b),a(c))",
+  "t(a(native_records),a(pt3))",
+  "t(a(native_records),a(mand))",
+  "l(a(x),a(y),a(z))",
+  "t(a(tag),i(1))",
+  "m(a(k)=>a(v))",
+]
+
+[[fixtures.imports]]
+module = "erlang"
+name = "is_record"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "is_record"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "is_record"
+arity = 3
+
+[[fixtures.imports]]
+module = "lists"
+name = "seq"
+arity = 2
+
+[[fixtures.imports]]
+module = "lists"
+name = "sum"
+arity = 1
+
+[[fixtures.imports]]
+module = "lists"
+name = "zip"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "length"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "*"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "error"
+arity = 1
+
+[[fixtures.locals]]
+name = "-gc_stress/1-lc$^0/1-0-"
+arity = 1
+
+[[fixtures.locals]]
+name = "-gc_stress/1-lc$^1/1-1-"
+arity = 1
+
+[[fixtures.locals]]
+name = "-gc_stress/1-lc$^2/1-2-"
+arity = 1
+
+[[fixtures.locals]]
+name = "id"
+arity = 1
+
+[[fixtures.locals]]
+name = "nm"
+arity = 1
+
+[[fixtures.locals]]
+name = "pick"
+arity = 1
+
+[[fixtures.exports]]
+name = "accessible"
+arity = 1
+entry = 35
+
+[[fixtures.exports]]
+name = "defaults"
+arity = 0
+entry = 7
+
+[[fixtures.exports]]
+name = "err_badfield_create"
+arity = 0
+entry = 47
+
+[[fixtures.exports]]
+name = "err_badfield_update"
+arity = 1
+entry = 51
+
+[[fixtures.exports]]
+name = "err_badrecord_read"
+arity = 1
+entry = 56
+
+[[fixtures.exports]]
+name = "err_badrecord_update"
+arity = 1
+entry = 60
+
+[[fixtures.exports]]
+name = "err_novalue"
+arity = 0
+entry = 43
+
+[[fixtures.exports]]
+name = "ext_mk_get"
+arity = 2
+entry = 33
+
+[[fixtures.exports]]
+name = "gc_stress"
+arity = 1
+entry = 66
+
+[[fixtures.exports]]
+name = "isrec1"
+arity = 1
+entry = 22
+
+[[fixtures.exports]]
+name = "isrec2"
+arity = 2
+entry = 24
+
+[[fixtures.exports]]
+name = "isrec3"
+arity = 3
+entry = 26
+
+[[fixtures.exports]]
+name = "mk_get"
+arity = 2
+entry = 4
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 0
+entry = 68
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 1
+entry = 70
+
+[[fixtures.exports]]
+name = "rname"
+arity = 1
+entry = 13
+
+[[fixtures.exports]]
+name = "update"
+arity = 2
+entry = 10
+
+[[fixtures.functions]]
+name = "id"
+arity = 1
+entry = 2
+instruction_count = 5
+
+[[fixtures.functions]]
+name = "mk_get"
+arity = 2
+entry = 4
+instruction_count = 12
+
+[[fixtures.functions]]
+name = "defaults"
+arity = 0
+entry = 7
+instruction_count = 12
+
+[[fixtures.functions]]
+name = "update"
+arity = 2
+entry = 10
+instruction_count = 14
+
+[[fixtures.functions]]
+name = "rname"
+arity = 1
+entry = 13
+instruction_count = 16
+
+[[fixtures.functions]]
+name = "nm"
+arity = 1
+entry = 18
+instruction_count = 14
+
+[[fixtures.functions]]
+name = "isrec1"
+arity = 1
+entry = 22
+instruction_count = 9
+
+[[fixtures.functions]]
+name = "isrec2"
+arity = 2
+entry = 24
+instruction_count = 12
+
+[[fixtures.functions]]
+name = "isrec3"
+arity = 3
+entry = 26
+instruction_count = 16
+
+[[fixtures.functions]]
+name = "pick"
+arity = 1
+entry = 28
+instruction_count = 16
+
+[[fixtures.functions]]
+name = "ext_mk_get"
+arity = 2
+entry = 33
+instruction_count = 19
+
+[[fixtures.functions]]
+name = "accessible"
+arity = 1
+entry = 35
+instruction_count = 43
+
+[[fixtures.functions]]
+name = "err_novalue"
+arity = 0
+entry = 43
+instruction_count = 23
+
+[[fixtures.functions]]
+name = "err_badfield_create"
+arity = 0
+entry = 47
+instruction_count = 23
+
+[[fixtures.functions]]
+name = "err_badfield_update"
+arity = 1
+entry = 51
+instruction_count = 29
+
+[[fixtures.functions]]
+name = "err_badrecord_read"
+arity = 1
+entry = 56
+instruction_count = 24
+
+[[fixtures.functions]]
+name = "err_badrecord_update"
+arity = 1
+entry = 60
+instruction_count = 33
+
+[[fixtures.functions]]
+name = "gc_stress"
+arity = 1
+entry = 66
+instruction_count = 33
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 0
+entry = 68
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 1
+entry = 70
+instruction_count = 7
+
+[[fixtures.functions]]
+name = "-gc_stress/1-lc$^2/1-2-"
+arity = 1
+entry = 72
+instruction_count = 25
+
+[[fixtures.functions]]
+name = "-gc_stress/1-lc$^1/1-1-"
+arity = 1
+entry = 77
+instruction_count = 21
+
+[[fixtures.functions]]
+name = "-gc_stress/1-lc$^0/1-0-"
+arity = 1
+entry = 81
+instruction_count = 22
+
+# A compiler-emitted -on_load entry.
+[[fixtures]]
+fixture = "on_load_ok"
+module = "on_load_ok"
+attributes = "l(t(a(vsn),l(i(FE6BDCF7BD13421CD8F9AF4FB4873305))))"
+compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(31))))"
+literals = [
+]
+
+[[fixtures.imports]]
+module = "persistent_term"
+name = "put"
+arity = 2
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 1
+
+[[fixtures.imports]]
+module = "erlang"
+name = "get_module_info"
+arity = 2
+
+[[fixtures.locals]]
+name = "init"
+arity = 0
+
+[[fixtures.exports]]
+name = "answer"
+arity = 0
+entry = 4
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 0
+entry = 6
+
+[[fixtures.exports]]
+name = "module_info"
+arity = 1
+entry = 8
+
+[[fixtures.functions]]
+name = "init"
+arity = 0
+entry = 2
+instruction_count = 13
+
+[[fixtures.functions]]
+name = "answer"
+arity = 0
+entry = 4
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 0
+entry = 6
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "module_info"
+arity = 1
+entry = 8
 instruction_count = 7
