@@ -24,6 +24,8 @@
 //! - Stale `MonitorDown` ref is silently ignored.
 //! - `PidNotLocal` on join with a pid from a different node.
 //! - `scope_name` accessor.
+//! - `with_pid` host adopts the caller's pid and still monitors and
+//!   reaps a departed member.
 
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
@@ -528,4 +530,53 @@ fn scope_name_accessor() {
     let mut sub = stub();
     let pg = PgHost::with_substrate(&mut sub, Atom::known("my_scope")).expect("host spawns");
     assert_eq!(pg.scope().as_str(), "my_scope");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: with_pid
+// ---------------------------------------------------------------------------
+
+/// A host built around a caller-supplied pid is fully functional: it takes the
+/// pid it was handed, and joins, monitors and departure-reaping all behave as
+/// they do for a substrate-spawned host.
+///
+/// This is the constructor a caller uses when it -- not the substrate -- owns
+/// the host's process. `with_substrate` cannot serve that caller, because a
+/// substrate whose `spawn_local` mints an identity without installing a
+/// process yields a pid whose monitors are never established. Asserting the
+/// reap here is the point: it is the behaviour that silently disappears when
+/// the pid is not one the substrate's process table knows.
+#[test]
+fn with_pid_host_joins_and_reaps_like_a_spawned_one() {
+    let mut sub = stub();
+    // A pid the substrate really owns, standing in for the caller's own
+    // process.
+    let host_pid = local_pid(&mut sub);
+    let mut pg = PgHost::with_pid(host_pid.clone(), (), Atom::known("owned_scope"));
+
+    assert_eq!(pg.scope().as_str(), "owned_scope");
+    assert_eq!(
+        pg.self_pid(),
+        &host_pid,
+        "the host must adopt the caller's pid, not mint its own"
+    );
+
+    let member = local_pid(&mut sub);
+    pg.join(&mut sub, group("workers"), member.clone())
+        .expect("join ok");
+    assert_eq!(
+        pg.get_local_members(&group("workers")),
+        vec![member.clone()]
+    );
+
+    // The monitor the join established must still fire and reap.
+    let ref_ = sub
+        .monitor_ref(&member)
+        .expect("host must have monitored the member");
+    pg.handle_event(&mut sub, monitor_down_event(ref_, member.clone()))
+        .expect("monitor down handled");
+    assert!(
+        pg.get_local_members(&group("workers")).is_empty(),
+        "a departed member must be reaped from a with_pid host too"
+    );
 }

@@ -205,7 +205,49 @@ impl<M> PgHost<M> {
         let (self_pid, mailbox) = substrate
             .spawn_local(options)
             .map_err(PgHostError::Substrate)?;
-        Ok(Self {
+        Ok(Self::new(scope_name, self_pid, mailbox))
+    }
+
+    /// Create a `PgHost` around a pre-minted self pid and mailbox.
+    ///
+    /// The counterpart to [`with_substrate`](Self::with_substrate) for a
+    /// caller that already owns the host's process, matching
+    /// `GlobalHost::with_pid` and `SupervisorHost::with_pid`. Infallible:
+    /// nothing is allocated from a substrate, so there is no `Substrate` error
+    /// to surface.
+    ///
+    /// `self_pid` must be a pid the substrate's own process table knows about,
+    /// and this is a correctness requirement rather than a convenience.
+    /// `PgHost` is not a reply-only host: it monitors every member it is asked
+    /// to `join`, it is registered under its scope name, and peers address it
+    /// at this very pid (it rides in the `Peer` field of the outbound
+    /// `discover` / `local_data` / `update` terms, so a peer's reply is
+    /// directed straight back to it). A substrate that mints identities
+    /// without installing processes -- DREAM's `DreamSubstrateTx::spawn_local`
+    /// is the in-tree example -- yields a pid whose monitors are never
+    /// established, whose name registration is refused, and whose inbound mail
+    /// has nowhere to land. `with_substrate` is the right constructor only
+    /// when the substrate's `spawn_local` really does spawn.
+    ///
+    /// `mailbox` is the associated [`NodeSubstrate::Mailbox`]; a caller that
+    /// drives inbound out-of-band rather than through
+    /// [`mailbox`](Self::mailbox) passes its placeholder mailbox type. The host
+    /// needs no `trap_exit` on `self_pid`: it consumes `MonitorDown`, which is
+    /// delivered regardless, which is why `with_substrate` spawns with
+    /// `trap_exit: false`.
+    ///
+    /// Registers no name. A caller wanting OTP's scope registration
+    /// (`pg:start_link(Scope)` registers the scope process under `Scope`) binds
+    /// the name itself, which keeps this constructor usable by a caller whose
+    /// substrate registers names through a different path.
+    pub fn with_pid(self_pid: Pid, mailbox: M, scope_name: Atom) -> Self {
+        Self::new(scope_name, self_pid, mailbox)
+    }
+
+    /// The one place the struct is built, so the substrate-spawned and
+    /// caller-supplied constructors cannot drift in what they initialise.
+    fn new(scope_name: Atom, self_pid: Pid, mailbox: M) -> Self {
+        Self {
             scope: scope_name,
             self_pid,
             mailbox,
@@ -218,7 +260,7 @@ impl<M> PgHost<M> {
             peers: HashMap::new(),
             peer_node_to_pid: HashMap::new(),
             remote: HashMap::new(),
-        })
+        }
     }
 
     /// Return the scope name.

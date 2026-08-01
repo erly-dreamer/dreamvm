@@ -111,6 +111,13 @@ mean passing the same value twice at every call site.
   - `PgHost::with_substrate<S: NodeSubstrate<Mailbox = M>>(&mut S, scope_name: Atom) -> Result<Self, PgHostError<S::Error>>`
     -- allocates a local pid via `spawn_local` (trap_exit false) and subscribes
     its mailbox. Returns `PgHostError::Substrate(e)` if `spawn_local` fails.
+    Correct only where the substrate's `spawn_local` really spawns; see the
+    liveness-authority section below.
+  - `PgHost::with_pid(self_pid: Pid, mailbox: M, scope_name: Atom) -> Self`
+    -- the counterpart for a caller that already owns the host's process,
+    matching `GlobalHost::with_pid` and `SupervisorHost::with_pid`. Infallible:
+    nothing is allocated from a substrate. Registers no name, so a caller
+    wanting OTP's scope registration binds it itself.
   - `PgHost::scope() -> &Atom` -- scope name accessor.
   - `PgHost::self_pid() -> &Pid` -- the pid embedded as `Peer` in outbound
     `discover` / `local_data` / `update` terms.
