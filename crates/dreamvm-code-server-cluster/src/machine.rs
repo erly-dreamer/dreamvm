@@ -54,6 +54,7 @@
 //! staged code index: a candidate lives in the staging index and is promoted by
 //! `erts_commit_staging_code_ix`, never half-installed.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -330,9 +331,15 @@ enum Phase {
         /// separate local participant instance that replies `prepared` like any
         /// peer (see the module-level "Driver contract"). The coordinating
         /// instance itself never self-stages; it only tallies.
-        expected: Vec<String>,
-        /// Node names that replied `prepared, ok`.
-        prepared_ok: Vec<String>,
+        ///
+        /// A set, not a list: a participant is invited once, and the caller's
+        /// `Vec` is de-duplicated on entry. Holding it as a set is what lets
+        /// the all-prepared test be a length comparison instead of a nested
+        /// scan of one vector inside the other on every vote.
+        expected: BTreeSet<String>,
+        /// Node names that replied `prepared, ok`. A subset of `expected`:
+        /// `on_prepared` drops a vote from any node not invited.
+        prepared_ok: BTreeSet<String>,
     },
     /// Participant: candidate staged, awaiting commit/abort. Carries the
     /// self-abort deadline (the bounded-prepare safety net).
@@ -706,7 +713,7 @@ impl ClusterReload {
         if *coord_id != update_id {
             return Vec::new(); // stale reply for a previous update
         }
-        if !expected.iter().any(|node| node == replier) {
+        if !expected.contains(replier) {
             // Only invited participants may affect the tally. This applies
             // symmetrically to successful and error votes: an unrelated or
             // stale peer can neither satisfy commit nor force an abort.
@@ -729,11 +736,12 @@ impl ClusterReload {
                 ]
             }
             PrepareResult::Prepared => {
-                if !prepared_ok.iter().any(|n| n == replier) {
-                    prepared_ok.push(replier.to_string());
-                }
+                prepared_ok.insert(replier.to_string());
                 // All expected nodes prepared? -> commit (forward or rollback).
-                let all_prepared = expected.iter().all(|n| prepared_ok.contains(n));
+                // `prepared_ok` only ever gains nodes drawn from `expected`
+                // (the invitation check above rejects every other replier), so
+                // covering `expected` is exactly reaching its size.
+                let all_prepared = prepared_ok.len() == expected.len();
                 if all_prepared {
                     self.phase = Phase::Idle;
                     let msg = match kind {
@@ -899,7 +907,7 @@ impl ClusterReload {
                 // abort is the deliberate, conservative choice. "Commit the
                 // survivors" is a separately-deferred feature, not implied by
                 // D3's canary routing.)
-                let was_expected = expected.iter().any(|n| n == down_node);
+                let was_expected = expected.contains(down_node);
                 if was_expected {
                     let _ = prepared_ok; // tally no longer matters; we abort
                     self.phase = Phase::Idle;
@@ -972,6 +980,11 @@ impl ClusterReload {
         expected: Vec<String>,
         prepare: ClusterReloadAction,
     ) -> Vec<ClusterReloadAction> {
+        // De-duplicate the caller's invitation list: a node invited twice is
+        // still one participant that replies once, which the previous
+        // "every expected name appears in prepared_ok" test tolerated
+        // implicitly. Making it a set states the invariant the tally relies on.
+        let expected: BTreeSet<String> = expected.into_iter().collect();
         if expected.is_empty() {
             self.phase = Phase::Idle;
             let commit = match kind {
@@ -984,7 +997,7 @@ impl ClusterReload {
             update_id,
             kind,
             expected,
-            prepared_ok: Vec::new(),
+            prepared_ok: BTreeSet::new(),
         };
         vec![prepare]
     }

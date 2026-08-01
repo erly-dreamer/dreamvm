@@ -114,6 +114,11 @@ instance itself never self-stages -- it only tallies replies. Therefore:
   they emit the commit alongside the prepare rather than parking in
   `Coordinating` forever (a zero-participant update has no reply-driven
   completion trigger).
+- `expected` is an invitation *set*. The caller passes a `Vec`, and the machine
+  de-duplicates it on entry; a node invited twice is still one participant that
+  replies once. The coordinator therefore reaches all-prepared when its
+  accepted-vote set matches the invitation set in size, since a vote from a
+  node outside the set is dropped before it is counted.
 - `UpdateId` uniqueness is the coordinator/driver's obligation. The machine
   correlates replies by id; reusing an id could let a stale `prepared` count
   toward a new update's tally. A monotonic counter satisfies this. The wire

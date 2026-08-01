@@ -254,10 +254,10 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
         ReprView::Tuple(elems) => elems,
         _ => return Err(MsgDecodeError::NotAClusterReloadMessage),
     };
-    let tag = match elems.first().map(|t| t.view()) {
-        Some(ReprView::Atom(idx)) => idx.atom().as_str().to_string(),
-        _ => return Err(MsgDecodeError::NotAClusterReloadMessage),
+    let Some(ReprView::Atom(idx)) = elems.first().map(|t| t.view()) else {
+        return Err(MsgDecodeError::NotAClusterReloadMessage);
     };
+    let tag = idx.atom();
 
     match tag.as_str() {
         TAG_PREPARE => {
