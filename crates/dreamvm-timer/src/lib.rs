@@ -177,9 +177,8 @@ impl PartialOrd for HeapSlot {
 /// A binary min-heap provides deadline order and a hash map provides constant-
 /// time lookup by reference. Cancellation removes the map entry immediately;
 /// the corresponding heap slot is discarded lazily when it reaches the root, or
-/// sooner if [`compact_stale_slots`](Self::compact_stale_slots) rebuilds the
-/// heap because tombstones have come to outnumber the live timers.
-/// Equal-deadline timers fire in insertion order.
+/// sooner if the wheel rebuilds the heap because tombstones have come to
+/// outnumber the live timers. Equal-deadline timers fire in insertion order.
 ///
 /// The wheel is a sans-I/O data structure. It does not validate destinations,
 /// read the clock, deliver messages, or wake processes. DREAM normally keeps
@@ -401,7 +400,7 @@ impl TimerWheel {
     ///
     /// The heap slot is removed lazily when it reaches the root, so a
     /// cancellation whose deadline is far away leaves a tombstone behind.
-    /// [`Self::compact_stale_slots`] bounds how many can accumulate.
+    /// `compact_stale_slots` bounds how many can accumulate.
     pub fn cancel(&mut self, r: &Ref, now: u64) -> Option<u64> {
         r.local_parts(&self.identity_domain)?;
         let left = self
