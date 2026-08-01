@@ -22,6 +22,10 @@ tokio = { workspace = true }
 # ADR 0021 necessary-FFI carve-out (same posture as dreamvm-bif-crypto's `ring`).
 zstd = { workspace = true }
 
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }
+
 # The workspace default is `unsafe_code = "forbid"`. This crate needs one small
 # audited FFI block -- `ZSTD_getFrameHeader`, which `zstd_safe` does not wrap --
 # for `zstd:get_frame_header/1` (ADR 0021 necessary-FFI, module-isolated to

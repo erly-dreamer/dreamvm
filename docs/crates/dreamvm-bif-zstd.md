@@ -113,6 +113,28 @@ observable a user sees. `dreamvm-test/tests/zstd_diff.rs` (through real
 - Cross-impl: DREAM frames decompress under OTP 29 `erl` (and vice versa),
   including streamed frames; and DREAM <-> the standard `zstd` CLI (v1.5.x).
 
+Every one of those tests needs a live OTP install and skips without it, so the
+committed oracle at `tests/oracles/zstd_oracle.toml` carries the same evidence
+offline. `cargo xtask gen-zstd-oracle` authors it by driving the pinned OTP's
+own `zstd` module, and `tests/oracle.rs` replays it through the registered NIF
+surface (`BIF_REGISTRY` lookups with the argument shapes `zstd.erl` uses), so
+the assertions run on every `cargo nextest run` with no toolchain present:
+
+- `kind = "frame"` (8 entries): DREAM's decompress loop, driven as `zstd.erl`'s
+  `codec_loop/3` drives it, recovers the plaintext from OTP's frame, and
+  `get_frame_header_nif` reads the same seven header fields OTP read out of it.
+  One entry is large enough to force the `{continue, Rem, Out}` arm, and the
+  test asserts the loop took more than one step.
+- `kind = "parameter"` (12 entries): compress and decompress defaults, reads
+  after a set, the boolean read-back quirk, and both
+  `{badarg, {invalid_key | invalid_value, _}}` shapes.
+- `kind = "dict"` (3 entries): `getDictId_fromDict_nif` against
+  `zstd:get_dict_id/1`.
+
+`verify_zstd_oracle` is wired into `gen-all-oracles` in verify-only mode, so a
+pinned-OTP bump surfaces as oracle drift rather than silence. There is no
+curated carve-out; every authored field is driven.
+
 `dreamvm/tests/zstd_daemon_offload.rs` was retired: it validated the one-shot
 dirty-CPU offload, which no longer exists (the streaming NIFs are regular /
 bounded), and its bare-`Scheduler` harness cannot load `zstd.beam` (now required,

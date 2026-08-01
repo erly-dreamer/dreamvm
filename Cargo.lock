@@ -1626,7 +1626,9 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "serde",
  "tokio",
+ "toml 0.8.23",
  "zstd",
 ]
 

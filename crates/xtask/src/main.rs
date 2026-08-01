@@ -110,6 +110,10 @@
 //!   entry's `input_hex` through the pinned OTP and rewrite the committed
 //!   zlib:* oracle's `compressed_hex` fields from OTP's actual binary output.
 //!   Error entries are read through verbatim.
+//! - `gen-zstd-oracle`    -- FULL regenerator: drive the pinned OTP's `zstd`
+//!   module over every committed entry and author the frame bytes, frame
+//!   header projection, parameter reads, and dictionary ids from what OTP
+//!   returned. The `gen-all-oracles` sweep runs it in verify-only mode.
 //! - `gen-exception-oracle` -- FULL regenerator: rewrite the committed
 //!   exception oracle from the pinned OTP (matching `gen-asn1-oracle`): each
 //!   entry's reason is captured from
@@ -284,6 +288,7 @@ fn main() {
         }
         Some("check-trace-oracle") => exit_on_err(oracle::check_trace_oracle()),
         Some("gen-zlib-oracle") => exit_on_err(oracle::gen_zlib_oracle()),
+        Some("gen-zstd-oracle") => exit_on_err(oracle::gen_zstd_oracle()),
         Some("gen-jiffy-oracle") => exit_on_err(oracle::gen_jiffy_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
@@ -399,6 +404,10 @@ fn usage() {
     );
     eprintln!(
         "  gen-zlib-oracle    regenerate the zlib:* oracle's compression subset from pinned OTP"
+    );
+    eprintln!(
+        "  gen-zstd-oracle    regenerate the zstd:* NIF oracle (frames, parameters, dict ids) \
+         from pinned OTP"
     );
     eprintln!(
         "  gen-jiffy-oracle   regenerate jiffy oracle from the real jiffy NIF (git clone + cc; \

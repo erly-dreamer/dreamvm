@@ -1,0 +1,326 @@
+# Differential oracle for dreamvm-bif-zstd: the `zstd` module's NIF leaves.
+#
+# GENERATED FILE -- do not hand-edit the authored fields. Produced by
+#   cargo xtask gen-zstd-oracle
+# which drives the pinned OTP's own `zstd` module (stdlib) and authors every
+# authored field from what OTP actually returned.
+#
+# Curated (a human chooses them, the generator reads them through): `name`,
+# `kind`, and every input field (`input_hex`, `input_repeat`, `options`,
+# `context`, `key`, `set_key`, `set_value`, `dict_hex`).
+# Authored (the generator writes them from OTP): `frame_hex`, `frame_*`,
+# `expected`.
+#
+# ## Why these projections
+#
+# A compressed frame is NOT byte-comparable across implementations: libzstd's
+# framing varies by library version, and DREAM links its own libzstd. So the
+# oracle never asserts that DREAM's compressor produces OTP's bytes. It asserts
+# the three things that ARE exactly reproducible:
+#
+#   1. `kind = "frame"` -- DREAM's decompress NIF loop, driven exactly as
+#      `zstd.erl`'s `codec_loop/4` drives it, turns the OTP-produced frame back
+#      into the original plaintext; and DREAM's `get_frame_header_nif` reports
+#      the same header fields OTP's `zstd:get_frame_header/1` reported for that
+#      same frame.
+#   2. `kind = "parameter"` -- DREAM's get/set parameter NIFs return the values
+#      OTP's do, including OTP's boolean read-back quirk and its
+#      `{badarg, {invalid_key | invalid_value, _}}` error shapes.
+#   3. `kind = "dict"` -- DREAM's dictionary-id NIFs agree with
+#      `zstd:get_dict_id/1` on the same bytes.
+#
+# OTP source: lib/stdlib/src/zstd.erl (the `-nifs([...])` leaves this crate
+# answers) and erts/emulator/nifs/common/zstd_nif.c.
+# See ADR 0008 for the oracle curation policy.
+
+[provenance]
+otp_version = "29.0.1"
+xtask_command = "cargo xtask gen-zstd-oracle"
+
+# ---------------------------------------------------------------------------
+# kind = "frame": OTP compresses, DREAM decompresses and inspects.
+#
+# `input_hex` is one unit of plaintext; `input_repeat` says how many times it
+# is concatenated (so a multi-buffer payload stays a short line here).
+# `options` is the second argument to `zstd:compress/2`, verbatim Erlang
+# source; an empty string calls `zstd:compress/1`.
+# ---------------------------------------------------------------------------
+
+# The empty frame: a header and an end-of-frame marker, nothing else.
+[[entries]]
+name = "frame_empty"
+kind = "frame"
+input_hex = ""
+input_repeat = 1
+options = ""
+frame_hex = "28b52ffd2000010000"
+frame_content_size = "0"
+frame_window_size = "0"
+frame_block_size_max = "0"
+frame_header_size = "6"
+frame_dict_id = "0"
+frame_checksum_flag = "false"
+frame_type = "'ZSTD_frame'"
+
+# Short, highly repetitive ASCII: one block, content size in the header.
+[[entries]]
+name = "frame_short_repetitive_ascii"
+kind = "frame"
+input_hex = "68656c6c6f2068656c6c6f2068656c6c6f"
+input_repeat = 1
+options = ""
+frame_hex = "28b52ffd20116500003068656c6c6f200100314a11"
+frame_content_size = "17"
+frame_window_size = "17"
+frame_block_size_max = "17"
+frame_header_size = "6"
+frame_dict_id = "0"
+frame_checksum_flag = "false"
+frame_type = "'ZSTD_frame'"
+
+# Incompressible bytes: the frame is larger than the payload and the encoder
+# falls back to stored blocks.
+[[entries]]
+name = "frame_incompressible"
+kind = "frame"
+input_hex = "8f2b41d907e6c35a19fd7402b8e15c63"
+input_repeat = 1
+options = ""
+frame_hex = "28b52ffd20108100008f2b41d907e6c35a19fd7402b8e15c63"
+frame_content_size = "16"
+frame_window_size = "16"
+frame_block_size_max = "16"
+frame_header_size = "6"
+frame_dict_id = "0"
+frame_checksum_flag = "false"
+frame_type = "'ZSTD_frame'"
+
+# Multi-buffer: 512 KiB of a repeating 64-byte unit. Larger than one
+# `ZSTD_DStreamOutSize` output buffer, so the decompress loop has to take the
+# `{continue, Rem, Out}` arm; the consuming test asserts that it does.
+[[entries]]
+name = "frame_multibuffer_524288"
+kind = "frame"
+input_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+input_repeat = 8192
+options = ""
+frame_hex = "28b52ffda0000008005402000404000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f010040efff9087284c000008000100fcff3910024c000008000100fcff3910024d000008000100fcff391002"
+frame_content_size = "524288"
+frame_window_size = "524288"
+frame_block_size_max = "131072"
+frame_header_size = "9"
+frame_dict_id = "0"
+frame_checksum_flag = "false"
+frame_type = "'ZSTD_frame'"
+
+# Level 1 (fastest) over prose-like text with local redundancy: the level is
+# visible in the frame, which level-19 below compresses further.
+[[entries]]
+name = "frame_level_1"
+kind = "frame"
+input_hex = "74686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67207768696c65207468652071756965742062726f776e20646f6720736c6565707320756e64657220746865206c617a7920666f782e207061636b206d7920626f782077697468206669766520646f7a656e206c6971756f72206a7567733b20746865206669766520626f78696e672077697a61726473206a756d7020717569636b6c792e20686f7720766578696e676c7920717569636b2064616674207a6562726173206a756d70206f76657220746865206c617a792062726f776e20646f677320616e6420666f786573206e656172207468652071756965742072697665722062616e6b2e"
+input_repeat = 16
+options = "#{compressionLevel => 1}"
+frame_hex = "28b52ffd6010106d050042cb1f1790a53a244912f2bf14b21faaad2c8299e975da9adc9e03c2c0399eb46d4ae52b7d5d4e38af320d8d5f25c92132bc4fdb5d9f0b10299232aebbe17d3d00ca30c153b362d15963936bdbf2b3d6fdf5381c7c082471e17521ccae0855a46e9a2c5d5628dae36e9a1cc644d7b39eb4f515316082bf2e67d7697c082c2bae67050f00f5a7581ee0386f3e0e58362a65c5f68cb450392f07afe9078898d39f0d542ba1bc8aabaa5287b5130a"
+frame_content_size = "4368"
+frame_window_size = "4368"
+frame_block_size_max = "4368"
+frame_header_size = "7"
+frame_dict_id = "0"
+frame_checksum_flag = "false"
+frame_type = "'ZSTD_frame'"
+
+# Level 19 (the slow end of the normal range) over the same input.
+[[entries]]
+name = "frame_level_19"
+kind = "frame"
+input_hex = "74686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f67207768696c65207468652071756965742062726f776e20646f6720736c6565707320756e64657220746865206c617a7920666f782e207061636b206d7920626f782077697468206669766520646f7a656e206c6971756f72206a7567733b20746865206669766520626f78696e672077697a61726473206a756d7020717569636b6c792e20686f7720766578696e676c7920717569636b2064616674207a6562726173206a756d70206f76657220746865206c617a792062726f776e20646f677320616e6420666f786573206e656172207468652071756965742072697665722062616e6b2e"
+input_repeat = 16
+options = "#{compressionLevel => 19}"
+frame_hex = "28b52ffd6010101d050082091b11903d0650fa43e90fa5cfff5fd3d4d8991c803d31d49cc2bc53539e38157398fd7a44d1cddc63980e74a3658aadf0d1538122bb3ea195aafd990dcbcd55e7a92afc0cc7b53b23221e94674fa3318d5673d354c247b05c6fd13ecd85a7d1d9f50ccf1f86739c1165e54daa0114203082a44d0ffca7e8dac2705318cc4c53c0d17b003c23dec4648ba603229d3759bc06d2bdf5b8ec556033033bacf2ba585f1e"
+frame_content_size = "4368"
+frame_window_size = "4368"
+frame_block_size_max = "4368"
+frame_header_size = "7"
+frame_dict_id = "0"
+frame_checksum_flag = "false"
+frame_type = "'ZSTD_frame'"
+
+# checksumFlag set: the frame carries a trailing XXH64 and the header says so.
+[[entries]]
+name = "frame_checksum"
+kind = "frame"
+input_hex = "6162636465666768696a6b6c6d6e6f70"
+input_repeat = 64
+options = "#{checksumFlag => true}"
+frame_hex = "28b52ffd640003bd0000806162636465666768696a6b6c6d6e6f700100da4f359714c69048"
+frame_content_size = "1024"
+frame_window_size = "1024"
+frame_block_size_max = "1024"
+frame_header_size = "7"
+frame_dict_id = "0"
+frame_checksum_flag = "true"
+frame_type = "'ZSTD_frame'"
+
+# windowLog + strategy + long-distance matching together.
+[[entries]]
+name = "frame_windowlog_strategy_ldm"
+kind = "frame"
+input_hex = "6162636465666768696a6b6c6d6e6f70"
+input_repeat = 4096
+options = "#{windowLog => 20, strategy => btultra2, enableLongDistanceMatching => true}"
+frame_hex = "28b52ffd6000ffc50000806162636465666768696a6b6c6d6e6f700100daffa3cf25"
+frame_content_size = "65536"
+frame_window_size = "65536"
+frame_block_size_max = "65536"
+frame_header_size = "7"
+frame_dict_id = "0"
+frame_checksum_flag = "false"
+frame_type = "'ZSTD_frame'"
+
+# ---------------------------------------------------------------------------
+# kind = "parameter": what OTP's get/set parameter NIFs answer.
+#
+# `context` is "compress" or "decompress". `set_key` / `set_value` are Erlang
+# source applied through `zstd:set_parameter/3` before the read; both empty
+# means "read the default". `expected` is OTP's `~p` rendering of the read, or
+# of the caught `{Class, Reason}` when the call raises.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "cparam_default_compression_level"
+kind = "parameter"
+context = "compress"
+key = "compressionLevel"
+set_key = ""
+set_value = ""
+expected = "3"
+
+[[entries]]
+name = "cparam_default_checksum_flag"
+kind = "parameter"
+context = "compress"
+key = "checksumFlag"
+set_key = ""
+set_value = ""
+expected = "false"
+
+[[entries]]
+name = "cparam_default_strategy"
+kind = "parameter"
+context = "compress"
+key = "strategy"
+set_key = ""
+set_value = ""
+expected = "default"
+
+[[entries]]
+name = "cparam_default_window_log"
+kind = "parameter"
+context = "compress"
+key = "windowLog"
+set_key = ""
+set_value = ""
+expected = "0"
+
+[[entries]]
+name = "cparam_set_compression_level_15"
+kind = "parameter"
+context = "compress"
+key = "compressionLevel"
+set_key = "compressionLevel"
+set_value = "15"
+expected = "15"
+
+# OTP's `get_cparam` renders every boolean flag through `res ? true : false` on
+# a value it never actually reads back, so a set `checksumFlag` still reads
+# `false`. DREAM pins the same answer; this entry is what proves it.
+[[entries]]
+name = "cparam_set_checksum_flag_reads_back"
+kind = "parameter"
+context = "compress"
+key = "checksumFlag"
+set_key = "checksumFlag"
+set_value = "true"
+expected = "false"
+
+[[entries]]
+name = "cparam_set_strategy_btopt"
+kind = "parameter"
+context = "compress"
+key = "strategy"
+set_key = "strategy"
+set_value = "btopt"
+expected = "btopt"
+
+[[entries]]
+name = "cparam_unknown_key_raises"
+kind = "parameter"
+context = "compress"
+key = "nonesuch"
+set_key = ""
+set_value = ""
+expected = "{error,{badarg,{invalid_key,nonesuch}}}"
+
+[[entries]]
+name = "cparam_bad_value_raises"
+kind = "parameter"
+context = "compress"
+key = "compressionLevel"
+set_key = "compressionLevel"
+set_value = "foo"
+expected = "{error,{badarg,{invalid_value,foo}}}"
+
+[[entries]]
+name = "dparam_default_window_log_max"
+kind = "parameter"
+context = "decompress"
+key = "windowLogMax"
+set_key = ""
+set_value = ""
+expected = "27"
+
+[[entries]]
+name = "dparam_set_window_log_max_25"
+kind = "parameter"
+context = "decompress"
+key = "windowLogMax"
+set_key = "windowLogMax"
+set_value = "25"
+expected = "25"
+
+[[entries]]
+name = "dparam_unknown_key_raises"
+kind = "parameter"
+context = "decompress"
+key = "compressionLevel"
+set_key = ""
+set_value = ""
+expected = "{error,{badarg,{invalid_key,compressionLevel}}}"
+
+# ---------------------------------------------------------------------------
+# kind = "dict": `zstd:get_dict_id/1` over raw dictionary bytes.
+#
+# A dictionary without the ZSTD magic prefix is "non-conformant" and its id is
+# 0; one with the magic carries the id stored in it.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "dict_id_raw_content_dictionary"
+kind = "dict"
+dict_hex = "636f6d6d6f6e2d7072656669782d7368617265642d6163726f73732d7265636f7264732d"
+expected = "0"
+
+# `37 a4 30 ec` is ZSTD_MAGIC_DICTIONARY little-endian, followed by the
+# 32-bit dictionary id.
+[[entries]]
+name = "dict_id_magic_prefixed"
+kind = "dict"
+dict_hex = "37a430ec2a0000000102030405060708"
+expected = "42"
+
+[[entries]]
+name = "dict_id_empty"
+kind = "dict"
+dict_hex = ""
+expected = "0"
