@@ -13,6 +13,7 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-etf = { path = "../dreamvm-etf" }
+indexmap = { workspace = true }
 rustc-hash = { workspace = true }
 erly-disk-log = { workspace = true }
 erly-etf = { workspace = true }

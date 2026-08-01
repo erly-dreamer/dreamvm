@@ -4,11 +4,11 @@
 //!
 //! ETS defines four table types:
 //!
-//! - `set` -- unique key; one entry per key. Backed by `HashMap<Term, Term>`.
+//! - `set` -- unique key; one entry per key. Backed by an `IndexMap`.
 //! - `bag` -- multiple entries per key; identical objects deduplicated.
-//!   Backed by `HashMap<Term, Vec<Term>>`.
+//!   Backed by an `IndexMap<Term, Vec<Term>>`.
 //! - `duplicate_bag` -- multiple entries per key; no deduplication.
-//!   Backed by `HashMap<Term, Vec<Term>>`.
+//!   Backed by an `IndexMap<Term, Vec<Term>>`.
 //! - `ordered_set` -- like `set` but iteration order is key-ordered.
 //!   Backed by a private OTP-shaped AVL tree.
 //!
@@ -21,8 +21,9 @@
 //! # Storage
 //!
 //! The current backends are:
-//! - `HashMap<Term, Vec<Term>>` for `set` (Vec always has 0 or 1 entries),
-//!   `bag`, and `duplicate_bag`.
+//! - `IndexMap<Term, Vec<Term>>` for `set` (Vec always has 0 or 1 entries),
+//!   `bag`, and `duplicate_bag`. The index is what makes `ets:next/2` a
+//!   constant-time step rather than a scan (see [`TableBackend::Hash`]).
 //! - a private AVL tree for `ordered_set` (the value Vec always has 0 or 1
 //!   entries; physical in-order traversal follows OTP's retained topology).
 //!
@@ -39,12 +40,12 @@
 //! `decentralized_counters` are retained for compatibility and introspection
 //! but do not select different implementations.
 
-use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
+use indexmap::IndexMap;
 use rustc_hash::FxHasher;
 
 use num_bigint::BigInt as NumBigInt;
@@ -151,7 +152,7 @@ fn counter_term_is_negative(t: &Term) -> bool {
 ///
 /// Controls uniqueness and deduplication semantics for objects stored in the
 /// table. The backend is selected by type: `set` and `bag`/`duplicate_bag`
-/// use `HashMap`; `ordered_set` uses a private topology-preserving AVL.
+/// use an `IndexMap`; `ordered_set` uses a private topology-preserving AVL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableType {
     /// Unique key; one entry per key. Unordered.
@@ -509,9 +510,12 @@ impl PartialEq<Term> for Stored {
 /// Fixed-seed `BuildHasher` for the `set` / `bag` hash backend.
 ///
 /// `BuildHasherDefault<FxHasher>` constructs a non-cryptographic FxHash with no
-/// per-process random seed, so `HashMap` iteration order is a pure function of
-/// the insertion sequence, deterministic across VM starts, the way C BEAM's
-/// `set` order is. See the `TableBackend::Hash` doc comment.
+/// per-process random seed. The `IndexMap` backend keeps entries in an explicit
+/// order vector rather than in bucket order, so the hasher no longer decides
+/// iteration order (see [`TableBackend::Hash`]); it still decides shard routing
+/// for [`TableBackend::ShardedHash`], which does put a table's traversal order
+/// under the hasher, and a fixed seed keeps that deterministic across VM starts
+/// the way C BEAM's `set` order is.
 ///
 /// The hasher is fixed-seed (deterministic) by design; FxHash replaces the
 /// previous fixed-seed SipHash-1-3 (`DefaultHasher`). Both are deterministic
@@ -540,27 +544,55 @@ pub(crate) type DetHasher = BuildHasherDefault<FxHasher>;
 /// Insert logic enforces the single-element invariant. The [`Stored`] wrapper
 /// guarantees at compile time that every stored object is off-heap.
 pub(crate) enum TableBackend {
-    /// `set` and `bag` / `duplicate_bag` backed by a single `HashMap` under one
-    /// `RwLock`. The default hash backend when `read_concurrency` is off.
+    /// `set` and `bag` / `duplicate_bag` backed by a single [`IndexMap`] under
+    /// one `RwLock`. The default hash backend when `read_concurrency` is off.
     ///
     /// OTP: `DbTableHash` in `erl_db_hash.h`.
     ///
-    /// The map uses a *fixed-seed* hasher (`DetHasher`) rather than the
-    /// standard-library default. OTP's `set` / `bag` traversal order is
-    /// documented as unspecified, so DREAM cannot (and need not) reproduce C
-    /// BEAM's exact `erl_db_hash.c` bucket order without replicating its linear-
-    /// hash split sequence. But C BEAM's order is at least *deterministic* for a
-    /// given insertion sequence: the same data backed up twice yields a byte-
-    /// identical file, the same `ets:tab2list` twice yields the same list. Rust's
-    /// default `HashMap` seeds `RandomState` from the OS RNG per process, so its
+    /// # Why an index, not a plain `HashMap`
+    ///
+    /// `ets:next/2` is defined as "the entry that follows this key in the
+    /// table's own iteration order". OTP answers it in O(1) amortised
+    /// (`erl_db_hash.c::db_next_hash` hashes the key, walks its bucket chain to
+    /// the entry, then advances through `next_live` to the next occupied slot).
+    /// A `HashMap` exposes no "entry after this one", so answering it means
+    /// scanning from the first key until the anchor is found -- making a full
+    /// `first` + `next` walk O(N^2) key comparisons. `IndexMap` keeps entries in
+    /// an explicit order vector alongside the hash index, so `get_index_of` +
+    /// `get_index` reproduces OTP's shape: find the anchor by hash, step to the
+    /// next position.
+    ///
+    /// # Iteration order and its stability under deletion
+    ///
+    /// Order is insertion order, with one wrinkle: [`IndexMap::swap_remove`]
+    /// fills a removed slot with the map's last entry, so erasing a key moves an
+    /// unrelated key backwards in the order. That is *inside* the ETS contract.
+    /// `lib/stdlib/src/ets.erl` (the "safe traversal" section of the module doc)
+    /// states that a traversal not done in a safe way, on a table where keys are
+    /// deleted during it, may miss any key, find any key more than once, or fail
+    /// with `badarg`. A traversal is safe only if the table is an `ordered_set`,
+    /// the whole traversal is one ETS call, or `safe_fixtable/2` is held. The
+    /// first two do not touch this backend at all (different backend;
+    /// snapshot-based). The third does, and is honoured: see
+    /// [`Table::hash_tombstones_deletes`] -- while a table is fixed, an erase
+    /// leaves its slot in place holding an empty object vector, so no live key
+    /// changes position, exactly as OTP's `is_pseudo_deleted` entries stay
+    /// linked in their bucket chain until the last fix is released.
+    ///
+    /// The order is otherwise deterministic for a given operation sequence.
+    /// C BEAM's is too: the same data backed up twice yields a byte-identical
+    /// file, the same `ets:tab2list` twice yields the same list. Rust's default
+    /// `HashMap` seeds `RandomState` from the OS RNG per process, so its
     /// iteration order changes every VM start -- a real, observable divergence
     /// (e.g. `mnesia:restore`'s returned table list, or a re-run backup, would
-    /// differ run-to-run on DREAM while staying stable on C BEAM). A fixed seed
-    /// removes that nondeterminism without paying for a full db_hash port; tests
-    /// that need a portable order across the two VMs still sort.
-    Hash(RwLock<HashMap<OffHeapTerm, Vec<Stored>, DetHasher>>),
+    /// differ run-to-run on DREAM while staying stable on C BEAM). Insertion
+    /// order removes that nondeterminism without paying for a full db_hash port.
+    /// DREAM does not (and need not) reproduce C BEAM's exact bucket sequence:
+    /// OTP documents `set` / `bag` traversal order as unspecified, so tests that
+    /// need a portable order across the two VMs still sort.
+    Hash(RwLock<ShardMap>),
     /// `set` / `bag` / `duplicate_bag` backed by a fixed array of shards, each
-    /// its own `RwLock<HashMap>`. Selected at `ets:new/2` time ONLY when the
+    /// its own `RwLock<IndexMap>`. Selected at `ets:new/2` time ONLY when the
     /// table is `set`/`bag`/`duplicate_bag` AND `{read_concurrency, true}` is
     /// set.
     ///
@@ -571,17 +603,19 @@ pub(crate) enum TableBackend {
     /// ONLY that shard; concurrent keyed ops on different keys (different
     /// shards) proceed in parallel. Full-table ops walk every shard, taking
     /// each shard's lock in turn. Storage MUST be sharded (not just the lock)
-    /// because a `HashMap` rehash under a concurrent reader of a different key
-    /// would be a data race, so each shard owns an independent `HashMap` whose
+    /// because a map rehash under a concurrent reader of a different key would
+    /// be a data race, so each shard owns an independent `IndexMap` whose
     /// rehash affects only that shard.
     ///
     /// The shard count is fixed at [`Shards::COUNT`]. Shard selection uses the
-    /// same `DetHasher` the per-shard `HashMap` uses, so a key lives in exactly
-    /// one shard deterministically. Iteration order is shard-then-bucket; OTP's
-    /// hash iteration order is unspecified, so this is not an observable
+    /// same `DetHasher` the per-shard `IndexMap` uses, so a key lives in exactly
+    /// one shard deterministically. Iteration order is shard-then-insertion;
+    /// OTP's hash iteration order is unspecified, so this is not an observable
     /// contract change (cross-VM-portable tests still sort). Determinism across
     /// identically-built tables is preserved (same insertion sequence -> same
-    /// shard assignment -> same order).
+    /// shard assignment -> same order). `next` is per-shard `get_index_of` plus
+    /// a step, then a walk to the next non-empty shard, so a full traversal is
+    /// linear in the table exactly as the single-map case is.
     ShardedHash(Shards),
     /// `ordered_set` backed by a private AVL tree under one `RwLock`. Selected
     /// when `ordered_set` is created WITHOUT `{read_concurrency, true}`.
@@ -624,14 +658,60 @@ pub(crate) enum TableBackend {
     ShardedBTree(BTreeShards),
 }
 
-/// The fixed array of per-shard `RwLock<HashMap>` for a `read_concurrency`
+/// The fixed array of per-shard `RwLock<IndexMap>` for a `read_concurrency`
 /// hash-backed table. See [`TableBackend::ShardedHash`].
 pub(crate) struct Shards {
     shards: Box<[RwLock<ShardMap>]>,
 }
 
-/// The per-shard `HashMap` value type alias (kept short for readability).
-type ShardMap = HashMap<OffHeapTerm, Vec<Stored>, DetHasher>;
+/// The hash-backend map type: entries addressable both by key (hash index) and
+/// by position (order vector). Used for the whole of [`TableBackend::Hash`] and
+/// for each shard of [`TableBackend::ShardedHash`]. The name predates the
+/// single-map variant sharing it and is kept short for readability.
+///
+/// An entry whose object vector is EMPTY is a tombstone: a key erased while the
+/// table was fixed by `safe_fixtable/2`, kept in place so no live key changes
+/// position mid-traversal. Every read path treats it as absent, and the last
+/// unfix compacts them away. See [`Table::hash_tombstones_deletes`].
+type ShardMap = IndexMap<OffHeapTerm, Vec<Stored>, DetHasher>;
+
+/// Index of the first live (non-tombstone) entry at or after `from`, or `None`
+/// if every entry from there on is a tombstone.
+///
+/// The direct analogue of OTP's `erl_db_hash.c::next_live`, which walks past
+/// `is_pseudo_deleted` entries to the next real one. Constant time on an
+/// unfixed table (no tombstones exist); on a fixed table it costs the number of
+/// consecutive tombstones, which the fix window bounds, exactly as OTP's does.
+fn hash_live_index_from(map: &ShardMap, from: usize) -> Option<usize> {
+    (from..map.len()).find(|&index| !map[index].is_empty())
+}
+
+/// The key at `index`, copied out as a `Term`.
+fn hash_key_at(map: &ShardMap, index: usize) -> Term {
+    let (key, _) = map
+        .get_index(index)
+        .expect("hash_live_index_from returned an in-range index");
+    key.as_term().clone()
+}
+
+/// The object vectors of the live (non-tombstone) entries, in backend order.
+fn live_values(map: &ShardMap) -> impl Iterator<Item = &Vec<Stored>> {
+    map.values().filter(|objects| !objects.is_empty())
+}
+
+/// The number of live (non-tombstone) keys.
+fn live_key_count(map: &ShardMap) -> u64 {
+    live_values(map).count() as u64
+}
+
+/// `true` iff `key` names an entry that is present AND live (not a tombstone).
+///
+/// OTP's `has_live_key` (`erl_db_hash.c`), as distinct from its `has_key`,
+/// which deliberately also matches pseudo-deleted entries so `next/2` can still
+/// use an erased key as an anchor.
+fn hash_has_live_key(map: &ShardMap, key: &Term) -> bool {
+    map.get(key).is_some_and(|objects| !objects.is_empty())
+}
 
 impl Shards {
     /// Shard count. A power of two so `idx` is a cheap bitmask. 16 keeps the
@@ -651,7 +731,7 @@ impl Shards {
     }
 
     /// Pick the shard index for `key`. Uses the same `FxHasher` the per-shard
-    /// `HashMap` builds (via `DetHasher = BuildHasherDefault<FxHasher>`), so a
+    /// `IndexMap` builds (via `DetHasher = BuildHasherDefault<FxHasher>`), so a
     /// key routes to exactly one shard for both store and lookup.
     fn idx(&self, key: &Term) -> usize {
         use std::hash::{Hash, Hasher};
@@ -670,86 +750,92 @@ impl Shards {
         self.shards[self.idx(key)].write().unwrap()
     }
 
-    /// The first key in sharded-iteration order (first key of the first
-    /// non-empty shard), or `None` if every shard is empty.
+    /// The first key in sharded-iteration order (first live key of the first
+    /// shard that has one), or `None` if every shard is empty.
     fn first_key(&self) -> Option<Term> {
-        for shard in self.shards.iter() {
-            let g = shard.read().unwrap();
-            if let Some(k) = g.keys().next() {
-                return Some(k.as_term().clone());
-            }
-        }
-        None
+        self.live_from_shard(0, 0, hash_key_at)
     }
 
     fn first_lookup(&self, arena: &mut Arena) -> Option<(Term, Vec<Term>)> {
-        for shard in self.shards.iter() {
-            let map = shard.read().unwrap();
-            if let Some((key, objects)) = map.iter().next() {
-                return Some(copy_lookup_entry(key.as_term(), objects, arena));
-            }
-        }
-        None
+        self.live_from_shard(0, 0, |map, index| {
+            let (key, objects) = map.get_index(index).expect("live index in range");
+            copy_lookup_entry(key.as_term(), objects, arena)
+        })
     }
 
-    /// The key after `key` in sharded-iteration order (shard-then-bucket), or
-    /// `None` if `key` is the last key in order or is not present. Matches the
-    /// single-map `hash_next_after` semantics for the absent-key case (a key
-    /// not in the table has no successor).
+    /// The key after `key` in sharded-iteration order (shard-then-position), or
+    /// `None` if `key` is the last key in order or was never in the table.
+    /// Matches the single-map [`Table::next`] semantics for the absent-key case
+    /// (a key not in the table has no successor).
     fn next_key(&self, key: &Term) -> Option<Term> {
-        let idx = self.idx(key);
-        // Scan `key`'s own shard: return the key that follows it, if any.
-        let mut found = false;
-        {
-            let g = self.shards[idx].read().unwrap();
-            for k in g.keys() {
-                if found {
-                    return Some(k.as_term().clone());
-                }
-                if k.as_term() == key {
-                    found = true;
-                }
-            }
-        }
-        // If `key` was not in its shard, it is not in the table at all.
-        if !found {
-            return None;
-        }
-        // `key` was the last key in its shard: the successor is the first key
-        // of the next non-empty shard.
-        for shard in self.shards[idx + 1..].iter() {
-            let g = shard.read().unwrap();
-            if let Some(k) = g.keys().next() {
-                return Some(k.as_term().clone());
-            }
-        }
-        None
+        self.next_from(key, hash_key_at)
     }
 
     fn next_lookup(&self, key: &Term, arena: &mut Arena) -> Option<(Term, Vec<Term>)> {
-        let idx = self.idx(key);
-        let mut found = false;
-        {
-            let map = self.shards[idx].read().unwrap();
-            for (stored_key, objects) in map.iter() {
-                if found {
-                    return Some(copy_lookup_entry(stored_key.as_term(), objects, arena));
-                }
-                if stored_key.as_term() == key {
-                    found = true;
-                }
+        self.next_from(key, |map, index| {
+            let (found, objects) = map.get_index(index).expect("live index in range");
+            copy_lookup_entry(found.as_term(), objects, arena)
+        })
+    }
+
+    /// Project the successor of `key`: find `key`'s own shard by hash, step past
+    /// it there, and fall through to later shards if it was that shard's last
+    /// live entry.
+    ///
+    /// A tombstoned `key` (erased under `safe_fixtable/2`) is still found as the
+    /// anchor -- `get_index_of` sees the retained slot -- which is what keeps a
+    /// fixed delete-while-traversing loop able to continue, exactly as OTP's
+    /// `has_key` matches a pseudo-deleted entry that `next_live` then skips.
+    fn next_from<R>(&self, key: &Term, project: impl FnOnce(&ShardMap, usize) -> R) -> Option<R> {
+        let shard_index = self.idx(key);
+        let anchor = {
+            let map = self.shards[shard_index].read().unwrap();
+            match map.get_index_of(key) {
+                // Found in its shard, and a live successor follows it there.
+                Some(at) => match hash_live_index_from(&map, at + 1) {
+                    Some(next) => return Some(project(&map, next)),
+                    None => true,
+                },
+                // Not in its shard => not in the table at all.
+                None => false,
             }
-        }
-        if !found {
+        };
+        if !anchor {
             return None;
         }
-        for shard in self.shards[idx + 1..].iter() {
+        // `key` was the last live entry in its shard: the successor is the first
+        // live entry of a later shard.
+        self.live_from_shard(shard_index + 1, 0, project)
+    }
+
+    /// Project the first live entry at or after (`from_shard`, `from_index`),
+    /// scanning later shards from their start.
+    fn live_from_shard<R>(
+        &self,
+        from_shard: usize,
+        from_index: usize,
+        project: impl FnOnce(&ShardMap, usize) -> R,
+    ) -> Option<R> {
+        let mut start = from_index;
+        for shard in self.shards.get(from_shard..)?.iter() {
             let map = shard.read().unwrap();
-            if let Some((stored_key, objects)) = map.iter().next() {
-                return Some(copy_lookup_entry(stored_key.as_term(), objects, arena));
+            if let Some(index) = hash_live_index_from(&map, start) {
+                return Some(project(&map, index));
             }
+            start = 0;
         }
         None
+    }
+
+    /// Drop every tombstone in every shard. See
+    /// [`Table::hash_tombstones_deletes`].
+    fn compact_tombstones(&self) {
+        for shard in self.shards.iter() {
+            shard
+                .write()
+                .unwrap()
+                .retain(|_key, objects| !objects.is_empty());
+        }
     }
 }
 
@@ -943,6 +1029,26 @@ impl TableBackend {
             TableBackend::BTree(_) | TableBackend::ShardedBTree(_) => {
                 unreachable!("for_each_hash_write on a BTree backend")
             }
+        }
+    }
+
+    /// Drop every tombstone (an entry retained with an empty object vector
+    /// because it was erased while the table was fixed). A no-op on the ordered
+    /// backends, which never tombstone: an `ordered_set` traversal is safe by
+    /// definition (`ets.erl`, "safe traversal"), because `next/2` finds the
+    /// least key greater than its argument whether or not that argument is
+    /// still in the table.
+    ///
+    /// OTP: `erl_db_hash.c::db_free_fixations` walking the `fixdel` list on the
+    /// last unfix and unlinking every `is_pseudo_deleted` term it names.
+    fn compact_tombstones(&self) {
+        match self {
+            TableBackend::Hash(l) => l
+                .write()
+                .unwrap()
+                .retain(|_key, objects| !objects.is_empty()),
+            TableBackend::ShardedHash(s) => s.compact_tombstones(),
+            TableBackend::BTree(_) | TableBackend::ShardedBTree(_) => {}
         }
     }
 
@@ -1277,17 +1383,31 @@ pub struct Table {
     /// duplicate_bag tables.
     pub(crate) object_count: AtomicU64,
 
-    /// Logical `safe_fixtable/2` fixation state.
+    /// `safe_fixtable/2` fixation state: who holds a fix, how many, and when the
+    /// first arrived.
     ///
-    /// DREAM's `select`/`match`/`foldl` traversals snapshot up front, so they
-    /// are fixation-FREE -- `safe_fixtable` never changes how a traversal runs.
-    /// But OTP exposes the fixation state through `ets:info/2`
-    /// (`fixed` / `safe_fixed` / `safe_fixed_monotonic_time`), and real code
-    /// reads those keys (and pattern-matches the tuple shape), so the *observable*
-    /// state must still be tracked. This records who has the table fixed and how
-    /// many times, plus the monotonic time of the first fix, mirroring OTP's
-    /// `DbTableCommon.fixing_procs` + `time.monotonic`.
+    /// DREAM's `select` / `match` / `foldl` traversals snapshot up front, so
+    /// fixation does not change how THOSE run. The stepwise `first` / `next`
+    /// family does not snapshot -- it cannot, it hands one key back to BEAM at a
+    /// time -- so for the hash backends fixation is load-bearing: it is what
+    /// makes a delete-during-traversal loop safe, per `ets.erl`'s "safe
+    /// traversal" contract. See [`Table::hash_tombstones_deletes`].
+    ///
+    /// OTP also exposes the state through `ets:info/2` (`fixed` / `safe_fixed` /
+    /// `safe_fixed_monotonic_time`), and real code reads those keys (and
+    /// pattern-matches the tuple shape), so the counts and timestamps here
+    /// mirror OTP's `DbTableCommon.fixing_procs` + `time.monotonic`.
     pub(crate) fixation: Mutex<Fixation>,
+
+    /// Lock-free mirror of `fixation.is_fixed()`, maintained by
+    /// [`Table::sync_fixation`] under the `fixation` mutex.
+    ///
+    /// Every erase on a hash backend has to know whether the table is fixed.
+    /// Taking the fixation mutex to find out would put a table-wide exclusive
+    /// lock on the keyed delete path -- which is precisely what the sharded
+    /// backend exists to avoid -- for a flag that is false almost always and
+    /// changes only at `safe_fixtable/2` and process exit.
+    fixed: AtomicBool,
 }
 
 /// Per-table `safe_fixtable/2` bookkeeping. Empty when no process holds a fix.
@@ -1356,7 +1476,7 @@ impl Fixation {
         }
     }
 
-    fn is_fixed(&self) -> bool {
+    pub(crate) fn is_fixed(&self) -> bool {
         !self.procs.is_empty()
     }
 
@@ -1429,7 +1549,7 @@ impl Table {
                 if opts.read_concurrency {
                     TableBackend::ShardedHash(Shards::new())
                 } else {
-                    TableBackend::Hash(RwLock::new(HashMap::default()))
+                    TableBackend::Hash(RwLock::new(ShardMap::default()))
                 }
             }
             TableType::OrderedSet => {
@@ -1456,6 +1576,7 @@ impl Table {
             storage,
             object_count: AtomicU64::new(0),
             fixation: Mutex::new(Fixation::default()),
+            fixed: AtomicBool::new(false),
         }
     }
 
@@ -1478,6 +1599,61 @@ impl Table {
         if count != 0 {
             self.object_count.fetch_sub(count, Ordering::Relaxed);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Fixation (safe_fixtable/2) and the tombstone discipline it buys
+    // -----------------------------------------------------------------------
+
+    /// Republish the cached [`Table::fixed`] flag from `fixation`, and compact
+    /// the hash backend's tombstones on the fixed -> unfixed transition.
+    ///
+    /// The caller must hold the `fixation` mutex (it passes the guard's target
+    /// in), so the flag can never disagree with the state it mirrors. Every
+    /// mutation of `fixation` -- `fix`, `unfix`, `drop_proc` on process exit --
+    /// must be followed by this call.
+    pub(crate) fn sync_fixation(&self, fixation: &Fixation) {
+        let now_fixed = fixation.is_fixed();
+        let was_fixed = self.fixed.swap(now_fixed, Ordering::AcqRel);
+        if was_fixed && !now_fixed {
+            self.storage.compact_tombstones();
+        }
+    }
+
+    /// `true` while an erase on this table must TOMBSTONE rather than remove:
+    /// the table is fixed by `safe_fixtable/2` and its backend is a hash one.
+    ///
+    /// # The contract this implements
+    ///
+    /// `lib/stdlib/src/ets.erl`'s module doc ("safe traversal") says a traversal
+    /// on a table where keys are deleted during it may miss any key, find any
+    /// key more than once, or fail with `badarg` -- UNLESS the table is an
+    /// `ordered_set`, the traversal is one ETS call, or `safe_fixtable/2` is
+    /// held. The hash backend's stepwise `first` / `next` is none of the first
+    /// two, so `safe_fixtable/2` is the only thing standing between a
+    /// delete-while-traversing loop and a silently skipped key.
+    ///
+    /// Unfixed, the backend erases with `IndexMap::swap_remove`: O(1), and it
+    /// moves the map's last entry into the freed slot, so an unrelated key can
+    /// move backwards past a walk's cursor and be missed. That is one of the
+    /// outcomes the doc explicitly permits, and it is what buys the O(1).
+    ///
+    /// Fixed, the entry stays where it is with an empty object vector. No live
+    /// key changes position, so a concurrent walk sees each of them exactly
+    /// once; and the erased key itself remains reachable by `get_index_of`, so a
+    /// loop that deletes the key it is standing on can still ask for that key's
+    /// successor. Every read path treats an empty vector as absent, so the key
+    /// is gone as far as `lookup` / `member` / `select` / `size` are concerned.
+    /// The last unfix compacts them ([`Table::sync_fixation`]).
+    ///
+    /// This is OTP's own mechanism, not an analogue of it: `erl_db_hash.c`
+    /// marks an erased term `pseudo_deleted` and leaves it linked in its bucket
+    /// chain while `IS_FIXED(tb)`; `has_key` (the `db_next_hash` anchor search)
+    /// matches pseudo-deleted terms, `has_live_key` (every other search) does
+    /// not, and `db_free_fixations` unlinks them when the last fix goes.
+    #[inline]
+    pub(crate) fn hash_tombstones_deletes(&self) -> bool {
+        self.fixed.load(Ordering::Acquire) && self.storage.is_hash()
     }
 
     // -----------------------------------------------------------------------
@@ -1660,7 +1836,10 @@ impl Table {
         let table_type = self.options.table_type;
         let inserted = if self.storage.is_hash() {
             self.storage.with_keyed_hash_write(&route_key, |map| {
-                if map.contains_key(&prepared.key) {
+                // A tombstoned key is logically absent, so `insert_new` must be
+                // allowed to revive its slot: the liveness check, not
+                // `contains_key`.
+                if hash_has_live_key(map, &prepared.key) {
                     false
                 } else {
                     let added = insert_hash_object(map, table_type, prepared);
@@ -1698,7 +1877,11 @@ impl Table {
         match &self.storage {
             TableBackend::Hash(lock) => {
                 let mut map = lock.write().unwrap();
-                if require_absent && prepared.iter().any(|object| map.contains_key(&object.key)) {
+                if require_absent
+                    && prepared
+                        .iter()
+                        .any(|object| hash_has_live_key(&map, &object.key))
+                {
                     false
                 } else {
                     let added = prepared
@@ -1722,7 +1905,7 @@ impl Table {
                     && prepared.iter().any(|object| {
                         let shard = shards.idx(&object.key);
                         let position = shard_indices.binary_search(&shard).unwrap();
-                        maps[position].contains_key(&object.key)
+                        hash_has_live_key(&maps[position], &object.key)
                     })
                 {
                     false
@@ -1865,7 +2048,7 @@ impl Table {
     pub(crate) fn member(&self, key: &Term) -> bool {
         if self.storage.is_hash() {
             self.storage
-                .with_keyed_hash_read(key, |map| map.contains_key(key))
+                .with_keyed_hash_read(key, |map| hash_has_live_key(map, key))
         } else {
             self.storage
                 .with_keyed_btree_read(key, |map| map.contains_key(key))
@@ -1885,8 +2068,11 @@ impl Table {
     /// - `erl_db_tree.c::db_erase_tree` (lines 750-800).
     pub(crate) fn delete_key(&self, key: &Term) -> i64 {
         let removed = if self.storage.is_hash() {
+            let tombstone = self.hash_tombstones_deletes();
             self.storage.with_keyed_hash_write(key, |map| {
-                map.remove(key).map(|v| v.len() as i64).unwrap_or(0)
+                hash_erase_key(map, key, tombstone)
+                    .map(|v| v.len() as i64)
+                    .unwrap_or(0)
             })
         } else {
             self.storage.with_keyed_btree_write(key, |map| {
@@ -1910,8 +2096,9 @@ impl Table {
     /// `erl_db_tree.c::db_take_tree_common` unlink the matching storage.
     pub(crate) fn take(&self, key: &Term) -> Vec<Term> {
         let removed = if self.storage.is_hash() {
+            let tombstone = self.hash_tombstones_deletes();
             self.storage.with_keyed_hash_write(key, |map| {
-                let removed = map.remove(key).unwrap_or_default();
+                let removed = hash_erase_key(map, key, tombstone).unwrap_or_default();
                 self.record_deleted(removed.len() as u64);
                 removed
             })
@@ -1943,13 +2130,14 @@ impl Table {
     pub(crate) fn delete_object(&self, obj: &Term) -> Result<(), EtsError> {
         let key = self.extract_key(obj)?.clone();
         let removed = if self.storage.is_hash() {
+            let tombstone = self.hash_tombstones_deletes();
             self.storage.with_keyed_hash_write(&key, |map| {
                 if let Some(entries) = map.get_mut(&key) {
                     let before = entries.len();
                     entries.retain(|e| e != obj);
                     let removed = before - entries.len();
-                    if entries.is_empty() {
-                        map.remove(&key);
+                    if entries.is_empty() && !tombstone {
+                        map.swap_remove(&key);
                     }
                     removed
                 } else {
@@ -2035,19 +2223,19 @@ impl Table {
 
     /// Return the first key in the table, or `None` if empty.
     ///
-    /// For `set`/`bag`/`duplicate_bag`: iteration order is unspecified
-    /// (HashMap order); OTP returns `'$end_of_table'` when empty.
+    /// For `set`/`bag`/`duplicate_bag`: iteration order is unspecified (the
+    /// backend's insertion order); OTP returns `'$end_of_table'` when empty.
     /// For `ordered_set`: returns the smallest key per BEAM term ordering.
     ///
     /// OTP source: `erl_db_hash.c::db_first_hash` and `erl_db_tree.c::db_first_tree`.
+    /// `db_first_hash` starts at slot 0 and calls `next_live`, so a
+    /// pseudo-deleted head is skipped; the tombstone skip here is that.
     pub(crate) fn first(&self) -> Option<Term> {
         match &self.storage {
-            TableBackend::Hash(l) => l
-                .read()
-                .unwrap()
-                .keys()
-                .next()
-                .map(|key| key.as_term().clone()),
+            TableBackend::Hash(l) => {
+                let map = l.read().unwrap();
+                hash_live_index_from(&map, 0).map(|index| hash_key_at(&map, index))
+            }
             TableBackend::ShardedHash(s) => s.first_key(),
             // ordered_set (BTree + ShardedBTree): smallest key per BEAM term
             // order. For ShardedBTree the min is taken across every shard's
@@ -2077,12 +2265,10 @@ impl Table {
     pub(crate) fn last(&self) -> Option<Term> {
         match &self.storage {
             // last == first for hash tables per OTP erl_db_hash.c dispatch.
-            TableBackend::Hash(l) => l
-                .read()
-                .unwrap()
-                .keys()
-                .next()
-                .map(|key| key.as_term().clone()),
+            TableBackend::Hash(l) => {
+                let map = l.read().unwrap();
+                hash_live_index_from(&map, 0).map(|index| hash_key_at(&map, index))
+            }
             TableBackend::ShardedHash(s) => s.first_key(),
             // ordered_set (BTree + ShardedBTree): largest key globally. For
             // ShardedBTree the max is across every shard's last key.
@@ -2108,11 +2294,8 @@ impl Table {
     pub(crate) fn next(&self, key: &Term) -> Option<Term> {
         match &self.storage {
             TableBackend::Hash(l) => {
-                // For unordered tables, find the first key that comes after
-                // `key` in arbitrary iteration order. OTP's hash backend
-                // uses bucket-slot progression; we approximate with iteration.
                 let map = l.read().unwrap();
-                hash_next_after(map.keys(), key)
+                hash_next_after(&map, key)
             }
             TableBackend::ShardedHash(s) => s.next_key(key),
             // ordered_set (BTree + ShardedBTree): the global successor of `key`
@@ -2147,7 +2330,7 @@ impl Table {
             // prev == next for hash tables per OTP erl_db_hash.c dispatch.
             TableBackend::Hash(l) => {
                 let map = l.read().unwrap();
-                hash_next_after(map.keys(), key)
+                hash_next_after(&map, key)
             }
             TableBackend::ShardedHash(s) => s.next_key(key),
             // ordered_set (BTree + ShardedBTree): the global predecessor of
@@ -2169,9 +2352,10 @@ impl Table {
         match &self.storage {
             TableBackend::Hash(lock) => {
                 let map = lock.read().unwrap();
-                map.iter()
-                    .next()
-                    .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
+                hash_live_index_from(&map, 0).map(|index| {
+                    let (key, objects) = map.get_index(index).expect("live index in range");
+                    copy_lookup_entry(key.as_term(), objects, &mut arena)
+                })
             }
             TableBackend::ShardedHash(shards) => shards.first_lookup(&mut arena),
             _ => self.storage.with_all_btree_read(|view| {
@@ -2191,9 +2375,10 @@ impl Table {
             // OTP's hash backend defines last as first.
             TableBackend::Hash(lock) => {
                 let map = lock.read().unwrap();
-                map.iter()
-                    .next()
-                    .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
+                hash_live_index_from(&map, 0).map(|index| {
+                    let (key, objects) = map.get_index(index).expect("live index in range");
+                    copy_lookup_entry(key.as_term(), objects, &mut arena)
+                })
             }
             TableBackend::ShardedHash(shards) => shards.first_lookup(&mut arena),
             _ => self.storage.with_all_btree_read(|view| {
@@ -2212,14 +2397,9 @@ impl Table {
         match &self.storage {
             TableBackend::Hash(lock) => {
                 let map = lock.read().unwrap();
-                let mut found = false;
-                map.iter().find_map(|(stored_key, objects)| {
-                    if found {
-                        Some(copy_lookup_entry(stored_key.as_term(), objects, &mut arena))
-                    } else {
-                        found = stored_key.as_term() == key;
-                        None
-                    }
+                hash_next_index_after(&map, key).map(|index| {
+                    let (found, objects) = map.get_index(index).expect("live index in range");
+                    copy_lookup_entry(found.as_term(), objects, &mut arena)
                 })
             }
             TableBackend::ShardedHash(shards) => shards.next_lookup(key, &mut arena),
@@ -2240,14 +2420,9 @@ impl Table {
             // OTP's hash backend defines prev as next.
             TableBackend::Hash(lock) => {
                 let map = lock.read().unwrap();
-                let mut found = false;
-                map.iter().find_map(|(stored_key, objects)| {
-                    if found {
-                        Some(copy_lookup_entry(stored_key.as_term(), objects, &mut arena))
-                    } else {
-                        found = stored_key.as_term() == key;
-                        None
-                    }
+                hash_next_index_after(&map, key).map(|index| {
+                    let (found, objects) = map.get_index(index).expect("live index in range");
+                    copy_lookup_entry(found.as_term(), objects, &mut arena)
                 })
             }
             TableBackend::ShardedHash(shards) => shards.next_lookup(key, &mut arena),
@@ -2275,19 +2450,21 @@ impl Table {
     /// OTP source: `erl_db.c::ets_internal_delete_all_2` -> per-backend
     /// `db_delete_all_objects` (`erl_db_hash.c` / `erl_db_tree.c`).
     pub(crate) fn clear(&self) {
+        // Fixed: empty every object vector but keep the slots, so a concurrent
+        // walk still steps through the same key sequence and terminates.
+        // OTP: `db_delete_all_objects_hash` pseudo-deletes rather than frees
+        // while `IS_FIXED(tb)`, recording an `all` fixdel for the last unfix.
+        let tombstone = self.hash_tombstones_deletes();
         let removed = match &self.storage {
             TableBackend::Hash(l) => {
                 let mut map = l.write().unwrap();
-                map.drain().map(|(_, objects)| objects.len() as u64).sum()
+                hash_clear(&mut map, tombstone)
             }
             TableBackend::ShardedHash(s) => {
                 let mut removed = 0;
                 for shard in s.shards.iter() {
                     let mut map = shard.write().unwrap();
-                    removed += map
-                        .drain()
-                        .map(|(_, objects)| objects.len() as u64)
-                        .sum::<u64>();
+                    removed += hash_clear(&mut map, tombstone);
                 }
                 removed
             }
@@ -2463,11 +2640,12 @@ impl Table {
         // lookup never observe empty buckets.
         if let Some(key) = ms.bound_key(self.options.keypos) {
             if self.storage.is_hash() {
+                let tombstone = self.hash_tombstones_deletes();
                 self.storage.with_keyed_hash_write(&key, |map| {
                     if let Some(entries) = map.get_mut(&key) {
                         retain_matching_delete(entries, ms, env, &mut deleted);
-                        if entries.is_empty() {
-                            map.remove(&key);
+                        if entries.is_empty() && !tombstone {
+                            map.swap_remove(&key);
                         }
                     }
                 });
@@ -2488,11 +2666,20 @@ impl Table {
         // its own write lock; a concurrent reader of an unvisited shard is
         // excluded once its shard's lock is taken.
         if self.storage.is_hash() {
+            // Fixed: run the spec over every entry but leave the emptied slots
+            // in place, so a concurrent walk's cursor keeps its meaning.
+            let tombstone = self.hash_tombstones_deletes();
             self.storage.for_each_hash_write(|map| {
-                map.retain(|_k, entries| {
-                    retain_matching_delete(entries, ms, env, &mut deleted);
-                    !entries.is_empty()
-                });
+                if tombstone {
+                    for entries in map.values_mut() {
+                        retain_matching_delete(entries, ms, env, &mut deleted);
+                    }
+                } else {
+                    map.retain(|_k, entries| {
+                        retain_matching_delete(entries, ms, env, &mut deleted);
+                        !entries.is_empty()
+                    });
+                }
             });
         } else {
             self.storage.for_each_btree_write(|map| {
@@ -2756,7 +2943,7 @@ impl Table {
     /// Return all objects in insertion order for foldl.
     ///
     /// For `ordered_set`: returns objects in ascending key order.
-    /// For hash-backed tables: arbitrary (HashMap) iteration order.
+    /// For hash-backed tables: the backend's own (insertion) iteration order.
     ///
     /// The fold itself is performed in `EtsRegistry` via `BifProcess::apply_fun`.
     /// This method provides the traversal order.
@@ -2769,7 +2956,7 @@ impl Table {
     /// Return all objects in reverse order for foldr.
     ///
     /// For `ordered_set`: returns objects in descending key order.
-    /// For hash-backed tables: arbitrary (HashMap) reversed iteration order.
+    /// For hash-backed tables: the backend's iteration order, reversed.
     pub(crate) fn all_objects_foldr(&self) -> Vec<Term> {
         // Copy table-owned objects into the reader's arena. See `tab2list` for
         // why a plain share corrupts the table under
@@ -2804,9 +2991,11 @@ impl Table {
     /// - `Err(EtsError::BadArg)` when `slot_idx > slot_count` (OTP: `badarg`).
     ///
     /// For `ordered_set`: slot I is the I-th object in ascending key order.
-    /// For hash-backed tables: slot I is all objects for the I-th distinct key
-    /// in arbitrary HashMap iteration order. For `bag`/`duplicate_bag` a slot
-    /// can contain multiple objects (all share the same key).
+    /// For hash-backed tables: slot I is all objects for the I-th distinct LIVE
+    /// key in the backend's iteration order. For `bag`/`duplicate_bag` a slot
+    /// can contain multiple objects (all share the same key). Tombstoned keys
+    /// (erased under `safe_fixtable/2`) are neither counted nor addressable, so
+    /// `slot(T, N)` walks the same keys `first`/`next` would.
     ///
     /// OTP source:
     /// - Hash: `erl_db_hash.c::db_slot_hash` (lines 1733-1758) -- returns the
@@ -2833,21 +3022,21 @@ impl Table {
         let stored: Option<Vec<Stored>> = match &self.storage {
             TableBackend::Hash(l) => {
                 let map = l.read().unwrap();
-                let key_count = map.len() as u64;
+                let key_count = live_key_count(&map);
                 if slot_idx > key_count {
                     return Err(crate::error::EtsError::BadArg);
                 }
                 if slot_idx == key_count {
                     return Ok(None); // '$end_of_table'
                 }
-                // Enumerate keys in HashMap iteration order and pick the one at
-                // position `slot_idx`. HashMap iteration order is arbitrary but
-                // stable within a single locked snapshot.
-                map.values().nth(slot_idx as usize).cloned()
+                // Enumerate live keys in backend iteration order and pick the
+                // one at position `slot_idx`. That order is stable within a
+                // single locked snapshot.
+                live_values(&map).nth(slot_idx as usize).cloned()
             }
             TableBackend::ShardedHash(s) => {
                 let guards: Vec<_> = s.shards.iter().map(|sh| sh.read().unwrap()).collect();
-                let key_count: u64 = guards.iter().map(|g| g.len() as u64).sum();
+                let key_count: u64 = guards.iter().map(|g| live_key_count(g)).sum();
                 if slot_idx > key_count {
                     return Err(crate::error::EtsError::BadArg);
                 }
@@ -2855,13 +3044,13 @@ impl Table {
                     return Ok(None); // '$end_of_table'
                 }
                 // Walk shards in sharded-iteration order to find the
-                // slot_idx-th key's object list.
+                // slot_idx-th live key's object list.
                 let mut remaining = slot_idx as usize;
                 let mut found = None;
                 for g in guards.iter() {
-                    let len = g.len();
+                    let len = live_key_count(g) as usize;
                     if remaining < len {
-                        found = g.values().nth(remaining).cloned();
+                        found = live_values(g).nth(remaining).cloned();
                         break;
                     }
                     remaining -= len;
@@ -3198,20 +3387,60 @@ fn copy_lookup_entry(key: &Term, objects: &[Stored], arena: &mut Arena) -> (Term
     (key, objects)
 }
 
-/// Hash-backend `next`/`prev` core: scan `keys` and return the first key that
-/// follows `key`, or `None` if `key` is last or absent. Both `next` and `prev`
-/// use this on hash-backed tables (OTP `erl_db_hash.c` wires `prev == next`).
-fn hash_next_after<'a, I: Iterator<Item = &'a OffHeapTerm>>(keys: I, key: &Term) -> Option<Term> {
-    let mut found = false;
-    for k in keys {
-        if found {
-            return Some(k.as_term().clone());
+/// Hash-backend `next`/`prev` core: the position of the first LIVE entry after
+/// `key`'s own position, or `None` if `key` is the last live entry or was never
+/// in the table. Both `next` and `prev` use this on hash-backed tables (OTP
+/// `erl_db_hash.c` wires `prev == next`).
+///
+/// The two lookups mirror `db_next_hash`'s two steps: find the anchor by hash
+/// (`get_index_of`, matching a tombstoned key the way OTP's `has_key` matches a
+/// pseudo-deleted term), then advance to the next live entry (`next_live`).
+/// Neither step scans the table, which is what keeps a full `first` + `next`
+/// traversal linear rather than quadratic.
+fn hash_next_index_after(map: &ShardMap, key: &Term) -> Option<usize> {
+    let anchor = map.get_index_of(key)?;
+    hash_live_index_from(map, anchor + 1)
+}
+
+/// [`hash_next_index_after`], projected to the successor key itself.
+fn hash_next_after(map: &ShardMap, key: &Term) -> Option<Term> {
+    hash_next_index_after(map, key).map(|index| hash_key_at(map, index))
+}
+
+/// Erase `key`'s whole row, returning the objects removed (`None` if the key
+/// was absent or already a tombstone).
+///
+/// `tombstone` selects between the two erase disciplines
+/// ([`Table::hash_tombstones_deletes`]): retain the slot with an empty object
+/// vector so no live key changes position, or `swap_remove` it outright.
+fn hash_erase_key(map: &mut ShardMap, key: &Term, tombstone: bool) -> Option<Vec<Stored>> {
+    if tombstone {
+        let objects = map.get_mut(key)?;
+        if objects.is_empty() {
+            return None;
         }
-        if k.as_term() == key {
-            found = true;
-        }
+        // `std::mem::take` empties the vector in place, so the slot survives
+        // and its capacity is handed to the caller rather than copied.
+        Some(std::mem::take(objects))
+    } else {
+        map.swap_remove(key)
     }
-    None
+}
+
+/// Empty a hash map wholesale, returning the object count removed. Under
+/// `tombstone` the keys are retained with empty object vectors so a concurrent
+/// walk keeps a coherent cursor.
+fn hash_clear(map: &mut ShardMap, tombstone: bool) -> u64 {
+    if tombstone {
+        let mut removed = 0;
+        for objects in map.values_mut() {
+            removed += objects.len() as u64;
+            objects.clear();
+        }
+        removed
+    } else {
+        map.drain(..).map(|(_, objects)| objects.len() as u64).sum()
+    }
 }
 
 /// `select_delete` per-key retain: drop each object whose match-spec body

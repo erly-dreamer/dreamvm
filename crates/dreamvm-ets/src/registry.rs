@@ -566,7 +566,11 @@ impl EtsRegistry {
             .unwrap_or_default();
         for id in fixed_ids {
             if let Some(arc) = self.tables.get(&id) {
-                arc.fixation.lock().unwrap().drop_proc(owner);
+                let mut fixation = arc.fixation.lock().unwrap();
+                fixation.drop_proc(owner);
+                // The exiting process may have held the table's last fix, which
+                // ends its safe-traversal window and releases its tombstones.
+                arc.sync_fixation(&fixation);
             }
         }
 
@@ -2038,10 +2042,17 @@ impl EtsRegistry {
 
     /// Fix or unfix a table for safe traversal.
     ///
-    /// DREAM's snapshot-based traversals are already stable without storage
-    /// fixation. This method nevertheless tracks each process's logical fix
-    /// count and the first-fix timestamps because `ets:info/2` exposes that
-    /// state. It returns `true` on success.
+    /// Fixation is what makes a stepwise `first` / `next` walk of a hash-backed
+    /// table safe against concurrent deletion, per `lib/stdlib/src/ets.erl`'s
+    /// "safe traversal" contract: while a table is fixed, an erase leaves its
+    /// slot in place so no live key moves and the erased key stays usable as a
+    /// `next/2` anchor (see `Table::hash_tombstones_deletes`). The `select` /
+    /// `match` / `foldl` family snapshots up front and is already stable
+    /// without it, and `ordered_set` is safe by definition.
+    ///
+    /// This also tracks each process's logical fix count and the first-fix
+    /// timestamps, because `ets:info/2` exposes that state. It returns `true`
+    /// on success.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_safe_fixtable_2`
     /// (line 1136).
@@ -2068,11 +2079,11 @@ impl EtsRegistry {
             _ => return Err(EtsError::BadArg),
         };
 
-        // DREAM's snapshot-based traversal is fixation-FREE, so fixing has no
-        // effect on how a traversal runs. But OTP exposes the fixation state
-        // through `ets:info/2` (`fixed`/`safe_fixed`/`safe_fixed_monotonic_time`)
-        // and real code reads + pattern-matches those keys, so the logical state
-        // is tracked here to keep the introspection contract OTP-identical.
+        // OTP exposes the fixation state through `ets:info/2`
+        // (`fixed`/`safe_fixed`/`safe_fixed_monotonic_time`) and real code reads
+        // + pattern-matches those keys, so the logical state is tracked here to
+        // keep the introspection contract OTP-identical -- and the hash
+        // backend's erase discipline reads the same state.
         // Keep the sparse reverse index and the authoritative per-table state
         // in one transition. Concurrent fix/unfix calls take these locks in
         // this order; registry writers are excluded by the outer shared guard.
@@ -2097,6 +2108,10 @@ impl EtsRegistry {
                 fixed_tables_by_pid.remove(&caller);
             }
         }
+        // Republish the lock-free flag the erase paths read, and compact the
+        // tombstones if this released the table's last fix. Done under the
+        // fixation guard so the flag cannot disagree with the state.
+        t.sync_fixation(&fixation);
         Ok(atom_term("true"))
     }
 

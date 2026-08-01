@@ -199,6 +199,13 @@ cargo_metadata = "0.22"
 # node/creation snapshot reads, rare lifecycle writes). The audited,
 # concurrency-tested primitive keeps its strategy internals out of our code.
 arc-swap = "1"
+# indexmap: hash map that also keeps its entries in an indexable order, so an
+# entry can be found by key AND its successor reached by position. The ETS hash
+# backend needs both: `ets:next/2` is defined as "the entry after this key" in
+# the table's own iteration order, which a plain HashMap cannot answer without
+# scanning (making a full first/next traversal quadratic). See
+# `docs/crates/dreamvm-ets.md`.
+indexmap = "2"
 # Immutable byte windows whose storage owner is not an Arc<[u8]>. The term
 # crate keeps ordinary binaries on Arc and uses Bytes only for cold retained
 # or compatibility-owned roots.

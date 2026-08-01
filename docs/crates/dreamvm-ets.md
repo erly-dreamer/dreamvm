@@ -74,18 +74,35 @@ are not returned through `ets:new/2`.
 
 ## Table storage
 
-Hash-backed tables use `HashMap`; `ordered_set` uses a private AVL tree shaped
-like OTP's tree backend. Values use a uniform object-vector representation so
-the table type can apply its own uniqueness rule:
+Hash-backed tables use an `IndexMap`; `ordered_set` uses a private AVL tree
+shaped like OTP's tree backend. Values use a uniform object-vector
+representation so the table type can apply its own uniqueness rule:
 
 - `set` and `ordered_set` keep one object per key;
 - `bag` keeps distinct objects for a key; and
 - `duplicate_bag` also keeps duplicate objects.
 
-Hash tables use a fixed-seed FxHash builder. OTP does not promise hash-table
-iteration order, so portable code and differential tests must not depend on
-the exact bucket sequence. The fixed seed does make an identically populated
-DREAM table deterministic across VM starts.
+The hash backend is indexed, not a plain hash map, because `ets:next/2` asks
+for the entry that follows a key in the table's own iteration order. OTP
+answers that in constant amortized time by hashing the key, walking its bucket
+chain and advancing to the next occupied slot. A structure with no notion of
+"the entry after this one" has to scan for the anchor instead, which makes a
+full `first` plus `next` walk quadratic in the table. Finding the anchor by
+hash and stepping to the next position reproduces OTP's shape, so a full walk
+is linear.
+
+Hash-table iteration order is insertion order. OTP does not promise any
+iteration order for hash-backed tables, so portable code and differential
+tests must not depend on the sequence; what DREAM does guarantee, as C BEAM
+does, is that it is deterministic for a given operation sequence rather than
+varying per VM start. Erasing a key normally swaps the last entry into the
+freed slot, so it moves one unrelated key backwards in the order. That is
+inside the ETS contract: a traversal that is not safe, on a table where keys
+are deleted during it, may miss any key, find any key more than once, or fail.
+The three safe traversals are unaffected — see the traversal section below.
+Shard routing for the read-concurrency backend still uses a fixed-seed FxHash
+builder, which is what keeps a sharded table's traversal order deterministic
+across VM starts.
 
 `ordered_set` uses ETS comparison for key identity. Numerically equivalent
 keys such as `1` and `1.0` occupy the same slot even though the BEAM total term
@@ -196,13 +213,34 @@ table lock while BEAM code runs. OTP permits concurrent traversal to observe a
 moving table unless it is fixed; DREAM's snapshot is therefore a valid,
 stronger view for the duration of that traversal.
 
-`safe_fixtable/2` tracks the observable logical fixation state, including
-per-process counts and timestamps. It does not pin storage or change traversal
-because DREAM's traversals already own snapshots. A sparse per-process reverse
-index records only tables with live fixes: process exit releases that process's
-outstanding logical fixes without scanning or locking every table in the VM.
-The per-table state remains authoritative for counts and timestamps, and table
-deletion removes its reverse-index entries.
+ETS defines a traversal as safe only if the table is an `ordered_set`, the
+whole traversal happens inside one ETS call, or `safe_fixtable/2` is held for
+its duration. Anything else may miss a key, see a key twice, or fail outright
+when keys are deleted while it runs. DREAM honors all three. `ordered_set`
+answers `next/2` by term comparison, so it neither needs nor consults the key's
+continued presence. The whole-traversal-in-one-call family — `select`, `match`,
+the folds — snapshots. And fixation is real for the stepwise `first` / `next`
+family on hash-backed tables, which is the one case that cannot snapshot
+because it hands BEAM one key at a time.
+
+While a hash-backed table is fixed, erasing a key empties its object vector but
+leaves its slot in place. No live key changes position, so a concurrent walk
+sees each of them exactly once, and the erased key remains usable as a `next/2`
+anchor, so a loop that deletes the key it is standing on can still ask for that
+key's successor. The retained slot is invisible to every other operation:
+lookup, membership, matching, folds, `slot/2`, and `ets:info(T, size)` all skip
+it. The last fix released drops the retained slots. This is OTP's own
+mechanism — `erl_db_hash.c` marks an erased term pseudo-deleted and leaves it
+linked in its bucket chain while the table is fixed, matches it from the
+`next/2` anchor search but from no other search, and unlinks it on the last
+unfix.
+
+`safe_fixtable/2` also tracks the observable logical fixation state, including
+per-process counts and timestamps. A sparse per-process reverse index records
+only tables with live fixes: process exit releases that process's outstanding
+fixes, including their retained slots, without scanning or locking every table
+in the VM. The per-table state remains authoritative for counts and timestamps,
+and table deletion removes its reverse-index entries.
 
 ## Lifecycle and access
 

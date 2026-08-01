@@ -449,6 +449,138 @@ fn bench_match_spec(c: &mut Criterion) {
     group.finish();
 }
 
+// ---------------------------------------------------------------------------
+// traversal/* + delete/* -- the `ets:first/1` + `ets:next/2` stepwise walk and
+// the keyed-delete path it is traded against.
+//
+// A stepwise traversal is the one ETS read whose per-step cost depends on the
+// storage's ability to say "the entry after this one" without a scan. OTP's
+// `db_next_hash` hashes the key, walks its bucket chain and advances to the
+// next non-empty slot, so a full walk is O(N) for the whole traversal. A
+// backend that has to find the key by scanning makes the same walk O(N^2).
+//
+//   traversal/set/5000       -- full first+next walk, single-map hash backend.
+//   traversal/set_rwc/5000   -- same, 16-shard read_concurrency backend (a scan
+//                               bounded by one shard is still a scan).
+//   traversal/oset/5000      -- ordered_set control: the AVL backend already
+//                               answers `next` by comparison search, so this
+//                               case is the shape a hash walk should match.
+//   delete/set/5000          -- delete every key one at a time. The traversal
+//                               fix is paid for here if the entry-removal
+//                               primitive gets more expensive, so it is
+//                               measured alongside rather than assumed neutral.
+//   delete/set_fixed/5000    -- same, under `safe_fixtable/2`. A fixed table
+//                               must keep its iteration order stable across
+//                               deletes, so this path does different work.
+//
+// Run: `cargo bench -p dreamvm-ets --bench ets_ops -- traversal delete`.
+// ---------------------------------------------------------------------------
+
+/// Keys prefilled for the traversal / delete cases. 5000 is large enough that a
+/// per-step scan separates from a per-step constant by three orders of
+/// magnitude, and small enough that the O(N^2) case still finishes.
+const WALK_KEYS: i64 = 5_000;
+
+fn end_of_table() -> Term {
+    Term::atom(Atom::from_utf8(b"$end_of_table").expect("atom"))
+}
+
+/// Prefill a fresh registry + table with `WALK_KEYS` `{K, K}` pairs.
+fn walk_registry(name: &str, table_type: TableType, rwc: bool) -> Arc<EtsRegistry> {
+    let reg = registry_with_table(name, table_type, rwc);
+    let tid = table_name(name);
+    let owner = owner_pid();
+    for k in 0..WALK_KEYS {
+        reg.insert(&tid, &owner, pair(k, k))
+            .expect("prefill insert");
+    }
+    reg
+}
+
+/// Walk the whole table with `first/1` + `next/2`, returning the key count seen.
+fn full_walk(reg: &EtsRegistry, tid: &Term, owner: &ErlPid) -> usize {
+    let eot = end_of_table();
+    let mut seen = 0usize;
+    let mut key = reg.first(tid, owner).expect("first");
+    while key != eot {
+        seen += 1;
+        key = reg.next(tid, owner, key).expect("next");
+    }
+    seen
+}
+
+fn bench_traversal(c: &mut Criterion) {
+    let mut group = c.benchmark_group("traversal");
+    let owner = owner_pid();
+
+    for (label, name, table_type, rwc) in [
+        ("set/5000", "walk_set", TableType::Set, false),
+        ("set_rwc/5000", "walk_set_rwc", TableType::Set, true),
+        ("oset/5000", "walk_oset", TableType::OrderedSet, false),
+    ] {
+        let reg = walk_registry(name, table_type, rwc);
+        let tid = table_name(name);
+        group.bench_function(label, |b| {
+            b.iter(|| {
+                let seen = full_walk(black_box(&reg), black_box(&tid), &owner);
+                assert_eq!(seen, WALK_KEYS as usize);
+                black_box(seen)
+            });
+        });
+    }
+
+    group.finish();
+}
+
+fn bench_delete(c: &mut Criterion) {
+    let mut group = c.benchmark_group("delete");
+    let owner = owner_pid();
+
+    // Unfixed: the ordinary keyed-erase path.
+    group.bench_function("set/5000", |b| {
+        b.iter_batched(
+            || walk_registry("del_set", TableType::Set, false),
+            |reg| {
+                let tid = table_name("del_set");
+                for k in 0..WALK_KEYS {
+                    reg.delete_key(&tid, &owner, Term::int(k))
+                        .expect("delete_key");
+                }
+                black_box(reg)
+            },
+            criterion::BatchSize::PerIteration,
+        );
+    });
+
+    // Fixed: `safe_fixtable/2` held across the whole delete sweep, the shape a
+    // safe delete-while-traversing loop produces.
+    group.bench_function("set_fixed/5000", |b| {
+        b.iter_batched(
+            || {
+                let reg = walk_registry("del_set_fixed", TableType::Set, false);
+                reg.safe_fixtable(
+                    &table_name("del_set_fixed"),
+                    &owner,
+                    &Term::atom(Atom::from_utf8(b"true").expect("atom")),
+                )
+                .expect("fix");
+                reg
+            },
+            |reg| {
+                let tid = table_name("del_set_fixed");
+                for k in 0..WALK_KEYS {
+                    reg.delete_key(&tid, &owner, Term::int(k))
+                        .expect("delete_key");
+                }
+                black_box(reg)
+            },
+            criterion::BatchSize::PerIteration,
+        );
+    });
+
+    group.finish();
+}
+
 /// Build a proper Erlang list term from a Vec (the bench needs `[..]` spec
 /// terms; `Term::list`-style helper kept local to avoid leaking it crate-wide).
 fn list_of(items: Vec<Term>) -> Term {
@@ -465,6 +597,8 @@ criterion_group!(
     bench_counter,
     bench_lookup,
     bench_mixed,
-    bench_match_spec
+    bench_match_spec,
+    bench_traversal,
+    bench_delete
 );
 criterion_main!(benches);
