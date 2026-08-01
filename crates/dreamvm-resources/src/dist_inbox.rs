@@ -111,10 +111,12 @@ pub enum DistMonitorRecipient {
 /// - The **local link/monitor exit reason** ([`exit_reason_atom`]),
 ///   delivered as `{'EXIT', Pid, Reason}` / `{'DOWN', ..., Reason}`
 ///   to processes linked to / monitoring a pid on the dead peer.
-///   OTP `erts_do_net_exits` uses `net_tick_timeout` for a tick
-///   timeout and `noconnection` for every other cause, including
-///   a forced `disconnect`. This atom does not distinguish an
-///   explicit disconnect from a passive drop.
+///   Always `noconnection`. OTP's connection-down teardown hardcodes
+///   it for both signal kinds -- `monitor_connection_down` sends
+///   `am_noconnection` and `link_connection_down` calls
+///   `erts_proc_sig_send_link_exit_noconnection` -- so this atom
+///   distinguishes no cause at all, not a tick timeout and not a
+///   forced disconnect.
 ///
 /// - The **`monitor_nodes` `nodedown_reason` info-field**
 ///   ([`nodedown_reason_atom`]), delivered inside `{nodedown, Node,
@@ -128,14 +130,15 @@ pub enum DistMonitorRecipient {
 /// |--------------------|--------------------|----------------------|
 /// | `Disconnect`       | `noconnection`     | `disconnect`         |
 /// | `ConnectionClosed` | `noconnection`     | `connection_closed`  |
-/// | `NetTickTimeout`   | `net_tick_timeout` | `net_tick_timeout`   |
+/// | `NetTickTimeout`   | `noconnection`     | `net_tick_timeout`   |
 /// | `SendNetTickFailed`| `noconnection`     | `send_net_tick_failed`|
 /// | `BadFrame`         | `noconnection`     | `connection_closed`  |
 ///
 /// OTP references: the `net_kernel` `nodedown_reasons` documentation
 /// (`disconnect` for forced close, `connection_closed` for a passive close)
-/// and `disconnect_ctrlr` (`exit(Ctrlr, disconnect)`), plus the
-/// `erts_do_net_exits` link/monitor exit handling.
+/// and `disconnect_ctrlr` (`exit(Ctrlr, disconnect)`), plus
+/// `monitor_connection_down` / `link_connection_down` in
+/// `erts_do_net_exits`'s cleanup, which supply the exit reason.
 ///
 /// [`exit_reason_atom`]: Self::exit_reason_atom
 /// [`nodedown_reason_atom`]: Self::nodedown_reason_atom
@@ -148,8 +151,8 @@ pub enum DistInboxNodeDownCause {
     /// Local exit reason: `noconnection`; `nodedown_reason`:
     /// `connection_closed`.
     ConnectionClosed,
-    /// No keepalive traffic within `net_ticktime`. Local exit reason
-    /// and `nodedown_reason`: `net_tick_timeout`.
+    /// No keepalive traffic within `net_ticktime`. Local exit reason:
+    /// `noconnection`; `nodedown_reason`: `net_tick_timeout`.
     NetTickTimeout,
     /// Sending a keepalive tick failed. Local exit reason:
     /// `noconnection`; `nodedown_reason`: `send_net_tick_failed`.
@@ -162,15 +165,17 @@ pub enum DistInboxNodeDownCause {
 impl DistInboxNodeDownCause {
     /// The local link/monitor exit-reason atom name for this cause.
     ///
-    /// Matches OTP `erts_do_net_exits`: `net_tick_timeout` for a tick
-    /// timeout; `noconnection` for every connection-loss cause,
-    /// including a forced `disconnect` (the reason a linked/monitoring
-    /// process observes never distinguishes disconnect from a passive
-    /// drop -- only the `nodedown_reason` info-field does).
+    /// Always `noconnection`. OTP's connection-down cleanup does not
+    /// carry the cause into either signal: `monitor_connection_down`
+    /// sends `am_noconnection` unconditionally and
+    /// `link_connection_down` calls
+    /// `erts_proc_sig_send_link_exit_noconnection`, which hardcodes the
+    /// same atom. Only the `nodedown_reason` info-field distinguishes a
+    /// tick timeout, a forced disconnect, and a passive drop.
     pub fn exit_reason_atom(self) -> &'static str {
         match self {
-            Self::NetTickTimeout => "net_tick_timeout",
-            Self::Disconnect
+            Self::NetTickTimeout
+            | Self::Disconnect
             | Self::ConnectionClosed
             | Self::SendNetTickFailed
             | Self::BadFrame => "noconnection",
@@ -1227,11 +1232,15 @@ mod tests {
     }
 
     /// DistInboxNodeDownCause::exit_reason_atom returns the correct OTP atom.
+    ///
+    /// Every cause folds to `noconnection`: a linked or monitoring process
+    /// cannot tell them apart, because OTP's `monitor_connection_down` /
+    /// `erts_proc_sig_send_link_exit_noconnection` hardcode that atom.
     #[test]
     fn node_down_cause_exit_reason_atoms() {
         assert_eq!(
             DistInboxNodeDownCause::NetTickTimeout.exit_reason_atom(),
-            "net_tick_timeout"
+            "noconnection"
         );
         assert_eq!(
             DistInboxNodeDownCause::ConnectionClosed.exit_reason_atom(),
