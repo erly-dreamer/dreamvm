@@ -52,8 +52,8 @@
 //!
 //! ## Main entry points
 //!
-//! - [`BIF_REGISTRY`]: the link-time-collected list of intercepted MFAs,
-//!   indexed into a [`BifTable`] at VM startup.
+//! - [`BIF_REGISTRY`]: the static list of intercepted MFAs, indexed into a
+//!   [`BifTable`] at VM startup.
 //! - [`TcpRegistry`] / [`UdpRegistry`]: per-VM classic socket registries.
 //! - [`PrimSocketRegistry`]: per-VM modern `socket` handle registry.
 //! - [`InetMonitorRegistry`]: per-VM `inet:monitor/1` watcher registry.

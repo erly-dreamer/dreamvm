@@ -137,10 +137,15 @@ pub(crate) fn unsigned_offset_arg(t: &dreamvm_term::Term) -> Option<u64> {
 /// `std::fs::File` via the `PrimFileHandle` resource, bypassing the I/O server
 /// protocol entirely.
 ///
-/// Returns `ok` on success, `{error, Posix}` on I/O failure, or
-/// `error:badarg` if `fd_term` is not a valid prim_file fd tuple.
-///
 /// OTP reference: `prim_file:write/2`.
+///
+/// # Errors
+///
+/// Raises `error:function_clause` when `fd_term` is not a
+/// `{file_descriptor, prim_file, <Resource>}` tuple, matching what
+/// `prim_file`'s own handle operations do with a non-descriptor argument. An
+/// I/O failure is a value, not an error: the returned term is
+/// `{error, Posix}`, and a successful write returns `ok`.
 pub fn write_prim_file_fd(
     fd_term: &dreamvm_term::Term,
     bytes: &[u8],
@@ -157,10 +162,16 @@ pub fn write_prim_file_fd(
 /// testing the `io:format` to prim_file fd write path without duplicating the
 /// open/resource logic).
 ///
-/// Returns `Err(badarg)` on path-encoding failure; propagates I/O errors
-/// as `{error, Posix}` terms (following the same convention as the BIF).
-///
 /// OTP reference: `prim_file:open/2`.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when `path` cannot be encoded for the host, and also
+/// when the open itself fails: this returns the fd term alone rather than
+/// `prim_file:open/2`'s `{ok, Fd} | {error, Posix}` envelope, so there is no
+/// slot for the posix reason and `{error, Posix}` collapses to `badarg`. The
+/// BIF path keeps the reason; a caller that needs it wants
+/// `prim_file:open/2`.
 pub fn open_prim_file_fd_for_write(
     path: &std::path::Path,
 ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
