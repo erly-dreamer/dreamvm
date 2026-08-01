@@ -113,4 +113,5 @@ missing_docs = "warn"
 [lints.clippy]
 # Replicate workspace clippy lints. The workspace lints.workspace = true
 # cannot be combined with overrides, so we set them manually here.
-# (No workspace-level clippy lints are set at this time; add as needed.)
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

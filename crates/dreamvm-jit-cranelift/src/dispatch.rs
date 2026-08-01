@@ -164,6 +164,17 @@ impl DispatchSlot {
     /// entry/context pair through the live binding registry. The slot retains
     /// shared ownership, so safe callers cannot publish a borrowed descriptor
     /// that dangles after this method returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `code_ptr` has no live entry in the JIT binding registry
+    /// (`registered_native_target` returns `None`): built without the
+    /// `unsafe-jit` feature, this is every call, since that build always
+    /// answers `None`. With `unsafe-jit` enabled, callers must publish
+    /// through [`registered_native_target`]'s owning `CompiledFunction`
+    /// before calling `install`, so a live registration is expected by
+    /// construction; a miss means the caller raced an unregister or passed
+    /// a stale `code_ptr`.
     pub fn install(&self, code_ptr: *const u8, generation: u64) {
         let target = registered_native_target(code_ptr)
             .expect("dispatch publication requires a live registered JIT binding");

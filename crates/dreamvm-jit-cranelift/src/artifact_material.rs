@@ -158,6 +158,28 @@ pub(crate) struct SerializedArtifactMaterial {
 /// The manifest identity is checked before parsing. Decoding grows result
 /// vectors only after each complete record is present, so a large count in a
 /// truncated blob cannot drive an allocation of that declared size.
+///
+/// # Errors
+///
+/// Returns [`StaticArtifactMaterialDecodeError::Identity`] when `bytes` does
+/// not match the identity recorded in `expected`'s manifest entry;
+/// `InvalidMagic` or `UnsupportedVersion` when the envelope header does not
+/// start with `DREAMMAT` or names an encoding version this build does not
+/// know; `KindMismatch` when the envelope's kind byte disagrees with
+/// `expected.kind()`; `NonzeroFlags` when the envelope's reserved flag bits
+/// are set; `HostSize` when a declared length does not fit `usize` on this
+/// host; `Truncated` when the envelope or payload ends before a complete
+/// value is read; `PayloadLengthMismatch` when the declared payload length
+/// does not consume the whole blob; `TermEtf` when an embedded ETF term
+/// fails to decode; `TrailingTermBytes` when an ETF field has bytes left
+/// over after its one term; `NonCanonicalTermEtf` when a decoded term does
+/// not re-encode to the same bytes; `UnknownOperandTag`,
+/// `UnknownBitSyntaxTag`, or `UnknownRegisterTag` when a tag byte falls
+/// outside this build's versioned inventory; `InvalidBitSyntaxFlags` when a
+/// bit-syntax flag byte sets a reserved bit; `UnknownOptionalSizeTag` when
+/// an optional-size discriminant is neither the absent nor present tag; and
+/// `TrailingPayload` when complete records are followed by unconsumed
+/// payload bytes.
 pub fn decode_static_artifact_material(
     expected: ArtifactMaterial,
     bytes: &[u8],
