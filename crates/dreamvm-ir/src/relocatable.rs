@@ -31,6 +31,12 @@ pub struct AtomAdmissionPlan {
 
 impl AtomAdmissionPlan {
     /// Construct a plan, rejecting duplicate canonical names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelocatableCodecError::DuplicateAtom`] when two entries share
+    /// a canonical name. Admission order is the plan's meaning, so a repeat
+    /// would make the replay ambiguous rather than merely redundant.
     pub fn new(atoms: Vec<Atom>) -> Result<Self, RelocatableCodecError> {
         let mut seen = HashSet::with_capacity(atoms.len());
         for atom in &atoms {
@@ -185,6 +191,15 @@ impl PreparedRelocatableModule<'_> {
     /// A failure after this call starts may follow partial atom admission and
     /// is therefore an ordinary module-load failure, not an artifact retry
     /// signal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelocatableCodecError::AtomBinding`] when the live atom owner
+    /// rejects a plan entry, typically because the atom table is at its cap,
+    /// and [`RelocatableCodecError::BifBinding`] when a canonical MFA the
+    /// payload needs is not registered in this VM. The payload's own shape was
+    /// already validated by [`prepare_relocatable_module`], so a failure here
+    /// is about the target VM rather than the artifact.
     pub fn bind(
         self,
         atoms: &impl AtomLowerer,
@@ -294,6 +309,13 @@ pub enum RelocatableCodecError {
 }
 
 /// Encode one module with a schema-explicit, deterministic relocatable form.
+///
+/// # Errors
+///
+/// Returns [`RelocatableCodecError::AtomNotInPlan`] when the module names an
+/// atom `atom_plan` does not admit, [`RelocatableCodecError::BifSymbolization`]
+/// when `bifs` cannot give a live BIF handle a canonical MFA, and
+/// [`RelocatableCodecError::Etf`] when a literal will not encode.
 pub fn encode_relocatable_module(
     module: &DreamModule,
     atom_plan: &AtomAdmissionPlan,
@@ -314,6 +336,18 @@ pub fn encode_relocatable_module(
 /// payload; it is never read from the IR bytes. `keep_type_facts` is the live
 /// type-fact trust decision made from that directory's source `Type` version
 /// and the current diagnostic policy.
+///
+/// # Errors
+///
+/// Returns any [`RelocatableCodecError`] the payload earns: the header
+/// variants for a foreign or stale artifact, [`RelocatableCodecError::Limit`]
+/// and [`RelocatableCodecError::Truncated`] for a malformed one,
+/// [`RelocatableCodecError::TrailingBytes`] when bytes follow the one declared
+/// module, [`RelocatableCodecError::BifBinding`] when a required MFA is absent
+/// from this VM, and [`RelocatableCodecError::InvalidModule`] when the decoded
+/// module fails structural validation. Every failure here happens before any
+/// live owner is touched, so it is an artifact-retry signal rather than a
+/// module-load failure.
 pub fn prepare_relocatable_module<'a>(
     bytes: &'a [u8],
     bifs: &impl BifResolver,
@@ -357,6 +391,14 @@ pub fn prepare_relocatable_module<'a>(
 }
 
 /// Decode and bind one relocatable module through the prepared boundary.
+///
+/// # Errors
+///
+/// Returns whatever [`prepare_relocatable_module`] or
+/// [`PreparedRelocatableModule::bind`] returns. Because the two phases are
+/// collapsed here, the caller cannot tell a pre-binding validation failure
+/// from a partially-applied binding failure; call the two separately when that
+/// distinction decides whether to retry the artifact.
 pub fn decode_relocatable_module(
     bytes: &[u8],
     atoms: &impl AtomLowerer,

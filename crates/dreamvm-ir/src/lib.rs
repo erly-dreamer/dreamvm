@@ -3889,6 +3889,12 @@ pub trait AtomLowerer {
     /// This is the by-construction / runtime entry: callers using it assert
     /// that the atom is well-formed and the table has headroom. For the
     /// loader / user-bytecode path use [`AtomLowerer::try_lower_atom`].
+    ///
+    /// # Panics
+    ///
+    /// Implementations panic when interning fails, which for a cap-bounded
+    /// atom table means the table is full. Call this only where the atom is
+    /// known good by construction.
     fn lower_atom(&self, atom: &Atom) -> AtomIndex;
 
     /// Intern `atom` and return its in-VM `AtomIndex`, or an
@@ -3899,6 +3905,13 @@ pub trait AtomLowerer {
     /// infallible [`AtomLowerer::lower_atom`]; implementors that wrap a
     /// real, cap-bounded atom table on the loader path override this to
     /// return the typed error instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrError::AtomLowering`] when the live atom owner refuses the
+    /// atom. The default implementation cannot return it: it delegates to the
+    /// panicking [`AtomLowerer::lower_atom`], so an implementor that fronts a
+    /// cap-bounded table has to override this method to get the typed error.
     fn try_lower_atom(&self, atom: &Atom) -> Result<AtomIndex, IrError> {
         Ok(self.lower_atom(atom))
     }
