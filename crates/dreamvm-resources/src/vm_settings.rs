@@ -210,7 +210,7 @@ impl VmSettings {
         *self
             .format_depth
             .lock()
-            .expect("VM settings format-depth lock poisoned") = value
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value
             .map_or(ErrorLoggerFormatDepth::Unset, |term| {
                 ErrorLoggerFormatDepth::Value(OffHeapTerm::detach(term))
             });
@@ -221,7 +221,7 @@ impl VmSettings {
     pub fn format_depth(&self) -> ErrorLoggerFormatDepth {
         self.format_depth
             .lock()
-            .expect("VM settings format-depth lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -426,4 +426,45 @@ fn fallback_ref() -> &'static VmSettings {
     FALLBACK
         .get_or_init(|| Arc::new(VmSettings::new()))
         .as_ref()
+}
+
+// -- Mutex poisoning --------------------------------------------------------
+//
+// A contained panic (BIF, native process, fiber) can land while a scheduler
+// holds one of this module's locks. `resilience.md` ("Mutex poisoning")
+// requires a later acquisition to recover rather than re-raise: these critical
+// sections are plain container operations, so the guarded value still
+// satisfies its own invariants. Resolving the poison with `unwrap` would
+// re-raise the contained panic on whatever thread arrived next, often outside
+// any `catch_unwind`.
+
+#[cfg(test)]
+mod poisoning_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_format_depth_lock_still_reads_and_writes() {
+        let settings = std::sync::Arc::new(VmSettings::new());
+        settings.set_format_depth(Some(30));
+
+        let owner = std::sync::Arc::clone(&settings);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.format_depth.lock().expect("format-depth lock");
+                panic!("poison the format-depth lock");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert!(matches!(
+            settings.format_depth(),
+            ErrorLoggerFormatDepth::Value(_)
+        ));
+        settings.set_format_depth(None);
+        assert!(matches!(
+            settings.format_depth(),
+            ErrorLoggerFormatDepth::Unset
+        ));
+    }
 }

@@ -345,7 +345,10 @@ impl SocketDeliveryWaker {
     /// (no scheduler installed one -- bare-unit tests without a tokio idle
     /// select) is a no-op: the delivery still drains within one bounded park.
     pub fn wake(&self) {
-        let wakers = self.wakers.lock().expect("socket delivery wakers poisoned");
+        let wakers = self
+            .wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for w in wakers.iter() {
             w();
         }
@@ -453,7 +456,7 @@ impl SocketDeliveryRegistry {
     pub fn register_waker(&self, wake: SocketDeliveryWakeFn) {
         self.wakers
             .lock()
-            .expect("socket delivery wakers poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(wake);
     }
 
@@ -480,7 +483,10 @@ impl SocketDeliveryRegistry {
         if !self.accepts_owner(&owner) {
             return None;
         }
-        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        let mut reg = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = reg.next_id;
         reg.next_id += 1;
         reg.sockets.insert(
@@ -518,7 +524,10 @@ impl SocketDeliveryRegistry {
         if !self.accepts_owner(&owner) {
             return false;
         }
-        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        let mut reg = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match reg.sockets.get_mut(&id) {
             Some(s) => {
                 s.active = active.normalized();
@@ -543,7 +552,10 @@ impl SocketDeliveryRegistry {
             return false;
         }
         {
-            let mut reg = self.inner.lock().expect("socket registry poisoned");
+            let mut reg = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.pending_passive.push_back(PendingPassive {
                 owner,
                 socket_term: OffHeapTerm::detach(&socket_term),
@@ -558,7 +570,10 @@ impl SocketDeliveryRegistry {
 
     /// Read the current active mode of a registration, if it exists.
     pub fn active_mode(&self, id: u64) -> Option<ActiveMode> {
-        let reg = self.inner.lock().expect("socket registry poisoned");
+        let reg = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.sockets.get(&id).map(|s| s.active)
     }
 
@@ -567,7 +582,10 @@ impl SocketDeliveryRegistry {
         if !self.accepts_owner(&owner) {
             return false;
         }
-        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        let mut reg = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match reg.sockets.get_mut(&id) {
             Some(s) => {
                 s.owner = owner;
@@ -581,7 +599,7 @@ impl SocketDeliveryRegistry {
     pub fn registration_count(&self) -> usize {
         self.inner
             .lock()
-            .expect("socket registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sockets
             .len()
     }
@@ -598,7 +616,10 @@ impl SocketDeliveryRegistry {
 
     /// Remove a socket from the registry (on close / owner exit).
     pub fn deregister(&self, id: u64) {
-        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        let mut reg = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if reg.sockets.remove(&id).is_some() {
             self.registered_count
                 .store(reg.sockets.len(), Ordering::Relaxed);
@@ -638,15 +659,33 @@ impl SocketDeliveryRegistry {
         }
 
         let mut out = Vec::new();
-        let mut reg = self.inner.lock().expect("socket registry poisoned");
+        let mut reg = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Numeric active-count updates can emit a passive notification without
         // an active reader. Leave notifications for another scheduler queued;
         // pulling them here would lose them just like draining another
         // scheduler's reader channel would.
+        //
+        // Ask `owner_keep` about every queued notification BEFORE removing any
+        // of them. The predicate is caller-supplied code that can panic; a
+        // pop-then-ask loop would unwind with the popped notifications already
+        // gone, and the recovered guard a later caller sees would be silently
+        // short. Deciding first keeps the queue intact through a panic, and the
+        // partition below is infallible.
+        let selected: Vec<bool> = reg
+            .pending_passive
+            .iter()
+            .map(|pending| owner_keep(&pending.owner))
+            .collect();
         let mut keep = VecDeque::new();
-        while let Some(pending) = reg.pending_passive.pop_front() {
-            if owner_keep(&pending.owner) {
+        for (pending, chosen) in std::mem::take(&mut reg.pending_passive)
+            .into_iter()
+            .zip(selected)
+        {
+            if chosen {
                 out.push(PendingDelivery {
                     owner: pending.owner,
                     socket_term: pending.socket_term.into_term(),
@@ -1642,5 +1681,84 @@ mod tests {
         assert!(
             matches!(elements[5].view(), dreamvm_term::ReprView::Binary(data) if data == b"hi")
         );
+    }
+
+    // -- Mutex poisoning ----------------------------------------------------
+    //
+    // A contained panic (BIF, native process, fiber) can land while a
+    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
+    // poisoning") requires a later acquisition to recover rather than
+    // re-raise: these critical sections are plain container operations, so
+    // the guarded value still satisfies its own invariants. Resolving the
+    // poison with `unwrap` would re-raise the contained panic on whatever
+    // thread arrived next, often outside any `catch_unwind`.
+
+    #[test]
+    fn poisoned_registry_locks_do_not_disable_socket_delivery() {
+        let registry = std::sync::Arc::new(test_registry());
+        let owner_pid = test_pid(&registry, 1);
+
+        let owner = std::sync::Arc::clone(&registry);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.inner.lock().expect("registry lock");
+                panic!("poison the socket registry");
+            })
+            .join()
+            .is_err()
+        );
+
+        let id = registry
+            .register(owner_pid, dummy_socket_term(), SocketKind::Tcp)
+            .expect("registration survives the poisoned lock");
+        assert!(registry.active_mode(id).is_some());
+        registry.deregister(id);
+
+        let owner = std::sync::Arc::clone(&registry);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.wakers.lock().expect("waker lock");
+                panic!("poison the waker list");
+            })
+            .join()
+            .is_err()
+        );
+
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&fired);
+        registry.register_waker(std::sync::Arc::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }));
+        registry.waker().wake();
+        assert!(fired.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    // `owner_keep` is caller-supplied code running inside the critical
+    // section, so `drain_where` decides against the intact queue before it
+    // takes the queue apart. A panicking predicate must leave every pending
+    // passive notification queued for the next drain.
+    #[test]
+    fn a_panicking_owner_predicate_loses_no_pending_passive_notification() {
+        let registry = std::sync::Arc::new(test_registry());
+        let owner_pid = test_pid(&registry, 1);
+        assert!(registry.notify_passive(owner_pid.clone(), dummy_socket_term(), SocketKind::Tcp));
+        assert!(registry.notify_passive(owner_pid, dummy_socket_term(), SocketKind::Tcp));
+        let queued_before = registry.pending_passive_count.load(Ordering::Relaxed);
+        assert_eq!(queued_before, 2);
+
+        let owner = std::sync::Arc::clone(&registry);
+        assert!(
+            std::thread::spawn(move || {
+                owner.drain_where(|_| panic!("predicate panics mid-drain"));
+            })
+            .join()
+            .is_err()
+        );
+
+        assert_eq!(
+            registry.pending_passive_count.load(Ordering::Relaxed),
+            queued_before
+        );
+        assert_eq!(registry.drain_where(|_| true).len(), queued_before);
     }
 }

@@ -126,7 +126,10 @@ impl NativeMessageInbox {
     /// waiting acceptor; see [`NATIVE_MESSAGE_SOFT_CAP`].
     pub fn push(&self, to: Pid, msg: OffHeapTerm) {
         let depth = {
-            let mut buf = self.buf.lock().expect("native_message_inbox poisoned");
+            let mut buf = self
+                .buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             buf.push(PidMessage { to, msg });
             buf.len()
         };
@@ -147,7 +150,7 @@ impl NativeMessageInbox {
             let mut buf = self
                 .registered
                 .lock()
-                .expect("native registered-message inbox poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             buf.push(RegisteredMessage { to, msg });
             buf.len()
         };
@@ -186,7 +189,10 @@ impl NativeMessageInbox {
         if self.queued.load(Ordering::Relaxed) == 0 {
             return Vec::new();
         }
-        let mut buf = self.buf.lock().expect("native_message_inbox poisoned");
+        let mut buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let drained = std::mem::take(&mut *buf);
         self.queued.store(buf.len(), Ordering::Relaxed);
         drained
@@ -200,13 +206,22 @@ impl NativeMessageInbox {
             return Vec::new();
         }
 
-        let mut buf = self.buf.lock().expect("native_message_inbox poisoned");
+        let mut buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Ask `keep` about every queued message BEFORE taking ownership of the
+        // buffer. A caller predicate is arbitrary code that can panic; deciding
+        // first means a panic unwinds with the queue still intact, so the
+        // recovered guard a later caller sees has lost nothing. Partitioning
+        // afterwards is infallible.
+        let selected: Vec<bool> = buf.iter().map(|c| keep(&c.to)).collect();
         // Partition in place: matching completions move to `taken`, the rest
         // stay (order-preserving for both, so per-destination FIFO holds).
         let mut taken = Vec::new();
         let mut remain = Vec::with_capacity(buf.len());
-        for c in std::mem::take(&mut *buf) {
-            if keep(&c.to) {
+        for (c, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
+            if chosen {
                 taken.push(c);
             } else {
                 remain.push(c);
@@ -230,7 +245,10 @@ impl NativeMessageInbox {
             return 0;
         }
 
-        let mut buf = self.buf.lock().expect("native_message_inbox poisoned");
+        let mut buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = buf.len();
         buf.retain(|message| !remove(message));
         let removed = before - buf.len();
@@ -248,11 +266,14 @@ impl NativeMessageInbox {
         let mut buf = self
             .registered
             .lock()
-            .expect("native registered-message inbox poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Decide before taking, so a panicking `keep` leaves the queue intact.
+        // See [`Self::drain_where`].
+        let selected: Vec<bool> = buf.iter().map(|message| keep(&message.to)).collect();
         let mut taken = Vec::new();
         let mut remain = Vec::with_capacity(buf.len());
-        for message in std::mem::take(&mut *buf) {
-            if keep(&message.to) {
+        for (message, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
+            if chosen {
                 taken.push(message);
             } else {
                 remain.push(message);
@@ -525,5 +546,87 @@ mod tests {
         let drained = inbox.drain();
         assert_eq!(drained.len(), 1, "push landed in the installed inbox");
         assert_eq!(drained[0].to, test_pid(3));
+    }
+
+    // -- Mutex poisoning ----------------------------------------------------
+    //
+    // A contained panic (BIF, native process, fiber) can land while a
+    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
+    // poisoning") requires a later acquisition to recover rather than
+    // re-raise: these critical sections are plain container operations, so
+    // the guarded value still satisfies its own invariants. Resolving the
+    // poison with `unwrap` would re-raise the contained panic on whatever
+    // thread arrived next, often outside any `catch_unwind`.
+
+    #[test]
+    fn poisoned_buffer_locks_do_not_disable_the_inbox() {
+        let inbox = std::sync::Arc::new(NativeMessageInbox::new());
+
+        let owner = std::sync::Arc::clone(&inbox);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.buf.lock().expect("pid buffer lock");
+                panic!("poison the pid buffer");
+            })
+            .join()
+            .is_err()
+        );
+        inbox.push(test_pid(1), dummy_msg("one"));
+        assert_eq!(inbox.drain().len(), 1);
+
+        let owner = std::sync::Arc::clone(&inbox);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.registered.lock().expect("registered buffer lock");
+                panic!("poison the registered buffer");
+            })
+            .join()
+            .is_err()
+        );
+        let name = erly_symbols::Atom::from_utf8(b"socket_registry").expect("atom");
+        inbox.push_registered(name, dummy_msg("two"));
+        assert_eq!(inbox.drain_registered_where(|_| true).len(), 1);
+    }
+
+    // A caller predicate is arbitrary code that runs inside the critical
+    // section. `drain_where` and `drain_registered_where` therefore decide
+    // against the intact queue before taking it apart, so a panicking
+    // predicate leaves every queued message where a later caller finds it.
+    #[test]
+    fn a_panicking_drain_predicate_loses_no_queued_message() {
+        let inbox = std::sync::Arc::new(NativeMessageInbox::new());
+        inbox.push(test_pid(1), dummy_msg("one"));
+        inbox.push(test_pid(2), dummy_msg("two"));
+
+        let owner = std::sync::Arc::clone(&inbox);
+        assert!(
+            std::thread::spawn(move || {
+                owner.drain_where(|_| panic!("predicate panics mid-drain"));
+            })
+            .join()
+            .is_err()
+        );
+
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox.drain_where(|_| true).len(), 2);
+    }
+
+    #[test]
+    fn a_panicking_registered_drain_predicate_loses_no_queued_message() {
+        let inbox = std::sync::Arc::new(NativeMessageInbox::new());
+        let name = erly_symbols::Atom::from_utf8(b"socket_registry").expect("atom");
+        inbox.push_registered(name.clone(), dummy_msg("one"));
+        inbox.push_registered(name, dummy_msg("two"));
+
+        let owner = std::sync::Arc::clone(&inbox);
+        assert!(
+            std::thread::spawn(move || {
+                owner.drain_registered_where(|_| panic!("predicate panics mid-drain"));
+            })
+            .join()
+            .is_err()
+        );
+
+        assert_eq!(inbox.drain_registered_where(|_| true).len(), 2);
     }
 }

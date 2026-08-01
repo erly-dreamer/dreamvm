@@ -122,7 +122,7 @@ impl Producer {
     pub fn push_message(&self, producer: u32, seq: u32) {
         self.outer
             .lock()
-            .expect("decoupled inbox outer poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Entry::Message { producer, seq });
     }
 
@@ -132,7 +132,7 @@ impl Producer {
     pub fn push_signal(&self, producer: u32, seq: u32, kind: SigKind) {
         self.outer
             .lock()
-            .expect("decoupled inbox outer poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Entry::Signal {
                 producer,
                 seq,
@@ -206,7 +206,10 @@ impl DecoupledInbox {
     ///    so per-producer FIFO survives the fold.
     pub fn ingest(&mut self) {
         let taken: Vec<Entry> = {
-            let mut guard = self.outer.lock().expect("decoupled inbox outer poisoned");
+            let mut guard = self
+                .outer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
         for entry in taken {
@@ -609,5 +612,41 @@ mod tests {
         p.push_message(1, 3);
         ib.ingest();
         assert_eq!(ib.try_receive(|_, s| s == 3), Some(msg(1, 3)));
+    }
+}
+
+// -- Mutex poisoning --------------------------------------------------------
+//
+// A contained panic (BIF, native process, fiber) can land while a scheduler
+// holds one of this module's locks. `resilience.md` ("Mutex poisoning")
+// requires a later acquisition to recover rather than re-raise: these critical
+// sections are plain container operations, so the guarded value still
+// satisfies its own invariants. Resolving the poison with `unwrap` would
+// re-raise the contained panic on whatever thread arrived next, often outside
+// any `catch_unwind`.
+
+#[cfg(test)]
+mod poisoning_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_outer_buffer_does_not_disable_the_inbox() {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+        producer.push_message(1, 1);
+
+        let owner = producer.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.outer.lock().expect("outer buffer lock");
+                panic!("poison the outer buffer");
+            })
+            .join()
+            .is_err()
+        );
+
+        producer.push_message(1, 2);
+        inbox.ingest();
+        assert_eq!(inbox.message_len(), 2);
     }
 }

@@ -115,7 +115,9 @@ type TrapFuture = Pin<Box<dyn Future<Output = TrapResult> + Send + 'static>>;
 /// re-polling on the wake sees the filled slot. This ordering is the anti-latch
 /// invariant; it lives here, once, for every trap producer.
 fn store_and_wake<T>(slot: &Arc<Mutex<Option<T>>>, wake: &SocketDeliveryWaker, data: T) {
-    *slot.lock().expect("trap slot poisoned") = Some(data);
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(data);
     wake.wake();
 }
 
@@ -136,11 +138,19 @@ enum SlotPoll<T> {
 /// store. An empty slot after both checks means the producer ended without
 /// publishing a result.
 fn poll_slot<T>(slot: &Mutex<Option<T>>, is_finished: impl Fn() -> bool) -> SlotPoll<T> {
-    if let Some(data) = slot.lock().expect("trap slot poisoned").take() {
+    if let Some(data) = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
         return SlotPoll::Ready(data);
     }
     if is_finished() {
-        if let Some(data) = slot.lock().expect("trap slot poisoned").take() {
+        if let Some(data) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             return SlotPoll::Ready(data);
         }
         return SlotPoll::Dead;
@@ -839,5 +849,37 @@ mod tests {
         async_bif::clear_current_pid();
         crate::blocking_pool::clear_current();
         drop(reservations);
+    }
+
+    // -- Mutex poisoning ----------------------------------------------------
+    //
+    // A contained panic (BIF, native process, fiber) can land while a
+    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
+    // poisoning") requires a later acquisition to recover rather than
+    // re-raise: these critical sections are plain container operations, so
+    // the guarded value still satisfies its own invariants. Resolving the
+    // poison with `unwrap` would re-raise the contained panic on whatever
+    // thread arrived next, often outside any `catch_unwind`.
+
+    #[test]
+    fn poisoned_trap_slot_still_publishes_its_result() {
+        let slot: std::sync::Arc<std::sync::Mutex<Option<u32>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+
+        let owner = std::sync::Arc::clone(&slot);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.lock().expect("slot lock");
+                panic!("poison the trap slot");
+            })
+            .join()
+            .is_err()
+        );
+
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(9);
+        assert!(matches!(poll_slot(&slot, || true), SlotPoll::Ready(9)));
+        assert!(matches!(poll_slot(&slot, || true), SlotPoll::Dead));
     }
 }

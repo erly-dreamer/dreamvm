@@ -55,7 +55,7 @@ impl EnvStore {
     pub fn get(&self, key: impl AsRef<OsStr>) -> Option<OsString> {
         self.values
             .read()
-            .expect("VM environment lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key.as_ref())
             .cloned()
     }
@@ -64,7 +64,7 @@ impl EnvStore {
     pub fn snapshot(&self) -> Vec<(OsString, OsString)> {
         self.values
             .read()
-            .expect("VM environment lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
@@ -74,7 +74,7 @@ impl EnvStore {
     pub fn put(&self, key: impl Into<OsString>, value: impl Into<OsString>) {
         self.values
             .write()
-            .expect("VM environment lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key.into(), value.into());
     }
 
@@ -82,7 +82,7 @@ impl EnvStore {
     pub fn unset(&self, key: impl AsRef<OsStr>) {
         self.values
             .write()
-            .expect("VM environment lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(key.as_ref());
     }
 }
@@ -162,5 +162,43 @@ mod tests {
                 (OsString::from("VISIBLE"), OsString::from("yes")),
             ]
         );
+    }
+
+    // -- Mutex poisoning ----------------------------------------------------
+    //
+    // A contained panic (BIF, native process, fiber) can land while a
+    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
+    // poisoning") requires a later acquisition to recover rather than
+    // re-raise: these critical sections are plain container operations, so
+    // the guarded value still satisfies its own invariants. Resolving the
+    // poison with `unwrap` would re-raise the contained panic on whatever
+    // thread arrived next, often outside any `catch_unwind`.
+
+    #[test]
+    fn poisoned_value_lock_does_not_disable_the_store() {
+        let store = std::sync::Arc::new(EnvStore::from_pairs([("A", "before")]));
+
+        let owner = std::sync::Arc::clone(&store);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.values.write().expect("write lock");
+                panic!("poison the env lock");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert_eq!(
+            store.get("A").as_deref(),
+            Some(std::ffi::OsStr::new("before"))
+        );
+        store.put("A", "after");
+        assert_eq!(
+            store.get("A").as_deref(),
+            Some(std::ffi::OsStr::new("after"))
+        );
+        assert_eq!(store.snapshot().len(), 1);
+        store.unset("A");
+        assert_eq!(store.get("A"), None);
     }
 }

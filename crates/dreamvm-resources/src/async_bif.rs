@@ -59,25 +59,29 @@ impl AsyncBifVmState {
     /// Write the current-slot pid into this VM's state.  Called by the
     /// Scheduler immediately before dispatching the slot's process.
     pub fn set_current_pid(&self, pid: Pid) {
-        if let Ok(mut slot) = self.current_pid.write() {
-            *slot = Some(pid);
-        }
+        *self
+            .current_pid
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pid);
         self.mark_executing();
     }
 
     /// Clear the current-slot pid in this VM's state.  Called by the
     /// Scheduler immediately after the dispatch slot returns.
     pub fn clear_current_pid(&self) {
-        if let Ok(mut slot) = self.current_pid.write() {
-            *slot = None;
-        }
+        *self
+            .current_pid
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.clear_executing();
     }
 
-    /// Read the current-slot pid.  `None` if no slot is active or the lock
-    /// is poisoned.
+    /// Read the current-slot pid.  `None` if no slot is active.
     pub fn current_pid(&self) -> Option<Pid> {
-        self.current_pid.read().ok().and_then(|g| g.clone())
+        self.current_pid
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// `true` while the owning scheduler is executing a process slot.
@@ -338,5 +342,41 @@ mod tests {
         clear_current_slot();
         assert_eq!(owning_pid_attribution(), None);
         assert!(!vm.is_executing());
+    }
+
+    // -- Mutex poisoning ----------------------------------------------------
+    //
+    // A contained panic (BIF, native process, fiber) can land while a
+    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
+    // poisoning") requires a later acquisition to recover rather than
+    // re-raise: these critical sections are plain container operations, so
+    // the guarded value still satisfies its own invariants. Resolving the
+    // poison with `unwrap` would re-raise the contained panic on whatever
+    // thread arrived next, often outside any `catch_unwind`.
+
+    #[test]
+    fn poisoned_pid_lock_keeps_owner_attribution() {
+        // Silently dropping the write on poison (the pre-fix `if let Ok`)
+        // left `mark_executing` set with no pid, so every socket, TLS, and
+        // native resource allocated during async BIF execution on that
+        // scheduler lost its owner.
+        let state = std::sync::Arc::new(AsyncBifVmState::new());
+
+        let owner = std::sync::Arc::clone(&state);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.current_pid.write().expect("pid lock");
+                panic!("poison the current-pid lock");
+            })
+            .join()
+            .is_err()
+        );
+
+        state.set_current_pid(pid(7));
+        assert_eq!(state.current_pid(), Some(pid(7)));
+        assert!(state.is_executing());
+        state.clear_current_pid();
+        assert_eq!(state.current_pid(), None);
+        assert!(!state.is_executing());
     }
 }

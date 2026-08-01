@@ -43,6 +43,17 @@ reports true. Destructors run inside `catch_unwind` on explicit close and
 natural drop so a panicking `Drop` implementation cannot unwind into the GC or
 `Arc` machinery.
 
+That typed refusal is the second half of this crate's answer to mutex
+poisoning; `resilience.md` ("Mutex poisoning") states the rule. `Resource<T>`
+runs caller-supplied code inside its critical section, so a poisoned value lock
+may be torn and the operation reports `Poisoned`. Every other shared lock here
+guards a critical section that only performs plain container operations, so a
+poisoned guard is recovered with `PoisonError::into_inner` and the operation
+proceeds. Neither half panics: a later acquisition that resolved poison with
+`unwrap` would re-raise a contained BIF or native-process panic on whatever
+scheduler or reactor thread arrived next, turning one process-level
+`rust_panic` into a permanent VM-wide failure.
+
 Callbacks passed to `with_value` hold the resource mutex. They must not reenter
 the same resource, perform long blocking work, or acquire locks in an order
 that can cycle with another holder.
@@ -327,10 +338,13 @@ the auto-connect deduplication set before identity reset. The overload counter
 remains monotonic across later restarts.
 
 The connect queue and its peer-deduplication set recover their plain container
-state after mutex poisoning. Their critical sections never invoke reply
-callbacks or expose a guard, so an unrelated contained panic cannot silently
-disable future dialing; replies still run only after the queue lock is
-released.
+state after mutex poisoning, as every non-`Resource` lock in this crate does.
+Their critical sections never invoke reply callbacks or expose a guard, so an
+unrelated contained panic cannot silently disable future dialing; replies still
+run only after the queue lock is released. Where a critical section must
+consult a caller predicate, as the native-message and socket-delivery drains
+do, it decides against the intact queue before taking the queue apart, so a
+panicking predicate leaves every queued item for the next drain.
 
 Production code reaches these stores through an explicitly installed current-VM
 context or a captured `Arc`. Some stores retain thread-local fallbacks for
@@ -486,7 +500,10 @@ are investigation tools, not behavior switches.
 
 Ordinary tests cover resource close/drop/downcast/poison behavior, per-VM state
 isolation, host-process-wide resource counts, queue routing, active socket modes,
-owner-down hooks, metrics, and environment handling.
+owner-down hooks, metrics, and environment handling. Each module with a shared
+lock carries a test that poisons it from a panicking thread and then drives the
+structure from the survivor, so a reintroduced `unwrap` on a lock result fails
+the suite rather than waiting for a scheduler to hit it in production.
 `tests/nif_resource_lifecycle.rs` exercises counted and owner-tracked resource
 lifecycles, including immediate deregistration,
 concurrent owner changes, exit-versus-registration races, capability

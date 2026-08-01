@@ -456,6 +456,12 @@ impl NativeResourceDomain {
             .finalizers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Check every attachment invariant BEFORE touching `state`. These are
+        // internal-invariant panics (a DREAM assembly bug, not an ordinary-use
+        // failure), and the domain lock recovers from poisoning, so a panic
+        // partway through the mutations would hand the next caller a domain
+        // that counts a scheduler which never attached. Validating first means
+        // the recovered state is always the pre-call state.
         assert!(
             matches!(
                 state.lifecycle,
@@ -463,23 +469,23 @@ impl NativeResourceDomain {
             ),
             "native resource scheduler cannot attach after shutdown begins"
         );
-        state.lifecycle = NativeResourceDomainLifecycle::Running;
-        state.schedulers = state
+        assert!(
+            !(primary && state.primary_attached),
+            "native resource domain can have only one primary scheduler"
+        );
+        let schedulers = state
             .schedulers
             .checked_add(1)
             .expect("native resource scheduler count exhausted");
-        if primary {
-            assert!(
-                !state.primary_attached,
-                "native resource domain can have only one primary scheduler"
-            );
-            state.primary_attached = true;
-        }
         let attachment = state.next_attachment;
-        state.next_attachment = state
-            .next_attachment
+        let next_attachment = attachment
             .checked_add(1)
             .expect("native resource scheduler attachment identity exhausted");
+
+        state.lifecycle = NativeResourceDomainLifecycle::Running;
+        state.schedulers = schedulers;
+        state.primary_attached |= primary;
+        state.next_attachment = next_attachment;
         state.notifiers.push((attachment, Arc::downgrade(&notify)));
         NativeResourceSchedulerLease {
             domain: Arc::clone(self),
@@ -1013,14 +1019,20 @@ fn release_reservation_locked(state: &mut NativeResourceFinalizerState) {
 }
 
 fn cancel_all_monitors_locked(state: &mut NativeResourceFinalizerState) {
+    // Resolve the reservation accounting BEFORE clearing the tables. The
+    // underflow is an internal-invariant panic, and the domain lock recovers
+    // from poisoning, so clearing first would leave the recovered state with
+    // emptied monitor tables and a reservation count that still charges for
+    // them.
     let count = state.monitors.len();
-    state.monitors.clear();
-    state.by_target.clear();
-    state.by_allocation.clear();
-    state.reservations = state
+    let reservations = state
         .reservations
         .checked_sub(count)
         .expect("active native resource monitors must own queue reservations");
+    state.monitors.clear();
+    state.by_target.clear();
+    state.by_allocation.clear();
+    state.reservations = reservations;
     release_idle_queue_storage(state);
 }
 

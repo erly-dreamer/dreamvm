@@ -686,7 +686,10 @@ impl IntrospectReply {
     /// interpreter slot once it has snapshotted its own execution state. A
     /// second `deliver` overwrites (never happens: one request, one serve).
     pub fn deliver(&self, result: Term) {
-        *self.cell.lock().expect("introspect reply cell poisoned") =
+        *self
+            .cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(OffHeapTerm::detach(&result));
     }
 
@@ -696,7 +699,7 @@ impl IntrospectReply {
     pub fn take(&self) -> Option<Term> {
         self.cell
             .lock()
-            .expect("introspect reply cell poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .map(OffHeapTerm::into_term)
     }
@@ -710,7 +713,7 @@ impl IntrospectReply {
     pub fn is_delivered(&self) -> bool {
         self.cell
             .lock()
-            .expect("introspect reply cell poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
     }
 
@@ -969,7 +972,9 @@ impl MigrationOverride {
         }
         let key = LocalMigrationPid::from_pid(pid, &self.identity_domain)?;
         let shard = &self.shards[Self::shard_index(key)];
-        let guard = shard.read().expect("migration override shard poisoned");
+        let guard = shard
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(&key).copied()
     }
 
@@ -981,7 +986,9 @@ impl MigrationOverride {
             return false;
         };
         let shard = &self.shards[Self::shard_index(key)];
-        let mut guard = shard.write().expect("migration override shard poisoned");
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.insert(key, home).is_none() {
             // A new entry: bump the live count so the fast-path guard sees it.
             self.len.fetch_add(1, Ordering::AcqRel);
@@ -1002,7 +1009,9 @@ impl MigrationOverride {
             return true;
         }
         let shard = &self.shards[Self::shard_index(key)];
-        let mut guard = shard.write().expect("migration override shard poisoned");
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.remove(&key).is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
         }
@@ -1079,7 +1088,11 @@ impl<T> Sender<T> {
     /// Enqueue one value. Never blocks beyond acquiring the lock for a single
     /// `Vec::push`.
     pub fn send(&self, value: T) {
-        let mut guard = self.0.queue.lock().expect("cross-sched inbox poisoned");
+        let mut guard = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push(value);
         self.0.queued.fetch_add(1, Ordering::Release);
     }
@@ -1091,7 +1104,11 @@ impl<T> Receiver<T> {
         if self.0.queued.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let mut guard = self.0.queue.lock().expect("cross-sched inbox poisoned");
+        let mut guard = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let drained = std::mem::take(&mut *guard);
         self.0.queued.store(0, Ordering::Release);
         drained
@@ -1323,5 +1340,84 @@ mod tests {
         assert_eq!(got, Term::int(42));
         // Taken once: the cell is now empty again (no double-resume).
         assert!(reply.take().is_none());
+    }
+}
+
+// -- Mutex poisoning --------------------------------------------------------
+//
+// A contained panic (BIF, native process, fiber) can land while a scheduler
+// holds one of this module's locks. `resilience.md` ("Mutex poisoning")
+// requires a later acquisition to recover rather than re-raise: these critical
+// sections are plain container operations, so the guarded value still
+// satisfies its own invariants. Resolving the poison with `unwrap` would
+// re-raise the contained panic on whatever thread arrived next, often outside
+// any `catch_unwind`.
+
+#[cfg(test)]
+mod poisoning_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_channel_lock_does_not_disable_cross_scheduler_delivery() {
+        let (tx, rx) = Channel::<u32>::new();
+        tx.send(1);
+
+        let owner = tx.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.0.queue.lock().expect("queue lock");
+                panic!("poison the cross-sched queue");
+            })
+            .join()
+            .is_err()
+        );
+
+        tx.send(2);
+        assert_eq!(rx.drain(), vec![1, 2]);
+    }
+
+    #[test]
+    fn poisoned_reply_cell_does_not_lose_an_introspection_verdict() {
+        let reply = IntrospectReply::new();
+        reply.deliver(Term::int(7));
+
+        let owner = reply.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.cell.lock().expect("reply cell lock");
+                panic!("poison the reply cell");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert!(reply.is_delivered());
+        assert_eq!(reply.take(), Some(Term::int(7)));
+        assert!(reply.take().is_none());
+    }
+
+    #[test]
+    fn poisoned_override_shard_does_not_misroute_a_migrated_process() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let overrides = std::sync::Arc::new(MigrationOverride::new(domain.clone()));
+        let pid = domain.mint_pid(1, 0).expect("local test pid");
+        assert!(overrides.set(pid.clone(), 3));
+
+        let shard = MigrationOverride::shard_index(
+            LocalMigrationPid::from_pid(&pid, &domain).expect("local key"),
+        );
+        let owner = std::sync::Arc::clone(&overrides);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.shards[shard].write().expect("shard lock");
+                panic!("poison the override shard");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert_eq!(overrides.get(&pid), Some(3));
+        assert!(overrides.remove(&pid));
+        assert_eq!(overrides.get(&pid), None);
     }
 }

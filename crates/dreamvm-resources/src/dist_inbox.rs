@@ -859,7 +859,11 @@ impl DistInboxSender {
     /// data; see [`DIST_INBOX_SOFT_CAP`] for why hard bounding lives upstream.
     pub fn push(&self, event: DistEvent) {
         let depth = {
-            let mut q = self.inner.queue.lock().expect("dist inbox poisoned");
+            let mut q = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             q.push(event);
             let depth = q.len();
             self.inner.queued.store(depth, Ordering::Release);
@@ -890,7 +894,11 @@ impl DistInboxReceiver {
         if self.inner.queued.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let mut queue = self.inner.queue.lock().expect("dist inbox poisoned");
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let events = std::mem::take(&mut *queue);
         self.inner.queued.store(queue.len(), Ordering::Release);
         events
@@ -1268,5 +1276,34 @@ mod tests {
             DistInboxNodeDownCause::SendNetTickFailed.nodedown_reason_atom(),
             "send_net_tick_failed"
         );
+    }
+
+    // -- Mutex poisoning ----------------------------------------------------
+    //
+    // A contained panic (BIF, native process, fiber) can land while a
+    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
+    // poisoning") requires a later acquisition to recover rather than
+    // re-raise: these critical sections are plain container operations, so
+    // the guarded value still satisfies its own invariants. Resolving the
+    // poison with `unwrap` would re-raise the contained panic on whatever
+    // thread arrived next, often outside any `catch_unwind`.
+
+    #[test]
+    fn poisoned_queue_lock_does_not_disable_the_inbox() {
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
+
+        let owner = tx.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.inner.queue.lock().expect("queue lock");
+                panic!("poison the dist queue");
+            })
+            .join()
+            .is_err()
+        );
+
+        tx.push(send_event(1));
+        assert_eq!(rx.drain().len(), 1);
+        assert!(rx.is_empty());
     }
 }

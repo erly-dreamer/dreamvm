@@ -90,7 +90,9 @@ mod on {
             // first recorded event sees a ready store.
             let _ = state();
             {
-                let mut guard = SINK.lock().expect("alias_trace sink poisoned");
+                let mut guard = SINK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *guard = Some(Sink::open(&val));
             }
             ENABLED.store(true, Ordering::Relaxed);
@@ -187,7 +189,9 @@ mod on {
     static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
     fn emit_line(line: &str) {
-        let mut guard = SINK.lock().expect("alias_trace sink poisoned");
+        let mut guard = SINK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_mut() {
             Some(Sink::File(f)) => {
                 let _ = writeln!(f, "{line}");
@@ -203,7 +207,10 @@ mod on {
         let Some(key) = alias.exact_local_identity_key() else {
             return;
         };
-        let mut map = state().timelines.lock().expect("alias_trace map poisoned");
+        let mut map = state()
+            .timelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.entry(key).or_default().push(ev);
     }
 
@@ -269,7 +276,10 @@ mod on {
             return;
         };
         let at = now_us();
-        let mut map = state().timelines.lock().expect("alias_trace map poisoned");
+        let mut map = state()
+            .timelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(v) = map.get_mut(&key) {
             v.push(Event {
                 at_us: at,
@@ -293,7 +303,10 @@ mod on {
             return;
         };
         let at = now_us();
-        let mut map = state().timelines.lock().expect("alias_trace map poisoned");
+        let mut map = state()
+            .timelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(v) = map.get_mut(&key) {
             v.push(Event {
                 at_us: at,
@@ -415,7 +428,10 @@ mod on {
         );
         // Latency from the FIRST event (stage) to this consume.
         let first = {
-            let map = state().timelines.lock().expect("alias_trace map poisoned");
+            let map = state()
+                .timelines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             alias
                 .exact_local_identity_key()
                 .and_then(|key| map.get(&key))
@@ -433,7 +449,10 @@ mod on {
             return;
         };
         let events = {
-            let mut map = state().timelines.lock().expect("alias_trace map poisoned");
+            let mut map = state()
+                .timelines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.remove(&key)
         };
         let Some(events) = events else { return };

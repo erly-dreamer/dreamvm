@@ -71,7 +71,10 @@ impl OsSignalInbox {
     /// Queue one occurrence for this VM.
     pub fn push(&self, signal_name: impl Into<String>) {
         let depth = {
-            let mut events = self.events.lock().expect("OS signal inbox poisoned");
+            let mut events = self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             events.push(OsSignalEvent {
                 signal_name: signal_name.into(),
             });
@@ -85,7 +88,10 @@ impl OsSignalInbox {
         if !self.has_pending() {
             return Vec::new();
         }
-        let mut events = self.events.lock().expect("OS signal inbox poisoned");
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let drained = std::mem::take(&mut *events);
         self.queued.store(0, Ordering::Relaxed);
         drained
@@ -105,7 +111,7 @@ impl OsSignalInbox {
         let mut state = self
             .subscriptions
             .lock()
-            .expect("OS signal subscriptions poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let subscribers = state.subscribers.entry(signal_name.to_owned()).or_default();
         let first_for_signal = subscribers.is_empty();
         if !subscribers.iter().any(|subscriber| subscriber.key == key) {
@@ -132,7 +138,7 @@ impl OsSignalInbox {
         let mut state = self
             .subscriptions
             .lock()
-            .expect("OS signal subscriptions poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pending = std::mem::take(&mut state.pending_arms);
         // Writers hold the same mutex while publishing `true`, so resetting the
         // readiness flag before releasing the guard cannot hide a concurrent
@@ -145,7 +151,7 @@ impl OsSignalInbox {
     pub fn subscribers_for(&self, signal_name: &str) -> Vec<Pid> {
         self.subscriptions
             .lock()
-            .expect("OS signal subscriptions poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .subscribers
             .get(signal_name)
             .map(|subscribers| {
@@ -165,7 +171,7 @@ impl OsSignalInbox {
         let mut state = self
             .subscriptions
             .lock()
-            .expect("OS signal subscriptions poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(subscribers) = state.subscribers.get_mut(signal_name) {
             subscribers.retain(|subscriber| subscriber.key != key);
             if subscribers.is_empty() {
@@ -180,7 +186,7 @@ impl OsSignalInbox {
         let mut state = self
             .subscriptions
             .lock()
-            .expect("OS signal subscriptions poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if enabled {
             state.server_delivery.insert(signal_name.to_owned());
         } else {
@@ -192,7 +198,7 @@ impl OsSignalInbox {
     pub fn server_delivery_enabled(&self, signal_name: &str) -> bool {
         self.subscriptions
             .lock()
-            .expect("OS signal subscriptions poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .server_delivery
             .contains(signal_name)
     }
@@ -201,7 +207,7 @@ impl OsSignalInbox {
     pub fn has_native_subscribers(&self, signal_name: &str) -> bool {
         self.subscriptions
             .lock()
-            .expect("OS signal subscriptions poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .subscribers
             .get(signal_name)
             .is_some_and(|subscribers| !subscribers.is_empty())
@@ -291,5 +297,45 @@ mod tests {
         assert_eq!(subscribers[0].node_atom().as_str(), node.as_str());
         assert!(inbox.prune_subscriber("sigcont", &pid));
         assert!(inbox.subscribers_for("sigcont").is_empty());
+    }
+
+    // -- Mutex poisoning ----------------------------------------------------
+    //
+    // A contained panic (BIF, native process, fiber) can land while a
+    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
+    // poisoning") requires a later acquisition to recover rather than
+    // re-raise: these critical sections are plain container operations, so
+    // the guarded value still satisfies its own invariants. Resolving the
+    // poison with `unwrap` would re-raise the contained panic on whatever
+    // thread arrived next, often outside any `catch_unwind`.
+
+    #[test]
+    fn poisoned_locks_do_not_disable_signal_queueing() {
+        let inbox = std::sync::Arc::new(inbox());
+
+        let owner = std::sync::Arc::clone(&inbox);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.events.lock().expect("event lock");
+                panic!("poison the event queue");
+            })
+            .join()
+            .is_err()
+        );
+        inbox.push("sigterm");
+        assert_eq!(inbox.drain().len(), 1);
+
+        let owner = std::sync::Arc::clone(&inbox);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.subscriptions.lock().expect("subscription lock");
+                panic!("poison the subscription table");
+            })
+            .join()
+            .is_err()
+        );
+        inbox.set_server_delivery("sigterm", true);
+        assert!(inbox.server_delivery_enabled("sigterm"));
+        assert!(inbox.take_pending_arms().is_empty());
     }
 }

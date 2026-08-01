@@ -309,7 +309,7 @@ impl BlockingPoolAccounting {
         *self
             .pool_size
             .read()
-            .expect("blocking-pool ceiling lock is not poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Apply the ceiling selected by this VM's runtime composition.
@@ -320,7 +320,7 @@ impl BlockingPoolAccounting {
         *self
             .pool_size
             .write()
-            .expect("blocking-pool ceiling lock is not poisoned") = pool_size;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pool_size;
     }
 
     /// Number of this VM's DREAM offload closures currently executing.
@@ -783,5 +783,34 @@ mod tests {
             0,
             "closing the VM-owned sender must let idle fallback workers exit"
         );
+    }
+
+    // -- Mutex poisoning ----------------------------------------------------
+    //
+    // A contained panic (BIF, native process, fiber) can land while a
+    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
+    // poisoning") requires a later acquisition to recover rather than
+    // re-raise: these critical sections are plain container operations, so
+    // the guarded value still satisfies its own invariants. Resolving the
+    // poison with `unwrap` would re-raise the contained panic on whatever
+    // thread arrived next, often outside any `catch_unwind`.
+
+    #[test]
+    fn poisoned_ceiling_lock_does_not_disable_pool_sizing() {
+        let accounting = std::sync::Arc::new(BlockingPoolAccounting::with_known_pool_size(8));
+
+        let owner = std::sync::Arc::clone(&accounting);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = owner.pool_size.write().expect("ceiling lock");
+                panic!("poison the ceiling lock");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert_eq!(accounting.pool_size(), Some(8));
+        accounting.configure_pool_size(None);
+        assert_eq!(accounting.pool_size(), None);
     }
 }
