@@ -26,7 +26,7 @@ use dreamvm_error::{ApplyFunContinuation, EtsFoldKind, NativeOutcome};
 
 use crate::error::EtsError;
 use crate::match_spec::{
-    MatchEnv, compile_match_spec, compile_match_spec_cached, term_to_list, vec_to_list,
+    MatchEnv, MatchSpec, compile_match_spec, compile_match_spec_cached, term_to_list, vec_to_list,
 };
 use crate::owner_exit::EtsOwnerExitHook;
 use crate::table::{
@@ -1155,20 +1155,7 @@ impl EtsRegistry {
         //      scan (only the in-range slice, not the whole table).
         //   2. bound KEY: the spec pins the key to a literal -> single lookup.
         //   3. else: full scan.
-        let candidates = match ms
-            .key_range(t.options.keypos)
-            .and_then(|(lo, hi)| t.range_objects(lo, hi))
-        {
-            Some(objs) => objs,
-            None => match ms.bound_key(t.options.keypos) {
-                Some(key) => t.lookup(&key),
-                None => t.tab2list(),
-            },
-        };
-        let results: Vec<Term> = candidates
-            .iter()
-            .filter_map(|obj| ms.run_with_env(obj, &env))
-            .collect();
+        let results = run_spec(t, &ms, &env);
         Ok(vec_to_list(results))
     }
 
@@ -1220,20 +1207,7 @@ impl EtsRegistry {
         // preserve the ascending key order `batch_results` paginates over
         // (range_objects walks the BTree in order; a bound-key lookup is a
         // single key's objects).
-        let candidates = match ms
-            .key_range(t.options.keypos)
-            .and_then(|(lo, hi)| t.range_objects(lo, hi))
-        {
-            Some(objs) => objs,
-            None => match ms.bound_key(t.options.keypos) {
-                Some(key) => t.lookup(&key),
-                None => t.tab2list(),
-            },
-        };
-        let all: Vec<Term> = candidates
-            .iter()
-            .filter_map(|obj| ms.run_with_env(obj, &env))
-            .collect();
+        let all = run_spec(t, &ms, &env);
         // `limit >= 1` is guaranteed above; `try_from` is infallible on 64-bit.
         // Cap (rather than truncate via `as usize`) on the theoretical 32-bit
         // overflow -- `batch_results` clamps with `.min(len)` regardless.
@@ -1297,20 +1271,7 @@ impl EtsRegistry {
         // then full scan. range_objects yields ascending order; the
         // descending-order reverse below still applies, so the result matches a
         // full scan + reverse.
-        let candidates = match ms
-            .key_range(t.options.keypos)
-            .and_then(|(lo, hi)| t.range_objects(lo, hi))
-        {
-            Some(objs) => objs,
-            None => match ms.bound_key(t.options.keypos) {
-                Some(key) => t.lookup(&key),
-                None => t.tab2list(),
-            },
-        };
-        let mut results: Vec<Term> = candidates
-            .iter()
-            .filter_map(|obj| ms.run_with_env(obj, &env))
-            .collect();
+        let mut results = run_spec(t, &ms, &env);
         // For ordered_set, OTP returns results in descending key order.
         // tab2list() for BTree already comes out ascending; reverse to descend.
         // For hash tables the result is identical to select/2 per OTP docs.
@@ -1359,20 +1320,7 @@ impl EtsRegistry {
         // candidate set is a superset the spec re-filters; range_objects yields
         // ascending key order, which the `is_ordered` reverse below turns into
         // the descending order `select_reverse/3` promises.
-        let candidates = match ms
-            .key_range(t.options.keypos)
-            .and_then(|(lo, hi)| t.range_objects(lo, hi))
-        {
-            Some(objs) => objs,
-            None => match ms.bound_key(t.options.keypos) {
-                Some(key) => t.lookup(&key),
-                None => t.tab2list(),
-            },
-        };
-        let mut results: Vec<Term> = candidates
-            .iter()
-            .filter_map(|obj| ms.run_with_env(obj, &env))
-            .collect();
+        let mut results = run_spec(t, &ms, &env);
         if is_ordered {
             results.reverse();
         }
@@ -1911,25 +1859,20 @@ impl EtsRegistry {
         let env = MatchEnv::for_caller(pid_term(self.local_pid(caller)?));
         // Keyed fast paths (see `select`): ordered_set RANGE, then bound KEY,
         // then full scan -- count over the narrowed candidate set.
-        let candidates = match ms
-            .key_range(t.options.keypos)
-            .and_then(|(lo, hi)| t.range_objects(lo, hi))
-        {
-            Some(objs) => objs,
-            None => match ms.bound_key(t.options.keypos) {
-                Some(key) => t.lookup(&key),
-                None => t.tab2list(),
-            },
+        let count = match keyed_candidates(t, &ms) {
+            Some(objs) => objs
+                .iter()
+                .filter(|obj| {
+                    ms.run_with_env(obj, &env)
+                        .map(|r| atom_name_str(&r) == Some("true"))
+                        .unwrap_or(false)
+                })
+                .count() as i64,
+            // `select_count/2` wants a number, not an object graph: the
+            // full-scan path copies nothing out of the table at all.
+            None => t.count_scan(&ms, &env),
         };
-        let count = candidates
-            .iter()
-            .filter(|obj| {
-                ms.run_with_env(obj, &env)
-                    .map(|r| atom_name_str(&r) == Some("true"))
-                    .unwrap_or(false)
-            })
-            .count();
-        Ok(Term::int(count as i64))
+        Ok(Term::int(count))
     }
 
     // -----------------------------------------------------------------------
@@ -2750,6 +2693,40 @@ const SELECT_CONT_TAG: &str = "$dream_ets_cont";
 ///
 /// OTP source: `erl_db_hash.c::match_traverse` -- a chunked traversal returns
 /// `am_EOT` in the continuation slot once `got >= chunk_size` is not reached
+/// The candidate objects a match spec pins by key, or `None` when it pins none
+/// and the query has to scan the table.
+///
+/// Narrowest first, both behaviour-identical to a full scan because each yields
+/// a SUPERSET of matching candidates that the spec then filters:
+///   1. `ordered_set` key RANGE: guards bound the key var, so only the in-range
+///      slice is walked, in ascending key order.
+///   2. bound KEY: the spec pins the key to a literal, so one lookup suffices.
+fn keyed_candidates(t: &Table, ms: &MatchSpec) -> Option<Vec<Term>> {
+    if let Some(objects) = ms
+        .key_range(t.options.keypos)
+        .and_then(|(lo, hi)| t.range_objects(lo, hi))
+    {
+        return Some(objects);
+    }
+    ms.bound_key(t.options.keypos).map(|key| t.lookup(&key))
+}
+
+/// Run `ms` over the table and collect the match-spec results.
+///
+/// A keyed spec runs over the already-copied narrow candidate set; an unkeyed
+/// one scans, running the spec against the table's own stored objects and
+/// copying out only what matched. `ordered_set` results come back in ascending
+/// key order either way.
+fn run_spec(t: &Table, ms: &MatchSpec, env: &MatchEnv) -> Vec<Term> {
+    match keyed_candidates(t, ms) {
+        Some(objects) => objects
+            .iter()
+            .filter_map(|object| ms.run_with_env(object, env))
+            .collect(),
+        None => t.select_scan(ms, env),
+    }
+}
+
 /// before the slots are exhausted.
 fn batch_results(results: Vec<Term>, limit: usize) -> Term {
     if results.is_empty() {

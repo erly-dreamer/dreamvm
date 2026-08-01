@@ -2325,63 +2325,114 @@ impl Table {
     /// OTP source: `erl_db.c::ets_tab2list_1` delegates to per-backend
     /// `db_select_chunk` with a match-all pattern.
     pub(crate) fn tab2list(&self) -> Vec<Term> {
-        // Every ETS read copies table-owned objects into the reading process's arena,
-        // exactly as `lookup` does -- OTP's `copy_struct` out on `ets:select` /
-        // `ets:tab2list` / the whole scan family, matching the per-op copy-out
-        // `erl_db.c` performs in `db_match_traverse`. A plain `.clone()` under
-        // the `unsafe-arena` flip is a WORD copy that SHARES the off-heap cons
-        // cells into the reader's collectable Region; the reader's next GC would
-        // then trace/relocate/reap them out from under the table, so a LATER
-        // scan reads the table EMPTY while a `lookup`-by-key (which copies out)
-        // still finds the row. `copy_into` severs the share -- the independent
-        // copy lives in the reader's arena, the table keeps its off-heap form.
-        // With the snapshot collector, `copy_into` is behaviorally a clone.
+        // Every ETS read copies table-owned objects into the reading process's
+        // arena, exactly as `lookup` does -- OTP's `copy_struct` out on
+        // `ets:select` / `ets:tab2list` / the whole scan family, matching the
+        // per-op copy-out `erl_db.c` performs in `db_match_traverse`.
         let mut arena = Arena::current();
-        // Copy each object OUT into the reader's arena under each per-shard/map
-        // read lock. The borrow of the stored object cannot outlive the guard,
-        // and for ShardedHash each shard's guard is released before the next
-        // shard is locked, so the copy happens inside the locked scope.
         let mut out: Vec<Term> = Vec::new();
+        self.for_each_stored(|o| out.push(o.copy_into(&mut arena)));
+        out
+    }
+
+    /// Visit every stored object in table traversal order, holding each
+    /// backend read lock only for the objects it covers.
+    ///
+    /// The visitor sees the TABLE-OWNED off-heap term, not a copy. It must not
+    /// retain the borrow, and anything it keeps past the visit has to be
+    /// copied into the reader's arena first: a plain `.clone()` under the
+    /// `unsafe-arena` flip is a WORD copy that SHARES the off-heap cons cells
+    /// into the reader's collectable Region, and the reader's next GC would
+    /// then trace, relocate and reap them out from under the table -- a LATER
+    /// scan reads the table EMPTY while a `lookup`-by-key (which copies out)
+    /// still finds the row. `copy_into` severs the share. With the snapshot
+    /// collector `copy_into` is behaviorally a clone.
+    ///
+    /// Order matches `tab2list`: unspecified for the hash backends, ascending
+    /// key order for `ordered_set` (a `ShardedBTree`'s hash-partitioned trees
+    /// are merged before the walk).
+    fn for_each_stored(&self, mut visit: impl FnMut(&Stored)) {
         match &self.storage {
             TableBackend::Hash(l) => {
                 let map = l.read().unwrap();
                 for o in map.values().flatten() {
-                    out.push(o.copy_into(&mut arena));
+                    visit(o);
                 }
             }
             TableBackend::ShardedHash(s) => {
+                // Each shard's guard is released before the next is taken.
                 for shard in s.shards.iter() {
                     let map = shard.read().unwrap();
                     for o in map.values().flatten() {
-                        out.push(o.copy_into(&mut arena));
+                        visit(o);
                     }
                 }
             }
             // ordered_set (BTree + ShardedBTree): a single OTP-style AVL must
             // retain its physical in-order traversal when a stored identity's
-            // visible ordering changes. ShardedBTree still needs a global
-            // merge because its trees are hash-partitioned.
-            // The copy-out runs INSIDE `with_all_btree_read` so the borrows into
-            // the maps do not outlive the read guards.
-            _ => {
-                let ordered: Vec<Term> = self.storage.with_all_btree_read(|view| {
-                    let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
-                        view.maps().iter().flat_map(|m| m.iter()).collect();
-                    if view.maps().len() > 1 {
-                        entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
+            // visible ordering changes. ShardedBTree still needs a global merge
+            // because its trees are hash-partitioned. The walk runs INSIDE
+            // `with_all_btree_read` so the borrows do not outlive the guards;
+            // the merge sorts key/value REFERENCES, copying no terms.
+            _ => self.storage.with_all_btree_read(|view| {
+                let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
+                    view.maps().iter().flat_map(|m| m.iter()).collect();
+                if view.maps().len() > 1 {
+                    entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
+                }
+                for (_, v) in entries {
+                    for o in v {
+                        visit(o);
                     }
-                    let mut acc = Vec::new();
-                    for (_, v) in entries {
-                        for o in v {
-                            acc.push(o.copy_into(&mut arena));
-                        }
-                    }
-                    acc
-                });
-                out.extend(ordered);
-            }
+                }
+            }),
         }
+    }
+
+    /// Run `ms` over every object in the table, returning only the match-spec
+    /// results, each copied into the reader's arena.
+    ///
+    /// The full-scan counterpart to the keyed `lookup` / `range_objects` paths.
+    /// Unlike `tab2list` + filter it never copies an object the spec rejects,
+    /// so a selective spec pays for its matches rather than for the table.
+    ///
+    /// OTP source: `erl_db.c::db_match_traverse` runs the compiled program
+    /// against the stored DbTerm and copies only the match result out.
+    pub(crate) fn select_scan(
+        &self,
+        ms: &crate::match_spec::MatchSpec,
+        env: &crate::match_spec::MatchEnv,
+    ) -> Vec<Term> {
+        let mut arena = Arena::current();
+        let mut out: Vec<Term> = Vec::new();
+        self.for_each_stored(|o| {
+            if let Some(result) = ms.run_with_env(o, env) {
+                // The body may return a bound variable, which shares the
+                // table's off-heap cells; copy before it escapes the guard.
+                out.push(result.copy_into(&mut arena));
+            }
+        });
         out
+    }
+
+    /// Count the objects whose match-spec body evaluates to the atom `true`.
+    ///
+    /// `select_count/2` needs no object graph at all, so nothing is copied.
+    ///
+    /// OTP source: `erl_db.c::ets_select_count_2` counts `am_true` match
+    /// results without building a result list.
+    pub(crate) fn count_scan(
+        &self,
+        ms: &crate::match_spec::MatchSpec,
+        env: &crate::match_spec::MatchEnv,
+    ) -> i64 {
+        let mut count: i64 = 0;
+        self.for_each_stored(|o| {
+            if ms.run_with_env(o, env).is_some_and(|r| is_true_atom(&r)) {
+                count += 1;
+            }
+        });
+        count
     }
 
     // -----------------------------------------------------------------------
@@ -2843,16 +2894,19 @@ impl Table {
                     return Ok(None); // '$end_of_table'
                 }
                 // ordered_set: slot I is the I-th object in ascending GLOBAL
-                // key order. Collect every shard's entries, sort by OrderedKey
-                // (shards are hash-partitioned, so concatenation is not yet
-                // global-ordered), then pick the I-th.
+                // key order. Shards are hash-partitioned, so concatenating them
+                // is not yet global-ordered. Only the I-th element is wanted,
+                // though, so partition around it rather than ordering the whole
+                // table: `select_nth_unstable_by` is linear on average where a
+                // full sort is `N log N`, and one slot read has no use for the
+                // order of the other N-1 keys. Keys are unique across shards (a
+                // key hashes to exactly one shard), so the partition point is
+                // unambiguous.
                 let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
                     guards.iter().flat_map(|g| g.iter()).collect();
-                entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
-                entries
-                    .into_iter()
-                    .nth(slot_idx as usize)
-                    .map(|(_, v)| v.clone())
+                let (_, (_, objects), _) = entries
+                    .select_nth_unstable_by(slot_idx as usize, |(a, _), (b, _)| (*a).cmp(*b));
+                Some((*objects).clone())
             }
         };
         Ok(Some(

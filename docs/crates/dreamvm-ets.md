@@ -131,6 +131,15 @@ payload-bearing reference. A weak same-VM index permits ETF-round-tripped
 references to reattach only while that payload remains live, and removes its
 entry immediately when the payload is dropped.
 
+Matching runs against the table's own storage, not against a copy of it. A
+match-spec query with no key to narrow on walks the stored objects under the
+backend read locks and copies out only what the spec produced, so a selective
+`select` pays for its matches rather than for the table, and `select_count`
+copies nothing at all. The result of a match-spec body can share the table's
+off-heap cells (`['$_']` returns the stored object), so it is copied into the
+reader's arena before it escapes the lock; that is the same copy-out the rule
+above describes, just applied to the result instead of the candidate.
+
 The `Stored` wrapper makes the copy-in boundary explicit. It can only be built
 or mutated through helpers that detach terms into table-owned storage. Read
 paths return ordinary `Term` values after copying out, so process collection
