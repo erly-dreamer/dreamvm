@@ -38,12 +38,24 @@ material blobs. It does not compile, publish, or execute code.
   `ArtifactFunctionSymbol`: typed declaration identity and deterministic,
   portable linker names for definitions inside one exact artifact.
 - An independently versioned diagnostic identity and source-attribution
-  vocabulary shared by native producers and maintainer tools. Diagnostic
-  records do not extend the runtime ABI or object manifest.
+  vocabulary plus a bounded canonical diagnostic-record codec shared by native
+  producers and maintainer tools. Definition records retain typed lowering
+  recipes, source sites, semantic decisions, content-addressed CLIF and machine
+  evidence, placement, ranges, and relocations with exact backend encodings.
+  Every durable record embeds an exact producer contract so an inspector can
+  recover compiler, target, codegen, runtime, capability, and ABI provenance.
+  An optional persistent artifact key names only the static comparison
+  contract. It never claims to have produced live JIT bytes. Rejection records
+  retain a typed product, phase, and reason. Diagnostic records do not extend
+  the runtime ABI or object manifest.
 - Typed rejection of `BeamSourceIdentity::Synthetic` for persistent artifacts;
   `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
 - Target representation and a typed support result for the initial baseline
   x86_64 Linux ELF profile.
+- A host-detected CPU profile names the detector and carries its complete
+  effective ISA flags without fabricating a CPU model. This is diagnostic
+  producer vocabulary only for now; the initial static target support decision
+  rejects it.
 - Safe, inert static entry, material, and catalog descriptors plus a
   deterministic manifest-to-linker-symbol projection, including one canonical
   generated catalog root per artifact. Validation decodes the embedded
@@ -130,6 +142,9 @@ material blobs. It does not compile, publish, or execute code.
   a process-global counter. A shared fused SCC body uses its minimum member
   entry label, not the requested head, as its order-independent identity.
 - Unsupported target profiles return structured reasons.
+- Canonical keys distinguish baseline, explicitly named native CPU, and
+  host-detected feature profiles. The host-detected form round-trips its named
+  detector and effective ISA flags but remains outside static target support.
 - Static catalog plans and descriptors are passive values. Plans project
   validated catalog definitions and typed materials to canonical symbols,
   definition identities, and dense ordinals. Descriptors carry the embedded
@@ -142,6 +157,27 @@ material blobs. It does not compile, publish, or execute code.
   Dense definition-local IDs join Cranelift source locations to a table of
   exact BEAM offsets or compiler-generated semantic categories. Cranelift's
   unattributed value remains reserved rather than being mislabeled.
+- The diagnostic codec accepts durable raw-BEAM records only. It has its own
+  magic, schema and encoding versions, little-endian canonical form, hard
+  decode bounds, canonical producer provenance with a neutral SHA-256
+  fingerprint, optional canonical artifact-key comparison, and content hashes.
+  Decode rejects unknown tags, nonzero reserved fields, synthetic persistence,
+  producer/backend/source disagreement, comparison/source disagreement,
+  and a missing or digest-mismatched static comparison key. Producer dimensions
+  record the effective backend configuration for both products and may differ
+  from the comparison key's canonical inputs when that key implies pinned
+  defaults. Those differences remain visible rather than changing artifact
+  identity. Decode also rejects noncanonical recipes and navigation, sparse
+  source tables, invalid machine ranges and relocations, missing exact backend
+  relocation kinds, dangling type-fact references, evidence hash mismatches,
+  truncation, and trailing bytes.
+- Schema 1 records Cranelift's exact `frame_to_fp_offset` and requires an empty
+  Cranelift stackslot inventory. A producer that observes a stackslot rejects
+  capture or upgrades the schema rather than silently discarding evidence.
+- A finalized live address is optional navigation evidence within the captured
+  product. It is excluded from canonical CLIF and semantic-decision comparison
+  so address-space layout randomization and code-arena placement cannot create
+  false AOT/JIT differences.
 - The layer checker and workspace gate pass.
 
 ## Performance budget
@@ -179,7 +215,10 @@ material blobs. It does not compile, publish, or execute code.
   independent.
 - Diagnostic tests: prove matched AOT/JIT definitions share one durable join
   identity, synthetic definitions do not, and dense Cranelift source IDs
-  resolve BEAM versus compiler-generated origins without aliasing.
+  resolve BEAM versus compiler-generated origins without aliasing. Round-trip
+  full live and static definition records plus rejection records, then damage
+  every header, ordering, bound, attribution, and content-address axis that the
+  strict decoder protects.
 - Negative tests: reject Synthetic persistence and every unsupported initial
   target/profile.
 - Differential tests against C BEAM: not applicable because this crate neither
@@ -189,6 +228,6 @@ material blobs. It does not compile, publish, or execute code.
 ## Runtime stance
 
 Synchronous and sans-I/O. The crate allocates only while constructing or
-decoding value-owned artifact keys and manifests. It performs no async work,
-global registration, native invocation, object loading, or executable-memory
-management.
+decoding value-owned artifact keys, manifests, and diagnostic records. It
+performs no async work, global registration, native invocation, object loading,
+or executable-memory management.

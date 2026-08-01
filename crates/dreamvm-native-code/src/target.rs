@@ -34,6 +34,13 @@ pub enum CpuProfile {
         /// Compiler-reported CPU name.
         cpu_name: String,
     },
+    /// Features detected by a named host detector that exposes no CPU model.
+    ///
+    /// The complete effective feature set remains in [`TargetSpec::isa_flags`].
+    HostDetected {
+        /// Detector implementation that produced the effective ISA flags.
+        detector: String,
+    },
 }
 
 /// Complete target dimensions that may affect emitted machine code.
@@ -176,6 +183,15 @@ mod tests {
         };
         assert!(matches!(
             native.support(),
+            Err(UnsupportedTarget::CpuProfile(_))
+        ));
+
+        let mut detected = baseline.clone();
+        detected.cpu_profile = CpuProfile::HostDetected {
+            detector: "cranelift-native".to_owned(),
+        };
+        assert!(matches!(
+            detected.support(),
             Err(UnsupportedTarget::CpuProfile(_))
         ));
 

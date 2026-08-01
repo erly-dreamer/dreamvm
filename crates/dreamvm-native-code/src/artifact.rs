@@ -260,6 +260,10 @@ impl PersistentArtifactKey {
                 out.u8(2);
                 out.string(cpu_name);
             }
+            CpuProfile::HostDetected { detector } => {
+                out.u8(3);
+                out.string(detector);
+            }
         }
         out.string_map(&target.isa_flags);
 
@@ -358,6 +362,9 @@ impl PersistentArtifactKey {
             1 => CpuProfile::Baseline,
             2 => CpuProfile::Native {
                 cpu_name: decoder.string("native CPU name")?,
+            },
+            3 => CpuProfile::HostDetected {
+                detector: decoder.string("host CPU detector")?,
             },
             tag => {
                 return Err(ArtifactKeyDecodeError::UnknownTag {
@@ -817,6 +824,21 @@ mod tests {
             cpu_name: "znver4".to_owned(),
         };
         assert_ne!(baseline.digest(), key(native_dimensions).digest());
+
+        let mut host_dimensions = dimensions(false);
+        host_dimensions.target.cpu_profile = CpuProfile::HostDetected {
+            detector: "cranelift-native".to_owned(),
+        };
+        host_dimensions
+            .target
+            .isa_flags
+            .insert("has_avx2".to_owned(), "true".to_owned());
+        let host = key(host_dimensions);
+        assert_ne!(baseline.digest(), host.digest());
+        assert_eq!(
+            PersistentArtifactKey::decode_canonical(&host.canonical_bytes()),
+            Ok(host)
+        );
 
         let mut target_dimensions = dimensions(false);
         target_dimensions.target.triple = "aarch64-unknown-linux-gnu".to_owned();

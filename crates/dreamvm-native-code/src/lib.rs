@@ -60,9 +60,9 @@
 //!   remain at actual call sites in the finished object.
 //! - [`ArtifactFunctionSymbol`] derives a deterministic, portable linker name
 //!   from an exact artifact digest and stable local function identity.
-//! - [`NativeDiagnosticDefinition`] and [`NativeSourceLocation`] identify one
-//!   definition and attribute its emitted code without extending the runtime
-//!   manifest or native ABI.
+//! - [`NativeDiagnosticRecord`] persists definition, rejection, semantic
+//!   decision, source-attribution, and compiler evidence without extending the
+//!   runtime manifest or native ABI.
 //! - [`TargetSpec::support`] classifies a target against the initial contract.
 //! - [`StaticArtifactRegistration`] is an inert description of statically linked
 //!   text; it installs no registry and calls no entry.
@@ -109,9 +109,18 @@ pub use artifact::{
     PersistentArtifactKey, RuntimeIdentity,
 };
 pub use diagnostics::{
-    NATIVE_DIAGNOSTIC_SCHEMA_VERSION, NativeDiagnosticDefinition, NativeDiagnosticMfa,
-    NativeDiagnosticProduct, NativeSourceId, NativeSourceLocation, NativeSourceSite,
-    SharedNativeDefinitionIdentity, SyntheticSourceKind,
+    NATIVE_DIAGNOSTIC_ENCODING_VERSION, NATIVE_DIAGNOSTIC_SCHEMA_VERSION, NativeCodePlacement,
+    NativeCompilerEvidence, NativeDefinitionDiagnostic, NativeDiagnosticArtifactKey,
+    NativeDiagnosticBackend, NativeDiagnosticBytes, NativeDiagnosticCallingConvention,
+    NativeDiagnosticDecodeLimits, NativeDiagnosticDefinition, NativeDiagnosticError,
+    NativeDiagnosticMfa, NativeDiagnosticProducerIdentity, NativeDiagnosticProduct,
+    NativeDiagnosticRecord, NativeDiagnosticRelocation, NativeDiagnosticRelocationKind,
+    NativeDiagnosticRelocationTarget, NativeDiagnosticText, NativeDiagnosticValue,
+    NativeEmissionRecipe, NativeExitKind, NativeGuardDisposition, NativeGuardKind,
+    NativeMachineSourceRange, NativeRejectionDiagnostic, NativeRejectionPhase,
+    NativeRejectionReason, NativeSemanticDecision, NativeSourceId, NativeSourceLocation,
+    NativeSourceSite, NativeTypeFact, NativeTypeFactId, SharedNativeDefinitionIdentity,
+    SyntheticSourceKind,
 };
 pub use helper::{
     FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, HelperTableError, NativeHelper,
