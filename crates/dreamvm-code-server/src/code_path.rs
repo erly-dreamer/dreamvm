@@ -412,6 +412,11 @@ pub struct CodePath {
     /// OTP's device-based file protocol. Clones share the store; independently
     /// constructed code paths do not.
     materializations: Arc<EmbeddedMaterializationStore>,
+    /// `.ez` container bytes retained across lookups, revalidated by file
+    /// length and modification time. Shared by clones on the same terms as
+    /// `materializations`, so a resolver handed around the VM reads one
+    /// archive revision once rather than once per module.
+    archives: Arc<ez_archive::ArchiveCache>,
 }
 
 impl Default for CodePath {
@@ -422,6 +427,7 @@ impl Default for CodePath {
             embedded_archives: Vec::new(),
             boot_image: None,
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
+            archives: Arc::new(ez_archive::ArchiveCache::default()),
         }
     }
 }
@@ -494,6 +500,7 @@ impl CodePath {
             embedded_archives: Vec::new(),
             boot_image: None,
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
+            archives: Arc::new(ez_archive::ArchiveCache::default()),
         }
     }
 
@@ -550,6 +557,7 @@ impl CodePath {
             embedded_archives: Vec::new(),
             boot_image: None,
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
+            archives: Arc::new(ez_archive::ArchiveCache::default()),
         }
     }
 
@@ -829,7 +837,8 @@ impl CodePath {
     /// interiors, registered embedded archives, and the escript primary
     /// archive.
     pub fn is_valid_path_entry(&self, dir: &Path) -> bool {
-        path_entry_exists(dir)
+        dir.is_dir()
+            || ez_archive::archive_dir_exists(&self.archives, dir)
             || self.embedded_archives().any(|archive| {
                 matches!(
                     archive.metadata(dir),
@@ -1006,7 +1015,7 @@ impl CodePath {
             // containing an archive component). Check whether the archive exists
             // and contains the module.
             if let Ok(Some(resolved)) =
-                ez_archive::resolve_module_from_archive_entry(dir, module.as_str())
+                ez_archive::resolve_module_from_archive_entry(&self.archives, dir, module.as_str())
             {
                 return Some(resolved.filename);
             }
@@ -1105,7 +1114,11 @@ impl CodePath {
             }
 
             // Case 2: .ez archive entry.
-            match ez_archive::resolve_module_from_archive_entry(dir, module.as_str()) {
+            match ez_archive::resolve_module_from_archive_entry(
+                &self.archives,
+                dir,
+                module.as_str(),
+            ) {
                 Ok(Some(resolved)) => {
                     trace_success("ez_archive", resolved.bytes.len());
                     return Ok(Some(ResolvedModule {
@@ -1186,7 +1199,9 @@ impl CodePath {
             // a direct `.ez` entry (whose matched entry name is relative to the
             // archive root) and a `.ez/<app>/ebin` entry (whose prefix is
             // already in the dir) come back in the same shape.
-            if let Some(resolved) = ez_archive::where_is_file_in_archive(dir, filename) {
+            if let Some(resolved) =
+                ez_archive::where_is_file_in_archive(&self.archives, dir, filename)
+            {
                 return Some(resolved);
             }
         }
@@ -1199,22 +1214,19 @@ impl CodePath {
         //
         // Surfaced by docs/process/fresh-eyes-v4-findings.md F8.
         //
-        // TODO(perf, v4 F10 carry-over): `enumerate_archive_ebin_dirs` opens
-        // the zip once; the inner `read_entry_from_zip` call opens it again per
-        // ebin dir. For a rebar3 archive with ~10 ebin dirs that is 11 zip
-        // opens per `where_is_file` invocation. Fix: cache the ebin dir list
-        // on `CodePath` and consider caching a per-ebin-dir file set so the
-        // inner lookup is a hash hit, not a full zip reparse. See
-        // fresh-eyes-v5-findings.md F14 / v4 F10.
-        if let Some((archive_path, _)) = &self.primary_archive {
-            for ebin_dir in self.enumerate_archive_ebin_dirs() {
+        // One central-directory parse answers the whole scan. The previous
+        // shape called `enumerate_archive_ebin_dirs` (one parse) and then
+        // `read_entry_from_zip` per candidate ebin dir (one parse each), so a
+        // rebar3 escript with ten ebin dirs paid eleven parses of the same
+        // immutable bytes per `where_is_file` call. Carried as a TODO from the
+        // v4 / v5 fresh-eyes rounds; no cache is needed, only one open.
+        if let Some((archive_path, bytes)) = &self.primary_archive {
+            let start = find_zip_start(bytes).unwrap_or(0);
+            let zip = zip::ZipArchive::new(Cursor::new(&bytes[start..])).ok()?;
+            let names: std::collections::HashSet<&str> = zip.file_names().collect();
+            for ebin_dir in collect_ebin_dirs_from_names(names.iter().copied()) {
                 let virtual_path = format!("{ebin_dir}/{filename}");
-                if read_entry_from_zip(
-                    self.primary_archive.as_ref().map(|(_, b)| b.as_slice())?,
-                    &virtual_path,
-                )
-                .is_some()
-                {
+                if names.contains(virtual_path.as_str()) {
                     return Some(archive_path.join(&virtual_path));
                 }
             }
@@ -1241,20 +1253,28 @@ impl CodePath {
 /// the first hyphen onward (so `kernel-9.2` becomes `kernel`).
 ///
 /// Returns an empty string if the entry has no recognisable name component.
-fn entry_app_name(entry: &Path) -> String {
-    let basename = entry.file_name().map(|s| s.to_string_lossy().to_string());
-    let raw = match basename.as_deref() {
-        Some("ebin") => entry
+fn entry_app_name(entry: &Path) -> std::borrow::Cow<'_, str> {
+    let basename = entry.file_name().map(OsStr::to_string_lossy);
+    let raw = match basename {
+        Some(name) if name == "ebin" => entry
             .parent()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        Some(other) => other.to_string(),
-        None => String::new(),
+            .and_then(Path::file_name)
+            .map(OsStr::to_string_lossy)
+            .unwrap_or(std::borrow::Cow::Borrowed("")),
+        Some(name) => name,
+        None => std::borrow::Cow::Borrowed(""),
     };
-    raw.split_once('-')
-        .map(|(prefix, _)| prefix.to_string())
-        .unwrap_or(raw)
+    match raw {
+        std::borrow::Cow::Borrowed(raw) => {
+            std::borrow::Cow::Borrowed(raw.split_once('-').map_or(raw, |(prefix, _)| prefix))
+        }
+        std::borrow::Cow::Owned(mut raw) => {
+            if let Some(hyphen) = raw.find('-') {
+                raw.truncate(hyphen);
+            }
+            std::borrow::Cow::Owned(raw)
+        }
+    }
 }
 
 /// Expand an `ERL_LIBS` value into the `<app>/ebin` directories that exist.
@@ -1280,7 +1300,7 @@ fn expand_erl_libs(erl_libs: &OsStr) -> Vec<PathBuf> {
 /// [`CodePath::is_valid_path_entry`] when a code path is in hand -- it also
 /// accepts embedded and primary-archive virtual directories.
 pub fn path_entry_exists(dir: &Path) -> bool {
-    dir.is_dir() || ez_archive::archive_dir_exists(dir)
+    dir.is_dir() || ez_archive::archive_dir_exists(&ez_archive::ArchiveCache::default(), dir)
 }
 
 /// One candidate application bundle inside a library directory.
@@ -1380,9 +1400,9 @@ fn bundle_ebin_dir(lib_dir: &Path, bundle: &LibraryBundle) -> Option<PathBuf> {
         candidates.push(archive.join(&bundle.name).join("ebin"));
     }
     candidates.push(archive.join(base).join("ebin"));
-    candidates
-        .into_iter()
-        .find(|candidate| ez_archive::archive_dir_exists(candidate))
+    candidates.into_iter().find(|candidate| {
+        ez_archive::archive_dir_exists(&ez_archive::ArchiveCache::default(), candidate)
+    })
 }
 
 /// Expand programmatic library directories into their `<app>/ebin` children.
@@ -1441,13 +1461,26 @@ fn collect_ebin_dirs_from_zip(bytes: &[u8]) -> Vec<String> {
         Ok(z) => z,
         Err(_) => return Vec::new(),
     };
+    collect_ebin_dirs_from_names(zip.file_names())
+}
+
+/// The `<app>/ebin` prefixes present among already-enumerated ZIP entry names.
+///
+/// Split out so a caller that has already parsed the central directory can
+/// reuse it rather than reopening the archive.
+fn collect_ebin_dirs_from_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut ebin_dirs = std::collections::BTreeSet::new();
-    for name in zip.file_names() {
-        // Match entries of the form `<app>/ebin/` or `<app>/ebin/<file>`.
-        // Split on '/' and check that the second component is "ebin".
-        let parts: Vec<&str> = name.splitn(3, '/').collect();
-        if parts.len() >= 2 && parts[1] == "ebin" && !parts[0].is_empty() {
-            ebin_dirs.insert(format!("{}/ebin", parts[0]));
+    for name in names {
+        // Match entries of the form `<app>/ebin/` or `<app>/ebin/<file>`:
+        // the second component must be `ebin`. Walking the split without
+        // collecting keeps a large escript archive from allocating a vector
+        // per entry.
+        let mut parts = name.split('/');
+        let Some(app) = parts.next().filter(|app| !app.is_empty()) else {
+            continue;
+        };
+        if parts.next() == Some("ebin") {
+            ebin_dirs.insert(format!("{app}/ebin"));
         }
     }
     ebin_dirs.into_iter().collect()

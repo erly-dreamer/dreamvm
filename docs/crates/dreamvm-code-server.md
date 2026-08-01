@@ -188,7 +188,20 @@ entry exist instead of a separate metadata probe. Splitting on components
 rather than on the rendered string means a trailing separator names the same
 entry, which is what OTP's `filename:join([Dir])` normalization guarantees
 before any entry reaches the loader. `which`, `resolve_module`,
-and `where_is_file` use the same precedence. The embedded facade also exposes file reads, directory listings,
+and `where_is_file` use the same precedence.
+
+A `.ez` container is read and parsed once per on-disk revision and held open
+for later lookups, shared by clones of the code path. A ZIP's central directory
+lives at its end, so serving one member needs the whole container; reading and
+reparsing it per module made resolving an application's own modules quadratic
+in the archive. A cached container is reused only while its length and
+modification time are unchanged, so replacing an archive is picked up on the
+next lookup -- OTP's `erl_prim_loader` keeps the same handle but requires the
+user to reset the code path after replacing an archive on disk, and DREAM does
+not. The escript primary archive is likewise parsed once per `where_is_file`
+call rather than once per candidate `ebin` directory.
+
+The embedded facade also exposes file reads, directory listings,
 metadata, ownership checks, and VM-owned host-path materialization for
 `erl_prim_loader` and the BEAM file APIs. Materialization is lazy, concurrent
 opens of unchanged content reuse one file, and replacement content gets a new

@@ -27,8 +27,11 @@
 //! expose a public type to downstream crates beyond what the code path needs;
 //! all functions are `pub(crate)`.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::archive_entry::read_archive_entry;
 use crate::code_path::{ModuleReadError, ModuleSourceKind};
@@ -36,6 +39,165 @@ use crate::code_path::{ModuleReadError, ModuleSourceKind};
 pub(crate) struct ResolvedArchiveModule {
     pub(crate) filename: PathBuf,
     pub(crate) bytes: Vec<u8>,
+}
+
+/// The identity a cached archive is validated against before reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArchiveStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// Owns an `Arc` clone of the container bytes so the cached [`zip::ZipArchive`]
+/// is not self-referential. Derefs to the slice, satisfying `Cursor`'s
+/// `AsRef<[u8]>` bound. Same shape as `embedded::BlobBytes`.
+#[derive(Clone)]
+pub(crate) struct ContainerBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ContainerBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// A `.ez` container read and parsed once per on-disk revision.
+pub(crate) type CachedContainer = zip::ZipArchive<Cursor<ContainerBytes>>;
+
+/// One cache slot: the file identity the container was read at, and the shared
+/// parsed container itself.
+type CacheSlot = (ArchiveStamp, Arc<Mutex<CachedContainer>>);
+
+/// `.ez` containers held open across lookups, revalidated by file identity.
+///
+/// Every entry read from a `.ez` needs the whole container: a ZIP's central
+/// directory lives at its end, so a member cannot be read without the file.
+/// Reading and reparsing per module made resolving an application's own modules
+/// quadratic in the archive -- 200 modules out of a 5 MB archive cost 62 ms
+/// against 0.5 ms for the same modules as loose files.
+///
+/// OTP holds the same shared handle: `erl_prim_loader` opens an archive once
+/// and keeps the `PrimZip` in its state. Its invalidation is coarser than this
+/// one -- `lib/kernel/src/code.erl`'s archive documentation tells the user to
+/// reset the code path "possibly to the same path as before, to trigger the
+/// directory resolution update" after changing an archive on disk. DREAM needs
+/// no such instruction: a cached container is reused only while its length and
+/// modification time are unchanged, so replacing the file is picked up on the
+/// next lookup. The saved work is the read and the parse, not the `stat`.
+///
+/// Clones of a [`CodePath`](crate::CodePath) share one cache, on the same terms
+/// as the embedded-materialization store.
+#[derive(Default)]
+pub(crate) struct ArchiveCache {
+    entries: Mutex<HashMap<PathBuf, CacheSlot>>,
+}
+
+impl std::fmt::Debug for ArchiveCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The parsed containers are not debug-printable and their contents are
+        // not part of a code path's identity; report only how many are held.
+        let held = self.entries.lock().map_or(0, |entries| entries.len());
+        formatter
+            .debug_struct("ArchiveCache")
+            .field("containers", &held)
+            .finish()
+    }
+}
+
+impl ArchiveCache {
+    /// The parsed container at `archive_path`, opened at most once per on-disk
+    /// revision.
+    ///
+    /// `Ok(None)` is a clean absence: no container there, or the path names
+    /// something that cannot be one. Any other I/O failure is returned, so a
+    /// permission or hardware error is never mistaken for a miss. A container
+    /// that exists but does not parse as a ZIP is reported as a typed archive
+    /// error by the caller that has the entry name to report with it.
+    fn open(
+        &self,
+        archive_path: &Path,
+    ) -> Result<Option<Arc<Mutex<CachedContainer>>>, ContainerError> {
+        let stamp = match std::fs::metadata(archive_path) {
+            Ok(metadata) if metadata.is_file() => ArchiveStamp {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+            Ok(_) => return Ok(None),
+            Err(error) if clean_container_miss(error.kind()) => return Ok(None),
+            Err(error) => return Err(ContainerError::Io(error)),
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((cached, container)) = entries.get(archive_path)
+            && *cached == stamp
+        {
+            return Ok(Some(Arc::clone(container)));
+        }
+        let bytes = match std::fs::read(archive_path) {
+            Ok(bytes) => ContainerBytes(Arc::new(bytes)),
+            Err(error) if clean_container_miss(error.kind()) => {
+                entries.remove(archive_path);
+                return Ok(None);
+            }
+            Err(error) => return Err(ContainerError::Io(error)),
+        };
+        let parsed = zip::ZipArchive::new(Cursor::new(bytes)).map_err(ContainerError::Zip)?;
+        let container = Arc::new(Mutex::new(parsed));
+        entries.insert(archive_path.to_path_buf(), (stamp, Arc::clone(&container)));
+        Ok(Some(container))
+    }
+
+    /// Run `read` against the parsed container, if there is one.
+    fn with_container<T>(
+        &self,
+        archive_path: &Path,
+        read: impl FnOnce(&mut CachedContainer) -> Result<T, ContainerError>,
+    ) -> Result<Option<T>, ContainerError> {
+        let Some(container) = self.open(archive_path)? else {
+            return Ok(None);
+        };
+        let mut guard = container.lock().unwrap_or_else(|error| error.into_inner());
+        read(&mut guard).map(Some)
+    }
+}
+
+/// Why a container could not be served. Absence is not represented here: a
+/// missing container is `Ok(None)` from the accessor.
+enum ContainerError {
+    Io(std::io::Error),
+    Zip(zip::result::ZipError),
+    Entry(crate::archive_entry::ArchiveEntryReadError),
+}
+
+impl ContainerError {
+    /// Attach the source identity a [`ModuleReadError`] needs.
+    fn into_module_read_error(self, archive_path: &Path, entry: Option<String>) -> ModuleReadError {
+        match self {
+            Self::Io(error) => {
+                ModuleReadError::io(ModuleSourceKind::EzArchive, archive_path, entry, &error)
+            }
+            Self::Zip(error) => {
+                ModuleReadError::archive(ModuleSourceKind::EzArchive, archive_path, entry, error)
+            }
+            Self::Entry(error) => ModuleReadError::archive_entry_read(
+                ModuleSourceKind::EzArchive,
+                archive_path,
+                entry,
+                &error,
+            ),
+        }
+    }
+}
+
+/// Error kinds that mean "there is no container here", not "the read failed".
+fn clean_container_miss(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::IsADirectory
+    )
 }
 
 /// The archive extension OTP uses for bundled applications.
@@ -55,18 +217,22 @@ pub(crate) const ARCHIVE_EXTENSION: &str = ".ez";
 ///
 /// The returned bytes are fully decompressed (ready to pass to
 /// `dreamvm_loader::parse_beam`).
-pub(crate) fn read_entry(archive_path: &Path, entry_path: &str) -> Option<Vec<u8>> {
-    let raw = std::fs::read(archive_path).ok()?;
-    read_entry_from_bytes(&raw, entry_path)
+pub(crate) fn read_entry(
+    cache: &ArchiveCache,
+    archive_path: &Path,
+    entry_path: &str,
+) -> Option<Vec<u8>> {
+    cache
+        .with_container(archive_path, |zip| Ok(read_named_entry(zip, entry_path)))
+        .ok()
+        .flatten()
+        .flatten()
 }
 
-/// Read an entry from an already-loaded `.ez` archive bytes slice.
-///
-/// Separated from [`read_entry`] so tests can call it without a real
-/// filesystem path.
-pub(crate) fn read_entry_from_bytes(archive_bytes: &[u8], entry_path: &str) -> Option<Vec<u8>> {
-    let cursor = Cursor::new(archive_bytes);
-    let mut zip = zip::ZipArchive::new(cursor).ok()?;
+/// Read one named entry from an open container, or `None` when it is absent or
+/// unreadable. Used where the caller has no entry identity to report a typed
+/// error against.
+fn read_named_entry(zip: &mut CachedContainer, entry_path: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(entry_path).ok()?;
     let size = file.size();
     read_archive_entry(&mut file, size).ok()
@@ -76,6 +242,7 @@ pub(crate) fn read_entry_from_bytes(archive_bytes: &[u8], entry_path: &str) -> O
 /// archive and I/O failures into a clean miss. The result retains the concrete
 /// in-archive filename selected by a direct top-level scan.
 pub(crate) fn resolve_module_from_archive_entry(
+    cache: &ArchiveCache,
     dir: &Path,
     module: &str,
 ) -> Result<Option<ResolvedArchiveModule>, ModuleReadError> {
@@ -83,9 +250,9 @@ pub(crate) fn resolve_module_from_archive_entry(
         return Ok(None);
     };
     if prefix.is_empty() {
-        return resolve_by_scanning_top_level(&archive, module);
+        return resolve_by_scanning_top_level(cache, &archive, module);
     }
-    read_entry_typed(&archive, &format!("{prefix}/{module}.beam"))
+    read_entry_typed(cache, &archive, &format!("{prefix}/{module}.beam"))
 }
 
 /// Split a code-path entry at its first archive component.
@@ -133,138 +300,88 @@ fn component_is_archive(component: &std::path::Component<'_>) -> bool {
 /// an in-archive directory. A bare `.ez` code-path entry counts when the
 /// container parses as a ZIP; a virtual `<archive>.ez/<prefix>` entry counts
 /// when any archive entry lives at or below `<prefix>`.
-pub(crate) fn archive_dir_exists(dir: &Path) -> bool {
+pub(crate) fn archive_dir_exists(cache: &ArchiveCache, dir: &Path) -> bool {
     let Some((archive, prefix)) = archive_split(dir) else {
         return false;
     };
-    let Ok(raw) = std::fs::read(&archive) else {
-        return false;
-    };
-    let Ok(zip) = zip::ZipArchive::new(Cursor::new(raw.as_slice())) else {
-        return false;
-    };
-    if prefix.is_empty() {
-        return true;
-    }
-    let prefix = format!("{prefix}/");
-    zip.file_names()
-        .any(|name| name.starts_with(&prefix) || name == prefix.trim_end_matches('/'))
-}
-
-fn read_archive_bytes(
-    archive_path: &Path,
-    entry: Option<String>,
-) -> Result<Option<Vec<u8>>, ModuleReadError> {
-    match std::fs::read(archive_path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::NotADirectory
-                    | std::io::ErrorKind::IsADirectory
-            ) =>
-        {
-            Ok(None)
+    let found = cache.with_container(&archive, |zip| {
+        if prefix.is_empty() {
+            return Ok(true);
         }
-        Err(error) => Err(ModuleReadError::io(
-            ModuleSourceKind::EzArchive,
-            archive_path,
-            entry,
-            &error,
-        )),
-    }
+        let with_separator = format!("{prefix}/");
+        Ok(zip
+            .file_names()
+            .any(|name| name == prefix || name.starts_with(&with_separator)))
+    });
+    matches!(found, Ok(Some(true)))
 }
 
 fn read_entry_typed(
+    cache: &ArchiveCache,
     archive_path: &Path,
     entry_path: &str,
 ) -> Result<Option<ResolvedArchiveModule>, ModuleReadError> {
-    let Some(raw) = read_archive_bytes(archive_path, Some(entry_path.to_string()))? else {
-        return Ok(None);
-    };
-    let cursor = Cursor::new(raw.as_slice());
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|error| {
-        ModuleReadError::archive(
-            ModuleSourceKind::EzArchive,
-            archive_path,
-            Some(entry_path.to_string()),
-            error,
-        )
-    })?;
-    let mut file = match archive.by_name(entry_path) {
-        Ok(file) => file,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-        Err(error) => {
-            return Err(ModuleReadError::archive(
-                ModuleSourceKind::EzArchive,
-                archive_path,
-                Some(entry_path.to_string()),
-                error,
-            ));
-        }
-    };
-    let size = file.size();
-    let bytes = read_archive_entry(&mut file, size).map_err(|error| {
-        ModuleReadError::archive_entry_read(
-            ModuleSourceKind::EzArchive,
-            archive_path,
-            Some(entry_path.to_string()),
-            &error,
-        )
-    })?;
-    Ok(Some(ResolvedArchiveModule {
-        filename: archive_path.join(entry_path),
-        bytes,
-    }))
+    let read = cache.with_container(archive_path, |zip| {
+        let mut file = match zip.by_name(entry_path) {
+            Ok(file) => file,
+            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+            Err(error) => return Err(ContainerError::Zip(error)),
+        };
+        let size = file.size();
+        read_archive_entry(&mut file, size)
+            .map(Some)
+            .map_err(ContainerError::Entry)
+    });
+    match read {
+        Ok(Some(Some(bytes))) => Ok(Some(ResolvedArchiveModule {
+            filename: archive_path.join(entry_path),
+            bytes,
+        })),
+        Ok(_) => Ok(None),
+        Err(error) => Err(error.into_module_read_error(archive_path, Some(entry_path.to_string()))),
+    }
 }
 
 fn resolve_by_scanning_top_level(
+    cache: &ArchiveCache,
     archive_path: &Path,
     module: &str,
 ) -> Result<Option<ResolvedArchiveModule>, ModuleReadError> {
-    let Some(raw) = read_archive_bytes(archive_path, None)? else {
-        return Ok(None);
-    };
-    let cursor = Cursor::new(raw.as_slice());
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|error| {
-        ModuleReadError::archive(ModuleSourceKind::EzArchive, archive_path, None, error)
-    })?;
-    let target_suffix = format!("/ebin/{module}.beam");
-    let entry = archive
-        .file_names()
+    let mut selected: Option<String> = None;
+    let read = cache.with_container(archive_path, |zip| {
+        let Some(entry) = top_level_ebin_entry(zip, &format!("{module}.beam")) else {
+            return Ok(None);
+        };
+        let mut file = zip.by_name(&entry).map_err(ContainerError::Zip)?;
+        let size = file.size();
+        let bytes = read_archive_entry(&mut file, size).map_err(ContainerError::Entry)?;
+        selected = Some(entry);
+        Ok(Some(bytes))
+    });
+    match read {
+        Ok(Some(Some(bytes))) => Ok(Some(ResolvedArchiveModule {
+            filename: archive_path.join(selected.expect("entry recorded with its bytes")),
+            bytes,
+        })),
+        Ok(_) => Ok(None),
+        Err(error) => Err(error.into_module_read_error(archive_path, selected)),
+    }
+}
+
+/// The entry named `<top_dir>/ebin/<filename>` under exactly one top-level
+/// directory, which is the layout OTP requires of a `.ez`
+/// (`lib/kernel/src/code.erl`: an archive of `mnesia-4.4.7` "must contain a top
+/// directory named `mnesia-4.4.7`").
+fn top_level_ebin_entry(zip: &CachedContainer, filename: &str) -> Option<String> {
+    let target_suffix = format!("/ebin/{filename}");
+    zip.file_names()
         .find(|name| {
-            if !name.ends_with(&target_suffix) {
+            let Some(prefix) = name.strip_suffix(&target_suffix) else {
                 return false;
-            }
-            let prefix = &name[..name.len() - target_suffix.len()];
+            };
             !prefix.contains('/')
         })
-        .map(str::to_owned);
-    let Some(entry) = entry else {
-        return Ok(None);
-    };
-    let mut file = archive.by_name(&entry).map_err(|error| {
-        ModuleReadError::archive(
-            ModuleSourceKind::EzArchive,
-            archive_path,
-            Some(entry.clone()),
-            error,
-        )
-    })?;
-    let size = file.size();
-    let bytes = read_archive_entry(&mut file, size).map_err(|error| {
-        ModuleReadError::archive_entry_read(
-            ModuleSourceKind::EzArchive,
-            archive_path,
-            Some(entry.clone()),
-            &error,
-        )
-    })?;
-    Ok(Some(ResolvedArchiveModule {
-        filename: archive_path.join(entry),
-        bytes,
-    }))
+        .map(str::to_owned)
 }
 
 /// Attempt to resolve an arbitrary verbatim filename from a code-path entry
@@ -288,22 +405,23 @@ fn resolve_by_scanning_top_level(
 /// OTP reference: `code:where_is_file/1` resolves through
 /// `erl_prim_loader:read_file_info/1`, which transparently reads `.ez`
 /// archive entries via `erl_prim_loader:archive_split/3`.
-pub(crate) fn where_is_file_in_archive(dir: &Path, filename: &str) -> Option<PathBuf> {
+pub(crate) fn where_is_file_in_archive(
+    cache: &ArchiveCache,
+    dir: &Path,
+    filename: &str,
+) -> Option<PathBuf> {
     let (archive, prefix) = archive_split(dir)?;
 
     // Case 1: the dir IS the .ez file directly.
     if prefix.is_empty() {
-        if !archive.is_file() {
-            return None;
-        }
-        let entry = scan_top_level_for_entry(&archive, filename)?;
+        let entry = scan_top_level_for_entry(cache, &archive, filename)?;
         return Some(archive.join(entry));
     }
 
     // Case 2: the dir reaches into the archive; the prefix is in-archive.
     let entry = format!("{prefix}/{filename}");
     // Confirm the entry exists before reporting it.
-    read_entry(&archive, &entry).is_some().then(|| {
+    read_entry(cache, &archive, &entry).is_some().then(|| {
         let mut virtual_path = archive;
         virtual_path.push(&entry);
         virtual_path
@@ -312,22 +430,16 @@ pub(crate) fn where_is_file_in_archive(dir: &Path, filename: &str) -> Option<Pat
 
 /// Scan the top-level directories in a `.ez` archive for a verbatim filename
 /// under any `<top_dir>/ebin/` path, returning the in-archive entry name.
-fn scan_top_level_for_entry(archive_path: &Path, filename: &str) -> Option<String> {
-    let raw = std::fs::read(archive_path).ok()?;
-    let cursor = Cursor::new(raw.as_slice());
-    let zip = zip::ZipArchive::new(cursor).ok()?;
-
-    let target_suffix = format!("/ebin/{}", filename);
-    zip.file_names()
-        .find(|n| {
-            if !n.ends_with(&*target_suffix) {
-                return false;
-            }
-            // Exactly one leading component (the app-vsn directory).
-            let prefix = &n[..n.len() - target_suffix.len()];
-            !prefix.contains('/')
-        })
-        .map(|n| n.to_string())
+fn scan_top_level_for_entry(
+    cache: &ArchiveCache,
+    archive_path: &Path,
+    filename: &str,
+) -> Option<String> {
+    cache
+        .with_container(archive_path, |zip| Ok(top_level_ebin_entry(zip, filename)))
+        .ok()
+        .flatten()
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -365,25 +477,73 @@ pub(crate) mod tests {
         buf
     }
 
+    /// Write `bytes` as a `.ez` and return its path plus the temp dir that
+    /// keeps it alive.
+    fn written_archive(name: &str, bytes: Vec<u8>) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).expect("write archive");
+        (tmp, path)
+    }
+
     #[test]
-    fn read_entry_from_bytes_finds_known_entry() {
+    fn read_entry_finds_known_entry() {
         let content = b"FAKE_BEAM_DATA";
-        let ez_bytes = make_ez_bytes("myapp-1.0", "mymod", content);
-        let result = read_entry_from_bytes(&ez_bytes, "myapp-1.0/ebin/mymod.beam");
-        assert_eq!(result.as_deref(), Some(content as &[u8]));
+        let (_tmp, archive) =
+            written_archive("myapp-1.0.ez", make_ez_bytes("myapp-1.0", "mymod", content));
+        let cache = ArchiveCache::default();
+        assert_eq!(
+            read_entry(&cache, &archive, "myapp-1.0/ebin/mymod.beam").as_deref(),
+            Some(content as &[u8])
+        );
     }
 
     #[test]
-    fn read_entry_from_bytes_returns_none_for_missing_entry() {
-        let ez_bytes = make_ez_bytes("myapp-1.0", "mymod", b"data");
-        let result = read_entry_from_bytes(&ez_bytes, "myapp-1.0/ebin/ghost.beam");
-        assert!(result.is_none());
+    fn read_entry_returns_none_for_missing_entry() {
+        let (_tmp, archive) =
+            written_archive("myapp-1.0.ez", make_ez_bytes("myapp-1.0", "mymod", b"data"));
+        let cache = ArchiveCache::default();
+        assert!(read_entry(&cache, &archive, "myapp-1.0/ebin/ghost.beam").is_none());
     }
 
     #[test]
-    fn read_entry_from_bytes_returns_none_for_invalid_zip() {
-        let result = read_entry_from_bytes(b"not a zip file at all", "any.beam");
-        assert!(result.is_none());
+    fn read_entry_returns_none_for_invalid_zip() {
+        let (_tmp, archive) = written_archive("broken.ez", b"not a zip file at all".to_vec());
+        let cache = ArchiveCache::default();
+        assert!(read_entry(&cache, &archive, "any.beam").is_none());
+    }
+
+    /// The cache keys on file identity, so replacing a container is observed on
+    /// the next lookup rather than requiring a code-path reset the way OTP's
+    /// `erl_prim_loader` handle does.
+    #[test]
+    fn a_replaced_container_is_observed_without_clearing_the_cache() {
+        let (tmp, archive) = written_archive(
+            "pkg-0.1.ez",
+            make_ez_bytes("pkg-0.1", "pkg_module", b"FIRST"),
+        );
+        let cache = ArchiveCache::default();
+        assert_eq!(
+            read_entry(&cache, &archive, "pkg-0.1/ebin/pkg_module.beam").as_deref(),
+            Some(b"FIRST" as &[u8])
+        );
+
+        // A distinct length guarantees a distinct stamp even where the
+        // filesystem's modification-time resolution is coarse.
+        std::fs::write(
+            &archive,
+            make_ez_bytes("pkg-0.1", "pkg_module", b"SECOND-AND-LONGER"),
+        )
+        .expect("rewrite archive");
+        assert_eq!(
+            read_entry(&cache, &archive, "pkg-0.1/ebin/pkg_module.beam").as_deref(),
+            Some(b"SECOND-AND-LONGER" as &[u8])
+        );
+
+        // And a removed container stops resolving.
+        std::fs::remove_file(&archive).expect("remove archive");
+        assert!(read_entry(&cache, &archive, "pkg-0.1/ebin/pkg_module.beam").is_none());
+        drop(tmp);
     }
 
     #[test]
@@ -397,9 +557,13 @@ pub(crate) mod tests {
         let archive_path = tmpdir.path().join("myapp-2.3.ez");
         std::fs::write(&archive_path, &ez_bytes).expect("write archive");
 
-        let result = resolve_module_from_archive_entry(&archive_path, "target_mod")
-            .unwrap()
-            .unwrap();
+        let result = resolve_module_from_archive_entry(
+            &ArchiveCache::default(),
+            &archive_path,
+            "target_mod",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(result.bytes, content);
         assert_eq!(
             result.filename,
@@ -416,9 +580,13 @@ pub(crate) mod tests {
         let archive_path = tmpdir.path().join("pkg-0.1.ez");
         std::fs::write(&archive_path, &ez_bytes).expect("write archive");
 
-        let result = resolve_module_from_archive_entry(&archive_path, "pkg_module")
-            .unwrap()
-            .unwrap();
+        let result = resolve_module_from_archive_entry(
+            &ArchiveCache::default(),
+            &archive_path,
+            "pkg_module",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(result.bytes, content);
         assert_eq!(
             result.filename,
@@ -437,9 +605,10 @@ pub(crate) mod tests {
 
         // Construct a path like <tmpdir>/pkg-0.1.ez/pkg-0.1/ebin
         let virtual_dir = archive_path.join("pkg-0.1/ebin");
-        let result = resolve_module_from_archive_entry(&virtual_dir, "pkg_module")
-            .unwrap()
-            .unwrap();
+        let result =
+            resolve_module_from_archive_entry(&ArchiveCache::default(), &virtual_dir, "pkg_module")
+                .unwrap()
+                .unwrap();
         assert_eq!(result.bytes, content);
         assert_eq!(
             result.filename,
@@ -487,9 +656,13 @@ pub(crate) mod tests {
         // `PathBuf::from` keeps the trailing separator verbatim, which is how a
         // `code:add_patha("/lib/pkg-0.1.ez/")` entry arrives.
         let with_separator = PathBuf::from(format!("{}/", archive_path.display()));
-        let result = resolve_module_from_archive_entry(&with_separator, "pkg_module")
-            .unwrap()
-            .unwrap();
+        let result = resolve_module_from_archive_entry(
+            &ArchiveCache::default(),
+            &with_separator,
+            "pkg_module",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(result.bytes, content);
         assert_eq!(
             result.filename,
@@ -506,13 +679,13 @@ pub(crate) mod tests {
 
         let virtual_dir = archive_path.join("pkg-0.1/ebin");
         assert_eq!(
-            where_is_file_in_archive(&virtual_dir, "pkg_module.beam"),
+            where_is_file_in_archive(&ArchiveCache::default(), &virtual_dir, "pkg_module.beam"),
             Some(archive_path.join("pkg-0.1/ebin/pkg_module.beam"))
         );
         // A bare `.ez` entry reports the same virtual path via the top-level
         // scan.
         assert_eq!(
-            where_is_file_in_archive(&archive_path, "pkg_module.beam"),
+            where_is_file_in_archive(&ArchiveCache::default(), &archive_path, "pkg_module.beam"),
             Some(archive_path.join("pkg-0.1/ebin/pkg_module.beam"))
         );
     }
@@ -524,11 +697,26 @@ pub(crate) mod tests {
         let archive_path = tmpdir.path().join("pkg-0.1.ez");
         std::fs::write(&archive_path, ez_bytes).expect("write archive");
 
-        assert!(archive_dir_exists(&archive_path));
-        assert!(archive_dir_exists(&archive_path.join("pkg-0.1/ebin")));
-        assert!(archive_dir_exists(&archive_path.join("pkg-0.1")));
-        assert!(!archive_dir_exists(&archive_path.join("pkg-0.1/priv")));
-        assert!(!archive_dir_exists(&tmpdir.path().join("absent-9.9.ez")));
-        assert!(!archive_dir_exists(Path::new("/lib/pkg-0.1/ebin")));
+        assert!(archive_dir_exists(&ArchiveCache::default(), &archive_path));
+        assert!(archive_dir_exists(
+            &ArchiveCache::default(),
+            &archive_path.join("pkg-0.1/ebin")
+        ));
+        assert!(archive_dir_exists(
+            &ArchiveCache::default(),
+            &archive_path.join("pkg-0.1")
+        ));
+        assert!(!archive_dir_exists(
+            &ArchiveCache::default(),
+            &archive_path.join("pkg-0.1/priv")
+        ));
+        assert!(!archive_dir_exists(
+            &ArchiveCache::default(),
+            &tmpdir.path().join("absent-9.9.ez")
+        ));
+        assert!(!archive_dir_exists(
+            &ArchiveCache::default(),
+            Path::new("/lib/pkg-0.1/ebin")
+        ));
     }
 }
