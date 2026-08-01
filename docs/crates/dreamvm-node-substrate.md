@@ -1,5 +1,7 @@
 # dreamvm-node-substrate
 
+Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+
 `dreamvm-node-substrate` connects native host code to the VM-owned process
 runtime. It implements erly's synchronous `NodeSubstrate` trait without giving
 an off-VM task direct access to the scheduler or its `ProcessTable`.
@@ -308,8 +310,8 @@ lifecycle policy do not belong in the substrate adapter.
   owner-routed arming, sibling-destination delivery, and active, fired, and
   unknown cancellation results. It also migrates the owner between arm and
   cancellation and covers a borrowed current-thread Tokio runtime.
-- `eval.rs`, `host_op.rs`, and `native_callback.rs` contain focused ownership,
-  cancellation, acknowledgement, and token-isolation tests.
+- `src/eval.rs`, `src/host_op.rs`, and `src/native_callback.rs` contain focused
+  ownership, cancellation, acknowledgement, and token-isolation tests.
 - `dreamvm-sched` tests the drain's mapping onto real process, signal, timer,
   apply, alias, and distribution paths. Its deterministic quiescence cases
   cover local and sibling effects, transitive exit propagation, migration with
