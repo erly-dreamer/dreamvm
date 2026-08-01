@@ -314,6 +314,13 @@ impl BifTable {
 
     /// Dispatch a BIF call by [`BifRef`].
     ///
+    /// # Errors
+    ///
+    /// Returns `Err` with the [`dreamvm_error::Exception`] the resolved BIF
+    /// raised (a `NativeOutcome::Except`, e.g. `badarg` for a malformed
+    /// argument): the same exception `maps:<function>/<arity>` would raise
+    /// on real BEAM for that input. Any other outcome is forwarded as `Ok`.
+    ///
     /// # Panics
     ///
     /// Panics if `bif` is not a valid index into [`BIF_REGISTRY`].
@@ -469,6 +476,14 @@ impl HoBifTable {
     /// registry index is mapped to the corresponding generic function via the
     /// entry's `(function, arity)`, so registry reordering does not change
     /// dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` with the [`Exception`] the resolved higher-order BIF (or
+    /// the user fun it invokes via `apply_fun`) raised, matching what
+    /// `maps:<function>/<arity>` would raise for the same input on real
+    /// BEAM (for example `badarg` for a malformed map, or an exception the
+    /// caller's fun itself threw).
     ///
     /// # Panics
     ///

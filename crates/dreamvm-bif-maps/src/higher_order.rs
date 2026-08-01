@@ -248,6 +248,13 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
 /// Called by the scheduler after the closure returns. Splices `closure_result`
 /// in as the new value at `Key` and returns the updated map. This is a single
 /// fun call with no further iteration.
+///
+/// # Errors
+///
+/// Never returns `Err`. The `Result` return type matches the shared
+/// resume-hook dispatch signature (see the `ApplyFunContinuation::
+/// MapsUpdateWith3` match arm in the interpreter's sentinel resume path);
+/// this hook has no further callback to dispatch and nothing left to fail.
 pub fn resume_maps_update_with_3(
     pairs: Vec<(Term, Term)>,
     key: Term,
@@ -259,6 +266,11 @@ pub fn resume_maps_update_with_3(
 }
 
 /// Resume hook for `maps:update_with/4`, with the same shape as
+/// [`resume_maps_update_with_3`].
+///
+/// # Errors
+///
+/// Never returns `Err`, for the same reason as
 /// [`resume_maps_update_with_3`].
 pub fn resume_maps_update_with_4(
     pairs: Vec<(Term, Term)>,
@@ -370,6 +382,13 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
 
 /// Resume `maps:merge_with/3`. Splice the combiner result into `result` at the
 /// recorded index, then combine the next collision or finish.
+///
+/// # Errors
+///
+/// The combiner result is spliced in directly with no shape check, so this
+/// only fails when dispatching the next collision does: whatever exception
+/// the user's combiner fun itself raises, propagated through
+/// `setup_closure_entry` / `apply_fun`.
 pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -489,6 +508,13 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
 
 /// Resume `maps:intersect_with/3`. Push the combiner result, then combine the
 /// next shared key or finish.
+///
+/// # Errors
+///
+/// The combiner result is pushed directly with no shape check, so this
+/// only fails when dispatching the next shared key does: whatever
+/// exception the user's combiner fun itself raises, propagated through
+/// `setup_closure_entry` / `apply_fun`.
 pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
