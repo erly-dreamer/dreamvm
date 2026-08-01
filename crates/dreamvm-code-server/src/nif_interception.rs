@@ -677,20 +677,39 @@ pub fn vsn_from_attributes(attributes: Option<&dreamvm_term::Term>) -> Option<St
 
 /// Render a `vsn` attribute value as a version string.
 ///
-/// `-vsn("x.y.z")` stores the charlist directly, which we decode; be tolerant of
-/// a single-element list wrapper too. Any other shape (an MD5 integer, a
-/// list-wrapped integer, a binary) is not a comparable version -> `None`.
+/// The compiler stores a `-vsn(...)` value verbatim when it is already a list
+/// and wraps it in a one-element list otherwise, so both `{vsn, "1.2.3"}` and
+/// `{vsn, [<<"1.2.3">>]}` reach here. The binary form is what every Elixir
+/// module carries: `@vsn "1.2.3"` is an Elixir string, that is, a binary
+/// (verified on OTP 29.0.1 / Elixir 1.20.2 -- `-vsn("1.2.3")` yields
+/// `[{vsn,"1.2.3"}]`, `-vsn(<<"4.5.6">>)` and `@vsn "7.8.9"` both yield
+/// `[{vsn,[<<"...">>]}]`). Decoding only the charlist form left every
+/// Elixir-compiled NIF module without a comparable version, silently skipping
+/// the drift check.
+///
+/// Any other shape -- an MD5 integer (the implicit `vsn` of a module with no
+/// `-vsn` directive), a list-wrapped integer, a non-UTF-8 binary -- is not a
+/// comparable version and yields `None`.
 fn vsn_value_to_string(value: &dreamvm_term::Term) -> Option<String> {
     use dreamvm_term::ReprView;
-    if let Some(s) = charlist(value) {
-        return Some(s);
+    if let Some(version) = version_text(value) {
+        return Some(version);
     }
     if let ReprView::Cons(head, tail) = value.view()
         && matches!(tail.view(), ReprView::Nil)
     {
-        return charlist(head);
+        return version_text(head);
     }
     None
+}
+
+/// Decode a version string held as either a charlist or a UTF-8 binary.
+fn version_text(term: &dreamvm_term::Term) -> Option<String> {
+    use dreamvm_term::ReprView;
+    if let ReprView::Binary(bytes) = term.view() {
+        return std::str::from_utf8(bytes).ok().map(str::to_owned);
+    }
+    charlist(term)
 }
 
 /// Decode a flat charlist term (`[Int]`) into a `String`, or `None`.
@@ -738,6 +757,72 @@ fn parse_dotted(v: &str) -> Option<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn charlist_term(text: &str) -> dreamvm_term::Term {
+        text.bytes()
+            .rev()
+            .fold(dreamvm_term::Term::nil(), |acc, b| {
+                dreamvm_term::Term::cons(dreamvm_term::Term::int(i64::from(b)), acc)
+            })
+    }
+
+    fn attributes_with_vsn(value: dreamvm_term::Term) -> dreamvm_term::Term {
+        let vsn =
+            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"vsn").expect("ascii atom"));
+        dreamvm_term::Term::cons(
+            dreamvm_term::Term::tuple(vec![vsn, value]),
+            dreamvm_term::Term::nil(),
+        )
+    }
+
+    /// The three shapes a `vsn` attribute actually arrives in, verified on
+    /// OTP 29.0.1 / Elixir 1.20.2: `-vsn("1.2.3")` is stored verbatim because
+    /// it is already a list; `-vsn(<<"4.5.6">>)` and Elixir's `@vsn "7.8.9"`
+    /// (an Elixir string is a binary) are wrapped in a one-element list.
+    /// Decoding only the charlist form left every Elixir NIF module without a
+    /// comparable version, so the drift check never fired for them.
+    #[test]
+    fn vsn_decodes_charlist_and_binary_attribute_values() {
+        assert_eq!(
+            vsn_from_attributes(Some(&attributes_with_vsn(charlist_term("1.2.3")))),
+            Some("1.2.3".to_owned())
+        );
+        assert_eq!(
+            vsn_from_attributes(Some(&attributes_with_vsn(dreamvm_term::Term::cons(
+                dreamvm_term::Term::binary(b"4.5.6".to_vec()),
+                dreamvm_term::Term::nil(),
+            )))),
+            Some("4.5.6".to_owned())
+        );
+    }
+
+    /// A module with no `-vsn` directive carries its MD5 as a 128-bit integer
+    /// (`no_vsn:module_info(attributes)` on OTP 29.0.1 yields
+    /// `[{vsn,[274113822941274235462029125469797555956]}]`), which is not a
+    /// comparable version; nor is a non-UTF-8 binary. Both stay silent rather
+    /// than fabricating one.
+    #[test]
+    fn vsn_rejects_values_that_are_not_version_strings() {
+        let md5 = dreamvm_term::Term::bigint(
+            "274113822941274235462029125469797555956"
+                .parse::<num_bigint::BigInt>()
+                .expect("md5 literal"),
+        );
+        assert_eq!(
+            vsn_from_attributes(Some(&attributes_with_vsn(dreamvm_term::Term::cons(
+                md5,
+                dreamvm_term::Term::nil(),
+            )))),
+            None
+        );
+        assert_eq!(
+            vsn_from_attributes(Some(&attributes_with_vsn(dreamvm_term::Term::cons(
+                dreamvm_term::Term::binary(vec![0xff, 0xfe]),
+                dreamvm_term::Term::nil(),
+            )))),
+            None
+        );
+    }
 
     /// Freeze DREAM's built-in `load_nif` behavior. Application registrations
     /// are tested by their linked consumers instead.

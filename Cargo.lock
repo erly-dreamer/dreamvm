@@ -1749,6 +1749,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "inventory",
+ "num-bigint",
  "serde",
  "sha2",
  "tempfile",

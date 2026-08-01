@@ -79,47 +79,76 @@ pub(crate) fn resolve_module_from_archive_entry(
     dir: &Path,
     module: &str,
 ) -> Result<Option<ResolvedArchiveModule>, ModuleReadError> {
-    let dir_str = dir.to_string_lossy();
-
-    if dir_str.ends_with(ARCHIVE_EXTENSION) {
-        return resolve_by_scanning_top_level(dir, module);
+    let Some((archive, prefix)) = archive_split(dir) else {
+        return Ok(None);
+    };
+    if prefix.is_empty() {
+        return resolve_by_scanning_top_level(&archive, module);
     }
-
-    if (dir_str.contains(&format!("{}/", ARCHIVE_EXTENSION))
-        || dir_str.contains(&format!("{}\\", ARCHIVE_EXTENSION)))
-        && let Some((archive, prefix)) = split_at_archive_syntactic(dir)
-    {
-        let prefix = prefix.trim_end_matches('/');
-        let entry = if prefix.is_empty() {
-            format!("{module}.beam")
-        } else {
-            format!("{prefix}/{module}.beam")
-        };
-        return read_entry_typed(&archive, &entry);
-    }
-
-    Ok(None)
+    read_entry_typed(&archive, &format!("{prefix}/{module}.beam"))
 }
 
-fn split_at_archive_syntactic(path: &Path) -> Option<(PathBuf, String)> {
-    let mut accumulated = PathBuf::new();
+/// Split a code-path entry at its first archive component.
+///
+/// Returns the filesystem path of the `.ez` container and the in-archive
+/// prefix, which is empty when the entry names the archive file itself. The
+/// match is on whole path *components*, so a trailing separator
+/// (`/lib/app-1.0.ez/`) resolves exactly like `/lib/app-1.0.ez`: OTP normalises
+/// with `filename:join([Dir])` in `code_server:add_path/6` and
+/// `code_server:strip_path/2` before any entry reaches `erl_prim_loader`, so a
+/// separator-terminated entry is not a distinct path there and must not be one
+/// here.
+///
+/// Returns `None` when no component carries the archive extension. The split is
+/// syntactic: whether the container and entry exist is decided by the
+/// subsequent read, not by a metadata probe.
+pub(crate) fn archive_split(path: &Path) -> Option<(PathBuf, String)> {
     let components: Vec<std::path::Component<'_>> = path.components().collect();
-    for (index, component) in components.iter().enumerate() {
-        accumulated.push(component.as_os_str());
-        if component
-            .as_os_str()
-            .to_string_lossy()
-            .ends_with(ARCHIVE_EXTENSION)
-        {
-            let suffix = components[index + 1..]
-                .iter()
-                .map(|component| component.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            return Some((accumulated, suffix));
-        }
+    let index = components
+        .iter()
+        .position(|component| component_is_archive(component))?;
+    let archive: PathBuf = components[..=index]
+        .iter()
+        .map(|component| component.as_os_str())
+        .collect();
+    let suffix = components[index + 1..]
+        .iter()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some((archive, suffix))
+}
+
+fn component_is_archive(component: &std::path::Component<'_>) -> bool {
+    component
+        .as_os_str()
+        .to_string_lossy()
+        .ends_with(ARCHIVE_EXTENSION)
+}
+
+/// True when `dir` names a directory the archive reader can serve from.
+///
+/// The `.ez` arm of OTP's `code_server:is_dir/1`, which asks
+/// `erl_prim_loader:read_file_info/1` and gets `#file_info{type=directory}` for
+/// an in-archive directory. A bare `.ez` code-path entry counts when the
+/// container parses as a ZIP; a virtual `<archive>.ez/<prefix>` entry counts
+/// when any archive entry lives at or below `<prefix>`.
+pub(crate) fn archive_dir_exists(dir: &Path) -> bool {
+    let Some((archive, prefix)) = archive_split(dir) else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read(&archive) else {
+        return false;
+    };
+    let Ok(zip) = zip::ZipArchive::new(Cursor::new(raw.as_slice())) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return true;
     }
-    None
+    let prefix = format!("{prefix}/");
+    zip.file_names()
+        .any(|name| name.starts_with(&prefix) || name == prefix.trim_end_matches('/'))
 }
 
 fn read_archive_bytes(
@@ -252,35 +281,33 @@ fn resolve_by_scanning_top_level(
 /// 2. `dir` contains a `.ez/` component: split at the boundary and read
 ///    `<in_archive_prefix>/<filename>`.
 ///
-/// Returns the in-archive path of the matched entry (relative to the archive
-/// root), so the caller can build a virtual `<archive>/<entry>` path that
-/// matches OTP's `erl_prim_loader` archive paths. Bytes are not returned:
+/// Returns the virtual `<archive>/<entry>` path of the matched entry, matching
+/// the archive paths OTP's `erl_prim_loader` reports. Bytes are not returned:
 /// `where_is_file` reports a path, not contents.
 ///
 /// OTP reference: `code:where_is_file/1` resolves through
 /// `erl_prim_loader:read_file_info/1`, which transparently reads `.ez`
 /// archive entries via `erl_prim_loader:archive_split/3`.
-pub(crate) fn where_is_file_in_archive(dir: &Path, filename: &str) -> Option<String> {
-    let dir_str = dir.to_string_lossy();
+pub(crate) fn where_is_file_in_archive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let (archive, prefix) = archive_split(dir)?;
 
     // Case 1: the dir IS the .ez file directly.
-    if dir_str.ends_with(ARCHIVE_EXTENSION) && dir.is_file() {
-        return scan_top_level_for_entry(dir, filename);
-    }
-
-    // Case 2: the dir contains a .ez component in it.
-    if (dir_str.contains(&format!("{}/", ARCHIVE_EXTENSION))
-        || dir_str.contains(&format!("{}\\", ARCHIVE_EXTENSION)))
-        && let Some((archive, prefix)) = split_at_archive_syntactic(dir)
-    {
-        let entry = format!("{}/{}", prefix.trim_end_matches('/'), filename);
-        // Confirm the entry exists before reporting it.
-        if read_entry(&archive, &entry).is_some() {
-            return Some(entry);
+    if prefix.is_empty() {
+        if !archive.is_file() {
+            return None;
         }
+        let entry = scan_top_level_for_entry(&archive, filename)?;
+        return Some(archive.join(entry));
     }
 
-    None
+    // Case 2: the dir reaches into the archive; the prefix is in-archive.
+    let entry = format!("{prefix}/{filename}");
+    // Confirm the entry exists before reporting it.
+    read_entry(&archive, &entry).is_some().then(|| {
+        let mut virtual_path = archive;
+        virtual_path.push(&entry);
+        virtual_path
+    })
 }
 
 /// Scan the top-level directories in a `.ez` archive for a verbatim filename
@@ -424,8 +451,49 @@ pub(crate) mod tests {
     fn syntactic_archive_split_does_not_require_a_filesystem_entry() {
         let path = Path::new("/virtual/lib/pkg.ez/pkg/ebin");
         assert_eq!(
-            split_at_archive_syntactic(path),
+            archive_split(path),
             Some((PathBuf::from("/virtual/lib/pkg.ez"), "pkg/ebin".to_owned()))
+        );
+    }
+
+    #[test]
+    fn syntactic_archive_split_reports_a_bare_archive_as_an_empty_prefix() {
+        assert_eq!(
+            archive_split(Path::new("/virtual/lib/pkg.ez")),
+            Some((PathBuf::from("/virtual/lib/pkg.ez"), String::new()))
+        );
+        // A trailing separator is not a distinct path: OTP normalises it away
+        // with `filename:join([Dir])` before the entry reaches the loader.
+        assert_eq!(
+            archive_split(Path::new("/virtual/lib/pkg.ez/")),
+            Some((PathBuf::from("/virtual/lib/pkg.ez"), String::new()))
+        );
+    }
+
+    #[test]
+    fn syntactic_archive_split_ignores_a_non_archive_path() {
+        assert_eq!(archive_split(Path::new("/lib/pkg-0.1/ebin")), None);
+        assert!(archive_split(Path::new("/lib/pkg.ez/pkg/ebin")).is_some());
+    }
+
+    #[test]
+    fn trailing_separator_on_a_bare_archive_still_resolves_a_module() {
+        let content = b"TRAILING_SLASH_BEAM";
+        let ez_bytes = make_ez_bytes("pkg-0.1", "pkg_module", content);
+        let tmpdir = tempfile::tempdir().expect("tempdir");
+        let archive_path = tmpdir.path().join("pkg-0.1.ez");
+        std::fs::write(&archive_path, &ez_bytes).expect("write archive");
+
+        // `PathBuf::from` keeps the trailing separator verbatim, which is how a
+        // `code:add_patha("/lib/pkg-0.1.ez/")` entry arrives.
+        let with_separator = PathBuf::from(format!("{}/", archive_path.display()));
+        let result = resolve_module_from_archive_entry(&with_separator, "pkg_module")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.bytes, content);
+        assert_eq!(
+            result.filename,
+            archive_path.join("pkg-0.1/ebin/pkg_module.beam")
         );
     }
 
@@ -439,7 +507,28 @@ pub(crate) mod tests {
         let virtual_dir = archive_path.join("pkg-0.1/ebin");
         assert_eq!(
             where_is_file_in_archive(&virtual_dir, "pkg_module.beam"),
-            Some("pkg-0.1/ebin/pkg_module.beam".to_owned())
+            Some(archive_path.join("pkg-0.1/ebin/pkg_module.beam"))
         );
+        // A bare `.ez` entry reports the same virtual path via the top-level
+        // scan.
+        assert_eq!(
+            where_is_file_in_archive(&archive_path, "pkg_module.beam"),
+            Some(archive_path.join("pkg-0.1/ebin/pkg_module.beam"))
+        );
+    }
+
+    #[test]
+    fn archive_dir_exists_matches_the_prim_loader_directory_test() {
+        let ez_bytes = make_ez_bytes("pkg-0.1", "pkg_module", b"BEAM");
+        let tmpdir = tempfile::tempdir().expect("tempdir");
+        let archive_path = tmpdir.path().join("pkg-0.1.ez");
+        std::fs::write(&archive_path, ez_bytes).expect("write archive");
+
+        assert!(archive_dir_exists(&archive_path));
+        assert!(archive_dir_exists(&archive_path.join("pkg-0.1/ebin")));
+        assert!(archive_dir_exists(&archive_path.join("pkg-0.1")));
+        assert!(!archive_dir_exists(&archive_path.join("pkg-0.1/priv")));
+        assert!(!archive_dir_exists(&tmpdir.path().join("absent-9.9.ez")));
+        assert!(!archive_dir_exists(Path::new("/lib/pkg-0.1/ebin")));
     }
 }

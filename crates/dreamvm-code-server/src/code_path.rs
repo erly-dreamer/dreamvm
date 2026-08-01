@@ -505,27 +505,44 @@ impl CodePath {
     ///
     /// `ERL_LIBS` entries are expanded to their `<app>/ebin` children that
     /// exist on disk, matching OTP's `get_user_lib_dirs_1/1`.
+    ///
+    /// Directly supplied directories that do not exist are dropped, matching
+    /// OTP's startup assembly: `code_server:strip_path/2` filters the boot path
+    /// through `check_path/1` in interactive mode, and `-pa` / `-pz` reach the
+    /// path through `code_server:add_path/6`, which returns
+    /// `{error, bad_directory}` without touching the path when `check_path/1`
+    /// rejects the directory. A `.ez` archive entry counts as existing, so
+    /// `-pa /lib/app-1.0.ez/app-1.0/ebin` survives exactly as it does in OTP.
     pub fn from_sources(sources: &CodePathSources) -> Self {
         let mut dirs: Vec<PathBuf> = Vec::new();
+        let push_checked = |dirs: &mut Vec<PathBuf>, candidates: &[PathBuf]| {
+            dirs.extend(
+                candidates
+                    .iter()
+                    .filter(|dir| path_entry_exists(dir))
+                    .cloned(),
+            );
+        };
 
         // 1. -pa: prepend (highest precedence), in given order.
-        dirs.extend(sources.pa.iter().cloned());
+        push_checked(&mut dirs, &sources.pa);
 
         // 2. Programmatic library roots and ERL_LIBS: each library dir's
-        // <app>/ebin children.
+        // <app>/ebin children. These are discovered by probing the filesystem,
+        // so they are already known to exist.
         dirs.extend(expand_library_dirs(&sources.library_dirs));
         if let Some(libs) = &sources.erl_libs {
             dirs.extend(expand_erl_libs(libs));
         }
 
         // 3. dream.toml [code] paths.
-        dirs.extend(sources.dream_toml_paths.iter().cloned());
+        push_checked(&mut dirs, &sources.dream_toml_paths);
 
         // 4. .boot / .script {path, [Dir]} directives.
-        dirs.extend(sources.boot_paths.iter().cloned());
+        push_checked(&mut dirs, &sources.boot_paths);
 
         // 5. -pz: append (lowest precedence), in given order.
-        dirs.extend(sources.pz.iter().cloned());
+        push_checked(&mut dirs, &sources.pz);
 
         Self {
             dirs,
@@ -792,6 +809,58 @@ impl CodePath {
         &self.dirs
     }
 
+    /// Whether `dir` names a directory this code path could load code from.
+    ///
+    /// This is OTP's `code_server:check_path/1` in its default `strict` mode
+    /// (`init:code_path_choice/0` returns `strict` unless
+    /// `-code_path_choice relaxed` is given): the entry is accepted exactly as
+    /// stated when `code_server:is_dir/1` -- `erl_prim_loader:read_file_info/1`
+    /// reporting `#file_info{type=directory}` -- says it is a directory.
+    ///
+    /// The BIF layer calls this to decide `code:add_path/1`,
+    /// `code:add_paths/1`, and `code:set_path/1` outcomes. It is *not* applied
+    /// by the path mutators themselves: a host installs an embedded runtime by
+    /// pushing its virtual `ebin` entries and only then registering the archive
+    /// that backs them, so a validating mutator would reject the very entries
+    /// it is being handed.
+    ///
+    /// Because `erl_prim_loader` resolves archives transparently, every source
+    /// this code path can serve counts: real directories, `.ez` archive
+    /// interiors, registered embedded archives, and the escript primary
+    /// archive.
+    pub fn is_valid_path_entry(&self, dir: &Path) -> bool {
+        path_entry_exists(dir)
+            || self.embedded_archives().any(|archive| {
+                matches!(
+                    archive.metadata(dir),
+                    Some(metadata) if metadata.file_type == crate::EmbeddedFileType::Directory
+                )
+            })
+            || self.primary_archive_dir_exists(dir)
+    }
+
+    /// Whether `dir` is the primary archive's root or an interior directory.
+    fn primary_archive_dir_exists(&self, dir: &Path) -> bool {
+        let Some((archive_path, bytes)) = self.primary_archive.as_ref() else {
+            return false;
+        };
+        let Ok(suffix) = dir.strip_prefix(archive_path) else {
+            return false;
+        };
+        let suffix = suffix.to_string_lossy();
+        let suffix = suffix.trim_end_matches('/');
+        if suffix.is_empty() {
+            return true;
+        }
+        let start = find_zip_start(bytes).unwrap_or(0);
+        let Ok(zip) = zip::ZipArchive::new(Cursor::new(&bytes[start..])) else {
+            return false;
+        };
+        let prefix = format!("{suffix}/");
+        zip.file_names()
+            .any(|name| name == suffix || name.starts_with(&prefix))
+    }
+
     /// Prepend a directory to the path (highest precedence).
     ///
     /// Mirrors OTP's `code:add_patha/1` (the `-pa` flag maps here). If the
@@ -877,20 +946,22 @@ impl CodePath {
     /// when `filename:join` fails on a malformed name) is unreachable here: the
     /// caller has already validated the argument shape.
     ///
-    /// `by_name` selects the form the caller parsed: an atom argument matches
-    /// on app name (`by_name = true`); a charlist argument matches the entry
-    /// path itself (`by_name = false`). This mirrors how OTP's `del_path/1`
-    /// guard (`is_atom(Name); is_list(Name)`) routes. OTP additionally tries an
-    /// exact-path match for an app-name form; DREAM keeps the two forms distinct
-    /// since that is how the `code:del_path/1` argument arrives.
-    pub fn del_path(&mut self, target: &str, by_name: bool) -> bool {
-        if let Some(pos) = self.dirs.iter().position(|entry| {
-            if by_name {
-                entry_app_name(entry) == target
-            } else {
-                entry.as_os_str() == std::ffi::OsStr::new(target)
-            }
-        }) {
+    /// Both matches are tried against every entry, in path order, and the
+    /// first entry that satisfies *either* is removed. OTP's `del_path1/5`
+    /// (`lib/kernel/src/code_server.erl`) walks the path with two clauses per
+    /// entry -- `get_name(P) =:= Name` then `Name =:= P` -- and does not branch
+    /// on whether the caller passed an atom or a charlist, because
+    /// `code_server:del_path/4` has already normalised the argument with
+    /// `filename:join([to_list(Name0)])`. Routing the two forms to disjoint
+    /// strategies made `code:del_path("kernel")` miss a `.../kernel-9.2/ebin`
+    /// entry that OTP removes.
+    pub fn del_path(&mut self, target: &str) -> bool {
+        let target_os = std::ffi::OsStr::new(target);
+        if let Some(pos) = self
+            .dirs
+            .iter()
+            .position(|entry| entry_app_name(entry) == target || entry.as_os_str() == target_os)
+        {
             self.dirs.remove(pos);
             true
         } else {
@@ -1111,18 +1182,12 @@ impl CodePath {
             // `where_is_file(AppName ++ ".app")` even though the `.beam` modules
             // in the same archive load fine. OTP's `where_is_file/1` resolves
             // through `erl_prim_loader`, which is archive-aware.
-            if is_or_contains_archive(dir)
-                && let Some(entry) = ez_archive::where_is_file_in_archive(dir, filename)
-            {
-                // Return a virtual path. For a direct `.ez` entry the matched
-                // entry name is relative to the archive root, so join onto the
-                // archive file path; for a `.ez/<app>/ebin` entry the dir already
-                // includes the in-archive prefix, so join the filename onto dir.
-                let dir_str = dir.to_string_lossy();
-                if dir_str.ends_with(ez_archive::ARCHIVE_EXTENSION) {
-                    return Some(dir.join(entry));
-                }
-                return Some(dir.join(filename));
+            // The helper reports the full virtual `<archive>/<entry>` path, so
+            // a direct `.ez` entry (whose matched entry name is relative to the
+            // archive root) and a `.ez/<app>/ebin` entry (whose prefix is
+            // already in the dir) come back in the same shape.
+            if let Some(resolved) = ez_archive::where_is_file_in_archive(dir, filename) {
+                return Some(resolved);
             }
         }
         // Primary-archive fallback: an escript-packaged app's .app resource
@@ -1192,24 +1257,13 @@ fn entry_app_name(entry: &Path) -> String {
         .unwrap_or(raw)
 }
 
-/// True if `dir` either is a `.ez` file directly or contains a `.ez` component
-/// in its path (indicating a virtual path into an archive).
-///
-/// Used by [`CodePath::which`] and [`CodePath::resolve_module`] to decide
-/// whether to delegate to the `ez_archive` module.
-fn is_or_contains_archive(dir: &Path) -> bool {
-    let s = dir.to_string_lossy();
-    s.ends_with(ez_archive::ARCHIVE_EXTENSION)
-        || s.contains(&format!("{}/", ez_archive::ARCHIVE_EXTENSION))
-        || s.contains(&format!("{}\\", ez_archive::ARCHIVE_EXTENSION))
-}
-
 /// Expand an `ERL_LIBS` value into the `<app>/ebin` directories that exist.
 ///
 /// `ERL_LIBS` uses the platform path separator. For each library directory,
 /// OTP keeps only the immediate children whose basename is `ebin`
 /// (`code_server:get_user_lib_dirs_1/1`). DREAM mirrors that: for `<lib>`,
-/// every `<lib>/<app>/ebin` that exists on disk is added.
+/// every `<lib>/<app>/ebin` that exists is added, whether it is a real
+/// directory or an `ebin` inside an `<app>.ez` archive.
 ///
 /// Entries that do not exist or are not directories are silently skipped, as
 /// OTP does (`list_dir` returns `error`, the entry is dropped).
@@ -1217,7 +1271,127 @@ fn expand_erl_libs(erl_libs: &OsStr) -> Vec<PathBuf> {
     expand_library_dirs(std::env::split_paths(erl_libs))
 }
 
+/// Whether `dir` names a directory the loader can read code from, judged
+/// without a [`CodePath`]'s registered archives.
+///
+/// The filesystem half of OTP's `code_server:is_dir/1`: a real directory, or a
+/// directory inside an `.ez` archive, which `erl_prim_loader:read_file_info/1`
+/// reports as a directory just like a real one. Use
+/// [`CodePath::is_valid_path_entry`] when a code path is in hand -- it also
+/// accepts embedded and primary-archive virtual directories.
+pub fn path_entry_exists(dir: &Path) -> bool {
+    dir.is_dir() || ez_archive::archive_dir_exists(dir)
+}
+
+/// One candidate application bundle inside a library directory.
+///
+/// Mirrors OTP's `code_server:create_bundle/2`: an entry named
+/// `<app>-<vsn>` (or `<app>-<vsn>.ez`) carries a comparable numeric version;
+/// anything else sorts as version `[0]` under its own full entry name, so it
+/// never competes with a versioned sibling of a different app.
+struct LibraryBundle {
+    /// The application name, or the whole entry name when no numeric version
+    /// could be parsed.
+    name: String,
+    /// The dotted numeric version, or `[0]` when the entry carries none.
+    version: Vec<u64>,
+    /// The entry name exactly as it appears in the library directory.
+    entry: OsString,
+    /// Whether the entry is an `.ez` archive rather than a directory.
+    is_archive: bool,
+}
+
+/// Parse a library-directory entry into its comparable bundle identity.
+///
+/// OTP's `split_base/1` splits the `.ez`-stripped basename on `-`, discarding
+/// empty tokens, and treats the last token as the version; `vsn_to_num/1`
+/// accepts it only when every `.`-separated component is a run of digits.
+/// A component that does not fit `u64` is treated as unversioned rather than
+/// truncated -- a wrong ordering key is worse than no ordering key.
+fn create_library_bundle(entry: &OsStr) -> LibraryBundle {
+    let entry_name = entry.to_string_lossy();
+    let (base, is_archive) = match entry_name.strip_suffix(ez_archive::ARCHIVE_EXTENSION) {
+        Some(base) => (base, true),
+        None => (entry_name.as_ref(), false),
+    };
+    let unversioned = |name: &str| LibraryBundle {
+        name: name.to_owned(),
+        version: vec![0],
+        entry: entry.to_owned(),
+        is_archive,
+    };
+    let tokens: Vec<&str> = base.split('-').filter(|token| !token.is_empty()).collect();
+    let Some((version, name_tokens)) = tokens.split_last().filter(|(_, rest)| !rest.is_empty())
+    else {
+        return unversioned(base);
+    };
+    let numeric: Option<Vec<u64>> = version
+        .split('.')
+        .filter(|component| !component.is_empty())
+        .map(|component| component.parse::<u64>().ok())
+        .collect();
+    match numeric.filter(|parsed| !parsed.is_empty()) {
+        Some(version) => LibraryBundle {
+            name: name_tokens.join("-"),
+            version,
+            entry: entry.to_owned(),
+            is_archive,
+        },
+        None => unversioned(base),
+    }
+}
+
+/// Whether `candidate` should replace `chosen` as the bundle for one app name.
+///
+/// OTP's `choose/3` walks the bundles in descending sort order and keeps the
+/// first per name, so the highest version wins. Its equal-version clause
+/// replaces an already-chosen `.ez` with a plain directory, which is the
+/// documented "the code server first chooses the regular directory if it
+/// exists and second from the archive" rule (`lib/kernel/src/code.erl` archive
+/// documentation).
+fn bundle_supersedes(candidate: &LibraryBundle, chosen: &LibraryBundle) -> bool {
+    match candidate.version.cmp(&chosen.version) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => chosen.is_archive && !candidate.is_archive,
+    }
+}
+
+/// Resolve the `ebin` directory a chosen bundle contributes, if any.
+///
+/// OTP's `make_path/3` tries `<lib>/<bundle>/ebin` first and falls back to the
+/// archive forms `<lib>/<base>.ez/<app>/ebin` and `<lib>/<base>.ez/<base>/ebin`
+/// (`try_ebin_dirs/1`). OTP's third fallback -- the bundle directory itself --
+/// is deliberately not mirrored: `get_user_lib_dirs_1/1` filters the result to
+/// entries whose basename is `ebin`, so that candidate can never survive for a
+/// library directory.
+fn bundle_ebin_dir(lib_dir: &Path, bundle: &LibraryBundle) -> Option<PathBuf> {
+    let ebin = lib_dir.join(&bundle.entry).join("ebin");
+    if ebin.is_dir() {
+        return Some(ebin);
+    }
+    let entry_name = bundle.entry.to_string_lossy();
+    let base = entry_name
+        .strip_suffix(ez_archive::ARCHIVE_EXTENSION)
+        .unwrap_or(entry_name.as_ref());
+    let archive = lib_dir.join(format!("{base}{}", ez_archive::ARCHIVE_EXTENSION));
+    let mut candidates = Vec::with_capacity(2);
+    if bundle.name != base {
+        candidates.push(archive.join(&bundle.name).join("ebin"));
+    }
+    candidates.push(archive.join(base).join("ebin"));
+    candidates
+        .into_iter()
+        .find(|candidate| ez_archive::archive_dir_exists(candidate))
+}
+
 /// Expand programmatic library directories into their `<app>/ebin` children.
+///
+/// Each library directory contributes at most one `ebin` per application name,
+/// selected by OTP's `code_server:choose_bundles/1` rule: highest numeric
+/// version wins, and a plain directory beats an `.ez` archive of the same
+/// version. Adding every version instead let a `foo-1.0/ebin` shadow the
+/// `foo-2.0/ebin` OTP would have selected.
 fn expand_library_dirs<I, P>(library_dirs: I) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = P>,
@@ -1229,12 +1403,19 @@ where
         let Ok(read) = std::fs::read_dir(lib_dir) else {
             continue;
         };
-        let mut app_ebins: Vec<PathBuf> = read
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let ebin = e.path().join("ebin");
-                ebin.is_dir().then_some(ebin)
-            })
+        let mut chosen: HashMap<String, LibraryBundle> = HashMap::new();
+        for entry in read.filter_map(Result::ok) {
+            let bundle = create_library_bundle(&entry.file_name());
+            match chosen.get(&bundle.name) {
+                Some(existing) if !bundle_supersedes(&bundle, existing) => {}
+                _ => {
+                    chosen.insert(bundle.name.clone(), bundle);
+                }
+            }
+        }
+        let mut app_ebins: Vec<PathBuf> = chosen
+            .values()
+            .filter_map(|bundle| bundle_ebin_dir(lib_dir, bundle))
             .collect();
         // Sort for deterministic ordering: read_dir order is unspecified, and
         // a stable path ordering keeps `get_path` reproducible across runs.
@@ -1367,26 +1548,75 @@ mod tests {
 
     #[test]
     fn from_sources_orders_pa_then_dream_toml_then_boot_then_pz() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let make = |name: &str| {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(&dir).expect("create dir");
+            dir
+        };
+        let (pa1, pa2, dt, boot, pz1) = (
+            make("pa1"),
+            make("pa2"),
+            make("dt"),
+            make("boot"),
+            make("pz1"),
+        );
         let sources = CodePathSources {
-            pa: vec![PathBuf::from("/pa1"), PathBuf::from("/pa2")],
-            pz: vec![PathBuf::from("/pz1")],
+            pa: vec![pa1.clone(), pa2.clone()],
+            pz: vec![pz1.clone()],
             library_dirs: Vec::new(),
             erl_libs: None,
-            dream_toml_paths: vec![PathBuf::from("/dt")],
-            boot_paths: vec![PathBuf::from("/boot")],
+            dream_toml_paths: vec![dt.clone()],
+            boot_paths: vec![boot.clone()],
         };
         let path = CodePath::from_sources(&sources);
         assert_eq!(
             path.get_path(),
-            &[
-                PathBuf::from("/pa1"),
-                PathBuf::from("/pa2"),
-                PathBuf::from("/dt"),
-                PathBuf::from("/boot"),
-                PathBuf::from("/pz1"),
-            ],
+            &[pa1, pa2, dt, boot, pz1],
             "precedence: -pa, then dream.toml, then .boot {{path}}, then -pz"
         );
+    }
+
+    /// OTP strips a non-existent directory during startup assembly:
+    /// `code_server:strip_path/2` filters the boot path through `check_path/1`
+    /// in interactive mode, and `-pa` / `-pz` go through
+    /// `code_server:add_path/6`, which refuses a directory `check_path/1`
+    /// rejects. Verified on OTP 29.0.1:
+    /// `code:set_path(["/definitely/not/here"])` -> `{error, bad_directory}`.
+    #[test]
+    fn from_sources_drops_directories_that_do_not_exist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real");
+        fs::create_dir_all(&real).expect("create dir");
+        let absent = tmp.path().join("absent");
+        let sources = CodePathSources {
+            pa: vec![absent.clone(), real.clone()],
+            pz: vec![absent.clone()],
+            dream_toml_paths: vec![absent.clone()],
+            boot_paths: vec![absent],
+            ..Default::default()
+        };
+        assert_eq!(CodePath::from_sources(&sources).get_path(), &[real]);
+    }
+
+    /// `check_path/1` runs through `erl_prim_loader`, which resolves archives,
+    /// so a `-pa` pointing inside an `.ez` bundle is a directory to OTP and
+    /// must survive the strip.
+    #[test]
+    fn from_sources_keeps_a_directory_inside_an_ez_archive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let archive = tmp.path().join("pkg-0.1.ez");
+        fs::write(
+            &archive,
+            ez_archive::tests::make_ez_bytes("pkg-0.1", "pkg_module", b"BEAM"),
+        )
+        .expect("write archive");
+        let virtual_ebin = archive.join("pkg-0.1/ebin");
+        let sources = CodePathSources {
+            pa: vec![virtual_ebin.clone(), archive.join("pkg-0.1/absent")],
+            ..Default::default()
+        };
+        assert_eq!(CodePath::from_sources(&sources).get_path(), &[virtual_ebin]);
     }
 
     #[test]
@@ -1495,7 +1725,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // del_path: remove by app name (atom form) or exact dir (charlist form)
+    // del_path: app name or exact dir, tried against every entry
     // -----------------------------------------------------------------------
 
     #[test]
@@ -1504,7 +1734,7 @@ mod tests {
             PathBuf::from("/lib/stdlib-6.2/ebin"),
             PathBuf::from("/lib/kernel-9.2/ebin"),
         ]);
-        assert!(path.del_path("kernel", true), "kernel must be removed");
+        assert!(path.del_path("kernel"), "kernel must be removed");
         assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
     }
 
@@ -1515,20 +1745,43 @@ mod tests {
             PathBuf::from("/opt/myapp/ebin"),
         ]);
         assert!(
-            path.del_path("/opt/myapp/ebin", false),
+            path.del_path("/opt/myapp/ebin"),
             "exact dir must be removed"
         );
         assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
     }
 
+    /// OTP's `del_path1/5` tries `get_name(P) =:= Name` and then `Name =:= P`
+    /// on every entry regardless of how the caller spelled the argument, so
+    /// `code:del_path("kernel")` -- a charlist naming an *application* --
+    /// removes `.../kernel-9.2/ebin`. Verified on OTP 29.0.1.
+    #[test]
+    fn del_path_matches_an_app_name_given_as_a_directory_style_string() {
+        let mut path = CodePath::from_dirs([
+            PathBuf::from("/lib/stdlib-6.2/ebin"),
+            PathBuf::from("/lib/kernel-9.2/ebin"),
+        ]);
+        assert!(path.del_path("kernel"), "app name must match by name");
+        assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
+    }
+
+    /// The two tests are per entry, not per pass: the first entry satisfying
+    /// *either* is the one removed.
+    #[test]
+    fn del_path_removes_the_first_entry_matching_either_test() {
+        let mut path = CodePath::from_dirs([
+            PathBuf::from("/opt/other/ebin"),
+            PathBuf::from("/lib/kernel-9.2/ebin"),
+        ]);
+        assert!(path.del_path("/opt/other/ebin"));
+        assert_eq!(path.get_path(), &[PathBuf::from("/lib/kernel-9.2/ebin")]);
+    }
+
     #[test]
     fn del_path_returns_false_when_no_entry_matches() {
         let mut path = CodePath::from_dirs([PathBuf::from("/lib/stdlib-6.2/ebin")]);
-        assert!(!path.del_path("nosuchapp", true), "missing app -> false");
-        assert!(
-            !path.del_path("/no/such/dir", false),
-            "missing dir -> false"
-        );
+        assert!(!path.del_path("nosuchapp"), "missing app -> false");
+        assert!(!path.del_path("/no/such/dir"), "missing dir -> false");
         // The path is unchanged.
         assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
     }
@@ -1783,6 +2036,136 @@ mod tests {
         assert!(got.contains(&bar_ebin), "appbar/ebin must be on the path");
         assert!(got.contains(&foo_ebin), "appfoo/ebin must be on the path");
         assert_eq!(got.len(), 2, "only the two */ebin dirs, not noebin/src");
+    }
+
+    /// `code_server:choose_bundles/1` keeps one bundle per application name,
+    /// the highest numeric version. Adding every version instead let the
+    /// lexicographically-first `foo-1.0/ebin` shadow the `foo-2.0/ebin` OTP
+    /// would have selected.
+    #[test]
+    fn library_dirs_keep_only_the_highest_version_of_each_application() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("lib");
+        let old = lib.join("foo-1.0").join("ebin");
+        let new = lib.join("foo-2.0").join("ebin");
+        let other = lib.join("bar-0.1").join("ebin");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        let sources = CodePathSources {
+            library_dirs: vec![lib],
+            ..Default::default()
+        };
+        assert_eq!(CodePath::from_sources(&sources).get_path(), &[other, new]);
+    }
+
+    /// A version with a non-numeric component is not comparable
+    /// (`code_server:vsn_to_num/1` rejects it), so the entry keeps its own full
+    /// name as its bundle name and does not compete with a numeric sibling.
+    #[test]
+    fn library_dirs_treat_a_non_numeric_version_as_its_own_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("lib");
+        let numeric = lib.join("foo-1.0").join("ebin");
+        let tagged = lib.join("foo-rc1").join("ebin");
+        fs::create_dir_all(&numeric).unwrap();
+        fs::create_dir_all(&tagged).unwrap();
+
+        let sources = CodePathSources {
+            library_dirs: vec![lib],
+            ..Default::default()
+        };
+        assert_eq!(
+            CodePath::from_sources(&sources).get_path(),
+            &[numeric, tagged]
+        );
+    }
+
+    /// `code_server:make_path/3` falls back to `<lib>/<base>.ez/<app>/ebin`
+    /// and `<lib>/<base>.ez/<base>/ebin` when the bundle has no plain `ebin`
+    /// directory, which is how an `ERL_LIBS` tree of `.ez` bundles reaches the
+    /// code path at all. Scanning only for real `ebin` directories dropped
+    /// every `.ez`-packaged application silently.
+    #[test]
+    fn library_dirs_expand_an_ez_bundle_to_its_in_archive_ebin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        let archive = lib.join("pkg-0.1.ez");
+        fs::write(
+            &archive,
+            ez_archive::tests::make_ez_bytes("pkg-0.1", "pkg_module", b"BEAM"),
+        )
+        .unwrap();
+
+        let sources = CodePathSources {
+            library_dirs: vec![lib],
+            ..Default::default()
+        };
+        assert_eq!(
+            CodePath::from_sources(&sources).get_path(),
+            &[archive.join("pkg-0.1").join("ebin")]
+        );
+    }
+
+    /// The documented tie-break: "the code server first chooses the regular
+    /// directory if it exists and second from the archive"
+    /// (`lib/kernel/src/code.erl`, archive documentation), which
+    /// `code_server:choose/3` implements in its equal-version clause.
+    #[test]
+    fn library_dirs_prefer_a_plain_directory_over_an_equal_version_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("lib");
+        let plain = lib.join("pkg-0.1").join("ebin");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(
+            lib.join("pkg-0.1.ez"),
+            ez_archive::tests::make_ez_bytes("pkg-0.1", "pkg_module", b"BEAM"),
+        )
+        .unwrap();
+
+        let sources = CodePathSources {
+            library_dirs: vec![lib],
+            ..Default::default()
+        };
+        assert_eq!(CodePath::from_sources(&sources).get_path(), &[plain]);
+    }
+
+    /// `is_valid_path_entry` is `code_server:check_path/1`: it accepts every
+    /// source this code path can actually load from, because
+    /// `erl_prim_loader:read_file_info/1` reports archive interiors as
+    /// directories just like real ones.
+    #[test]
+    fn is_valid_path_entry_accepts_every_servable_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let archive = tmp.path().join("pkg-0.1.ez");
+        fs::write(
+            &archive,
+            ez_archive::tests::make_ez_bytes("pkg-0.1", "pkg_module", b"BEAM"),
+        )
+        .unwrap();
+
+        let mut path = CodePath::new();
+        assert!(path.is_valid_path_entry(&real));
+        assert!(path.is_valid_path_entry(&archive.join("pkg-0.1/ebin")));
+        assert!(!path.is_valid_path_entry(&tmp.path().join("absent")));
+        assert!(!path.is_valid_path_entry(&archive.join("pkg-0.1/absent")));
+
+        // An embedded virtual `ebin` is a directory once its archive is
+        // registered, and not before -- which is why the mutators cannot
+        // validate.
+        let embedded = crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[("lib/kernel-9.2/ebin/kernel.beam", b"BEAM")]),
+            "/embedded/otp",
+        );
+        let virtual_ebin = PathBuf::from("/embedded/otp/lib/kernel-9.2/ebin");
+        assert!(!path.is_valid_path_entry(&virtual_ebin));
+        path.add_embedded_archive(embedded);
+        assert!(path.is_valid_path_entry(&virtual_ebin));
+        assert!(!path.is_valid_path_entry(&PathBuf::from("/embedded/otp/lib/absent")));
     }
 
     #[test]

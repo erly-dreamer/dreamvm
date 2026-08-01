@@ -149,8 +149,33 @@ module or file wins. `CodePath::from_sources` assembles this order:
 - paths from the boot script;
 - `-pz` directories.
 
+A directly supplied directory that does not exist is dropped during assembly,
+matching OTP's startup: `code_server:strip_path/2` filters the boot path
+through `check_path/1` in interactive mode, and `-pa` / `-pz` reach the path
+through `code_server:add_path/6`, which leaves the path untouched when
+`check_path/1` rejects the directory.
+
+Each library root and `ERL_LIBS` entry contributes at most one `ebin` per
+application, chosen by `code_server:choose_bundles/1`: highest numeric version
+wins, and a plain directory beats an `.ez` archive of the same version. When an
+application has no plain `ebin` directory, the `.ez` fallbacks
+`<lib>/<base>.ez/<app>/ebin` and `<lib>/<base>.ez/<base>/ebin` are tried, as
+`code_server:make_path/3` does.
+
 Callers can inspect or mutate the path with `get_path`, `add_patha`,
-`add_pathz`, `add_paths`, `set_path`, `replace_path`, and `del_path`. Resolution
+`add_pathz`, `add_paths`, `set_path`, `replace_path`, and `del_path`.
+`del_path` tries both of OTP's `del_path1/5` tests against every entry in path
+order -- application name, then exact directory -- and removes the first entry
+satisfying either, so a name and a directory are not disjoint argument forms.
+`is_valid_path_entry` is the `code_server:check_path/1` predicate the BIF layer
+gates `code:add_path/1`, `code:add_paths/1`, and `code:set_path/1` on; it
+accepts every source the code path can serve, including `.ez` interiors and
+registered embedded and primary archives, because `erl_prim_loader` reports
+those as directories. The mutators deliberately do not apply it: a host
+installs an embedded runtime by pushing its virtual `ebin` entries and only
+then registering the archive that backs them.
+
+Resolution
 supports ordinary filesystem directories, direct `.ez` entries, virtual paths
 inside `.ez` archives, an escript primary archive, and registered embedded
 archives. `resolve_module` returns the selected virtual or real filename and
@@ -158,8 +183,11 @@ its bytes from one traversal. Clean misses are `Ok(None)`; operational source
 failures are retained while later entries are tried, so a later success wins
 and otherwise the first failure is reported. Like OTP's primitive loader,
 virtual `.ez` paths split syntactically at their first archive-extension
-component; the subsequent archive read determines whether the container and
-entry exist instead of a separate metadata probe. `which`, `resolve_module`,
+*component*; the subsequent archive read determines whether the container and
+entry exist instead of a separate metadata probe. Splitting on components
+rather than on the rendered string means a trailing separator names the same
+entry, which is what OTP's `filename:join([Dir])` normalization guarantees
+before any entry reaches the loader. `which`, `resolve_module`,
 and `where_is_file` use the same precedence. The embedded facade also exposes file reads, directory listings,
 metadata, ownership checks, and VM-owned host-path materialization for
 `erl_prim_loader` and the BEAM file APIs. Materialization is lazy, concurrent
@@ -313,6 +341,13 @@ module, missing-function, and extra-function mismatches fail at the same point
 with the offending MFA. Committing a matching wrapper records and logs the
 interception; staging or aborting one does not. A comparable version outside
 the verified range warns but does not reject the module.
+
+A wrapper's version comes from its `vsn` attribute in either shape the compiler
+produces: a charlist stored verbatim (`-vsn("1.2.3")`) or a one-element list
+wrapping a binary, which is what `-vsn(<<"1.2.3">>)` and every Elixir
+`@vsn "1.2.3"` compile to. Shapes that are not version text -- the MD5 integer
+a module without a `-vsn` directive carries, a non-UTF-8 binary -- yield no
+version and no drift verdict, rather than a fabricated one.
 
 This registry is metadata and diagnostics. The interpreter owns the actual
 `load_nif/2` interception and native dispatch.

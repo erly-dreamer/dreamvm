@@ -52,6 +52,9 @@ toml = { workspace = true }
 tokio = { workspace = true }
 # ZIP writing for .ez archive integration tests.
 zip = { workspace = true }
+# The implicit `-vsn` a module without the directive carries is its MD5 as a
+# 128-bit integer; the `vsn` decoder test builds that exact shape.
+num-bigint = { workspace = true }
 
 [lints]
 workspace = true
