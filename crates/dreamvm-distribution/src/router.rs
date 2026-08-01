@@ -1299,6 +1299,15 @@ pub fn collect_dist_events_for_recipient(
                     else {
                         return Ok(false); // stale pid: drop silently
                     };
+                    // OTP passes the op-37 token through to
+                    // `erts_proc_sig_send_dist_exit` for every target form
+                    // (`dist.c` `case DOP_ALTACT_SIG_SEND`), so a pid-targeted
+                    // exit installs it exactly like `DOP_EXIT2_TT` does.
+                    let token_term = decode_optional_trace_token(
+                        altact_trace_token.as_ref(),
+                        atom_table,
+                        identity_domain,
+                    )?;
                     let reason_term = decode_exit_reason(payload, atom_table, identity_domain)?;
                     inbox.push(DistEvent::Exit {
                         to: normalized_to,
@@ -1308,7 +1317,7 @@ pub fn collect_dist_events_for_recipient(
                             .clone(),
                         reason: transfer_term(reason_term),
                         link_exit: false, // EXIT2 semantics: direct, not link-propagated
-                        trace_token: None,
+                        trace_token: token_term.map(transfer_term),
                     });
                     Ok(true)
                 }
@@ -3613,6 +3622,61 @@ mod tests {
                 assert_eq!(r.to_erly(), ref_, "monitor ref preserved");
             }
             other => panic!("expected DistEvent::DemonitorPName; got {other:?}"),
+        }
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=true + Pid target forwards the wire token.
+    ///
+    /// OTP passes `token` to `erts_proc_sig_send_dist_exit` for every op-37
+    /// target form, so a pid-targeted altact exit installs the token exactly
+    /// like `DOP_EXIT2_TT` does (`dist.c` `case DOP_ALTACT_SIG_SEND`).
+    #[test]
+    fn collect_altact_pid_exit_forwards_the_wire_trace_token() {
+        use dreamvm_resources::DistEvent;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let target = spawn_pid(&mut table);
+        let sender = make_erl_pid("sender@host");
+
+        // {Flags, Label, Serial, Sender, LastCnt} per erl_process.h.
+        let token = EtfTerm::Tuple(vec![
+            EtfTerm::SmallInteger(0x03),
+            EtfTerm::SmallInteger(77),
+            EtfTerm::SmallInteger(4),
+            EtfTerm::Pid(sender.clone()),
+            EtfTerm::SmallInteger(3),
+        ]);
+        let msg = DistMessage::AltactSigSend {
+            from: sender.clone(),
+            to: AltactTarget::Pid(target.to_erly()),
+            is_exit: true,
+            prio: false,
+            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
+            trace_token: Some(token),
+        };
+
+        let (tx, rx) = local_inbox();
+        assert!(collect_dist_events(&msg, &at, &tx).unwrap());
+        drop(tx);
+
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::Exit {
+                trace_token: Some(token),
+                link_exit,
+                ..
+            } => {
+                assert!(!link_exit, "an altact exit keeps EXIT2 semantics");
+                let ReprView::Tuple(fields) = token.as_term().view() else {
+                    panic!("a seq_trace token decodes as a 5-tuple");
+                };
+                assert_eq!(fields.len(), 5);
+                assert_eq!(fields[1].as_int(), Some(77), "token label preserved");
+                assert_eq!(fields[2].as_int(), Some(4), "token serial preserved");
+            }
+            other => panic!("expected DistEvent::Exit carrying the token; got {other:?}"),
         }
     }
 

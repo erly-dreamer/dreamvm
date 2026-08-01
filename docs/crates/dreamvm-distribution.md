@@ -50,7 +50,11 @@ to the rest of the runtime.
   default node-name pin enabled, the initiator checks the server certificate
   against its target node during TLS, while a mutual-auth acceptor checks the
   retained client certificate against the final name from the distribution
-  handshake before admitting the peer.
+  handshake before admitting the peer. The pin accepts a DNS or IP SAN naming
+  the node's host, a Subject CN naming that host, or a Subject CN carrying the
+  complete `name@host` node name. The last form is the narrowest of the three:
+  it names one node rather than every node on a host. Wildcards are not
+  expanded.
 - The handshake advertises the flags DREAM actually implements, including
   modern creations, unlink IDs, atom-cache headers, fragmentation, and
   alternative-action signals.
@@ -114,7 +118,10 @@ that close result, just as for EOF or a bad frame.
 
 `dreamvm-distribution` records the wire-side halves of links and monitors so a
 node coordinator can send the correct reverse signal when a local process
-exits, and can synthesize `noconnection` outcomes when a peer disappears. The
+exits, and can synthesize `noconnection` outcomes when a peer disappears. Every
+connection-loss cause produces the same `noconnection` link and monitor
+outcome, matching OTP; the specific cause reaches only `monitor_nodes`
+subscribers, through the `nodedown_reason` info-field. The
 coordinator owns the trigger because this crate cannot observe process exits on
 its own. Connection teardown also exposes every inbound monitor's local target
 and reference so the coordinator can remove stale `monitors_in` relationships;

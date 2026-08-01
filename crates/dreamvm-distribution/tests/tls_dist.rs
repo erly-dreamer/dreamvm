@@ -623,6 +623,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
 #[test]
 fn tls_cn_pin_matching_host_accepted() {
     use dreamvm_distribution::cn_san_verifier::verify_node_name_pin;
+    use erly_symbols::NodeName;
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
     };
@@ -651,7 +652,11 @@ fn tls_cn_pin_matching_host_accepted() {
     let der = CertificateDer::from(node_cert.der().to_vec());
     // The target node host is "127.0.0.1".
     assert!(
-        verify_node_name_pin(&der, "127.0.0.1").is_ok(),
+        verify_node_name_pin(
+            &der,
+            &NodeName::parse("n1@127.0.0.1").expect("valid node name")
+        )
+        .is_ok(),
         "a cert with CN matching the target host must be accepted by the CN/SAN pin"
     );
 }
@@ -669,6 +674,7 @@ fn tls_cn_pin_matching_host_accepted() {
 #[test]
 fn tls_cn_pin_mismatched_host_rejected() {
     use dreamvm_distribution::cn_san_verifier::verify_node_name_pin;
+    use erly_symbols::NodeName;
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
     };
@@ -694,7 +700,10 @@ fn tls_cn_pin_mismatched_host_rejected() {
         .expect("sign node cert");
 
     let der = CertificateDer::from(node_cert.der().to_vec());
-    let result = verify_node_name_pin(&der, "victim.internal");
+    let result = verify_node_name_pin(
+        &der,
+        &NodeName::parse("victim@victim.internal").expect("valid node name"),
+    );
 
     assert!(
         result.is_err(),
@@ -719,6 +728,7 @@ fn tls_cn_pin_mismatched_host_rejected() {
 #[test]
 fn tls_san_pin_matching_host_accepted() {
     use dreamvm_distribution::cn_san_verifier::verify_node_name_pin;
+    use erly_symbols::NodeName;
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
     };
@@ -745,7 +755,11 @@ fn tls_san_pin_matching_host_accepted() {
 
     let der = CertificateDer::from(node_cert.der().to_vec());
     assert!(
-        verify_node_name_pin(&der, "127.0.0.1").is_ok(),
+        verify_node_name_pin(
+            &der,
+            &NodeName::parse("n1@127.0.0.1").expect("valid node name")
+        )
+        .is_ok(),
         "a cert with a DNS SAN matching the target host must be accepted \
          even when the CN does not match (SAN takes precedence)"
     );

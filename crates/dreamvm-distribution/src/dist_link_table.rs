@@ -206,7 +206,8 @@ impl DistLinkTable {
     /// Links are symmetric: every `(local, remote)` pair recorded over this
     /// connection means the local process is linked to a now-unreachable remote
     /// process, so each local pid must receive a local exit with reason
-    /// `noconnection` / `net_tick_timeout`. Returns `(local_pid, remote_pid)`
+    /// `noconnection`, whatever the connection-loss cause was. Returns
+    /// `(local_pid, remote_pid)`
     /// pairs; the node coordinator turns each into a `Signal::Exit { from:
     /// remote, reason }` for the local pid.
     pub fn links_on_nodedown(&self) -> Vec<(DreamPid, ErlPid)> {

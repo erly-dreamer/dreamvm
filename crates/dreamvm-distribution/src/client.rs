@@ -152,9 +152,10 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
 /// and `monitor_nodes` `nodedown_reason` without depending on `erly-erldist`
 /// directly. The distinction the nodedown fan-out keys on:
 ///
-/// - [`NodeDownCause::ConnectionClosed`] / [`NodeDownCause::SendNetTickFailed`]
-///   -> local link/monitor exit reason `noconnection`.
-/// - [`NodeDownCause::NetTickTimeout`] -> exit reason `net_tick_timeout`.
+/// - the `monitor_nodes` `nodedown_reason` info-field distinguishes all four
+///   causes; and
+/// - the local link/monitor exit reason is `noconnection` for every one of
+///   them, including a tick timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeDownCause {
     /// The peer closed the connection (EOF / reset / undecodable frame).
@@ -163,7 +164,7 @@ pub enum NodeDownCause {
     ConnectionClosed,
     /// No inbound traffic (not even a keepalive tick) arrived within
     /// `net_ticktime`; the peer is presumed dead. OTP `nodedown_reason`:
-    /// `net_tick_timeout`. Local exit reason: `net_tick_timeout`.
+    /// `net_tick_timeout`. Local exit reason: `noconnection`.
     NetTickTimeout,
     /// Sending a keepalive tick failed. OTP `nodedown_reason`:
     /// `{send_net_tick_failed, _}`. Local exit reason: `noconnection`.
@@ -178,12 +179,18 @@ pub enum NodeDownCause {
 impl NodeDownCause {
     /// The local link/monitor exit-reason atom name for this cause.
     ///
-    /// `net_tick_timeout` for a tick timeout; `noconnection` for every
-    /// connection-loss cause.
+    /// Always `noconnection`. A process linked to or monitoring a pid on the
+    /// dead peer cannot tell one connection-loss cause from another: OTP's
+    /// connection-down teardown hardcodes the reason
+    /// (`dist.c` `monitor_connection_down` sends `am_noconnection`, and
+    /// `link_connection_down` calls
+    /// `erts_proc_sig_send_link_exit_noconnection`), and the cause reaches
+    /// only `monitor_nodes` subscribers through the `nodedown_reason`
+    /// info-field.
     pub fn exit_reason_atom(self) -> &'static str {
         match self {
-            NodeDownCause::NetTickTimeout => "net_tick_timeout",
-            NodeDownCause::ConnectionClosed
+            NodeDownCause::NetTickTimeout
+            | NodeDownCause::ConnectionClosed
             | NodeDownCause::SendNetTickFailed
             | NodeDownCause::BadFrame => "noconnection",
         }
@@ -2875,6 +2882,27 @@ impl DistClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A linked or monitoring process cannot tell one connection-loss cause
+    /// from another: OTP's teardown hardcodes `noconnection` for both signal
+    /// kinds (`dist.c` `monitor_connection_down` /
+    /// `erts_proc_sig_send_link_exit_noconnection`). The cause reaches only
+    /// `monitor_nodes` subscribers, through the `nodedown_reason` info-field.
+    #[test]
+    fn every_node_down_cause_exits_links_and_monitors_with_noconnection() {
+        for cause in [
+            NodeDownCause::ConnectionClosed,
+            NodeDownCause::NetTickTimeout,
+            NodeDownCause::SendNetTickFailed,
+            NodeDownCause::BadFrame,
+        ] {
+            assert_eq!(
+                cause.exit_reason_atom(),
+                "noconnection",
+                "{cause:?} must not leak its cause into a link/monitor exit reason"
+            );
+        }
+    }
 
     fn dynamic_identity_owner() -> (VmIdentityDomain, VmIdentityIncarnationToken) {
         let domain = VmIdentityDomain::new();

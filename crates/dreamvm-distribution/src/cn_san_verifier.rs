@@ -100,7 +100,7 @@ impl ClientCertVerifier for ClientSidePinVerifier {
         let peer_node = peer_node.ok_or_else(|| {
             VerifyError::new("CN/SAN pin: TLS acceptor did not supply the distribution peer node")
         })?;
-        verify_node_name_pin(peer_cert, peer_node.host())
+        verify_node_name_pin(peer_cert, peer_node)
     }
 }
 
@@ -124,7 +124,7 @@ impl ServerCertVerifier for ServerSidePinVerifier {
         _intermediates: &[CertificateDer<'_>],
         peer_node: &NodeName,
     ) -> Result<(), VerifyError> {
-        verify_node_name_pin(peer_cert, peer_node.host())
+        verify_node_name_pin(peer_cert, peer_node)
     }
 }
 
@@ -132,24 +132,33 @@ impl ServerCertVerifier for ServerSidePinVerifier {
 // Core pin logic
 // ---------------------------------------------------------------------------
 
-/// Check that the leaf certificate's CN or SAN entries cover `host`.
+/// Check that the leaf certificate's CN or SAN entries name `node`.
 ///
-/// Acceptance rules (applied in order):
+/// Acceptance rules (applied in order), with `host = node.host()`:
 /// 1. Any `DNSName` SAN entry case-insensitively equals `host` -> ACCEPT.
 /// 2. Any `IPAddress` SAN whose textual representation equals `host` -> ACCEPT.
 ///    Covers node names whose host part is a bare IP literal (e.g.
 ///    `node@127.0.0.1`), which is common in test/dev clusters.
-/// 3. The Subject CN case-insensitively equals `host` -> ACCEPT.
+/// 3. The Subject CN case-insensitively equals `host`, or the complete
+///    `name@host` node name -> ACCEPT. The full-node-name form is strictly
+///    narrower than the host form: it can only name this one node, so a cert
+///    issued for a sibling node on the same host still fails. OTP builds node
+///    identities from certificates the same way, joining a SAN `directoryName`
+///    common name to a SAN `dNSName` host (`inet_tls_dist:cert_nodes/1`).
 /// 4. All else -> REJECT.
+///
+/// SAN entries are matched against the host alone: `@` is not a legal DNS
+/// label character, so a `name@host` DNS SAN is malformed rather than useful.
 ///
 /// Wildcard expansion is intentionally not supported; see module-level docs.
 ///
 /// # Errors
 ///
 /// Returns `Err` if the certificate cannot be parsed or if no CN/SAN entry
-/// matches the expected host. The error message names the expected host and
+/// matches the expected node. The error message names the expected node and
 /// lists the CN and SAN entries seen, for diagnosis.
-pub fn verify_node_name_pin(cert: &CertificateDer<'_>, host: &str) -> Result<(), VerifyError> {
+pub fn verify_node_name_pin(cert: &CertificateDer<'_>, node: &NodeName) -> Result<(), VerifyError> {
+    let host = node.host();
     let (_, x509) = X509Certificate::from_der(cert.as_ref()).map_err(|e| {
         VerifyError::new(format!("CN/SAN pin: failed to parse peer certificate: {e}"))
     })?;
@@ -178,10 +187,12 @@ pub fn verify_node_name_pin(cert: &CertificateDer<'_>, host: &str) -> Result<(),
         }
     }
 
-    // Step 3: check Subject CN.
+    // Step 3: check Subject CN against the host and against the complete
+    // `name@host` node name. A CN carrying the full node name is a narrower
+    // claim than the host, not a wider one.
     for cn_attr in x509.tbs_certificate.subject().iter_common_name() {
         if let Ok(cn) = cn_attr.as_str()
-            && cn.eq_ignore_ascii_case(host)
+            && (cn.eq_ignore_ascii_case(host) || cn.eq_ignore_ascii_case(node.as_str()))
         {
             tracing::trace!(host, cn, "CN/SAN pin: CN match");
             return Ok(());
@@ -215,7 +226,7 @@ pub fn verify_node_name_pin(cert: &CertificateDer<'_>, host: &str) -> Result<(),
         .collect();
 
     let reason = format!(
-        "CN/SAN pin rejected: expected host '{host}', \
+        "CN/SAN pin rejected: expected node '{node}' (host '{host}'), \
          cert CN={cn_list:?}, SANs={sans:?}."
     );
     tracing::debug!(%reason, "CN/SAN pin: REJECTED");
@@ -295,6 +306,10 @@ mod tests {
         CertificateDer::from(bytes)
     }
 
+    fn node(name: &str) -> NodeName {
+        NodeName::parse(name).expect("valid test node name")
+    }
+
     // -----------------------------------------------------------------------
     // CN match tests
     // -----------------------------------------------------------------------
@@ -312,8 +327,33 @@ mod tests {
             &ca,
         ));
         assert!(
-            verify_node_name_pin(&der, "host.example.com").is_ok(),
+            verify_node_name_pin(&der, &node("n1@host.example.com")).is_ok(),
             "CN matching the host must be accepted"
+        );
+    }
+
+    /// A cert whose CN is the complete `name@host` node name is accepted for
+    /// exactly that node, and rejected for a sibling node on the same host.
+    ///
+    /// The full-node-name CN is a narrower claim than a host CN, so admitting
+    /// it cannot widen who may connect. OTP builds node identities from
+    /// certificates the same way (`inet_tls_dist:cert_nodes/1` joins a SAN
+    /// `directoryName` common name to a SAN `dNSName` host).
+    #[test]
+    fn cn_full_node_name_accepted_only_for_that_node() {
+        let ca = TestCa::new();
+        let der = to_cert_der(leaf_cert_der(
+            "node1@host.example.com",
+            &["other.example.com"],
+            &ca,
+        ));
+        assert!(
+            verify_node_name_pin(&der, &node("node1@host.example.com")).is_ok(),
+            "a CN carrying the complete node name must be accepted for that node"
+        );
+        assert!(
+            verify_node_name_pin(&der, &node("node2@host.example.com")).is_err(),
+            "a full-node-name CN must not admit a sibling node on the same host"
         );
     }
 
@@ -329,7 +369,7 @@ mod tests {
             &["attacker.example.com"],
             &ca,
         ));
-        let result = verify_node_name_pin(&der, "host.example.com");
+        let result = verify_node_name_pin(&der, &node("n1@host.example.com"));
         assert!(
             result.is_err(),
             "a cert with a mismatched CN must be rejected"
@@ -349,7 +389,7 @@ mod tests {
         // CN = something irrelevant; SAN DNS = host.example.com.
         let der = to_cert_der(leaf_cert_der("irrelevant-cn", &["host.example.com"], &ca));
         assert!(
-            verify_node_name_pin(&der, "host.example.com").is_ok(),
+            verify_node_name_pin(&der, &node("n1@host.example.com")).is_ok(),
             "DNS SAN matching the host must be accepted"
         );
     }
@@ -365,7 +405,7 @@ mod tests {
             &ca,
         ));
         assert!(
-            verify_node_name_pin(&der, "host.example.com").is_ok(),
+            verify_node_name_pin(&der, &node("n1@host.example.com")).is_ok(),
             "CN match must be case-insensitive"
         );
     }
@@ -376,7 +416,7 @@ mod tests {
         let ca = TestCa::new();
         let der = to_cert_der(leaf_cert_der("irrelevant-cn", &["HOST.EXAMPLE.COM"], &ca));
         assert!(
-            verify_node_name_pin(&der, "host.example.com").is_ok(),
+            verify_node_name_pin(&der, &node("n1@host.example.com")).is_ok(),
             "SAN DNS match must be case-insensitive"
         );
     }
@@ -391,7 +431,7 @@ mod tests {
             &ca,
         ));
         assert!(
-            verify_node_name_pin(&der, "host.example.com").is_ok(),
+            verify_node_name_pin(&der, &node("n1@host.example.com")).is_ok(),
             "any matching SAN should accept the cert"
         );
     }
