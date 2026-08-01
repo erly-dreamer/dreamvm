@@ -541,6 +541,25 @@ impl PortTable {
     /// Returns the VM-owned port identifier on success, or an `std::io::Error`
     /// if the OS process could not be spawned.
     ///
+    /// # Errors
+    ///
+    /// Returns `std::io::Error` with `ErrorKind::InvalidInput` (wrapping
+    /// `PortIdentityError::NonLocalPid`) if `owner_pid` is not local to this
+    /// table's identity domain. Otherwise propagates the `std::io::Error`
+    /// from `Port::spawn_with_pending_counter` unchanged when the OS process
+    /// cannot be spawned (fork/exec failure).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.id_gen.next()` has produced `2^60` or more port
+    /// numbers (`mint_port` returns `PortNumberOutOfRange`) -- not reachable
+    /// in practice, the ID space far exceeds any process's lifetime -- or if
+    /// this table's identity domain terminalizes between the `mint_port`
+    /// call and the immediately following `local_parts` lookup two lines
+    /// later. The latter only happens when the last VM runtime owner is
+    /// dropped mid-call (an internal shutdown race on the domain's lifecycle,
+    /// not something triggered by this function's own arguments).
+    ///
     /// OTP: `open_port({spawn_executable, Path}, Opts)` and the `open_driver`
     /// port-open path.
     pub fn open_port(
@@ -588,6 +607,16 @@ impl PortTable {
     /// Returns `std::io::Error` if the OS descriptors cannot be wrapped or the
     /// port stream cannot be opened.
     ///
+    /// # Panics
+    ///
+    /// Panics if `self.id_gen.next()` has produced `2^60` or more port
+    /// numbers (`mint_port` returns `PortNumberOutOfRange`, not reachable in
+    /// practice), or if this table's identity domain terminalizes between
+    /// the `mint_port` call and the immediately following `local_parts`
+    /// lookup two lines later -- an internal VM-shutdown race on the
+    /// domain's lifecycle, not something triggered by this function's own
+    /// arguments.
+    ///
     /// OTP: the `fd` driver.
     pub fn open_fd_port(
         &mut self,
@@ -632,6 +661,22 @@ impl PortTable {
     /// OTP: `dbg:trace_port(ip, {PortNo, QueueSize})` opens the IP tracer port
     /// (`lib/runtime_tools/src/dbg.erl` `trace_port_ip` -> `open_port`); the
     /// resulting port is used as the `{tracer, Port}` term.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPid` if `owner` is not local to
+    /// this table's identity domain (an `External` pid, or a pid minted by a
+    /// different `VmIdentityDomain`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.id_gen.next()` has produced `2^60` or more port
+    /// numbers (`mint_port` returns `PortNumberOutOfRange`, not reachable in
+    /// practice), or if this table's identity domain terminalizes between
+    /// the `mint_port` call and the immediately following `local_parts`
+    /// lookup two lines later -- an internal VM-shutdown race on the
+    /// domain's lifecycle, not something triggered by this function's own
+    /// arguments.
     pub fn register_ip_tracer(
         &mut self,
         tracer: IpTracerPort,
@@ -663,6 +708,11 @@ impl PortTable {
     /// the trace-emit path sends a trace term to its tracer; for a process
     /// tracer that is a mailbox enqueue, for a port tracer it is this framed
     /// socket queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn route_trace_to_ip_tracer(
         &mut self,
         port: &DreamPort,
@@ -676,6 +726,11 @@ impl PortTable {
     }
 
     /// `true` if the VM-owned identifier names a registered IP-tracer port.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn is_ip_tracer(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
         Ok(self
             .ip_tracers
@@ -693,6 +748,11 @@ impl PortTable {
     /// For the ephemeral (`open_port({spawn, "trace_ip_drv 0 ..."})`) case this
     /// is the OS-assigned port the remote `dbg:trace_client(ip, Host, PortNo)`
     /// must connect to (the OTP `$p` get-listen-port control message).
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn ip_tracer_local_port(&self, port: &DreamPort) -> Result<Option<u16>, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         Ok(self
@@ -731,6 +791,22 @@ impl PortTable {
     ///
     /// OTP: `erlang:open_port({spawn, "ram_file_drv"}, Opts)`; `ram_file.erl`
     /// `ll_open`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPid` if `owner_pid` is not local
+    /// to this table's identity domain (an `External` pid, or a pid minted
+    /// by a different `VmIdentityDomain`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.id_gen.next()` has produced `2^60` or more port
+    /// numbers (`mint_port` returns `PortNumberOutOfRange`, not reachable in
+    /// practice), or if this table's identity domain terminalizes between
+    /// the `mint_port` call and the immediately following `local_parts`
+    /// lookup two lines later -- an internal VM-shutdown race on the
+    /// domain's lifecycle, not something triggered by this function's own
+    /// arguments.
     pub fn register_ram_file(
         &mut self,
         binary_mode: bool,
@@ -751,6 +827,11 @@ impl PortTable {
     }
 
     /// `true` if the VM-owned identifier names a registered ram-file port.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn is_ram_file(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
         Ok(self.ram_files.contains_key(&self.require_local_port(port)?))
     }
@@ -760,6 +841,11 @@ impl PortTable {
     /// Governs how the scheduler builds the `{Port, {data, Reply}}` term: in
     /// binary mode the data-reply tail is an improper binary list tail; in list
     /// mode it is appended as ordinary list elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn ram_file_binary_mode(
         &self,
         port: &DreamPort,
@@ -769,11 +855,21 @@ impl PortTable {
     }
 
     /// Look up a port by a VM-owned identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn get(&self, port: &DreamPort) -> Result<Option<&Port>, PortIdentityError> {
         Ok(self.ports.get(&self.require_local_port(port)?))
     }
 
     /// Snapshot the common metadata of any live port kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn info_snapshot(
         &self,
         port: &DreamPort,
@@ -816,6 +912,11 @@ impl PortTable {
     }
 
     /// Look up a port by a VM-owned identifier (mutable).
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn get_mut(&mut self, port: &DreamPort) -> Result<Option<&mut Port>, PortIdentityError> {
         let id = self.require_local_port(port)?;
         Ok(self.ports.get_mut(&id))
@@ -829,6 +930,13 @@ impl PortTable {
     /// not open or if the write fails (pipe broken / stdin closed).
     ///
     /// Delegates to [`Port::write`] which uses `trap_io`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Exception::badarg` if `port` is foreign to this table's
+    /// identity domain, names no open port, or is a ram-file/spawn port whose
+    /// underlying write rejects the payload (e.g. the child's stdin pipe is
+    /// closed).
     pub fn write(&mut self, port: &DreamPort, data: &[u8]) -> Result<NativeOutcome, Exception> {
         self.write_data(port, PortWriteData::Borrowed(data))
     }
@@ -904,6 +1012,11 @@ impl PortTable {
     ///
     /// Returns `None` if the port was not found (already closed or unknown ID).
     ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
+    ///
     /// OTP: `port_close/1` and `close_port`.
     pub fn close_port(
         &mut self,
@@ -945,6 +1058,11 @@ impl PortTable {
     /// within `dreamvm-port`.
     ///
     /// OTP: port cleanup in `erts_exit_process`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPid` if `owner` is not local to
+    /// this table's identity domain.
     pub fn close_ports_for_owner(
         &mut self,
         owner: &DreamPid,
@@ -1009,6 +1127,11 @@ impl PortTable {
     /// I/O live with this scheduler. Port ownership lives here (the per-scheduler
     /// `PortTable`), not on the lifecycle `Process`, so the scheduler ANDs this
     /// with `Process::is_migratable` before granting a `MigrateRequest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPid` if `owner` is not local to
+    /// this table's identity domain.
     pub fn any_owned_by(&self, owner: &DreamPid) -> Result<bool, PortIdentityError> {
         self.require_local_pid(owner)?;
         Ok(self.ports.values().any(|p| &p.owner_pid == owner)
@@ -1021,6 +1144,12 @@ impl PortTable {
     /// Returns `true` if the port was found; `false` if not found.
     ///
     /// OTP: `erlang:port_connect/2` and `erts_port_connect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain, or `PortIdentityError::NonLocalPid` if
+    /// `new_owner` is not.
     pub fn connect_port(
         &mut self,
         port: &DreamPort,
@@ -1095,6 +1224,11 @@ impl PortTable {
     ///
     /// OTP: the terminated port is removed from the port table in
     /// `erts_deliver_port_exit` to `terminate_port`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn remove_port(&mut self, port: &DreamPort) -> Result<bool, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         self.port_data.remove(&port_id);
@@ -1129,6 +1263,11 @@ impl PortTable {
     /// `true` if the numeric ID names a live port. Public mirror of the
     /// private `port_exists` for the `erlang:monitor(port, _)` liveness check
     /// (a dead port handle takes the immediate-`noproc`-DOWN path).
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn is_port_open(&self, port: &DreamPort) -> Result<bool, PortIdentityError> {
         Ok(self.port_exists(self.require_local_port(port)?))
     }
@@ -1139,6 +1278,13 @@ impl PortTable {
     /// if the ID names no live port: the caller then delivers an immediate
     /// `noproc` DOWN instead of a lasting monitor, matching OTP's dead-target
     /// path (`erts_monitor` returning `am_noproc`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain, `PortIdentityError::NonLocalPid` if
+    /// `monitor.observer` is not, or `PortIdentityError::NonLocalRef` if
+    /// `monitor.mref` is not.
     pub fn add_port_monitor(
         &mut self,
         port: &DreamPort,
@@ -1158,6 +1304,12 @@ impl PortTable {
     ///
     /// Returns the removed [`PortMonitor`] when the ref was an active monitor of
     /// that port, or `None` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain, or `PortIdentityError::NonLocalRef` if
+    /// `mref` is not.
     pub fn remove_port_monitor(
         &mut self,
         port: &DreamPort,
@@ -1180,6 +1332,11 @@ impl PortTable {
 
     /// The pids monitoring a port, in insertion order
     /// (`erlang:port_info(P, monitored_by)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn port_monitored_by(&self, port: &DreamPort) -> Result<Vec<DreamPid>, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         Ok(self
@@ -1230,6 +1387,11 @@ impl PortTable {
     /// survives the setting process's heap and GC.
     ///
     /// OTP source: `port_set_data_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
     pub fn set_port_data(
         &mut self,
         port: &DreamPort,
@@ -1252,6 +1414,17 @@ impl PortTable {
     ///
     /// OTP source: `port_get_data_1`; `erts_init_port_data` (default
     /// `am_undefined`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the `expect("undefined is a valid atom")` on
+    /// `Atom::from_utf8(b"undefined")` only fires if that literal is not
+    /// valid UTF-8, which it always is.
     pub fn get_port_data(&self, port: &DreamPort) -> Result<Option<Term>, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         if !self.port_exists(port_id) {

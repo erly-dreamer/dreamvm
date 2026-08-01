@@ -951,6 +951,14 @@ pub fn port_command(
 /// counterparts do. `operation` must fit in an unsigned 32-bit integer and
 /// `data` must be valid iodata even when the selected driver ignores it.
 ///
+/// # Errors
+///
+/// Returns `Exception::badarg` if `port_term` does not name a live port,
+/// `operation` does not fit in an unsigned 32-bit integer, `data` is not
+/// valid iodata, or the selected driver does not implement the requested
+/// control operation (every operation except the IP-trace driver's `$p`,
+/// and `$p` on a non-IP-trace port).
+///
 /// OTP: `erts_port_control` and `trace_ip_control`.
 pub fn port_control(
     port_term: Term,
@@ -997,6 +1005,12 @@ pub fn port_control(
 ///
 /// Returns `Exception::badarg` if the port term is not a port or does not name
 /// a live port.
+///
+/// # Panics
+///
+/// Never in practice: the `expect("true atom")` on the cached `TRUE_ATOM`
+/// only fires if `Atom::from_utf8(b"true")` fails, and `b"true"` is valid
+/// UTF-8, so the interner call always succeeds.
 ///
 /// OTP: `erlang:port_close(Port)`; `erts_internal_port_close_1` calls
 /// `erts_port_exit` with the bang-op flag clear.
@@ -1080,6 +1094,11 @@ pub fn port_get_data(port_term: Term, table: &PortTable) -> Result<Term, Excepti
 ///
 /// Returns the atom `undefined` if the port is not found (dead port).
 ///
+/// # Errors
+///
+/// Returns `Exception::badarg` if `port_term` is not a port term, or is a
+/// port not local to `table`'s identity domain.
+///
 /// OTP: `erts_internal_port_info_1`; `make_port_info_term`;
 /// `ERTS_PORT_INFO_1_ITEMS`.
 pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
@@ -1150,6 +1169,13 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 /// Raises `badarg` for an unknown key. OTP's `THE_NON_VALUE` result from
 /// `erts_bld_port_info` becomes `ERTS_PORT_OP_BADARG` in `erts_port_info`.
 /// Returns `undefined` if the port is not open (dead port).
+///
+/// # Errors
+///
+/// Returns `Exception::badarg` if `port_term` is not a port term (or is a
+/// port not local to `table`'s identity domain), if `item` is not an atom,
+/// or if `item` names a key not in the table above (an unrecognised
+/// `port_info/2` item).
 ///
 /// OTP: `erts_internal_port_info_2`.
 pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Term, Exception> {
@@ -1341,6 +1367,12 @@ pub type PortConnectInfo = (DreamPort, DreamPid, DreamPid);
 ///
 /// Returns `Exception::badarg` if the port term is not a port, the new owner
 /// is not a valid Pid, or the port is unknown.
+///
+/// # Panics
+///
+/// Never in practice: the `expect("true atom")` on the cached `TRUE_ATOM`
+/// only fires if `Atom::from_utf8(b"true")` fails, and `b"true"` is valid
+/// UTF-8, so the interner call always succeeds.
 ///
 /// OTP: `erlang:port_connect(Port, Pid)`; `erts_internal_port_connect_2`;
 /// `set_port_connected`.
