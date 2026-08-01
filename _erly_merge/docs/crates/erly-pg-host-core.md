@@ -75,6 +75,32 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
    `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic crate
    satisfies that.
 
+## What the substrate must be authoritative for
+
+`PgHost` requires a substrate that is **authoritative for member liveness**.
+`join` monitors each member pid through `NodeSubstrate::monitor` and treats the
+resulting `MonitorDown` as proof the member is gone, removing it from every
+group it had joined. A substrate that does not own the process table those pids
+live in cannot answer that question, and the failure is silent in the worst
+way: for a node that owns its table an unknown local pid *is* dead, so the
+substrate answers `noproc` immediately, correctly by its own lights, and the
+member is reaped the instant it joins.
+
+This is a real requirement rather than a theoretical one. DREAM drove `PgHost`
+from a substrate whose process table did not contain the members -- they were
+scheduler pids belonging to a different table -- and the mismatch stayed
+invisible only while that substrate recorded monitors for unknown local pids
+without ever firing them. When it began answering promptly, every DREAM pg join
+undid itself.
+
+So the obligation on a BYO-substrate caller (point 2 above) is not merely to
+implement the trait: the substrate it implements must own, or authoritatively
+observe, the process table the member pids come from. The trait cannot express
+that, which is exactly why it is written here. Splitting the parameter into
+separate protocol and liveness substrates was considered and rejected -- for a
+converged caller one substrate is authoritative for both, so the split would
+mean passing the same value twice at every call site.
+
 ## Scope
 
 ### In scope
