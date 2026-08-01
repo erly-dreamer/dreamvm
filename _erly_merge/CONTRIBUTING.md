@@ -24,6 +24,22 @@ sets `RUSTUP_TOOLCHAIN` (which overrides `rust-toolchain.toml`). Treat
 The MSRV is 1.88 (per ADR 0033, amended for let-chain support); the
 pinned dev/CI compiler is 1.94.0, matching DREAM.
 
+Then register the repo's merge drivers, once per clone:
+
+    scripts/install-merge-drivers.sh
+
+`.gitattributes` routes `crates/xtask/reexport-baseline.txt` through a
+driver that knows the ledger's two merge rules: a line either side
+deleted stays deleted (a deletion means that gap was fixed, so taking
+one side wholesale resurrects the other's work), and a reason either
+side rewrote survives. Both sides rewriting the same reason differently
+still conflicts, which is correct -- that is a real disagreement.
+
+Git will not run a driver it has no definition for, and the omission is
+silent: you get an ordinary conflict rather than an error, which is easy
+to mistake for the driver having run and failed. Worktrees share the
+parent clone's config, so a pool slot needs nothing extra.
+
 ## Running the gates
 
 Two gates cover most of the workflow:

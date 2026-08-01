@@ -482,15 +482,6 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   also immune to `main` advancing underneath. `ERLY_REEXPORT_BASELINE_REF`
   stays as the override.
 
-- **`reexport-baseline.txt` needs a merge driver.** N parallel waves all
-  edit it, so every rebase conflicts. The resolution is the union of
-  deletions *plus* any per-line reason rewrites -- taking either side
-  wholesale resurrects the other wave's fixed gaps, and keying on
-  "survivors keep the integration branch's body" silently reverted nine
-  argued reasons to their `todo:` markers. It was scripted ad hoc during
-  the burn-down; it should be a committed script plus a `.gitattributes`
-  entry.
-
 - **What a client crate forwards from its sans-io codec is unsettled.**
   `erly-supervisor-blocking` forwards essentially the whole codec
   surface including the `encode_*` / `parse_*` set, citing ADR 0017's
