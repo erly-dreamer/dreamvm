@@ -89,6 +89,42 @@ sequenced later in the wave plan.
 
 ## Last completed
 
+**Re-export ledger burn-down and the rule it corrected.** The
+`check-reexports` baseline went from 714 lines to 16, worked in four
+parallel waves. What survives carries no `todo:` marker: seven entries
+are reachable only through the profiling crates' `#[doc(hidden)]
+_internals` test seam, and nine are `pub type` alias collisions where a
+`pub use` of the generic form would be `E0255`.
+
+The sweep also corrected the gate's rule. It demanded a re-export at the
+crate root, full stop; that is right whenever a signature renders a bare
+name, and wrong for a crate organised into public domain modules, whose
+root already spells `system::SystemInfo` in its own signatures. The rule
+is now *the path the signature prints has to resolve*, with "at the
+root" as the case that reduces to. Resolution is relative to where the
+mentioning item is reachable rather than where it is defined, so a
+function reachable only at `erly_etf::portable_hash::phash2` may render a
+bare `HashError` that `portable_hash` itself re-exports. Nineteen ledger
+lines were carrying that argument in prose; it is now checked.
+
+Two blind spots in the gate are recorded rather than closed: it never
+sees the types a *re-exported trait's* method signatures mention (a real
+consumer took a dependency on `erly-erldist` purely to name
+`EnqueueError`), and its `todo:pre-dates-the-gate` arithmetic compares
+against `main`'s tip rather than the merge-base, so every branch based on
+an older ledger goes red through no fault of its own.
+
+**Monitoring across an unconnected peer.** `monitor` and `monitor_named`
+recorded a monitor row for a peer the node had never connected to, and
+nothing could ever fire it -- `on_peer_disconnect` is the only thing that
+turns a remote monitor into `noconnection`, and no disconnect arrives for
+a peer that never connected. Both node crates now answer `noconnection`
+on the spot, as OTP's `remote_process:` label does on
+`ERTS_DSIG_PREP_NOT_CONNECTED`. `docs/by-design.md` records why that is
+the right answer inside a node that never connects on demand, and names
+the narrower divergence that remains: OTP treats a connection *being set
+up* as a success path and establishes the monitor.
+
 **Audrey findings re-verification.** A prior triage pass over the audrey
 findings was re-done from scratch, treating its 89 proposed commits as a
 proposal rather than a baseline. Roughly a third were amended or
