@@ -4664,6 +4664,108 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // safe_fixtable/2 storage retention
+    //
+    // While a hash-backed table is fixed, an erase retains the entry's slot so
+    // no live key changes position mid-traversal (`Table::hash_tombstones_
+    // deletes`). Those slots are storage: if the last fix released did not give
+    // them back, a long-lived table that is repeatedly fixed and emptied would
+    // grow without bound while reporting `ets:info(T, size)` of 0. The
+    // difference between the retained-slot count and the reported size is not
+    // observable from Erlang -- OTP's `db_free_fixations` runs below the BIF
+    // surface -- so these assert on the backend directly rather than through a
+    // differential.
+    // -----------------------------------------------------------------------
+
+    /// A public `set` named `name`, prefilled `{K, K}` for `K` in `1..=count`.
+    fn filled_set(reg: &mut EtsRegistry, owner: &DreamPid, name: &str, count: i64) -> Term {
+        let mut opts = default_opts();
+        opts.access = AccessMode::Public;
+        let tid = reg
+            .new_table(atom(name), opts, owner.clone())
+            .unwrap()
+            .to_term();
+        for k in 1..=count {
+            reg.insert(&tid, owner, tuple(vec![int(k), int(k)]))
+                .unwrap();
+        }
+        tid
+    }
+
+    #[test]
+    fn unfixing_releases_the_storage_the_fix_retained() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let tid = filled_set(&mut reg, &owner, "fix_compact", 100);
+
+        reg.safe_fixtable(&tid, &owner, &atom("true")).unwrap();
+        for k in 1i64..=100 {
+            reg.delete_key(&tid, &owner, int(k)).unwrap();
+        }
+        let arc = reg.resolve(&tid).unwrap();
+        assert_eq!(
+            arc.hash_storage_len(),
+            100,
+            "a fix must retain every erased slot"
+        );
+        assert_eq!(arc.item_count(), 0, "but report none of them as objects");
+
+        reg.safe_fixtable(&tid, &owner, &atom("false")).unwrap();
+        assert_eq!(
+            arc.hash_storage_len(),
+            0,
+            "the last unfix must release the retained slots"
+        );
+    }
+
+    #[test]
+    fn an_inner_unfix_does_not_release_slots_an_outer_fix_still_holds() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let tid = filled_set(&mut reg, &owner, "fix_nested", 10);
+
+        reg.safe_fixtable(&tid, &owner, &atom("true")).unwrap();
+        reg.safe_fixtable(&tid, &other, &atom("true")).unwrap();
+        reg.delete_key(&tid, &owner, int(1)).unwrap();
+        let arc = reg.resolve(&tid).unwrap();
+        assert_eq!(arc.hash_storage_len(), 10);
+
+        // One holder releases; the other's traversal is still in progress.
+        reg.safe_fixtable(&tid, &owner, &atom("false")).unwrap();
+        assert_eq!(
+            arc.hash_storage_len(),
+            10,
+            "a fix still held must keep the slots retained"
+        );
+
+        reg.safe_fixtable(&tid, &other, &atom("false")).unwrap();
+        assert_eq!(arc.hash_storage_len(), 9);
+    }
+
+    #[test]
+    fn a_fix_holders_exit_releases_the_storage_its_fix_retained() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let fixer = make_pid(2);
+        let tid = filled_set(&mut reg, &owner, "fix_exit", 100);
+
+        reg.safe_fixtable(&tid, &fixer, &atom("true")).unwrap();
+        for k in 1i64..=100 {
+            reg.delete_key(&tid, &owner, int(k)).unwrap();
+        }
+        let arc = reg.resolve(&tid).unwrap();
+        assert_eq!(arc.hash_storage_len(), 100);
+
+        reg.handle_owner_exit(&fixer);
+        assert_eq!(
+            arc.hash_storage_len(),
+            0,
+            "a fix holder's exit must release the slots its fix retained"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // give_away
     // -----------------------------------------------------------------------
 

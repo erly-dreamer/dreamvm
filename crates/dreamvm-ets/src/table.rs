@@ -1140,7 +1140,12 @@ fn insert_hash_object(map: &mut ShardMap, table_type: TableType, prepared: Prepa
     let owned_key = OffHeapTerm::detach(&key);
     match table_type {
         TableType::Set => {
-            let existed = map.contains_key(&key);
+            // A tombstoned slot holds no object, so writing into it ADDS one --
+            // the liveness check, not `contains_key`. `IndexMap::insert` keeps
+            // an existing key's position, so the revived row lands back where it
+            // was, matching OTP's restore of a pseudo-deleted term in place
+            // (`erl_db_hash.c::db_put_hash`).
+            let existed = hash_has_live_key(map, &key);
             map.insert(owned_key, vec![stored]);
             u64::from(!existed)
         }
@@ -1654,6 +1659,24 @@ impl Table {
     #[inline]
     pub(crate) fn hash_tombstones_deletes(&self) -> bool {
         self.fixed.load(Ordering::Acquire) && self.storage.is_hash()
+    }
+
+    /// Total slots the hash backend holds, live and tombstoned alike. Zero for
+    /// the ordered backends. Used to assert that a released fix actually gives
+    /// the retained storage back -- the difference between this and
+    /// `ets:info(T, size)` IS the tombstone set, and it is not observable from
+    /// Erlang, so it needs a direct assertion.
+    #[cfg(test)]
+    pub(crate) fn hash_storage_len(&self) -> usize {
+        match &self.storage {
+            TableBackend::Hash(l) => l.read().unwrap().len(),
+            TableBackend::ShardedHash(s) => s
+                .shards
+                .iter()
+                .map(|shard| shard.read().unwrap().len())
+                .sum(),
+            TableBackend::BTree(_) | TableBackend::ShardedBTree(_) => 0,
+        }
     }
 
     // -----------------------------------------------------------------------

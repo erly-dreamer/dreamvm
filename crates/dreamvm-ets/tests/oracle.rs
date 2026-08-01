@@ -406,6 +406,292 @@ fn oracle_ordered_set_next_traversal() {
     );
 }
 
+// ===========================================================================
+// Safe traversal (ets.erl module doc, "safe traversal")
+// ===========================================================================
+//
+// A table traversal not done in a SAFE way, on a table where keys are inserted
+// or deleted during it, may miss any key, find any key more than once, or fail
+// with badarg. A traversal is safe if the table is an `ordered_set`, or the
+// whole traversal is one ETS call, or `safe_fixtable/2` is held for its
+// duration.
+//
+// DREAM's hash backend is an indexed map whose erase swaps the last entry into
+// the freed slot -- an unrelated key moves, which is exactly one of the
+// outcomes the doc permits on an UNSAFE traversal. These tests are the other
+// side of that: the three safe cases, held to OTP's answers, with the same
+// order-independent projections the oracle entries use (hash iteration order is
+// unspecified in both VMs).
+//
+// See `tests/oracles/ets_oracle.toml`, the "SAFE TRAVERSAL" block.
+
+/// Create a public table of `table_type` named `name`, prefilled with
+/// `{K, K}` for every `K` in `keys`.
+fn traversal_table(
+    reg: &mut EtsRegistry,
+    owner: &ErlPid,
+    name: &str,
+    table_type: TableType,
+    keys: impl IntoIterator<Item = i64>,
+) -> Term {
+    let opts = TableOptions {
+        table_type,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let tid = reg
+        .new_table(atom_term(name), opts, owner.clone())
+        .unwrap()
+        .to_term();
+    for k in keys {
+        reg.insert(&tid, owner, tuple(vec![int(k), int(k)]))
+            .unwrap();
+    }
+    tid
+}
+
+/// Walk the whole table with `first/1` + `next/2`, returning the keys seen in
+/// walk order. With `delete_current`, each key is deleted BEFORE its successor
+/// is requested -- the canonical `safe_fixtable/2` delete-while-traversing loop,
+/// and the one that needs the erased key to survive as a `next/2` anchor.
+fn walk_keys(reg: &EtsRegistry, tid: &Term, owner: &ErlPid, delete_current: bool) -> Vec<i64> {
+    let mut seen = Vec::new();
+    let mut key = reg.first(tid, owner).unwrap();
+    loop {
+        match key.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+            ReprView::Int(n) => seen.push(n),
+            other => panic!("unexpected traversal key: {other:?}"),
+        }
+        if delete_current {
+            reg.delete_key(tid, owner, key.clone()).unwrap();
+        }
+        key = reg.next(tid, owner, key).unwrap();
+        // A traversal that revisits a key would loop forever; bound it at a
+        // length no correct walk of these fixtures can reach.
+        assert!(seen.len() <= 200, "traversal did not terminate: {seen:?}");
+    }
+    seen
+}
+
+fn size_of(reg: &EtsRegistry, tid: &Term, owner: &ErlPid) -> i64 {
+    match reg.info_item(tid, owner, "size").unwrap().view() {
+        ReprView::Int(n) => n,
+        other => panic!("ets:info(T, size) returned {other:?}"),
+    }
+}
+
+fn fix(reg: &EtsRegistry, tid: &Term, owner: &ErlPid, on: bool) {
+    let flag = atom_term(if on { "true" } else { "false" });
+    assert_eq!(
+        reg.safe_fixtable(tid, owner, &flag).unwrap(),
+        atom_term("true")
+    );
+}
+
+/// The `[{{'$1', '_'}, [], ['$1']}]` key-projecting match spec.
+fn key_projection_spec() -> Term {
+    list(vec![tuple(vec![
+        tuple(vec![atom_term("$1"), atom_term("_")]),
+        nil(),
+        list(vec![atom_term("$1")]),
+    ])])
+}
+
+fn sorted_unique(mut keys: Vec<i64>) -> Vec<i64> {
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+#[test]
+fn oracle_hash_walk_visits_every_key_exactly_once() {
+    // OTP: {50, true} = {length(Seen), lists:usort(Seen) =:= lists:seq(1,50)}.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let tid = traversal_table(&mut reg, &owner, "walk_set", TableType::Set, 1..=50);
+
+    let seen = walk_keys(&reg, &tid, &owner, false);
+    assert_eq!(seen.len(), 50);
+    assert_eq!(sorted_unique(seen), (1..=50).collect::<Vec<_>>());
+}
+
+#[test]
+fn oracle_duplicate_bag_walk_visits_every_key_exactly_once() {
+    // OTP: {20, true, 40}. next/2 steps to the next KEY, not the next object.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: TableType::DuplicateBag,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let tid = reg
+        .new_table(atom_term("walk_dbag"), opts, owner.clone())
+        .unwrap()
+        .to_term();
+    for k in 1i64..=20 {
+        for v in ["a", "b"] {
+            reg.insert(&tid, &owner, tuple(vec![int(k), atom_term(v)]))
+                .unwrap();
+        }
+    }
+
+    let seen = walk_keys(&reg, &tid, &owner, false);
+    assert_eq!(seen.len(), 20);
+    assert_eq!(sorted_unique(seen), (1..=20).collect::<Vec<_>>());
+    assert_eq!(size_of(&reg, &tid, &owner), 40);
+}
+
+#[test]
+fn oracle_ordered_set_walk_deleting_current_key_visits_every_key() {
+    // SAFE CASE 1. OTP: {50, true, 0}. `ordered_set`'s next/2 returns the least
+    // key greater than its argument whether or not that argument is still in
+    // the table, so deleting the cursor cannot break the walk.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let tid = traversal_table(&mut reg, &owner, "walk_oset", TableType::OrderedSet, 1..=50);
+
+    let seen = walk_keys(&reg, &tid, &owner, true);
+    assert_eq!(seen, (1..=50).collect::<Vec<_>>());
+    assert_eq!(size_of(&reg, &tid, &owner), 0);
+}
+
+#[test]
+fn oracle_select_traversal_returns_every_key_exactly_once() {
+    // SAFE CASE 2. OTP: {50, true}. The whole traversal is one ETS call.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let tid = traversal_table(&mut reg, &owner, "sel_set", TableType::Set, 1..=50);
+
+    let keys = term_to_list_vec(&reg.select(&tid, &owner, &key_projection_spec()).unwrap());
+    let keys: Vec<i64> = keys
+        .iter()
+        .map(|k| match k.view() {
+            ReprView::Int(n) => n,
+            other => panic!("unexpected select result element: {other:?}"),
+        })
+        .collect();
+    assert_eq!(keys.len(), 50);
+    assert_eq!(sorted_unique(keys), (1..=50).collect::<Vec<_>>());
+}
+
+#[test]
+fn oracle_fixed_hash_walk_deleting_current_key_visits_every_key() {
+    // SAFE CASE 3. OTP: {50, true, 0}. This is the pattern fixation exists for:
+    // the walk deletes the key it is standing on and then asks that same key for
+    // its successor, so the erased key has to remain reachable as an anchor.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let tid = traversal_table(&mut reg, &owner, "fix_walk", TableType::Set, 1..=50);
+
+    fix(&reg, &tid, &owner, true);
+    let seen = walk_keys(&reg, &tid, &owner, true);
+    fix(&reg, &tid, &owner, false);
+
+    assert_eq!(seen.len(), 50);
+    assert_eq!(sorted_unique(seen), (1..=50).collect::<Vec<_>>());
+    assert_eq!(size_of(&reg, &tid, &owner), 0);
+}
+
+#[test]
+fn oracle_fixed_hash_walk_deleting_other_keys_visits_no_deleted_key() {
+    // SAFE CASE 3. OTP: {25, true, 25}. Deleting keys ahead of the cursor
+    // removes exactly those keys from the walk and displaces no other.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let tid = traversal_table(&mut reg, &owner, "fix_walk_other", TableType::Set, 1..=50);
+
+    fix(&reg, &tid, &owner, true);
+    for k in (2..=50).step_by(2) {
+        reg.delete_key(&tid, &owner, int(k)).unwrap();
+    }
+    let seen = walk_keys(&reg, &tid, &owner, false);
+    fix(&reg, &tid, &owner, false);
+
+    assert_eq!(seen.len(), 25);
+    assert_eq!(
+        sorted_unique(seen),
+        (1..=49).step_by(2).collect::<Vec<i64>>()
+    );
+    assert_eq!(size_of(&reg, &tid, &owner), 25);
+}
+
+#[test]
+fn oracle_fixed_hash_deleted_key_is_invisible_to_every_other_read() {
+    // OTP: {{[], false, 9, 9}, {[], false, 9}}. A key erased under a fix is
+    // retained only as a traversal anchor; every other read must not see it,
+    // during the fix or after it.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let tid = traversal_table(&mut reg, &owner, "fix_hidden", TableType::Set, 1..=10);
+
+    fix(&reg, &tid, &owner, true);
+    reg.delete_key(&tid, &owner, int(3)).unwrap();
+
+    assert_eq!(reg.lookup(&tid, &owner, int(3)).unwrap(), nil());
+    assert_eq!(
+        reg.member(&tid, &owner, int(3)).unwrap(),
+        atom_term("false")
+    );
+    assert_eq!(size_of(&reg, &tid, &owner), 9);
+    assert_eq!(
+        term_to_list_vec(&reg.select(&tid, &owner, &key_projection_spec()).unwrap()).len(),
+        9
+    );
+
+    fix(&reg, &tid, &owner, false);
+
+    assert_eq!(reg.lookup(&tid, &owner, int(3)).unwrap(), nil());
+    assert_eq!(
+        reg.member(&tid, &owner, int(3)).unwrap(),
+        atom_term("false")
+    );
+    assert_eq!(size_of(&reg, &tid, &owner), 9);
+}
+
+#[test]
+fn oracle_fixed_hash_reinserting_a_deleted_key_makes_it_live_again() {
+    // OTP: {10, true, 10, [{3, revived}]}. Re-inserting restores the retained
+    // slot in place; the walk sees the key exactly once, not twice.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let tid = traversal_table(&mut reg, &owner, "fix_revive", TableType::Set, 1..=10);
+
+    fix(&reg, &tid, &owner, true);
+    reg.delete_key(&tid, &owner, int(3)).unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(3), atom_term("revived")]))
+        .unwrap();
+    let seen = walk_keys(&reg, &tid, &owner, false);
+    fix(&reg, &tid, &owner, false);
+
+    assert_eq!(seen.len(), 10);
+    assert_eq!(sorted_unique(seen), (1..=10).collect::<Vec<_>>());
+    assert_eq!(size_of(&reg, &tid, &owner), 10);
+    assert_eq!(
+        reg.lookup(&tid, &owner, int(3)).unwrap(),
+        list(vec![tuple(vec![int(3), atom_term("revived")])])
+    );
+}
+
+#[test]
+fn oracle_fixed_hash_delete_all_objects_leaves_an_empty_walk() {
+    // OTP: {[], 0, []}. `delete_all_objects` under a fix retains every slot,
+    // so the walk has to see none of them and terminate at once.
+    let mut reg = new_registry();
+    let owner = make_pid(1);
+    let tid = traversal_table(&mut reg, &owner, "fix_clear", TableType::Set, 1..=10);
+
+    fix(&reg, &tid, &owner, true);
+    reg.delete_all_objects(&tid, &owner).unwrap();
+    let seen = walk_keys(&reg, &tid, &owner, false);
+    fix(&reg, &tid, &owner, false);
+
+    assert!(seen.is_empty());
+    assert_eq!(size_of(&reg, &tid, &owner), 0);
+    assert_eq!(reg.tab2list(&tid, &owner).unwrap(), nil());
+}
+
 #[test]
 fn oracle_first_on_empty_table() {
     let mut reg = new_registry();

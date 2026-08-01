@@ -289,6 +289,182 @@ expected_value = "'$end_of_table'"
 otp_expr = "(fun() -> T=ets:new(e,[set,public]), ets:first(T) end)()"
 
 # ---------------------------------------------------------------------------
+# SAFE TRAVERSAL (OTP 29.0.1)
+#
+# `lib/stdlib/src/ets.erl`'s module doc states that a table traversal not done
+# in a SAFE way, on a table where keys are inserted or deleted during it, may
+# miss any key, find any key more than once, or fail with badarg. A traversal
+# is safe if any of:
+#
+#   1. the table is of type ordered_set;
+#   2. the entire traversal happens within one ETS function call;
+#   3. safe_fixtable/2 keeps the table fixated for the whole traversal.
+#
+# The three groups below are those three cases plus the unmutated baseline.
+# Hash-table iteration order is unspecified in both VMs, so every projection
+# here is order-independent: a count, a sorted/usorted key set, or a boolean.
+#
+# The properties matter to DREAM specifically because its hash backend is an
+# indexed map whose erase moves an unrelated key (see
+# `crates/dreamvm-ets/src/table.rs`, `TableBackend::Hash`). That is permitted on
+# an unsafe traversal and NOT permitted on these.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_walk_visits_every_key_exactly_once"
+bif = "next"
+description = "set: an unmutated first/next walk visits every key exactly once"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[ets:insert(T, {K, K}) || K <- lists:seq(1, 50)],
+Walk = fun W('$end_of_table', Acc) -> lists:reverse(Acc);
+           W(K, Acc) -> W(ets:next(T, K), [K | Acc]) end,
+Seen = Walk(ets:first(T), []),
+{50, true} = {length(Seen), lists:usort(Seen) =:= lists:seq(1, 50)}.
+"""
+expected_value = "{50,true}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,50)], Walk=fun W('$end_of_table',Acc)->lists:reverse(Acc); W(K,Acc)->W(ets:next(T,K),[K|Acc]) end, Seen=Walk(ets:first(T),[]), {length(Seen), lists:usort(Seen) =:= lists:seq(1,50)} end)()"
+
+[[entries]]
+name = "duplicate_bag_walk_visits_every_key_exactly_once"
+bif = "next"
+description = "duplicate_bag: next/2 steps to the next KEY, not the next object"
+otp_verification = """
+T = ets:new(t, [duplicate_bag, public]),
+[ets:insert(T, {K, V}) || K <- lists:seq(1, 20), V <- [a, b]],
+Walk = fun W('$end_of_table', Acc) -> lists:reverse(Acc);
+           W(K, Acc) -> W(ets:next(T, K), [K | Acc]) end,
+Seen = Walk(ets:first(T), []),
+{20, true, 40} = {length(Seen), lists:usort(Seen) =:= lists:seq(1, 20),
+                  ets:info(T, size)}.
+"""
+expected_value = "{20,true,40}"
+otp_expr = "(fun() -> T=ets:new(t,[duplicate_bag,public]), [ets:insert(T,{K,V}) || K <- lists:seq(1,20), V <- [a,b]], Walk=fun W('$end_of_table',Acc)->lists:reverse(Acc); W(K,Acc)->W(ets:next(T,K),[K|Acc]) end, Seen=Walk(ets:first(T),[]), {length(Seen), lists:usort(Seen) =:= lists:seq(1,20), ets:info(T,size)} end)()"
+
+[[entries]]
+name = "ordered_set_walk_deleting_current_key_visits_every_key"
+bif = "next"
+description = "SAFE CASE 1 (ordered_set): deleting each key before asking for its successor still visits every key"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+[ets:insert(T, {K, K}) || K <- lists:seq(1, 50)],
+Walk = fun W('$end_of_table', Acc) -> lists:reverse(Acc);
+           W(K, Acc) -> ets:delete(T, K), W(ets:next(T, K), [K | Acc]) end,
+Seen = Walk(ets:first(T), []),
+{50, true, 0} = {length(Seen), Seen =:= lists:seq(1, 50), ets:info(T, size)}.
+"""
+expected_value = "{50,true,0}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,50)], Walk=fun W('$end_of_table',Acc)->lists:reverse(Acc); W(K,Acc)->ets:delete(T,K), W(ets:next(T,K),[K|Acc]) end, Seen=Walk(ets:first(T),[]), {length(Seen), Seen =:= lists:seq(1,50), ets:info(T,size)} end)()"
+
+[[entries]]
+name = "select_traversal_returns_every_key_exactly_once"
+bif = "select"
+description = "SAFE CASE 2 (whole traversal in one ETS call): select/2 over a set returns every key exactly once"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[ets:insert(T, {K, K}) || K <- lists:seq(1, 50)],
+Keys = ets:select(T, [{{'$1', '_'}, [], ['$1']}]),
+{50, true} = {length(Keys), lists:sort(Keys) =:= lists:seq(1, 50)}.
+"""
+expected_value = "{50,true}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,50)], Keys=ets:select(T,[{{'$1','_'},[],['$1']}]), {length(Keys), lists:sort(Keys) =:= lists:seq(1,50)} end)()"
+
+[[entries]]
+name = "fixed_hash_walk_deleting_current_key_visits_every_key"
+bif = "safe_fixtable"
+description = "SAFE CASE 3 (safe_fixtable/2): under a fix, deleting each key before asking for its successor still visits every key exactly once"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[ets:insert(T, {K, K}) || K <- lists:seq(1, 50)],
+true = ets:safe_fixtable(T, true),
+Walk = fun W('$end_of_table', Acc) -> lists:reverse(Acc);
+           W(K, Acc) -> ets:delete(T, K), W(ets:next(T, K), [K | Acc]) end,
+Seen = Walk(ets:first(T), []),
+true = ets:safe_fixtable(T, false),
+{50, true, 0} = {length(Seen), lists:usort(Seen) =:= lists:seq(1, 50),
+                 ets:info(T, size)}.
+"""
+expected_value = "{50,true,0}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,50)], ets:safe_fixtable(T,true), Walk=fun W('$end_of_table',Acc)->lists:reverse(Acc); W(K,Acc)->ets:delete(T,K), W(ets:next(T,K),[K|Acc]) end, Seen=Walk(ets:first(T),[]), ets:safe_fixtable(T,false), {length(Seen), lists:usort(Seen) =:= lists:seq(1,50), ets:info(T,size)} end)()"
+
+[[entries]]
+name = "fixed_hash_walk_deleting_other_keys_visits_no_deleted_key"
+bif = "safe_fixtable"
+description = "SAFE CASE 3 (safe_fixtable/2): under a fix, deleting keys ahead of the cursor removes exactly those keys from the walk and skips no other"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[ets:insert(T, {K, K}) || K <- lists:seq(1, 50)],
+true = ets:safe_fixtable(T, true),
+%% Delete the whole even half up front, then walk what is left.
+[ets:delete(T, K) || K <- lists:seq(2, 50, 2)],
+Walk = fun W('$end_of_table', Acc) -> lists:reverse(Acc);
+           W(K, Acc) -> W(ets:next(T, K), [K | Acc]) end,
+Seen = Walk(ets:first(T), []),
+true = ets:safe_fixtable(T, false),
+{25, true, 25} = {length(Seen), lists:usort(Seen) =:= lists:seq(1, 49, 2),
+                  ets:info(T, size)}.
+"""
+expected_value = "{25,true,25}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,50)], ets:safe_fixtable(T,true), [ets:delete(T,K) || K <- lists:seq(2,50,2)], Walk=fun W('$end_of_table',Acc)->lists:reverse(Acc); W(K,Acc)->W(ets:next(T,K),[K|Acc]) end, Seen=Walk(ets:first(T),[]), ets:safe_fixtable(T,false), {length(Seen), lists:usort(Seen) =:= lists:seq(1,49,2), ets:info(T,size)} end)()"
+
+[[entries]]
+name = "fixed_hash_deleted_key_is_invisible_to_every_other_read"
+bif = "safe_fixtable"
+description = "safe_fixtable/2: a key deleted under a fix reads as absent from lookup, member, size and select while the fix is still held"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[ets:insert(T, {K, K}) || K <- lists:seq(1, 10)],
+true = ets:safe_fixtable(T, true),
+ets:delete(T, 3),
+During = {ets:lookup(T, 3), ets:member(T, 3), ets:info(T, size),
+          length(ets:select(T, [{{'$1', '_'}, [], ['$1']}]))},
+true = ets:safe_fixtable(T, false),
+After = {ets:lookup(T, 3), ets:member(T, 3), ets:info(T, size)},
+{{[], false, 9, 9}, {[], false, 9}} = {During, After}.
+"""
+expected_value = "{{[],false,9,9},{[],false,9}}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,10)], ets:safe_fixtable(T,true), ets:delete(T,3), During={ets:lookup(T,3), ets:member(T,3), ets:info(T,size), length(ets:select(T,[{{'$1','_'},[],['$1']}]))}, ets:safe_fixtable(T,false), After={ets:lookup(T,3), ets:member(T,3), ets:info(T,size)}, {During, After} end)()"
+
+[[entries]]
+name = "fixed_hash_reinserting_a_deleted_key_makes_it_live_again"
+bif = "safe_fixtable"
+description = "safe_fixtable/2: re-inserting a key deleted under a fix restores it in place, and the walk sees it once"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[ets:insert(T, {K, K}) || K <- lists:seq(1, 10)],
+true = ets:safe_fixtable(T, true),
+ets:delete(T, 3),
+ets:insert(T, {3, revived}),
+Walk = fun W('$end_of_table', Acc) -> lists:reverse(Acc);
+           W(K, Acc) -> W(ets:next(T, K), [K | Acc]) end,
+Seen = Walk(ets:first(T), []),
+true = ets:safe_fixtable(T, false),
+{10, true, 10, [{3, revived}]} =
+    {length(Seen), lists:usort(Seen) =:= lists:seq(1, 10), ets:info(T, size),
+     ets:lookup(T, 3)}.
+"""
+expected_value = "{10,true,10,[{3,revived}]}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,10)], ets:safe_fixtable(T,true), ets:delete(T,3), ets:insert(T,{3,revived}), Walk=fun W('$end_of_table',Acc)->lists:reverse(Acc); W(K,Acc)->W(ets:next(T,K),[K|Acc]) end, Seen=Walk(ets:first(T),[]), ets:safe_fixtable(T,false), {length(Seen), lists:usort(Seen) =:= lists:seq(1,10), ets:info(T,size), ets:lookup(T,3)} end)()"
+
+[[entries]]
+name = "fixed_hash_delete_all_objects_leaves_an_empty_walk"
+bif = "safe_fixtable"
+description = "safe_fixtable/2: delete_all_objects under a fix empties the table and the walk terminates immediately"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[ets:insert(T, {K, K}) || K <- lists:seq(1, 10)],
+true = ets:safe_fixtable(T, true),
+true = ets:delete_all_objects(T),
+Walk = fun W('$end_of_table', Acc) -> lists:reverse(Acc);
+           W(K, Acc) -> W(ets:next(T, K), [K | Acc]) end,
+Seen = Walk(ets:first(T), []),
+true = ets:safe_fixtable(T, false),
+{[], 0, []} = {Seen, ets:info(T, size), ets:tab2list(T)}.
+"""
+expected_value = "{[],0,[]}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,10)], ets:safe_fixtable(T,true), ets:delete_all_objects(T), Walk=fun W('$end_of_table',Acc)->lists:reverse(Acc); W(K,Acc)->W(ets:next(T,K),[K|Acc]) end, Seen=Walk(ets:first(T),[]), ets:safe_fixtable(T,false), {Seen, ets:info(T,size), ets:tab2list(T)} end)()"
+
+# ---------------------------------------------------------------------------
 # ets:tab2list/1
 #
 # Verified against OTP 29.0.1:
