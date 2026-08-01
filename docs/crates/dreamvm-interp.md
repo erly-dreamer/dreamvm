@@ -489,9 +489,19 @@ one BIF registry per VM; it does not rebuild the registry maps at JIT re-entry.
 Standalone interpreter and JIT helpers that have only a borrowed `BifTable`
 retain the compatibility fallback and may clone it once.
 
-Tracing, saved calls, profiling, breakpoints, and other interpreter-owned
-observability disable the leaf fast path. Native execution is an optimization,
-not a semantic boundary. See the
+One native-observability predicate governs local, external, and process-aware
+JIT entry plus parked typed-recursion resume. It rejects process trace flags,
+`save_calls`, alias tracing, call-count, call-time, and call-memory profiles,
+`erts_debug` interpreted breakpoints, and both an attached `erl_debugger` and
+installed debugger line breakpoints. The process checks use slot-local cached
+fields. The remaining disabled-path checks are relaxed atomics, while alias
+tracing compiles to false without its feature.
+
+The predicate is rechecked before a parked typed continuation can resume
+natively. If an authority became active while the continuation was parked, the
+interpreter reconstructs its ordinary typed frames at the pending call
+boundary and continues in bytecode without invoking the native hook. Native
+execution is an optimization, not a semantic boundary. See the
 [JIT scope page](dreamvm-jit-cranelift.md) and `docs/perf/` for current
 performance work and measurements; this page does not duplicate experiment
 logs.

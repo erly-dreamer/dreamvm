@@ -1414,24 +1414,41 @@ fn process_jit_unsupported(name: &'static str) -> InterpError {
     InterpError::UnsupportedInstruction { opcode: 0, name }
 }
 
+/// Return true when native execution may skip interpreter observability hooks.
+///
+/// This is the single admission authority for local, external and process-aware
+/// JIT entry, and for resuming a parked typed recursion. Process tracing and
+/// `save_calls` come from the scheduler slot's cached process flags. The global
+/// checks are relaxed atomic loads (and alias tracing is a compile-time false in
+/// the default build), keeping the disabled path near-zero cost.
+#[cfg(feature = "unsafe-jit")]
+#[inline]
+pub fn native_jit_observability_admitted(
+    trace_flags: u32,
+    save_calls_depth: Option<usize>,
+) -> bool {
+    trace_flags == 0
+        && save_calls_depth.is_none()
+        && !dreamvm_resources::alias_trace::enabled()
+        && !dreamvm_bif_erlang::trace::any_call_profile_active()
+        && !dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+        && !dreamvm_bif_erlang::debugger::attached()
+        && !dreamvm_bif_erlang::debugger::any_line_breakpoint()
+}
+
 /// Return true when the current scheduler slot can run process-aware JIT code.
 ///
-/// The generated process regions skip the interpreter's tracing, save-calls,
-/// breakpoint and alias-diagnostic hooks. When any such observability feature is
-/// active, the caller must run the ordinary interpreter path instead.
+/// The generated process regions skip the interpreter observability hooks. A
+/// missing scheduler-current process or any active authority keeps execution in
+/// typed bytecode.
 #[cfg(feature = "unsafe-jit")]
 pub fn process_jit_context_admitted(ctx: &ProcessBifCtx<'_>) -> bool {
-    if dreamvm_resources::alias_trace::enabled()
-        || dreamvm_bif_erlang::trace::any_call_profile_active()
-        || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
-    {
-        return false;
-    }
     let Some(caller) = process_jit_current_pid(ctx) else {
         return false;
     };
-    ctx.current_process_or(caller)
-        .is_some_and(|proc| proc.flags.trace_flags == 0 && proc.flags.save_calls_depth.is_none())
+    ctx.current_process_or(caller).is_some_and(|proc| {
+        native_jit_observability_admitted(proc.flags.trace_flags, proc.flags.save_calls_depth)
+    })
 }
 
 /// Drain pending signals and peek the current receive candidate.
@@ -16255,13 +16272,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func: &AtomIndex,
         arity: u32,
     ) -> LeafJitOutcome {
-        if self.process.trace_flags != 0
-            || self.process.save_calls_depth.is_some()
-            || dreamvm_bif_erlang::trace::any_call_profile_active()
-        {
-            return LeafJitOutcome::NotCompiled;
-        }
-        if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
+        if !native_jit_observability_admitted(
+            self.process.trace_flags,
+            self.process.save_calls_depth,
+        ) {
             return LeafJitOutcome::NotCompiled;
         }
         // A `call_ext` reaches only EXPORTED functions (a private target raises
@@ -16565,6 +16579,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(Some(DispatchStep::Continue));
         }
 
+        // A continuation can park while the world is unobserved and wake after
+        // an authority is enabled. Check again before invoking the hook so no
+        // native-resume counter advances. Materialization reconstructs the
+        // ordinary typed stack at the exact pending call boundary.
+        if !native_jit_observability_admitted(
+            self.process.trace_flags,
+            self.process.save_calls_depth,
+        ) {
+            self.materialize_native_recursion(cont);
+            return Ok(Some(DispatchStep::Continue));
+        }
+
         self.cur_module = Arc::clone(&cont.module);
         let entry = cont.entry;
         let module = Arc::clone(&cont.module);
@@ -16659,17 +16685,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// it returns `None`, so a miss is at worst a missed optimisation.
     #[cfg(feature = "unsafe-jit")]
     fn try_jit_local_leaf(&mut self, target_ip: usize, arity: u32) -> LeafJitOutcome {
-        // Tracing / save_calls / call-profile / breakpoint guard: the JIT path
-        // skips the callee's body and the local-call trace seam, so
-        // observability-enabled processes must step aside and let the
-        // interpreter record the call. Breakpoint and call-profile state are
-        // global relaxed loads; trace and save_calls are slot-local caches
-        // synced from the PCB at scheduler entry.
-        if self.process.trace_flags != 0
-            || self.process.save_calls_depth.is_some()
-            || dreamvm_bif_erlang::trace::any_call_profile_active()
-            || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
-        {
+        // The native body skips interpreter-owned call and line hooks. Consult
+        // the same authority used by external and process-aware entries and by
+        // parked-continuation resume.
+        if !native_jit_observability_admitted(
+            self.process.trace_flags,
+            self.process.save_calls_depth,
+        ) {
             return LeafJitOutcome::NotCompiled;
         }
         let Some(func) = self.cur_module.function_at_ip(target_ip) else {
@@ -40339,6 +40361,12 @@ mod tests {
     // S7 seam: a registered LeafJitHook intercepts a LOCAL call to a leaf and
     // supplies the result; the interpreter never enters the callee's body.
     #[cfg(feature = "unsafe-jit")]
+    thread_local! {
+        static S7_NATIVE_ENTRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static S7_NATIVE_RESUMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     struct InterceptS7LeafMock;
     #[cfg(feature = "unsafe-jit")]
     impl LeafJitHook for InterceptS7LeafMock {
@@ -40362,7 +40390,23 @@ mod tests {
             // `s7_tail_leaf/0` the tail-call `op_call_only` test -- both expect
             // the JIT'd sentinel 999.
             let name = func.atom().as_str();
-            if (arity == 1 && name == "s7_leaf")
+            if arity == 0 && name == "authority_native" {
+                S7_NATIVE_ENTRIES.with(|count| count.set(count.get() + 1));
+                LeafJitOutcome::NativeRecursionYield {
+                    state: NativeRecursionYieldState {
+                        function: func.clone(),
+                        arity,
+                        target_label: 4,
+                        pending_cont_id: 0,
+                        current_x0: 17,
+                        current_y0: 4_242,
+                        current_y_len: 1,
+                        current_resume_ip: 8,
+                        cont_stack: Vec::new(),
+                    },
+                    sites: Some(Arc::from([])),
+                }
+            } else if (arity == 1 && name == "s7_leaf")
                 || (arity == 0 && name == "s7_tail_leaf")
                 || (arity == 0 && name == "s7_ext_leaf")
             {
@@ -40371,10 +40415,216 @@ mod tests {
                 LeafJitOutcome::NotCompiled
             }
         }
+
+        fn resume_native_recursion(
+            &self,
+            _module: &DreamModule,
+            _state: &NativeRecursionYieldState,
+            _x_regs: &mut Vec<Term>,
+            _bif_table: &Arc<BifTable>,
+            _fcalls: &mut i32,
+            _allow_native_yield: bool,
+            _code_load_epoch: &Arc<CodeLoadEpoch>,
+            _fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
+        ) -> LeafJitOutcome {
+            S7_NATIVE_RESUMES.with(|count| count.set(count.get() + 1));
+            LeafJitOutcome::Ran(Ok(Term::int(-1)))
+        }
     }
     #[cfg(feature = "unsafe-jit")]
     fn s7_mock_factory() -> Box<dyn LeafJitHook> {
         Box::new(InterceptS7LeafMock)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    struct CurrentVmGuard;
+
+    #[cfg(feature = "unsafe-jit")]
+    impl Drop for CurrentVmGuard {
+        fn drop(&mut self) {
+            dreamvm_bif_erlang::vm_registries::clear_current_vm();
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn install_test_vm() -> (Arc<dreamvm_bif_erlang::VmRegistries>, CurrentVmGuard) {
+        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
+        dreamvm_bif_erlang::vm_registries::set_current_vm(Arc::clone(&vm));
+        (vm, CurrentVmGuard)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn native_jit_observability_rejects_each_authority_class() {
+        use std::sync::atomic::Ordering;
+
+        let (vm, _guard) = install_test_vm();
+        assert!(native_jit_observability_admitted(0, None));
+
+        assert!(!native_jit_observability_admitted(1, None));
+        assert!(!native_jit_observability_admitted(0, Some(8)));
+
+        for counter in [
+            &vm.sessions_with_call_count,
+            &vm.sessions_with_call_time,
+            &vm.sessions_with_call_memory,
+        ] {
+            counter.store(1, Ordering::Relaxed);
+            assert!(!native_jit_observability_admitted(0, None));
+            counter.store(0, Ordering::Relaxed);
+        }
+
+        let interpreted =
+            erly_symbols::Atom::from_utf8(b"authority_interpreted").expect("test atom");
+        assert!(dreamvm_bif_erlang::breakpoint::set_interpreted(
+            interpreted.clone()
+        ));
+        assert!(!native_jit_observability_admitted(0, None));
+        assert!(dreamvm_bif_erlang::breakpoint::clear_interpreted(
+            &interpreted
+        ));
+
+        let debugger = test_pid();
+        let session = dreamvm_bif_erlang::debugger::register(debugger.clone())
+            .expect("fresh VM accepts debugger");
+        assert!(!native_jit_observability_admitted(0, None));
+        assert!(dreamvm_bif_erlang::debugger::unregister(&debugger, session));
+
+        let line_module = erly_symbols::Atom::from_utf8(b"authority_line").expect("test atom");
+        assert!(dreamvm_bif_erlang::debugger::set_line_breakpoint(
+            line_module.clone(),
+            9
+        ));
+        assert!(!native_jit_observability_admitted(0, None));
+        assert!(dreamvm_bif_erlang::debugger::clear_line_breakpoint(
+            &line_module,
+            9
+        ));
+
+        assert!(native_jit_observability_admitted(0, None));
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn authority_takeover_module() -> DreamModule {
+        let atom_table = make_atom_table();
+        let module = atom_table.intern("authority_test").expect("module atom");
+        let entry = atom_table.intern("authority_entry").expect("entry atom");
+        let native = atom_table.intern("authority_native").expect("native atom");
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: module.clone(),
+                function: entry.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Call {
+                arity: 0,
+                label: Label(4),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 3 },
+            Instruction::FuncInfo {
+                module: module.clone(),
+                function: native.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 4 },
+            Instruction::Move {
+                src: Operand::Register(Register::Y(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Deallocate { n: 1 },
+            Instruction::Return,
+        ];
+        let mut labels = dreamvm_ir::LabelOffsets::new();
+        for (label, ip) in [(1, 0), (2, 2), (3, 5), (4, 7)] {
+            labels.insert(Label(label), ip);
+        }
+        DreamModule::with_defaults(
+            module,
+            vec![
+                dreamvm_ir::FunctionIr {
+                    name: entry,
+                    arity: 0,
+                    entry: Label(2),
+                },
+                dreamvm_ir::FunctionIr {
+                    name: native,
+                    arity: 0,
+                    entry: Label(4),
+                },
+            ],
+            instructions,
+            labels,
+        )
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn park_authority_native_continuation(
+        process: &mut Process,
+        module: &DreamModule,
+        bif_table: &BifTable,
+    ) {
+        register_leaf_jit_factory(s7_mock_factory);
+        S7_NATIVE_ENTRIES.with(|count| count.set(0));
+        S7_NATIVE_RESUMES.with(|count| count.set(0));
+        process.ip = 3;
+
+        let result = Dispatcher::new(process, module, bif_table, None).run();
+        assert!(
+            matches!(result, Err(InterpError::Yielded { resume_ip: 8 })),
+            "the native region must park at its typed call boundary: {result:?}"
+        );
+        assert_eq!(S7_NATIVE_ENTRIES.with(std::cell::Cell::get), 1);
+        assert_eq!(S7_NATIVE_RESUMES.with(std::cell::Cell::get), 0);
+        assert_eq!(process.jit_native_runs, 1);
+        assert!(process.native_recursion.is_some());
+        assert!(native_jit_observability_admitted(0, None));
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn assert_authority_materializes_without_native_resume(
+        process: &mut Process,
+        module: &DreamModule,
+        bif_table: &BifTable,
+    ) {
+        let result = Dispatcher::new(process, module, bif_table, None)
+            .run()
+            .expect("typed bytecode must finish the materialized continuation");
+        assert_eq!(result, Term::int(4_242));
+        assert_eq!(S7_NATIVE_ENTRIES.with(std::cell::Cell::get), 1);
+        assert_eq!(S7_NATIVE_RESUMES.with(std::cell::Cell::get), 0);
+        assert_eq!(process.jit_native_runs, 0);
+        assert!(process.native_recursion.is_none());
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn save_calls_takeover_materializes_a_parked_native_continuation() {
+        let (_vm, _guard) = install_test_vm();
+        let module = authority_takeover_module();
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        park_authority_native_continuation(&mut process, &module, &bif_table);
+
+        process.save_calls_depth = Some(8);
+        assert_authority_materializes_without_native_resume(&mut process, &module, &bif_table);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn debugger_takeover_materializes_a_parked_native_continuation() {
+        let (_vm, _guard) = install_test_vm();
+        let module = authority_takeover_module();
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        park_authority_native_continuation(&mut process, &module, &bif_table);
+
+        let debugger =
+            dreamvm_bif_erlang::debugger::register(test_pid()).expect("fresh VM accepts debugger");
+        assert!(debugger > 0);
+        assert_authority_materializes_without_native_resume(&mut process, &module, &bif_table);
     }
 
     #[cfg(feature = "unsafe-jit")]

@@ -82,6 +82,17 @@ the current test corpus. The compiler's admission scan is the authority for
 the exact set; a copied opcode list in this document would quickly become
 wrong.
 
+Runtime admission is separately controlled by the interpreter's single native
+observability predicate. Local, external, and process-aware entries, plus a
+parked typed-recursion resume, all reject process trace flags, `save_calls`,
+alias tracing, call-count, call-time, and call-memory profiles, `erts_debug`
+interpreted breakpoints, debugger attachment, and debugger line breakpoints.
+The process fields are scheduler-slot caches and the global gates are relaxed
+atomics. A continuation that parked before an authority became active is
+materialized at its exact typed call boundary before bytecode continues. The
+resume hook is not entered, so native-resume diagnostics do not count that
+takeover as native execution.
+
 Heap checks remain instruction boundaries in native code. Ordinary regions
 test the requested words against the running process heap through a small shim.
 Typed fused recursion can check plain stack-only `Allocate` instructions
