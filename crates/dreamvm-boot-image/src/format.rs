@@ -189,6 +189,13 @@ impl BootImage {
     /// [`DecodeLimits`] bound, a non-canonical source or module ordering, a
     /// duplicate source or module locator, an unknown tag, invalid UTF-8, or a
     /// non-canonical payload layout.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. `cursor.fixed(32)` either fails with [`FormatError`] or
+    /// returns a slice of exactly 32 bytes (see `Cursor::fixed`), so the
+    /// `try_into::<[u8; 32]>()` conversion on the successful path always
+    /// succeeds.
     pub fn decode(bytes: impl Into<Arc<[u8]>>, limits: DecodeLimits) -> Result<Self, FormatError> {
         let bytes = bytes.into();
         if bytes.len() > limits.max_image_bytes {
