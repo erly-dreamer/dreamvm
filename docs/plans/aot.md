@@ -406,10 +406,16 @@ backend-owned.
   built, and capture the compiled-code metadata after definition but before
   the shared context is cleared. Compiler-generated prologue, wrapper, guard,
   reduction, yield, error, and deopt code needs explicit synthetic attribution.
-- [ ] Add a deterministic one-definition inspector selected by exact artifact
+- [x] Add a deterministic one-definition inspector selected by exact artifact
   identity plus entry-label/role, with MFA as a human navigation aid. It should
   emit the smallest useful BEAM, CLIF, VCode, disassembly, relocation, and
-  decision view and retain hashes plus exact tool/compiler provenance.
+  decision view and retain hashes plus exact tool/compiler provenance. The
+  maintainer-only `cargo xtask inspect-native-code` command reads one strict
+  record, requires the artifact or live-comparison digest when present, and
+  uses fixed raw-binary x86_64 options with an exact caller-selected `objdump`
+  version. Live addresses remain visibly non-comparable. Schema 1 rejection
+  records do not carry a native role, so they fail the exact-definition
+  selector instead of fabricating one.
 - [ ] Strengthen the sharing proof. For the same raw BEAM, definition identity,
   emission recipe, shared policy, and compiler identity, compare canonical
   completed CLIF and the semantic decision record produced through AOT and JIT

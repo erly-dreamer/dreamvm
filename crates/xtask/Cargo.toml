@@ -34,6 +34,8 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # BifTable::new() panic during cargo test.
 dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-native-code = { path = "../dreamvm-native-code" }
+dreamvm-loader = { path = "../dreamvm-loader" }
 
 # `surface-inventory` parses `#[bif]` attributes, their `stability:` rustdoc
 # tags, and the SDK re-export tree, then checks the result against the BIF

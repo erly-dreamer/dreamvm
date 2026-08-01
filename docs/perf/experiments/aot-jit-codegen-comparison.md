@@ -181,6 +181,24 @@ the `.meta` file, preserve activation counters separately, and record the host
 kernel, CPU, affinity, scheduler settings, environment controls, and workload
 result.
 
+One independently versioned diagnostic record can be inspected with exact
+definition selectors:
+
+```console
+cargo xtask inspect-native-code definition.ndg \
+  --artifact-digest <exact-artifact-or-comparison-sha256> \
+  --entry-label <exact-entry-label> \
+  --role <exact-native-role> \
+  --objdump <exact-gnu-compatible-objdump>
+```
+
+Omit `--artifact-digest` only when the strict record has neither a static
+product digest nor a live comparison key. The command rejects extra, missing,
+or mismatched selectors before disassembly. Its raw-binary disassembly uses a
+fixed zero address and retains the selected tool's complete version output.
+The default tool is `objdump`; use `--objdump` to pin an experiment tool.
+MFA text appears only as navigation and does not select a definition.
+
 ### Valid pairings
 
 Compare only outputs that name the same raw BEAM digest and typed definition.

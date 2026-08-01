@@ -161,6 +161,15 @@ Fixture management:
 
 Reporting + lifecycle:
 
+- `inspect-native-code`: decode exactly one strict native diagnostic record
+  and select one definition by exact entry label, role, and artifact or
+  comparison digest when the record carries one. It renders producer and
+  comparison dimensions, MFA navigation, recipe and semantic decisions,
+  BEAM-offset and synthetic source attribution, compiler text and hashes,
+  machine bytes, frame data, relocations, and deterministic x86_64 GNU/Linux
+  disassembly. `--objdump <PATH>` selects a GNU-compatible disassembler;
+  the default is `objdump`. Live addresses are visibly process-local and
+  excluded from comparison. This is an opt-in maintainer report, not a gate.
 - `bif-gap-sweep`: enumerate BIF MFAs called by OTP modules on disk
   that DREAM does not yet implement and are not autoloadable, grouped
   by called module and sorted by distinct-caller count. A
@@ -200,6 +209,10 @@ Reporting + lifecycle:
   schedule processes, or speak distribution. The oracles it generates
   pin the *consuming* crates' behaviour; xtask itself has nothing for
   an oracle to assert against.
+- **Diagnostic production or storage.** `inspect-native-code` reads one
+  caller-selected record and writes only a temporary raw binary for the
+  duration of disassembly. Native compiler adapters own record production,
+  and callers own durable storage and naming.
 - **Compiler reimplementation.** Fixture compilation is delegated
   entirely to `erlc` (and future `elixirc`/`gleam`) via `mise exec`.
   The `gen-fixtures` path is a thin shell driver.

@@ -178,6 +178,12 @@ material blobs. It does not compile, publish, or execute code.
   product. It is excluded from canonical CLIF and semantic-decision comparison
   so address-space layout randomization and code-arena placement cannot create
   false AOT/JIT differences.
+- The maintainer-only `cargo xtask inspect-native-code` command consumes one
+  strict record through this crate's decoder. It requires the exact entry
+  label and native role, plus the artifact or comparison digest whenever one
+  is present, before rendering navigation, provenance, lowering evidence, and
+  x86_64 GNU/Linux disassembly. Rejection records in schema 1 have no native
+  role and therefore cannot satisfy that exact-definition selector.
 - The layer checker and workspace gate pass.
 
 ## Performance budget

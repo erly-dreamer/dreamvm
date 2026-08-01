@@ -12,6 +12,8 @@
 //!   native SDK lints).
 //! - `check-sdk-consumer` -- compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
+//! - `inspect-native-code` -- render one exact native diagnostic definition
+//!   and disassemble its captured x86_64 GNU/Linux machine bytes.
 //! - `check-erlang-interop` -- assemble the checked Erlang-and-Rust example,
 //!   run the resulting executable without source files or language tools, and
 //!   compile two development revisions through its embedded runtime.
@@ -221,6 +223,7 @@ mod check_doc_style;
 mod check_process_exit_callers;
 mod check_shim_callers;
 mod fixtures;
+mod inspect_native_code;
 mod install;
 mod mfa_set;
 mod oracle;
@@ -236,6 +239,10 @@ fn main() {
             exit_on_err(preflight::check_release_prerequisites())
         }
         Some("check-sdk-consumer") => exit_on_err(cmd_check_sdk_consumer()),
+        Some("inspect-native-code") => {
+            let remaining = args.collect::<Vec<_>>();
+            exit_on_err(inspect_native_code::cmd_inspect_native_code(&remaining))
+        }
         Some("check-supervised-counter") => exit_on_err(cmd_check_supervised_counter()),
         Some("check-erlang-interop") => exit_on_err(cmd_check_erlang_interop()),
         Some("check-native-extension") => exit_on_err(cmd_check_native_extension()),
@@ -341,6 +348,7 @@ fn usage() {
         "  check-preflight-prerequisites verify pinned tools, offline Hex fixtures, nextest, and PTY support"
     );
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
+    eprintln!("  inspect-native-code inspect one exact native diagnostic definition");
     eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");
     eprintln!("  check-erlang-interop assemble and run the Erlang and Rust example");
     eprintln!("  check-native-extension assemble and run the Rust BIF example");
