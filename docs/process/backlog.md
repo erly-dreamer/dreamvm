@@ -1000,6 +1000,42 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   it means the continuation carries cursors rather than materialised
   vectors, and `ApplyFunContinuation` lives in `dreamvm-error`.
 
+- **Benchmark `unsafe-arena` against the safe collector, on a quiet host.**
+  ADR 0009 section 5 admits a feature-gated unsafe path only on a criterion
+  benchmark showing at least 20% improvement against a named production
+  workload, with the output committed and the claim reproducible.
+  `dreamvm-gc/unsafe-arena` ships enabled by default in the `dreamvm` facade
+  and has no such evidence.
+
+  The existing benchmark cannot produce it in any feature configuration.
+  `benches/gc_pause.rs` drives `ProcessHeap::gc_minor` / `gc_major`, the
+  value-slice convenience entry points, which route unconditionally to the
+  snapshot core; only the `Rootset`-driven `gc_minor_roots` /
+  `gc_major_roots` reach the arena, and only once an arena is installed
+  through the unsafe `install_arena`. So `cargo bench --features
+  unsafe-arena` measures the same safe code as the default build and reports
+  the same numbers. The bench header and `docs/crates/dreamvm-gc.md` now say
+  so; the claim that the arena "can be evaluated against this baseline" is
+  gone.
+
+  Two things are needed and neither is a triage fix. **A workload:** the
+  current bench allocates immediate integers, which neither collector
+  copies, and ADR 0009 section 5 rejects a synthetic microbenchmark
+  exercising the fast path and asks for a mapping to a named production
+  workload (Phoenix LiveView, process churn, distribution round-trips).
+  **A quiet host:** the threshold is a number that gets committed and cited,
+  so it needs the interleaved repeated measurements `performance-bar.md`
+  asks for and a dated note under `docs/perf/runs/`. A figure produced under
+  agent-pool load would be worse than no figure.
+
+  The harness is otherwise ready: `install_arena` is `pub unsafe`, a bench
+  can allow `unsafe_code` under the feature, and `gc_minor_roots` is a
+  genuine one-flag A/B (arena core with the feature, snapshot core without).
+
+  If the measurement does not clear 20%, the ADR's own answer is that the
+  unsafe path does not earn its place -- so the outcome to plan for is
+  either evidence or turning the default off, not an open-ended deferral.
+
 ## Recurring maintenance and research
 
 - Re-baseline the compiler-throughput rows now that Elixir is 1.20.2. The
