@@ -88,6 +88,50 @@ open. The capability stays internal and absent from user-facing claims. See the
 - Run ordinary commits through `just gate`; use `just preflight` at integration
   and release checkpoints as described in the [working loop](loop.md).
 
+## Last completed
+
+**The audrey audit corpus, worked out.** 448 findings across 48 files, in
+eleven chunks. What the pass was actually worth is not the count: roughly
+half of every file declined, and the declines were where the evidence
+lived. Three separate premise classes accounted for most of them, each
+killed once rather than thirteen times, and several findings were
+*backwards*, proposing rewrites that measured 2.3x and 4.1x slower than
+what they replaced: a "deep clone" that is a refcount bump, an
+"allocation" in a `Vec::new()` that does not allocate.
+
+The correctness results worth remembering, none of them the finding as
+filed:
+
+- `crypto:hash_xof/3` refused fixed-length digest atoms that OTP
+  accepts, so a working OTP program crashed here. Proving that turned up
+  an upstream information leak: past the digest length OTP returns
+  uninitialised heap memory, recorded in
+  [`upstream-issues.md`](../upstream-issues.md) as `noted`.
+- `pg` group names went through a private converter that emitted
+  `INTEGER_EXT` where OTP emits `SMALL_INTEGER_EXT`, and the group table
+  hashes by variant, so the same join from DREAM and from a C BEAM peer
+  landed in two different groups.
+- A `.beam` naming a BIF this VM lacks aborted the node instead of
+  raising `undef`; `APPLY_FUN_MAX_DEPTH` counted levels rather than the
+  stack it was protecting, so in a debug build the guard never fired
+  before the segfault it exists to prevent.
+- `inet:parse_ipv4_address/1` returned `{10,0,0,1}` for `"010.0.0.1"`
+  where OTP's `inet_aton(3)` grammar gives `{8,0,0,1}`.
+- `safe_fixtable/2` was bookkeeping. It reported who held a fix and
+  changed nothing about how a traversal ran, which was defensible only
+  while the hash backend's erase happened to perturb nothing. Making
+  `next/2` O(1) (18.4 ms to 275 us over 5000 keys) required implementing
+  the guarantee for real.
+- The task-less signal drain, which is the whole signal path for a Rust
+  host or fiber, had drifted from the interpreter's: no EEP-76 priority,
+  no `unlinking` check, no seq-trace token.
+
+Method notes that paid for themselves: verify the citation before the
+claim (line numbers drift, and several cited functions did not exist);
+check a shared premise once; measure the proposal against the status quo
+rather than against the finding's description of it; and treat a comment
+that argues for the code as the tell rather than the reassurance.
+
 ## Later-wave research
 
 Checkpoint/restore, CRIU, Firecracker, and VM-native snapshots are not part of
