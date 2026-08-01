@@ -38,9 +38,9 @@
 # ENV OVERRIDES
 #   DREAM_CLI_BIN  DREAM binary (default target/release/dreamvm)
 #   REPEAT         perf stat -r count (default 5)
-#   WORKLOADS      space-separated rows to run
-#                  (default: "fib mutual tailchain ring gen_server")
-#   FIB_N / MUTUAL_N / TAILCHAIN_N / RING_N / RING_K / GENSERVER_N
+#   WORKLOADS      space-separated rows to run (default includes every row)
+#   FIB_N / MUTUAL_N / TAILCHAIN_N / RING_N / RING_K / GENSERVER_N /
+#   CALLEXT_N / CALLEXT_BIF_N
 #                  workload sizes (defaults below match the focused set)
 #
 # EXIT STATUS
@@ -55,7 +55,7 @@ cd "$ROOT"
 
 DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
-WORKLOADS="${WORKLOADS:-fib mutual tailchain ring gen_server}"
+WORKLOADS="${WORKLOADS:-fib mutual tailchain ring gen_server callext callext_bif}"
 FIXTURES="$ROOT/crates/dreamvm-test-fixtures/fixtures"
 
 # Resolve the pinned OTP install through mise so an OTP bump does not require
@@ -73,6 +73,11 @@ TAILCHAIN_N="${TAILCHAIN_N:-100000000}"
 RING_N="${RING_N:-1000}"
 RING_K="${RING_K:-750000}"
 GENSERVER_N="${GENSERVER_N:-300000}"
+# The call_ext rows are intentionally larger than their wall-clock siblings.
+# Hardware counters include VM boot and subtract it afterwards, so both sides
+# need enough loop work to keep that subtraction away from the noise floor.
+CALLEXT_N="${CALLEXT_N:-100000000}"
+CALLEXT_BIF_N="${CALLEXT_BIF_N:-200000000}"
 
 EVENTS="task-clock:u,cycles:u,instructions:u"
 
@@ -82,7 +87,7 @@ command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
 
 for workload in $WORKLOADS; do
     case "$workload" in
-        fib|mutual|tailchain|ring|gen_server) ;;
+        fib|mutual|tailchain|ring|gen_server|callext|callext_bif) ;;
         *) echo "error: unknown workload '$workload' in WORKLOADS" >&2; exit 1;;
     esac
 done
@@ -218,6 +223,20 @@ if want_row gen_server; then
         "ping_pong_bench:run($GENSERVER_N)" \
         "$FIXTURES/ping_pong_bench.beam" ping_pong_bench:run/1 "$GENSERVER_N" \
         --pa "$FIXTURES" --pa "$FIXTURES/otp"
+fi
+
+if want_row callext; then
+    row callext \
+        "jit_callext_a:run($CALLEXT_N, 0)" \
+        "$FIXTURES/jit_callext_a.beam" jit_callext_a:run/2 "$CALLEXT_N" 0 \
+        --pa "$FIXTURES"
+fi
+
+if want_row callext_bif; then
+    row callext_bif \
+        "callext_bif_loop:run($CALLEXT_BIF_N, [0])" \
+        "$FIXTURES/callext_bif_loop.beam" callext_bif_loop:run/2 \
+        "$CALLEXT_BIF_N" "[0]" --pa "$FIXTURES"
 fi
 
 echo
