@@ -98,6 +98,23 @@ impl NativeCallbackHandle {
         }
     }
 
+    /// Convert callback arguments from ETF into the off-heap terms a
+    /// [`HostOp`] carries.
+    ///
+    /// Each argument is converted and detached in one step: the intermediate
+    /// scheduler-heap [`Term`](dreamvm_term::Term) is consumed by
+    /// [`OffHeapTerm::detach`] immediately and never outlives the closure, so
+    /// only the off-heap vector is built.
+    fn detach_args(&self, args: &[EtfTerm]) -> Result<Vec<OffHeapTerm>, NativeCallbackError> {
+        args.iter()
+            .map(|a| {
+                etf_to_dream_in_domain(a, &self.atom_table, self.host_op_tx.identity_domain(), None)
+                    .map(|term| OffHeapTerm::detach(&term))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(NativeCallbackError::ArgConversion)
+    }
+
     /// Queue `catch module:function(args)` on the VM and return the receiver the
     /// outcome will be sent down. Non-blocking; does no VM work itself.
     ///
@@ -116,13 +133,7 @@ impl NativeCallbackHandle {
         function: Atom,
         args: Vec<EtfTerm>,
     ) -> Result<oneshot::Receiver<EtfTerm>, NativeCallbackError> {
-        let dream_args = args
-            .iter()
-            .map(|a| {
-                etf_to_dream_in_domain(a, &self.atom_table, self.host_op_tx.identity_domain(), None)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(NativeCallbackError::ArgConversion)?;
+        let dream_args = self.detach_args(&args)?;
 
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -139,7 +150,7 @@ impl NativeCallbackHandle {
                 token,
                 module,
                 function,
-                args: dream_args.iter().map(OffHeapTerm::detach).collect(),
+                args: dream_args,
             })
             .map_err(|_| {
                 // Scheduler gone: reclaim the deposited sender so it does not leak.
@@ -211,13 +222,7 @@ impl NativeCallbackHandle {
             None,
         )
         .map_err(NativeCallbackError::ArgConversion)?;
-        let dream_args = args
-            .iter()
-            .map(|a| {
-                etf_to_dream_in_domain(a, &self.atom_table, self.host_op_tx.identity_domain(), None)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(NativeCallbackError::ArgConversion)?;
+        let dream_args = self.detach_args(&args)?;
 
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -232,7 +237,7 @@ impl NativeCallbackHandle {
             .send(HostOp::ApplyFunNative {
                 token,
                 fun: OffHeapTerm::detach(&dream_fun),
-                args: dream_args.iter().map(OffHeapTerm::detach).collect(),
+                args: dream_args,
             })
             .map_err(|_| {
                 self.pending
