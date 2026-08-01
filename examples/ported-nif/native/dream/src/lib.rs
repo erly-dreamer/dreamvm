@@ -250,11 +250,13 @@ fn big_double(n: BigInt) -> BigInt {
 }
 
 #[bif]
-fn subrange_sum(binary: &[u8], offset: usize, length: usize) -> u64 {
-    binary[offset..offset + length]
-        .iter()
-        .map(|&b| u64::from(b))
-        .sum()
+fn subrange_sum(binary: &[u8], offset: usize, length: usize) -> Result<u64, Exception> {
+    // The twin reaches the same bytes through `Binary::make_subbinary`, which
+    // answers `Error::BadArg` for a window past the end. Slicing instead would
+    // panic and raise `nif_panicked`.
+    let end = offset.checked_add(length).ok_or_else(Exception::badarg)?;
+    let window = binary.get(offset..end).ok_or_else(Exception::badarg)?;
+    Ok(window.iter().map(|&b| u64::from(b)).sum())
 }
 
 #[bif]
@@ -904,9 +906,15 @@ fn panic_with_term(_term: Term) -> Result<Term, Exception> {
 }
 
 #[bif]
-fn option_atom_is_some(_value: Term) -> bool {
-    // Rustler tries the Atom decoder before treating `nil` as absence.
-    true
+fn option_atom_is_some(value: Term) -> Result<bool, Exception> {
+    // Rustler's `Option<T>` tries `T` first and only reads `nil` as absence
+    // when that fails, so an `Option<Atom>` argument is `Some` for every atom
+    // including `nil`, and `Error::BadArg` for anything that is not an atom.
+    if value.is_atom() {
+        Ok(true)
+    } else {
+        Err(Exception::badarg())
+    }
 }
 
 #[bif]
@@ -954,10 +962,10 @@ fn map_codec(value: HashMap<i64, String>) -> HashMap<i64, String> {
     value
 }
 
-#[bif]
-fn map_helpers(
-    map: HashMap<String, i64>,
-) -> (
+/// The five maps the twin builds from scratch, then the five it derives from
+/// the argument: the value at `"a"`, the size, and the put/update/remove
+/// results.
+type MapHelpers = (
     (
         HashMap<String, i64>,
         HashMap<String, i64>,
@@ -972,7 +980,13 @@ fn map_helpers(
         HashMap<String, i64>,
         HashMap<String, i64>,
     ),
-) {
+);
+
+#[bif]
+fn map_helpers(map: HashMap<String, i64>) -> Result<MapHelpers, Exception> {
+    // `map_get` in the twin answers `Error::BadArg` for an absent key, so the
+    // lookup is fallible here rather than an indexing panic.
+    let got = *map.get("a").ok_or_else(Exception::badarg)?;
     let empty = HashMap::new();
     let made = HashMap::from([("a".to_owned(), 1_i64), ("b".to_owned(), 2)]);
     let mut put = map.clone();
@@ -981,10 +995,10 @@ fn map_helpers(
     updated.insert("a".to_owned(), 10);
     let mut removed = updated.clone();
     removed.remove("b");
-    (
+    Ok((
         (empty.clone(), empty, made.clone(), made.clone(), made),
-        (map["a"], map.len(), put, updated, removed),
-    )
+        (got, map.len(), put, updated, removed),
+    ))
 }
 
 #[bif]
@@ -1055,9 +1069,14 @@ fn truthy(value: Term) -> bool {
 }
 
 #[bif]
-fn erl_option_atom_is_some(_value: Term) -> bool {
-    // Rustler tries the Atom decoder before treating `undefined` as absence.
-    true
+fn erl_option_atom_is_some(value: Term) -> Result<bool, Exception> {
+    // `ErlOption<Atom>` reads the same way with `undefined` in place of `nil`:
+    // every atom is present, and a non-atom is `Error::BadArg`.
+    if value.is_atom() {
+        Ok(true)
+    } else {
+        Err(Exception::badarg())
+    }
 }
 
 #[bif]
@@ -1065,24 +1084,29 @@ fn erl_option_none() -> Term {
     Term::atom(atom("undefined"))
 }
 
+/// The decoded list, its length, its head and tail, the reversed list, the
+/// list with `0` prepended, and a fresh empty list.
+type ListHelpers = (Vec<i64>, usize, i64, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>);
+
 #[bif]
-fn list_helpers(
-    values: Vec<i64>,
-) -> (Vec<i64>, usize, i64, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
+fn list_helpers(values: Vec<i64>) -> Result<ListHelpers, Exception> {
+    // The head and tail come from `list_get_cell` in the twin, which answers
+    // `Error::BadArg` on `[]`. Indexing instead would panic there.
+    let (head, tail) = values.split_first().ok_or_else(Exception::badarg)?;
     let mut reversed = values.clone();
     reversed.reverse();
     let mut prepended = Vec::with_capacity(values.len() + 1);
     prepended.push(0);
     prepended.extend_from_slice(&values);
-    (
+    Ok((
         values.clone(),
         values.len(),
-        values[0],
-        values[1..].to_vec(),
+        *head,
+        tail.to_vec(),
         reversed,
         prepended,
         Vec::new(),
-    )
+    ))
 }
 
 #[bif]
@@ -1190,15 +1214,17 @@ fn tuple_helpers(tuple: Term) -> Result<Term, Exception> {
 }
 
 #[bif]
-fn binary_helpers(iolist: Term, binary: Bytes) -> Term {
-    let flattened = match <IoData as dreamvm_native::codec::Decode>::decode(
+fn binary_helpers(iolist: Term, binary: Bytes) -> Result<Term, Exception> {
+    // `Binary::from_iolist` and `decode_as_binary` both answer `Error::BadArg`
+    // for a term that is not iodata. Handing the argument back unflattened
+    // would return a tuple where the twin raises.
+    let iodata = <IoData as dreamvm_native::codec::Decode>::decode(
         dreamvm_native::codec::TermRef::new(&iolist),
-    ) {
-        Ok(iodata) => Term::binary(iodata.into_vec()),
-        Err(_) => iolist,
-    };
+    )
+    .map_err(|_| Exception::badarg())?;
+    let flattened = Term::binary(iodata.into_vec());
     let binary = Term::binary(binary.into_vec());
-    Term::tuple(vec![
+    Ok(Term::tuple(vec![
         flattened.clone(),
         flattened,
         binary.clone(),
@@ -1206,7 +1232,7 @@ fn binary_helpers(iolist: Term, binary: Bytes) -> Term {
         binary.clone(),
         binary.clone(),
         Term::tuple(vec![Term::binary(b"xyz".to_vec()), binary]),
-    ])
+    ]))
 }
 
 fn term_type_name(term: &Term) -> &'static str {
