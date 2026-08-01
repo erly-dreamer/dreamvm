@@ -411,6 +411,14 @@ impl BifTable {
 
     /// Dispatch a BIF call by [`BifRef`].
     ///
+    /// # Errors
+    ///
+    /// Returns `Err` with the [`dreamvm_error::Exception`] the resolved BIF
+    /// raised (a `NativeOutcome::Except`, e.g. `badarg` for a malformed
+    /// argument): the same exception `lists:<function>/<arity>` would raise
+    /// on real BEAM for that input. Any other outcome (a plain return, a
+    /// trap, ...) is forwarded as `Ok`.
+    ///
     /// # Panics
     ///
     /// Panics if `bif` does not refer to an entry in [`BIF_REGISTRY`] (i.e. it
@@ -586,6 +594,14 @@ impl HoBifTable {
     /// must name `P::Ctx<'_>`; the caller monomorphizes at the call site. The
     /// registry index is mapped to the corresponding generic function via the
     /// entry's `(function, arity)`, so it is robust against registry reordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` with the [`Exception`] the resolved higher-order BIF (or
+    /// the user fun it invokes via `apply_fun`) raised, matching what
+    /// `lists:<function>/<arity>` would raise for the same input on real
+    /// BEAM (for example `badarg` for a malformed list, or an exception the
+    /// caller's fun itself threw).
     ///
     /// # Panics
     ///

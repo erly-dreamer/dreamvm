@@ -191,6 +191,15 @@ pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
 /// and `maps:iterator/2` (via the maps iterator entry). On a real interpreter
 /// the first comparator pair is set up for resumable dispatch; on a stub
 /// process the sort runs synchronously and the `post` step is applied inline.
+///
+/// # Errors
+///
+/// `fun` is not validated up front here (callers such as `sort/2` do that);
+/// on the synchronous-fallback path this calls `fun` on each comparator
+/// pair and propagates whatever the call raises (`{badfun, Fun}` for a
+/// non-fun, `{badarity, {Fun, Args}}` for the wrong arity) or, once called,
+/// [`Exception::case_clause_no_interner`] when the comparator result is not
+/// `true` or `false`.
 pub fn start_resumable_sort<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: &mut Option<&mut P::Ctx<'_>>,
@@ -924,6 +933,13 @@ pub(crate) fn lists_zipwith3_4_inner<P: BifProcess + ?Sized>(
 /// Resume `lists:filtermap/2`. Scrutinise the closure result for the in-flight
 /// `pending_elem`, append to `out`, and either dispatch the next element or
 /// return the final list.
+///
+/// # Errors
+///
+/// Returns [`Exception::case_clause_no_interner`] when `closure_result` is
+/// not `false`, `true`, or `{true, V}` (via [`scrutinize_filtermap`]).
+/// Dispatching the next element calls `process.apply_fun`, which propagates
+/// any exception the user's fun itself raised.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
     process: &mut P,
@@ -987,6 +1003,13 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
 
 /// Resume `lists:zipwith/3`. Push the closure result to `out` and dispatch the
 /// next index, or return the final list.
+///
+/// # Errors
+///
+/// Returns [`Exception::function_clause_no_interner`] (via
+/// [`finish_zipwith`]) once both lists are exhausted with mismatched
+/// lengths. Dispatching the next pair calls `process.apply_fun`, which
+/// propagates any exception the user's fun itself raised.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
     process: &mut P,
@@ -1048,6 +1071,13 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
 
 /// Resume `lists:zipwith3/4`. As `resume_lists_zipwith` but three parallel
 /// inputs.
+///
+/// # Errors
+///
+/// Same as [`resume_lists_zipwith`]: [`Exception::function_clause_no_interner`]
+/// (via [`finish_zipwith`]) once all three lists are exhausted with
+/// mismatched lengths, or whatever exception the user's fun raises on the
+/// next dispatched triple.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
     process: &mut P,
@@ -1112,6 +1142,13 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
 
 /// Resume `lists:merge/3` / `lists:umerge/3`. Drive the two-pointer merge (or
 /// the umerge dedup pass) one comparator result at a time.
+///
+/// # Errors
+///
+/// Returns [`Exception::case_clause_no_interner`] (via [`scrutinize_ord`])
+/// when `closure_result` is not `true` or `false`, in either the merge or
+/// the dedup phase. Dispatching the next comparator call propagates any
+/// exception the user's fun itself raised.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_lists_merge<P: BifProcess + ?Sized>(
     process: &mut P,
@@ -1194,6 +1231,13 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
 
 /// Resume `lists:sort/2`, `lists:usort/2`, or `maps:iterator/2` (fun-order).
 /// Drive the merge-sort one comparator step at a time, then apply `post`.
+///
+/// # Errors
+///
+/// Returns [`Exception::case_clause_no_interner`] (via [`scrutinize_ord`])
+/// when `closure_result` is not `true` or `false`, in either the sort or
+/// the trailing `usort` dedup phase. Dispatching the next comparator call
+/// propagates any exception the user's fun itself raised.
 pub fn resume_lists_sort<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
