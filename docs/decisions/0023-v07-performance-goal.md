@@ -1,4 +1,4 @@
-# ADR 0023 -- v0.7 performance goal: parity-or-best-safe-Rust (drop the 1.5x ceiling)
+# ADR 0023: v0.7 performance goal: parity-or-best-safe-Rust (drop the 1.5x ceiling)
 
 Status: accepted (2026-06-30)
 
@@ -12,7 +12,7 @@ onward. Builds on ADR 0009 (feature-gated unsafe performance) and ADR 0021
 The "within 1.5x of C BEAM" bar was introduced for v0.6 (ADR 0019) and then
 softened to a perceptible-latency REPORT (ADR 0020) because the dispatch-bound
 classes are interpreter-vs-JIT comparisons unreachable by any v0.6-scoped
-interpreter lever. Through v0.6 we kept deferring perf work to v0.7 -- the JIT,
+interpreter lever. Through v0.6 we kept deferring perf work to v0.7: the JIT,
 the R6 scheduler scaling, NIFs, io_uring all moved out. v0.6 shipped as an
 OTP-fidelity milestone with perf explicitly a report, not a gate.
 
@@ -39,7 +39,7 @@ we can get it in safe Rust, with unsafe wins behind feature-gated variants.**
    a waypoint. Where parity is structurally unreachable in safe Rust (e.g. a
    hand-written BeamAsm assembly sequence with no safe equivalent), the bar is
    "the best safe-Rust implementation," with the residual gap documented and
-   honest -- not hidden behind a generous ratio.
+   honest, not hidden behind a generous ratio.
 
 2. **Safe is the default; unsafe is opt-in behind a feature gate.** Per ADR 0009,
    a perf-unsafe path lives behind a per-crate Cargo feature (default OFF) with
@@ -57,18 +57,18 @@ we can get it in safe Rust, with unsafe wins behind feature-gated variants.**
    negative result is a durable asset (see the branch-retention discipline below).
    **A readability win counts as a win.** If an experiment does not move
    performance but improves readability/clarity, that is a positive outcome, not
-   something to discard -- readability is a first-class goal (reader-cost
+   something to discard: readability is a first-class goal (reader-cost
    compounds), and such a change may land on its readability merit alone,
    decoupled from the null perf result. Only a change that improves neither perf
-   nor readability is a dead end -- and even then the branch is parked, not
+   nor readability is a dead end, and even then the branch is parked, not
    deleted.
 
 4. **Perf is GATED in v0.7, but on the application classes, not the synthetic
    proxies.** The application-latency rig (formerly "Phase 0.5") is the v0.7
    progress meter and the release gate. Settled gate composition (the methodology
    decision, `docs/perf/experiments/meter-fix.md`):
-   - **The gating basket is the real-application classes only** -- `pingpong`,
-     `fanout`, `presence`, `http` -- run concurrently (the realistic mix). The
+   - **The gating basket is the real-application classes only** (`pingpong`,
+     `fanout`, `presence`, `http`), run concurrently (the realistic mix). The
      aggregate geomean + anti-cliff + zero-error condition are computed over
      these and only these.
    - **The synthetic dispatch proxies (fib, max-rate saturation) are report-only
@@ -87,10 +87,10 @@ we can get it in safe Rust, with unsafe wins behind feature-gated variants.**
 5. **Measure everything; keep the lab notebook.** Every lever is an experiment
    with a `perf/<lever>` branch and a `docs/perf/experiments/<lever>.md` logbook,
    A/B'd interleaved on a quiet host against the rig. Dispatch-count is not a
-   wall-clock proxy (the C12-C16 lesson) -- criterion evidence, not counters.
+   wall-clock proxy (the C12-C16 lesson): criterion evidence, not counters.
 
 6. **Branch-retention discipline.** Perf-related branches are KEPT until merged.
-   A parked or rejected `perf/<lever>` branch is not deleted -- it is the code we
+   A parked or rejected `perf/<lever>` branch is not deleted: it is the code we
    go back to, compare against, or lift to seed a new idea. The experiment file is
    the branch's logbook (how far it got, why it stopped). Only delete a perf
    branch after it has merged to `main`. This is operative policy, not advice; it
@@ -100,7 +100,7 @@ we can get it in safe Rust, with unsafe wins behind feature-gated variants.**
 
 - The v0.7 perf gate is harder and more honest than v0.6's: parity-or-best on the
   real-application classes, with the residual documented rather than absorbed by a
-  1.5x allowance. A workload that lands at 1.4x is no longer "passing" -- it is a
+  1.5x allowance. A workload that lands at 1.4x is no longer "passing": it is a
   named remaining gap with a lever.
 - Large data-model refactors become legitimate v0.7 work (the boxed-term arena +
   atomic-refcount cluster, flat tuples, refc binaries, ETS keyed-select). These
@@ -125,8 +125,8 @@ the parity-or-better GOAL stands as the PROGRAM, but the v0.7 SHIP
 GATE reverts to the original 1.5x-class bar. Rationale: the campaign
 took six of nine wall rows FASTER than C BEAM and closed every named
 pathology; the remaining distance (sieve/ring/gen_server + the macro
-rows) is owned by two large structural programs -- the Gate-2 JIT
-generalization and the process-row end-state -- whose implementation
+rows) is owned by two large structural programs (the Gate-2 JIT
+generalization and the process-row end-state) whose implementation
 tails are deliberately scheduled AROUND the v0.8 Rust<->BEAM interop
 work rather than ahead of it, landing through v0.8-parallel work and
 the v0.9 polish window. The hard-problem DESIGN SHELF

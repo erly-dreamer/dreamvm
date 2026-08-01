@@ -1,6 +1,6 @@
 # 0035: Pluggable distribution transport (in-memory + byte-level faults)
 
-Status: Proposed (awaiting review -- testing-experience pillar 2, slice 3; not
+Status: Proposed (awaiting review: testing-experience pillar 2, slice 3; not
 implemented)
 Date: 2026-07-17
 
@@ -10,7 +10,7 @@ applicable), `docs/design/testing-experience.md` pillar 2,
 reservation this ADR is meant to fill).
 
 This is a design proposal, not a ratified decision. It exists so the choice
-below is made deliberately -- it changes a public production transport surface
+below is made deliberately: it changes a public production transport surface
 and, in one option, a shared foundation repo (erly). It does not commit any
 implementation.
 
@@ -19,17 +19,17 @@ implementation.
 Testing-experience pillar 2 (distribution fault injection) has landed two
 slices, both fully test-capability-gated with zero production-transport change:
 
-- Slice 1 -- connection-level partition / heal / sever, built on
+- Slice 1: connection-level partition / heal / sever, built on
   `DreamNode::disconnect_and_fanout` + `connect`.
-- Slice 2 -- frame-level drop / reorder / duplicate, a `DreamNode`-side
+- Slice 2: frame-level drop / reorder / duplicate, a `DreamNode`-side
   `LinkFaultController` consulted in `poll_all` on decoded events.
 
 Two capabilities remain, and both are blocked on the same seam:
 
-1. **A TCP-free in-memory transport** ("nothing touches real TCP") -- the
+1. **A TCP-free in-memory transport** ("nothing touches real TCP"): the
    prerequisite for pillar 4 deterministic simulation testing, and a large
    speed / hermeticity win for pillar 1.
-2. **Byte-level wire corruption** -- corrupting raw distribution bytes, the MITM
+2. **Byte-level wire corruption**: corrupting raw distribution bytes, the MITM
    seam for security testing.
 
 Both need raw distribution bytes with no socket underneath. Today they cannot be
@@ -66,7 +66,7 @@ corruption as a secondary, lower-value rider.
 
 ## Options
 
-### Option A -- a new `DistTransport::InMemory` arm in dreamvm-distribution
+### Option A: a new `DistTransport::InMemory` arm in dreamvm-distribution
 
 Add a third arm to DREAM's transport enum that owns a `tokio::io::DuplexStream`
 (an in-process byte pipe) and drives erly's sans-io `Connection` + `Handshake`
@@ -81,17 +81,17 @@ directly through a small DREAM-side I/O loop, mirroring what
   boot never selects it.
 
 Cost: it re-implements, in `dreamvm-distribution`, the I/O driver erly already
-owns for TCP -- a second copy of the framing/tick/read-window drive loop. It
+owns for TCP: a second copy of the framing/tick/read-window drive loop. It
 does **not** unify transports: `Plain` and `Tls` remain separate concrete arms,
 and a future transport (QUIC, mTLS variant) is yet another arm. It is a
 test-shaped escape hatch, not the reserved pluggable-transport trait; if Option B
 lands later it subsumes and retires this arm (throwaway abstraction risk).
 
-### Option B -- generalise erly's connection over `AsyncRead + AsyncWrite`
+### Option B: generalise erly's connection over `AsyncRead + AsyncWrite`
 
 Make `erly_erldist_tokio::DistConnection` (and the handshake driver) generic over
-the stream type -- `DistConnection<S: AsyncRead + AsyncWrite + Unpin + Send>` (or
-a boxed `dyn`) -- instead of a concrete `TcpStream`. Then:
+the stream type (`DistConnection<S: AsyncRead + AsyncWrite + Unpin + Send>`, or
+a boxed `dyn`) instead of a concrete `TcpStream`. Then:
 
 - `TcpStream` (plain), `TlsStream<TcpStream>` (TLS/mTLS), `DuplexStream`
   (in-memory), and any fault-injecting or recording wrapper are all just `S`.
@@ -104,7 +104,7 @@ a boxed `dyn`) -- instead of a concrete `TcpStream`. Then:
 Cost: it changes erly's **public** transport types, and erly is a shared
 foundation path-dependency. Per the erly-pool discipline
 (`docs/crates` + established practice), erly changes are made in an erly worktree
-and merged erly-first, then dreamvm follows -- this is a coordinated two-repo
+and merged erly-first, then dreamvm follows: this is a coordinated two-repo
 increment, not a dreamvm-only one. The generic parameter ripples through
 `erly-erldist-tokio` (listener, handshake, connection, the `AsyncAdapter` impl)
 and through `dreamvm-distribution`'s `DistTransport` / `DistListenerHandle`. TLS
@@ -146,7 +146,7 @@ pluggable-transport trait rather than a second, throwaway one.
 
 Take **Option A only** if a TCP-free in-memory transport is needed before B can
 be scheduled (e.g. pillar 4 DST work starts first) and the erly coordination
-cannot land in time -- and if so, build it knowing B will retire it, keeping the
+cannot land in time, and if so, build it knowing B will retire it, keeping the
 arm's surface minimal and clearly test-only.
 
 Byte-level corruption should not drive this decision: it is low-value relative to

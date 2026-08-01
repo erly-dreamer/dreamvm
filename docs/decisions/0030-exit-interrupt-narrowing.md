@@ -10,7 +10,7 @@ in-flight operation. Interrupting it broke that ordering in `mod_esi`: the
 callback's normal linked EXIT abandoned its parent's body send, the HTTP layer
 observed `{error, closed}`, and it closed before sending the final chunk.
 
-Relates to: ADR 0029 (the v0.8 interop architecture -- this is
+Relates to: ADR 0029 (the v0.8 interop architecture: this is
 companion ADR 3 of its four), ADR 0025 (the native-call boundary that
 owns the trap seam). Amends the exit-during-trap behavior described under
 "Exit signals while trapped" in `docs/design/native-boundary-substrate.md`.
@@ -20,7 +20,7 @@ owns the trap seam). Amends the exit-during-trap behavior described under
 A `TrapWaiting` process is parked on an async-I/O trap future. When an
 observable exit signal lands, the shipped (pre-A2) seam
 unconditionally abandoned the future and resumed the process with
-`{error, closed}` -- even when the underlying op had ALREADY COMPLETED
+`{error, closed}`, even when the underlying op had ALREADY COMPLETED
 and its real result was sitting in the future, one poll away. The
 deviation note justifying this cited OTP's dirty-NIF behavior but was
 imprecise about breadth.
@@ -41,7 +41,7 @@ The OTP-29.0 comparison, source-verified per class:
    mailbox while the op blocks, indefinitely.
 
 So for classes 1-2, pre-A2 DREAM withheld a result OTP would deliver.
-For class 3, OTP delivers nothing at all -- DREAM's interruption is
+For class 3, OTP delivers nothing at all: DREAM's interruption is
 reaching a blocked op stock OTP cannot reach.
 
 ## Decision
@@ -68,7 +68,7 @@ until the I/O trap resolves, matching OTP and preserving message / linked-exit
 order from the sender.
 
 The shared `resolve_ready_trap` helper is the single trap-resolution
-tail for both `resume_completed_traps` and the interrupt path -- one
+tail for both `resume_completed_traps` and the interrupt path: one
 homing discipline, two callers. (A5's AwaitMailbox resolution uses the
 same tail.)
 

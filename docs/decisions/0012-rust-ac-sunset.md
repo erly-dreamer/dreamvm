@@ -101,7 +101,7 @@ post-v0.5 north-star convergence work ever activates.
   a fresh ADR when erly's seam is ready, not by reviving the
   branch as-is.
 - **ADR 0011 is partially superseded.** The "Coexistence" section
-  is moot; the "OTP path -- the faithful default" section stands.
+  is moot; the "OTP path: the faithful default" section stands.
   ADR 0011 stays in the index with this ADR noted as the
   amendment.
 - The boot-script executor (`dreamvm-code-server`) and the
@@ -129,7 +129,7 @@ A single chunk of work (backlog task #6 / Tasks list #6):
      possibly more).
    - Update `dream.toml.example` (if present) to drop the
      `[boot] controller` knob.
-   - Run `just preflight` -- should be green; the OTP-AC path is
+   - Run `just preflight`: should be green; the OTP-AC path is
      well-exercised and the deletion is purely subtractive.
 3. Update `docs/decisions/README.md` to add this ADR to the index.
 4. Update `docs/design/02-roadmap.md` *post-v0.5 north star*

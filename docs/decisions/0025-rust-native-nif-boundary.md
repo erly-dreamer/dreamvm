@@ -1,4 +1,4 @@
-# ADR 0025 -- Rust-native NIF boundary as the spine; no general C `erl_nif` ABI
+# ADR 0025: Rust-native NIF boundary as the spine; no general C `erl_nif` ABI
 
 Status: accepted (2026-07-03)
 
@@ -35,7 +35,7 @@ DREAM has no NIF runtime. `erlang:load_nif/2` is intercepted
 arm): the default reply is a BEAM-faithful `{error,{load,not_supported}}`;
 three `.so` basenames (`crypto`, `bcrypt_nif`, `argon2_nif`) fake-`ok` and
 `prim_tty` gets a distinct `{error,{reload,prim_tty}}` its `load/0` second arm
-accepts -- so those wrapper modules' `-on_load` hooks commit and DREAM's
+accepts, so those wrapper modules' `-on_load` hooks commit and DREAM's
 native Rust BIF kernels answer at MFA dispatch instead of any C NIF loading.
 The remaining honest-`notsup` surfaces that exist only as NIFs upstream:
 zstd (OTP 28+), exotic-curve/PQC crypto, esock/`prim_socket` (consumer-gated;
@@ -47,7 +47,7 @@ narrow tagged-u64 `Term` (ADR 0013) shares none of that layout: different
 tags, i61 vs i60 smallints, Rust-heap pointers rather than process-heap
 offsets, atom/pid/port/ref boxed rather than immediate. Any binary-compatible
 `erl_nif` therefore requires a per-call Eterm-emulation arena plus a
-marshaling shim at every `enif_*` boundary -- large, unsafe, and coupled to
+marshaling shim at every `enif_*` boundary: large, unsafe, and coupled to
 ADR 0013 internals precisely while the v0.7 perf program wants freedom to
 move them (the immediate-atoms/pids follow-on would move the shim's target).
 
@@ -66,9 +66,9 @@ The options:
 1. **(B) is the spine.** The native boundary is Rust-native: one call
    context (`Env`), one outcome protocol (return / exception / trap /
    await-reserved), typed argument conversion, `Resource<T>` for opaque
-   state, native processes for stateful services. All native surfaces --
-   first-party BIF crates, re-authored NIF replacements, and the v0.8
-   interop layer -- target it.
+   state, native processes for stateful services. All native surfaces
+   (first-party BIF crates, re-authored NIF replacements, and the v0.8
+   interop layer) target it.
 2. **General C `erl_nif` binary compatibility is permanently out of scope**
    (confirming the existing known-limitations posture). "NIF support" in
    DREAM means: the Erlang-visible contract of a NIF-backed package
@@ -106,7 +106,7 @@ The options:
   bridges (`BifReturn::Trap` + `pending_trap`), MFA interception. (A) bolts
   a foreign-shaped boundary next to a native one.
 - The gap surfaces that matter (zstd, curves, eventually esock) are
-  re-authorable with well-vetted Rust crates -- the same curated motion that
+  re-authorable with well-vetted Rust crates: the same curated motion that
   already delivered crypto, ssl, asn1, jiffy, password, inet.
 - Safety: the payload-validation soundness argument of ADR 0021 does not
   extend to arbitrary native code; any `.so` path reintroduces VM-corruption
@@ -130,7 +130,7 @@ The options:
   constraint; the curated loader (NIF-6) stays unscheduled until the (C)
   trigger fires.
 - If a major adopter arrives with an un-re-authorable `.so`, the cost of
-  that day is the (C) shim ADR -- a known, bounded escape hatch, not a
+  that day is the (C) shim ADR: a known, bounded escape hatch, not a
   redesign.
 - The `dreamvm-bif-pg` struct-dispatch exemption (ADR 0003 amendments)
   remains a single grandfathered exemption: the boundary's native-process +

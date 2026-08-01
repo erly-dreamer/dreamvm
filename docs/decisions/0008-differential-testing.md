@@ -13,8 +13,8 @@ to C BEAM on the same inputs.
 Property tests are valuable but cannot detect implementation bias:
 a test that checks "DREAM's interpreter handles `+ overflow` per
 DREAM's model" passes against a broken model. The only way to
-catch this gap is to compare against the canonical implementation
--- the C BEAM running under the pinned OTP.
+catch this gap is to compare against the canonical implementation:
+the C BEAM running under the pinned OTP.
 
 Two approaches exist for differential testing against C BEAM:
 
@@ -28,7 +28,7 @@ deliberately regenerated) by an xtask subcommand that drives the
 canonical implementation on a curated input set. The oracle is
 committed to the repository as a versioned artifact. Tests load
 the oracle and assert that DREAM matches it. Fast, deterministic,
-fully reproducible, and -- critically -- makes behavioural drift
+fully reproducible, and (critically) makes behavioural drift
 visible: a diff to an oracle file in a PR signals that something
 changed between DREAM and C BEAM, or that the oracle was regenerated
 against a different OTP version.
@@ -143,7 +143,7 @@ The Decision says "the xtask command is the single authoritative way to
 refresh an oracle: hand-edits to oracle files are not allowed." A
 two-round audit found three Required-tier generators in violation:
 `gen-bif-oracle`, `gen-interp-oracle`, and `gen-exception-oracle` were
-*probe-only* -- they drove `erl` over a representative subset, confirmed
+*probe-only*: they drove `erl` over a representative subset, confirmed
 those entries, and instructed the maintainer to hand-curate the rest.
 That defeats the discipline for the un-probed entries (a human can
 mistranscribe OTP's output and the oracle still passes), and the
@@ -153,8 +153,8 @@ This amendment settles the discipline:
 
 1. **Full regeneration is the rule.** For every Required-tier oracle,
    `gen-<crate>-oracle` drives the pinned OTP over the *entire committed
-   input set* and writes the resulting outputs. The generator -- not a
-   human -- authors every reproducible entry. A reproducible entry is
+   input set* and writes the resulting outputs. The generator (not a
+   human) authors every reproducible entry. A reproducible entry is
    one whose canonical output is a deterministic function of a curated
    input the generator can feed to OTP (the common case: a BIF call, an
    interpreted fixture's return / exception / reduction count, an
@@ -174,7 +174,7 @@ This amendment settles the discipline:
 3. **The generator fails on drift of any non-`curated` entry.** Running
    `gen-<crate>-oracle` in its verify mode (the read-only mode
    `gen-all-oracles` uses) must error if regenerating any non-`curated`
-   entry from OTP produces a value different from the committed one --
+   entry from OTP produces a value different from the committed one:
    exactly the "catch silent drift" property the original Decision
    demands. `curated` entries are exempt from the regenerate-and-compare
    check (there is nothing to regenerate) but are still asserted against
@@ -194,8 +194,8 @@ reason once their generators adopt this shape.
 **Transitive discharge satisfies the Required tier for a
 re-implementation (added 2026-07-25).**
 
-A crate can be Required-tier -- its output observable from a `.beam`
-file -- and still have no oracle of its own, because it is a second
+A crate can be Required-tier (its output observable from a `.beam`
+file) and still have no oracle of its own, because it is a second
 implementation of a surface another crate already oracles against C
 BEAM. `dreamvm-jit-cranelift` is the case in hand: it re-implements
 what `dreamvm-interp` executes, and it is checked by an
@@ -209,7 +209,7 @@ That discharge is valid, under two conditions:
 2. The equivalence suite proves the crate under test *actually ran*.
    Equivalence is vacuous if the candidate silently fell back to the
    already-oracled implementation, so every equivalence case asserts
-   the intended path was entered -- for the JIT, that the candidate
+   the intended path was entered: for the JIT, that the candidate
    compiled and activated natively.
 
 Where both hold, do not add a second captured oracle: it re-proves the

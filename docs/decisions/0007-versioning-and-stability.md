@@ -46,7 +46,7 @@ The 1.0 commitment lands when:
   BEAM replacement with no known incompatibilities, comparable-or-
   better performance vs C BEAM on the named workloads, and an empty
   BEAM-shaped backlog. (v0.5 shipped the Phoenix LiveView clustered
-  acceptance gate; v0.6 is the production-grade milestone -- see
+  acceptance gate; v0.6 is the production-grade milestone, see
   `docs/design/02-roadmap.md`.)
 - At least one external consumer is using DREAM in production
   (or a representative production-shape workload).

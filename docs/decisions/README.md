@@ -6,46 +6,46 @@ supersede older ones.
 
 ## Index
 
-- [0001 -- Layered architecture, enforced](0001-layered-architecture.md)
-- [0002 -- Sans-io where applicable](0002-sans-io-where-applicable.md)
-- [0003 -- BIF macro discipline](0003-bif-macro-discipline.md)
-- [0004 -- Identity types live once](0004-identity-types-live-once.md)
-- [0005 -- Per-crate scope docs](0005-per-crate-scope-docs.md)
-- [0006 -- The `dreamvm-` prefix](0006-dreamvm-prefix.md)
-- [0007 -- Versioning and 1.0 stability](0007-versioning-and-stability.md)
-- [0008 -- Differential testing and committed oracles](0008-differential-testing.md)
-- [0009 -- Feature-gated unsafe performance paths](0009-feature-gated-unsafe-performance.md)
-- [0010 -- Runtime module loading from an on-disk code path](0010-runtime-code-path.md)
-- [0011 -- Dual application-controller (OTP-faithful default + Rust-native alternative)](0011-dual-application-controller.md) (superseded by 0012)
-- [0012 -- Sunset the Rust-native application controller; OTP-AC is canonical](0012-rust-ac-sunset.md)
-- [0013 -- Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (accepted)
-- [0014 -- Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)](0014-multi-scheduler-runtime.md) (accepted)
-- [0015 -- NodeSubstrate over ProcessTable (the in-process erly-host seam)](0015-node-substrate-over-process-table.md) (accepted)
-- [0016 -- BEAM observability surface (scope + commitment)](0016-beam-observability-surface.md) (accepted)
-- [0017 -- JIT Tier 2 scope -- go/no-go for v0.6 (DEFER, substrate-first)](0017-jit-tier2-scope.md) (accepted; amended by 0018, bar-reframed by 0019)
-- [0018 -- JIT Tier 2 trigger re-evaluation after the dispatch-arc audits](0018-jit-tier2-trigger-re-evaluation.md) (accepted; further adjudicated by 0019)
-- [0019 -- Gate-2 perf-bar reframe: per-class floor + application-aggregate gate](0019-gate2-bar-reframe-and-phase05-gate.md) (accepted; milestone arc + latency bar in 0020)
-- [0020 -- Milestone arc v0.6 -> v0.9 + the v0.6 perf bar as perceptible-latency](0020-milestone-arc-v06-to-v09-and-latency-bar.md) (accepted; extends 0019)
-- [0021 -- Necessary-FFI unsafe carve-out (distinct from ADR-0009 perf-unsafe)](0021-necessary-ffi-unsafe-carve-out.md) (accepted; relates to 0009)
-- [0022 -- Decouple message delivery from scheduler placement](0022-decouple-delivery-from-scheduler-placement.md) (landed; root-cause correction recorded)
-- [0023 -- v0.7 performance goal: parity-or-best-safe-Rust (drop the 1.5x ceiling)](0023-v07-performance-goal.md) (accepted; supersedes the v0.6 1.5x bar of 0019/0020)
-- [0024 -- `unsafe-jit` is DEFAULT-ON in the shipped binary](0024-unsafe-jit-default-on.md) (accepted; amends 0009's default-off posture for the JIT feature -- evidence gate met)
-- [0025 -- Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision -- curated shim trigger-gated as a future ADR)
-- [0026 -- Optional C (OpenSSL) crypto backend for the exotic-parity tail](0026-optional-c-crypto-backend.md) (accepted; DREAM's first C dependency -- default-off `c-openssl` feature, pure-Rust-first, additive-only; relates to 0009/0021/0025)
-- [0027 -- Optional C (libpcre2) regex backend for the PCRE2-exotic `re` tail](0027-optional-c-pcre2-regex-backend.md) (accepted; the second curated C backend, default-off `c-pcre2` feature, pure-Rust-first, additive-only; relates to 0026/0009/0021/0008/0025)
-- [0028 -- Pool boxed-term allocations before changing their representation](0028-term-build-arena.md) (accepted; the CLI uses jemalloc and the arena design remains measurement-gated)
-- [0029 -- The v0.8 Rust<->BEAM interop architecture](0029-rust-interop-architecture.md) (accepted; execution-context decision amended 2026-07-13 so `Env` is the non-suspending BIF context and `Fiber` is the resumable author API; ratifies the design law, process homes + two-home rule, borrow law, messaging/imports/lifecycle/naming/trust; design home `docs/rust-interop/`; four companion ADRs cut with their increments)
-- [0030 -- Exit-interrupt narrowing (poll-once-before-abandon)](0030-exit-interrupt-narrowing.md) (accepted; a completed trap operation keeps its result or exception, while a still-pending operation uses the documented `{error, closed}` abandon)
-- [0031 -- Native selective receive (`AwaitMailbox`)](0031-native-selective-receive.md) (accepted; reference-shaped selective receive is process state rather than a boxed future)
-- [0032 -- Native assembly + trust (`dreamvm build`)](0032-native-assembly-and-trust.md) (accepted, implemented with increment E1; companion ADR 4 of ADR 0029; the `dream.build.toml` manifest + thin `dreamvm build` generator, the manifest split from runtime `dream.toml [native] verified_against`, `panic = "abort"` refusal, the `dreamvm:build_info/0` manifest+lockfile hash stamp, and the honest v1 supply-chain posture -- explicit-top-level-only trust, prebuilt-flavor matrix with the never-optional force-build escape hatch, attestation post-1.0; design home `docs/rust-interop/07-assembly.md`)
-- [0033 -- The fiber tier: one audited `unsafe impl Send` + the fiber park arms](0033-fiber-tier-unsafe-send-and-park-arms.md) (accepted, implemented with increments D3.1-D3.4; the FiberFuture-in-the-shipped-trap-slot decision over a non-Send side table, sound under R5-pinned polls + home-thread drops with debug thread-stamps; the ambient per-poll resume channel; the take-first RecvAny park arm as a substrate delta BESIDE ADR 0031's ref-scan; exit semantics riding bytecode via the synthetic bootstrap entry; design home `docs/rust-interop/01-tiers.md` Home 2 + `03-env-and-suspend.md`)
-- [0034 -- Scheduler-owned code-load transactions](0034-scheduler-owned-code-load-transactions.md) (accepted; the module-miss path now uses one VM-wide flight, token-bound staged candidates, ordinary scheduled `on_load`, parked callers, and atomic code-server/dispatch publication; remaining loader authorities are listed for migration)
-- [0035 -- Pluggable distribution transport (in-memory + byte-level faults)](0035-pluggable-distribution-transport.md) (proposed; testing-experience pillar 2 slice 3 -- new `DistTransport` arm vs generic erly connection over `AsyncRead + AsyncWrite`; recommends the generic, erly-first; awaiting the API-contract / cross-repo call)
-- [0036 -- Capability-gated BIF presence (the BifTable capability axis)](0036-biftable-capability-axis.md) (accepted; `capability = "<tag>"` on `#[bif]` defaulting `None`, `BifTable::with_capabilities` admits enabled per-pillar tags (clock/cluster/fault/doubles), one construction-time capability set drives both module presence and effect install; makes the `dreamvm_test` veneer absent-not-disabled on production; foundation-surface but additive/default-off/reversible)
-- [0037 -- The `dream_extensions` capability (default-off, OTP-faithful default VM)](0037-dream-extensions-capability.md) (accepted; extends 0036's axis with a second consumer -- one default-off construction-time tag gating every BEAM-visible surface that diverges-from-or-exceeds the pinned OTP, so a default VM is OTP-faithful for pure-BEAM code and divergence requires explicit opt-in; effect gate is the `VmSettings::dream_extensions` runtime flag; first consumer moves the generic `aes_ofb` cipher alias behind it, differential-proven against OTP 29.0.1)
-- [0038 -- AOT native ABI and static artifact contract](0038-aot-native-abi-and-artifacts.md) (accepted; establishes the backend-neutral opaque entry/context ABI, exact RawBeam-only persistent key, initial x86_64 Linux ELF support boundary, and static-link-only artifact posture without claiming runnable AOT)
-- [0039 -- Canonical pre-lowered boot images](0039-canonical-pre-lowered-boot-image.md) (accepted; fixes the internal envelope, relocatable-IR ownership, exact-source admission, and raw-fallback contract; measured-regressing production activation is removed while deterministic carriage remains dormant)
-- [0040 -- Internal and external identity provenance](0040-internal-external-identity-provenance.md) (accepted; amends 0004 and 0013's pid/port/reference representation assumptions and establishes the VM-domain contract for local minting, routing, ETF, distribution, Rustler, and cross-VM ingress)
+- [0001: Layered architecture, enforced](0001-layered-architecture.md)
+- [0002: Sans-io where applicable](0002-sans-io-where-applicable.md)
+- [0003: BIF macro discipline](0003-bif-macro-discipline.md)
+- [0004: Identity types live once](0004-identity-types-live-once.md)
+- [0005: Per-crate scope docs](0005-per-crate-scope-docs.md)
+- [0006: The `dreamvm-` prefix](0006-dreamvm-prefix.md)
+- [0007: Versioning and 1.0 stability](0007-versioning-and-stability.md)
+- [0008: Differential testing and committed oracles](0008-differential-testing.md)
+- [0009: Feature-gated unsafe performance paths](0009-feature-gated-unsafe-performance.md)
+- [0010: Runtime module loading from an on-disk code path](0010-runtime-code-path.md)
+- [0011: Dual application-controller (OTP-faithful default + Rust-native alternative)](0011-dual-application-controller.md) (superseded by 0012)
+- [0012: Sunset the Rust-native application controller; OTP-AC is canonical](0012-rust-ac-sunset.md)
+- [0013: Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (accepted)
+- [0014: Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)](0014-multi-scheduler-runtime.md) (accepted)
+- [0015: NodeSubstrate over ProcessTable (the in-process erly-host seam)](0015-node-substrate-over-process-table.md) (accepted)
+- [0016: BEAM observability surface (scope + commitment)](0016-beam-observability-surface.md) (accepted)
+- [0017: JIT Tier 2 scope (go/no-go for v0.6; DEFER, substrate-first)](0017-jit-tier2-scope.md) (accepted; amended by 0018, bar-reframed by 0019)
+- [0018: JIT Tier 2 trigger re-evaluation after the dispatch-arc audits](0018-jit-tier2-trigger-re-evaluation.md) (accepted; further adjudicated by 0019)
+- [0019: Gate-2 perf-bar reframe: per-class floor + application-aggregate gate](0019-gate2-bar-reframe-and-phase05-gate.md) (accepted; milestone arc + latency bar in 0020)
+- [0020: Milestone arc v0.6 -> v0.9 + the v0.6 perf bar as perceptible-latency](0020-milestone-arc-v06-to-v09-and-latency-bar.md) (accepted; extends 0019)
+- [0021: Necessary-FFI unsafe carve-out (distinct from ADR-0009 perf-unsafe)](0021-necessary-ffi-unsafe-carve-out.md) (accepted; relates to 0009)
+- [0022: Decouple message delivery from scheduler placement](0022-decouple-delivery-from-scheduler-placement.md) (landed; root-cause correction recorded)
+- [0023: v0.7 performance goal: parity-or-best-safe-Rust (drop the 1.5x ceiling)](0023-v07-performance-goal.md) (accepted; supersedes the v0.6 1.5x bar of 0019/0020)
+- [0024: `unsafe-jit` is DEFAULT-ON in the shipped binary](0024-unsafe-jit-default-on.md) (accepted; amends 0009's default-off posture for the JIT feature now that the evidence gate is met)
+- [0025: Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision: curated shim trigger-gated as a future ADR)
+- [0026: Optional C (OpenSSL) crypto backend for the exotic-parity tail](0026-optional-c-crypto-backend.md) (accepted; DREAM's first C dependency: default-off `c-openssl` feature, pure-Rust-first, additive-only; relates to 0009/0021/0025)
+- [0027: Optional C (libpcre2) regex backend for the PCRE2-exotic `re` tail](0027-optional-c-pcre2-regex-backend.md) (accepted; the second curated C backend, default-off `c-pcre2` feature, pure-Rust-first, additive-only; relates to 0026/0009/0021/0008/0025)
+- [0028: Pool boxed-term allocations before changing their representation](0028-term-build-arena.md) (accepted; the CLI uses jemalloc and the arena design remains measurement-gated)
+- [0029: The v0.8 Rust<->BEAM interop architecture](0029-rust-interop-architecture.md) (accepted; execution-context decision amended 2026-07-13 so `Env` is the non-suspending BIF context and `Fiber` is the resumable author API; ratifies the design law, process homes + two-home rule, borrow law, messaging/imports/lifecycle/naming/trust; design home `docs/rust-interop/`; four companion ADRs cut with their increments)
+- [0030: Exit-interrupt narrowing (poll-once-before-abandon)](0030-exit-interrupt-narrowing.md) (accepted; a completed trap operation keeps its result or exception, while a still-pending operation uses the documented `{error, closed}` abandon)
+- [0031: Native selective receive (`AwaitMailbox`)](0031-native-selective-receive.md) (accepted; reference-shaped selective receive is process state rather than a boxed future)
+- [0032: Native assembly + trust (`dreamvm build`)](0032-native-assembly-and-trust.md) (accepted, implemented with increment E1; companion ADR 4 of ADR 0029; the `dream.build.toml` manifest + thin `dreamvm build` generator, the manifest split from runtime `dream.toml [native] verified_against`, `panic = "abort"` refusal, the `dreamvm:build_info/0` manifest+lockfile hash stamp, and the honest v1 supply-chain posture: explicit-top-level-only trust, prebuilt-flavor matrix with the never-optional force-build escape hatch, attestation post-1.0; design home `docs/rust-interop/07-assembly.md`)
+- [0033: The fiber tier: one audited `unsafe impl Send` + the fiber park arms](0033-fiber-tier-unsafe-send-and-park-arms.md) (accepted, implemented with increments D3.1-D3.4; the FiberFuture-in-the-shipped-trap-slot decision over a non-Send side table, sound under R5-pinned polls + home-thread drops with debug thread-stamps; the ambient per-poll resume channel; the take-first RecvAny park arm as a substrate delta BESIDE ADR 0031's ref-scan; exit semantics riding bytecode via the synthetic bootstrap entry; design home `docs/rust-interop/01-tiers.md` Home 2 + `03-env-and-suspend.md`)
+- [0034: Scheduler-owned code-load transactions](0034-scheduler-owned-code-load-transactions.md) (accepted; the module-miss path now uses one VM-wide flight, token-bound staged candidates, ordinary scheduled `on_load`, parked callers, and atomic code-server/dispatch publication; remaining loader authorities are listed for migration)
+- [0035: Pluggable distribution transport (in-memory + byte-level faults)](0035-pluggable-distribution-transport.md) (proposed; testing-experience pillar 2 slice 3: new `DistTransport` arm vs generic erly connection over `AsyncRead + AsyncWrite`; recommends the generic, erly-first; awaiting the API-contract / cross-repo call)
+- [0036: Capability-gated BIF presence (the BifTable capability axis)](0036-biftable-capability-axis.md) (accepted; `capability = "<tag>"` on `#[bif]` defaulting `None`, `BifTable::with_capabilities` admits enabled per-pillar tags (clock/cluster/fault/doubles), one construction-time capability set drives both module presence and effect install; makes the `dreamvm_test` veneer absent-not-disabled on production; foundation-surface but additive/default-off/reversible)
+- [0037: The `dream_extensions` capability (default-off, OTP-faithful default VM)](0037-dream-extensions-capability.md) (accepted; extends 0036's axis with a second consumer: one default-off construction-time tag gating every BEAM-visible surface that diverges-from-or-exceeds the pinned OTP, so a default VM is OTP-faithful for pure-BEAM code and divergence requires explicit opt-in; effect gate is the `VmSettings::dream_extensions` runtime flag; first consumer moves the generic `aes_ofb` cipher alias behind it, differential-proven against OTP 29.0.1)
+- [0038: AOT native ABI and static artifact contract](0038-aot-native-abi-and-artifacts.md) (accepted; establishes the backend-neutral opaque entry/context ABI, exact RawBeam-only persistent key, initial x86_64 Linux ELF support boundary, and static-link-only artifact posture without claiming runnable AOT)
+- [0039: Canonical pre-lowered boot images](0039-canonical-pre-lowered-boot-image.md) (accepted; fixes the internal envelope, relocatable-IR ownership, exact-source admission, and raw-fallback contract; measured-regressing production activation is removed while deterministic carriage remains dormant)
+- [0040: Internal and external identity provenance](0040-internal-external-identity-provenance.md) (accepted; amends 0004 and 0013's pid/port/reference representation assumptions and establishes the VM-domain contract for local minting, routing, ETF, distribution, Rustler, and cross-VM ingress)
 
 ## How to add an ADR
 
@@ -56,13 +56,13 @@ standalone commit (when it codifies an existing decision).
 
 Statuses:
 
-- **Proposed** -- under discussion; not yet enforced.
-- **Accepted** -- in effect; the disciplines apply.
-- **Amended by NNNN** -- still in effect but modified by a later
+- **Proposed**: under discussion; not yet enforced.
+- **Accepted**: in effect; the disciplines apply.
+- **Amended by NNNN**: still in effect but modified by a later
   ADR; both docs apply.
-- **Superseded by NNNN** -- no longer in effect; left in place so
+- **Superseded by NNNN**: no longer in effect; left in place so
   the historical reasoning is recoverable.
-- **Withdrawn** -- decision retracted before it shipped.
+- **Withdrawn**: decision retracted before it shipped.
 
 ## Template
 

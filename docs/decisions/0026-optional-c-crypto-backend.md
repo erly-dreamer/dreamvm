@@ -1,4 +1,4 @@
-# ADR 0026 -- Optional C (OpenSSL) crypto backend for the exotic-parity tail
+# ADR 0026: Optional C (OpenSSL) crypto backend for the exotic-parity tail
 
 Status: accepted (2026-07-04)
 
@@ -16,31 +16,31 @@ The v0.7 bar is NO SURPRISES versus the `mise.toml`-pinned OTP 29: anything a
 standard OTP 29 build does, DREAM does too. `dreamvm-bif-crypto` reaches that
 bar for the entire mainline surface with a stack of mature, audited pure-Rust
 crates (ring, RustCrypto `sha2`/`sha3`/`aes-gcm`/`p256`/`p384`/`p521`/`k256`,
-`rsa`, `ed25519-dalek`, `x25519-dalek`) -- including the two shipped PQC
+`rsa`, `ed25519-dalek`, `x25519-dalek`), including the two shipped PQC
 schemes, **ML-KEM** (FIPS 203, `ml-kem`) and **ML-DSA** (FIPS 204, `ml-dsa`),
 both stable RustCrypto releases cross-verified against OTP.
 
 What remains is a small tail that OTP 29 (built on OpenSSL 3.x) supports but no
 pure-Rust crate covers at the project's stable-release maturity bar:
 
-- **Brainpool EC curves** (`brainpoolP*r1`/`t1`) -- the `bp256`/`bp384` crates
+- **Brainpool EC curves** (`brainpoolP*r1`/`t1`): the `bp256`/`bp384` crates
   are RC-only on an incompatible EC stack; there is no `bp512`.
-- **Binary / characteristic-2 EC curves** (`sect*`, `c2*`) -- GF(2^m)
+- **Binary / characteristic-2 EC curves** (`sect*`, `c2*`): GF(2^m)
   arithmetic; no maintained pure-Rust ECDSA backend exists.
-- **Ed448** -- `ed448-goldilocks` is pre-release.
-- **X448** -- no stable, maintained pure-Rust implementation is available.
-- **RSA X9.31 signatures** -- the stable Rust RSA crates do not implement this
+- **Ed448**: `ed448-goldilocks` is pre-release.
+- **X448**: no stable, maintained pure-Rust implementation is available.
+- **RSA X9.31 signatures**: the stable Rust RSA crates do not implement this
   legacy padding mode.
-- **DSS / DSA** -- `dsa` 0.7 is stable but legacy; deferred as a pure-Rust dep.
-- **SRP-3/6/6a** -- OTP accepts caller-supplied prime sizes and marks private
+- **DSS / DSA**: `dsa` 0.7 is stable but legacy; deferred as a pure-Rust dep.
+- **SRP-3/6/6a**: OTP accepts caller-supplied prime sizes and marks private
   and derived BIGNUM exponents `BN_FLG_CONSTTIME`. The current pure-Rust
   arbitrary-precision backend has no equivalent runtime-sized constant-time
   modular exponentiation API.
-- **SLH-DSA** (FIPS 205) -- `slh-dsa` is RC-only.
+- **SLH-DSA** (FIPS 205): `slh-dsa` is RC-only.
 
 Before this ADR every one of these returned an honest `notsup` (loud, never a
 silent wrong answer). That is defensible parity-by-absence *only* when the
-reference also cannot do it -- but OTP 29 CAN. So the tail is a real, if narrow,
+reference also cannot do it, but OTP 29 CAN. So the tail is a real, if narrow,
 surprise gap. None of these algorithms is exercised by standard OTP / Elixir /
 Phoenix code, but "no surprises" is the bar.
 
@@ -62,7 +62,7 @@ Cargo feature.
 2. **Enabling the `c-openssl` feature ADDS capability, never changes existing
    answers.** `cargo build -p dreamvm-bif-crypto --features c-openssl` binds the
    `openssl` crate (OpenSSL 3.x) and routes the residual algorithms to it. Every
-   algorithm the pure-Rust path already answers is untouched -- the C backend is
+   algorithm the pure-Rust path already answers is untouched: the C backend is
    consulted ONLY at the sites that would otherwise return `notsup`. The feature
    is purely additive. SRP uses the safe OpenSSL BIGNUM wrapper so its private
    exponent operations retain OTP's constant-time flags.
@@ -74,7 +74,7 @@ Cargo feature.
    neither is in the C backend. When a stable pure-Rust crate lands for a tail
    algorithm, it moves to the default build and leaves `c-openssl`.
 
-4. **The C backend is a curated, closed set** -- the algorithms enumerated
+4. **The C backend is a curated, closed set**: the algorithms enumerated
    above, wired to the SAME `crypto:sign`/`verify`/`generate_key`/`compute_key`
    BIF surface. It is not a general FFI escape hatch and not a path to loading
    arbitrary `.so` files (ADR 0025 keeps general `erl_nif` binary-compat out).
@@ -92,7 +92,7 @@ Cargo feature.
 ## Relationship to ADR 0009 and ADR 0021
 
 ADR 0009 governs `unsafe` reached for a PERFORMANCE win: default-off feature
-gate PLUS >=20% criterion evidence. This is not that -- there is nothing to
+gate PLUS >=20% criterion evidence. This is not that: there is nothing to
 benchmark; the C backend is the ONLY implementation of these algorithms, not a
 faster one. So the ADR-0009 benchmark bar does not apply, exactly as ADR 0021
 carved out for necessary FFI.
@@ -108,7 +108,7 @@ trigger (`inet` raw sockopts) shape the mechanism:
   wrapper; its `unsafe` is internal and audited upstream. `dreamvm-bif-crypto`
   keeps `unsafe_code = "forbid"`; no `#[allow(unsafe_code)]` module is needed.
   The ADR-0021 pattern (isolate `unsafe` to one audited module) is satisfied
-  vacuously -- the FFI unsafety lives entirely behind the crate boundary.
+  vacuously: the FFI unsafety lives entirely behind the crate boundary.
 - **It IS default-off**, unlike the ADR-0021 raw-sockopt path which had to be
   always-on to preserve drop-in parity. The difference is deliberate: raw
   sockopts add no dependency and no toolchain cost, so gating them off would
@@ -129,7 +129,7 @@ Enabling `c-openssl` is not free, and the ADR does not pretend otherwise:
   default single-binary, zero-C-toolchain build story is lost for that build.
 - **Supply-chain surface.** OpenSSL is a large C codebase with its own CVE
   history. A `c-openssl` build inherits libcrypto's memory-safety risk for the
-  whole process -- the exact risk the pure-Rust default avoids. This is the
+  whole process, the exact risk the pure-Rust default avoids. This is the
   strongest argument for keeping it OFF by default.
 - **Maintenance.** The `openssl`/`openssl-sys` crates and the underlying library
   must be tracked for security updates; the differential vectors must be
@@ -154,10 +154,10 @@ pure-Rust ecosystem.
   sign/verify/generate; DSS/DSA sign/verify/generate. Advertised in the relevant
   `supports` category only in that build (`+ ec_gf2m`, `+ dss`,
   `+ rsa_x931_padding`, and `+ srp`). (The `P160/192/224` sizes were closed
-  after this ADR's initial draft -- see the correction below.)
+  after this ADR's initial draft: see the correction below.)
 - **Brainpool `P160/192/224` ARE backed** (corrects this ADR's original draft,
   which listed them as `notsup`). The `openssl` crate omits typed `Nid` constants
-  for them, but `Nid::from_raw` -- a safe `const fn` -- fed the stable OpenSSL
+  for them, but `Nid::from_raw` (a safe `const fn`) fed the stable OpenSSL
   numeric NIDs (obj_mac.h `921..926`) reaches `EC_GROUP_new_by_curve_name` with
   no `unsafe` and no new crate surface. The missing typed `Nid` was never a hard
   blocker; only SLH-DSA truly needs a binding the ecosystem does not yet provide.
@@ -168,11 +168,11 @@ pure-Rust ecosystem.
   the Rust wrapper does not surface); closing it there would require hand-written
   raw `openssl-sys` EVP FFI, a non-trivial unsafe surface this curated backend
   deliberately does not open. The pure-Rust `slh-dsa` crate is still pre-release
-  (`0.2.0-rc.5` as of 2026-07) -- exactly the maturity gate `ml-dsa` had to clear
+  (`0.2.0-rc.5` as of 2026-07): exactly the maturity gate `ml-dsa` had to clear
   (stable `0.1.1`) before it shipped pure-Rust, so it is deferred by the same
   pure-Rust-first rule (Decision point 3), NOT routed to the C backend. This is
   parity-by-absence-of-binding: documented, not silent, and closed the moment the
-  `slh-dsa` crate reaches a stable release (default build) -- an `openssl`-crate
+  `slh-dsa` crate reaches a stable release (default build): an `openssl`-crate
   binding would be a fallback, but the stable pure-Rust crate is the expected
   path. No standard OTP/Elixir/Phoenix code exercises SLH-DSA.
 - The precedent is set for a *second* curated C backend under the same posture:

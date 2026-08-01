@@ -1,4 +1,4 @@
-# 0015: NodeSubstrate over ProcessTable -- the in-process erly-host seam
+# 0015: NodeSubstrate over ProcessTable (the in-process erly-host seam)
 
 Status: Accepted (seam-hardening amendment 2026-06-12, below)
 Date: 2026-06-12
@@ -11,8 +11,8 @@ erly built the mechanism: `erly_node_substrate::NodeSubstrate`, a sans-io
 trait the host crates (supervisor, gen_server, pg, global, code, io,
 net_kernel, erpc, file) target instead of a concrete erly node (erly ADR
 0034). erly's own module doc names "a bring-your-own cooperative scheduler
-(DREAM)" as a target implementor. DREAM's half -- a `NodeSubstrate` impl
-over its `ProcessTable` -- was never built.
+(DREAM)" as a target implementor. DREAM's half (a `NodeSubstrate` impl
+over its `ProcessTable`) was never built.
 
 A 2026-06-12 build investigation hit this gap head-on
 trying to register `file_server_2` (erly's `FileHost`). The findings:
@@ -30,8 +30,8 @@ trying to register `file_server_2` (erly's `FileHost`). The findings:
 
 So a `SupervisedFileHost` clone of `SupervisedPgHost` cannot work. The
 correct seam is the keystone DREAM has deferred: the `NodeSubstrate` impl
-over `ProcessTable`. It is generic -- it unblocks every in-process erly
-host, not just file -- which is the justification for building it rather
+over `ProcessTable`. It is generic (it unblocks every in-process erly
+host, not just file), which is the justification for building it rather
 than a one-off file adapter. Full design:
 `docs/design/node-substrate-over-process-table.md`.
 
@@ -54,13 +54,13 @@ scheduler's `&mut ProcessTable`.** Specifically:
    wire reply (`{Mref, Reply}` for the local tag, the alias-routed form
    for `[alias|Mref]`) and delivers it via `ProcessTable::send` into
    `envelope.from_pid`'s mailbox, plus a `pending_wakeups` entry. This is
-   the local-delivery analogue of erly's peer-transport reply -- no dist
+   the local-delivery analogue of erly's peer-transport reply: no dist
    transport, no `BifReturn::Trap`. The parked BEAM caller's
    `receive {Tag, Reply}` matches and resumes (the K1 caller-side
    decision holds).
 
 2. **`spawn_local_named` registers the host in DREAM's `ProcessTable`.**
-   Via `register_name`, so DREAM's `whereis` resolves `file_server_2` --
+   Via `register_name`, so DREAM's `whereis` resolves `file_server_2`,
    closing the disjoint-name-table gap. Every `NodeSubstrate` op maps
    onto an existing `ProcessTable` / dist-queue primitive (the full
    table is in the design doc).
@@ -162,7 +162,7 @@ section. This amendment is the binding record.
    `arc_atom_table()`), and feed `SubstrateWiring` from it. `next(&self)`
    is already atomic, so the `Arc` shares the counter with no locking and
    no API change; ADR 0014's by-value-table rule is unaffected (the
-   generator is a pure counter, not runtime state -- the same status as
+   generator is a pure counter, not runtime state: the same status as
    the shared `Arc<AtomTable>`). Fixed now (not trigger-gated) because the
    trigger is the next host and the bug is silent corruption.
 
@@ -170,13 +170,13 @@ section. This amendment is the binding record.
    spawn reply.** C2 reserved remote `HostOp::Send` and `HostOp::SpawnReply`
    with sentinel `from`/`to` pids the `NodeSubstrate` trait does not carry.
    **Decision (2a):** widen `HostOp::Send` to carry `from: Pid` filled with
-   the host's own pid -- a pure DREAM change, *no* erly change, because the
+   the host's own pid: a pure DREAM change, *no* erly change, because the
    trait's `send(target, msg)` is correctly senderless (hosts embed the
    reply target in the payload, and the dist `From` is the host process
    itself). **Decision (2b):** the erpc host's `reply_spawn_request` forces
    an erly trait change. OTP's `{DOP_SPAWN_REPLY, Ref, To, Flags, From}`
    needs the requester pid as `To`; it is unrecoverable from the ref, and
-   the sentinel would hang the requester's `receive {spawn_reply, ...}` --
+   the sentinel would hang the requester's `receive {spawn_reply, ...}`:
    the exact failure this seam exists to kill, on the cluster path.
    Threading it through an internal `Ref -> Pid` stash is rejected as
    hidden coupling. **The erly change** (routed through the erly agent-pool,
@@ -185,32 +185,29 @@ section. This amendment is the binding record.
    and both erpc host call sites. It lands paired with the DREAM erpc-host
    chunk (C9) so the seam is never half-widened.
 
-3. **Downstream host ordering (the C5+ roadmap).** Sequence the remaining
-   six in-process hosts by unblocking-value-per-seam-cost: C5 conformance
-   hook (gate) -> C6 pidgen fix -> Tier 1 pure-`'$gen_call'` hosts that
-   need no new seam (C7 code, C8 io) -> Tier 2 cluster hosts that each
-   force exactly one new capability (**C9 erpc -- LANDED -- forced 2b: the
-   widened `HostOp::SpawnReply { requester }` + the 3-arg
-   `reply_spawn_request` + the real-requester C2 drain arm (sentinel deleted),
-   driving erly's `ErpcHost` via `SupervisedErpcHost`; the C-series closer**;
-   **C10 global -- LANDED
-   -- forced the `SubstrateQuery` request/reply escape hatch for authoritative
+3. **Downstream host ordering (the C5+ roadmap).** Sequence the remaining six
+   in-process hosts by unblocking-value-per-seam-cost: C5 conformance hook
+   (gate) -> C6 pidgen fix -> Tier 1 pure-`'$gen_call'` hosts that need no new
+   seam (C7 code, C8 io) -> Tier 2 cluster hosts that each force exactly one
+   new capability (**C9 erpc (LANDED), forced 2b: the widened
+   `HostOp::SpawnReply { requester }` + the 3-arg `reply_spawn_request` + the
+   real-requester C2 drain arm (sentinel deleted), driving erly's `ErpcHost`
+   via `SupervisedErpcHost`; the C-series closer**; **C10 global (LANDED),
+   forced the `SubstrateQuery` request/reply escape hatch for authoritative
    `is_process_alive`/`whereis` and resolved the C5 GAP 2 name-target monitor
-   DOWN object + noproc**; **C11 net_kernel -- LANDED -- forced
-   nodeup/nodedown forwarding: the scheduler's dist `NodeUp`/`NodeDown`
-   drain forwards a substrate-event sentinel into the registered
-   `net_kernel` host mailbox, additive to the existing emulator
-   `monitor_nodes` fan-out**)
-   -> Tier 3 C12 supervisor + gen_server, the convergence payoff. **pg
-   stays at the BIF layer and is not on this seam** (it never crosses the
-   mailbox-reply boundary). Full table + per-host seam delta in the design
-   doc.
+   DOWN object + noproc**; **C11 net_kernel (LANDED), forced nodeup/nodedown
+   forwarding: the scheduler's dist `NodeUp`/`NodeDown` drain forwards a
+   substrate-event sentinel into the registered `net_kernel` host mailbox,
+   additive to the existing emulator `monitor_nodes` fan-out**) -> Tier 3 C12
+   supervisor + gen_server, the convergence payoff. **pg stays at the BIF layer
+   and is not on this seam** (it never crosses the mailbox-reply boundary).
+   Full table + per-host seam delta in the design doc.
 
 ## References
 
-- `docs/design/node-substrate-over-process-table.md` -- the full design
+- `docs/design/node-substrate-over-process-table.md`: the full design
   (this ADR is the core commitment).
-- `docs/crates/dreamvm-node-substrate.md` -- the pre-existing scope doc.
+- `docs/crates/dreamvm-node-substrate.md`: the pre-existing scope doc.
 - ADR 0011 (north star), ADR 0014 (multi-scheduler runtime: per-scheduler
   lock-free `ProcessTable`), ADR 0004 (identity types), ADR 0008
   (differential testing), ADR 0005 (scope-doc precedence).

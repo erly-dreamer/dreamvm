@@ -55,15 +55,15 @@ same layer number.
 
 The v0.1 layer assignments (from `crates/xtask/src/main.rs`):
 
-- Layer 4: `dreamvm-term`, `dreamvm-loader` -- foundation crates
+- Layer 4: `dreamvm-term`, `dreamvm-loader`: foundation crates
   consuming only erly crates.
-- Layer 5: `dreamvm-atom-table`, `dreamvm-error` -- subsystems
+- Layer 5: `dreamvm-atom-table`, `dreamvm-error`: subsystems
   building on `dreamvm-term`.
-- Layer 6: `dreamvm-ir`, `dreamvm-bif-erlang` -- IR + BIF surface
+- Layer 6: `dreamvm-ir`, `dreamvm-bif-erlang`: IR + BIF surface
   consuming layer-5 subsystems.
-- Layer 7: `dreamvm-interp`, `dreamvm` -- interpreter + top-level
+- Layer 7: `dreamvm-interp`, `dreamvm`: interpreter + top-level
   library facade.
-- Layer 8: `dreamvm-cli` -- binary.
+- Layer 8: `dreamvm-cli`: binary.
 
 Later milestones add new layers as needed (e.g., layer 9 for
 distribution-tier crates at v0.3+, JIT layer at v0.4+).

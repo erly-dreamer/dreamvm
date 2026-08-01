@@ -16,7 +16,7 @@ testing-experience pillars to BEAM-side tests through native-module-export:
 Erlang-visible `dreamvm_test:*` functions backed by Rust `#[bif]`
 implementations. Its non-negotiable safety posture
 ([testing-experience.md](../design/testing-experience.md)) is that a production
-VM boots **without** the surface -- "absent means absent, not disabled":
+VM boots **without** the surface ("absent means absent, not disabled"):
 
 - `erlang:function_exported(dreamvm_test, freeze, 0)` returns `false`;
 - `code:ensure_loaded(dreamvm_test)` / `Code.ensure_loaded?/1` answer as for a
@@ -31,7 +31,7 @@ through `inventory`, and `BifTable::new()`
 (`crates/dreamvm-bif-erlang/src/dispatch.rs`) collects **every** registration in
 every linked crate unconditionally into `by_mfa`. There is no way to mark a
 registration as conditional and no capability input to the table constructor. A
-`dreamvm_test` module built this way would be present in every VM -- exactly the
+`dreamvm_test` module built this way would be present in every VM: exactly the
 outcome the posture forbids.
 
 Two properties make a clean solution reachable. The BIF table is already built
@@ -41,8 +41,8 @@ capability: `VmRegistries::virtual_clock_capable`, a flag set at VM construction
 (default off, absent on production) that gates whether the scheduler installs the
 virtual clock.
 
-The narrower alternative -- register the BIFs unconditionally and have each body
-return a capability error on a non-test VM -- fails the posture. "Errors when
+The narrower alternative (register the BIFs unconditionally and have each body
+return a capability error on a non-test VM) fails the posture. "Errors when
 called" is observably not "absent": `function_exported/3` would return `true`,
 `Code.ensure_loaded?/1` would succeed, and the module's mere presence is the
 attack surface the posture removes. Absence must be structural, not behavioural.
@@ -51,7 +51,7 @@ attack surface the posture removes. Absence must be structural, not behavioural.
 
 Add a **capability axis to the BIF table**: a `#[bif]` may declare a capability
 tag, and a registration whose tag is not enabled for a given VM never enters that
-VM's table -- it is absent to introspection, static-call lowering, and dynamic
+VM's table: it is absent to introspection, static-call lowering, and dynamic
 dispatch alike.
 
 1. **Tag.** `#[bif]` gains an optional `capability = "<tag>"` argument. The
@@ -64,7 +64,7 @@ dispatch alike.
    `BifTable::with_capabilities(enabled)` additionally admits registrations whose
    tag is in `enabled`. `by_mfa` is the name->`BifRef` map that `call_ext`
    lowering (`BifResolver`) and `erlang:function_exported/3` consult, so a
-   tagged-but-not-enabled BIF is unresolvable -- structurally absent, not
+   tagged-but-not-enabled BIF is unresolvable: structurally absent, not
    disabled.
 
    The `BifRef` index space (`entries`) is assigned from the **full** inventory
@@ -80,7 +80,7 @@ dispatch alike.
 
 3. **Per-pillar tags.** Capability tags are per-pillar, not one coarse `test`
    tag: `clock`, `cluster`, `fault`, `doubles`. Least privilege is the safety
-   posture's own logic -- a clock test must not carry cluster-partition power --
+   posture's own logic (a clock test must not carry cluster-partition power),
    and a wider enum is nearly free. Only `clock` is wired by this ADR's first
    implementation (pillar 3); the others are the planned tags their pillars'
    veneers will add.
@@ -102,7 +102,7 @@ dispatch alike.
    decision.
 
 Scope of the tag: this ADR ratifies the axis and wires it for the plain
-`BifRegistration` inventory (which the pillar-3 clock verbs use -- they are plain
+`BifRegistration` inventory (which the pillar-3 clock verbs use: they are plain
 BIFs reaching `vm_registries` through the current-VM thread-local, no `wants_env`
 / `wants_process`). The `EnvBifRegistration` and `ProcessBifRegistration`
 inventories gain the identical `capability` field and filter when a veneer verb

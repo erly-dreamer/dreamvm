@@ -20,7 +20,7 @@ would benefit from a raw-pointer arena that lays terms out
 contiguously and bumps an integer to allocate; the copy phase would
 be cache-friendly and avoid `Vec::drain` overhead. That arena cannot
 be expressed in safe Rust without significant API contortions, and
-the safe path's runtime cost is unmeasured at A6 -- C4 benchmarks
+the safe path's runtime cost is unmeasured at A6. C4 benchmarks
 land later and may or may not show that the arena is needed.
 
 Other v0.2-v0.5 hot paths sit in the same shape:
@@ -77,7 +77,7 @@ unchanged regardless of which path is selected. The unsafe path is
 an *implementation* swap, not an *interface* swap.
 
 If the proposed unsafe path requires a different public shape, it
-is not a candidate for feature-gating -- it is a separate crate or
+is not a candidate for feature-gating: it is a separate crate or
 a deferred design decision.
 
 ### 4. `#![forbid(unsafe_code)]` stays in non-feature code
@@ -215,26 +215,26 @@ through v0.5; the safe path remains canonical in each case. If
 the v0.6 performance bar requires it, the criterion-evidence gate
 applies to each:
 
-- **`dreamvm-gc/unsafe-arena`** -- the shipped Cheney collector for
+- **`dreamvm-gc/unsafe-arena`**: the shipped Cheney collector for
   process-owned cons regions. `dreamvm-gc` keeps the feature disabled by
   default, while the `dreamvm` facade and CLI enable it in their default
   feature sets. Disabling it selects the safe snapshot collector behind the
   same `ProcessHeap` API. The live design, root contract, Miri command, and
   feature-matrix checks live in `docs/crates/dreamvm-gc.md`; ADR 0013 owns the
   tagged-word and pointer-provenance rules it relies on.
-- **`dreamvm-interp/unsafe-threaded-dispatch`** -- raw-pointer
+- **`dreamvm-interp/unsafe-threaded-dispatch`**: raw-pointer
    instruction-pointer walking.
-- **`dreamvm-mailbox/unsafe-linked-list`** -- O(1) selective-
+- **`dreamvm-mailbox/unsafe-linked-list`**: O(1) selective-
    receive removal via raw-pointer linked list.
 
 Each applicant keeps its own measurement evidence and per-crate feature gate.
 The safe implementation remains buildable as the reference path even when a
 measured unsafe implementation is enabled by a higher-level facade.
 
-### Landed applicant: the cons-cell slab pool (C4, the sieve lever) -- DEFAULT ON
+### Landed applicant: the cons-cell slab pool (C4, the sieve lever, DEFAULT ON)
 
 The first feature-gated unsafe perf path to CLEAR the measurement gate.
-ADR 0013 named "C4 -- arena cons cells" as a follow-on gated by *this*
+ADR 0013 named "C4: arena cons cells" as a follow-on gated by *this*
 ADR. The investigation that opened C4 found that DREAM's cons cells are
 RAII-owned by `Term` values (freed via `Term::Drop` ->
 `tagged::cons_take`), not by `dreamvm-gc`'s `ProcessHeap` (a `Vec<Term>`
@@ -243,7 +243,7 @@ is a slab pool in **`dreamvm-term`**, not the `dreamvm-gc/unsafe-arena`
 above (which remains a candidate for the OLD-GEN promotion copy phase, a
 separate axis).
 
-- **Feature:** `dreamvm-term/safe-cons-box` -- the OPT-OUT. The slab pool is
+- **Feature:** `dreamvm-term/safe-cons-box`: the OPT-OUT. The slab pool is
   now the DEFAULT cons path; enabling `safe-cons-box` reverts to the safe
   `Box` path (a `#![forbid(unsafe_code)]`-clean cons path; the `cons_pool`
   module is not compiled).
@@ -266,7 +266,7 @@ separate axis).
   `preflight` (incl. the full `cargo test --workspace` differential); the
   dedicated `cons-pool feature matrix` job covers the `safe-cons-box`
   opt-out (Box) path + the Miri run on the default pool kernel.
-- **Default is ON** -- the audited kernel + >=20% benchmark + full-workspace
+- **Default is ON**: the audited kernel + >=20% benchmark + full-workspace
   differential + Miri are all satisfied, so per this ADR the pool ships as
   the default and `Box` is the conscious opt-out.
 
@@ -274,7 +274,7 @@ separate axis).
 
 The first default-flip attempt BLOCKED: `cargo test --workspace` under the
 pool **deterministically aborted** in `dreamvm --test dets_probe` with
-`double free or corruption` / a `ptr/unique.rs` non-unwinding panic -- heap
+`double free or corruption` / a `ptr/unique.rs` non-unwinding panic: heap
 corruption. Root cause: the first-slice slab pool tied slab `Box` storage to
 THREAD lifetime, but cons cells reachable from cross-thread-owned structures (a
 `ProcessTable` torn down on a different thread than the `spawn_scoped` worker
@@ -286,7 +286,7 @@ cross-crate teardown.
 
 The fix (now landed) makes slab storage **`Arc`-owned and live-cell-counted**:
 the storage is co-held by the owning `Pool` and the process-global registry, and
-freed only when the slab is fully drained AFTER its pool is gone -- so a cell
+freed only when the slab is fully drained AFTER its pool is gone, so a cell
 outliving its allocating thread keeps its slab alive until that cell is itself
 freed. The live count is split to preserve the lock-free, atomic-free HOT PATH
 (a per-cons atomic was tried and erased ~40% of the win): a plain pool-local

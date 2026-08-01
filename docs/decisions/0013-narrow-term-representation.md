@@ -27,9 +27,9 @@ this ADR:
   Pure call/recurse, no lists, no spawn, no bignum: it isolates the
   dispatch cost. *Measured* via temporary `AtomicU64` counters driven
   through the real `Vm`: **100% of fib's term clones are `Int` clones**
-  -- 10.5 per non-leaf call, 2.5M total for `fib(25)` -- each routed
+  (10.5 per non-leaf call, 2.5M total for `fib(25)`), each routed
   through `Term`'s manual `Clone`/`Drop` instead of a register move.
-- **sieve 1513x** (list/GC hot-path profile, 2026-06-12; in git history --
+- **sieve 1513x** (list/GC hot-path profile, 2026-06-12; in git history,
   the ~12x list/GC tax above the 125x baseline). Every cons
   cell is an independent `Box::new` (`Repr::Cons(Box<(Term, Term)>)`,
   `term.rs:498`); GC root materialization *deep-clones* list spines; the
@@ -52,13 +52,13 @@ required ADR-0008 differential validation.
 > `Repr`, `term.rs`) with a **manual `Clone`** and a **manual `Drop`**,
 > not an immediate tagged machine word.
 
-The manual `Drop` exists for a real reason -- it walks long cons spines
-iteratively to avoid a recursive stack overflow -- but its mere
+The manual `Drop` exists for a real reason (it walks long cons spines
+iteratively to avoid a recursive stack overflow), but its mere
 existence has two costs that hit *every* term, including small integers
 that own no heap:
 
 1. **It blocks `Copy`.** A type with `Drop` cannot be `Copy`. An
-   `Int(i64)` -- morally a register value -- cannot be moved by
+   `Int(i64)` (morally a register value) cannot be moved by
    `memcpy`; it goes through a `Clone` that is a `match` over ~20
    variants.
 2. **It forces drop glue.** Every temporary `Term` that goes out of
@@ -102,7 +102,7 @@ Two decisive OTP facts shape DREAM's design:
    (`erl_node_tables.h:217-221`).
 2. **The remote-node "channel number" is a dense integer index**:
    `erts_channel_no_to_dist_entry(Uint)` (`erl_node_tables.h:249`), and
-   the channel number is the dense `atom_val(sysname)` -- the node name
+   the channel number is the dense `atom_val(sysname)`: the node name
    atom's table index. OTP reuses the atom index as the node index; it
    does not invent a separate identity.
 
@@ -119,7 +119,7 @@ does not redefine identity. The current shapes:
   canonical `erly_symbols::Atom` (an `Arc<str>`) **plus** a packed `u64`
   (24-bit table index + 16-bit generation, `atom_index.rs:45-55`). The
   packed index is immediate-friendly; the `Arc<str>` is not. So even an
-  *atom* `Term` is 56 bytes today -- it stores both the Arc and the u64.
+  *atom* `Term` is 56 bytes today: it stores both the Arc and the u64.
 - `erly_symbols::Pid` (`pid.rs:29-38`) = `{ node: Atom, id: u32,
   serial: u32, creation: u32 }`. The `node: Atom` (`Arc<str>`) is a heap
   pointer.
@@ -127,7 +127,7 @@ does not redefine identity. The current shapes:
   creation: u32 }`.
 - `erly_symbols::Ref` (`reference.rs:49-57`) = `{ node: Atom,
   creation: u32, ids: [u32; REF_MAX_IDS=5] }`. **160 bits of `ids`
-  alone** -- a ref cannot fit in one immediate word even locally, which
+  alone**: a ref cannot fit in one immediate word even locally, which
   is exactly why OTP keeps refs boxed (`REF_SUBTAG`).
 
 ADR 0004 §"What this does not say" reserves the representation/identity
@@ -147,9 +147,9 @@ adapted to Rust's pointer-provenance rules.
 
 We reject NaN-boxing (DREAM is integer/list/message-bound, not
 float-bound; NaN-boxing optimizes the wrong case and carries strictly
-more complexity for no upside here -- see Alternatives A). We reject
+more complexity for no upside here; see Alternatives A). We reject
 "shrink the enum and stop there" as the *end state* (it leaves the
-dispatch and GC axes untouched -- see Alternatives B) while adopting it
+dispatch and GC axes untouched; see Alternatives B) while adopting it
 as a *mandatory stepping stone* (Roadmap chunk N0).
 
 ### 1. Representation and tag layout
@@ -160,9 +160,9 @@ aligned, so the low 3 bits are a primary tag, mirroring OTP's split:
 | low 3 bits | name | payload in the remaining 61 bits |
 |------------|------|----------------------------------|
 | `000` | **boxed** | the word, tag masked off, is a `*const BoxHeader` to a heap payload (bignum, float, tuple, map, binary, bitstring, fun, resource, **ref**, match-context). First word of the payload is a header discriminant (OTP's `TAG_PRIMARY_HEADER` boxed-object model). |
-| `001` | **cons** | the word, tag masked off, is a `*const [Term; 2]` (CAR, CDR). Separate tag so list traversal never reads a header word -- OTP's `TAG_PRIMARY_LIST`. |
-| `010` | **small int** | bits `[63:3]` are a sign-extended `i61`. Range `[-2^60, 2^60-1]`; out-of-range integers box as `BigInt`, exactly as OTP `IS_SSMALL` does (`erl_arith.c:336`; OTP's own small is `i60` -- `SMALL_BITS = 64-4`, `erl_term.h:263`). |
-| `011` | **atom** | bits `[63:3]` carry the 24-bit atom table index + 16-bit generation (the existing `AtomIndex.packed` low 40 bits). The canonical `Atom` (`Arc<str>`) is recovered through the atom table -- the lossy-reverse direction ADR 0004 documents. |
+| `001` | **cons** | the word, tag masked off, is a `*const [Term; 2]` (CAR, CDR). Separate tag so list traversal never reads a header word: OTP's `TAG_PRIMARY_LIST`. |
+| `010` | **small int** | bits `[63:3]` are a sign-extended `i61`. Range `[-2^60, 2^60-1]`; out-of-range integers box as `BigInt`, exactly as OTP `IS_SSMALL` does (`erl_arith.c:336`; OTP's own small is `i60`: `SMALL_BITS = 64-4`, `erl_term.h:263`). |
+| `011` | **atom** | bits `[63:3]` carry the 24-bit atom table index + 16-bit generation (the existing `AtomIndex.packed` low 40 bits). The canonical `Atom` (`Arc<str>`) is recovered through the atom table: the lossy-reverse direction ADR 0004 documents. |
 | `100` | **pid** | bits `[63:3]` carry `{ node_index:24, serial:16, id:21 }` for a node-local-or-remote pid whose node fits the dense node-index table (see §2). Pids that do not fit fall back to a `000`-boxed `Pid`. |
 | `101` | **port** | bits `[63:3]` carry `{ node_index:24, id:37 }`. Out-of-range ports box. |
 | `110` | **nil / small immediates** | a 4-bit secondary tag in bits `[6:3]` selects `nil` (`[]`), `non_value` (the `THE_NON_VALUE` sentinel, OTP `erl_term.h`), and small literal atoms reserved for hot constants (`true`/`false` may be encoded as atom-tag instead; decided at impl time). Mirrors OTP's nested `IMMED2`. |
@@ -175,7 +175,7 @@ horizon).
 
 The 24-bit `node_index` width matches `AtomIndex`'s index field exactly
 (`atom_index.rs:28`, `INDEX_BITS = 24`), because the node index *is* the
-node name atom's table index -- §2.
+node name atom's table index (§2).
 
 ### 2. Per-variant immediate/boxed disposition
 
@@ -185,7 +185,7 @@ node name atom's table index -- §2.
 | atom | **immediate** (packed index) | OTP `_TAG_IMMED2_ATOM`; index already exists |
 | nil | **immediate** | OTP `_TAG_IMMED2_NIL` |
 | `non_value` sentinel | **immediate** | OTP `THE_NON_VALUE`; never a real BEAM term |
-| **local/dense-node pid** | **immediate** | see below -- this ADR's sharpest call |
+| **local/dense-node pid** | **immediate** | see below: this ADR's sharpest call |
 | **local/dense-node port** | **immediate** | same mechanism as pid |
 | cons | **tagged pointer** (`001`) | enables the C4 arena + pointer-identity GC |
 | bignum, float, tuple, map (flat + HAMT), binary, bitstring, fun, resource, **ref**, match-context | **boxed** (`000`) | OTP boxes all of these; refs are 160-bit, cannot be immediate |
@@ -209,12 +209,12 @@ The mechanism, ADR-0004-preserving:
 1. **A node-name is an atom.** `erly_symbols::Pid.node` is an `Atom`.
    DREAM already assigns every atom a dense 24-bit table index
    (`AtomIndex`). So the node name already *has* a dense small-integer
-   handle -- this is precisely OTP's `atom_val(sysname)` channel number
+   handle: this is precisely OTP's `atom_val(sysname)` channel number
    (`erl_node_tables.h:249`). No new identity, no new counter.
 2. **`dreamvm-term` gains a node-index packing helper** that, given a
    `Pid`/`Port`, looks up the node atom's index and packs
    `{ node_index, serial, id }` (pid) or `{ node_index, id }` (port)
-   into the immediate word -- the *same* "wrap-with-in-VM-packing"
+   into the immediate word: the *same* "wrap-with-in-VM-packing"
    pattern `AtomIndex` already uses for atoms (`atom_index.rs`). The
    `creation` field is **not** stored in the immediate word: a live node
    has a single current `creation` per `(node, generation)`, recoverable
@@ -227,7 +227,7 @@ The mechanism, ADR-0004-preserving:
    `Atom` from the node-index table and the `creation` from the
    node-table entry. Identity comparison, ordering, `pid_to_list/1`,
    ETF encoding, and the dist wire format all go through the canonical
-   `erly_symbols::Pid` -- unchanged. The immediate is storage, not
+   `erly_symbols::Pid`, unchanged. The immediate is storage, not
    identity (ADR 0004).
 4. **This retires the "dense channel-number index space" backlog item**
    (`backlog.md` "Dense channel-number index space"): DREAM's current
@@ -239,13 +239,13 @@ The mechanism, ADR-0004-preserving:
 5. **It also collapses the ref-normalize shims** (plan.md "Id-word table
    keying"): once pid/port identity in-VM keys on the dense packed word
    (creation recovered from the node table, not stored per value), the
-   timer/monitor/alias tables key on id-words alone -- the OTP posture
-   -- and the three `normalize_*_for_lookup` shims dissolve. (Refs stay
+   timer/monitor/alias tables key on id-words alone (the OTP posture),
+   and the three `normalize_*_for_lookup` shims dissolve. (Refs stay
    boxed, but their *table keying* normalizes the same way once
    creation is table-derived.)
 
 **Refs stay boxed.** `erly_symbols::Ref` carries `[u32; 5]` ids (160
-bits) -- it cannot be an immediate even locally, and OTP itself boxes
+bits): it cannot be an immediate even locally, and OTP itself boxes
 refs (`REF_SUBTAG`, a header tag). The Proposed draft's grouping of
 "pid/port/ref" together was imprecise; the data and OTP both separate
 ref (boxed) from pid/port (immediate). This is a correction, not a
@@ -258,7 +258,7 @@ canonical identity" pattern ADR 0004 already blesses for atoms, applied
 to the node atom inside a pid/port. Identity stays canonical in erly;
 representation stays dense in DREAM.
 
-### 3. Magic references -- folded into this redesign
+### 3. Magic references: folded into this redesign
 
 **Decision: fold magic-ref support into the Term redesign. A
 `reference()` returned by `ets:match_spec_compile/1`, `re:compile/1`,
@@ -267,7 +267,7 @@ boxed ref whose payload carries an opaque resource handle, not a
 `Repr::Resource`.**
 
 Today these return `Repr::Resource` where OTP returns a magic
-`reference()` -- an observable divergence via `is_reference/1` and
+`reference()`: an observable divergence via `is_reference/1` and
 `ets:is_compiled_ms/1` (`backlog.md` "ETS compiled match-spec must be a
 magic ref"; `counters.rs:35`). OTP implements magic refs as references
 that carry the `_TAG_HEADER_REF` header *plus* a magic binary payload
@@ -294,7 +294,7 @@ are all in flight here. Keeping it separate would mean designing the
 boxed-ref payload twice. The magic-ref chunk is sequenced after the
 boxed-ref variant lands (Roadmap chunk N5).
 
-### 4. Unsafe posture -- canonical narrow path, not a dual-maintained feature gate
+### 4. Unsafe posture: canonical narrow path, not a dual-maintained feature gate
 
 **Decision: `dreamvm-term` blesses a narrow, audited `unsafe` kernel as
 the CANONICAL representation. `#![forbid(unsafe_code)]` relaxes to
@@ -315,7 +315,7 @@ both paths." Reasoning, weighed against the disciplines:
   with byte-identical observable semantics. ADR 0009 §3 requires
   "identical public API on both paths"; a `u64` `Term` and a 56-byte
   enum `Term` have the same public API but *fundamentally different
-  internals* threaded through every register, heap slot, and BIF -- you
+  internals* threaded through every register, heap slot, and BIF: you
   cannot keep both alive without forking the entire term layer.
 - **Dual-maintaining two complete `Term` implementations is the exact
   half-baked-abstraction / reader-cost tax the simplicity discipline
@@ -324,7 +324,7 @@ both paths." Reasoning, weighed against the disciplines:
   the tagged-word version, forever, for a representation whose whole
   point is to *replace* the enum, is a costume abstraction. The simpler,
   truer design is one canonical narrow representation.
-- **The measurement gate is still honored -- by the stepping stone.**
+- **The measurement gate is still honored, via the stepping stone.**
   ADR 0009's load-bearing requirement is "don't add unsafe without
   benchmark evidence." We satisfy it differently and more rigorously:
   the mandatory shrink-the-enum stepping stone (chunk N0, *safe*) banks
@@ -338,8 +338,8 @@ both paths." Reasoning, weighed against the disciplines:
   constructor/accessor wrappers, with Strict-Provenance idioms, Miri in
   CI, and a property-test suite asserting the narrow `Term`'s
   `Ord`/`Eq`/`Hash`/ETF are byte-equal to a *reference oracle* (the
-  pre-migration enum's behaviour, captured as golden vectors) -- the
-  same equivalence discipline ADR 0009 §6 prescribes, applied against a
+  pre-migration enum's behaviour, captured as golden vectors), matching
+  the same equivalence discipline ADR 0009 §6 prescribes, applied against a
   frozen oracle rather than a live dual build.
 
 This is a genuine stewardship call and it is made deliberately: the
@@ -356,7 +356,7 @@ amends that: `dreamvm-term` carries a canonical, audited `unsafe` module
 governed by *this* ADR (Miri + property-oracle + the measurement-gated
 stepping stone), not by a runtime feature flag. ADR 0009's feature-gate
 model remains the rule for the *other* applicants (gc arena, threaded
-dispatch, mailbox) -- C4's arena still lands behind `dreamvm-gc/
+dispatch, mailbox): C4's arena still lands behind `dreamvm-gc/
 unsafe-arena` per ADR 0009, because there the safe `Vec` path is a
 genuine algorithmic alternative. A short amendment note is added to ADR
 0009 pointing here.
@@ -397,8 +397,8 @@ chunk; this ADR provides the posture decision they were blocked on.)
   X-register file drops 57 kB -> 8 kB; the 233-slot heap floor drops
   13 kB -> ~1.9 kB (toward OTP's word-faithful ~1.86 kB). Every mailbox
   slot, pdict entry, and literal operand shrinks proportionally. Pids
-  and ports stop carrying an `Arc<str>` node atom each -- a further
-  per-value win the Proposed draft left on the table. (memory doc
+  and ports stop carrying an `Arc<str>` node atom each (a further
+  per-value win the Proposed draft left on the table). (memory doc
   ranks 1-3.)
 - **OTP fidelity gains, not just parity.** Immediate local pids/ports
   match OTP's `_TAG_IMMED1_PID`/`PORT`; the dense node index *is* OTP's
@@ -431,11 +431,11 @@ chunk; this ADR provides the posture decision they were blocked on.)
   line of `tagged.rs`, not retrofitted. CI runs `cargo +nightly miri
   test` on `dreamvm-term`.
 - **The differential-oracle bill (ADR 0008).** Observable term semantics
-  -- BEAM total ordering, `=:=`/`==`, `Hash`, `~p`/`~w`, ETF wire
-  encoding, mailbox ordering -- must be **byte-identical** before and
+  (BEAM total ordering, `=:=`/`==`, `Hash`, `~p`/`~w`, ETF wire
+  encoding, mailbox ordering) must be **byte-identical** before and
   after. Every committed `.beam` fixture must produce the same result
   terms; the differential oracle against the pinned OTP (29.0.1) is the
-  bar. A bug in the encode/decode layer is a silent BEAM divergence --
+  bar. A bug in the encode/decode layer is a silent BEAM divergence:
   the exact failure class ADR 0008 exists to catch.
 - **Bignum/float boxing churn.** `Float(f64)` becomes boxed.
   `factorial` (currently 0.68x, *faster* than C BEAM, bignum-bound) must
@@ -448,7 +448,7 @@ chunk; this ADR provides the posture decision they were blocked on.)
   identity compare/print/encode identically.
 - **`i61` small-int range vs OTP's `i60`.** DREAM's immediate small is
   `i61` (3 tag bits) vs OTP's `i60` (4 tag bits). This is *wider* than
-  OTP, so any integer OTP keeps small, DREAM also keeps small -- no
+  OTP, so any integer OTP keeps small, DREAM also keeps small: no
   divergence (a DREAM small that OTP would bignum still prints/compares/
   ETF-encodes identically because the value is the same; the small/big
   boundary is not observable to Erlang). Verified against the oracle on
@@ -459,7 +459,7 @@ chunk; this ADR provides the posture decision they were blocked on.)
 ### A. NaN-boxing (store non-floats in `f64` NaN bit patterns)
 
 **Rejected as the primary scheme.** DREAM is not float-heavy (the named
-v0.6 workloads -- fib, sieve, ring, gen_server, Phoenix -- are
+v0.6 workloads, fib, sieve, ring, gen_server, and Phoenix, are
 integer/list/message-bound); NaN-boxing optimizes the float-fast-path at
 the cost of routing *every other value* through NaN-pattern encode/
 decode. It still carries a GC-managed pointer in the payload bits, so it
@@ -478,7 +478,7 @@ heap/X-reg bloat) but does *not* make small ints `Copy` (the enum still
 has a manual `Drop` for the cons spine, so the dispatch data-movement tax
 survives) and does *not* enable arena cons cells or pointer-identity GC.
 It is a real down payment on the memory axis and the de-risking
-measurement vehicle for the unsafe kernel -- it is *not* a substitute for
+measurement vehicle for the unsafe kernel. It is *not* a substitute for
 the tagged word on the dispatch/GC axes.
 
 ### C. Per-process arena only, keep the wide enum
@@ -486,7 +486,7 @@ the tagged word on the dispatch/GC axes.
 Bump-allocate cons cells without narrowing `Term`. Attacks sieve's
 allocation layer but leaves the 56-byte width and the non-immediate
 small-int dispatch tax untouched, and it needs `Term` to hold an arena
-pointer -- most of the narrow-`Term` machinery anyway. Rejected as a
+pointer, most of the narrow-`Term` machinery anyway. Rejected as a
 standalone first step; it is the C4 follow-on, correctly sequenced
 *after* this ADR.
 
@@ -506,7 +506,7 @@ Ordered; every chunk lands green on the full `.beam` fixture suite + the
 differential oracle against OTP 29.0.1 (byte-identical result terms,
 ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
 
-- **N0 -- Shrink-the-enum stepping stone (SAFE, mandatory).** Box the
+- **N0: Shrink-the-enum stepping stone (SAFE, mandatory).** Box the
   rare large `Repr` variants (`BigInt`, `Tuple` if not already, `HamtMap`)
   to drop `size_of::<Repr>()` 56 -> ~16 bytes. No `unsafe`, no
   provenance, individually revertable. Re-run `scripts/perf-spawn-rss.sh`
@@ -515,17 +515,17 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   unsafe buys (the ADR-0009 measurement-gate substitute, §4). *Oracle:
   green by construction (no semantic change).*
 
-- **N1 -- Constructor-wrapping pre-pass (SAFE).** Route every `Term`
+- **N1: Constructor-wrapping pre-pass (SAFE).** Route every `Term`
   construction/inspection site across the workspace through
   `Term::int()` / `Term::atom()` / `Term::cons()` / `Term::pid()` / ...
   accessor+constructor functions instead of naked `Repr::` patterns.
   Pure mechanical refactor; isolates the representation flip (N3) to
   `term.rs` alone. *Oracle: green by construction.*
 
-- **N2 -- Node-index table in `dreamvm-term` (SAFE).** Add the dense
+- **N2: Node-index table in `dreamvm-term` (SAFE).** Add the dense
   node-index pack/unpack helpers (node atom index <-> in-VM node index),
   the creation-recovery lookup, and the `Pid`/`Port` <-> packed-word
-  conversions -- *as safe code on top of the still-wide enum*, validated
+  conversions, *as safe code on top of the still-wide enum*, validated
   in isolation. This also lands the dense-channel-number fix for
   `pid_to_list`/`port_to_list` round-tripping (retires that backlog
   item) and begins collapsing the ref-normalize shims (creation becomes
@@ -539,10 +539,10 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   `PackedWord`, and generation-packing helpers were removed before 1.0 rather
   than preserved as a speculative public API.
 
-- **N3 -- The tagged-word `Term` (UNSAFE kernel, canonical). LANDED.** Flip
+- **N3: The tagged-word `Term` (UNSAFE kernel, canonical). LANDED.** Flip
   `Term` from the enum to the tagged `u64`. The audited `tagged.rs`
   unsafe module (tag/untag/deref/box-alloc/box-dealloc with Strict/Exposed
-  Provenance -- `map_addr` / `expose_provenance` / `with_exposed_provenance_mut`,
+  Provenance: `map_addr` / `expose_provenance` / `with_exposed_provenance_mut`,
   no int-to-ptr casts), behind safe wrappers; `Drop` frees boxed/cons
   (cons spine walked iteratively via a `mem::forget` ownership dance),
   immediates are no-op; `Clone` is an immediate word-copy / boxed deep-clone /
@@ -550,7 +550,7 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   `001`-tagged cons pointer; everything else `000`-boxed. `#![forbid]` ->
   `#![deny]` + the one allow-module. Miri-gated; the frozen golden-vector
   oracle (`tests/golden/term_golden.txt`) replays the BEAM-observable
-  projections. *Oracle: the full ADR-0008 differential pass -- the gating
+  projections. *Oracle: the full ADR-0008 differential pass: the gating
   bar for the whole ADR.*
 
   **N3-as-built deviation: atom / pid / port stayed BOXED, not immediate.**
@@ -566,13 +566,13 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   0004). The frozen oracle proves the gap: two distinct atoms packed at the
   same `index=0, generation=0` would collapse to one immediate word,
   breaking `atom_a != atom_b` / `atom_a < atom_b`. So every identity type
-  carrying a node `Arc<str>` (atom, pid, port -- and ref, always boxed)
+  carrying a node `Arc<str>` (atom, pid, port, and ref, always boxed)
   stays a `000`-boxed payload for N3. This is reversible and invisible to
   consumers (the projection model): a future additive chunk that builds the
   global atom registry the ADR presupposes can make atom/pid/port immediate
-  with **zero downstream churn**. The headline levers -- **immediate small
+  with **zero downstream churn**. The headline levers: **immediate small
   int** (100% of fib's measured clones) and **`size_of::<Term>() == 8`** for
-  every term -- land regardless; the deferred atom/pid/port-immediate
+  every term, land regardless; the deferred atom/pid/port-immediate
   dispatch micro-wins are off the fib critical path. The dense-channel-number
   / `pid_to_list` round-trip fix and the ref-normalize-shim collapse remain
   banked from N2 (they key on the packed word independently of whether the
@@ -591,20 +591,20 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   `BitBinary` variant so the bit-binary representation is accommodated by
   construction.
 
-- **N4 -- Bignum/float boxing perf guard.** Bench `factorial` and the
+- **N4: Bignum/float boxing perf guard.** Bench `factorial` and the
   bignum arithmetic path; confirm no regression from boxed `Float`/
   `BigInt` indirection. If `factorial` regresses past its 0.68x, revisit
   inlining a small-float fast path in the reserved `111` tag. *Oracle:
   factorial fixture + criterion.*
 
-- **N5 -- Magic refs (folded in, §3).** The boxed-ref payload gains the
+- **N5: Magic refs (folded in, §3).** The boxed-ref payload gains the
   magic-payload slot + the `Ref -> program` side table; `ets:match_spec_
   compile`, `re:compile`, `binary:compile_pattern`, zlib stream handles
   return real `is_reference/1`-true refs. Retires the magic-ref backlog
   item. *Oracle: `is_reference/1` + `ets:is_compiled_ms/1` + the re/
   binary/zlib type-test fixtures.*
 
-- **(follow-on, separate ADR-0009 gate) C4 -- Arena cons cells.** With
+- **(follow-on, separate ADR-0009 gate) C4: Arena cons cells.** With
   the `001`-tagged cons pointer established, bump-allocate cons cells on
   a per-process arena + reference-based GC roots + pointer-identity
   liveness, behind `dreamvm-gc/unsafe-arena` per ADR 0009 (criterion
@@ -632,14 +632,14 @@ redesign rather than scheduling them as separate disruptions.
 
 1. **Stepping stone first?** **YES, mandatory** (chunk N0). Not optional.
 2. **First foundation-tier `unsafe`?** **YES, canonical** (not a
-   dual-maintained feature gate) -- §4, with the ADR 0009 amendment.
-3. **Tagged `u64` vs NaN-boxing?** **Tagged `u64`** -- Alternative A.
-4. **Bare `u64` vs struct?** **Bare `u64`** -- Alternative D (the dense
+   dual-maintained feature gate): §4, with the ADR 0009 amendment.
+3. **Tagged `u64` vs NaN-boxing?** **Tagged `u64`** (Alternative A).
+4. **Bare `u64` vs struct?** **Bare `u64`** (Alternative D; the dense
    node-index removes the struct's motivation).
 5. **Sequencing vs multi-scheduler (C6)?** C6 is crate-disjoint
    (`dreamvm-sched`'s `Environment`, not `Term`) and runs in parallel;
    N0-N5 serialize the interp/term lane. Bank A1-A3 first (already done),
    keep C6 parallel.
-6. **Immediate local pid/port?** **YES, from the first cut** (§2) -- the
+6. **Immediate local pid/port?** **YES, from the first cut** (§2): the
    sharpest override of the Proposed draft. Refs stay boxed (160-bit;
    OTP boxes refs too).

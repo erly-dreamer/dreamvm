@@ -6,7 +6,7 @@ Date: 2026-05-26
 ## Context
 
 The bar for a DREAM crate is "complete and fit for purpose within
-its declared scope" -- per `docs/stewardship/scope-and-completeness.md`.
+its declared scope" (per `docs/stewardship/scope-and-completeness.md`).
 Without a written scope, that bar is a moving target. "Complete"
 becomes a vibe, and a crate either never ships (perfectionism) or
 ships as a partial implementation dressed up as principled cuts.
@@ -40,7 +40,7 @@ The doc declares, at minimum:
   Specific. Subsequent milestones append rather than overwriting.
 - **Performance budget.** Workload + bound + benchmark methodology.
 - **Test strategy.** Real `.beam` fixtures, property tests,
-  differential oracles -- whichever apply.
+  differential oracles (whichever apply).
 - **Runtime stance.** Sans-io? Sync? Async-permitted? Inherits
   from a parent ADR? State it.
 - **Status.** Not started / in progress / ready / shipped.
@@ -67,7 +67,7 @@ whether their PR keeps it that way.
 ## Template
 
 Superseded by the 2026-07-25 amendment below; kept for the record.
-Do not copy it for a new crate -- read a recent scope doc instead.
+Do not copy it for a new crate. Read a recent scope doc instead.
 
 ```markdown
 # dreamvm-<name>
@@ -162,11 +162,11 @@ What this ADR requires now:
   what the crate is, what is in scope, what is out (classified as
   out-of-domain or deferred-with-engineering-reason), its runtime
   stance, and how it is verified. The heading names and order are the
-  author's call -- most docs land on Purpose ... Verification.
+  author's call: most docs land on Purpose ... Verification.
 - **No `Status:` line and no `Milestone:` line.** A scope doc
   describes what the crate does today. `Layer: N` stays: it is a
   structural fact `cargo xtask check-layers` mirrors.
-- **A `## Performance budget` section only where a budget exists** --
+- **A `## Performance budget` section only where a budget exists**:
   a workload, a bound, and the benchmark that measured it. Crates
   with no measured bound omit the section rather than carrying an
   empty template stanza. `docs/stewardship/performance-bar.md`

@@ -3,7 +3,7 @@
 Status: Accepted
 Date: 2026-07-11
 
-Relates to: ADR 0025 (Rust-native NIF boundary -- the parent decision),
+Relates to: ADR 0025 (Rust-native NIF boundary: the parent decision),
 ADR 0004 (identity types), ADR 0012 (Rust-AC sunset / erly cores), ADR
 0028 (term-build ownership). Design home: `docs/rust-interop/` (17
 docs, self-contained). Substrate authority:
@@ -28,7 +28,7 @@ citable independently of the design prose.
    cannot tell the target is Rust. Extensions are additive; pure-BEAM
    code observes BEAM semantics unchanged.
 2. **Four process homes + one specialist, one substrate.** Native
-   processes run erly-hosted (the DEFAULT service home -- the erly
+   processes run erly-hosted (the DEFAULT service home: the erly
    behaviour cores on `DreamSubstrateTx`; no second gen_server
    implementation), as fibers (VM-owned stacks, blocking-looking
    Rust), as async tasks, or as OS threads (bounded pool, hard
@@ -70,7 +70,7 @@ citable independently of the design prose.
    tiers; the panic contract isolates to `{rust_panic, Msg}` with the
    P2 exit-to-peers close in-scope; opt-in mobility moves STATE, never
    stacks (hibernate/handoff, epoch-fenced durable writes); native
-   processes are node-local -- only state moves.
+   processes are node-local: only state moves.
 8. **Naming.** Erlang-visible names + the binary are `dreamvm`
    (`dreamvm:*`, `dreamvm_native:*`, `DreamVM.*`, `dreamvm build`);
    runtime internals are DREAM; config files keep the `dream.toml`

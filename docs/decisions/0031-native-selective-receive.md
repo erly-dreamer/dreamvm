@@ -3,7 +3,7 @@
 Status: Accepted (implemented with increment A5)
 Date: 2026-07-11
 
-Relates to: ADR 0029 (the v0.8 interop architecture -- this is
+Relates to: ADR 0029 (the v0.8 interop architecture: this is
 companion ADR 4 of its four), ADR 0025 (the native-call boundary that
 owns the `NativeOutcome` protocol), ADR 0030 (the exit-interrupt seam
 this reuses). Implements `docs/design/native-boundary-substrate.md`
@@ -61,7 +61,7 @@ different fairness and execution contract.
 - **Resolution at slot entry** (`Process::resolve_mailbox_await`, the same
   point the dispatch loop drains a pending exception): drain signals first
   (a monitor DOWN / trapped EXIT becomes a matchable message; an untrapped
-  abnormal exit propagates, terminating the awaiter -- link/monitor death
+  abnormal exit propagates, terminating the awaiter: link/monitor death
   reaches native code), then scan from the watermark (a full re-scan first
   if the `removals` counter moved). A match, timeout, or observable pending
   exit produces the raw `{ok, Msg}`, `timeout`, or `interrupted` result. A
@@ -80,8 +80,8 @@ different fairness and execution contract.
   a non-trap survivor dies in the signal drain; a `trap_exit` survivor resolves
   `interrupted` (leaving the `{'EXIT', ..}` buffered for the native code to
   drain), so it observes the exit and can shut down. A watched match still
-  WINS over a concurrent exit. All exit routes -- local `exit_process` and dist
-  `DOP_EXIT` (`router.rs`) -- ENQUEUE a `Signal::Exit` (verified: no
+  WINS over a concurrent exit. All exit routes, local `exit_process` and dist
+  `DOP_EXIT` (`router.rs`), ENQUEUE a `Signal::Exit` (verified: no
   direct-`{'EXIT', ..}`-message path exists), so the pre-drain signal probe
   catches every route; no post-drain message scan is needed.
 - The scan (`Inbox::take_matching`, a sibling of `try_receive`) removes the
@@ -92,14 +92,14 @@ different fairness and execution contract.
   conservative full re-scan on any concurrent removal.
 - **Waking rides the shipped machinery**: `trap_wants_mailbox` is already in
   `wake_eligible()`, the predicate at the mailbox / signal / monitor / link /
-  timer wake sites -- no new wake site. `DeliveryKind::AwaitTimeout` (a new
+  timer wake sites: no new wake site. `DeliveryKind::AwaitTimeout` (a new
   wheel kind) fires no message; at expiry it sets the state's `timed_out`
   flag under a STALE-REF GUARD (only when the still-parked await carries that
   exact ref), so a resolved await's late-firing wheel entry no-ops.
   Cancellation is LAZY via that guard (the wheel's own lazy-deletion model),
   not an active cancel-on-origin.
 - **Exit-interrupt symmetry (ADR 0030)**: `interrupt_trap_with_exit_signal`
-  gains a mailbox arm symmetric with its `pending_trap` arm -- a queued match
+  gains a mailbox arm symmetric with its `pending_trap` arm: a queued match
   delivers `{ok, Msg}`, otherwise the await is abandoned with `X[0] =
   interrupted` (the documented A5-internal cancellation shape).
 
@@ -110,18 +110,18 @@ untouched.
 
 ## Consequences
 
-- `NativeOutcome` never takes a breaking change for this tier -- the
+- `NativeOutcome` never takes a breaking change for this tier: the
   reserved variant is now inhabited, as designed. `MailboxAwait` is boxed
   where it rides `InterpError` (the `result_large_err` budget), and
   `Process::mailbox_await` is `Option<Box<MailboxAwaitState>>` (an 8-byte
   hot-record slot, the state allocated only when a rare await parks).
 - The kill-storm gate is GREEN (`dreamvm-sched/tests/mailbox_await.rs`): an
-  await resumed by (a) a monitor DOWN, (b) a linked abnormal EXIT -- both the
-  non-trap route (terminates the awaiter) and the `trap_exit` route (resolves
-  `interrupted`, proving no re-park-forever) -- (c) its own `AwaitTimeout`, and
-  (d) a plain watched send -- plus the spurious-wake re-park, the
-  stale-timeout-inert,
-  and the unit-level `take_matching` proofs (save_ptr-undisturbed, watermark,
+  await resumed by (a) a monitor DOWN, (b) a linked abnormal EXIT, covering
+  both the non-trap route (terminates the awaiter) and the `trap_exit` route
+  (resolves `interrupted`, proving no re-park-forever), (c) its own
+  `AwaitTimeout`, and (d) a plain watched send, plus the spurious-wake
+  re-park, the stale-timeout-inert, and the unit-level `take_matching`
+  proofs (save_ptr-undisturbed, watermark,
   wrapped-non-watched-ref non-interference) in
   `dreamvm-process/src/inbox.rs`.
 - The gen-call specialist gate (`dreamvm-sched/tests/gen_call_specialist.rs`)

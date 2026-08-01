@@ -37,7 +37,7 @@ responsible for:
 - **Inventory registration.** Each normal BIF registers itself in the
   global BIF table at startup via the `inventory` crate; no manual
   registration list to maintain. `inventory::submit!` is **suppressed
-  for `wants_process = true` BIFs** -- those need `&mut ProcessTable`
+  for `wants_process = true` BIFs**: those need `&mut ProcessTable`
   access the inventory shim cannot provide, so they are hand-wired into
   the crate's `PROCESS_BIF_REGISTRY` instead. The `cargo xtask
   check-bif-duplicates` gate enforces that every `wants_process` BIF

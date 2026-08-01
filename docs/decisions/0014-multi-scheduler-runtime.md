@@ -1,4 +1,4 @@
-# 0014: Multi-scheduler runtime -- N dedicated scheduler threads over a shared `Arc<Environment>`
+# 0014: Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)
 
 Status: Accepted and implemented. The migration amendment and multi-worker
 named-distribution integration are implemented.
@@ -36,7 +36,7 @@ BEAM process / scheduler loop is a tokio task); (c) a hybrid.
   the "Why the std::thread split (and not `block_in_place`)" comment:
   with the scheduler on the `block_on` thread, mio readiness never fired
   within the test budget; the dedicated-thread split works). `Scheduler`
-  is therefore already `Send` -- it crosses the thread boundary by value
+  is therefore already `Send`: it crosses the thread boundary by value
   today.
 
 - **The interpreter dispatch loop is synchronous and long-running.**
@@ -46,7 +46,7 @@ BEAM process / scheduler loop is a tokio task); (c) a hybrid.
   (`~/github/erlang/otp/erts/emulator/beam/erl_vm.h:53`). Running a
   4000-reduction synchronous burst as a tokio task is the "blocking the
   executor" anti-pattern; it would need `block_in_place`/`spawn_blocking`
-  per slot -- option (a) with extra indirection.
+  per slot, effectively option (a) with extra indirection.
 
 - **Preemption is reduction-counted, and DREAM already implements it.**
   `LatencyPolicy::should_yield(fcalls) = fcalls <= 0`
@@ -136,8 +136,8 @@ on (option (a)).** Specifically:
    decomposition. `Scheduler` is already `Send`.
    `ProcessTable` and per-process `SignalQueue` stay per-scheduler and
    un-shared (no lock); cross-scheduler effects are an enqueue onto the
-   destination scheduler's inbox, applied under that scheduler's `&mut`
-   -- so the "signal queue MPSC" requirement is satisfied by the
+   destination scheduler's inbox, applied under that scheduler's `&mut`,
+   so the "signal queue MPSC" requirement is satisfied by the
    *inbox* MPSC, not by making the per-process queue concurrent.
    `PortTable` needs `Send` (it moves with its `Scheduler`), not `Sync`
    (no two schedulers share one). Async-BIF caller attribution remains
@@ -170,10 +170,10 @@ on (option (a)).** Specifically:
   architectural risk; the new surface is concentrated in the cross-
   scheduler seam, testable in isolation with loom before the N>1 flip.
 - Per-scheduler state stays lock-free, mirroring OTP's
-  `ErtsSchedulerData` -- no lock OTP does not have, no shared mutable
+  `ErtsSchedulerData`: no lock OTP does not have, no shared mutable
   state OTP keeps thread-local.
 - The trap/resume model, per-VM isolation, and dist-inbox transport need
-  near-zero structural change -- they were built decoupled.
+  near-zero structural change: they were built decoupled.
 - `erlang:system_info(schedulers/schedulers_online)` reports real values,
   fixing the `multi_scheduling -> disabled` parity bug.
 
@@ -213,14 +213,14 @@ scheduler-owned tables. The maintained protocol and balancing policy are in
 ownership choice.*
 
 Initial placement distributes process trees across the scheduler set. Dynamic
-balancing -- an idle scheduler pulling work from a busy one -- requires
+balancing (an idle scheduler pulling work from a busy one) requires
 *migrating* a process across two scheduler tables.
 DREAM's `Process` (lifecycle) lives by value in the owning scheduler's
 `ProcessTable`, and its `Task` (interp state) lives by value in the
 owning scheduler's `Pool`; a run-queue entry is only a pid. So a steal
 is not OTP's atomic `p->run_queue` CAS (`erl_process.h:2702`,
-`erts_try_change_runq_proc`) -- OTP's proc is a shared, ref-counted heap
-struct, only the scheduling re-homes -- but a **physical cross-thread
+`erts_try_change_runq_proc`; OTP's proc is a shared, ref-counted heap
+struct, only the scheduling re-homes), but a **physical cross-thread
 move of two owned records**.
 
 **Decision: migration is move-via-inbox, not shared-structure.** A
@@ -232,16 +232,16 @@ envelope, and enqueues it onto the thief's inbox; the thief installs them
 under its own `&mut` at its next slot boundary. The records travel by
 value over the same MPSC channel used for scheduler signals (`Process`
 and `Task` are already `Send`). This **preserves this ADR's central
-invariant verbatim** -- a process lives in exactly one scheduler's table,
+invariant verbatim**: a process lives in exactly one scheduler's table,
 every `&mut Process` runs on its owner, cross-scheduler effects are an
 enqueue onto the destination applied under its `&mut` (Decision point 3,
 Consequences "process placement and the `&mut self.table` boundary"). The
 migration *is* a signal whose payload happens to be a process; it adds no
 new concurrency primitive.
 
-The alternative -- making `Process`/`Task` live in a shared
+The alternative, making `Process`/`Task` live in a shared
 `DashMap<Pid, Mutex<Process>>` so migration becomes a cheap re-home tag
-(OTP's model) -- is **rejected** on the same grounds this ADR rejected
+(OTP's model), is **rejected** on the same grounds this ADR rejected
 option (b) for the runtime: it re-introduces the per-process lock OTP
 keeps off the hot path (the interpreter's per-instruction `get_mut`), it
 discards the by-value `ProcessTable` ownership used throughout the runtime,
@@ -256,7 +256,7 @@ longer lives where
 `pid -> scheduler` override (empty until the first migration, written
 only at migration, scrubbed at exit) after the pure resolver. A signal
 that races a migration (routed to the old home after the victim packed
-the process) is forwarded one hop to the new home rather than dropped --
+the process) is forwarded one hop to the new home rather than dropped:
 the migration analogue of OTP's proxy-process forward (`erl_process.c:6460`)
 without a standing proxy object. The per-sender FIFO invariant (this
 ADR's invariant #2, "including across migration") holds via the
@@ -271,12 +271,12 @@ maintained fairness workload demonstrates a gap. See
 
 ## References
 
-- `docs/design/scheduler-migration.md` -- migration and work stealing: the
+- `docs/design/scheduler-migration.md`: migration and work stealing (the
   move-via-inbox protocol, residency directory, balancing policy, and fairness
-  coverage.
-- `docs/design/multi-scheduler-runtime.md` -- the full architecture +
+  coverage).
+- `docs/design/multi-scheduler-runtime.md`: the full architecture +
   roadmap (this ADR is the core commitment).
-- `docs/design/scheduler-environment-decomposition.md` -- the prerequisite
+- `docs/design/scheduler-environment-decomposition.md`: the prerequisite
   `Arc<Environment>` ownership split.
 - OTP source: `~/github/erlang/otp/erts/emulator/beam/erl_process.{c,h}`
   (`ErtsSchedulerData` per-scheduler state `erl_process.h:687`;

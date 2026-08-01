@@ -9,7 +9,7 @@ at S=2 AND S=4, full `cargo test --workspace` 632/0, the REAL multi-node serving
 LiveView acceptance, and a measured compute-parallel scaling win (flat curve ->
 2.3x at +S4). Lab notebook: `docs/perf/experiments/scheduler-decoupled-delivery.md`.
 
-**ROOT-CAUSE CORRECTION (important -- this ADR's Context/Decision analysis below was
+**ROOT-CAUSE CORRECTION (important: this ADR's Context/Decision analysis below was
 WRONG about WHY steal-on wedged).** This ADR assumed the mnesia wedge was a
 message-delivery REORDER across migration (the "two delivery paths reorder the
 receiver's stream" story below) and built the decouple-delivery producer/directory
@@ -21,7 +21,7 @@ wheel across migration (fired there with the process gone, never re-armed on the
 destination -> a parked `timer:sleep` hung forever); (2) a message dropped to a
 migrated-away pid whose STATIC pure-home (`id % N`) still resolved to this scheduler,
 so the local direct-push missed the absent process. Both are fixed (regression-
-tested). The producer/directory was aimed at a non-existent reorder -- BUT it is NOT
+tested). The producer/directory was aimed at a non-existent reorder. BUT it is NOT
 wasted: the `InboxDirectory` is now LOAD-BEARING as the authoritative live-residency
 map the delivery-loss reroute consults. So the DECISION (decouple delivery; the
 directory as the addressing layer) stands and shipped; only the WHY in the Context/
@@ -34,7 +34,7 @@ Accepted (2026-06-30). Proposed (2026-06-29).
 
 BEAM guarantees **per-sender-pair signal/message FIFO**: signals (messages,
 link-EXIT, monitor-DOWN, ...) from process A to process B are delivered in send
-order. This is a hard semantic -- mnesia's locker/tm protocol, every gen_server,
+order. This is a hard semantic: mnesia's locker/tm protocol, every gen_server,
 and any order-sensitive process depend on it. It is BEAM-compat non-negotiable.
 
 DREAM's `Inbox` (`crates/dreamvm-process/src/inbox.rs`) is ALREADY the correct
@@ -63,7 +63,7 @@ contended-transaction wedge under N>=2 (gating steal-on-idle migration to a no-o
 It is the ADR-0014 "After R6" deferred cross-table-migration FIFO gap (loom
 harness #6).
 
-The deeper clarity: DREAM **conflated two orthogonal concerns** -- delivery
+The deeper clarity is that DREAM **conflated two orthogonal concerns**: delivery
 ordering (a per-PROCESS property) and scheduling (a per-SCHEDULER property). The
 per-scheduler-inbox transport ties them together, so moving the scheduling
 concern (migration) corrupts the delivery concern (FIFO).
@@ -75,17 +75,17 @@ the single delivery point, reachable by any sender on any scheduler:
 
 1. The `Inbox`'s producer end becomes a lock-free MPSC (multi-producer = senders
    on any scheduler; single-consumer = the owning scheduler). [A per-process lock
-   held only during enqueue/drain -- OTP's msgq-lock model -- is the acceptable
+   held only during enqueue/drain (OTP's msgq-lock model) is the acceptable
    fallback if loom shows the lock-free variant is not worth the complexity;
    either way it is ONE ordered queue per process.]
 2. The producer handle is addressable by pid WITHOUT `&mut` on the owning
-   scheduler -- extend the existing sharded pid-keyed override map (which already
+   scheduler: extend the existing sharded pid-keyed override map (which already
    carries `pid -> current_scheduler`) to also carry an `Arc<InboxProducer>`, so
    the `&mut self` ProcessTable constraint no longer forces a per-scheduler-inbox
    detour.
 3. A cross-scheduler send enqueues DIRECTLY into the receiver's `Inbox`, then
    pokes the receiver's CURRENT owning scheduler to wake it (reusing the
-   `sched_inbox_notify` poke that already works -- pinned by
+   `sched_inbox_notify` poke that already works, pinned by
    `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`).
 4. Migration moves the process between ProcessTables + updates the
    owning-scheduler pointer ONLY. The `Inbox` handle is stable; there is no
@@ -95,7 +95,7 @@ the single delivery point, reachable by any sender on any scheduler:
    transport, or is removed; it is no longer the message-ordering point.
 
 This is the OTP-faithful shape (a process owns its message queue; scheduling is
-separate) and makes work-stealing migration trivially correct -- a stolen process
+separate) and makes work-stealing migration trivially correct: a stolen process
 can be moved freely with zero protocol risk.
 
 ### Refinement (2026-07-01, from the B.2 -> B.3 implementation)
@@ -103,19 +103,19 @@ can be moved freely with zero protocol risk.
 The B.2 build honoured points 1-3 (the producer, the directory, cross-scheduler
 staging + a `Wake` hint) but SILENTLY DEVIATED from point 4's "no second delivery
 path": it kept the pre-existing SAME-scheduler direct-push (`send_with_token` /
-local `push_signal`) as a fast path, so at N>1 there were TWO delivery paths --
+local `push_signal`) as a fast path, so at N>1 there were TWO delivery paths:
 producer (cross-scheduler) and direct-push (same-scheduler). That reorders a
 sender's stream when the sender or target migrates so a formerly-cross-scheduler
 pair becomes co-resident mid-stream: the newer delivery direct-pushes while the
 older one still sits un-ingested in the producer, and the next `ingest` folds the
 older behind the newer. Flipping steal on with B.2 wedged the mnesia contended-txn
-reproducer for exactly this reason. So point 4 is not merely aspirational -- it is
+reproducer for exactly this reason. So point 4 is not merely aspirational: it is
 CORRECTNESS-CRITICAL, and it applies to same-scheduler sends too. B.3 restores it.
 
 The implementation subtleties this surfaced (the ADR's "trivially correct / by
 construction" undersold them; recorded here so B.3 is built with eyes open):
 
-- **Same-scheduler sends still go through the producer -- but ingest
+- **Same-scheduler sends still go through the producer, but ingest
   SYNCHRONOUSLY.** A resident-target send stages into the producer then, because
   the sender IS the owning scheduler, ingests in-line (fold the producer into the
   deque before returning). One ordered queue, immediate visibility preserved. This
@@ -136,11 +136,11 @@ construction" undersold them; recorded here so B.3 is built with eyes open):
 None of this changes the decision; it sharpens "how." The point-4 single-path
 invariant stands and is the thing B.3 must actually deliver.
 
-## Consequences -- size + risk
+## Consequences: size + risk
 
 Bounded substrate change, NOT multi-quarter:
 
-- The mailbox arrival-ordering logic (`Inbox`) is REUSED unchanged -- the hard
+- The mailbox arrival-ordering logic (`Inbox`) is REUSED unchanged: the hard
   part (unified arrival order, seq_trace fold, high-prio kill) already exists.
   This is the key reason the change is contained.
 - Concentrated in: the `Inbox` producer end (`dreamvm-process`), the
@@ -154,7 +154,7 @@ Bounded substrate change, NOT multi-quarter:
   harness (#6, the one this closes) + the full acceptance suite + the mnesia
   contended-txn reproducer un-ignored (must pass at S=2 AND S=4) + the
   bare-receive wakeup regression stays green.
-- Risk: it is the hot send path -- per-message enqueue cost must not regress the
+- Risk: it is the hot send path, so per-message enqueue cost must not regress the
   single-scheduler / non-contended path (criterion A/B vs the per-scheduler-inbox
   path). A lock-free MPSC enqueue is a CAS; the per-scheduler inbox was also an
   MPSC, so per-message cost is comparable with one fewer hop (no scheduler-inbox
@@ -163,7 +163,7 @@ Bounded substrate change, NOT multi-quarter:
 
 Estimate: a focused multi-day-to-~2-week substrate lane with the loom + acceptance
 gate. Plausibly v0.6-able; if the lane proves larger once the send path is
-mapped, it slips to early v0.7 -- but the bridge below holds v0.6 either way.
+mapped, it slips to early v0.7, but the bridge below holds v0.6 either way.
 
 ## Relationship to the v0.6 bridge
 
@@ -173,14 +173,14 @@ mechanisms (`try_steal_on_idle` pull + `try_push_rebalance` push) already check
 `steal_enabled`, so defaulting it OFF (the scheduler-builder default in
 `dreamvm-sched/src/lib.rs`) disables migration on EVERY path that shares it
 (`dreamvm escript`/`run`/`-eval`/the daemon compute path). The serving daemon is
-already N=1 by construction (the async-I/O hazard), so serving mnesia -- the
-headline use -- is unaffected either way. It is a ZERO-DEBT stopgap: it builds
+already N=1 by construction (the async-I/O hazard), so serving mnesia (the
+headline use) is unaffected either way. It is a ZERO-DEBT stopgap: it builds
 nothing this ADR must tear down (it flags off a feature), it matches the design's
 own R6 "distribute by placement" posture, and it reverts to default-on when this
 ADR lands.
 
 IMPLEMENTATION NOTE: the bridge MUST live at the `dreamvm-sched` `steal_enabled`
-default, NOT the `daemon_cmd` `set_steal_enabled` subcommand toggle -- the wedge
+default, NOT the `daemon_cmd` `set_steal_enabled` subcommand toggle: the wedge
 surfaces on the `dreamvm escript`/compute path (verified 2026-06-29:
 `dream_mnesia_contended_txn_cross_scheduler_matches_otp` runs via `dreamvm escript`,
 which uses the builder default, so flipping only the daemon toggle leaves it
@@ -196,8 +196,8 @@ early v0.7); re-enable migration when it lands.
   that only exists during migration. Wrong cost/benefit.
 - **Quiesce-before-migrate (per-process in-flight-send counter; migrate only at
   zero under a brief lock):** keeps the per-scheduler-inbox model but adds
-  per-send accounting, and a hot, busy process -- exactly what stealing wants to
-  move -- can essentially never migrate. Restricts the feature instead of fixing
+  per-send accounting, and a hot, busy process (exactly what stealing wants to
+  move) can essentially never migrate. Restricts the feature instead of fixing
   the model.
 - **Keep the per-scheduler inbox; serialize through the old home until a
   quiescence barrier:** more complex than decoupling and still couples delivery
@@ -208,10 +208,10 @@ migration is allowed.
 
 ## References
 
-- ADR 0014 (multi-scheduler runtime) -- this amends 0014's
+- ADR 0014 (multi-scheduler runtime): this amends 0014's
   per-scheduler-inbox-AS-delivery-point decision; the inbox survives as a wakeup
   transport.
-- `docs/design/multi-scheduler-runtime.md` -- the loom DoD (#1 inbox FIFO, #6
+- `docs/design/multi-scheduler-runtime.md`: the loom DoD (#1 inbox FIFO, #6
   migration FIFO) this satisfies.
 - The `schedwake` investigation (2026-06-29): the wedge is migration-FIFO, not a
   wakeup gap; `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`

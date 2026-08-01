@@ -1,9 +1,9 @@
-# 0033: The fiber tier -- one audited `unsafe impl Send` + the fiber park arms
+# 0033: The fiber tier (one audited `unsafe impl Send` + the fiber park arms)
 
 Status: Accepted (implemented with increments D3.1-D3.4)
 Date: 2026-07-12
 
-Relates to: ADR 0029 (the v0.8 interop architecture -- the fiber tier
+Relates to: ADR 0029 (the v0.8 interop architecture: the fiber tier
 is its Home 2), ADR 0031 (native selective receive; the fiber's
 ref-scan park rides it and the take-first arm lands BESIDE it), ADR
 0030 (exit-interrupt; `resolve_ready_trap` is the shared tail), ADR
@@ -30,12 +30,12 @@ Two candidate resolutions:
 - **(B) a non-`Send` fiber slot.** Its honest form cannot be a field
   on `Process` (a `!Send` field makes `Process` `!Send` and breaks the
   multi-scheduler table); the real shape is a per-scheduler-THREAD
-  side table keyed by pid -- a NEW seam with a cross-thread drop
+  side table keyed by pid: a NEW seam with a cross-thread drop
   protocol (remote kills must defer the drop to the owning thread),
   leak risk, a second store the resume path consults, and it STILL
   needs the non-migration pin.
 
-## Decision 1: option (A) -- `unsafe impl Send for FiberFuture`
+## Decision 1, option (A): `unsafe impl Send for FiberFuture`
 
 One `unsafe impl Send` in `dreamvm-fiber::future` (the crate relaxes
 the workspace `forbid` to `deny` for exactly that module, the
@@ -49,7 +49,7 @@ invariants:
    that one predicate. Belt-and-braces: fiber spawn ALSO sets
    `flags.migration_pinned` (pins even a hypothetically-`Runnable`
    fiber) and `flags.is_fiber`. A test pins both arms.
-   **Amended 2026-07-12 -- see "Amendment: R5 pins a Scheduler, not a
+   **Amended 2026-07-12: see "Amendment: R5 pins a Scheduler, not a
    thread" below. The R5 pin alone does NOT establish this.**
 2. **Drops happen on the pinned thread.** Exits route through the
    owning scheduler's drain (`exit_process` runs under that
@@ -59,7 +59,7 @@ invariants:
 Both invariants carry thread-identity assertions: the owning thread is
 stamped at first poll and asserted on every poll and in `Drop`. A
 tripped assertion is a scheduler invariant break, never user error.
-(Originally `debug_assert`; promoted to a hard `assert!` -- see the
+(Originally `debug_assert`; promoted to a hard `assert!`: see the
 amendment.)
 
 Rejecting (B): it trades one narrow, twice-locked, asserted
@@ -69,14 +69,14 @@ the same wrong-thread-drop hazard at shutdown anyway.
 ### Amendment (2026-07-12): R5 pins a `Scheduler`, not a thread
 
 Invariant 1 as originally written did not hold, and the gap was not in
-the migration predicate -- R5 genuinely prevents stealing. **The gap is
+the migration predicate: R5 genuinely prevents stealing. **The gap is
 that a `Scheduler` can change OS thread.** The dist-less daemon did
 exactly that: it drove BOOT slots inline on the `block_on` thread
 (`run_boot_script` -> `BootExecutor` -> `scheduler.run_one()`), then
 moved the whole `Scheduler` BY VALUE onto a fresh `dreamvm-scheduler`
 thread (`drive_scheduler_until_signal` -> `std::thread::Builder::spawn(move
-|| ...)`). A fiber spawned during boot -- an ordinary
-`dreamvm:spawn_native` child in an application's supervision tree -- took
+|| ...)`). A fiber spawned during boot (an ordinary
+`dreamvm:spawn_native` child in an application's supervision tree) took
 its first poll on the boot thread, pinned there, and was then resumed
 from the run-loop thread for the rest of its life. R5 pins a process to
 a *`Scheduler`*; soundness needs it pinned to a *`ThreadId`*, and those
@@ -90,7 +90,7 @@ suspended coroutine CAN be sent to another thread *if every value live
 on its stack at the suspend point is `Send`*; there is simply no way to
 express that in the type system, which is why `Coroutine` is `!Send` by
 construction. The scheduler relocation is a clean by-value move with a
-happens-before edge -- exactly what `Send` licenses. So the release
+happens-before edge: exactly what `Send` licenses. So the release
 daemon was very likely fine.
 
 **We keep the strong pin anyway.** A STACKFUL coroutine erases the check
@@ -100,7 +100,7 @@ type system catches it, and the relocation becomes genuine UB. That is
 an unenforceable obligation on arbitrary user fiber bodies. So the tier
 takes the STRONG, machine-checkable invariant (thread-pinning) over the
 WEAK, unenforceable one (all live stack data is `Send`), and the
-`debug_assert` becomes a hard `assert!` -- a loud abort beats a silent
+`debug_assert` becomes a hard `assert!`: a loud abort beats a silent
 wrong-thread resume in a release binary.
 
 **The mechanism that makes invariant 1 TRUE: deferred first poll.** An
@@ -115,7 +115,7 @@ boot" but:
   `TrapWaiting`, their trap installed and RE-PUBLISHED (the pending-trap
   index is drain-once; a bare skip strands the fiber permanently).
 - `Scheduler::claim_fiber_home_thread()` clears it, and is called from
-  INSIDE the final drive loop -- so the first poll, and the pin, land on
+  INSIDE the final drive loop, so the first poll, and the pin, land on
   the thread the scheduler lives and dies on.
 - A host that cannot avoid relocation opts in before its first scheduler slot
   and claims on the final thread. The default `false` keeps ordinary hosts
@@ -148,7 +148,7 @@ their MFA from a committed Erlang fixture.
 
 The trap seam polls futures WITHOUT process access (noop waker;
 side-channel resolution), and the poller holds `&mut Process` around
-each poll -- exactly the shape of the shipped per-poll ambient-arena
+each poll: exactly the shape of the shipped per-poll ambient-arena
 mechanism (#47). The fiber transport mirrors it: the poller installs a
 thread-local channel around each fiber poll (the `Resume` completion
 payload IN), the suspending verb writes its park `Desire` and yields,
@@ -159,14 +159,14 @@ generics stay unit; payloads ride the channel.
 ## Decision 3: the two fiber park arms (a substrate delta beside ADR 0031)
 
 A5's `MailboxAwait` is REF-SELECTIVE by construction (refs-only match,
-`{ok, Msg}` internal wrap, non-tuple messages excluded) -- it cannot
+`{ok, Msg}` internal wrap, non-tuple messages excluded): it cannot
 express the fiber's marquee `recv` (receive-any). Two arms, one per
 physics:
 
 - **`FiberPark::RecvAny` (the take-first arm, NEW):** parks with
-  `trap_wants_mailbox` (A5's existing wake gate -- every shipped wake
+  `trap_wants_mailbox` (A5's existing wake gate: every shipped wake
   site already re-polls on arrival), resolves scheduler-side via
-  `Inbox::try_receive(any)` to the BARE head-of-queue term --
+  `Inbox::try_receive(any)` to the BARE head-of-queue term:
   byte-for-byte BEAM plain-receive semantics (FIFO). This is a new
   named resolution arm in the fiber poll wrap, deliberately NOT woven
   into `resolve_mailbox_await`.
@@ -185,10 +185,10 @@ per-slot polling first cut.
 A fiber process is a BEAM process whose SYNTHETIC one-function entry
 calls a capture-free bootstrap BIF that pops the coroutine from a
 token-keyed one-shot registry (the spawn factory threads the token
-through the entry's args -- BIFs receive no ambient caller pid) and
+through the entry's args: BIFs receive no ambient caller pid) and
 returns `NativeOutcome::Trap(FiberFuture)`. Completion and crash
 therefore exit through EXISTING bytecode paths: `Ok` -> normal return,
-exception -> abnormal exit -- links, monitors, and reasons all ride
+exception -> abnormal exit: links, monitors, and reasons all ride
 shipped machinery. A body panic is caught AT the poll (the trap seam
 has no `catch_unwind`; shipped trap futures panic on tokio workers,
 fibers panic IN the poll) and becomes `exit`-class
@@ -201,7 +201,7 @@ fibers panic IN the poll) and becomes `exit`-class
   receive/exit semantics.
 - The `is_migratable` predicate is now load-bearing for memory safety
   (not just scheduling correctness); any future migration path MUST
-  route through it. The thread-stamps are the tripwire -- and they are
+  route through it. The thread-stamps are the tripwire, and they are
   HARD asserts, so the tripwire fires in release too.
 - **A host that relocates its `Scheduler` between OS threads MUST defer
   fiber polls across the move** (`set_defer_fiber_polls` /

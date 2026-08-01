@@ -4,7 +4,7 @@ Status: Accepted
 Date: 2026-07-18
 
 > **Note on the first consumer (`aes_ofb`).** `aes_ofb` is a *provisional,
-> demonstrative* first consumer -- kept, gated behind `dream_extensions`, to
+> demonstrative* first consumer: kept, gated behind `dream_extensions`, to
 > exercise the capability end-to-end, not a committed long-term extension. It is
 > a narrow convenience length-alias the pinned OTP declines (OTP provides only
 > the keyed `aes_{128,192,256}_ofb`), and its long-term retention is **TBD**: it
@@ -13,7 +13,7 @@ Date: 2026-07-18
 > invariant; `aes_ofb`'s standing as the exemplar is not, and a future session
 > should not read it as a settled keep.
 
-Relates to: ADR 0036 (the BifTable capability axis -- this extends it),
+Relates to: ADR 0036 (the BifTable capability axis: this extends it),
 ADR 0008 (differential testing against C BEAM), the BEAM-compatibility
 stewardship axis (`docs/stewardship/beam-compatibility.md`), and the trust
 model's "capabilities are explicit at construction" rule.
@@ -23,14 +23,14 @@ model's "capabilities are explicit at construction" rule.
 BEAM-compatibility is non-negotiable: a `.beam` input DREAM loads must behave
 as C BEAM behaves on the same input, on a default VM. The usual failure this
 guards against is DREAM doing *less* than OTP. But DREAM also sometimes does
-*more* -- it offers a BEAM-visible surface the pinned OTP rejects. Left
+*more*: it offers a BEAM-visible surface the pinned OTP rejects. Left
 unguarded, that is the same adoption footgun in reverse: code written against
 DREAM "works" on DREAM and `badarg`s on production OTP.
 
 The concrete case that forced this ADR: `dreamvm-bif-crypto` advertised and
 accepted the generic length-alias cipher `aes_ofb` in
 `crypto:supports(ciphers)` and `crypto:crypto_one_time/{4,5}`. The
-`mise.toml`-pinned OTP 29.0.1 build has **no** such alias -- it exposes only the
+`mise.toml`-pinned OTP 29.0.1 build has **no** such alias: it exposes only the
 keyed forms `aes_128_ofb` / `aes_192_ofb` / `aes_256_ofb` and rejects the
 generic `aes_ofb` at `get_init_args`' provider lookup with
 `error:{badarg,{"api_ng.c",244},"Unknown cipher"}`, and omits it from
@@ -53,12 +53,12 @@ construction-time capability set both admits tagged BIFs and drives per-tag
 effect gates (the `clock` tag admits the `dreamvm_test` clock verbs **and** sets
 `virtual_clock_capable` so the scheduler installs the virtual clock). ADR 0036's
 tags are all *test-veneer* tags (`clock`, `cluster`, `fault`, `doubles`) whose
-posture is "absent means absent" -- a production RPC must not be able to freeze
+posture is "absent means absent": a production RPC must not be able to freeze
 a cluster.
 
 A DREAM-extensions capability is a **second consumer of that same axis**, with a
 different posture: not "absent for safety" but "off for OTP-fidelity". It is for
-BEAM-exposed extras *outside of tests* -- distinct from the `dreamvm_test`
+BEAM-exposed extras *outside of tests*, distinct from the `dreamvm_test`
 veneer, whose job is test-only surface.
 
 ## Decision
@@ -67,13 +67,13 @@ Add a single default-off construction-time capability, tag **`dream_extensions`*
 that gates every BEAM-visible DREAM surface which diverges from or exceeds the
 pinned OTP. It rides ADR 0036's axis; it is not a parallel mechanism.
 
-1. **What qualifies as an extension.** A surface is an *extension* -- and must be
-   gated -- iff, on the pinned OTP, a pure-BEAM program can observe DREAM
+1. **What qualifies as an extension.** A surface is an *extension* (and must be
+   gated) iff, on the pinned OTP, a pure-BEAM program can observe DREAM
    behaving differently: a BIF OTP does not export, an accepted argument OTP
    rejects, an advertised capability atom OTP omits, or a return where OTP
    raises. Behaviour that already matches OTP is **not** an extension and stays
    unconditional (e.g. the keyed `aes_128_ofb` family, which OTP fully
-   supports, is untouched). Test-only surface is **not** an extension -- that is
+   supports, is untouched). Test-only surface is **not** an extension: that is
    the `dreamvm_test` veneer's job (ADR 0036); `dream_extensions` is strictly
    for extras exposed to the BEAM outside of tests.
 
@@ -89,7 +89,7 @@ pinned OTP. It rides ADR 0036's axis; it is not a parallel mechanism.
    boolean tag, not a per-feature namespace. Least-privilege drove ADR 0036's
    per-pillar *test* tags because those powers differ in blast radius (a clock
    test must not carry cluster-partition power). Extensions do not carry that
-   asymmetry -- they are compatibility opt-ins, not privileges -- so one flag is
+   asymmetry (they are compatibility opt-ins, not privileges), so one flag is
    the honest shape and a namespace would be a half-baked abstraction with one
    member. If a future extension needs to be opted into independently (e.g. a
    heavy or irreversible one), it gets its own tag then, on this same axis;
@@ -99,8 +99,8 @@ pinned OTP. It rides ADR 0036's axis; it is not a parallel mechanism.
    appear:
    - **Whole-BIF extension** (a `dreamvm`-exposed function OTP lacks): tag it
      `#[bif(capability = "dream_extensions")]`. ADR 0036's filter then keeps it
-     out of a default VM's `by_mfa` -- structurally absent to introspection,
-     lowering, and dispatch -- and present only when the capability is enabled.
+     out of a default VM's `by_mfa` (structurally absent to introspection,
+     lowering, and dispatch) and present only when the capability is enabled.
    - **Argument-level or advertisement extension** (an extra argument value or
      advertised atom on an *always-present* BIF, like `aes_ofb`): the BIF body
      consults the VM's runtime extensions flag and, when off, takes the exact
@@ -119,7 +119,7 @@ pinned OTP. It rides ADR 0036's axis; it is not a parallel mechanism.
    index-stability invariant is preserved for free: `with_capabilities` assigns
    `BifRef` indices from the full inventory regardless of the enabled set and
    filters only `by_mfa`, so adding the `dream_extensions` tag to the enabled
-   list shifts no index -- and while no `capability = "dream_extensions"` BIF
+   list shifts no index, and while no `capability = "dream_extensions"` BIF
    exists yet, adding one later occupies a stable reserved index reachable only
    on a VM that enabled the tag (ADR 0036's argument, unchanged). The
    construction surface keeps the two postures legible: test tags flow through
@@ -131,7 +131,7 @@ pinned OTP. It rides ADR 0036's axis; it is not a parallel mechanism.
    behind `dream_extensions`. On a default VM `crypto:supports(ciphers)` omits
    `aes_ofb` and `crypto:crypto_one_time(aes_ofb, ...)` /
    `crypto:crypto_init(aes_ofb, ...)` reject at the provider-lookup stage with
-   `{badarg,{"api_ng.c",244},"Unknown cipher"}` -- byte-identical to OTP 29.0.1.
+   `{badarg,{"api_ng.c",244},"Unknown cipher"}`, byte-identical to OTP 29.0.1.
    With the capability enabled, `aes_ofb` is advertised and resolves by key
    length (the pre-existing DREAM convenience). The keyed `aes_{128,192,256}_ofb`
    forms are OTP-supported and stay unconditional.
@@ -139,8 +139,8 @@ pinned OTP. It rides ADR 0036's axis; it is not a parallel mechanism.
 Scope of this ADR: it ratifies the `dream_extensions` capability and wires its
 effect gate (the `VmSettings` flag + the `aes_ofb` consumer). The whole-BIF
 `capability = "dream_extensions"` shape is defined and reachable through the
-existing `with_capabilities` plumbing, but -- following ADR 0036's own
-"implemented where there is a consumer" discipline -- no such BIF is added until
+existing `with_capabilities` plumbing, but, following ADR 0036's own
+"implemented where there is a consumer" discipline, no such BIF is added until
 one exists.
 
 ## Consequences

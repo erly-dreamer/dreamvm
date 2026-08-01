@@ -1,4 +1,4 @@
-# ADR 0027 -- Optional C (libpcre2) regex backend for the PCRE2-exotic `re` tail
+# ADR 0027: Optional C (libpcre2) regex backend for the PCRE2-exotic `re` tail
 
 Status: accepted (2026-07-06)
 
@@ -28,7 +28,7 @@ What remains is a small tail that OTP 29 (built on PCRE2 10.47,
 `erts/emulator/pcre/pcre2.h`: MAJOR 10, MINOR 47) supports but `fancy-regex`
 cannot express faithfully:
 
-- **`{newline, cr}` / `{newline, any}`** and strict **`{newline, crlf}`** --
+- **`{newline, cr}` / `{newline, any}`** and strict **`{newline, crlf}`**:
   `fancy-regex` has only the `\n`-only and the `{cr,lf}` line-terminator
   models. OTP's `re.erl` (lines 230-246) defines six NLSpec conventions
   (`cr`, `lf`, `nul`, `crlf`, `anycrlf`, `any`); `erl_bif_re.c:189-191`
@@ -36,19 +36,19 @@ cannot express faithfully:
   pure-Rust fix would need a flag-aware `.`/`^`/`$` rewrite whose silent-
   divergence risk (inline `(?m)`/`(?s)` toggles, `.` at CRLF-pair boundaries)
   outweighs the value for conventions no BEAM consumer exercises.
-- **`\X` (extended grapheme cluster)** -- needs full UAX #29 segmentation;
+- **`\X` (extended grapheme cluster)**: needs full UAX #29 segmentation;
   no pure-Rust regex engine expresses it as a match construct, and a
   base+marks approximation would silently diverge on emoji/RI/Hangul.
 - **PCRE2 recursion `(?R)`/`(?0)`** and **subroutine / `(?(DEFINE)...)`
-  calls** (`(?1)`, `(?&name)`, ...) -- `fancy-regex` parses `(?R)` but does
+  calls** (`(?1)`, `(?&name)`, ...): `fancy-regex` parses `(?R)` but does
   not recurse (it would return a wrong span, a silent wrong answer);
   subroutines fail to compile in `fancy-regex` already. DREAM rejects
   `(?R)` explicitly on the default path to avoid the silent-wrong-span
   path.
-- **`dupnames`** (duplicate named groups) -- `fancy-regex` stores named
+- **`dupnames`** (duplicate named groups): `fancy-regex` stores named
   groups in a map and silently shadows duplicates; OTP's `re.erl:69,220,1940`
   maps `dupnames` to PCRE2_DUPNAMES.
-- **Possessive-quantifier edge cases** -- `fancy-regex` supports possessive
+- **Possessive-quantifier edge cases**: `fancy-regex` supports possessive
   quantifiers in general (the oracle verifies the common forms); the residue
   is the edge cases where its backtracking VM diverges from PCRE2. These
   surface as `fancy-regex` parse/reject failures and ride the same fall-
@@ -94,7 +94,7 @@ per-crate, default-OFF Cargo feature.
    pure-Rust implementation of a tail construct lands, it moves to the
    default build and leaves `c-pcre2`.
 
-4. **The C backend is a curated, closed set** -- the constructs enumerated
+4. **The C backend is a curated, closed set**: the constructs enumerated
    above, wired to the SAME `re:compile`/`run`/`replace`/`split`/`inspect`
    BIF surface. It is not a general FFI escape hatch and not a path to
    loading arbitrary `.so` files (ADR 0025 keeps general `erl_nif`

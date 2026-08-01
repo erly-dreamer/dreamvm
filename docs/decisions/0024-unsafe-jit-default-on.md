@@ -1,4 +1,4 @@
-# ADR 0024 -- `unsafe-jit` is DEFAULT-ON in the shipped binary
+# ADR 0024: `unsafe-jit` is DEFAULT-ON in the shipped binary
 
 Status: accepted (2026-07-02)
 
@@ -31,18 +31,18 @@ The evidence chain (verbatim numbers + method in
   yield/resume, GC-survival under the moving collector, the live-hook
   regression), the Trim and pdict admission rejections, the deopt backstop,
   and the interp-vs-JIT equivalence suite pinning every JIT'd op. An
-  uncompiled function is an interpreted function -- always correct.
+  uncompiled function is an interpreted function (always correct).
 - **The real serving path is green on the JIT binary.** The full gated
   acceptance battery (3-node TLS cluster 11/11, LiveView deep wire 9/9,
   channels, Phoenix features, HTTP/2, LiveDashboard, cross-node remote
-  monitors) passed 0-FAILED on the `unsafe-jit` build -- the same clean-env
+  monitors) passed 0-FAILED on the `unsafe-jit` build: the same clean-env
   full-suite bar the N=CPU default-flip lesson demands.
 - **The residual cost is characterized, small, and not code.** Pure
   message-passing pays ~2-3% (pingpong.escript; was 9.3% before the
   skip-bitmap, const-generic dispatch split, and lazy X-bank growth each
   removed their slice). Three attribution rounds pinned what remains as
   UNIFORM binary-carrying cost (shape-identical profiles, total task-clock
-  +1.9%, no attributable symbol) -- the icache/layout price of carrying the
+  +1.9%, no attributable symbol): the icache/layout price of carrying the
   Cranelift code, not a hot path.
 
 ## Decision
@@ -58,8 +58,8 @@ multiples slower on compute). CI keeps that surface green (the repurposed
 
 Weighing the residual: the ADR-0019/0023 gating basket is the real-app class
 mix, where compute is always present and the JIT is decisively net-positive; a
-pure router/broker node -- the one shape that pays the ~2-3% with no offsetting
-win -- has the documented opt-out. Blocking the default on "win-or-neutral on
+pure router/broker node (the one shape that pays the ~2-3% with no offsetting
+win) has the documented opt-out. Blocking the default on "win-or-neutral on
 every conceivable microbench" would gate it on a bar no code-carrying feature
 can meet.
 
@@ -71,7 +71,7 @@ can meet.
 - Perf A/Bs comparing "DREAM default" to C BEAM now measure the JIT build;
   interpreter-floor comparisons must opt out explicitly.
 - Future JIT increments (mutual recursion, further Tier-2 ops) land behind the
-  same admission gates on what is now the default path -- the correctness bar
+  same admission gates on what is now the default path: the correctness bar
   per increment is unchanged (the 4-part gate pattern).
 - If a regression class surfaces that the acceptance battery + equivalence
   suite did not catch, the flip is a one-line revert; pre-1.0 there is no

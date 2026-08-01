@@ -11,13 +11,13 @@ the distinction to be made explicit.
 Through v0.4, every OTP module DREAM ran was a committed fixture loaded
 via `include_bytes!` (for example `fixtures/otp/gen_server.beam`), and
 the code server's `{path, [Dir]}` boot directive was treated as
-"informational" only -- it did not resolve modules from disk. That was
+"informational" only: it did not resolve modules from disk. That was
 sufficient when the only modules DREAM ran were a handful of OTP
 behaviour modules used in differential tests.
 
 v0.5 boots a real Phoenix LiveView application across a cluster. That
 application pulls in the OTP stdlib and kernel, the Elixir stdlib, and
-Phoenix and its dependency tree -- megabytes of third-party bytecode.
+Phoenix and its dependency tree: megabytes of third-party bytecode.
 Committing that tree into version control is infeasible: it is not
 DREAM's code, it rots on every dependency or OTP/Elixir version bump,
 and it bloats the repository with version-coupled binaries that no
@@ -38,14 +38,14 @@ Two mechanisms are kept separate:
 
 1. **Committed fixtures** (`dreamvm-test-fixtures/fixtures/`): small,
    targeted `.erl`/`.ex` -> `.beam` artifacts for unit, opcode, and
-   differential-oracle tests. These stay committed -- ADR 0008 requires
+   differential-oracle tests. These stay committed: ADR 0008 requires
    reproducible golden bytes, and that includes the handful of OTP
    behaviour modules already vendored. No churn to these.
 
 2. **Runtime code path** (real nodes + the acceptance test): the OTP
    stdlib/kernel come from the `mise`-installed Erlang, the Elixir
    stdlib from the `mise`-installed Elixir, and the Phoenix app's
-   dependencies from a `mix`-compiled build tree -- all loaded on
+   dependencies from a `mix`-compiled build tree: all loaded on
    demand, none committed.
 
 `dreamvm-code-server` grew a real path resolver implementing
@@ -72,7 +72,7 @@ points the code path at the `mise` `lib/*/ebin` directories plus the
 built app's `ebin`. `.gitignore` gains the build tree; the recipe is
 the reproducible "build it" step.
 
-The reference toolchain (Erlang, Elixir) is pinned in `mise.toml` --
+The reference toolchain (Erlang, Elixir) is pinned in `mise.toml`:
 the same lever ADR 0008 already uses to pin the OTP version for oracle
 reproducibility. No silent toolchain drift: a version bump is a
 deliberate `mise.toml` change with regenerated fixtures.

@@ -1,4 +1,4 @@
-# 0019: Gate-2 perf-bar reframe -- per-class floor + application-aggregate gate
+# 0019: Gate-2 perf-bar reframe (per-class floor + application-aggregate gate)
 
 Status: Accepted
 Date: 2026-06-19
@@ -6,7 +6,7 @@ Date: 2026-06-19
 Amends ADR 0017 and ADR 0018 (both still in effect; all three apply).
 
 > Note (2026-06-30): the "Phase 0.5" aggregate gate this ADR introduced is now
-> called the **application-latency** rig/gate (the "Phase 0.5" marker was shed --
+> called the **application-latency** rig/gate (the "Phase 0.5" marker was shed:
 > it read like a version). Scripts: `scripts/perf-app-latency.sh` +
 > `perf_app_latency_verdict.py`. Home: `docs/perf/`. The v0.6 "within 1.5x" bar
 > here is superseded for v0.7 by ADR 0023 (parity-or-best-safe-Rust). This ADR
@@ -33,7 +33,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
    (`erts/emulator/beam/beam_emu.c`, `Goto(Rel) = goto *(void*)...`).
    BeamAsm itself is only a ~2x average amplifier (up to ~4x
    compute-bound, ~1x message-bound; OTP's own `BeamAsm.md`); it is not
-   the source of C BEAM's speed -- the threaded-code interpreter beneath
+   the source of C BEAM's speed. The threaded-code interpreter beneath
    it is. The dispatch-dominated 1.5x targets therefore compare an
    interpreter to a JIT, and are structurally unreachable by any
    v0.6-scoped interpreter lever: switch->threaded dispatch is a measured
@@ -48,8 +48,8 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
    the "the real gate is application workloads, not fib" claim is a
    *passing* latency-bound ping/pong floor plus *failing* dispatch-isolating
    synthetic proxies (Phoenix saturation ~26x at matched `+S 1`, fan-out
-   ~2.3x). No realistic mixed application -- compute + IO + messaging + GC
-   under parallel load -- has been measured against the BeamAsm oracle. The
+   ~2.3x). No realistic mixed application (compute + IO + messaging + GC
+   under parallel load) has been measured against the BeamAsm oracle. The
    honest position is that we do not yet *know* whether v0.6's perf is
    production-grade, because we have not measured the thing the reframed bar
    commits to.
@@ -92,10 +92,10 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 4. **Interpreter dispatch-encoding / IR rework is closed as a v0.6 lever.**
    Move-elimination is CLOSED (erlc SSA already coalesces), operand
    pre-resolution is DONE, superinstructions were MEASURED and REVERTED
-   (regressed fib via LLVM layout perturbation -- the C12-C16 ceiling), and
+   (regressed fib via LLVM layout perturbation: the C12-C16 ceiling), and
    threaded dispatch is a measured regression. Only narrow squeezes remain
    (sound exact-X-register rootset reclaiming the ~19% sieve lever, batched
-   reduction/`should_yield` checks, branch-free immediate fast path) --
+   reduction/`should_yield` checks, branch-free immediate fast path):
    residual-narrowing, pulled opportunistically behind parity, never
    bar-closing.
 
@@ -121,7 +121,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 - **(b) Commit the JIT for v0.6.** Rejected: the arithmetic forecloses it
   (ADR 0018 Ground 2) and it optimizes the wrong layer at the wrong time
   on a multi-quarter timeline. JIT is genuinely the eventual ceiling-
-  raiser -- for 1.x.
+  raiser (for 1.x).
 - **(c) Interpreter dispatch-encoding / IR rework.** Rejected: measured
   exhausted (decision 4). Further pursuit is premature optimization against
   a known LLVM-codegen ceiling.

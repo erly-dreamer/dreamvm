@@ -20,7 +20,7 @@ matches the workspace name and the brand (DREAM is rendered as
 "DREAM" in branding, "dreamvm" in code).
 
 The naming exploration considered `dream-` and `drm-` and settled
-on `dreamvm-` -- `dream-` is too common a word and risks confusion;
+on `dreamvm-`: `dream-` is too common a word and risks confusion;
 `drm-` is awkward and easily misread as DRM (Digital Rights Management).
 
 ## Decision
