@@ -621,23 +621,34 @@ fn prepare_query(
                 reductions,
             })
         }
-        CodeServiceOperation::AddPath { path, prepend } => {
-            if !path.is_dir() {
+        // `code_server:add_path/6` gates on `check_path/1`, which asks
+        // `erl_prim_loader:read_file_info/1` -- archive-aware, so an `.ez`
+        // interior or an embedded virtual `ebin` is a directory there.
+        // `CodePath::is_valid_path_entry` is that predicate; a bare
+        // `Path::is_dir` rejected every archive-resident entry.
+        CodeServiceOperation::AddPath {
+            path: added,
+            prepend,
+        } => {
+            if !path.is_valid_path_entry(&added) {
                 return Some(PreparedCodeOperation::Reply(code_reply(
                     Ok(code_error("bad_directory")),
                     1,
                 )));
             }
             Some(PreparedCodeOperation::AddPath {
-                path,
+                path: added,
                 prepend,
                 reductions: 1,
             })
         }
-        CodeServiceOperation::ReplacePath { application, path } => {
-            let basename = path.file_name().map(|name| name.to_string_lossy());
+        CodeServiceOperation::ReplacePath {
+            application,
+            path: replacement,
+        } => {
+            let basename = replacement.file_name().map(|name| name.to_string_lossy());
             let raw_name = match basename.as_deref() {
-                Some("ebin") => path
+                Some("ebin") => replacement
                     .parent()
                     .and_then(|parent| parent.file_name())
                     .map(|name| name.to_string_lossy())
@@ -655,7 +666,7 @@ fn prepare_query(
                     1,
                 )));
             }
-            if !path.is_dir() {
+            if !path.is_valid_path_entry(&replacement) {
                 return Some(PreparedCodeOperation::Reply(code_reply(
                     Ok(code_error("bad_directory")),
                     1,
@@ -663,7 +674,7 @@ fn prepare_query(
             }
             Some(PreparedCodeOperation::ReplacePath {
                 application,
-                path,
+                path: replacement,
                 reductions: 1,
             })
         }
