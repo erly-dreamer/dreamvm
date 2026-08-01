@@ -105,7 +105,9 @@ impl ArtifactFunctionSymbol {
             push_hex_byte(&mut name, byte);
         }
         name.push_str("_e");
-        name.push_str(&format!("{:08x}", self.function.entry_label()));
+        for &byte in &self.function.entry_label().to_be_bytes() {
+            push_hex_byte(&mut name, byte);
+        }
         name.push_str("_r");
         push_hex_byte(&mut name, self.function.role().code());
         name
