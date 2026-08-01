@@ -102,6 +102,16 @@ heap deletion. Each live registration carries its insertion sequence, so an
 old slot with a reused ref is distinguishable from the current registration.
 Equal-deadline timers fire in insertion order.
 
+Lazy deletion alone reclaims a cancelled or superseded slot only when its own
+deadline reaches the heap root, so a workload that repeatedly arms and cancels
+a far-future deadline would grow the heap without bound while the live set
+stays small. Cancellation and replacement therefore rebuild the heap from the
+live registrations once it holds at least sixty-four slots and at least twice
+as many slots as live timers. Each rebuild follows at least that many
+tombstone-creating operations, so the amortized cost per cancel stays `O(1)`
+and heap size stays within a constant factor of the live set. Rebuilding
+preserves deadline and insertion order exactly.
+
 The insertion sequence is a `u64` correctness guard. Exhausting all sequence
 values is treated as a runtime invariant violation rather than allowing a
 generation collision.
@@ -162,9 +172,10 @@ ordering and BIF-visible behavior remain the compatibility boundary.
 ## Verification
 
 Unit tests cover deadline order, equal-deadline FIFO behavior, zero and
-absolute deadlines, read and cancel semantics, lazy deletion, caller-supplied
-ref replacement, scheduler-home encoding, global ref uniqueness across
-concurrent wheels, and long mixed-operation traces against a shadow model.
+absolute deadlines, read and cancel semantics, lazy deletion, tombstone
+compaction under repeated arm and cancel, caller-supplied ref replacement,
+scheduler-home encoding, global ref uniqueness across concurrent wheels, and
+long mixed-operation traces against a shadow model.
 
 Process and BIF suites cover message shapes, fire-time name resolution,
 off-heap payload ownership, receive-timeout wakeup, cross-scheduler routing,

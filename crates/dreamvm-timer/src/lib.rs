@@ -176,7 +176,9 @@ impl PartialOrd for HeapSlot {
 ///
 /// A binary min-heap provides deadline order and a hash map provides constant-
 /// time lookup by reference. Cancellation removes the map entry immediately;
-/// the corresponding heap slot is discarded lazily when it reaches the root.
+/// the corresponding heap slot is discarded lazily when it reaches the root, or
+/// sooner if [`compact_stale_slots`](Self::compact_stale_slots) rebuilds the
+/// heap because tombstones have come to outnumber the live timers.
 /// Equal-deadline timers fire in insertion order.
 ///
 /// The wheel is a sans-I/O data structure. It does not validate destinations,
@@ -195,6 +197,12 @@ pub struct TimerWheel {
     /// `0`-based home index stamped into freshly minted timer references.
     arming_home: Option<u16>,
 }
+
+/// Heap size below which [`TimerWheel::compact_stale_slots`] never rebuilds.
+///
+/// A small wheel cannot hold enough tombstones to matter, and the floor keeps
+/// an arm/cancel pair on a nearly empty wheel from rebuilding on every call.
+const COMPACTION_FLOOR: usize = 64;
 
 /// Returns the scheduler that armed a timer reference.
 ///
@@ -371,6 +379,9 @@ impl TimerWheel {
             seq,
             timer_ref: r,
         }));
+        // A replacement registration supersedes the earlier slot, which stays on
+        // the heap until its own deadline surfaces.
+        self.compact_stale_slots();
     }
 
     /// Remaining milliseconds until the timer fires, or `None` if the ref is
@@ -388,12 +399,53 @@ impl TimerWheel {
     /// Cancel a timer, returning the remaining milliseconds it had left, or
     /// `None` if the ref is not a live timer.
     ///
-    /// The heap slot is removed lazily when it reaches the root.
+    /// The heap slot is removed lazily when it reaches the root, so a
+    /// cancellation whose deadline is far away leaves a tombstone behind.
+    /// [`Self::compact_stale_slots`] bounds how many can accumulate.
     pub fn cancel(&mut self, r: &Ref, now: u64) -> Option<u64> {
         r.local_parts(&self.identity_domain)?;
-        self.entries
+        let left = self
+            .entries
             .remove(r)
-            .map(|live| live.deadline.saturating_sub(now))
+            .map(|live| live.deadline.saturating_sub(now))?;
+        self.compact_stale_slots();
+        Some(left)
+    }
+
+    /// Rebuild the heap from the live entries when tombstones outnumber them.
+    ///
+    /// Lazy deletion only reclaims a cancelled or superseded slot once its own
+    /// deadline reaches the heap root, so a workload that repeatedly arms and
+    /// cancels a far-future timer -- a `gen_server:call` deadline that the
+    /// reply beats, the canonical case -- grows the heap without bound while
+    /// the live set stays small. Every heap operation then pays
+    /// `O(log n_total)` instead of `O(log n_live)`, and the tombstones hold
+    /// their `Ref` allocations alive.
+    ///
+    /// Rebuilding costs `O(n_live)` and only runs once the heap has at least
+    /// [`COMPACTION_FLOOR`] slots AND at least twice as many slots as live
+    /// timers, so each rebuild follows at least `n_live` tombstone-creating
+    /// operations: the amortized cost per cancel or supersede stays `O(1)` and
+    /// the heap stays within a constant factor of the live set.
+    ///
+    /// OTP has no equivalent because it does not use lazy deletion: `access_btm`
+    /// unlinks a cancelled timer from its service tree immediately
+    /// (`erl_hl_timer.c`, `hlt_delete_timer` / `cancel_tw_timer`).
+    fn compact_stale_slots(&mut self) {
+        if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
+            return;
+        }
+        self.heap = self
+            .entries
+            .iter()
+            .map(|(timer_ref, live)| {
+                Reverse(HeapSlot {
+                    deadline: live.deadline,
+                    seq: live.seq,
+                    timer_ref: timer_ref.clone(),
+                })
+            })
+            .collect();
     }
 
     /// Drain every timer whose deadline is `<= now`, in deadline order.
@@ -858,6 +910,97 @@ mod tests {
             OffHeapTerm::detach(&msg),
             DeliveryKind::Bare,
         )
+    }
+
+    #[test]
+    fn repeated_arm_and_cancel_does_not_grow_the_heap_without_bound() {
+        // The `gen_server:call` shape: arm a far-future deadline, have the reply
+        // beat it, cancel, repeat. Lazy deletion alone never reclaims any of
+        // these slots because none of their deadlines reaches the heap root, so
+        // without compaction the heap grows one slot per iteration forever.
+        let mut w = timer_wheel();
+        // One long-lived timer so the live set is never empty.
+        let keep = start_wrapped(&mut w, 0, 1_000_000, pid(1), int_msg(1));
+        for _ in 0..10_000 {
+            let r = start_wrapped(&mut w, 0, 5_000, pid(2), int_msg(2));
+            assert_eq!(w.cancel(&r, 0), Some(5_000));
+        }
+        assert_eq!(w.len(), 1, "only the long-lived timer stays live");
+        assert!(
+            w.heap.len() <= COMPACTION_FLOOR,
+            "heap retained {} tombstones for 1 live timer",
+            w.heap.len()
+        );
+        // Compaction preserves the survivor exactly: same remaining time, same
+        // deadline ordering, and it still fires.
+        assert_eq!(w.read(&keep, 0), Some(1_000_000));
+        assert_eq!(w.next_deadline(), Some(1_000_000));
+        let fired = w.expire(1_000_000);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].timer_ref, keep);
+    }
+
+    #[test]
+    fn compaction_preserves_deadline_and_insertion_order() {
+        // Rebuilding the heap must not disturb the `(deadline, seq)` ordering:
+        // interleave survivors with cancelled slots until compaction has run,
+        // then check the survivors still fire soonest-first and FIFO within a
+        // shared deadline.
+        let mut w = timer_wheel();
+        let mut survivors = Vec::new();
+        for i in 0..40u64 {
+            // Two survivors share deadline 500 to pin the insertion-order tiebreak.
+            let deadline = if i < 2 { 500 } else { 1_000 + i };
+            survivors.push(start_wrapped(
+                &mut w,
+                0,
+                deadline,
+                pid(1),
+                int_msg(i as i64),
+            ));
+            let doomed = start_wrapped(&mut w, 0, 900_000, pid(2), int_msg(-1));
+            w.cancel(&doomed, 0);
+        }
+        assert!(
+            w.heap.len() < 80,
+            "compaction should have run, heap is {}",
+            w.heap.len()
+        );
+        let fired: Vec<Ref> = w
+            .expire(u64::MAX)
+            .into_iter()
+            .map(|f| f.timer_ref)
+            .collect();
+        assert_eq!(fired, survivors, "deadline then insertion order preserved");
+    }
+
+    #[test]
+    fn superseding_a_ref_reclaims_the_replaced_slot() {
+        // `start_with_ref` replacing an existing registration is the other
+        // tombstone source; it must compact on the same rule.
+        let mut w = timer_wheel();
+        let r = start_bare(&mut w, 0, 900_000, pid(1), int_msg(0));
+        for _ in 0..10_000 {
+            w.start_with_ref(
+                r.clone(),
+                0,
+                900_000,
+                OffHeapTerm::detach(&pid(1)),
+                OffHeapTerm::detach(&int_msg(7)),
+                DeliveryKind::Bare,
+            )
+            .expect("VM-owned ref");
+        }
+        assert_eq!(w.len(), 1);
+        assert!(
+            w.heap.len() <= COMPACTION_FLOOR,
+            "heap retained {} superseded slots",
+            w.heap.len()
+        );
+        // The surviving registration is the LAST one written, not an earlier slot.
+        assert_eq!(w.read(&r, 0), Some(900_000));
+        let fired = w.expire(900_000);
+        assert_eq!(fired.len(), 1, "a superseded slot must not fire twice");
     }
 
     #[test]
