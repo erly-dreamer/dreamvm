@@ -200,7 +200,7 @@ a time.
 
 Both collectors report machine words. Arena cons cells count as two words, and
 reachable boxed payloads contribute their shallow BEAM footprint. See the
-[`dreamvm-gc` scope document](../crates/dreamvm-gc.md#statistics-and-accounting)
+[`dreamvm-gc` scope document](../crates/dreamvm-gc.md#statistics)
 for the remaining limitation around nested boxes reclaimed only by a parent
 box's destructor.
 

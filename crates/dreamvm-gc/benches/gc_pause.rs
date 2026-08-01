@@ -20,9 +20,19 @@
 //   Minor pause: < 1 ms for heaps up to ~512 KB live data.
 //   Major pause: < 10 ms for heaps up to ~4 MB live.
 //
-// These benchmarks provide the C4 baseline evidence required by ADR 0009:
-// if the safe-Rust clone-based promotion cost is material, the `unsafe-arena`
-// feature flag path can be evaluated against this baseline.
+// These benchmarks measure the safe snapshot collector only, in every feature
+// configuration. They are NOT the ADR 0009 section 5 comparison, and rebuilding
+// them with `--features unsafe-arena` does not turn them into one: `gc_minor`
+// and `gc_major` are the value-slice convenience entry points and always route
+// to `gc_minor_refs` / `gc_major_refs`, the snapshot core. Only the
+// `Rootset`-driven `gc_minor_roots` / `gc_major_roots` reach the arena
+// collector, and only with an arena installed through the unsafe
+// `ProcessHeap::install_arena`.
+//
+// The arena path therefore still owes ADR 0009 its >=20% evidence, on a
+// workload of boxed and compound terms rather than the immediate integers used
+// here (integers are immediates, so neither collector copies anything for
+// them). See `docs/perf/status.md`.
 
 #![allow(missing_docs)]
 

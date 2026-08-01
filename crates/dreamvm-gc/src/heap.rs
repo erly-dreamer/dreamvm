@@ -996,14 +996,19 @@ impl ProcessHeap {
     /// Same as [`gc_minor`][ProcessHeap::gc_minor] and
     /// [`gc_major`][ProcessHeap::gc_major].
     pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        let start = Instant::now();
         let refs: Vec<&Term> = roots.iter().collect();
-        let stats = self.gc_major_refs(&refs, hook);
+        let mut stats = self.gc_major_refs(&refs, hook);
         // Fullsweep already discarded the old heap (survivors in young, old empty,
         // `old_limit == 0`). Hibernate compacts to the minimal footprint: shrink
         // the young limit to the INITIAL_HEAP_SIZE floor. OTP
         // `garbage_collect_hibernate` (erl_gc.c) frees the old heap in
         // `full_sweep_heaps` and reallocs the young heap to an exact minimal size.
         self.young_limit = INITIAL_HEAP_SIZE.max(self.young.len() + 1);
+        // `gc_major_refs` leaves `elapsed` zero for its callers to fill, the
+        // same contract `gc_major_roots` uses. The compaction above is part of
+        // the hibernating collection, so it is inside the measured span.
+        stats.elapsed = start.elapsed();
         stats
     }
 
@@ -1019,15 +1024,19 @@ impl ProcessHeap {
         // limit to the INITIAL_HEAP_SIZE floor. See [`hibernate`].
         #[cfg(feature = "unsafe-arena")]
         {
-            let stats = self.gc_major_arena(roots, hook);
+            let start = Instant::now();
+            let mut stats = self.gc_major_arena(roots, hook);
             self.young_limit = INITIAL_HEAP_SIZE.max(self.regions.young.word_len() + 1);
+            stats.elapsed = start.elapsed();
             stats
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
+            let start = Instant::now();
             let refs: Vec<&Term> = roots.iter().collect();
-            let stats = self.gc_major_refs(&refs, hook);
+            let mut stats = self.gc_major_refs(&refs, hook);
             self.young_limit = INITIAL_HEAP_SIZE.max(self.young.len() + 1);
+            stats.elapsed = start.elapsed();
             stats
         }
     }
@@ -1211,17 +1220,23 @@ fn size_limits_after_minor(
 ///   limit back after a long-running garbage allocator's fullsweep reclaims
 ///   its promoted garbage.
 fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
+    // Saturate rather than wrap. The multipliers are compared against a heap
+    // limit, so a saturated product reads as "far larger than the limit" and
+    // picks the same branch an infinitely-wide product would; wrapping would
+    // read as "far smaller" and shrink the limit below the live survivors.
+    let double = need_after.saturating_mul(2);
+    let quadruple = need_after.saturating_mul(4);
     if need_after >= heap_size {
         // Grow with ~2x headroom so a still-growing live set runs minor GCs
         // between fullsweeps instead of escalating to a major almost every slot.
         // `grow_to_fit` guarantees the result fits the occupancy and never drops
         // below the current limit.
-        grow_to_fit(heap_size, 2 * need_after)
-    } else if 4 * need_after < heap_size && heap_size > INITIAL_HEAP_SIZE {
+        grow_to_fit(heap_size, double)
+    } else if quadruple < heap_size && heap_size > INITIAL_HEAP_SIZE {
         // Survivors need under 25% of capacity: shrink toward `2 * need_after`,
         // snapped to a table entry, floored at the minimum heap size. OTP only
         // commits the shrink when it actually reduces the limit.
-        let wanted = 2 * need_after;
+        let wanted = double;
         let shrunk = if wanted < INITIAL_HEAP_SIZE {
             INITIAL_HEAP_SIZE
         } else {
@@ -2102,6 +2117,46 @@ mod tests {
     }
 
     #[test]
+    fn hibernate_reports_its_wall_clock_elapsed() {
+        // `GcStats::elapsed` is documented as the wall-clock time for the
+        // entire collection pass. `gc_major_refs` and `gc_major_arena` leave it
+        // zero for their callers to fill; `hibernate` and `hibernate_roots`
+        // used to return that zero straight through, so every hibernating
+        // fullsweep reported no GC time at all to telemetry.
+        let mut heap = ProcessHeap::new();
+        for n in 0..64 {
+            heap.alloc(int(n));
+        }
+        let roots = vec![int(0)];
+        let stats = heap.hibernate(&roots, None);
+        assert!(
+            stats.elapsed > std::time::Duration::ZERO,
+            "hibernate must report the time its fullsweep took"
+        );
+
+        let mut heap = ProcessHeap::new();
+        #[cfg(feature = "unsafe-arena")]
+        let arena = install_for_test(&mut heap);
+        let mut live = int(0);
+        for n in 1..64 {
+            heap.alloc(int(n));
+        }
+        let mut roots = Rootset::with_capacity(1);
+        roots.push(&mut live);
+        let stats = heap.hibernate_roots(&mut roots, None);
+        assert!(
+            stats.elapsed > std::time::Duration::ZERO,
+            "hibernate_roots must report the time its fullsweep took"
+        );
+        drop(roots);
+        #[cfg(feature = "unsafe-arena")]
+        {
+            drop(arena);
+            std::mem::forget(live);
+        }
+    }
+
+    #[test]
     #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn hibernate_drop_hook_fires_for_dead_terms() {
         // Three dead terms (not in roots=[]) must each invoke the hook.
@@ -2586,6 +2641,29 @@ mod tests {
             same, 987,
             "occupancy in the healthy band leaves the limit alone"
         );
+    }
+
+    #[test]
+    fn adjust_after_fullsweep_saturates_instead_of_wrapping() {
+        // The multipliers are compared against a heap limit. A wrapped product
+        // reads as "far smaller than the limit" and takes the shrink branch,
+        // collapsing the limit below the live survivors; a saturated one reads
+        // as "far larger" and takes the grow branch, which is what an
+        // infinitely-wide product would do. A debug build would panic on the
+        // wrap before any of that.
+        // `need_after > usize::MAX / 4` with a larger limit is the shrink
+        // branch's overflow window. Wrapped, `4 * need_after` lands just under
+        // `usize::MAX`, the shrink branch opens, and `next_heap_size` saturates
+        // the wrapped `2 * need_after` down to the top table entry: the limit
+        // collapses to a few hundred words with half the address space live.
+        assert_eq!(
+            adjust_after_fullsweep(usize::MAX, usize::MAX / 2),
+            usize::MAX,
+            "survivors filling half the limit must not trigger a shrink"
+        );
+        // The grow branch reaches `2 * need_after` for a survivor set already
+        // over the limit; saturation keeps it a grow.
+        assert!(adjust_after_fullsweep(1024, usize::MAX / 2) >= 1024);
     }
 
     // ------------------------------------------------------------------

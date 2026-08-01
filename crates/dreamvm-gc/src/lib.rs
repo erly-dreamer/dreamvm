@@ -85,6 +85,13 @@
 //! VM-level resource caps, concurrent or incremental collection, or JIT stack
 //! maps.
 
+// ADR 0009 section 4: a build without the unsafe feature forbids unsafe code
+// outright, so no future item-level `#[allow(unsafe_code)]` can open a hole in
+// the default build. Cargo cannot make a `[lints]` entry conditional on a
+// feature, so `Cargo.toml` carries the audited-kernel `deny` and this attribute
+// tightens it back to `forbid` wherever the arena is not compiled.
+#![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]
+
 #[cfg(feature = "unsafe-arena")]
 #[allow(unsafe_code)]
 mod collector;

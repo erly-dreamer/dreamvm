@@ -51,7 +51,18 @@ are traced.
 
 The audited unsafe code is confined to the arena and collection boundary. ADR
 0009 defines the feature-gate requirements, and ADR 0013 defines the tagged-word
-and pointer-provenance rules.
+and pointer-provenance rules. `Cargo.toml` carries `unsafe_code = "deny"`
+because Cargo cannot make a `[lints]` entry conditional on a feature; the crate
+root tightens that to `forbid` under
+`#![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]`, so a build
+without the feature cannot contain unsafe code at all.
+
+`benches/gc_pause.rs` measures the snapshot collector in every configuration:
+`gc_minor` and `gc_major` are the value-slice convenience entry points and route
+to the snapshot core regardless of the feature, so rebuilding them with
+`--features unsafe-arena` does not compare the two collectors. The arena path
+still owes ADR 0009 section 5 its measured improvement, on a workload of boxed
+and compound terms.
 
 ### Snapshot collector
 
@@ -183,6 +194,14 @@ claim of negligible overhead.
 `gc_cost` implements OTP's floor, proportional formula, and `INT_MAX` ceiling.
 `GcAccounting` aggregates completed collections and reclaimed words for
 `erlang:statistics(garbage_collection)`.
+
+`GcStats::elapsed` is the wall-clock time for the whole pass. The collector
+cores (`gc_minor_arena`, `gc_minor_refs`, `gc_major_arena`, `gc_major_refs`)
+leave it zero and each public entry point fills it, so every one of `gc_minor`,
+`gc_minor_roots`, `gc_major`, `gc_major_roots`, `hibernate`, and
+`hibernate_roots` reports a measured duration. For the hibernating collections
+the measured span includes the compaction to the minimum footprint, which is
+part of what `erlang:hibernate/3` does.
 
 ## Diagnostics
 
