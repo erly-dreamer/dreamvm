@@ -607,8 +607,16 @@ fn holder_exit_deletes_the_registration() {
 /// included: OTP's `insert_global_name/6` monitors unconditionally
 /// (`global.erl:2227`), and the node handles the cross-node half itself
 /// (`MONITOR_P` out, the peer's `MONITOR_P_EXIT` or a synthesised
-/// `noconnection` back). Read through the node's monitor registry, which the
-/// stub substrate cannot model.
+/// `noconnection` back).
+///
+/// The local half is read through the node's monitor registry, which the stub
+/// substrate cannot model. The remote half cannot be: this node has never
+/// connected to `other@host`, and erly does not connect on demand, so
+/// `monitor` answers `noconnection` on the spot and records no row -- a row
+/// for a peer that never connected could never fire. What proves the monitor
+/// was taken is the DOWN itself: register the remote pid, pump the host's
+/// mailbox, and the registration is gone. Nothing would arrive if
+/// `register_name` had skipped the monitor for a remote holder.
 #[test]
 fn every_registration_takes_a_monitor() {
     let mut node = test_node();
@@ -631,13 +639,39 @@ fn every_registration_takes_a_monitor() {
     );
 
     let remote = Pid::new(Atom::known("other@host"), 7, 0, 1);
+    let remote_name = atom_name("remote_svc");
     global
-        .register_name(&mut node, atom_name("remote_svc"), remote)
+        .register_name(&mut node, remote_name.clone(), remote)
         .expect("register a remote pid");
     assert_eq!(
-        node._test_monitor_registry_len(),
+        global.registered_count(),
         2,
-        "a remote registration takes a monitor too"
+        "the remote registration is recorded"
+    );
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        1,
+        "and strands no monitor row for a peer that never connected"
+    );
+
+    let mut pumped = 0usize;
+    while let Ok(Some(event)) = global.mailbox().try_recv() {
+        handle_mailbox_event(&mut global, event);
+        pumped += 1;
+    }
+    assert!(
+        pumped > 0,
+        "a remote registration takes a monitor too -- the unreachable peer's \
+         noconnection DOWN is the evidence"
+    );
+    assert!(
+        global.whereis_name(&node, &remote_name).is_none(),
+        "and the DOWN deleted the registration, as OTP's global does"
+    );
+    assert_eq!(
+        node._test_monitor_registry_len(),
+        1,
+        "the local holder's monitor is untouched"
     );
 }
 

@@ -2302,3 +2302,54 @@ could not have produced is the resilience stance
 coercion the same doc rules out. Recorded here because it was
 previously visible only in a code comment in `decode.rs`, which is not
 where someone asks "why did erly reject this?".
+
+## Why does monitoring across an unconnected peer answer `noconnection` rather than connecting?
+
+**Question.** `erlang:monitor(process, Pid)` for a pid on a node that
+is reachable but not yet connected does not fail in OTP -- ERTS sets
+the connection up and the monitor is established. erly answers
+`noconnection` on the spot instead. Why not match OTP?
+
+**What OTP does.** `monitor/2`'s `remote_process:` label calls
+`erts_dsig_prepare` with `connect = 1`. Three outcomes matter:
+`ERTS_DSIG_PREP_CONNECTED` and `ERTS_DSIG_PREP_PENDING` are both
+success paths -- the second is a connection being set up right now, and
+the monitor is inserted into the dist entry and sent. Only
+`ERTS_DSIG_PREP_NOT_ALIVE` (distribution not started) and
+`ERTS_DSIG_PREP_NOT_CONNECTED` (the setup failed) take the
+`erts_monitor_set_dead_dist` +
+`erts_proc_sig_send_monitor_down(..., am_noconnection)` arm.
+
+**Answer.** erly's node does not connect on demand, anywhere. `send`
+to a pid on an unconnected peer drops the message, `exit/2` drops the
+signal, and `Node::connect` is the only thing that establishes a
+connection. Within that model `noconnection` is the honest answer for
+`monitor`, and it is the *only* operation where it matters: send and
+exit are fire-and-forget in OTP too, so dropping them is
+indistinguishable from the message being lost in transit. A monitor is
+the one case where the caller is waiting for an answer, so doing
+nothing silently is a hang rather than a dropped signal.
+
+The alternative that was actually rejected is not "match OTP here" but
+"record the monitor and send nothing", which is what the code did
+before. That leaves a row nothing can ever fire -- `on_peer_disconnect`
+is the only thing that turns a recorded remote monitor into
+`noconnection`, and no disconnect arrives for a peer that never
+connected -- while telling the caller it is monitoring. A false claim
+of monitoring is worse than an immediate refusal.
+
+The real divergence is therefore narrower than it looks: it is
+`ERTS_DSIG_PREP_PENDING`, the case where OTP connects and erly does
+not. Closing it means on-demand connect at the node level, which is a
+node-wide design question (`send`, `link`, `exit/2` and named sends all
+take the same path in OTP) and not something to bolt onto `monitor`
+alone. Until then a caller that wants a remote monitor connects first,
+which is the same discipline every other remote operation in
+`erly-node-{blocking,tokio}` already requires.
+
+A consequence worth knowing when reading tests: because the DOWN is
+delivered into the watcher's mailbox synchronously and no row is
+recorded, there is no window in which the monitor registry shows the
+attempt. Evidence that a monitor was taken is the DOWN arriving, not a
+registry count -- see `every_registration_takes_a_monitor` in
+`erly-global-host-blocking`.

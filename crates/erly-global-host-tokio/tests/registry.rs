@@ -397,6 +397,13 @@ async fn holder_exit_deletes_the_registration() {
 /// `erlang:demonitor(Ref, [flush])` (`global.erl:2298-2312`). Read through
 /// the node's monitor registry, which the stub substrate in
 /// `erly-global-host-core` cannot model.
+///
+/// The remote half cannot be read that way: this node has never connected to
+/// `other@host`, and erly does not connect on demand, so `monitor` answers
+/// `noconnection` on the spot and records no row -- a row for a peer that
+/// never connected could never fire. What proves the monitor was taken is the
+/// DOWN itself; nothing would arrive if `register_name` had skipped the
+/// monitor for a remote holder. Mirrors the blocking sibling.
 #[tokio::test]
 async fn monitors_are_taken_and_released_with_the_registration() {
     let node = test_node();
@@ -420,20 +427,37 @@ async fn monitors_are_taken_and_released_with_the_registration() {
     );
 
     let remote = Pid::new(Atom::known("other@host"), 7, 0, 1);
+    let remote_name = atom_name("remote_svc");
     global
-        .register_name(&node, atom_name("remote_svc"), remote)
+        .register_name(&node, remote_name.clone(), remote)
         .await
         .expect("register a remote pid");
     assert_eq!(
         node._test_monitor_registry_len().await,
-        2,
-        "a remote registration takes a monitor too"
+        1,
+        "the remote registration strands no monitor row for a peer that never \
+         connected"
+    );
+
+    let mut pumped = 0usize;
+    while let Ok(Some(event)) = global.mailbox().try_recv() {
+        global.handle_mailbox_event(event);
+        pumped += 1;
+    }
+    assert!(
+        pumped > 0,
+        "a remote registration takes a monitor too -- the unreachable peer's \
+         noconnection DOWN is the evidence"
+    );
+    assert!(
+        global.whereis_name(&node, &remote_name).await.is_none(),
+        "and the DOWN deleted the registration, as OTP's global does"
     );
 
     global.unregister_name(&node, &name).await;
     assert_eq!(
         node._test_monitor_registry_len().await,
-        1,
-        "unregister_name demonitored the local holder, leaving the remote one"
+        0,
+        "unregister_name demonitored the local holder, the last one left"
     );
 }
