@@ -60,7 +60,12 @@ fn unindexed_atom(a: &ErlAtom) -> Result<AtomIndex, EtfError> {
 /// Convert an `erly_etf::Term` into a `dreamvm_term::Term`, interning atoms
 /// into `atom_table`.
 ///
-/// Returns [`EtfError::UnsupportedTermShape`] for shapes with no DREAM analogue.
+/// # Errors
+///
+/// Returns [`EtfError::UnsupportedTermShape`] for shapes with no DREAM
+/// analogue, [`EtfError::AtomTableCapExceeded`] when an atom in the term does
+/// not fit in `atom_table`, and [`EtfError::Decode`] for a term that is
+/// structurally invalid, such as a map with duplicate keys.
 pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, EtfError> {
     etf_to_dream_with(etf, &intern_into(atom_table), IdentityDecode::raw())
 }

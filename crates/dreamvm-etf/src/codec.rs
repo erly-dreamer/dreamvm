@@ -816,8 +816,18 @@ fn decode_one_term_used_from_prefix(bytes: &[u8]) -> Result<(Term, usize), EtfEr
 /// Decode 131-prefixed external-format bytes into a DREAM term.
 ///
 /// Trailing bytes after the first complete term are silently ignored, matching
-/// OTP's `binary_to_term/1` semantics.  A missing version prefix or truncated
-/// term is still a hard error (`badarg`).
+/// OTP's `binary_to_term/1` semantics.
+///
+/// # Errors
+///
+/// Returns [`EtfError::Decode`] when `bytes` is not a well-formed term: a
+/// missing or wrong version prefix, a truncated body, an unknown tag, or a
+/// duplicate map key. [`EtfError::SizeLimitExceeded`] reports a first term
+/// wider than the 32 MiB default bound. [`EtfError::UnsupportedTermShape`]
+/// reports a valid ETF shape with no DREAM analogue, and
+/// [`EtfError::AtomTableCapExceeded`] an atom the node atom table had no room
+/// for. Every one of these is `badarg` at the BIF tier, except the atom-table
+/// cap, which is `system_limit`.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_1` ->
 /// `dec_term`; OTP ignores the remaining bytes after a successful decode.
