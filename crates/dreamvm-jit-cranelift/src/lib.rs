@@ -49,8 +49,19 @@
 //!
 //! - [`run_or_interpret`] compiles (if needed) and runs one function, falling
 //!   back to the interpreter on any failure.
-//! - [`leaf_jit_factory`] builds the per-thread hook the interpreter drives
-//!   (requires the `unsafe-jit` feature).
+// `leaf_jit_factory` is re-exported only under `unsafe-jit`. Linking it
+// unconditionally makes `cargo doc` on the default feature set emit
+// "unresolved link to `leaf_jit_factory`", so the bullet carries the link in
+// the build where the item exists and plain code text in the one where it
+// does not.
+#![cfg_attr(
+    feature = "unsafe-jit",
+    doc = "- [`leaf_jit_factory`] builds the per-thread hook the interpreter drives\n  (requires the `unsafe-jit` feature)."
+)]
+#![cfg_attr(
+    not(feature = "unsafe-jit"),
+    doc = "- `leaf_jit_factory` builds the per-thread hook the interpreter drives\n  (requires the `unsafe-jit` feature)."
+)]
 //! - [`JitCompiler`] lowers IR regions to Cranelift IR and native code.
 //! - [`JitCache`] maps exact module generations to compiled or
 //!   interpreter-only outcomes.

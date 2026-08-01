@@ -46,6 +46,7 @@ mod shims_impl {
         BifRef, BinaryMatchContext, OffHeapTerm, ReprView, Term,
         fixnum::{FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, SMALL_TAG, TAG_MASK, TAG_SHIFT},
     };
+    use smallvec::SmallVec;
 
     use crate::frame::{
         JITFRAME_DEOPT, JITFRAME_EXCEPTION, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_CONTINUE,
@@ -2570,7 +2571,10 @@ mod shims_impl {
         let pairs: &[u64] =
             unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
         // Resolve all values first (all-or-nothing); no writes until all found.
-        let mut resolved: Vec<Term> = Vec::with_capacity(count);
+        // Inline-backed, matching the interpreter's `get_map_elements_commit`:
+        // a narrow match (the common case) resolves with no heap traffic at
+        // all, and only a rare wide (>8-key) match spills.
+        let mut resolved: SmallVec<[Term; 8]> = SmallVec::with_capacity(count);
         match m.view() {
             ReprView::Map(sm) => {
                 let entries = sm.as_slice();
@@ -2723,7 +2727,8 @@ mod shims_impl {
         let pairs: &[u64] =
             unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
         // Resolve all fields first (all-or-nothing); no writes until all found.
-        let mut resolved: Vec<Term> = Vec::with_capacity(count);
+        // Inline-backed for the same reason as `shim_get_map_elements`.
+        let mut resolved: SmallVec<[Term; 8]> = SmallVec::with_capacity(count);
         for i in 0..count {
             let field = unsafe { decode_operand(frame, pairs[2 * i]) };
             match field.as_atom().and_then(|a| record.field(a)) {
@@ -2876,7 +2881,11 @@ mod shims_impl {
         // Decode the update list into (field_atom, value) pairs, mirroring the
         // interpreter's `operand_atom` + `eval_operand`. A non-atom field -> deopt
         // (the interpreter re-run raises `badrecord`).
-        let mut supplied: Vec<(dreamvm_term::AtomIndex, Term)> = Vec::with_capacity(count);
+        // Inline-backed: a record update names a handful of fields, so the
+        // decode costs no heap traffic. `build_created_record` /
+        // `build_updated_record` take a slice, which `SmallVec` derefs to.
+        let mut supplied: SmallVec<[(dreamvm_term::AtomIndex, Term); 8]> =
+            SmallVec::with_capacity(count);
         if count != 0 {
             // SAFETY: updates_ptr is a pinned flat `[field_enc, val_enc, ...]`
             // slice (2*count u64) kept alive in `_pinned_encodings`.

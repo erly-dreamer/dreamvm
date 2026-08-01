@@ -78,8 +78,10 @@ harness = false
 
 [features]
 # Enable actual JIT execution (unsafe: requires transmute for function pointer
-# and raw pointer operations). Off by default per ADR 0009. Enable for
-# benchmarks and integration tests once benchmark evidence is collected.
+# and raw pointer operations). Off by default for this crate on its own, per
+# ADR 0009's opt-in posture. ADR 0024 recorded that the evidence gate is met
+# and flipped it ON in `dreamvm-cli`'s default feature set, so the shipped
+# binary executes native code and the flag's remaining role there is opt-OUT.
 # The JIT *compilation* path (Cranelift IR generation) is always safe; only
 # the *execution* step (calling the generated native code) requires this gate.
 # Enables the interpreter's S7 live-wiring seam so `CraneliftLeafJit` can
