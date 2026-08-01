@@ -610,6 +610,13 @@ impl NativeDiagnosticArtifactKey {
     }
 
     /// Decode the complete persistent key for standalone inspection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stored canonical bytes do not decode. They are validated
+    /// when the carrier is constructed and are not reachable for mutation
+    /// afterwards, so this is an invariant break inside the type rather than
+    /// anything a caller can provoke.
     pub fn decode_key(&self) -> PersistentArtifactKey {
         PersistentArtifactKey::decode_canonical(&self.canonical_bytes)
             .expect("diagnostic artifact key is validated at construction")
@@ -643,6 +650,12 @@ pub struct NativeDiagnosticProducerIdentity {
 
 impl NativeDiagnosticProducerIdentity {
     /// Capture exact producer dimensions for one raw-BEAM source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the raw-BEAM identity and dimensions do not form a persistent
+    /// key. A `RawBeam` source always does, so reaching this means the key's
+    /// construction rules changed without this call site following.
     pub fn new(raw_beam: RawBeamSha256, dimensions: ArtifactDimensions) -> Self {
         let key = PersistentArtifactKey::try_new(BeamSourceIdentity::RawBeam(raw_beam), dimensions)
             .expect("raw BEAM identity always constructs a persistent key carrier");
@@ -670,6 +683,12 @@ impl NativeDiagnosticProducerIdentity {
     }
 
     /// Recover the complete producer dimensions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stored canonical contract does not decode, on the same
+    /// terms as [`NativeDiagnosticArtifactKey::decode_key`]: it is validated
+    /// at construction and immutable thereafter.
     pub fn dimensions(&self) -> ArtifactDimensions {
         PersistentArtifactKey::decode_canonical(&self.canonical_contract)
             .expect("diagnostic producer contract is validated at construction")
@@ -1065,6 +1084,16 @@ impl std::error::Error for NativeDiagnosticError {}
 
 impl NativeDiagnosticRecord {
     /// Encode this record into the deterministic native diagnostic format.
+    ///
+    /// # Errors
+    ///
+    /// Validates before encoding, so every error describes the record rather
+    /// than the encoding. Returns [`NativeDiagnosticError::Noncanonical`]
+    /// naming the offending field when a record carries a shape the format
+    /// cannot represent canonically -- a definition whose source is not a raw
+    /// BEAM identity, an empty symbol, a navigation record inconsistent with
+    /// its entry label, or provenance whose backend, product and comparison
+    /// artifact do not agree.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, NativeDiagnosticError> {
         self.validate()?;
         let mut output = Vec::new();
@@ -1088,11 +1117,31 @@ impl NativeDiagnosticRecord {
     }
 
     /// Decode one strict native diagnostic record using default bounds.
+    ///
+    /// # Errors
+    ///
+    /// Every error [`Self::decode_with_limits`] can return, under
+    /// [`NativeDiagnosticDecodeLimits::default`].
     pub fn decode(bytes: &[u8]) -> Result<Self, NativeDiagnosticError> {
         Self::decode_with_limits(bytes, NativeDiagnosticDecodeLimits::default())
     }
 
     /// Decode one strict native diagnostic record under explicit bounds.
+    ///
+    /// # Errors
+    ///
+    /// Fails loud on any shape the format does not describe rather than
+    /// decoding what it can. Returns
+    /// [`NativeDiagnosticError::RecordTooLarge`] when the input exceeds
+    /// `limits`, [`NativeDiagnosticError::InvalidMagic`] when the leading
+    /// bytes are not the diagnostic magic,
+    /// [`NativeDiagnosticError::UnsupportedEncodingVersion`] and
+    /// [`NativeDiagnosticError::UnsupportedSchemaVersion`] for versions this
+    /// build does not implement, and
+    /// [`NativeDiagnosticError::TrailingBytes`] when bytes remain after a
+    /// complete record. Field decoding additionally surfaces `Truncated`,
+    /// `NonzeroReserved`, `UnknownTag`, `LimitExceeded`, `InvalidUtf8`,
+    /// `InvalidArtifactKey`, `InvalidProducerIdentity` and `DigestMismatch`.
     pub fn decode_with_limits(
         bytes: &[u8],
         limits: NativeDiagnosticDecodeLimits,

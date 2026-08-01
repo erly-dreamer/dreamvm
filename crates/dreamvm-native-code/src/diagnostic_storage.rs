@@ -59,6 +59,12 @@ impl fmt::Display for NativeDiagnosticFileName {
 /// products distinguish the presence and value of a comparison artifact.
 /// Rejection names retain the same identity dimensions except for role, which
 /// schema 1 rejection records do not carry.
+///
+/// # Errors
+///
+/// Returns [`NativeDiagnosticStorageError::InvalidRecord`] when the record
+/// does not canonicalise -- the name is derived from the canonical form, so a
+/// record that cannot produce one has no deterministic name to derive.
 pub fn native_diagnostic_file_name(
     record: &NativeDiagnosticRecord,
 ) -> Result<NativeDiagnosticFileName, NativeDiagnosticStorageError> {
@@ -86,6 +92,16 @@ pub struct NativeDiagnosticDirectory {
 
 impl NativeDiagnosticDirectory {
     /// Open an existing sidecar directory without creating any path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeDiagnosticStorageError::EmptyDirectoryPath`] for an
+    /// empty path, [`NativeDiagnosticStorageError::InspectDirectory`] when the
+    /// path cannot be stat-ed, and
+    /// [`NativeDiagnosticStorageError::NotDirectory`] when it resolves to
+    /// something that is not a directory. A missing directory is an error
+    /// here rather than a silent create: [`Self::create`] is the only entry
+    /// point that makes a path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NativeDiagnosticStorageError> {
         let root = validate_directory_path(path.as_ref())?;
         validate_existing_directory(&root)?;
@@ -96,6 +112,17 @@ impl NativeDiagnosticDirectory {
     }
 
     /// Explicitly create a sidecar directory and any missing parents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeDiagnosticStorageError::EmptyDirectoryPath`] for an
+    /// empty path and [`NativeDiagnosticStorageError::CreateDirectory`] when
+    /// the directory or one of its parents cannot be created. The created
+    /// path is then validated as [`Self::open`] validates an existing one, so
+    /// [`NativeDiagnosticStorageError::InspectDirectory`] and
+    /// [`NativeDiagnosticStorageError::NotDirectory`] remain reachable -- a
+    /// path that exists as a non-directory fails here rather than being
+    /// replaced.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, NativeDiagnosticStorageError> {
         let root = validate_directory_path(path.as_ref())?;
         fs::create_dir_all(&root).map_err(|source| {
@@ -120,6 +147,19 @@ impl NativeDiagnosticDirectory {
     ///
     /// An identical existing payload is an idempotent success. A different
     /// payload at the same exact identity fails closed and remains unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeDiagnosticStorageError::InvalidRecord`] when the record
+    /// does not canonicalise, and
+    /// [`NativeDiagnosticStorageError::RecordTooLarge`] when its canonical
+    /// payload exceeds `NATIVE_DIAGNOSTIC_STORAGE_MAX_RECORD_BYTES`. Both are
+    /// checked before anything touches the filesystem. Publication then
+    /// surfaces [`NativeDiagnosticStorageError::WriteTemporary`] and
+    /// [`NativeDiagnosticStorageError::SyncTemporary`] for the staged payload,
+    /// and the link and directory-sync failures of the atomic rename. A
+    /// different payload already stored under the same identity fails closed
+    /// and leaves the existing file untouched, rather than overwriting it.
     pub fn persist(
         &self,
         record: &NativeDiagnosticRecord,

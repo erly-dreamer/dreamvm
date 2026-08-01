@@ -1455,6 +1455,17 @@ impl JitCompiler {
     ///
     /// Existing compilation APIs always pass `None` to the shared inner path,
     /// so normal compilation pays only that option branch.
+    ///
+    /// # Errors
+    ///
+    /// The same set as [`Self::compile_function`], since the diagnostic
+    /// collection rides the shared inner path rather than adding failure
+    /// modes of its own: [`JitError::FunctionNotFound`] when the function is
+    /// absent, [`JitError::UnsupportedOpcode`] when an instruction cannot be
+    /// lowered safely, [`JitError::FinalizePanicked`] when Cranelift's
+    /// relocation pass panics (which also poisons the compiler), and
+    /// [`JitError::CompilerPoisoned`] once a prior finalize panic has poisoned
+    /// it. A diagnostic that cannot be recorded does not fail the compile.
     pub fn compile_function_with_diagnostics(
         &mut self,
         module: &DreamModule,
