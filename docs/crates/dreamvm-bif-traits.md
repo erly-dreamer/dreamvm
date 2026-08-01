@@ -103,7 +103,7 @@ thread-local marker.
 `ExportLookup` is the per-Scheduler view of the loaded-module export
 table that `erlang:function_exported/3` queries, and (via the
 `*_functions` methods) the full function set `erlang:trace_pattern/3`
-enumerates for its match COUNT -- the exported subset for the default
+enumerates for its match COUNT: the exported subset for the default
 `global` scope, all functions for `[local]` / `[call_count]`. It lives
 here (layer 5) so `dreamvm-process` (layer 6) can hold an
 `Arc<dyn ExportLookup>` without depending on `dreamvm-bif-erlang` (a
@@ -174,8 +174,8 @@ at its single call site where the concrete `P` is known.
 
 `Env<'e, 'a, Proc: BifProcess>` (`src/env.rs`) is the native-BIF call context
 of the NIF-1 boundary (ADR 0025). It is a plain forwarder over
-`(proc: &'e mut Proc, ctx: &'e mut Proc::Ctx<'a>, caller: Pid)` -- the process
-context parts used by the native dispatch path -- and exposes:
+`(proc: &'e mut Proc, ctx: &'e mut Proc::Ctx<'a>, caller: Pid)` (the process
+context parts used by the native dispatch path) and exposes:
 reduction charging (`charge`), exception recording (`set_exception`),
 self-identity (`self_pid`, read from the stored `caller`), the yield check
 (`should_yield`), fresh VM reference allocation (`make_ref`), `apply` (re-enter dispatch for a user fun, the
@@ -229,7 +229,7 @@ atoms, messages, or other external side effects.
 
 The runtime hooks are DEFAULTED methods ON `BifProcess`, then forwarded by
 `Env` and the object-safe `EnvOps` facade, because
-at layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name its
+at layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type: `Env` cannot name its
 `ProcessTable` or call `.deliver_send`. Only `dreamvm-interp` (which sets
 `Ctx = ProcessBifCtx`) can drive a verb; it overrides each one to route through
 `ctx.table`, using the process's own `self.pid` only for effects whose BEAM
@@ -261,7 +261,7 @@ and the original relationship effects.
 `spawn` is deliberately NOT a verb: native-process spawn semantics (MFA vs
 native closure, run-queue fairness) belong to the NativeProcess process-tier
 chunk (substrate change #3 in `docs/perf/experiments/nif-abi.md`), which has no
-NIF-1 consumer and no settled shape -- a spawn verb now would be a costume.
+NIF-1 consumer and no settled shape: a spawn verb now would be a costume.
 
 Application-environment reads return `Result<Option<Term>,
 AppEnvLookupError>`. `Ok(None)` means the key is genuinely unset. Atom-table,
@@ -323,13 +323,13 @@ the host-runtime registration adapter owns that policy.
     first). OTP source: `erts/emulator/beam/emu/bif_instrs.tab:227-246`
     (`c_p->fcalls = FCALLS - 1;` before the call); `erts/emulator/beam/
     bif.h:230-233` (`BIF_ERROR` sets `freason`, returns `THE_NON_VALUE`,
-    and does NOT touch `fcalls` -- the error path keeps the pre-charged
+    and does NOT touch `fcalls`: the error path keeps the pre-charged
     base cost, it is not refunded).
 
   - **Guard-BIF vs body-BIF base cost.** Guard BIFs are free: C BEAM's
     `CALL_GUARD_BIF` restores `c_p->fcalls = FCALLS` with no decrement,
     while body BIFs pay the `-1` base. This is an opcode-level distinction
-    (which dispatch path invokes the BIF -- `GcBif*`/guard vs
+    (which dispatch path invokes the BIF: `GcBif*`/guard vs
     `CallExt*`/body), NOT a property of the BIF or a multiplier value.
     The trait currently has no `is_guard` flag and no base-cost hook; the
     intended shape is a `charge_bif_call_base(is_guard: bool)` method that
@@ -342,7 +342,7 @@ the host-runtime registration adapter owns that policy.
 
   - **The `COST_MULTIPLIER_DENOMINATOR = 0` "free BIF" sentinel conflates
     two things.** Zeroing the denominator currently means "free BIF", but
-    guard/body is the opcode-level distinction above -- not a multiplier
+    guard/body is the opcode-level distinction above, not a multiplier
     property. A zero denominator also zeroes the variable
     `BUMP_REDS`-equivalent costs, which is wrong: pool scaling should
     apply only to the variable per-work cost, never to the fixed base 0/1.
@@ -376,9 +376,9 @@ the host-runtime registration adapter owns that policy.
 
 ## Dependencies
 
-- `dreamvm-term` -- for the `Term` type referenced in macro output.
-- `dreamvm-error` -- for `Exception` referenced in `BifProcess::set_exception`.
-- `erly-symbols` -- for the canonical `Atom` identity the
+- `dreamvm-term`: for the `Term` type referenced in macro output.
+- `dreamvm-error`: for `Exception` referenced in `BifProcess::set_exception`.
+- `erly-symbols`: for the canonical `Atom` identity the
   `ExportLookup` trait keys on (interned, pointer-hashed per ADR 0004;
   DREAM wraps but never forks this type).
 
@@ -413,7 +413,7 @@ hooks; the impls are runtime crates that have their own I/O posture.
 
 ## Open questions
 
-- **Trait surface evolution** -- the process BIFs shipped; `BifProcess` grew the
+- **Trait surface evolution**: the process BIFs shipped; `BifProcess` grew the
   `apply_fun` surface at v0.4. Further growth (e.g. `charge_bif_call_base`
   for the deferred reduction-cost model) lands per-method as part of the
   v0.6 reduction-cost sub-project. See the reduction-cost deferred section

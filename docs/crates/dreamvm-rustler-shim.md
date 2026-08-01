@@ -10,7 +10,7 @@ profile below. The supported identity/ETF profile and permanent semantic
 boundaries are named explicitly. A DREAM build injects a Cargo
 `[patch.crates-io] rustler = { path = <this crate> }`, redirecting a crate that
 depends on `rustler` to the shim. The same native source then runs on stock
-BEAM (real `rustler`) and on DREAM (this shim) -- the dual-run adoption path for
+BEAM (real `rustler`) and on DREAM (this shim): the dual-run adoption path for
 performance-NIF authors (run the suite against DREAM for its clustering/clock
 superpowers while keeping BEAM in production).
 
@@ -34,7 +34,7 @@ Two crates, one substrate:
   per crate. It also derives Rustler's five product codecs and three enum
   codecs: maps, tuples, records, Elixir structs and exceptions, unit enums,
   tagged enums, and untagged newtype enums. ADR 0003 keeps `#[bif]` as *the*
-  BIF surface -- these macros are a pre-processor emitting ordinary `#[bif]`
+  BIF surface: these macros are a pre-processor emitting ordinary `#[bif]`
   and codec impls, wearing Rustler's names.
 - `rustler` (this facade): re-exports the macros and codec types. Its hidden
   `__private` module contains a purpose-built generated-code ABI rather than
@@ -78,7 +78,7 @@ lane.
 
 Stock BEAM runs a Rustler crate by loading its `.so`; the wrapper's `-on_load`
 calls `erlang:load_nif(Basename, _)` and commits only when it returns `ok`.
-DREAM loads no `.so` -- the functions are `#[bif]`s compiled into the build --
+DREAM loads no `.so` (the functions are `#[bif]`s compiled into the build),
 so it must answer that `load_nif` some other way. The curated OTP-NIF
 replacements register a basename-keyed `NifInterception` that lists every
 `*_BIF` and is answered by `.so` basename. The shim cannot: `init!("Mod")`
@@ -120,7 +120,7 @@ borrowing an active generation.
 
 Shipped (the common performance-NIF profile the ported NIFs use):
 
-- `Binary<'a>` -- a call-scoped byte view plus its rooted source term. Direct
+- `Binary<'a>`: a call-scoped byte view plus its rooted source term. Direct
   binary decoding borrows the term backing. Iodata decoding roots flattened
   bytes as a new binary term for `to_term`, `From<Binary> for Term`, and
   encoding, matching Rustler 0.37.4. It dereferences to `[u8]` and supports the safe
@@ -135,11 +135,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   remain whole-byte-only. The same-source corpus checks exact `badarg` rejection
   on copied 511-bit and retained 513-bit values, so classification cannot leak
   a partial value into the byte-slice body.
-- `OwnedBinary` -- an owned mutable BEAM binary with the safe Rustler
+- `OwnedBinary`: an owned mutable BEAM binary with the safe Rustler
   allocation, resize, conversion, release, collection, borrow, equality, and
   hash surface. Raw construction is declined; unchecked subbinary construction
   is absent under the safe-Rust policy.
-- `NewBinary<'call>` -- a mutable builder tied to one normal or dirty NIF
+- `NewBinary<'call>`: a mutable builder tied to one normal or dirty NIF
   call. Source fills its slice and consumes it into `Binary<'call>` or
   `Term<'call>`; DREAM
   freezes and roots immutable bytes only at that conversion boundary. A
@@ -147,7 +147,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   currently copies completed nonempty bytes into the immutable term
   representation, so portable source must initialize bytes and must not rely
   on zero-copy or ERTS small-binary placement.
-- `Term<'call>` -- a public `Copy`, invariant handle into one safe normal-call,
+- `Term<'call>`: a public `Copy`, invariant handle into one safe normal-call,
   dirty-worker, or initialization-callback arena, not a re-export of DREAM's
   owning term. `get_env`, lifetime-generic same-arena `in_env`, `TermType`
   inspection, predicates, and safe list, tuple, map, binary, and iodata helpers
@@ -191,7 +191,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   list is truthy. `Atom == Term` is supported in Rustler's one direction, and
   the reverse comparison is deliberately a compile error.
   Fidelity gap: Rustler's `Atom` is `Copy` (a term handle), DREAM's is an
-  `Arc<str>`, so the shim's is `Clone` -- the `atoms!` common case (an accessor
+  `Arc<str>`, so the shim's is `Clone`: the `atoms!` common case (an accessor
   per use site) is unaffected. Ordinary process calls support `to_term`,
   `from_term`, Latin-1 `from_str` / `from_bytes` / `try_from_bytes`, and
   `Term::atom_to_string`. `types::elixir_struct::{make_ex_struct,
@@ -203,7 +203,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   upstream's `atoms!`, `Atom::{from_str,from_bytes,try_from_bytes}`, and
   `Term::atom_to_string` surface rather than a DREAM-only constructor or text
   accessor.
-- `Error`, `NifResult`, and `Return<'call>` -- normal NIFs and dirty codecs
+- `Error`, `NifResult`, and `Return<'call>`: normal NIFs and dirty codecs
   match Rustler's semantic `NifReturnable` outcomes. `BadArg` raises `error:badarg`; `Atom`
   returns the named atom; `RaiseAtom` raises it; `RaiseTerm(Box<dyn Encoder>)`
   raises the encoded payload; and `Term(Box<dyn Encoder>)` returns

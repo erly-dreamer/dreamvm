@@ -75,7 +75,7 @@ and refreshes the BEAM-visible peer snapshot.
 Both directions of the listen flag are applied. Clearing it drops the listener;
 setting it again re-binds the address the node was last told to serve. That
 re-bind takes a fresh identity incarnation, so it only proceeds while no peer
-holds an identity from the outgoing one -- the same constraint OTP imposes by
+holds an identity from the outgoing one: the same constraint OTP imposes by
 having no runtime `dist_listen` switch at all, only a `net_kernel` restart that
 disconnects every peer first. A re-bind that cannot proceed is logged with its
 reason rather than dropped silently.
@@ -312,7 +312,7 @@ BEAM and therefore needs both a native callback handle and a scheduler that is
 being driven while the callback is outstanding.
 
 A custom module sees OTP's argument shapes. `Name` is an atom on the listen
-path -- `listen_port_please/2` as well as `register_node/3` -- because
+path (`listen_port_please/2` as well as `register_node/3`) because
 `net_kernel` converts it once before `Mod:listen(Name, Host)`; it is a list on
 the setup path, where `inet_tcp_dist:splitnode/3` produces it. A
 `listen_port_please/2` answer of `{ok, 0}` means the module has no opinion, so
@@ -463,8 +463,8 @@ cancelled or panicked blocking task.
 member from another (one side fanouts `nodedown`; the peer observes the closed
 link on its next drive) without stopping either VM, so a third member bridging
 the two stays connected to both. `partition` severs every link crossing between
-two groups. `heal` reconnects every severed link -- both ends observe `nodeup`
--- and re-verifies the full mesh; `severed_links` reports the current set. The
+two groups. `heal` reconnects every severed link (both ends observe `nodeup`)
+and re-verifies the full mesh; `severed_links` reports the current set. The
 cluster runs no reconnect timer, so a severed link stays down until `heal`.
 
 `LocalCluster` also exposes frame-level inbound message faults:
@@ -479,9 +479,9 @@ no cost there.
 
 Connection-level partition/heal is built on `DreamNode::disconnect_and_fanout`
 and `connect`; frame faults are a receiver-side simulation. Byte-level
-corruption, a time-based `delay`, and a TCP-free in-memory transport are not here
--- they need the pluggable-transport trait (testing-experience.md pillar 2, the
-cross-cutting increment).
+corruption, a time-based `delay`, and a TCP-free in-memory transport are not
+here: they need the pluggable-transport trait (testing-experience.md pillar 2,
+the cross-cutting increment).
 
 ### Drive loop and routing
 

@@ -63,14 +63,14 @@ Behavior must match the `lists` module from the OTP version pinned in
 - `zipwith/3` and `zipwith3/4` do not validate the fun up front. OTP's first
   clause matches on the lists alone and then *calls* the fun, so a non-fun
   raises `{badfun, F}` and a wrong-arity fun raises `{badarity, {F, Args}}`.
-  `function_clause` is reached only when the lists run out -- together with a
+  `function_clause` is reached only when the lists run out: together with a
   fun of the wrong arity (the terminating clause's `is_function(F, N)` guard),
   or at different times. The length comparison therefore happens *after* the
   common prefix has been walked, not before.
 - `is_integer(N)` is true for bignums, so a positive bignum key position enters
   the `key*` clauses rather than failing their head guard: the inner
   `element(N, H) == Key` guard then fails for every element and the observable
-  result is "no tuple matches". `keysort/2` follows the same split -- 0/1
+  result is "no tuple matches". `keysort/2` follows the same split: 0/1
   elements return verbatim, two or more reach `element/2` and raise `badarg`.
 - `concat/1` converts a bignum element through `integer_to_list/1` like any
   other integer, because its `thing_to_list/1` clause guards on `is_integer(X)`
@@ -78,7 +78,7 @@ Behavior must match the `lists` module from the OTP version pinned in
 - `seq/2,3` bound a sequence by element *count*, never by endpoint magnitude:
   OTP's arithmetic is arbitrary precision, so `seq(1 bsl 70, (1 bsl 70) + 2)`
   is an ordinary three-element list of bignums. A count DREAM cannot build, and
-  a non-negative bignum `duplicate/2` count, raise `system_limit` -- the BEAM
+  a non-negative bignum `duplicate/2` count, raise `system_limit`: the BEAM
   error for "cannot allocate", not `badarg`, which would misreport a guard
   failure.
 

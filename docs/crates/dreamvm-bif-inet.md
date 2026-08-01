@@ -183,8 +183,8 @@ descriptor, and `gen_tcp:listen` / `gen_udp:open` set it on the socket before
 `bind`, so two listeners or datagram sockets can share a port exactly as under
 OTP. The default no-`reuseport` open keeps the plain `bind` fast path.
 `getopts([multicast_ttl | multicast_loop])` reads the live `IP_MULTICAST_TTL` /
-`IP_MULTICAST_LOOP` values for both transports. As in OTP's inet driver -- which
-reads these at `IPPROTO_IP` with no socket-type or family branch -- the read
+`IP_MULTICAST_LOOP` values for both transports. As in OTP's inet driver (which
+reads these at `IPPROTO_IP` with no socket-type or family branch), the read
 succeeds on TCP and IPv6 descriptors too, returning the IPv4 defaults (TTL 1,
 loop on) rather than `{error, einval}`.
 
@@ -315,19 +315,19 @@ claims that the behavior is permanently out of scope.
   `packet_size`, `header`, `line_delimiter`) drive real behavior. The remaining
   accepted options are stored and round-tripped by `getopts` but have no effect,
   classified:
-  - `buffer` -- *faithful, not a gap*: OTP's `buffer` is the inet driver's
+  - `buffer` (*faithful, not a gap*): OTP's `buffer` is the inet driver's
     userspace read-buffer size with no kernel syscall; DREAM reads into Tokio's
     buffers and round-trips the value, matching OTP's observable behavior.
-  - `delay_send` -- a driver-local send-batching hint; no kernel syscall in OTP
+  - `delay_send`: a driver-local send-batching hint; no kernel syscall in OTP
     either and no correctness divergence. Faithful application against a Tokio
     stream has no clean equivalent (sub-follow-on, low value).
-  - `high_watermark` / `low_watermark` -- the driver's busy-port send-queue flow
+  - `high_watermark` / `low_watermark`: the driver's busy-port send-queue flow
     control. Modeling them needs a busy-port backpressure model DREAM does not
     have (sub-follow-on, design-gated).
-  - `{deliver, port}` -- the one genuinely observable divergence: OTP active-mode
+  - `{deliver, port}`: the one genuinely observable divergence. OTP active-mode
     delivers `{S, {data, Data}}`, DREAM only models the `{tcp, S, Data}` `term`
     shape. Rejecting it is wrong (OTP accepts it); the fix is the alternate
-    delivery shape in `dreamvm-resources` (`socket_delivery.rs`) -- a cross-crate
+    delivery shape in `dreamvm-resources` (`socket_delivery.rs`): a cross-crate
     sub-follow-on.
 
   The modern `socket` host is already apply-or-reject (unsupported setopts return
@@ -432,12 +432,12 @@ claims that the behavior is permanently out of scope.
   Two residuals remain: a `Length > 0` receive that reads a partial chunk,
   would-blocks, then reads more bytes and hits an errno in a *single*
   subsequent NIF call can report the errno for that call's own bytes but wrap
-  the earlier would-block chunk one level deeper than OTP -- a bounded edge of
+  the earlier would-block chunk one level deeper than OTP: a bounded edge of
   an already-pathological interleaving. And a peer that is itself a DREAM
   process can only drive a graceful FIN (`{error, closed}`) on `close`, never a
   RST: tokio's split write half sends `shutdown(SHUT_WR)` on drop, so DREAM's
   `close` ignores `SO_LINGER {true, 0}` (should send RST). Fixing the latter
-  needs the split write half to skip its FIN-on-drop under an abortive close --
+  needs the split write half to skip its FIN-on-drop under an abortive close:
   a separate `close` follow-on, tracked in the parity register.
 - `recvmsg`, `recvmmsg`, and `sendmsg` are implemented for datagram sockets,
   including the IPv6 ancillary-control delivery and encoding above, the `#{iov,

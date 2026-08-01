@@ -102,13 +102,13 @@ OTP's file layout exactly:
   representations raise `system_limit` after sign and leading-zero handling.
   `binary:copy/2` reads its count with OTP's `term_to_Uint` bound (up to
   `2^64 - 1`; wider is `badarg`) and raises `system_limit` when the result's
-  bit length would reach `ERTS_UINT_MAX` -- never a wrapped length or an
+  bit length would reach `ERTS_UINT_MAX`, never a wrapped length or an
   allocator abort. Every `crc32*` / `adler32*` integer argument, including the
   `Len2` of the `*_combine/3` pair, must fit 32 unsigned bits.
   `adler32_combine/3` short-circuits `Len2 = 0` to `Adler1`, because zlib's
   `adler32_combine_` folds `(adler2 & 0xffff) - 1` in unconditionally and OTP
   carries an explicit C workaround for it; `crc32_combine/3` needs no such
-  shortcut. `erlang:decode_packet/3` requires a whole-byte binary subject --
+  shortcut. `erlang:decode_packet/3` requires a whole-byte binary subject:
   OTP guards `is_bitstring/1` and then byte alignment, so both `[]` and a
   partial-byte bitstring are `badarg`. `is_integer/1` is true for bignums, so
   an argument guarded that way is *entered* rather than rejected, and what the
@@ -148,7 +148,7 @@ OTP's file layout exactly:
   `erlang:system_monitor/1,2` and `erts_internal:system_monitor/3` share one
   body, because in OTP the first two funnel through the third. Its two clearing
   paths are easy to miss: `undefined` is a legal *receiver*, and so is an empty
-  option list whatever the receiver -- and because clearing rewrites both
+  option list whatever the receiver. Because clearing rewrites both
   arguments before the validation loop runs, neither the receiver nor the
   options are checked once clearing is selected. `erlang:system_monitor/1`'s
   tuple clause does not require a pid either, so `{undefined, Options}` clears.
@@ -370,7 +370,7 @@ and `arg_eos_behavior` is total: its catch-all clause raises a descriptor atom
 (`bad_compression_level`, `bad_compression_method`, `bad_windowbits`,
 `bad_memlevel`, `bad_compression_strategy`, `bad_flush_mode`,
 `bad_eos_behavior`) naming the offending option, and a non-atom is not a
-special case -- it reaches the same clause an unrecognised atom does.
+special case: it reaches the same clause an unrecognised atom does.
 `deflateInit/6` validates in the wrapper's argument order, so the first invalid
 option is the one that names itself.
 

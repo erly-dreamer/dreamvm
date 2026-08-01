@@ -193,7 +193,7 @@ handle runs the one destination-aware iterative transfer before queueing the
 existing `HostOp::OffVmSend`; a retained native term therefore does not become
 a raw term and get detached a second time on the blocking path.
 An awaiting dispatch takes its capacity wait before it deposits anything, so a
-caller that gives up mid-wait -- a timeout, a cancelled task -- leaves no
+caller that gives up mid-wait (a timeout, a cancelled task) leaves no
 completion sender in the eval registry. The reservation it acquires completes
 synchronously, so the deposit and the queue happen with no suspension point
 between them and the drain still always finds the sender.

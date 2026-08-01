@@ -165,7 +165,7 @@ application has no plain `ebin` directory, the `.ez` fallbacks
 Callers can inspect or mutate the path with `get_path`, `add_patha`,
 `add_pathz`, `add_paths`, `set_path`, `replace_path`, and `del_path`.
 `del_path` tries both of OTP's `del_path1/5` tests against every entry in path
-order -- application name, then exact directory -- and removes the first entry
+order (application name, then exact directory) and removes the first entry
 satisfying either, so a name and a directory are not disjoint argument forms.
 `is_valid_path_entry` is the `code_server:check_path/1` predicate the BIF layer
 gates `code:add_path/1`, `code:add_paths/1`, and `code:set_path/1` on; it
@@ -196,7 +196,7 @@ lives at its end, so serving one member needs the whole container; reading and
 reparsing it per module made resolving an application's own modules quadratic
 in the archive. A cached container is reused only while its length and
 modification time are unchanged, so replacing an archive is picked up on the
-next lookup -- OTP's `erl_prim_loader` keeps the same handle but requires the
+next lookup: OTP's `erl_prim_loader` keeps the same handle but requires the
 user to reset the code path after replacing an archive on disk, and DREAM does
 not. The escript primary archive is likewise parsed once per `where_is_file`
 call rather than once per candidate `ebin` directory.
@@ -358,8 +358,8 @@ the verified range warns but does not reject the module.
 A wrapper's version comes from its `vsn` attribute in either shape the compiler
 produces: a charlist stored verbatim (`-vsn("1.2.3")`) or a one-element list
 wrapping a binary, which is what `-vsn(<<"1.2.3">>)` and every Elixir
-`@vsn "1.2.3"` compile to. Shapes that are not version text -- the MD5 integer
-a module without a `-vsn` directive carries, a non-UTF-8 binary -- yield no
+`@vsn "1.2.3"` compile to. Shapes that are not version text (the MD5 integer
+a module without a `-vsn` directive carries, a non-UTF-8 binary) yield no
 version and no drift verdict, rather than a fabricated one.
 
 This registry is metadata and diagnostics. The interpreter owns the actual

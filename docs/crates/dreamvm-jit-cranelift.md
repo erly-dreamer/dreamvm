@@ -133,10 +133,10 @@ Cache and table drop clear publications first, breaking possible
 binding-to-slot cycles between mutually calling modules. The target is either a
 compiled `ext_callable` callee (installed when that callee compiles) or the
 interpreter trampoline, a Rust function with the generated-function ABI that
-returns the deopt status -- so a not-yet-compiled or non-`ext_callable` callee routes the
-caller through its ordinary whole-region deopt into the live interpreter,
-and the callee's own warmup later upgrades the slot in place. Caller
-admission therefore no longer depends on the callee's compile state; what
+returns the deopt status, so a not-yet-compiled or non-`ext_callable` callee
+routes the caller through its ordinary whole-region deopt into the live
+interpreter, and the callee's own warmup later upgrades the slot in place.
+Caller admission therefore no longer depends on the callee's compile state; what
 may be installed into a slot still does (the external-call contract below).
 `generation` records the code-load epoch at install/reset; the per-site
 epoch guard remains the emitted staleness check because it also bounds the
@@ -144,7 +144,7 @@ cross-thread reload observation window. Retirement (deopt demotion) returns
 the slot to the trampoline in the same step as the graveyard move; an epoch
 clear resets every slot under the new generation. Nested external calls inside
 an inlined local callee still fall to the interpreter. Cross-module calls
-inside a recursion SCC -- in a member body OR in a non-member call-out -- also
+inside a recursion SCC (in a member body OR in a non-member call-out) also
 stay on the interpreter: a call-out's ext-call argument staging can overwrite
 the call-out's input registers before the call, and the recursion deopt path
 re-executes the call from those (now clobbered) registers, so a native
@@ -200,8 +200,8 @@ the cache is cleared because already-generated callers may still reference
 them.
 
 **Recursion call-out ownership (hazard).** A recursion SCC's non-member
-call-outs -- helper functions its native body reaches through a baked `FuncId`
-(e.g. an `[t_atom(A) || A <- L]` comprehension calling `t_atom/1`) -- own
+call-outs, helper functions its native body reaches through a baked `FuncId`
+(e.g. an `[t_atom(A) || A <- L]` comprehension calling `t_atom/1`), own
 separate typed material stores and exact code contexts. The SCC's machine code
 passes the call-out's exact context, so a call-out's `CompiledFunction` must
 outlive the code that calls it. INVARIANT: `insert_compiled_with_siblings` drains only true SCC
@@ -210,7 +210,7 @@ cache entries; non-member call-outs stay owned by the SCC entry's
 `_native_callees`. Draining a call-out into a per-MFA key is a use-after-free
 waiting to happen: two SCCs that share a call-out target (or a standalone leaf
 under the same key) each compile a distinct copy, and the second `insert` would
-drop the first copy's exact binding while the first SCC still calls it --
+drop the first copy's exact binding while the first SCC still calls it,
 surfacing as garbage `#c{}` records (dialyzer `case_clause
 {[],[],[],[]}`) or a `shim_put_tuple` SIGSEGV. This is the second occurrence in
 this family (the first was the `t_atom/1` heap-exit double-wrap). Pinned by

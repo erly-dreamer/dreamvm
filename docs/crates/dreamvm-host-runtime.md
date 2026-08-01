@@ -713,8 +713,8 @@ yet invoke the pg-specific process-exit hook automatically.
 The global host monitors every pid it registers a name for, and its drive loop
 routes the resulting `{'DOWN', ...}` back into the registry so a holder that
 dies without unregistering releases its name. Lookup was already correct
-without that route -- `whereis_name` gates on authoritative liveness and
-reports a dead holder's name as free -- but the registry itself would
+without that route (`whereis_name` gates on authoritative liveness and
+reports a dead holder's name as free), but the registry itself would
 otherwise retain the entry for the node's lifetime. The host binds its
 registry identity to the supervisor process's pid, so those monitors deliver
 into a mailbox the drive loop reads.

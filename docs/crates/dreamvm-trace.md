@@ -18,7 +18,7 @@ scheduler share the trace model without depending upward on a VM-aware crate.
 
 Three modules, all pure (no per-VM container, no I/O):
 
-- `flags` -- the `F_TRACE_*` / timestamp-type bitmask constants (mirroring OTP's
+- `flags`: the `F_TRACE_*` / timestamp-type bitmask constants (mirroring OTP's
   `erl_process.h` layout, with the timestamp-type bits in the low 3 bits) plus
   the flag-name <-> bitmask helpers: `flag_from_atom`, `flags_to_atoms`,
   `ts_type`, and the `TRACEE_FLAGS` / `TRACE_TS_TYPE_MASK` masks. These are the
@@ -26,15 +26,15 @@ Three modules, all pure (no per-VM container, no I/O):
   `Process::flags.trace_flags` (a raw `u32` on the PCB in `dreamvm-process`;
   this crate types the bits, the PCB stores the word).
 
-- `registry` -- the per-MFA match-spec storage and the per-session trace
+- `registry`: the per-MFA match-spec storage and the per-session trace
   registries:
-  - `MatchSpecValue` (`Enable` / `Disable` / `MatchSpec(Term)`) -- the stored
+  - `MatchSpecValue` (`Enable` / `Disable` / `MatchSpec(Term)`): the stored
     per-MFA pattern; the full match spec rides as a `Term` and is evaluated at
     the call site by the L7 interpreter via the shared `dreamvm-ets` TRACE
     dialect.
-  - `MfaKey` -- the `{module, function, arity}` pattern-table key (`arity =
+  - `MfaKey`: the `{module, function, arity}` pattern-table key (`arity =
     u32::MAX` is the wildcard).
-  - `TraceRegistry` -- a session's name (for the `trace:session_info/1`
+  - `TraceRegistry`: a session's name (for the `trace:session_info/1`
     `{Name, Index}` read-back) + pattern table + new-process flags +
     session-level tracer + `call_count` accumulators (`call_count_enabled` +
     `call_count_paused` + `call_counts`) + the per-process tracee membership map.
@@ -42,27 +42,27 @@ Three modules, all pure (no per-VM container, no I/O):
     `ERTS_BPF_COUNT_ACTIVE`: a `pause`d breakpoint stops incrementing but its
     counter stays readable via `trace_info({M,F,A}, call_count)` (what
     `cprof:pause/0` relies on); `false` clears all three.
-  - `SessionMap` -- the per-VM `HashMap<u64, TraceRegistry>`; session 0
+  - `SessionMap`: the per-VM `HashMap<u64, TraceRegistry>`; session 0
     (`SESSION_DEFAULT`) is the legacy `erlang:trace/3` path, IDs >= 1 are
     created/destroyed by `erts_internal:trace_session_create/destroy`.
     Destruction returns the removed registry so the VM owner can retire its
     derived fast-path counters in the same critical section.
-  - `TraceSessionHandle` -- the opaque `ErasedResource` in a strong session
+  - `TraceSessionHandle`: the opaque `ErasedResource` in a strong session
     handle's first tuple slot (the `id` keys into the `SessionMap`).
 
-- `message` -- the pure trace-message builders + the shared verdict/snapshot
+- `message`: the pure trace-message builders + the shared verdict/snapshot
   value types:
-  - `timestamp_term(ts_type)` -- builds the NOW `{MS,S,US}` 3-tuple, the
+  - `timestamp_term(ts_type)`: builds the NOW `{MS,S,US}` 3-tuple, the
     monotonic bare integer, or the strict-monotonic `{Time, Unique}` 2-tuple
     (OTP `write_timestamp`).
-  - `finish_trace_message(elems, ts_type)` -- the single chokepoint every emit
+  - `finish_trace_message(elems, ts_type)`: the single chokepoint every emit
     helper routes through: appends the timestamp and flips the head atom
     `trace` -> `trace_ts` when a timestamp flag is set (matching the default
     tracer NIF).
-  - `CallTraceDecision` -- the per-call match-spec verdict (emit / message /
+  - `CallTraceDecision`: the per-call match-spec verdict (emit / message /
     return_trace / exception_trace / silent). The L7 interpreter computes it via
     the `dreamvm-ets` evaluator and the L6 emit helpers act on it.
-  - `SystemMonitorSnapshot` -- the parsed `erlang:system_monitor/2` thresholds
+  - `SystemMonitorSnapshot`: the parsed `erlang:system_monitor/2` thresholds
     (`long_gc` / `large_heap` / `long_schedule` / `long_message_queue` /
     `busy_port` / `busy_dist_port`). The scheduler reads this at GC + slot
     boundaries; this is the shared value type, the *reader*
@@ -74,16 +74,16 @@ Three modules, all pure (no per-VM container, no I/O):
 The per-VM-container-coupled glue stays in `dreamvm-bif-erlang` (L6):
 
 - the `VmRegistries` container that *embeds* a `SessionMap` (it also holds the
-  cookie store, node creation, scheduler wall-time -- not trace-only state, so
+  cookie store, node creation, scheduler wall-time: not trace-only state, so
   it is not this crate's to own);
 - the `emit_*_event` family (`emit_call_event`, `emit_send_event`,
   `emit_recv_event`, `emit_proc_event`, `emit_sched_event`, `emit_gc_event`,
-  ...) -- they walk the per-VM `SessionMap` via `current_or_fallback()`, so they
+  ...): they walk the per-VM `SessionMap` via `current_or_fallback()`, so they
   are bound to the L6 container;
 - `maybe_increment_call_count` (reads the per-VM fast-path counters);
 - `get_system_monitor_snapshot()` (reads the `monitor_store()` static);
 - the `erlang:trace*` / `erlang:trace_pattern*` / `erlang:system_monitor*` BIF
-  surface itself -- it is the BIF layer (ADR 0003).
+  surface itself: it is the BIF layer (ADR 0003).
 
 That boundary is what pins this crate at **layer 5**: its only workspace
 dependency is `dreamvm-term` (L4) (plus `erly-symbols`), so it sits below every
@@ -123,11 +123,11 @@ fail and have no caps to enforce.
 
 ## References
 
-- `docs/design/beam-observability-surface.md` -- the runtime observability
+- `docs/design/beam-observability-surface.md`: the runtime observability
   contract and ownership map.
-- `docs/crates/dreamvm-bif-erlang.md` -- the BIF surface + emit helpers that
+- `docs/crates/dreamvm-bif-erlang.md`: the BIF surface + emit helpers that
   depend on this crate.
-- `docs/crates/dreamvm-process.md` -- the PCB `trace_flags` word these
+- `docs/crates/dreamvm-process.md`: the PCB `trace_flags` word these
   constants type.
 - ADR 0001 (layered architecture), ADR 0003 (`#[bif]` surface stays in the BIF
   crate), ADR 0005 (scope doc before dependents).

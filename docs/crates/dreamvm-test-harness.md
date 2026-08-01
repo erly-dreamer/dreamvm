@@ -1,6 +1,6 @@
 # dreamvm-test-harness
 
-Layer: exempt -- test infrastructure (see ADR 0001)
+Layer: exempt (test infrastructure, see ADR 0001)
 
 ## Purpose
 

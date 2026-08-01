@@ -148,7 +148,7 @@ drop.
 - `on(node, |handle| async { ... })` runs a closure against a member's
   host-runtime `Node` handle and returns its result. Every effect crosses the
   scheduler-owned host-op and query channels, so the observation is coherent at
-  slot boundaries -- there is no off-thread process-table read.
+  slot boundaries: there is no off-thread process-table read.
 - `kill(node)` gracefully stops a member (peers observe an ordinary `nodedown`,
   the node name is released) and `restart(node)` re-boots it under the same node
   name and waits for the mesh to reconverge. This is the failover primitive.
@@ -163,7 +163,7 @@ drop.
   frame-level faults: they perturb individual application messages arriving at
   `to` from `from` while the link stays up (drop the next `count`; hold each
   `window` and release reversed; deliver the next `count` twice). Only messages
-  are faulted -- control frames pass through -- and the verbs are deterministic,
+  are faulted (control frames pass through) and the verbs are deterministic,
   so tests do not flake. Time-based `delay` is deferred to the virtual clock.
 - `is_running(node)`, `members()`, `severed_links()`, and
   `has_test_capability()` inspect state.

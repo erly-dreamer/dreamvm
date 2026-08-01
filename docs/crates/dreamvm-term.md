@@ -365,7 +365,7 @@ when a BIF requires coercing arithmetic semantics.
 `Term::cmp_arith` clears the integer-vs-float tie-break at every nesting depth,
 not just the top level: numerically-equal integers and floats nested inside a
 tuple, list, or map value compare `Equal` under the arithmetic operators, and
-floats use IEEE order (`+0.0 == -0.0`). Map *keys* are the exception -- they are
+floats use IEEE order (`+0.0 == -0.0`). Map *keys* are the exception: they are
 always compared in exact order, so an integer key and a numerically-equal float
 key stay distinct even under `<`. Both `Ord::cmp` (exact) and `cmp_arith`
 (arithmetic) delegate to a shared comparator that threads OTP's ambient `exact`

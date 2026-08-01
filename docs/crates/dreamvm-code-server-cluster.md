@@ -69,12 +69,12 @@ the v0.5 critical path).
 
 `ClusterReload` is a *pure* (sans-io, non-async) state machine. Feeding it
 events (`submit`, `on_message`, `on_nodedown`, `tick`) returns a `Vec` of
-`ClusterReloadAction`s describing *what the node should do* -- `Broadcast`,
+`ClusterReloadAction`s describing *what the node should do*: `Broadcast`,
 `ReplyToCoordinator`, `Commit`, `DriveCodeChange`, `Rollback`. It performs no
 I/O.
 
-The *driver* -- the scheduler that owns the `DreamNode` (L9, gossip transport +
-nodedown) and the `CodeServer` (L7, the registry) -- executes those actions:
+The *driver*, the scheduler that owns the `DreamNode` (L9, gossip transport +
+nodedown) and the `CodeServer` (L7, the registry), executes those actions:
 `Broadcast` -> `DreamNode::broadcast`; `ReplyToCoordinator` ->
 `DreamNode::send_reg`; `Commit` -> lower the staged `ModuleRepr` to IR and call
 `CodeServer::load_module`; `DriveCodeChange` -> enqueue the sys message on
@@ -87,7 +87,7 @@ in, `ModuleRepr` out), so the machine stays sans-io.
 
 A single `ClusterReload` instance plays exactly ONE role for an update. There is
 no in-instance loopback: `submit` only emits a `Broadcast`, and the coordinating
-instance itself never self-stages -- it only tallies replies. Therefore:
+instance itself never self-stages: it only tallies replies. Therefore:
 
 - `expected` is the set of participant NODES the coordinator collects a
   `prepared` from. When the coordinator node also runs the new code (the usual
@@ -128,7 +128,7 @@ instance itself never self-stages -- it only tallies replies. Therefore:
 ### Layer decision (9) and reasoning
 
 This crate's *own* Cargo dependencies top out at `dreamvm-code-server` (L7) plus
-`dreamvm-loader` (L4) -- it has ZERO dependency on `dreamvm-node`. It is a pure
+`dreamvm-loader` (L4): it has ZERO dependency on `dreamvm-node`. It is a pure
 sans-io state machine; it names neither the transport nor the nodedown signal as
 a type. The layer-9 placement is about where it *sits in the architecture*, not
 a dependency edge: it is the protocol brain for a driver (the cluster-server
@@ -172,18 +172,18 @@ touch downward.
 - **Canary routing / per-process version pin.** Expressed through the existing
   two-version generation model: the registry retains the `old` generation across a
   commit, so a process mid-execution that the driver pins to the old generation
-  keeps resolving against it until its next fully-qualified call -- exactly BEAM's
+  keeps resolving against it until its next fully-qualified call: exactly BEAM's
   "a process keeps running old code until a fully-qualified call" rule. The pin
   itself is the additive `dreamvm_process::Process::pinned_code_gen:
   Option<CodePin>` field (L6); `CodePin` names only the module (the pin is always
-  onto OLD -- a reload never pins forward), so L6 takes no upward dependency on the
+  onto OLD: a reload never pins forward), so L6 takes no upward dependency on the
   L7 `ModuleGeneration`. The machine never force-migrates an in-flight process.
 - **Rollback (reverse 2PC).** `ClusterReload::submit_rollback` runs a second 2PC
   whose commit (`ClusterReloadAction::RollbackCommit`) re-promotes the prior
   generation via `CodeServer::rollback_to_old` (`old` -> `curr`), paired with a
   `DriveCodeChange` in the `CodeChangeDirection::Down` direction (OTP's
   `code_change({down, Vsn}, State, Extra)` downgrade convention). It is a separate
-  2PC update (a fresh `UpdateId`), not a re-use of the forward update -- chosen over
+  2PC update (a fresh `UpdateId`), not a re-use of the forward update: chosen over
   a new monolithic phase so the existing prepare/tally/commit/abort plumbing and
   the bounded-prepare self-abort net carry over unchanged.
 - **Reverse-migration enforcement (fail loud).** A `rollback_prepare` on a node
@@ -371,14 +371,14 @@ Pure sans-io state machine: no async, no I/O, no sockets. The driver (which owns
 
 ## Dependencies (v0.5)
 
-- `dreamvm-term` (path dep) -- `Term` / `Repr` for the 2PC message codec.
-- `dreamvm-atom-table` (path dep) -- intern the tag + name atoms.
-- `dreamvm-loader` (path dep) -- `parse_beam` for prepare-side validation.
-- `dreamvm-code-server` (path dep) -- the two-version `CodeServer` the driver
+- `dreamvm-term` (path dep): `Term` / `Repr` for the 2PC message codec.
+- `dreamvm-atom-table` (path dep): intern the tag + name atoms.
+- `dreamvm-loader` (path dep): `parse_beam` for prepare-side validation.
+- `dreamvm-code-server` (path dep): the two-version `CodeServer` the driver
   commits into (the action type carries `ModuleRepr`; the driver calls
   `load_module`).
-- `erly-symbols` (workspace dep) -- atom identity.
-- `thiserror` (workspace dep) -- `ClusterReloadError`.
+- `erly-symbols` (workspace dep): atom identity.
+- `thiserror` (workspace dep): `ClusterReloadError`.
 - dev: `dreamvm-test-fixtures` (the candidate), `dreamvm-ir` +
   `dreamvm-bif-erlang` (the commit-leg IR lowerer in the integration test).
 
@@ -401,8 +401,8 @@ Pure sans-io state machine: no async, no I/O, no sockets. The driver (which owns
   (presumed abort, the safe default). The canary work deliberately KEEPS
   presumed-abort: its
   canary work is the per-process pin onto the old generation (a process is not
-  force-migrated), not partial-cluster commit. "Commit the survivors" -- letting a
-  subset of nodes run the new version while a partitioned node stays behind -- is a
+  force-migrated), not partial-cluster commit. "Commit the survivors" (letting a
+  subset of nodes run the new version while a partitioned node stays behind) is a
   distinct partition-tolerance feature with its own divergence hazards; it remains
   deferred (no forcing consumer on the v0.5 acceptance path, which reloads a fully
   connected 3-node cluster).
