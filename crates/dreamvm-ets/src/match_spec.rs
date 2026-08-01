@@ -1435,7 +1435,7 @@ thread_local! {
 /// program compiled from a structurally-equal spec, which is the same program.
 ///
 /// Measured, a hit is currently slower than a fresh compile on a small spec --
-/// see the [`SPEC_CACHE`] doc comment for the numbers and why.
+/// see the `SPEC_CACHE` doc comment for the numbers and why.
 pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, String> {
     // Structural hit: return the memoized program and promote it to MRU.
     let hit = SPEC_CACHE.with(|c| {
@@ -1453,7 +1453,7 @@ pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, String> {
     // Miss: detach the spec into the table-owned off-heap arena (durable across a
     // process GC under BOTH collector flips -- the primitive ETS storage uses),
     // then compile FROM that copy so the program's literals share only off-heap
-    // cells the cache entry keeps alive (see [`SPEC_CACHE`]).
+    // cells the cache entry keeps alive (see `SPEC_CACHE`).
     let key = OffHeapTerm::detach(spec);
     let ms = Rc::new(compile_match_spec(key.as_term())?);
     SPEC_CACHE.with(|c| {
