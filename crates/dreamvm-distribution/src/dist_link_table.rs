@@ -158,19 +158,41 @@ impl DistLinkTable {
     /// each message is the `DOP_PAYLOAD_EXIT` variant, otherwise the legacy
     /// `DOP_EXIT` (see the private `exit_signal` helper).
     ///
+    /// `trace_token` is the dying process's active sequential-trace token, as
+    /// the wire 5-tuple `{Flags, Label, Serial, Sender, LastCnt}`. When `Some`,
+    /// each message becomes the token-carrying opcode -- `DOP_PAYLOAD_EXIT_TT`
+    /// (25) or `DOP_EXIT_TT` (13). This is the *link-death* propagation, the
+    /// one exit family OTP threads a token through: `erts_proc_exit_handle_link`
+    /// (`erl_process.c:14068`) reaches `erts_dsig_send_exit_tt`
+    /// (`dist.c:1715`) with `SEQ_TRACE_TOKEN(c_p)` for every `ERTS_LNK_TYPE_DIST_PROC`
+    /// link (`erl_process.c:14030` and `erl_process.c:14131`), and that emitter
+    /// selects the `_TT` opcode under `have_seqtrace(token)`. Monitor death and
+    /// `exit/2` are deliberately tokenless -- see `monitors_to_notify` and
+    /// `docs/upstream-footguns.md`.
+    ///
     /// `reason` is borrowed: each message owns its own copy, so a by-value
     /// parameter would make the caller clone the whole exit-reason tree once
-    /// more than the number of messages produced.
+    /// more than the number of messages produced. `trace_token` is borrowed for
+    /// the same reason.
     pub fn links_to_notify(
         &self,
         local_pid: &DreamPid,
         reason: &EtfTerm,
         exit_payload: bool,
+        trace_token: Option<&EtfTerm>,
     ) -> Vec<DistMessage> {
         self.links
             .iter()
             .filter(|(local, _)| local == local_pid)
-            .map(|(l, r)| exit_signal(exit_payload, l.to_erly(), r.clone(), reason.clone(), None))
+            .map(|(l, r)| {
+                exit_signal(
+                    exit_payload,
+                    l.to_erly(),
+                    r.clone(),
+                    reason.clone(),
+                    trace_token.cloned(),
+                )
+            })
             .collect()
     }
 
@@ -184,6 +206,16 @@ impl DistLinkTable {
     /// `exit_payload` selects the `DOP_PAYLOAD_EXIT` vs legacy `DOP_EXIT`
     /// variant from the peer's negotiated `DFLAG_EXIT_PAYLOAD` (see
     /// the private `exit_signal` helper).
+    ///
+    /// This reply is deliberately tokenless, unlike
+    /// [`DistLinkTable::links_to_notify`]. DREAM parks the entry that reaches
+    /// here only when the inbound `DOP_LINK`'s target pid is absent from the
+    /// process table entirely (`router.rs`'s `DistEvent::Link` arm, the
+    /// `get_mut` miss), which is OTP's `dist.c:2269` case: no `c_p` exists, so
+    /// the handler reaches for `erts_dsig_send_exit` -- not
+    /// `erts_dsig_send_exit_tt` -- and emits the plain opcode with reason
+    /// `am_noproc`. The `noproc` is synthesised by the receiving node, not
+    /// propagated from a traced process, so there is no token to ride it.
     pub fn take_exit(
         &mut self,
         local_pid: &DreamPid,
@@ -327,6 +359,14 @@ impl DistMonitorTable {
     ///
     /// `reason` is borrowed for the same reason as
     /// [`DistLinkTable::links_to_notify`].
+    ///
+    /// There is deliberately no `trace_token` parameter, and adding one would
+    /// be wrong. Monitor death is the tokenless half of the exit family:
+    /// `erts_dsig_send_m_exit` (`dist.c:1498`) takes no token argument, and no
+    /// `_TT` variant exists for either monitor-exit opcode -- the wire form is
+    /// `DOP_MONITOR_P_EXIT` (21) or `DOP_PAYLOAD_MONITOR_P_EXIT` (28) and
+    /// nothing else. Only the link-death propagation
+    /// ([`DistLinkTable::links_to_notify`]) carries the dying process's token.
     pub fn monitors_to_notify(
         &self,
         local_pid: &DreamPid,
@@ -669,6 +709,20 @@ mod tests {
         DreamPid::external(pid(node, num))
     }
 
+    /// A sequential-trace token in the canonical wire shape
+    /// `{Flags, Label, Serial, Sender, LastCnt}` (`SEQ_TRACE_T_*`), as
+    /// `SeqTraceToken::to_token_tuple` renders it: `SEQ_TRACE_SEND` set,
+    /// label 7, serial 3 with lastcnt 2, sender = the dying process.
+    fn trace_token() -> EtfTerm {
+        EtfTerm::Tuple(vec![
+            EtfTerm::SmallInteger(0x01),
+            EtfTerm::SmallInteger(7),
+            EtfTerm::SmallInteger(3),
+            EtfTerm::Pid(pid("dream@host", 11)),
+            EtfTerm::SmallInteger(2),
+        ])
+    }
+
     fn local_ref(domain: &VmIdentityDomain, n: u32) -> DreamRef {
         domain.mint_ref([n, 0, 0]).expect("valid local test ref")
     }
@@ -718,7 +772,12 @@ mod tests {
         table.insert(internal.clone(), remote.clone());
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        assert_eq!(table.links_to_notify(&wire_local, &reason, false).len(), 1);
+        assert_eq!(
+            table
+                .links_to_notify(&wire_local, &reason, false, None)
+                .len(),
+            1
+        );
         let recycled = domain
             .classify_pid(
                 ErlPid::new("dream-link-alias@host".parse().unwrap(), 7, 4, 41),
@@ -726,7 +785,9 @@ mod tests {
             )
             .expect("exact-current recycled pid retains local provenance");
         assert!(
-            table.links_to_notify(&recycled, &reason, false).is_empty(),
+            table
+                .links_to_notify(&recycled, &reason, false, None)
+                .is_empty(),
             "a recycled pid with a new serial is a different process"
         );
         assert!(table.contains(&wire_local, &remote));
@@ -797,7 +858,7 @@ mod tests {
         t.insert(other, r1.clone()); // unrelated local pid
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap());
-        let msgs = t.links_to_notify(&local, &reason, false);
+        let msgs = t.links_to_notify(&local, &reason, false, None);
         assert_eq!(msgs.len(), 2, "one DOP_EXIT per remote peer of `local`");
         for m in &msgs {
             match m {
@@ -1219,12 +1280,112 @@ mod tests {
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"boom").unwrap());
 
         assert!(matches!(
-            t.links_to_notify(&local, &reason, true).as_slice(),
+            t.links_to_notify(&local, &reason, true, None).as_slice(),
             [DistMessage::PayloadExit { .. }]
         ));
         assert!(matches!(
-            t.links_to_notify(&local, &reason, false).as_slice(),
+            t.links_to_notify(&local, &reason, false, None).as_slice(),
             [DistMessage::Exit { .. }]
+        ));
+    }
+
+    /// A dying process that held a sequential-trace token puts it on every
+    /// reverse link-death exit, in both `DFLAG_EXIT_PAYLOAD` shapes. This is
+    /// `erts_dsig_send_exit_tt`'s `have_seqtrace(token)` branch
+    /// (`dist.c:1715`): `DOP_PAYLOAD_EXIT_TT` (25) when the flag is negotiated,
+    /// `DOP_EXIT_TT` (13) otherwise. A tokenless process leaves both at the
+    /// plain 24 / 3.
+    #[test]
+    fn links_to_notify_carries_the_dying_process_token() {
+        let mut t = DistLinkTable::new();
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
+        t.insert(local.clone(), pid("otp1@host", 2));
+        t.insert(local.clone(), pid("otp2@host", 3));
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"boom").unwrap());
+        let token = trace_token();
+
+        let payload = t.links_to_notify(&local, &reason, true, Some(&token));
+        assert_eq!(payload.len(), 2, "one exit per remote linker");
+        for msg in &payload {
+            assert!(
+                matches!(msg, DistMessage::PayloadExit { trace_token: Some(got), .. } if got == &token),
+                "every DOP_PAYLOAD_EXIT_TT carries the dying process's token, got {msg:?}"
+            );
+        }
+
+        let legacy = t.links_to_notify(&local, &reason, false, Some(&token));
+        for msg in &legacy {
+            assert!(
+                matches!(msg, DistMessage::Exit { trace_token: Some(got), .. } if got == &token),
+                "every DOP_EXIT_TT carries the dying process's token, got {msg:?}"
+            );
+        }
+
+        for msg in t.links_to_notify(&local, &reason, false, None) {
+            assert!(
+                matches!(
+                    msg,
+                    DistMessage::Exit {
+                        trace_token: None,
+                        ..
+                    }
+                ),
+                "a tokenless dying process emits the plain DOP_EXIT"
+            );
+        }
+    }
+
+    /// NEGATIVE GUARD -- do not "make this symmetric".
+    ///
+    /// The same dying process, with the same live token, notifies a remote
+    /// *watcher* with no token at all. `erts_dsig_send_m_exit` (`dist.c:1498`)
+    /// takes no token parameter and neither monitor-exit opcode has a `_TT`
+    /// variant, so there is nothing for a token to ride: the wire forms are
+    /// `DOP_MONITOR_P_EXIT` (21) and `DOP_PAYLOAD_MONITOR_P_EXIT` (28) and
+    /// nothing else. A refactor that threads the link path's token into
+    /// `monitors_to_notify` would emit a frame OTP never emits.
+    #[test]
+    fn monitors_to_notify_stays_tokenless_for_a_token_holding_process() {
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
+        let watcher = pid("otp@host", 2);
+        let ref_ = mref(7);
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"boom").unwrap());
+        let token = trace_token();
+
+        // The same dying pid holds a link and a monitor over the same peer.
+        let mut links = DistLinkTable::new();
+        links.insert(local.clone(), watcher.clone());
+        let mut monitors = DistMonitorTable::new();
+        monitors.insert(ref_, local.clone(), watcher);
+
+        assert!(
+            matches!(
+                links
+                    .links_to_notify(&local, &reason, false, Some(&token))
+                    .as_slice(),
+                [DistMessage::Exit {
+                    trace_token: Some(_),
+                    ..
+                }]
+            ),
+            "precondition: the link half does carry the token"
+        );
+        // `monitors_to_notify` takes no token parameter, and neither
+        // `DistMessage::MonitorPExit` nor `PayloadMonitorPExit` has a field to
+        // put one in -- the assertion below is what that guarantees on the wire.
+        assert!(matches!(
+            monitors
+                .monitors_to_notify(&local, &reason, false)
+                .as_slice(),
+            [DistMessage::MonitorPExit { .. }]
+        ));
+        assert!(matches!(
+            monitors
+                .monitors_to_notify(&local, &reason, true)
+                .as_slice(),
+            [DistMessage::PayloadMonitorPExit { .. }]
         ));
     }
 
@@ -1246,10 +1407,18 @@ mod tests {
 
         let mut t = DistLinkTable::new();
         t.insert(local.clone(), remote.clone());
-        assert!(matches!(
-            t.take_exit(&local, &remote, reason, false),
-            Some(DistMessage::Exit { .. })
-        ));
+        assert!(
+            matches!(
+                t.take_exit(&local, &remote, reason, false),
+                Some(DistMessage::Exit {
+                    trace_token: None,
+                    ..
+                })
+            ),
+            "the synthesised `noproc` reply is tokenless: OTP's `dist.c:2269` \
+             reaches `erts_dsig_send_exit`, not `erts_dsig_send_exit_tt`, \
+             because no dying process exists to own a token"
+        );
     }
 
     /// `monitors_to_notify` threads the flag through to every reverse

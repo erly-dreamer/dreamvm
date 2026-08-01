@@ -293,6 +293,14 @@ Important invariants include:
   form. An inbound message signal installs a carried token on its receiver and
   resets the receiver's token when the wire carried none; an inbound exit signal
   carries the token onto the exit it delivers; and
+- which exit forms have a token is decided by the OTP emitter, not by which
+  opcodes have a `_TT` spelling. Outbound, exactly one does: the reverse
+  link-death exit carries the dying process's active token, promoting each
+  frame to `DOP_EXIT_TT` or `DOP_PAYLOAD_EXIT_TT`. `exit/2`, the reverse
+  monitor-death exit, and the queued-relationship `noproc` reply are all
+  emitted tokenless, because the OTP functions behind them take no token
+  argument and, for monitor death, no `_TT` opcode exists at all. Inbound,
+  every `_TT` form is decoded regardless; and
 - every outbound exit signal (`exit/2`, reverse link-death, reverse
   monitor-death, and queued-relationship `noproc`) is emitted as the
   `DOP_PAYLOAD_*` variant when the peer negotiated `DFLAG_EXIT_PAYLOAD` and the

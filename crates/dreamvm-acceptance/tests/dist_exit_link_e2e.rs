@@ -679,8 +679,8 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
 /// which emits `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (the LINK-death op,
 /// NOT `DOP_EXIT2`) to each peer in `dist_links`. The peer's inbound `DOP_EXIT`
 /// handler delivers a link-propagated `Signal::Exit` to its linker. OTP:
-/// `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit` ->
-/// `erts_dsig_send_link_exit` (`dist.c:1745`). That wiring is proven in-process
+/// `erts_proc_exit_handle_link` (`erl_process.c:14068`) ->
+/// `erts_dsig_send_exit_tt` (`dist.c:1715`). That wiring is proven in-process
 /// by `dreamvm-distribution/tests/outbound_exit_link.rs::
 /// local_death_emits_reverse_dop_exit_and_receiver_link_exits` and at the table
 /// layer by `dreamvm-process` `exit_process_queues_reverse_dop_exit_*`.

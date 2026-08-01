@@ -411,6 +411,13 @@ belong above this layer. A `ProcessTable` may decide that a target is remote and
 emit a typed pending operation; it must not open a socket or block on transport
 work.
 
+A dying process's active sequential-trace token is captured on the exit path,
+with the serial bump OTP applies when it generates an exit signal, and parked
+on the pending link-exit value alongside the reason. The connection layer puts
+it on the reverse link-death frames; nothing else on the exit path carries it.
+Both the reason and the token are detached off-heap, because the driver encodes
+them after the dying process's arena is gone.
+
 Inbound distribution links and monitors remain queued signals until the local
 target handles them. If target exit wins first, the table emits an exact
 pending `noproc` outcome for that pair or reference. The node driver retires

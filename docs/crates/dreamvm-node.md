@@ -537,7 +537,10 @@ before the connection-table bind is published.
 When a local process exits, `exit_local_process` performs local process-table
 cleanup and sends reverse exit and monitor signals to remote peers.
 `flush_local_link_exit` is the narrower form used when the scheduler already
-performed local cleanup.
+performed local cleanup. Both carry the dying process's active sequential-trace
+token, captured and serial-bumped by the scheduler's exit path, onto the
+reverse link-death frames only; the reverse monitor-death frames stay tokenless
+because OTP defines no token-carrying monitor-exit opcode.
 
 The scheduler can also report inbound links and monitors that were queued but
 not established before exit. The drive step resolves those exact relationships

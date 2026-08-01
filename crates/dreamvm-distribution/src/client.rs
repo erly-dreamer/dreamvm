@@ -2020,6 +2020,13 @@ impl PeerConnection {
     /// monitor (carrying the already-ETF-encoded `reason`), then drops the
     /// matching entries. The per-peer half of `DreamNode::exit_local_process`.
     ///
+    /// `trace_token` is the dying process's active sequential-trace token as
+    /// the wire 5-tuple, already serial-bumped by the exit path. It rides the
+    /// link-death fan-out only, promoting those frames to `DOP_EXIT_TT` (13) /
+    /// `DOP_PAYLOAD_EXIT_TT` (25); the monitor-death fan-out stays tokenless
+    /// because `erts_dsig_send_m_exit` (`dist.c:1498`) has no token parameter
+    /// and no `_TT` monitor-exit opcode exists.
+    ///
     /// # Errors
     ///
     /// Returns `Err` if any of the reverse-exit wire sends fails. The first
@@ -2029,12 +2036,13 @@ impl PeerConnection {
         &mut self,
         local_pid: &DreamPid,
         reason: &EtfTerm,
+        trace_token: Option<&EtfTerm>,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         let exits = self
             .dist_links
-            .links_to_notify(local_pid, reason, exit_payload);
+            .links_to_notify(local_pid, reason, exit_payload, trace_token);
         let downs = self
             .dist_monitors
             .monitors_to_notify(local_pid, reason, exit_payload);
@@ -3050,7 +3058,11 @@ impl DistClient {
     /// removes the matching entries.
     ///
     /// `reason` is the exit reason already converted to ETF by the caller (the
-    /// node coordinator, which owns the `ExitReason` -> `Term` -> ETF path).
+    /// node coordinator, which owns the `ExitReason` -> `Term` -> ETF path), and
+    /// `trace_token` is the dying process's active sequential-trace token in the
+    /// same already-converted form. The token rides the link-death frames only
+    /// (`DOP_EXIT_TT` / `DOP_PAYLOAD_EXIT_TT`); monitor death is tokenless in
+    /// OTP and stays tokenless here.
     /// A standalone caller that also drives a [`ProcessTable`] must first drain
     /// [`ProcessTable::take_pending_dist_relationship_noprocs`] through
     /// [`PeerConnection::send_queued_link_noproc`] and
@@ -3066,9 +3078,11 @@ impl DistClient {
         &mut self,
         local_pid: &DreamPid,
         reason: &EtfTerm,
+        trace_token: Option<&EtfTerm>,
     ) -> Result<(), DistError> {
         for peer in self.connections.values_mut() {
-            peer.notify_local_exit(local_pid, reason).await?;
+            peer.notify_local_exit(local_pid, reason, trace_token)
+                .await?;
         }
         Ok(())
     }
@@ -3890,7 +3904,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        peer.notify_local_exit(&local, &EtfTerm::Atom("boom".parse().unwrap()))
+        peer.notify_local_exit(&local, &EtfTerm::Atom("boom".parse().unwrap()), None)
             .await
             .unwrap();
 
@@ -3965,9 +3979,13 @@ mod tests {
         let linked_child = DreamPid::external(ErlPid::new(remote_node.clone(), 71, 0, 2));
         let abandoned_child = DreamPid::external(ErlPid::new(remote_node, 72, 0, 2));
         peer.bind_spawn_reply_link(&requester, &linked_child);
-        peer.notify_local_exit(&requester, &EtfTerm::Atom("shutdown".parse().unwrap()))
-            .await
-            .unwrap();
+        peer.notify_local_exit(
+            &requester,
+            &EtfTerm::Atom("shutdown".parse().unwrap()),
+            None,
+        )
+        .await
+        .unwrap();
         let abandoned = Term::atom("abandoned".parse().unwrap());
         peer.send_spawn_link_exit(&requester, &abandoned_child, &abandoned)
             .await

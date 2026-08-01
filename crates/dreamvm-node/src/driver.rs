@@ -1005,7 +1005,10 @@ pub(crate) async fn flush_dist_link_exits(node: &mut DreamNode, pending: Vec<Pen
         return;
     }
     for entry in pending {
-        if let Err(e) = node.flush_local_link_exit(&entry.pid, &entry.reason).await {
+        if let Err(e) = node
+            .flush_local_link_exit(&entry.pid, &entry.reason, entry.trace_token.as_ref())
+            .await
+        {
             tracing::debug!(
                 target: "dreamvm_node::dist_exit",
                 pid = ?entry.pid,

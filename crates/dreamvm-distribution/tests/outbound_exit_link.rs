@@ -361,9 +361,12 @@ fn unlink_id_ack_routes_to_initiator_unlink_ack() {
 /// Before the fix, `ProcessTable::exit_process` skipped the external link pid so
 /// no `PendingDistLinkExit` was queued and this DOP_EXIT was never sent.
 ///
-/// OTP: `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit` ->
-/// `dist.c::erts_dsig_send_link_exit` -- `{DOP_EXIT, Local, Remote, Reason}`,
-/// the LINK-death op (NOT `DOP_EXIT2`, which `exit/2` uses).
+/// OTP: `erts_proc_exit_handle_link` (`erl_process.c:14068`) ->
+/// `dist.c::erts_dsig_send_exit_tt` (`dist.c:1715`) -- `{DOP_EXIT, Local,
+/// Remote, Reason}`, the LINK-death op (NOT `DOP_EXIT2`, which `exit/2` uses).
+/// There is no `erts_dsig_send_link_exit` in OTP 29's `erts/` tree, and
+/// `erts_proc_sig_send_dist_link_exit` is the inbound counterpart; earlier
+/// revisions of this comment named both as the emitter.
 #[test]
 fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
     use dreamvm_distribution::DistLinkTable;
@@ -381,7 +384,7 @@ fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
     // The dead process exits with reason `boom`. `links_to_notify` is the exact
     // call `notify_local_exit` makes to build the reverse DOP_EXIT fan-out.
     let reason = EtfTerm::Atom(Atom::from_utf8(b"boom").unwrap());
-    let mut outbound = links.links_to_notify(&dead_local, &reason, false);
+    let mut outbound = links.links_to_notify(&dead_local, &reason, false, None);
     assert_eq!(
         outbound.len(),
         1,
@@ -468,5 +471,133 @@ fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
             );
         }
         other => panic!("expected a link-propagated Signal::Exit, got {other:?}"),
+    }
+}
+
+/// The dying process's sequential-trace token rides the reverse link-death
+/// exit onto the wire, and the peer decodes it back off the wire.
+///
+/// This is the codec-level half of the unit assertions in
+/// `dist_link_table.rs`: a `trace_token` on the decoded `DistMessage::Exit`
+/// can only have come from `DOP_EXIT_TT` (op 13), because the plain `DOP_EXIT`
+/// (op 3) control tuple has no slot for one. So the round-trip proves the
+/// opcode, not just the field.
+///
+/// OTP: `erts_dsig_send_exit_tt` (`dist.c:1715`) under `have_seqtrace(token)`
+/// calls `seq_trace_update_serial(c_p)` + `seq_trace_output_exit(...)` and then
+/// builds `TUPLE5(DOP_EXIT_TT, local, remote, token, reason)`; without a token
+/// it builds the `TUPLE4(DOP_EXIT, ...)` this file's other test proves. Every
+/// caller passes the dying process's live `SEQ_TRACE_TOKEN(c_p)`
+/// (`erl_process.c:14030` and `erl_process.c:14131`).
+#[test]
+fn local_death_of_a_traced_process_emits_dop_exit_tt() {
+    use dreamvm_distribution::DistLinkTable;
+
+    let dead_local = DreamPid::external(remote_pid("dream1@host", 21));
+    let remote_linker = remote_pid("dream2@host", 23);
+
+    let mut links = DistLinkTable::new();
+    links.insert(dead_local.clone(), remote_linker.clone());
+
+    // The wire token shape `{Flags, Label, Serial, Sender, LastCnt}`: SEND
+    // flag set, label 7, serial 3 (post `seq_trace_update_serial`) with
+    // lastcnt 2, sender = the dying process.
+    let token = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(0x01),
+        EtfTerm::SmallInteger(7),
+        EtfTerm::SmallInteger(3),
+        EtfTerm::Pid(dead_local.to_erly()),
+        EtfTerm::SmallInteger(2),
+    ]);
+    let reason = EtfTerm::Atom(Atom::from_utf8(b"boom").unwrap());
+
+    let mut outbound = links.links_to_notify(&dead_local, &reason, false, Some(&token));
+    assert_eq!(outbound.len(), 1);
+
+    match wire_roundtrip(outbound.remove(0)) {
+        DistMessage::Exit {
+            from,
+            to,
+            reason: r,
+            trace_token: Some(got),
+        } => {
+            assert_eq!(from.id(), dead_local.id());
+            assert_eq!(to.id(), remote_linker.id());
+            assert!(matches!(r, EtfTerm::Atom(ref a) if a.as_str() == "boom"));
+            assert_eq!(
+                got, token,
+                "the token survives the wire round-trip verbatim, all five fields"
+            );
+        }
+        other => panic!("expected DOP_EXIT_TT carrying the token, got {other:?}"),
+    }
+}
+
+/// NEGATIVE GUARD -- monitor death from the same traced process stays on the
+/// tokenless opcode.
+///
+/// `erts_dsig_send_m_exit` (`dist.c:1498`) has no token parameter, and OTP
+/// defines no `_TT` variant of either `DOP_MONITOR_P_EXIT` (21) or
+/// `DOP_PAYLOAD_MONITOR_P_EXIT` (28). A refactor that "makes the exit paths
+/// symmetric" by threading the link path's token through
+/// `DistMonitorTable::monitors_to_notify` would put a frame on the wire that no
+/// OTP node emits; this test is what stops it. The link half of the same
+/// process's death is asserted to carry the token in the same run, so a change
+/// that drops tokens everywhere cannot pass by making the negative trivially
+/// true.
+#[test]
+fn monitor_death_of_a_traced_process_stays_on_the_tokenless_opcode() {
+    use dreamvm_distribution::{DistLinkTable, DistMonitorTable};
+    use erly_erldist::MonitorTarget;
+    use erly_symbols::Ref as ErlRef;
+
+    let dead_local = DreamPid::external(remote_pid("dream1@host", 21));
+    let watcher = remote_pid("dream2@host", 23);
+    let mref = ErlRef::new("dream1@host".parse::<Atom>().unwrap(), 0, &[7]).unwrap();
+    let reason = EtfTerm::Atom(Atom::from_utf8(b"boom").unwrap());
+    let token = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(0x01),
+        EtfTerm::SmallInteger(7),
+        EtfTerm::SmallInteger(3),
+        EtfTerm::Pid(dead_local.to_erly()),
+        EtfTerm::SmallInteger(2),
+    ]);
+
+    // The same peer holds both a link to and a monitor on the dying process.
+    let mut links = DistLinkTable::new();
+    links.insert(dead_local.clone(), watcher.clone());
+    let mut monitors = DistMonitorTable::new();
+    monitors.insert(mref.clone(), dead_local.clone(), watcher.clone());
+
+    // Precondition: the link half really is carrying a token this run.
+    let mut link_out = links.links_to_notify(&dead_local, &reason, false, Some(&token));
+    assert!(
+        matches!(
+            wire_roundtrip(link_out.remove(0)),
+            DistMessage::Exit {
+                trace_token: Some(_),
+                ..
+            }
+        ),
+        "precondition: the link-death half emits DOP_EXIT_TT"
+    );
+
+    // The monitor half: `monitors_to_notify` accepts no token, and the wire
+    // form it produces has no place to put one.
+    let mut monitor_out = monitors.monitors_to_notify(&dead_local, &reason, false);
+    assert_eq!(monitor_out.len(), 1);
+    match wire_roundtrip(monitor_out.remove(0)) {
+        DistMessage::MonitorPExit {
+            from,
+            to,
+            ref_,
+            reason: r,
+        } => {
+            assert!(matches!(from, MonitorTarget::Pid(p) if p.id() == dead_local.id()));
+            assert_eq!(to.id(), watcher.id());
+            assert_eq!(ref_, mref);
+            assert!(matches!(r, EtfTerm::Atom(ref a) if a.as_str() == "boom"));
+        }
+        other => panic!("expected the tokenless DOP_MONITOR_P_EXIT, got {other:?}"),
     }
 }

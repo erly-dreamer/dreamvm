@@ -1194,30 +1194,28 @@ Changing these boundaries requires a fresh ADR and a real trigger.
 
 ### Distribution seq-trace and spawn parity (from the audrey pass)
 
-Four items left open by the cross-crate distribution chunk, each with an
+Items left open by the cross-crate distribution chunk, each with an
 evidence-backed design note in its commit history and
-`docs/upstream-footguns.md`.
+`docs/upstream-footguns.md`. The fourth, the reverse link-death exit
+dropping the dying process's token, shipped on 2026-08-02; its bullet is
+gone and the three below remain. Ordinals are avoided here on purpose --
+an earlier revision numbered the items and the numbering rotted the
+moment one landed.
 
-**Sequencing (corrected 2026-08-01 against OTP-29 source).** An earlier
-revision of this preamble said the first two items collide. They do not:
-item 2 is entirely on the exit path and shares no type and no function
-with item 1. **The real collision is items 1 and 3** -- both rewrite
+**Sequencing (corrected 2026-08-01 against OTP-29 source).** **The
+spawn-token item and the spawn-options item collide** -- both rewrite
 `DistEvent::SpawnRequest` (`dreamvm-resources/src/dist_inbox.rs`),
-`PendingDistSpawnRequest` (`dreamvm-process/src/table.rs`),
-`router.rs`'s spawn-request arm, `client.rs::send_spawn_request`, and
+`PendingDistSpawnRequest` (`dreamvm-process/src/table.rs`), `router.rs`'s
+spawn-request arm, `client.rs::send_spawn_request`, and
 `bif_erts_internal_dist_spawn_request_4`.
 
-Do **3 before 1**: item 3 restructures those types (`link: bool,
-monitor: bool` becomes the full option list) while item 1 only appends a
-`trace_token` field, and appending to a restructured type is trivial
-where the reverse is not. Ordering it that way also gives item 1's
-`badopt`-reply seq-trace path a `badopt` reply to attach to, which does
-not exist today. Item 2 and the erly half of item 4 run free in
-parallel with anything.
-
-Item 2's own closing line ("Sibling of the spawn item above and should
-land with it") is a thematic claim, not a file-level one. Following it
-would serialise the cheapest of the four behind the most expensive.
+Do **spawn options before the spawn token**: the options item
+restructures those types (`link: bool, monitor: bool` becomes the full
+option list) while the token item only appends a `trace_token` field, and
+appending to a restructured type is trivial where the reverse is not.
+Ordering it that way also gives the token item's `badopt`-reply seq-trace
+path a `badopt` reply to attach to, which does not exist today. The erly
+half of the `set_net_ticktime` item runs free in parallel with anything.
 
 - **Seq-trace tokens on dist spawn (`DOP_SPAWN_REQUEST_TT` op 30,
   `DOP_SPAWN_REPLY_TT` op 32).** Genuine, six-crate vertical. The trap
@@ -1227,41 +1225,6 @@ would serialise the cheapest of the four behind the most expensive.
   then restores. Install the token without that arithmetic and the
   trace has a hole rather than an obvious break, so this needs a
   differential against a live peer, not a unit assertion.
-
-- **Reverse link-death exit drops the dying process's token.** Found
-  during that chunk, not by any audit run. OTP's token-carrying exits
-  come from `erts_dsig_send_exit_tt` (link propagation), which under
-  `have_seqtrace` calls `seq_trace_update_serial` +
-  `seq_trace_output_exit` and emits `DOP_EXIT_TT` (13) or
-  `DOP_PAYLOAD_EXIT_TT` (25). DREAM's `PeerConnection::notify_local_exit`
-  has no token anywhere in its path. Emit-side only -- inbound already
-  decodes both ops. Sibling of the spawn item above and should land with
-  it.
-
-  Every claim in that paragraph was re-verified on 2026-08-01, and it is
-  the **cheapest** of the four: the receiving type already carries the
-  field, the emit helper `exit_signal` already takes a `trace_token`
-  parameter that every production call passes `None` to, and the token
-  already exists at exit time. It is a threading exercise plus one
-  serial bump and one send event. Do NOT serialise it behind item 1 --
-  see the sequencing note at the top of this section.
-
-  Two things to get right. **Monitor-death exits must stay tokenless**:
-  `erts_dsig_send_m_exit` has no token parameter and there is no `_TT`
-  variant for either monitor-exit op, so a fix that adds tokens to
-  `monitors_to_notify` is wrong. The deliberate tokenless-`exit/2`
-  decision is already preserved in `docs/upstream-footguns.md`, and the
-  test for this item should carry a negative probe so a later
-  "make it symmetric" refactor cannot regress it. The `noproc` reply in
-  `take_exit` is a synthesised exit rather than the dying process's own,
-  so it stays `None` -- write the reason in a comment.
-
-  **Fix the fabricated citation in passing.** `dreamvm-node/src/node.rs`
-  cites `erts_dsig_send_link_exit`, which does not exist anywhere in
-  OTP 29's `erts/` tree (grep-verified against the mirror). The real
-  emitter is `erts_dsig_send_exit_tt` (`dist.c:1715`); the signal-queue
-  entry point is `erts_proc_sig_send_dist_link_exit`
-  (`erl_proc_sig_queue.c:2694`).
 
 - **`DOP_SPAWN_REQUEST` spawn options.** Not "DREAM ignores some
   options": OTP *rejects* what it does not fully understand. The sender
@@ -1319,6 +1282,42 @@ would serialise the cheapest of the four behind the most expensive.
   Note also that `crates/dreamvm-host-runtime/tests/net_kernel_roundtrip.rs`
   currently **pins the wrong answer** (`{error, not_supported}`). Updating
   it is part of this item's change set, not a regression it causes.
+
+### A send does not move the seq-trace token's `LastCnt`; DREAM's does
+
+Found on 2026-08-02 while building the live differential for the reverse
+link-death token, against OTP-29 source and a running peer. Adjacent to
+the parity items above but a `dreamvm-process` fix, not a distribution
+one: it affects every path that calls `update_serial_for_send`.
+
+DREAM models the token's `serial_prev` / `serial_curr` pair as belonging
+to the token, so `SeqTraceToken::update_serial_for_send`
+(`dreamvm-process/src/process.rs`) does `serial_prev = serial_curr;
+serial_curr += 1`. OTP does not keep either number on the token. Both
+live on the process -- `p->seq_trace_clock` and `p->seq_trace_lastcnt`
+(`erl_process.h:1113`) -- and `seq_trace_update_serial`
+(`erl_trace.c:920`) writes `SERIAL = ++clock` while copying `LASTCNT`
+from `p->seq_trace_lastcnt` *unchanged*. Only a receive moves lastcnt:
+`msg_instrs.tab:195-198` sets `lastcnt = arriving serial` and
+`clock = max(clock, arriving serial)`.
+
+DREAM already models the receive side correctly
+(`Process::apply_inbound_seq_trace_token` cites those exact lines), so
+the two agree on the common shape -- receive, then send. They diverge on
+**consecutive sends without an intervening receive**: OTP emits
+`(lastcnt=S, S+1)`, `(lastcnt=S, S+2)`, `(lastcnt=S, S+3)` where DREAM
+emits `(S, S+1)`, `(S+1, S+2)`, `(S+2, S+3)`. A `seq_trace` tracer
+reconstructs causality from lastcnt, so a fan-out from one process
+renders as a chain in DREAM where OTP renders a star.
+
+The shape of the fix is to move the two counters off `SeqTraceToken` and
+onto the process, which is what OTP's field placement is telling you.
+`seq_trace:set_token(serial, {Prev, Curr})` and `seq_trace:reset_trace/0`
+write the same two process fields, so they move with them. The
+reverse-link-exit differential
+(`crates/dreamvm-cli/tests/dream_seq_trace_dist_link_exit_diff.rs`)
+deliberately does not compare lastcnt, and says so in its header; extend
+it when this lands.
 
 ## Recurring maintenance and research
 

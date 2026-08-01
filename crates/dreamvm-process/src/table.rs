@@ -913,43 +913,65 @@ impl PendingDistExit {
 /// One pending reverse `DOP_EXIT` (link-death) to every remote node that
 /// linked to a now-dead local process.
 ///
-/// Produced by [`ProcessTable::exit_process`] when the dying process's link set
-/// contains at least one EXTERNAL (remote) pid. `exit_process` runs at the
+/// Produced by [`ProcessTable::exit_process`] for every dying process on a
+/// node that holds a distribution identity. `exit_process` runs at the
 /// scheduler layer (7) and cannot reach the per-connection `dist_links` table
-/// (layer 8), so it parks the dying pid + exit reason here; the daemon drains
-/// the queue and calls `DreamNode::flush_local_link_exit`, which walks each
-/// peer's `dist_links`, emits `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` for
-/// every recorded link, and drops the entries.
+/// (layer 8), so it cannot tell whether this pid had a remote linker; it parks
+/// the dying pid + exit reason + trace token here and the daemon drains the
+/// queue and calls `DreamNode::flush_local_link_exit`, which walks each peer's
+/// `dist_links`, emits `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` for every
+/// recorded link, and drops the entries. The flush is a no-op when no peer
+/// recorded a link.
 ///
 /// This is the LINK-death op (`DOP_EXIT`), distinct from `exit/2`'s
-/// [`PendingDistExit`] (`DOP_EXIT2`). C BEAM routes link-death through
-/// `erts_proc_sig_send_dist_link_exit` -> `erts_dsig_send_link_exit`, which
-/// emits `{DOP_EXIT, Local, Remote, Reason}`; `exit/2` routes through
+/// [`PendingDistExit`] (`DOP_EXIT2`). C BEAM routes outbound link-death through
+/// `erts_proc_exit_handle_link` (`erl_process.c:14068`), whose
+/// `ERTS_LNK_TYPE_DIST_PROC` arms call `erts_dsig_send_exit_tt`
+/// (`dist.c:1715`, at `erl_process.c:14030` and `erl_process.c:14131`); that
+/// emitter builds `{DOP_EXIT, Local, Remote, Reason}`. `exit/2` routes through
 /// `erts_dsig_send_exit2` -> `{DOP_EXIT2, ...}`. The two ops are NOT
 /// interchangeable: a peer keys the link teardown on `DOP_EXIT`.
+///
+/// (`erts_proc_sig_send_dist_link_exit`, `erl_proc_sig_queue.c:2694`, is the
+/// *inbound* counterpart -- it queues an `ERTS_SIG_Q_OP_EXIT_LINKED` signal to
+/// a local process from a decoded `DOP_EXIT`. It is not on this emit path.)
 ///
 /// One entry per dying pid (not per link): the per-connection `dist_links`
 /// table is the authoritative set of remote linkers, so the daemon resolves the
 /// fan-out from `pid` + `reason` at drain time, mirroring `notify_local_exit`.
-///
-/// OTP: `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit` ->
-/// `erts_dsig_send_link_exit`.
 #[derive(Debug, Clone)]
 pub struct PendingDistLinkExit {
     /// The dying local process whose death must back-propagate to remote linkers.
     pub pid: Pid,
     /// The exit reason term (in-VM form; ETF-encoded at send time).
     pub reason: dreamvm_term::OffHeapTerm,
+    /// The dying process's active sequential-trace token as the wire 5-tuple
+    /// `{Flags, Label, Serial, Sender, LastCnt}`, or `None` when it had none.
+    ///
+    /// Already carries the serial bump [`ProcessTable::exit_process`] applies
+    /// when it generates the exit signal, and is detached off-heap along with
+    /// its label: the daemon encodes this AFTER the dying process's arena is
+    /// gone.
+    ///
+    /// When `Some`, `DreamNode::flush_local_link_exit` promotes every reverse
+    /// link-exit frame to the token-carrying opcode -- `DOP_EXIT_TT` (13) or
+    /// `DOP_PAYLOAD_EXIT_TT` (25) -- matching `erts_dsig_send_exit_tt`'s
+    /// `have_seqtrace(token)` branch. The monitor-death fan-out is NOT promoted:
+    /// `erts_dsig_send_m_exit` (`dist.c:1498`) takes no token and no `_TT`
+    /// monitor-exit opcode exists.
+    pub trace_token: Option<dreamvm_term::OffHeapTerm>,
 }
 
 impl PendingDistLinkExit {
-    /// This pending link exit owns a detached reason and has no process-GC roots.
+    /// This pending link exit owns a detached reason and trace token, and has
+    /// no process-GC roots.
     /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
     /// rootset safety property (a new field fails to compile until rooted).
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         let Self {
             pid: _pid,
             reason: _reason,
+            trace_token: _trace_token,
         } = self;
         std::iter::empty()
     }
@@ -8317,13 +8339,16 @@ impl ProcessTable {
         // of a `receive` without crossing a `LoopRec` signal-drain), `proc.links`
         // never recorded the remote linker, yet `dist_links` did. So
         // `exit_process` (scheduler layer, no access to `dist_links`) parks a
-        // single `PendingDistLinkExit` carrying just the dying pid + reason; the
-        // daemon's `flush_local_link_exit` resolves the fan-out from each peer's
+        // single `PendingDistLinkExit` carrying the dying pid, the reason, and
+        // the dying process's seq-trace token; the daemon's
+        // `flush_local_link_exit` resolves the fan-out from each peer's
         // `dist_links` (a no-op when the dead pid had no remote linker).
         //
-        // OTP: `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit`
-        // -> `erts_dsig_send_link_exit` (`dist.c:1745`, `{DOP_EXIT, ...}` --
-        // NOT `DOP_EXIT2`, which `exit/2` uses).
+        // OTP: `erts_proc_exit_handle_link` (`erl_process.c:14068`) ->
+        // `erts_dsig_send_exit_tt` (`dist.c:1715`, reached at
+        // `erl_process.c:14030` / `erl_process.c:14131`), which emits
+        // `{DOP_EXIT, ...}` -- NOT `DOP_EXIT2`, which `exit/2` uses -- or the
+        // `_TT` variant when the dying process holds a token.
         for link_pid in &links {
             // Cross-scheduler link-exit (multi-scheduler K-A 5b): a linked peer
             // owned by a *sibling* scheduler is not in `self.processes`, so the
@@ -8483,6 +8508,21 @@ impl ProcessTable {
                 // would be a use-after-free under the flip (the dist-churn UAF
                 // class). See `detach_remote_msg`.
                 reason: detach_remote_msg(&reason.term_clone(&self.atom_table)),
+                // The dying process's active token, already serial-bumped by
+                // the `exit_seq_token` capture above (OTP bumps once per exit
+                // signal it emits; DREAM captures one bump for the whole
+                // fan-out, the same token the local `{'EXIT', ...}` receivers
+                // install). `to_token_tuple` renders the canonical wire
+                // 5-tuple with `Sender` = the dying pid, which is what
+                // `seq_trace_update_serial` stamps before
+                // `erts_dsig_send_exit_tt` builds the control tuple.
+                //
+                // Detached off-heap for the same reason as `reason`: the label
+                // may be an arbitrary term and the daemon encodes it after the
+                // dying process's arena is freed.
+                trace_token: exit_seq_token
+                    .as_ref()
+                    .map(|token| detach_remote_msg(&token.to_token_tuple(&exact_pid))),
             });
         }
 
@@ -13388,9 +13428,9 @@ mod tests {
     /// yet the connection `dist_links` did -- so the daemon, not the table, is
     /// the authoritative gate.
     ///
-    /// OTP: `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit`
-    /// -> `dist.c::erts_dsig_send_link_exit` (`{DOP_EXIT, Local, Remote,
-    /// Reason}`, NOT `DOP_EXIT2`).
+    /// OTP: `erts_proc_exit_handle_link` (`erl_process.c:14068`) ->
+    /// `dist.c::erts_dsig_send_exit_tt` (`dist.c:1715`) -- `{DOP_EXIT, Local,
+    /// Remote, Reason}`, NOT `DOP_EXIT2`.
     #[test]
     fn exit_process_queues_reverse_dop_exit_with_pid_and_reason() {
         // A DISTRIBUTED node: only a distributed node parks a reverse-DOP_EXIT
@@ -16636,6 +16676,7 @@ mod tests {
         t.pending_dist_link_exits.push(PendingDistLinkExit {
             pid: local.clone(),
             reason: off(Term::atom(Atom::known("normal"))),
+            trace_token: None,
         });
         t.pending_dist_relationship_noprocs
             .push(PendingDistRelationshipNoproc::Link {
@@ -16778,6 +16819,7 @@ mod tests {
         t.pending_dist_link_exits.push(PendingDistLinkExit {
             pid: local(5),
             reason: off(linkexit_reason.clone()),
+            trace_token: None,
         });
         t.pending_dist_spawn_requests.push(PendingDistSpawnRequest {
             target_node: NodeName::parse("n@h").unwrap(),

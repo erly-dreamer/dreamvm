@@ -446,3 +446,35 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   all three; a loopback test proves the outbound direction against a real peer
   connection.
 - **Real upstream bug?** No.
+
+### The token's `Serial` and `LastCnt` are process state, not token state
+
+- **Audit:** are you advancing a sequential-trace token's counters by reading
+  and writing the token's own fields, the way its wire shape invites?
+- **What bit us:** the token is a 5-tuple `{Flags, Label, Serial, Sender,
+  LastCnt}`, so both counters look like they belong to it and the update rule
+  looks like "lastcnt takes the old serial, serial goes up by one." Neither
+  number lives there. Both are process fields (`p->seq_trace_clock` and
+  `p->seq_trace_lastcnt`, `erl_process.h:1113`), and the tuple only carries
+  a snapshot. `seq_trace_update_serial` (`erl_trace.c:920`) writes
+  `SERIAL = ++clock` and copies `LASTCNT` from `p->seq_trace_lastcnt`
+  *unchanged*; lastcnt moves only on receive, where `msg_instrs.tab:195-198`
+  sets it to the arriving serial and raises the clock to at most that. So a
+  process that sends three times without receiving emits the SAME lastcnt
+  three times with three different serials, and a tracer reconstructs a star
+  rather than a chain. The obvious token-local rule produces a chain and looks
+  right in every single-send test.
+  `seq_trace:set_token(serial, {Prev, Curr})` writes the two process fields
+  too, and `seq_trace:reset_trace/0` zeroes them for every process on the
+  node, which is also not obvious from a per-process-looking API.
+- **DREAM behavior:** the receive side already follows the emulator
+  (`Process::apply_inbound_seq_trace_token`). The send side still keeps both
+  counters on `SeqTraceToken` and moves lastcnt on every send, which is
+  correct only when a send follows a receive; the fix and its evidence are in
+  `docs/process/backlog.md`.
+- **Mitigation and proof:** the reverse-link-exit differential
+  (`dream_seq_trace_dist_link_exit_diff.rs`) asserts on the serial advancing
+  rather than on absolute values, and records in its header why lastcnt is out
+  of its scope, so the gap cannot be mistaken for coverage.
+- **Real upstream bug?** No. Keeping the counters on the process is what makes
+  a fan-out render as a fan-out; the tuple is a wire snapshot, not the state.

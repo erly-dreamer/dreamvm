@@ -3826,10 +3826,16 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// TARGET exits: `erts_continue_exit_process` walks the link/monitor sets;
-    /// `erts_proc_sig_send_dist_link_exit` and
-    /// `erts_proc_sig_send_dist_monitor_down` emit the outbound `DOP_EXIT` /
-    /// `DOP_MONITOR_P_EXIT` for the distribution half of those sets.
+    /// TARGET exits: `erts_continue_exit_process` (`erl_process.c:14265`) walks
+    /// the link and monitor sets in its `ERTS_CONTINUE_EXIT_LINKS` /
+    /// `ERTS_CONTINUE_EXIT_MONITORS` phases; `erts_proc_exit_handle_link`
+    /// (`erl_process.c:14068`) reaches `erts_dsig_send_exit_tt`
+    /// (`dist.c:1715`) and `erts_proc_exit_handle_monitor`
+    /// (`erl_process.c:13798`) reaches `erts_dsig_send_m_exit`
+    /// (`dist.c:1498`) for the distribution half of those sets. Only the first
+    /// takes a token: the reverse link-exit becomes `DOP_EXIT_TT` /
+    /// `DOP_PAYLOAD_EXIT_TT` when the dying process held one, while the
+    /// reverse monitor-exit has no `_TT` opcode to become.
     ///
     /// WATCHER exits: `erts_proc_exit_handle_monitor` walks the origin-monitor
     /// set and calls `erts_dsig_send_demonitor` for each remote entry
@@ -3837,11 +3843,11 @@ impl DreamNode {
     ///
     /// # Errors
     ///
-    /// Returns [`NodeCoordError::Transport`] if encoding `reason` to ETF
-    /// fails, or if any per-peer `DOP_EXIT` / `DOP_MONITOR_P_EXIT` /
-    /// `DOP_DEMONITOR_P` send fails. A per-peer send failure does not stop
-    /// the walk: every peer is still notified, and the first error
-    /// encountered is returned after the full sweep completes.
+    /// Returns [`NodeCoordError::Transport`] if encoding `reason` or the dying
+    /// process's seq-trace token to ETF fails, or if any per-peer `DOP_EXIT` /
+    /// `DOP_MONITOR_P_EXIT` / `DOP_DEMONITOR_P` send fails. A per-peer send
+    /// failure does not stop the walk: every peer is still notified, and the
+    /// first error encountered is returned after the full sweep completes.
     pub async fn exit_local_process(
         &mut self,
         pid: &DreamPid,
@@ -3857,6 +3863,24 @@ impl DreamNode {
         // Local half: link/monitor propagation to local processes, name
         // cleanup, removal from the table.
         proc_table.exit_process(pid, reason);
+
+        // The dying process's seq-trace token, if it had one. `exit_process`
+        // owns the capture (it is the only place holding the live token, and it
+        // applies the serial bump), so read it back off the entry it just
+        // parked rather than re-deriving it here. The entry stays queued: a
+        // daemon that also drains `pending_dist_link_exits` re-runs the same
+        // fan-out against a now-empty `dist_links`, which is a no-op. The park
+        // is gated on a distribution identity, so a token-holding process on a
+        // non-distributed node yields `None` -- correct, since there is no peer
+        // to send to either.
+        let parked_trace_token = exact_pid.as_ref().and_then(|exact| {
+            proc_table
+                .pending_dist_link_exits
+                .iter()
+                .rev()
+                .find(|entry| &entry.pid == exact)
+                .and_then(|entry| entry.trace_token.clone())
+        });
         // `exit_process` may have queued a DEMONITOR_P for a parked remote
         // fiber call whose monitor setup already drained. This method performs
         // the stronger synchronous connection-table watcher walk below, so
@@ -3887,9 +3911,16 @@ impl DreamNode {
         let Some(exact_pid) = exact_pid else {
             return Ok(());
         };
+        let token_etf = parked_trace_token
+            .as_ref()
+            .map(|token| dream_to_etf(token.as_term()))
+            .transpose()?;
         for peer in self.pool.values_mut() {
             // TARGET side: remote watcher / link -> DOP_MONITOR_P_EXIT / DOP_EXIT.
-            if let Err(e) = peer.conn.notify_local_exit(&exact_pid, &reason_etf).await
+            if let Err(e) = peer
+                .conn
+                .notify_local_exit(&exact_pid, &reason_etf, token_etf.as_ref())
+                .await
                 && first_error.is_none()
             {
                 first_error = Some(NodeCoordError::Transport(e));
@@ -3937,31 +3968,52 @@ impl DreamNode {
     /// `DOP_MONITOR_P_EXIT` half), so a dying linked process also tears down its
     /// remote watchers in one pass.
     ///
+    /// `trace_token` is the dying process's active sequential-trace token as
+    /// the wire 5-tuple, parked alongside the reason by
+    /// [`ProcessTable::exit_process`]. When present it promotes each reverse
+    /// frame to `DOP_EXIT_TT` (13) / `DOP_PAYLOAD_EXIT_TT` (25).
+    ///
     /// # OTP citation
     ///
-    /// `erts_proc_exit_handle_link` walks the exiting process's link set;
-    /// `erts_proc_sig_send_dist_link_exit` -> `erts_dsig_send_link_exit`
-    /// emits `{DOP_EXIT, Local, Remote, Reason}` for each remote link half.
+    /// `erts_proc_exit_handle_link` (`erl_process.c:14068`) walks the exiting
+    /// process's link set; its `ERTS_LNK_TYPE_DIST_PROC` arms call
+    /// `erts_dsig_send_exit_tt` (`dist.c:1715`) with `SEQ_TRACE_TOKEN(c_p)`
+    /// (`erl_process.c:14030` and `erl_process.c:14131`), which emits
+    /// `{DOP_EXIT, Local, Remote, Reason}` for each remote link half -- or the
+    /// `_TT` variant under `have_seqtrace(token)`, after
+    /// `seq_trace_update_serial(c_p)` and `seq_trace_output_exit(...)`.
+    /// (`erts_proc_sig_send_dist_link_exit`, `erl_proc_sig_queue.c:2694`, is
+    /// the *inbound* counterpart and not on this path. There is no
+    /// `erts_dsig_send_link_exit` in OTP 29's `erts/` tree; earlier revisions
+    /// of this comment named one.)
     ///
     /// # Errors
     ///
-    /// Returns [`NodeCoordError::Transport`] if encoding `reason` to ETF
-    /// fails, or if any per-peer `DOP_EXIT` send fails. A per-peer send
-    /// failure does not stop the walk: every peer is still notified, and the
-    /// first error encountered is returned after the full sweep completes.
+    /// Returns [`NodeCoordError::Transport`] if encoding `reason` or
+    /// `trace_token` to ETF fails, or if any per-peer `DOP_EXIT` send fails. A
+    /// per-peer send failure does not stop the walk: every peer is still
+    /// notified, and the first error encountered is returned after the full
+    /// sweep completes.
     pub async fn flush_local_link_exit(
         &mut self,
         pid: &DreamPid,
         reason: &Term,
+        trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), NodeCoordError> {
         let reason_etf = dream_to_etf(reason)?;
+        let token_etf = trace_token
+            .map(|token| dream_to_etf(token.as_term()))
+            .transpose()?;
 
         // RESILIENCE (mirrors exit_local_process): one peer's socket failure
         // must not skip the reverse `DOP_EXIT` to the other peers. Collect the
         // first error and surface it after every peer has been notified.
         let mut first_error: Option<NodeCoordError> = None;
         for peer in self.pool.values_mut() {
-            if let Err(e) = peer.conn.notify_local_exit(pid, &reason_etf).await
+            if let Err(e) = peer
+                .conn
+                .notify_local_exit(pid, &reason_etf, token_etf.as_ref())
+                .await
                 && first_error.is_none()
             {
                 first_error = Some(NodeCoordError::Transport(e));
