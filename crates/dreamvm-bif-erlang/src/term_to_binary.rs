@@ -646,7 +646,7 @@ pub fn bif_binary_to_term_1(
 ///   production OTP.
 ///
 /// - `{max_term_size, M}`: reject the payload if the width of the decoded term
-///   exceeds `M` -- the version byte plus that term's body. Bytes trailing the
+///   (the version byte plus that term's body) exceeds `M`. Bytes trailing the
 ///   first complete term are outside the bound, because `binary_to_term/2`
 ///   stops there and never reads them. Same status and the same gate as
 ///   `max_term_depth`. OTP's nearest analogue is the 32 MB `COMPRESSED_EXT`
