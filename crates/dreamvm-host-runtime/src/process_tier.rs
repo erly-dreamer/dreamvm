@@ -1039,6 +1039,12 @@ impl AsyncCtx {
     /// Local and remote pids, local names, and `{name, node}` destinations use
     /// the runtime's ordinary send path. `global` and `via` need a callback
     /// into BEAM and return [`ProcessEffectError::UnroutableDestination`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::UnroutableDestination`] for a `global` or
+    /// `via` destination. Returns [`ProcessEffectError::VmStopped`] if the VM
+    /// stops before the send can be queued.
     pub fn send(&self, dest: impl IntoDest, msg: impl Encode) -> Result<(), ProcessEffectError> {
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
@@ -1063,6 +1069,15 @@ impl AsyncCtx {
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer never fires earlier than requested.
     ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] if `dest` resolves to
+    /// a non-local pid, or to a `{name, node}` pair naming a node other than
+    /// this one. Returns [`ProcessEffectError::UnroutableDestination`] for a
+    /// `global` or `via` destination. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer can
+    /// be armed or the arm acknowledged.
+    ///
     /// # Cancellation
     ///
     /// Dropping this future before it returns does not arm the timer. The poll
@@ -1080,6 +1095,14 @@ impl AsyncCtx {
     ///
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer never fires earlier than requested.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::start_timer`]: [`ProcessEffectError::RemoteUnsupported`]
+    /// for a non-local or other-node destination,
+    /// [`ProcessEffectError::UnroutableDestination`] for `global` or `via`, and
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer is
+    /// armed and acknowledged.
     ///
     /// # Cancellation
     ///
@@ -1137,6 +1160,12 @@ impl AsyncCtx {
 
     /// Cancel a timer and return how long it had left.
     ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] if the VM stops before the
+    /// cancellation can be queued or acknowledged. An unknown or already-fired
+    /// `timer` is not an error: it resolves to `Ok(None)`.
+    ///
     /// # Cancellation
     ///
     /// The first poll queues the cancellation. Dropping the future after that
@@ -1150,6 +1179,12 @@ impl AsyncCtx {
     }
 
     /// Read a timer's remaining duration without cancelling it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] if the VM stops before the
+    /// read can be queued or acknowledged. An unknown or already-fired `timer`
+    /// is not an error: it resolves to `Ok(None)`.
     ///
     /// # Cancellation
     ///
@@ -1195,6 +1230,17 @@ impl AsyncCtx {
     /// The link then has normal BEAM semantics: a target that lost the race
     /// with publication produces the corresponding link-exit at this process.
     ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the link is validated. Returns
+    /// [`ProcessEffectError::NoProcess`] if `target` is local but has already
+    /// been fully reclaimed (not merely mid-exit) at validation time. Returns
+    /// [`ProcessEffectError::RemoteUnsupported`] if `target` is not local and
+    /// this runtime has no distribution identity. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the link can
+    /// be validated or acknowledged.
+    ///
     /// # Cancellation
     ///
     /// Dropping this future before it returns does not create a link. The poll
@@ -1231,6 +1277,15 @@ impl AsyncCtx {
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
     /// that has already exited still succeeds.
     ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the unlink is applied. Returns
+    /// [`ProcessEffectError::RemoteUnsupported`] if `target` is not local and
+    /// this runtime has no distribution identity. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the unlink can
+    /// be queued or acknowledged.
+    ///
     /// # Cancellation
     ///
     /// The first poll queues the unlink. Dropping the future after that point
@@ -1257,6 +1312,28 @@ impl AsyncCtx {
     /// a process trapping exits receives [`Delivery::Exit`]. A remote pid uses
     /// Erlang distribution when available; a native-only runtime returns
     /// [`ProcessEffectError::RemoteUnsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the signal is applied. Returns
+    /// [`ProcessEffectError::RemoteUnsupported`] if `target` is not local and
+    /// this runtime has no distribution identity. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the signal can
+    /// be queued or acknowledged.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic in the ordinary sense. When `target` is this process's
+    /// own pid and the signal is fatal to it (`kill`, or any reason while not
+    /// trapping exits), the acknowledged signal unwinds the calling task via
+    /// [`std::panic::resume_unwind`] carrying the exit reason; the drive
+    /// loop's catch point in [`finalize`] converts that unwind into an
+    /// ordinary process exit rather than a `{rust_panic, _}` exit. The
+    /// `self_exit_term.expect(...)` below that reads the carried reason cannot
+    /// fail: `self_exit_term` is set to `Some` in exactly the branch where
+    /// `fatal_self_exit` is `true`, computed once and never mutated, and only
+    /// that same branch reads it.
     ///
     /// # Cancellation
     ///
@@ -1295,6 +1372,15 @@ impl AsyncCtx {
     /// an immediate `Delivery::Down` with reason `noproc`; an unreachable
     /// remote target produces `noconnection` through the distribution driver.
     ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the monitor is validated. Returns
+    /// [`ProcessEffectError::RemoteUnsupported`] if `target` is not local and
+    /// this runtime has no distribution identity. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the monitor
+    /// can be validated or acknowledged.
+    ///
     /// # Cancellation
     ///
     /// Dropping this future before it returns does not create a monitor. The
@@ -1332,6 +1418,14 @@ impl AsyncCtx {
 
     /// Remove a monitor, returning whether it was still active.
     ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the demonitor is applied. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the demonitor
+    /// can be queued or acknowledged. A `monitor` this process is not (or no
+    /// longer) watching through is not an error: it resolves to `Ok(false)`.
+    ///
     /// # Cancellation
     ///
     /// The first poll queues the demonitor. Dropping the future after that
@@ -1360,6 +1454,15 @@ impl AsyncCtx {
     /// The returned connected-node snapshot is taken after the subscription is
     /// armed. A concurrent connection may appear in both the snapshot and a
     /// later [`Delivery::NodeUp`], but it is not missed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the subscription is applied. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the
+    /// subscription can be queued or acknowledged; the kernel-mask bit
+    /// [`recv`](Self::recv) uses to classify node deliveries is rolled back in
+    /// that case.
     ///
     /// # Cancellation
     ///
@@ -1393,6 +1496,18 @@ impl AsyncCtx {
     /// until the process exits. Multiple calls for the same signal are
     /// idempotent. Native-only runtimes return
     /// [`ProcessEffectError::SignalUnsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Without the `beam` feature, always returns
+    /// [`ProcessEffectError::SignalUnsupported`]: this runtime has no OS-signal
+    /// delivery path. With the `beam` feature, returns
+    /// [`ProcessEffectError::ProcessGone`] if this process no longer exists
+    /// when the subscription is applied, and
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the
+    /// subscription can be queued or acknowledged; the kernel-mask bit
+    /// [`recv`](Self::recv) uses to classify signal deliveries is rolled back
+    /// in that case.
     ///
     /// # Cancellation
     ///
@@ -1458,6 +1573,12 @@ impl AsyncCtx {
     /// The first call acknowledges successful initialization. A timeout leaves
     /// the mailbox unchanged; a later receive can consume the next message.
     ///
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout::Timeout`] if `timeout` elapses with the mailbox
+    /// empty. Returns [`RecvTimeout::Closed`] if the mailbox channel closes
+    /// while waiting -- the pid was torn down VM-side.
+    ///
     /// # Cancellation
     ///
     /// Dropping this future abandons the wait and leaves the mailbox
@@ -1484,6 +1605,11 @@ impl AsyncCtx {
     /// mailbox is empty. [`TryRecvError::Empty`] means no message is queued
     /// now; [`TryRecvError::Closed`] means the VM-side process was torn down
     /// and the body should return promptly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] if no message is queued right now.
+    /// Returns [`TryRecvError::Closed`] if the mailbox channel has closed.
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
@@ -1590,6 +1716,12 @@ impl ThreadCtx {
     /// Local and remote pids, local names, and `{name, node}` destinations use
     /// the runtime's ordinary send path. `global` and `via` need a callback
     /// into BEAM and return [`ProcessEffectError::UnroutableDestination`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::UnroutableDestination`] for a `global` or
+    /// `via` destination. Returns [`ProcessEffectError::VmStopped`] if the VM
+    /// stops before the send can be queued.
     pub fn send(&self, dest: impl IntoDest, msg: impl Encode) -> Result<(), ProcessEffectError> {
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
@@ -1613,6 +1745,15 @@ impl ThreadCtx {
     ///
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer never fires earlier than requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] if `dest` resolves to
+    /// a non-local pid, or to a `{name, node}` pair naming a node other than
+    /// this one. Returns [`ProcessEffectError::UnroutableDestination`] for a
+    /// `global` or `via` destination. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer can
+    /// be armed or the arm acknowledged.
     pub fn start_timer(
         &mut self,
         dest: impl IntoDest,
@@ -1626,6 +1767,14 @@ impl ThreadCtx {
     ///
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer never fires earlier than requested.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::start_timer`]: [`ProcessEffectError::RemoteUnsupported`]
+    /// for a non-local or other-node destination,
+    /// [`ProcessEffectError::UnroutableDestination`] for `global` or `via`, and
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer is
+    /// armed and acknowledged.
     pub fn send_after(
         &mut self,
         dest: impl IntoDest,
@@ -1670,6 +1819,12 @@ impl ThreadCtx {
     }
 
     /// Cancel a timer and return how long it had left.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] if the VM stops before the
+    /// cancellation can be queued or acknowledged. An unknown or already-fired
+    /// `timer` is not an error: it resolves to `Ok(None)`.
     pub fn cancel_timer(
         &mut self,
         timer: &DreamRef,
@@ -1678,6 +1833,12 @@ impl ThreadCtx {
     }
 
     /// Read a timer's remaining duration without cancelling it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::VmStopped`] if the VM stops before the
+    /// read can be queued or acknowledged. An unknown or already-fired `timer`
+    /// is not an error: it resolves to `Ok(None)`.
     pub fn read_timer(&mut self, timer: &DreamRef) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, false)
     }
@@ -1714,6 +1875,17 @@ impl ThreadCtx {
     }
 
     /// Establish a bidirectional link to a process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the link is applied. Returns
+    /// [`ProcessEffectError::NoProcess`] if `target` is local but the link
+    /// could not be published against it (the target has already exited).
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] if `target` is not
+    /// local and this runtime has no distribution identity. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the link can
+    /// be applied or acknowledged.
     pub fn link(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -1737,6 +1909,15 @@ impl ThreadCtx {
     ///
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
     /// that has already exited still succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the unlink is applied. Returns
+    /// [`ProcessEffectError::RemoteUnsupported`] if `target` is not local and
+    /// this runtime has no distribution identity. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the unlink can
+    /// be applied or acknowledged.
     pub fn unlink(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -1762,6 +1943,28 @@ impl ThreadCtx {
     /// a process trapping exits receives [`Delivery::Exit`]. A remote pid uses
     /// Erlang distribution when available; a native-only runtime returns
     /// [`ProcessEffectError::RemoteUnsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the signal is applied. Returns
+    /// [`ProcessEffectError::RemoteUnsupported`] if `target` is not local and
+    /// this runtime has no distribution identity. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the signal can
+    /// be queued or acknowledged.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic in the ordinary sense. When `target` is this process's
+    /// own pid and the signal is fatal to it (`kill`, or any reason while not
+    /// trapping exits), the acknowledged signal unwinds the calling thread via
+    /// [`std::panic::resume_unwind`] carrying the exit reason; the drive
+    /// loop's catch point in [`finalize`] converts that unwind into an
+    /// ordinary process exit rather than a `{rust_panic, _}` exit. The
+    /// `self_exit_term.expect(...)` below that reads the carried reason cannot
+    /// fail: `self_exit_term` is set to `Some` in exactly the branch where
+    /// `fatal_self_exit` is `true`, computed once and never mutated, and only
+    /// that same branch reads it.
     pub fn exit(
         &mut self,
         target: DreamPid,
@@ -1794,6 +1997,15 @@ impl ThreadCtx {
     }
 
     /// Monitor a process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the monitor is applied. Returns
+    /// [`ProcessEffectError::RemoteUnsupported`] if `target` is not local and
+    /// this runtime has no distribution identity. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the monitor
+    /// can be applied or acknowledged.
     pub fn monitor(&mut self, target: DreamPid) -> Result<ProcessMonitor, ProcessEffectError> {
         let reference = fresh_process_ref(self.host_op_tx.identity_domain());
         let (ack, rx) = ProcessEffectAck::channel();
@@ -1816,6 +2028,14 @@ impl ThreadCtx {
     }
 
     /// Remove a monitor, returning whether it was still active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the demonitor is applied. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the demonitor
+    /// can be applied or acknowledged. A `monitor` this process is not (or no
+    /// longer) watching through is not an error: it resolves to `Ok(false)`.
     pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<bool, ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -1839,6 +2059,13 @@ impl ThreadCtx {
     /// The returned connected-node snapshot is taken after the subscription is
     /// armed. A concurrent connection may appear in both the snapshot and a
     /// later [`Delivery::NodeUp`], but it is not missed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::ProcessGone`] if this process no longer
+    /// exists when the subscription is applied. Returns
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the
+    /// subscription can be applied or acknowledged.
     pub fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -1865,6 +2092,16 @@ impl ThreadCtx {
     /// until the process exits. Multiple calls for the same signal are
     /// idempotent. Native-only runtimes return
     /// [`ProcessEffectError::SignalUnsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Without the `beam` feature, always returns
+    /// [`ProcessEffectError::SignalUnsupported`]: this runtime has no OS-signal
+    /// delivery path. With the `beam` feature, returns
+    /// [`ProcessEffectError::ProcessGone`] if this process no longer exists
+    /// when the subscription is applied, and
+    /// [`ProcessEffectError::VmStopped`] if the VM stops before the
+    /// subscription can be applied or acknowledged.
     pub fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
         #[cfg(not(feature = "beam"))]
         {
@@ -1915,6 +2152,11 @@ impl ThreadCtx {
     /// mailbox is empty. [`TryRecvError::Empty`] means no message is queued
     /// now; [`TryRecvError::Closed`] means the VM-side process was torn down
     /// and the body should return promptly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] if no message is queued right now.
+    /// Returns [`TryRecvError::Closed`] if the mailbox channel has closed.
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
@@ -1930,6 +2172,12 @@ impl ThreadCtx {
 
     /// Block for at most `timeout` for the next message. The first call
     /// acknowledges successful initialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout::Timeout`] if `timeout` elapses with the mailbox
+    /// empty. Returns [`RecvTimeout::Closed`] if the mailbox channel closes
+    /// while waiting -- the pid was torn down VM-side.
     pub fn recv_timeout<T: Decode>(
         &mut self,
         timeout: Duration,
