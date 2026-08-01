@@ -32,6 +32,12 @@ impl TcpPortReservation {
     }
 
     /// Return the reserved port without releasing it.
+    ///
+    /// # Panics
+    ///
+    /// Never panics in practice: the only way to construct a
+    /// `TcpPortReservation` is [`Self::reserve`], which already bound the
+    /// listener successfully, so `local_addr` cannot fail here.
     pub fn port(&self) -> u16 {
         self.listener
             .local_addr()

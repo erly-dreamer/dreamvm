@@ -552,6 +552,12 @@ impl FanoutResult {
 /// continue until their read timeout or deadline fires (or the runtime shuts
 /// down). The publisher runs inline and stops with the drop. No result is
 /// produced.
+///
+/// # Panics
+///
+/// Never panics in practice: the internal `.max().unwrap()` over a
+/// broadcast's collected receive instants is only reached after checking
+/// that collection is non-empty.
 pub async fn run_fanout(cfg: LoadConfig, bumps: u64) -> FanoutResult {
     let subscribers = cfg.clients;
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
@@ -1129,7 +1135,14 @@ impl Default for MixWeights {
 impl MixWeights {
     /// Parse a `pingpong=40,saturation=15,...` (or bare `40,0,15,10,20`) spec.
     /// Unspecified classes keep their default weight; an empty/whitespace spec
-    /// yields the default. Returns `Err` on an unknown class or a non-integer.
+    /// yields the default.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` describing the problem: the bare positional form
+    /// needs exactly 5 comma-separated integers (wrong count is an error),
+    /// any weight that fails to parse as `u32`, or (named form) a class name
+    /// outside [`MixClass::ALL`] or a pair missing its `=`.
     pub fn parse(spec: &str) -> Result<MixWeights, String> {
         let spec = spec.trim();
         if spec.is_empty() {
@@ -1371,6 +1384,12 @@ impl Default for MixParams {
 /// Dropping the returned future detaches the spawned per-class driver tasks
 /// (and the client tasks they spawn); they continue until their deadlines or
 /// the runtime shuts down. No result is produced.
+///
+/// # Panics
+///
+/// Never panics in practice: the internal `MixClass::ALL.iter().position`
+/// lookups only ever search for a class drawn from [`MixWeights::pick`],
+/// which always returns a member of [`MixClass::ALL`].
 pub async fn run_mixed(
     cfg: LoadConfig,
     weights: MixWeights,
