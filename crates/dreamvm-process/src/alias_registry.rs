@@ -210,6 +210,14 @@ impl AliasRegistry {
     /// Record `alias` -> `owner`. A re-insert of the same alias overwrites
     /// (BEAM's `erlang:alias/0` mints a fresh ref each call, so collisions do not
     /// occur in practice; overwrite keeps the op total).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `alias` or `owner` carries local parts from a different VM
+    /// identity domain than the one this registry is bound to. Every alias
+    /// and PID entering the registry is minted by this VM (`erlang:alias/0`,
+    /// `self/0`), so a foreign-domain value here indicates a caller bug
+    /// upstream, not a reachable runtime condition.
     pub fn insert(&mut self, alias: Ref, owner: Pid) {
         self.remove_channel_monitor(&alias);
         let key = self
@@ -224,6 +232,13 @@ impl AliasRegistry {
     /// Record `alias` -> `owner` AND mark it a *priority alias* (EEP-76). Used by
     /// `erlang:alias([priority])`. A subsequent `erlang:send(alias, Msg,
     /// [priority])` inserts the message ahead of ordinary mailbox traffic.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `alias` or `owner` carries local parts from a different VM
+    /// identity domain than the one this registry is bound to; see
+    /// [`insert`](Self::insert) for why that cannot happen through the
+    /// normal `erlang:alias([priority])` path.
     pub fn insert_priority(&mut self, alias: Ref, owner: Pid) {
         self.remove_channel_monitor(&alias);
         let key = self
@@ -239,6 +254,13 @@ impl AliasRegistry {
     /// Record `alias` -> a channel completion route. Off-VM calls, evals, and
     /// waits use these routes instead of a process mailbox. Never a priority
     /// alias (channel aliases are not BEAM-visible).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `alias` carries local parts from a different VM identity
+    /// domain than the one this registry is bound to. Channel aliases are
+    /// minted by this VM's channel machinery, so a foreign-domain ref here
+    /// indicates a caller bug upstream, not a reachable runtime condition.
     pub fn insert_channel(&mut self, alias: Ref, sender: CompletionSender) {
         self.remove_channel_monitor(&alias);
         let key = self
@@ -251,6 +273,13 @@ impl AliasRegistry {
     /// Record a channel alias and bind its terminal lifetime to `target`.
     /// Completion, cancellation, and target exit all consume the same alias
     /// entry, so exactly one outcome wins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `alias` or `target` carries local parts from a different VM
+    /// identity domain than the one this registry is bound to; see
+    /// [`insert`](Self::insert) for why that cannot happen through the
+    /// normal channel-monitoring path.
     pub fn insert_monitored_channel(
         &mut self,
         alias: Ref,

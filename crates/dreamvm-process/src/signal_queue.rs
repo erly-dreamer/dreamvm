@@ -651,12 +651,31 @@ pub fn down_message(
 /// OTP builds `TUPLE5(am_DOWN, s_ref, am_process, object, s_reason)`:
 /// `object` is the pid for a pid-target monitor or `{Name, Node}` for a
 /// name-target one.
+///
+/// # Panics
+///
+/// Panics if interning the `DOWN` atom returns
+/// [`AtomTableError::CapExceeded`](dreamvm_atom_table::AtomTableError::CapExceeded).
+/// `DOWN` is a fixed short literal, so this can only happen if `atom_table`'s
+/// per-VM cap is already exhausted by unrelated dynamic-atom creation --
+/// a real, if rare, exhaustion condition rather than a caller-controlled
+/// contract violation. Note that `AtomTableError::CapExceeded`'s own doc
+/// says DREAM is meant to report this bound to the runtime caller as
+/// `system_limit` rather than abort; this call site does not yet do that
+/// (see the inline comment at the `intern` call).
 pub fn down_message_with_object(
     ref_id: &Ref,
     object: Term,
     reason: Term,
     atom_table: &dreamvm_atom_table::AtomTable,
 ) -> Term {
+    // NOTE(doc-sweep): this `expect` turns a legitimate, documented
+    // `AtomTableError::CapExceeded` into a panic instead of the
+    // `system_limit` surfacing the error type's own doc comment says DREAM
+    // should give the runtime caller. `DOWN` is a fixed literal so this is
+    // reachable only under atom-table exhaustion, not caller misuse, but it
+    // is a real resource condition, not an internal invariant. Flagged, not
+    // fixed, per the doc-sweep's stay-in-scope rule.
     let down_idx = atom_table.intern("DOWN").expect("atom table cap exceeded");
     down_message_with_object_tagged(
         ref_id,
@@ -675,6 +694,14 @@ pub fn down_message_with_object(
 ///
 /// OTP: `erl_proc_sig_queue.c` builds `TUPLE5(tag, ...)` where `tag` is the
 /// monitor's `tag` term (`am_DOWN` when none was given).
+///
+/// # Panics
+///
+/// Panics if interning the `process` atom returns
+/// [`AtomTableError::CapExceeded`](dreamvm_atom_table::AtomTableError::CapExceeded),
+/// under the same atom-table-exhaustion condition documented on
+/// [`down_message_with_object`] (see that function's `# Panics` for the
+/// full explanation, which applies here unchanged).
 pub fn down_message_with_object_tagged(
     ref_id: &Ref,
     tag: Term,
@@ -682,6 +709,8 @@ pub fn down_message_with_object_tagged(
     reason: Term,
     atom_table: &dreamvm_atom_table::AtomTable,
 ) -> Term {
+    // NOTE(doc-sweep): same `system_limit`-vs-panic gap as
+    // `down_message_with_object`'s `DOWN` intern above; see its comment.
     let process_idx = atom_table
         .intern("process")
         .expect("atom table cap exceeded");

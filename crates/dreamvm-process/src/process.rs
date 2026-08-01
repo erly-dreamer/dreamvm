@@ -3680,6 +3680,13 @@ impl Process {
     /// supplies the current snapshot from that VM's [`SpawnDefaultsStore`].
     /// [`Self::new`] remains useful for standalone constructed processes and
     /// applies the ordinary OTP defaults.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pid` carries local parts from a different VM identity
+    /// domain than `identity_domain`. Every pid a spawn path constructs a
+    /// process for is minted by that same domain, so a mismatch indicates a
+    /// caller bug upstream, not a reachable runtime condition.
     pub fn new_with_defaults(
         identity_domain: VmIdentityDomain,
         pid: Pid,

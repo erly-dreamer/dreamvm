@@ -84,6 +84,13 @@ impl LiveSet {
 
     /// Record that `pid` now names a live process. Called at spawn, BEFORE any
     /// BEAM code can observe the pid. Locks only `pid`'s shard.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pid` carries local parts from a different VM identity
+    /// domain than the one this live set is bound to. Every pid the spawn
+    /// path inserts here is minted by this VM, so a foreign-domain pid
+    /// indicates a caller bug upstream, not a reachable runtime condition.
     pub fn insert(&self, pid: Pid) {
         let key = LocalLivePidKey::for_domain(&pid, &self.domain)
             .expect("a VM live set only accepts pids minted by its identity domain");
@@ -146,6 +153,16 @@ impl LiveSet {
     /// spawn or exit after the copy; node-wide fan-out users such as old-code
     /// scans and `memsup` must tolerate that later lifecycle race. Migration
     /// does not affect membership.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`VmIdentityDomain::mint_pid`] rejects re-minting a stored
+    /// key, which happens only when the domain has already been
+    /// terminalized at final VM teardown (`VmIdentityError::Terminal`) --
+    /// every key stored here was minted successfully by this same domain, so
+    /// the pid-number-range check cannot fail. A snapshot taken during
+    /// ordinary VM operation, before the owning identity domain's final
+    /// handle is dropped, cannot hit this.
     pub fn snapshot(&self) -> Vec<Pid> {
         let guards: Vec<_> = self
             .shards

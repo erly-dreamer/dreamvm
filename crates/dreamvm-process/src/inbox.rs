@@ -1314,6 +1314,14 @@ impl Inbox {
     /// message's token is dropped (the token-aware path is
     /// [`Inbox::consume_current_message`]); the callers of this entry point
     /// carry no seq_trace token.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the internal `remove` is at an index `i` the loop
+    /// just read from `self.entries`, so it is always in-bounds, and the
+    /// entry at `i` was matched as `InboxEntry::Message` one line above, so
+    /// it cannot come back as a `Signal`. Both are invariants of this
+    /// function's own scan, not caller-controllable state.
     pub fn try_receive<F>(&mut self, matcher: F) -> RecvResult
     where
         F: Fn(&Term) -> bool,
@@ -1421,6 +1429,13 @@ impl Inbox {
     /// token-aware counterpart of `loop_rec`'s `remove_message`; the message
     /// and its token are excised together, so no positional-lockstep companion
     /// queue can desync.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: `i` comes from `Inbox::first_message_index_from`,
+    /// which only ever returns an in-bounds index of an `InboxEntry::Message`,
+    /// so the `remove` cannot miss and the entry cannot come back as a
+    /// `Signal`.
     pub fn consume_current_message(&mut self) -> Option<MsgToken> {
         let i = self.first_message_index_from(self.save_ptr)?;
         let InboxEntry::Message { token, .. } = self.entries.remove(i).expect("in-bounds") else {
@@ -1769,6 +1784,12 @@ impl Inbox {
     /// a true in-place swap while the discard path keeps the prior
     /// `Inbox::remove_entry` save-pointer semantics, with no double-adjust to
     /// get wrong at the `index == save_ptr - 1` boundary.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: `i` is produced by scanning `self.entries` for a
+    /// `Signal` entry immediately above, so the `remove` at `i` is always
+    /// in-bounds and always yields `InboxEntry::Signal`.
     pub fn take_next_queued_signal(&mut self) -> Option<(usize, Signal)> {
         if self.signal_count == self.high_prio.len() {
             // Every pending signal (if any) is high-priority; the deque scan
@@ -1799,6 +1820,13 @@ impl Inbox {
     /// Native/taskless owners use this narrow probe before their ordinary
     /// signal fold. It leaves every other signal untouched so lifecycle work
     /// ahead of the placeholder retains its established drain semantics.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: `index` is produced by scanning `self.entries` for
+    /// a `Signal` entry, and is re-read and removed at that same `index`
+    /// before anything else can mutate the deque, so both the read and the
+    /// `remove` always see `InboxEntry::Signal`.
     pub fn take_next_deferred_message_signal(&mut self) -> Option<(usize, u64)> {
         if !self.high_prio.is_empty() || self.signal_count == 0 {
             return None;

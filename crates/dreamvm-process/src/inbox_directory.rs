@@ -118,6 +118,14 @@ impl InboxDirectory {
     /// Overwrites a prior entry; the producer handle is migration-stable, so a
     /// re-publish on migration re-inserts the SAME `Arc` and refreshes `home` to
     /// the new owning scheduler.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pid` carries local parts from a different VM identity
+    /// domain than the one this directory is bound to. Every pid published
+    /// here is a spawn or migration target of this VM, so a foreign-domain
+    /// pid indicates a caller bug upstream, not a reachable runtime
+    /// condition.
     pub fn set(&self, pid: &Pid, home: usize, producer: Arc<InboxProducer>) {
         let key = self
             .local_key(pid)

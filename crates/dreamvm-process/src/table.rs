@@ -3294,6 +3294,17 @@ impl ProcessTable {
     /// wire-to-internal identity normalization. It performs no connection I/O;
     /// the caller executes the returned actions on the peer that supplied the
     /// reply.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: two internal invariants back the `expect`s in the
+    /// late-cleanup branch. `ErlAtom::from_utf8(b"abandoned")` cannot fail
+    /// because `"abandoned"` is a fixed, valid UTF-8 literal. And
+    /// `cleanup.exit_reason.expect(..)` cannot fail because every
+    /// [`DistSpawnCleanupState`] this table constructs sets `exit_reason` to
+    /// `Some` exactly when `abandoned` is `false` (and to `None` only when
+    /// `abandoned` is `true`), and this call site is reached only on the
+    /// `abandoned == false` branch.
     pub fn apply_dist_spawn_reply(&mut self, reply: DistSpawnReplyInput) -> DistSpawnReplyOutcome {
         let DistSpawnReplyInput {
             requester: exact_requester,
@@ -3928,6 +3939,12 @@ impl ProcessTable {
     /// the caller (`op_send` in `dreamvm-interp`) records the wake on
     /// its own `ctx.wakeups` mirror -- the same shape with a different
     /// drain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::BadTarget`] when `to` is none of the four
+    /// recognised send-target shapes (pid, bare atom, `{Name, Node}` tuple,
+    /// or process-alias ref), so the caller can raise `badarg`.
     pub fn deliver_send(
         &mut self,
         caller: &Pid,
@@ -4027,6 +4044,20 @@ impl ProcessTable {
     /// the `priority` option need to be passed" for a message to be accepted as a
     /// priority message (a `[priority]` send to a pid / plain alias is an ordinary
     /// message). Every other arm ignores it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::BadTarget`] when `to` is a tuple whose two
+    /// fields are not both atoms, or is any shape outside the four
+    /// recognised send targets (pid, bare atom, `{Name, Node}` tuple, or
+    /// alias ref), so the caller can raise `badarg`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `caller` has no entry in this process table. This function
+    /// is invoked only from the BIF / `!`-operator dispatch path for the
+    /// currently-executing process, which is by construction resident in
+    /// its own scheduler's table for the duration of the call.
     pub fn deliver_send_prio(
         &mut self,
         caller: &Pid,
@@ -5600,6 +5631,19 @@ impl ProcessTable {
     /// links / monitors / mailbox / signal queue are valid as-is because they are
     /// identity sets (pids / refs), not pointers into any table -- identity is
     /// location-independent, so no rewriting is needed on the new home.
+    ///
+    /// # Panics
+    ///
+    /// Panics on any of four same-VM / handoff invariants a legitimate
+    /// migration handoff always satisfies: `migrating`'s pid carries this
+    /// VM's local parts (a process only ever migrates within its own VM's
+    /// identity domain); its admission reservation `belongs_to`
+    /// this table's `process_admission`; any carried dist-spawn-reply
+    /// migration state's registry is this table's `dist_spawn_cleanup`
+    /// (`Arc::ptr_eq`); and no resident process already occupies the pid's
+    /// slot (the origin's [`Self::pack_for_migration`] removed it before
+    /// handoff, so a live occupant here would mean the pid was reused or
+    /// migrated twice).
     pub fn install_migrated(&mut self, migrating: MigratingProcess) {
         let (mut process, admission, dist_spawn_migration) = migrating.into_parts();
         let pid = process.pid.clone();
@@ -5746,6 +5790,11 @@ impl ProcessTable {
     /// OTP citation: `erl_process.c::create_process` -- the PID counter is
     /// incremented, a new PCB is allocated, and the process is enqueued on
     /// the run queue.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the `+P` process limit is reached ([`SpawnLimitError`]).
+    /// Use [`Self::try_spawn`] to handle that case instead of crashing.
     pub fn spawn(&mut self, opts: SpawnOpts) -> Pid {
         self.spawn_impl(None, opts, false)
             .expect("ProcessTable::spawn: +P process limit reached; use try_spawn to handle SpawnLimitError")
@@ -5758,6 +5807,10 @@ impl ProcessTable {
     ///
     /// OTP: `bif.c::spawn_3` checks the return value of `create_process`
     /// (`erl_process.c`) and raises `EXC_SYSTEM_LIMIT` on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
     pub fn try_spawn(&mut self, opts: SpawnOpts) -> Result<Pid, SpawnLimitError> {
         self.spawn_impl(None, opts, false)
     }
@@ -5777,6 +5830,10 @@ impl ProcessTable {
     /// this).
     ///
     /// OTP: `erl_create_process` (group-leader copy) and `spawn_3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
     pub fn try_spawn_from(
         &mut self,
         parent_pid: &Pid,
@@ -5811,6 +5868,10 @@ impl ProcessTable {
     /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the parent is not
     /// in the table (programmer error), and [`SpawnLimitError`] when the `+P`
     /// process limit is reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
     pub fn try_spawn_link(
         &mut self,
         parent_pid: &Pid,
@@ -5869,6 +5930,13 @@ impl ProcessTable {
     /// connection-level `dist_monitors` entry (which the process table cannot
     /// reach) that turns that DOWN into a `DOP_MONITOR_P_EXIT` on the wire,
     /// exactly the `dist_links` parallel for the link option.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the final re-lookup of `child` (to read back its
+    /// canonical pid) runs synchronously right after this same call spawned
+    /// it, with no intervening yield or exit path that could remove it from
+    /// this table.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_dist_spawn_request(
         &mut self,
@@ -7391,6 +7459,18 @@ impl ProcessTable {
     ///
     /// A `Waiting` observer is flipped to `Runnable` and pushed onto
     /// `pending_wakeups` so it re-runs its `receive` and sees the DOWN.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reason` is longer than 255 Unicode codepoints
+    /// (`erly_symbols::AtomError::TooLong` from
+    /// [`erly_symbols::Atom::from_utf8`]). Every call site in this
+    /// workspace passes the fixed literal `"noproc"`, but this is a public
+    /// function and nothing in its signature enforces the length bound on
+    /// an arbitrary caller-supplied `reason`. Also panics if building the
+    /// DOWN message needs to intern `DOWN` or `process` and the VM's
+    /// per-scheduler atom table is already at capacity; see
+    /// [`crate::signal_queue::down_message_with_object`]'s `# Panics`.
     pub fn deliver_immediate_named_down(
         &mut self,
         observer_pid: &Pid,
@@ -7399,6 +7479,9 @@ impl ProcessTable {
         reason: &str,
     ) {
         let local_node = self.local_node().clone();
+        // NOTE(doc-sweep): every in-workspace caller passes "noproc", but this
+        // panics on a hypothetical >255-codepoint `reason` from any other
+        // caller of this public function; see the `# Panics` section above.
         let reason_atom =
             erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom must parse");
         let reason_term = Term::atom_indexed(AtomIndex::pack(reason_atom, 0, 0));
@@ -7443,6 +7526,14 @@ impl ProcessTable {
 
     /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local
     /// pid target was already gone when the monitor was established.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice from the `noproc` atom construction: `b"noproc"` is
+    /// a fixed, valid, well-under-255-codepoint literal. Panics if building
+    /// the DOWN message needs to intern `DOWN` or `process` and the VM's
+    /// per-scheduler atom table is already at capacity; see
+    /// [`crate::signal_queue::down_message_with_object`]'s `# Panics`.
     pub fn deliver_immediate_pid_down(
         &mut self,
         observer_pid: &Pid,
@@ -7497,6 +7588,12 @@ impl ProcessTable {
     ///
     /// A `Waiting` owner that traps is flipped to `Runnable` and pushed onto
     /// `pending_wakeups` so it re-runs its `receive` and observes the `'EXIT'`.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: `b"badsig"` is a fixed, valid, well-under-255-
+    /// codepoint literal, so [`erly_symbols::Atom::from_utf8`] cannot fail
+    /// on it.
     pub fn deliver_port_badsig(&mut self, port: &DreamPort, owner: &Pid, sender: &Pid) {
         let badsig_atom = erly_symbols::Atom::from_utf8(b"badsig").expect("badsig atom");
         let reason = ExitReason::Abnormal(Term::atom_indexed(AtomIndex::pack(badsig_atom, 0, 0)));
@@ -7716,6 +7813,14 @@ impl ProcessTable {
     /// it leaves a stale DOWN that surfaces as an unexpected message on the
     /// observer's next receive (`kernel_sup` logged one on every shell boot
     /// after the on_load child's proc_lib sync).
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: matching a mailbox DOWN message
+    /// (`crate::signals::flush_down_message`) lazily interns the literal
+    /// `"DOWN"` into a dedicated, freshly created, empty [`AtomTable`] the
+    /// first time any process's mailbox is scanned this way -- a single
+    /// intern into an empty table cannot hit its capacity.
     pub fn flush_down(&mut self, observer_pid: &Pid, monitor_ref: &DreamRef) {
         if monitor_ref.local_parts(&self.identity_domain).is_none() {
             return;
@@ -7744,6 +7849,19 @@ impl ProcessTable {
     ///
     /// OTP citation: `erl_process.c::erts_continue_exit_process` -- the exit
     /// sequence walks the link set and monitor table in order.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice. The exit walk asserts several same-VM invariants
+    /// while unwinding `pid`'s own retained state -- parked remote-call
+    /// refs, pending distributed-spawn request/reply refs, resident
+    /// name-monitor refs, and `pid`'s own table key -- each `expect`ing
+    /// that the ref or pid carries this table's identity-domain local
+    /// parts. Every one of these values was minted by this VM and stored
+    /// on a process that was, by construction, resident in this exact
+    /// table, so none can carry a foreign domain. It also reconstructs a
+    /// reply-tag atom for each failed system task from a `&'static str`
+    /// constant, which [`erly_symbols::Atom::from_utf8`] cannot reject.
     pub fn exit_process(&mut self, pid: &Pid, reason: ExitReason) {
         let Some(exact_pid) = self.get(pid).map(|process| process.pid.clone()) else {
             return;
@@ -8833,6 +8951,13 @@ impl ProcessTable {
     ///   sets `c_p->fvalue = am_notalive`).
     ///
     /// OTP: `erts_register_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NameRegError::NameAlreadyRegistered`] when `name` is
+    /// already bound to another target, [`NameRegError::PidAlreadyNamed`]
+    /// when `pid` already holds a different name, and
+    /// [`NameRegError::ProcessNotAlive`] when `pid` is not in this table.
     pub fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
         if !self.contains(&pid) {
             return Err(NameRegError::ProcessNotAlive);
@@ -8853,6 +8978,15 @@ impl ProcessTable {
     /// already-named guard and rejects a NULL `erts_id2port` lookup.
     ///
     /// OTP: `erts_register_name` (the `is_internal_port(id)` branch).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NameRegError::ProcessNotAlive`] when `port` does not carry
+    /// this table's identity-domain local parts (the port-liveness stand-in
+    /// noted above), [`NameRegError::NameAlreadyRegistered`] when `name` is
+    /// already bound to another target, and
+    /// [`NameRegError::PidAlreadyNamed`] when `port` already holds a
+    /// different name.
     pub fn register_port(&mut self, name: AtomIndex, port: DreamPort) -> Result<(), NameRegError> {
         if port.local_parts(&self.identity_domain).is_none() {
             return Err(NameRegError::ProcessNotAlive);
@@ -9029,6 +9163,13 @@ impl ProcessTable {
     /// holding the same lock, so registration cannot slip between the target's
     /// monitor fan-out and its liveness removal. `Err(sender)` means the target
     /// was already gone and lets the scheduler report `noproc` immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(sender)`, handing the caller's [`CompletionSender`] back
+    /// unconsumed, when `alias` or `target` does not carry this table's
+    /// identity-domain local parts, or when `target` is not (or no longer)
+    /// in the live set.
     pub fn insert_monitored_channel_alias(
         &mut self,
         alias: DreamRef,
@@ -9378,6 +9519,12 @@ impl ProcessTable {
     /// The `Exception` type is deliberately kept out of `dreamvm-process` (see
     /// [`Self::deliver_send`]); the opaque [`SendError`] lets the interpreter
     /// pick the BIF-appropriate exception shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
+    /// term that is neither a local pid nor an atom, so the caller can raise
+    /// `badarg`.
     pub fn arm_native_timer(
         &mut self,
         dest: &Term,
@@ -9422,6 +9569,12 @@ impl ProcessTable {
     /// what `erlang:monotonic_time(millisecond)` reports. A deadline already in
     /// the past fires at the next expiry sweep, matching OTP's clamp of a
     /// past-due absolute timeout to "immediately."
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
+    /// term that is neither a local pid nor an atom, so the caller can raise
+    /// `badarg`.
     pub fn arm_native_timer_abs(
         &mut self,
         dest: &Term,
@@ -9457,6 +9610,16 @@ impl ProcessTable {
     /// so this method installs that exact ref in the wheel. A later
     /// [`Self::access_native_timer`] call uses the same key for read or
     /// cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
+    /// term that is neither a local pid nor an atom, so the caller can raise
+    /// `badarg`. Also returns it when `timer_ref` does not carry this VM's
+    /// identity-domain local parts
+    /// ([`TimerRefError::ForeignIdentity`](dreamvm_timer::TimerRefError::ForeignIdentity)
+    /// from the wheel), collapsed into the same opaque `SendError` rather
+    /// than widening this function's error type for that one case.
     pub fn arm_native_timer_with_ref(
         &mut self,
         timer_ref: DreamRef,

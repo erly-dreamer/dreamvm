@@ -133,9 +133,26 @@ impl ExitReason {
     /// The term to put in the `{'EXIT', From, Reason}` or `{'DOWN', ...}`
     /// message. `Kill` delivers as the atom `killed`; `Normal` delivers as
     /// the atom `normal`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interning `normal` or `killed` returns
+    /// [`AtomTableError::CapExceeded`](dreamvm_atom_table::AtomTableError::CapExceeded).
+    /// Both are fixed short literals, so this can only happen if
+    /// `atom_table`'s per-VM cap is already exhausted by unrelated
+    /// dynamic-atom creation -- a real, if rare, exhaustion condition rather
+    /// than a caller-controlled contract violation. `AtomTableError::CapExceeded`'s
+    /// own doc says DREAM is meant to report this bound to the runtime
+    /// caller as `system_limit` rather than abort; this call site does not
+    /// yet do that (see the inline comment at the `intern` calls).
     pub fn into_term(self, atom_table: &AtomTable) -> Term {
         match self {
             ExitReason::Normal => {
+                // NOTE(doc-sweep): turns a legitimate, documented
+                // `AtomTableError::CapExceeded` into a panic instead of the
+                // `system_limit` the error type's own doc comment says
+                // DREAM should surface. Flagged, not fixed, per the
+                // doc-sweep's stay-in-scope rule.
                 let idx = atom_table
                     .intern("normal")
                     .expect("atom table cap exceeded");
@@ -152,6 +169,12 @@ impl ExitReason {
     }
 
     /// Clone the reason term without consuming `self`.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same atom-table-exhaustion condition documented on
+    /// [`Self::into_term`] (see that method's `# Panics` for the full
+    /// explanation, which applies here unchanged).
     pub fn term_clone(&self, atom_table: &AtomTable) -> Term {
         match self {
             ExitReason::Normal => {
@@ -575,6 +598,15 @@ impl SignalDispatch {
     ///   `killed`: the kill-to-killed rewrite is guarded by `op == EXIT`.
     ///
     /// Returns the [`ExitDelivery`] the caller acts on.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interning the `kill` atom (for the link-propagated-kill
+    /// reason term) returns
+    /// [`AtomTableError::CapExceeded`](dreamvm_atom_table::AtomTableError::CapExceeded),
+    /// under the same atom-table-exhaustion condition documented on
+    /// [`ExitReason::into_term`] (see that method's `# Panics` for the full
+    /// explanation, which applies here unchanged).
     pub fn classify_exit_signal(
         target: &mut Process,
         from_pid: &Pid,
@@ -637,6 +669,9 @@ impl SignalDispatch {
             // by `op == EXIT` (`erl_proc_sig_queue.c:4767`), and a link
             // propagation is `op == EXIT_LINKED`.
             let reason_term = if reason.is_kill() {
+                // NOTE(doc-sweep): same `system_limit`-vs-panic gap as
+                // `ExitReason::into_term`'s interns; see that function's
+                // comment.
                 let idx = atom_table.intern("kill").expect("atom table cap exceeded");
                 Term::atom_indexed(idx)
             } else {

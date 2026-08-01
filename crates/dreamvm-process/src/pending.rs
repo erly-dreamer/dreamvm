@@ -52,6 +52,13 @@ pub struct PendingMessage<T> {
 
 impl<T> PendingMessage<T> {
     /// Mark the message received by the native body and return its value.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: `value` is `Some` from construction in
+    /// [`PendingMessageTracker::track`] and this method consumes `self` by
+    /// value, so there is no way to observe a `PendingMessage` whose value
+    /// was already taken.
     pub fn into_inner(mut self) -> T {
         let value = self
             .value

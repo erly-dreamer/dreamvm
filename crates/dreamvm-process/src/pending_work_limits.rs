@@ -22,6 +22,12 @@ impl PendingWorkLimit {
     pub const MAX: u64 = i64::MAX as u64;
 
     /// Check and construct a finite pending-work limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PendingWorkLimitError`] when `value` is zero (the finite
+    /// domain excludes zero; unbounded is expressed as `None` one layer up)
+    /// or exceeds [`PendingWorkLimit::MAX`].
     pub const fn new(value: u64) -> Result<Self, PendingWorkLimitError> {
         match NonZeroU64::new(value) {
             Some(value) if value.get() <= Self::MAX => Ok(Self(value)),
@@ -143,6 +149,12 @@ impl PendingWorkLimits {
     }
 
     /// Check and set the pending-message limit from its integer form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PendingWorkLimitError`] when `limit` fails
+    /// [`PendingWorkLimit::new`]'s check (zero or greater than
+    /// [`PendingWorkLimit::MAX`]).
     pub fn try_with_pending_messages(mut self, limit: u64) -> Result<Self, PendingWorkLimitError> {
         self.pending_messages = Some(PendingWorkLimit::new(limit)?);
         Ok(self)
@@ -163,6 +175,12 @@ impl PendingWorkLimits {
     }
 
     /// Check and set the pending-signal limit from its integer form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PendingWorkLimitError`] when `limit` fails
+    /// [`PendingWorkLimit::new`]'s check (zero or greater than
+    /// [`PendingWorkLimit::MAX`]).
     pub fn try_with_pending_signals(mut self, limit: u64) -> Result<Self, PendingWorkLimitError> {
         self.pending_signals = Some(PendingWorkLimit::new(limit)?);
         Ok(self)
