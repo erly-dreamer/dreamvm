@@ -70,6 +70,14 @@ The root module is the supported import path:
 It drains outbound work in signal order, polls peers into the distribution
 inbox, applies requested disconnects and node flags, reconciles backpressure,
 and refreshes the BEAM-visible peer snapshot.
+Both directions of the listen flag are applied. Clearing it drops the listener;
+setting it again re-binds the address the node was last told to serve. That
+re-bind takes a fresh identity incarnation, so it only proceeds while no peer
+holds an identity from the outgoing one -- the same constraint OTP imposes by
+having no runtime `dist_listen` switch at all, only a `net_kernel` restart that
+disconnects every peer first. A re-bind that cannot proceed is logged with its
+reason rather than dropped silently.
+
 `drive_scheduler_boot_once` performs the same complete cycle with a
 zero-duration quiet-peer read. It is for boot executors that call it once per
 bounded scheduler slot; the ordinary runtime retains its 50 ms read window.
@@ -301,11 +309,28 @@ The fixed-port mode takes precedence over a custom `epmd_module`. The default
 BEAM and therefore needs both a native callback handle and a scheduler that is
 being driven while the callback is outstanding.
 
+A custom module sees OTP's argument shapes. `Name` is an atom on the listen
+path -- `listen_port_please/2` as well as `register_node/3` -- because
+`net_kernel` converts it once before `Mod:listen(Name, Host)`; it is a list on
+the setup path, where `inet_tcp_dist:splitnode/3` produces it. A
+`listen_port_please/2` answer of `{ok, 0}` means the module has no opinion, so
+the node keeps the listen port it was configured with rather than forcing an
+OS-ephemeral one.
+
+The fixed-port mode resolves `name@host` itself. A host that resolves to
+nothing fails the connect, naming the host, rather than falling back to
+loopback and reporting a local service's handshake as the named peer's.
+
 ### EPMD ownership
 
 `EpmdLease::start` applies the process-level EPMD policy without depending on
 CLI arguments or process-global state. `Auto` borrows a reachable daemon and
-otherwise starts an in-process host. `Embedded` always hosts one, while
+otherwise starts an in-process host. It decides by speaking the protocol, not
+by opening a socket: an unrelated service holding the port answers a connect
+just as readily as a daemon would, and adopting it would send every later
+registration and lookup somewhere that cannot answer. A port held by
+something that is not EPMD therefore reads as unavailable, and the embedded
+bind that follows fails on the busy port with a typed error naming it. `Embedded` always hosts one, while
 `External` leaves the service to the application or operator. The returned
 address includes an OS-assigned port when the configured port is zero.
 

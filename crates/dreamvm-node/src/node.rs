@@ -624,6 +624,17 @@ pub struct DreamNode {
     /// creation before any listener or identity owner becomes observable.
     epmd_module_creation: Option<u32>,
 
+    /// The address the most recent [`Self::listen`] bound, retained across
+    /// [`Self::stop_listening`].
+    ///
+    /// `erlang:set_node_flag(listen, true)` -- a DREAM extension with no OTP
+    /// counterpart, since `dist_listen` is a `net_kernel:start/2` option OTP
+    /// never revisits -- needs somewhere to re-bind. Keeping the request rather
+    /// than the resolved port matters: an ephemeral request must stay
+    /// ephemeral, and a custom `epmd_module` re-runs `listen_port_please/2` on
+    /// the next bind anyway.
+    listen_addr: Option<SocketAddr>,
+
     /// Per-peer-node last-seen creation counter (cross-node creation history).
     ///
     /// Records the `peer_creation` observed in the most recent successful
@@ -812,6 +823,7 @@ impl DreamNode {
             epmd_module: None,
             native_callback: None,
             epmd_module_creation: None,
+            listen_addr: None,
             peer_creations: HashMap::new(),
             pending_restart_fanouts: std::collections::VecDeque::new(),
             identity_incarnation: None,
@@ -1330,6 +1342,7 @@ impl DreamNode {
         // second coordinator sharing the VM domain therefore fails here
         // without disturbing the incumbent listener or identity.
         let incarnation = self.prepare_listener_replacement()?;
+        self.listen_addr = Some(listen_addr);
         // Custom epmd_module: OTP's `inet_tcp_dist` `fam_listen` picks the listen
         // port via `EpmdMod:listen_port_please/2`, binds, then registers via
         // `EpmdMod:register_node(Name, Port, Family)` instead of contacting
@@ -1519,7 +1532,14 @@ impl DreamNode {
             }
         })? {
             ListenPort::Fixed(p) => p,
-            ListenPort::Ephemeral => 0,
+            // OTP reads `{ok, 0}` as "the module has no opinion; use the node's
+            // configured distribution listen range"
+            // (`inet_tcp_dist:fam_listen/4` -> `get_port_range/0` ->
+            // `inet_dist_listen_min`/`max`, defaulting to `{0,0}`). DREAM
+            // carries that configuration in the caller's `listen_addr`, so keep
+            // it rather than forcing an OS-ephemeral port and discarding a
+            // range the operator pinned.
+            ListenPort::Ephemeral => listen_addr.port(),
         };
 
         let mut server = DistServer::with_epmd(
@@ -1856,6 +1876,42 @@ impl DreamNode {
         // on the old incarnation until the complete distribution owner has
         // fenced peers and calls finish_distribution_stop.
         self.epmd_module_creation = None;
+    }
+
+    /// Re-bind the distribution listener a [`Self::stop_listening`] dropped.
+    ///
+    /// Answers `erlang:set_node_flag(listen, true)`. The re-bind goes through
+    /// the ordinary [`Self::listen`] path, so it takes a fresh identity
+    /// incarnation and re-runs a custom `epmd_module`'s `register_node/3` --
+    /// which is why it can only run while no peer holds an identity from the
+    /// outgoing incarnation. That constraint is not DREAM-specific: OTP has no
+    /// runtime `dist_listen` switch at all, and reaching the same state there
+    /// means restarting `net_kernel`, which disconnects every peer first.
+    ///
+    /// A node that never listened, or that is already listening, is left alone.
+    /// A re-bind that cannot proceed is reported rather than swallowed: the
+    /// flag has already been recorded, so silence would leave the node
+    /// claiming to accept connections it cannot.
+    pub(crate) async fn resume_listening(&mut self) {
+        if self.listener.is_some() {
+            return;
+        }
+        let Some(listen_addr) = self.listen_addr else {
+            tracing::warn!(
+                node = %self.local_name,
+                "set_node_flag(listen, true) on a node that never bound a listener; \
+                 call DreamNode::listen with the address to serve"
+            );
+            return;
+        };
+        if let Err(error) = self.listen(listen_addr).await {
+            tracing::warn!(
+                node = %self.local_name,
+                %listen_addr,
+                %error,
+                "set_node_flag(listen, true) could not re-bind the distribution listener"
+            );
+        }
     }
 
     /// Prepare a fresh listener incarnation without rebinding live peers.
@@ -2304,19 +2360,28 @@ impl DreamNode {
                 // be an IP literal or a DNS name; try the literal path first, then
                 // fall back to a blocking-compatible resolution. `connect_peer_at`
                 // itself also resolves, but we need a concrete `SocketAddr` for it.
-                let peer_addr: std::net::SocketAddr = format!("{peer_host}:{fixed_port}")
-                    .parse()
-                    .unwrap_or_else(|_| {
-                        // Host is a name, not an IP literal; use blocking ToSocketAddrs.
-                        use std::net::ToSocketAddrs;
-                        (peer_host, fixed_port)
-                            .to_socket_addrs()
-                            .ok()
-                            .and_then(|mut it| it.next())
-                            .unwrap_or_else(|| {
-                                std::net::SocketAddr::from(([127, 0, 0, 1], fixed_port))
-                            })
-                    });
+                //
+                // A host that resolves to nothing aborts the setup. OTP does the
+                // same: `inet_tcp_dist:fam_setup` treats an `inet:getaddr`
+                // failure as `?shutdown(Node)`. Substituting a loopback address
+                // would dial whatever holds `fixed_port` on this machine and
+                // report its handshake outcome as the peer's.
+                let peer_addr: std::net::SocketAddr =
+                    match format!("{peer_host}:{fixed_port}").parse() {
+                        Ok(addr) => addr,
+                        Err(_) => {
+                            // Host is a name, not an IP literal; use blocking ToSocketAddrs.
+                            use std::net::ToSocketAddrs;
+                            (peer_host, fixed_port)
+                                .to_socket_addrs()
+                                .ok()
+                                .and_then(|mut it| it.next())
+                                .ok_or_else(|| NodeCoordError::ConnectFailed {
+                                    peer: peer_node.clone(),
+                                    reason: format!("host '{peer_host}' did not resolve"),
+                                })?
+                        }
+                    };
                 match incarnation.as_ref() {
                     Some(owner) => {
                         self.dialer
@@ -4018,7 +4083,7 @@ impl DreamNode {
     /// 1. **Links** (symmetric): every `(local, remote)` pair recorded for this
     ///    connection means the local process is linked to a now-unreachable
     ///    remote, so it receives a link-propagated `Signal::Exit` with reason
-    ///    `noconnection` / `net_tick_timeout`.
+    ///    `noconnection`, whatever the connection-loss cause was.
     /// 2. **Monitors:** every local watcher of a remote pid on this connection
     ///    receives a `Signal::Down` with the same reason. Remote watchers of
     ///    local pids cannot receive a notification because they live on the
@@ -4859,6 +4924,46 @@ mod tests {
             .await
             .expect("explicit listener stop retains enough lifecycle state to reset");
         assert_bound_identity_alignment(&node);
+    }
+
+    /// `set_node_flag(listen, true)` re-binds the listener a previous
+    /// `set_node_flag(listen, false)` dropped, using the address the node was
+    /// originally told to serve.
+    #[tokio::test]
+    async fn resume_listening_rebinds_the_retained_address() {
+        let daemon = EpmdGuard::start();
+        let at = atom_table();
+        let mut node = DreamNode::with_epmd(
+            node_name("dream_resume@127.0.0.1"),
+            "testcookie",
+            at,
+            daemon.addr(),
+        )
+        .expect("valid node");
+
+        // A node that never listened has no address to resume onto, and must
+        // not invent one.
+        node.resume_listening().await;
+        assert!(node.listener.is_none());
+
+        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("first listener");
+        node.stop_listening();
+        assert!(node.listener.is_none());
+
+        node.resume_listening().await;
+        assert!(
+            node.listener.is_some(),
+            "re-enabling the listen flag must rebind the distribution listener"
+        );
+        assert_bound_identity_alignment(&node);
+
+        // Already listening: a repeat flag change is a no-op, not a rebind that
+        // would rotate the node's creation out from under connected peers.
+        let creation = node.node_creation();
+        node.resume_listening().await;
+        assert_eq!(node.node_creation(), creation);
     }
 
     #[tokio::test]

@@ -34,6 +34,9 @@ erly-erldist-tokio = { workspace = true }
 # Owns the optional in-process EPMD service behind `EpmdLease`; callers can
 # share one lease across multiple local nodes without managing an `epmd` binary.
 erly-epmd-host-tokio = { workspace = true }
+# `EpmdStrategy::Auto` probes a configured address by speaking NAMES_REQ, so a
+# non-EPMD service holding the port is not mistaken for a daemon.
+erly-epmd-tokio = { workspace = true }
 erly-symbols = { workspace = true }
 # ETF terms carry the epmd_module callback args + results across the
 # native-callback boundary.
@@ -52,8 +55,6 @@ dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 # For apply_events_to_table in integration tests that drain the dist inbox
 # after calling poll_all.
 dreamvm-distribution = { path = "../dreamvm-distribution" }
-# EPMD client for the visible-node round-trip test (port_please assertions).
-erly-epmd-tokio = { workspace = true }
 # The pg host/node wiring test exercises host-side BIF dispatch and a
 # supervised host process through the scheduler's RustProcessHost.
 dreamvm-bif-pg = { path = "../dreamvm-bif-pg" }

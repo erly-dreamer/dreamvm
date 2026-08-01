@@ -30,9 +30,13 @@
 //!   `Mod:port_please(Name, Ip) -> {port, Port, Version} | noport` (REQUIRED --
 //!   called directly on the module).
 //!
-//! `Name` is an ATOM at `register_node` (`net_kernel` does `list_to_atom/1`
-//! before `Mod:listen(Name, Host)`) and a STRING at `address_please` /
-//! `port_please` (`inet_tcp_dist:splitnode/3` returns list-form `Name`/`Host`).
+//! `Name` is an ATOM on the listen path -- at `listen_port_please` as well as
+//! `register_node` -- because `net_kernel:start_protos_listen/3` does
+//! `list_to_atom/1` once before `Mod:listen(Name, Host)` and
+//! `inet_tcp_dist:fam_listen/4` forwards that value unchanged into
+//! `call_epmd_function/3`. It is a STRING at `address_please` / `port_please`
+//! on the setup path (`inet_tcp_dist:splitnode/3` returns list-form
+//! `Name`/`Host`).
 //! `Family` is the atom `inet` (`inet_tcp:family/0`). This module reproduces
 //! those exact shapes so a third-party `epmd_module` written against OTP sees
 //! identical arguments.
@@ -90,9 +94,17 @@ pub(crate) fn register_node_args(name: &str, port: u16) -> Vec<Term> {
     vec![atom_term(name), int_term(port), atom_term(INET_FAMILY)]
 }
 
-/// Arguments for `Mod:listen_port_please(Name, Host)`: both as charlists.
+/// Arguments for `Mod:listen_port_please(Name, Host)`: `Name` as an atom,
+/// `Host` as a charlist.
+///
+/// The listen path shares `net_kernel`'s `list_to_atom(Name)` with
+/// `register_node`: `start_protos_listen/3` converts the name once, calls
+/// `Mod:listen(Name, Host)`, and `inet_tcp_dist:fam_listen/4` forwards both
+/// values unchanged to `call_epmd_function(EpmdMod, listen_port_please, [Name,
+/// Host])`. Only the *setup* path (`address_please` / `port_please`) sees a
+/// list-form name, from `inet_tcp_dist:splitnode/3`.
 pub(crate) fn listen_port_please_args(name: &str, host: &str) -> Vec<Term> {
-    vec![charlist_term(name), charlist_term(host)]
+    vec![atom_term(name), charlist_term(host)]
 }
 
 /// Arguments for `Mod:address_please(Name, Host, Family)`: `Name`/`Host` as
@@ -346,6 +358,27 @@ mod tests {
         assert!(matches!(&args[0], Term::Atom(at) if at.as_str() == "mynode"));
         assert!(matches!(&args[1], Term::Integer(47811)));
         assert!(matches!(&args[2], Term::Atom(at) if at.as_str() == "inet"));
+    }
+
+    /// The listen path shares `net_kernel`'s single `list_to_atom(Name)` with
+    /// `register_node`, so `listen_port_please/2` receives an atom name and a
+    /// list host. A module written against OTP pattern-matches on that shape.
+    #[test]
+    fn listen_port_please_args_match_otp_shape() {
+        let args = listen_port_please_args("mynode", "host.example.com");
+        assert_eq!(args.len(), 2);
+        assert!(
+            matches!(&args[0], Term::Atom(at) if at.as_str() == "mynode"),
+            "Name reaches listen_port_please/2 as an atom, got {:?}",
+            args[0]
+        );
+        match &args[1] {
+            Term::List { elements, tail } => {
+                assert_eq!(elements.len(), "host.example.com".len());
+                assert!(matches!(**tail, Term::Nil));
+            }
+            other => panic!("Host should be a charlist, got {other:?}"),
+        }
     }
 
     #[test]

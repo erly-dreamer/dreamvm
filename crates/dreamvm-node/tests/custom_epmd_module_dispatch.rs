@@ -286,3 +286,48 @@ port_please(_Name, _Ip) -> noport.
         other => panic!("expected ConnectFailed(noport), got {other:?}"),
     }
 }
+
+/// `listen_port_please(Name, Host)` receives `Name` as an ATOM and `Host` as a
+/// list, and `{ok, 0}` means "use the node's configured listen port".
+///
+/// `net_kernel:start_protos_listen/3` does `list_to_atom(Name)` once and calls
+/// `Mod:listen(Name, Host)`; `inet_tcp_dist:fam_listen/4` forwards both values
+/// unchanged into `call_epmd_function(EpmdMod, listen_port_please, [Name,
+/// Host])`. A module written against OTP therefore pattern-matches an atom
+/// here, and this callback only answers when it gets one -- a charlist name
+/// falls through to a `function_clause` that aborts the listen.
+///
+/// `fam_listen` reads `{ok, 0}` as `get_port_range/0`
+/// (`inet_dist_listen_min`/`max`), not as "OS-ephemeral". DREAM carries that
+/// configuration in the caller's listen address, so the bound port must be the
+/// one the caller asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listen_port_please_receives_an_atom_name_and_zero_keeps_the_configured_port() {
+    let port = free_port();
+    let src = "-module(my_epmd).
+-export([start_link/0, listen_port_please/2, register_node/3, address_please/3, port_please/2]).
+start_link() -> ignore.
+listen_port_please(Name, Host) when is_atom(Name), is_list(Host) -> {ok, 0}.
+register_node(_Name, _Port, _Family) -> {ok, 9}.
+address_please(_Name, _Host, _Family) -> {ok, {127,0,0,1}}.
+port_please(_Name, _Ip) -> noport.
+";
+    let Some(bytes) = tokio::task::block_in_place(|| compile(src)) else {
+        eprintln!("skip: no OTP installation available");
+        return;
+    };
+    let mut sched = scheduler_with_module(&bytes);
+    let mut n = node("e@127.0.0.1", &sched);
+
+    let bound = drive(
+        &mut sched,
+        n.listen(SocketAddr::from(([127, 0, 0, 1], port))),
+    )
+    .await
+    .expect("listen_port_please/2 must accept an atom Name and a list Host");
+    assert_eq!(
+        bound, port,
+        "{{ok, 0}} must keep the caller's configured listen port, not force an \
+         OS-ephemeral one"
+    );
+}

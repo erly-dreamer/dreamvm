@@ -368,3 +368,39 @@ fn reserve_free_port() -> u16 {
         .expect("read reserved local addr")
         .port()
 }
+
+/// A peer whose host does not resolve fails the connect instead of quietly
+/// dialling loopback.
+///
+/// The fixed-port bypass has to turn `name@host` into a socket address itself.
+/// Substituting `127.0.0.1` for a host that resolved to nothing would dial
+/// whatever holds `erl_dist_port` on this machine and report its handshake
+/// outcome as the named peer's. OTP aborts the same way: an `inet:getaddr`
+/// failure in `inet_tcp_dist:fam_setup` is `?shutdown(Node)`.
+#[tokio::test]
+async fn unresolvable_peer_host_fails_the_connect_instead_of_dialing_loopback() {
+    let mut node = DreamNode::with_epmd(
+        nn("resolver_probe@127.0.0.1"),
+        COOKIE,
+        Arc::new(AtomTable::default()),
+        "127.0.0.1:4369".parse().unwrap(),
+    )
+    .expect("valid node name")
+    .with_erl_dist_port(Some(1));
+
+    // `.invalid` is reserved by RFC 2606 and never resolves.
+    let peer = nn("peer@nosuchhost.invalid");
+    match node.connect(&peer).await {
+        Err(dreamvm_node::NodeCoordError::ConnectFailed {
+            peer: named,
+            reason,
+        }) => {
+            assert_eq!(named, peer);
+            assert!(
+                reason.contains("nosuchhost.invalid") && reason.contains("did not resolve"),
+                "the failure must name the host that did not resolve, got {reason:?}"
+            );
+        }
+        other => panic!("expected ConnectFailed naming the unresolved host, got {other:?}"),
+    }
+}

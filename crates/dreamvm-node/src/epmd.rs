@@ -202,13 +202,28 @@ impl Drop for EpmdLease {
     }
 }
 
+/// How long an `Auto` probe waits for a daemon to identify itself.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Whether a live EPMD daemon answers at `address`.
+///
+/// A completed TCP connect is not evidence of EPMD: any service holding the
+/// port accepts one, and `Auto` would then hand the node an address whose
+/// registrations and lookups all fail with protocol errors instead of falling
+/// back to an embedded daemon. The probe therefore speaks the protocol.
+/// `names` cross-checks the port in the `NAMES_RESP` header against the port
+/// that was dialled -- OTP applies the same guard through
+/// `erl_epmd:get_epmd_port()` -- so a wrong-protocol listener is rejected
+/// rather than adopted.
+///
+/// A port held by a service that accepts but never answers reads as
+/// unreachable. The subsequent embedded bind then fails on the busy port and
+/// surfaces `EpmdStartError::Bind`, which is the honest report.
 async fn epmd_reachable(address: SocketAddr) -> bool {
-    tokio::time::timeout(
-        Duration::from_millis(250),
-        tokio::net::TcpStream::connect(address),
-    )
-    .await
-    .is_ok_and(|result| result.is_ok())
+    let client = erly_epmd_tokio::EpmdClient::new(address);
+    tokio::time::timeout(PROBE_TIMEOUT, client.names())
+        .await
+        .is_ok_and(|result| result.is_ok())
 }
 
 #[cfg(test)]
@@ -244,5 +259,34 @@ mod tests {
         assert_eq!(borrowed.address(), owner.address());
         borrowed.shutdown().await;
         owner.shutdown().await;
+    }
+
+    /// A TCP service that is not EPMD must not be adopted as one.
+    ///
+    /// Accepting the connection is all a bare connect probe ever saw, and
+    /// `Auto` would then hand every registration and lookup to a peer that
+    /// cannot speak the protocol. The port is genuinely taken, so the embedded
+    /// bind fails and the caller gets a typed `Bind` error naming the address.
+    #[tokio::test]
+    async fn auto_does_not_adopt_a_non_epmd_listener() {
+        let decoy = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind the decoy service");
+        let address = decoy.local_addr().expect("decoy address");
+        // Accept and then say nothing: a plausible shape for an unrelated
+        // service holding the port.
+        let serving = tokio::spawn(async move {
+            while let Ok((stream, _)) = decoy.accept().await {
+                std::mem::forget(stream);
+            }
+        });
+
+        let result = EpmdLease::start(EpmdStrategy::Auto, address).await;
+        assert!(
+            matches!(result, Err(EpmdStartError::Bind { address: a, .. }) if a == address),
+            "a non-EPMD listener must not be reported as an external daemon"
+        );
+
+        serving.abort();
     }
 }

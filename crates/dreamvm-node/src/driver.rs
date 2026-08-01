@@ -259,9 +259,7 @@ impl DreamNode {
                     self.stop_listening();
                 }
                 dreamvm_bif_erlang::NodeFlagChange::Listen(true) => {
-                    // Re-enabling requires the runtime-owned listen address and
-                    // an explicit bind operation; accepting the flag remains
-                    // best-effort until that lifecycle is moved here.
+                    self.resume_listening().await;
                 }
             }
         }
