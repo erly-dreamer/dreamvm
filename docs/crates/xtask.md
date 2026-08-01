@@ -1,6 +1,6 @@
 # xtask
 
-Layer: exempt -- dev tooling (per ADR 0001)
+Layer: exempt (dev tooling, per ADR 0001)
 
 ## What this crate is
 
@@ -28,13 +28,13 @@ workspace dependency graph for layer enforcement.
 
 Layer + integrity gates (wired into `just gate`):
 
-- `check-layers` -- enforce the layered-architecture rule (ADR 0001).
+- `check-layers`: enforce the layered-architecture rule (ADR 0001).
   Reads the workspace graph via `cargo_metadata`, checks every
   runtime dependency is at a layer `<=` its dependent (no upward
   edges), and runs a Kahn topological sort to confirm same-layer
   edges form a DAG. The authoritative `layer_map` (crate -> layer)
   and the layer-excluded set live in `main.rs`.
-- `check-bif-duplicates` -- assert each `(module, name, arity)`
+- `check-bif-duplicates`: assert each `(module, name, arity)`
   appears exactly once across the inventory-collected `#[bif]`
   registrations and `PROCESS_BIF_REGISTRY`; assert every
   `wants_process = true` BIF (declared with either the `#[bif(...)]`
@@ -42,16 +42,24 @@ Layer + integrity gates (wired into `just gate`):
   wired into `PROCESS_BIF_REGISTRY`; and flag interp-intercepted MFAs
   that are also in the BIF table without an `// #[interp_override_ok]`
   acknowledgement.
-- `check-shim-callers` -- report any direct `bif_*_shim` call outside
+- `check-shim-callers`: report any direct `bif_*_shim` call outside
   registry field initialisers, the macro crate, and test files (the
   correct cross-BIF pattern is `bif_X_inner`).
-- `check-compat-matrix` -- cross-check `docs/beam-compat-matrix.md`
+- `check-compat-matrix`: cross-check `docs/beam-compat-matrix.md`
   against the BIF inventory: missing rows, stale rows, status
   mismatches.
-- `check-fixture-provenance` -- for every committed `.beam`, assert a
+- `check-doc-style`: enforce the double-hyphen rule on the
+  documentation ladder (`docs/` plus the top-level `*.md` files).
+  CLI flag names, fenced and indented code blocks, inline code spans
+  that may wrap across a line break, table separator rows, `--` used
+  as a table no-data marker, HTML comments, and link targets are
+  exempt. Files still carrying violations are listed with a reason in
+  `crates/xtask/doc-style-baseline.txt`, a ledger that only shrinks:
+  a listed file that has been cleaned fails until its line is deleted.
+- `check-fixture-provenance`: for every committed `.beam`, assert a
   provenance entry exists and the `.erl`/`.S` source SHA-256 matches
   the recorded hash; flag orphan provenance records.
-- `check-trace-oracle` -- OTP-free provenance check for the observability
+- `check-trace-oracle`: OTP-free provenance check for the observability
   trace oracle (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`):
   the committed `[provenance].otp_version` matches the `mise.toml` pin,
   every `[[scenarios]]` block names an existing fixture `.beam`, and no
@@ -59,12 +67,12 @@ Layer + integrity gates (wired into `just gate`):
 
 External example gates (wired into preflight and exposed as `just` recipes):
 
-- `check-sdk-consumer` -- compile and test the public Rust facade from
+- `check-sdk-consumer`: compile and test the public Rust facade from
   standalone consumer workspaces. It covers the default, native-only, and
   feature-unified application shapes, a test helper that depends only on
   `dreamvm-test`, and the Rust-first examples.
 - `check-supervised-counter`, `check-erlang-interop`,
-  `check-native-extension`, and `check-gleam-interop` -- assemble the checked
+  `check-native-extension`, and `check-gleam-interop`: assemble the checked
   mixed-language examples with the pinned producer tools. The Erlang, native
   extension, and Gleam checks copy only the resulting executable to a clean
   directory and exercise the BEAM-to-Rust boundary with no language tool or
@@ -76,7 +84,7 @@ External example gates (wired into preflight and exposed as `just` recipes):
 
 Oracle generation + verification (ADR 0008):
 
-- The `gen-*-oracle` family -- per-crate oracle commands, in two tiers
+- The `gen-*-oracle` family: per-crate oracle commands, in two tiers
   (ADR 0008 amendment: "Generator must regenerate; a narrow `curated`
   carve-out is the only exception"):
   - **Full regenerators** drive the pinned toolchain over the *entire*
@@ -103,11 +111,11 @@ Oracle generation + verification (ADR 0008):
     mode compares a stable protocol projection because runtime pids, refs,
     node names, and connection ids are intentionally opaque.
   - `gen-maps-oracle` is the next conversion target but is blocked: its
-    inputs are not in the TOML (`args = []`) -- the consuming test builds
+    inputs are not in the TOML (`args = []`); the consuming test builds
     each map keyed by an `oracle_tag`, so a TOML-only regenerator cannot
     reconstruct the call. Closing it needs the same interp-driven harness
     the lists `ho_only` entries also wait on.
-- `gen-trace-oracle` -- the systematized ADR-0008 trace differential
+- `gen-trace-oracle`: the systematized ADR-0008 trace differential
   (observability). Runs a curated, extensible scenario set (call /
   return_trace / message / procs / the three timestamp variants /
   dbg-smoke) under the pinned OTP via an embedded escript, captures the
@@ -116,58 +124,58 @@ Oracle generation + verification (ADR 0008):
   `$ts_mono` / `$ts_strict` shape placeholders), and verifies the committed
   `trace_oracle.toml` against the live OTP. `--write` regenerates the
   oracle from the capture (audited; drops per-scenario comments, re-add by
-  hand). The DREAM half of the differential -- replaying the same scenarios
-  and asserting against the same committed oracle -- is
+  hand). The DREAM half of the differential (replaying the same scenarios
+  and asserting against the same committed oracle) is
   `crates/dreamvm-sched/tests/trace_oracle.rs`.
-- `gen-asn1-oracle` -- a full regenerator: drives OTP's `asn1rt_nif`
+- `gen-asn1-oracle`: a full regenerator that drives OTP's `asn1rt_nif`
   NIF and rewrites `asn1_ber_oracle.toml` in place. A separate
   verify-only path (regenerate-in-memory + compare, never write) is what
   the aggregate sweep uses so it stays read-only. The other full
   regenerators (exception / bif / interp / crypto / lists) follow the
   same writing-`gen` + read-only-`verify` shape.
-- `gen-all-oracles` -- run every oracle command and aggregate
+- `gen-all-oracles`: run every oracle command and aggregate
   pass/fail into one report. Verification-only: it never mutates a
   committed oracle (the asn1 entry runs in verify mode), so it leaves
   the worktree clean. Useful for pre-tag verification and CI.
 
 Fixture management:
 
-- `gen-fixtures` -- recompile `.beam` fixtures from `.erl` sources
+- `gen-fixtures`: recompile `.beam` fixtures from `.erl` sources
   under each fixture location's `sources/` via the mise-pinned
   `erlc`, and rewrite `.provenance.toml`. Provenance covers `.erl`
   and `.S` (hand-crafted assembly) sources that have a committed
   `.beam`. Source, OTP-version, or compile-pipeline changes trigger a
   rebuild; `--force` rebuilds unconditionally.
-- `verify-fixtures` -- read-only: confirm each recorded `.erl`/`.S`
-  hash still matches its source (no OTP toolchain needed).
-- `verify-fixtures-deep [STEM ...]` -- read-only: recompile all Erlang
+- `verify-fixtures`: a read-only check that confirms each recorded
+  `.erl`/`.S` hash still matches its source (no OTP toolchain needed).
+- `verify-fixtures-deep [STEM ...]`: read-only, recompiles all Erlang
   fixtures, or only the named stems, through the pinned pipeline and
-  byte-compare them with the committed files. A full run is deliberately
+  byte-compares them with the committed files. A full run is deliberately
   opt-in because it starts hundreds of compiler processes.
-- `verify-otp-fixtures` -- byte-compare each committed `otp/<mod>.beam`
+- `verify-otp-fixtures`: byte-compare each committed `otp/<mod>.beam`
   against the pinned OTP install's copy (OTP-pin drift check).
-- `refresh-fixture-provenance` -- record new precompiled fixtures and
+- `refresh-fixture-provenance`: record new precompiled fixtures and
   recipe-generated assembly/escript fixtures without OTP. It refuses to
   update a changed, previously recorded `.erl` source because a hash-only
   refresh cannot prove that its `.beam` was rebuilt.
 
 Reporting + lifecycle:
 
-- `bif-gap-sweep` -- enumerate BIF MFAs called by OTP modules on disk
+- `bif-gap-sweep`: enumerate BIF MFAs called by OTP modules on disk
   that DREAM does not yet implement and are not autoloadable, grouped
   by called module and sorted by distinct-caller count. A
   developer-facing report (plain stdout), not a gate.
-- `prune-worktrees` -- remove stale `.claude/worktrees/agent-*`
+- `prune-worktrees`: remove stale `.claude/worktrees/agent-*`
   worktrees and their `/tmp/dream-wt-*` build caches. Strategies:
   `merged` (default; zero unmerged commits), `ttl` (`--ttl-days N`),
   `both`. The worktree the command runs from is ALWAYS skipped,
   unconditionally; `--keep-current` is an accepted no-op retained for
   recipe compatibility. `--dry-run` previews without acting.
-- `install` -- produce the OTP-compatible DREAM install tree under
+- `install`: produce the OTP-compatible DREAM install tree under
   `~/.local/share/dream/<vsn>/` (`bin/dreamvm`, DREAM compatibility links,
   an external-EPMD shim, erts links, and OTP_VERSION). Requires
   a prior `cargo build --release -p dreamvm-cli`.
-- `preflight` -- the full local CI sweep that `just preflight`
+- `preflight`: the full local CI sweep that `just preflight`
   delegates to. Before starting the workspace sweep, it verifies the pinned
   Erlang, Elixir, and Gleam installations, the Hex and rebar3 archives, every
   package named by a committed CLI fixture lock, `cargo-nextest`, and Unix PTY
@@ -180,7 +188,7 @@ Reporting + lifecycle:
   integrity set. Its "all required gates green" claim covers every gate `just
   gate` treats as mandatory; missing release prerequisites are errors, not
   skips.
-- `check-preflight-prerequisites` -- run only the strict environment check used
+- `check-preflight-prerequisites`: run only the strict environment check used
   at the start of `preflight`. Useful after setting up or changing a machine.
 
 ## Out of scope
@@ -215,8 +223,8 @@ Reporting + lifecycle:
   enforces both the upward-edge rule and same-layer DAG acyclicity;
   every workspace crate is in `layer_map` or the excluded set
   (verified by a unit test).
-- The four integrity gates (`check-bif-duplicates`,
-  `check-shim-callers`, `check-compat-matrix`,
+- The integrity gates (`check-bif-duplicates`, `check-shim-callers`,
+  `check-compat-matrix`, `check-doc-style`,
   `check-fixture-provenance`) are wired into `just gate` AND
   `just preflight`, so a green preflight implies a green gate set.
 - `preflight` fails before the build when a required pinned language tool,
@@ -264,17 +272,17 @@ never part of any shipped crate's compiled output.
 
 ## Dependencies
 
-- `cargo_metadata` -- read the workspace dependency graph for
+- `cargo_metadata`: read the workspace dependency graph for
   `check-layers`.
 - `dreamvm-bif-erlang` and the per-crate BIF registries
   (`dreamvm-bif-lists`, `-maps`, `-crypto`, `-asn1`, `-inet`, `-ssl`,
-  `-file`, `dreamvm-persistent-term`) -- linked so the registry
+  `-file`, `dreamvm-persistent-term`): linked so the registry
   integrity checks and `bif-gap-sweep` walk the real BIF surface.
-- `erly-beam-format` -- parse OTP `.beam` ImpT/ExpT chunks in
+- `erly-beam-format`: parse OTP `.beam` ImpT/ExpT chunks in
   `bif-gap-sweep`.
-- `sha2` / `digest` -- source-file hashing for fixture provenance.
-- `toml` -- read/write `.provenance.toml`.
-- `tempfile` -- scratch dirs for the mismatched-module compile path
+- `sha2` / `digest`: source-file hashing for fixture provenance.
+- `toml`: read/write `.provenance.toml`.
+- `tempfile`: scratch dirs for the mismatched-module compile path
   and provenance tests.
 - The pinned OTP toolchain (via `mise`) is a runtime prerequisite for
   the oracle and `gen-fixtures` commands, not a Cargo dependency.

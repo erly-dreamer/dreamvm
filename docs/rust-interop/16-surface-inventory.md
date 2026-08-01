@@ -50,7 +50,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:rust/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (202 items, 11 modules)
+## The Rust SDK surface: `dreamvm-native` (202 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -97,7 +97,7 @@ The named modules below remain the complete facade.
 - `atom`
 - `calls`
 
-### `dreamvm_native::codec` -- tier `candidate` (16 items)
+### `dreamvm_native::codec` (tier `candidate`, 16 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -118,7 +118,7 @@ The named modules below remain the complete facade.
 | `TermBuilder` | `dreamvm-nif` |
 | `TermRef` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` -- tier `experimental` (15 items)
+### `dreamvm_native::messaging` (tier `experimental`, 15 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -138,13 +138,13 @@ The named modules below remain the complete facade.
 | `Sig` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
 
-### `dreamvm_native::env` -- tier `candidate` (1 item)
+### `dreamvm_native::env` (tier `candidate`, 1 item)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `EnvOps` | `dreamvm-bif-traits` |
 
-### `dreamvm_native::bif` -- tier `experimental` (9 items)
+### `dreamvm_native::bif` (tier `experimental`, 9 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -158,7 +158,7 @@ The named modules below remain the complete facade.
 | `encode_return` | `dreamvm-nif` |
 | `register_nif_interception` | `dreamvm-code-server` |
 
-### `dreamvm_native::embed` -- tier `experimental` (43 items)
+### `dreamvm_native::embed` (tier `experimental`, 43 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -206,7 +206,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` -- tier `experimental` (81 items)
+### `dreamvm_native::process` (tier `experimental`, 81 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -292,7 +292,7 @@ The named modules below remain the complete facade.
 | `calls` | `dreamvm-host-runtime` |
 | `register_native_typed_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process::raw` -- tier `experimental` (19 items)
+### `dreamvm_native::process::raw` (tier `experimental`, 19 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -316,7 +316,7 @@ The named modules below remain the complete facade.
 | `register_native_fiber` | `dreamvm-host-runtime` |
 | `register_native_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::imports` -- tier `experimental` (3 items)
+### `dreamvm_native::imports` (tier `experimental`, 3 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -324,7 +324,7 @@ The named modules below remain the complete facade.
 | `ImportError` | `dreamvm-nif` |
 | `beam_module` | `dreamvm-nif-derive` |
 
-### `dreamvm_native::config` -- tier `experimental` (3 items)
+### `dreamvm_native::config` (tier `experimental`, 3 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -332,7 +332,7 @@ The named modules below remain the complete facade.
 | `AppEnvLookupError` | `dreamvm-nif` |
 | `app_env` | `dreamvm-nif-derive` |
 
-### `dreamvm_native::resources` -- tier `experimental` (9 items)
+### `dreamvm_native::resources` (tier `experimental`, 9 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -346,7 +346,7 @@ The named modules below remain the complete facade.
 | `ResourceState` | `dreamvm-nif` |
 | `resource` | `dreamvm-nif-derive` |
 
-### `dreamvm_native::introspection` -- tier `experimental` (3 items)
+### `dreamvm_native::introspection` (tier `experimental`, 3 items)
 
 | Item | Owning subsystem |
 | --- | --- |

@@ -668,7 +668,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     // --- SDK ---
     let _ = writeln!(
         s,
-        "## The Rust SDK surface -- `dreamvm-native` ({sdk_items} items, {} modules)",
+        "## The Rust SDK surface: `dreamvm-native` ({sdk_items} items, {} modules)",
         modules.len()
     );
     let _ = writeln!(s);
@@ -696,7 +696,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
         let item_label = if m.items.len() == 1 { "item" } else { "items" };
         let _ = writeln!(
             s,
-            "### `dreamvm_native::{}` -- tier `{}` ({} {item_label})",
+            "### `dreamvm_native::{}` (tier `{}`, {} {item_label})",
             m.name,
             m.tier,
             m.items.len()

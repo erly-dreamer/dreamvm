@@ -72,6 +72,7 @@ gate: _guard-cargo-target _agent-pool-cache-test
     cargo xtask check-shim-callers
     cargo xtask check-process-exit-callers
     cargo xtask check-compat-matrix
+    cargo xtask check-doc-style
     cargo xtask surface-inventory
     cargo xtask check-fixture-provenance
     cargo xtask check-trace-oracle

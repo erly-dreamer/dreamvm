@@ -7,7 +7,8 @@
 //!   cfg-gated harnesses the default clippy never compiles), test, the JIT
 //!   `unsafe-jit` stages, and the full `just gate` integrity set (check-layers,
 //!   check-bif-duplicates, check-shim-callers, check-compat-matrix,
-//!   surface-inventory, fixture/oracle checks, external Rust consumers, and
+//!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
+//!   consumers, and
 //!   native SDK lints).
 //! - `check-sdk-consumer` -- compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
@@ -178,6 +179,13 @@
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
 //!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
 //!   native BIFs exist). Wired into `just gate`.
+//! - `check-doc-style` -- enforce the double-hyphen rule on the documentation
+//!   ladder (`docs/` plus the top-level `*.md` files): `--` is not a separator
+//!   or an em-dash substitute there. CLI flags, code blocks, code spans, table
+//!   rules and link targets are exempt; `crates/` is out of scope entirely.
+//!   Files allowed to still carry violations are listed with a reason in
+//!   `crates/xtask/doc-style-baseline.txt`, a ledger that only shrinks. Wired
+//!   into `just gate`.
 //! - `surface-inventory [--write]` -- renders
 //!   `docs/rust-interop/16-surface-inventory.md` from the shipped surface (the
 //!   `#[bif]` attributes + their `stability:` tags, the interpreter's
@@ -205,6 +213,7 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 mod bif_gap_sweep;
 mod check_bif_duplicates;
 mod check_compat_matrix;
+mod check_doc_style;
 mod check_process_exit_callers;
 mod check_shim_callers;
 mod fixtures;
@@ -282,6 +291,7 @@ fn main() {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
         }
         Some("check-compat-matrix") => exit_on_err(check_compat_matrix::cmd_check_compat_matrix()),
+        Some("check-doc-style") => exit_on_err(check_doc_style::cmd_check_doc_style()),
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
         Some("check-process-exit-callers") => {
             exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
@@ -413,6 +423,10 @@ fn usage() {
     eprintln!(
         "  check-compat-matrix   cross-check docs/beam-compat-matrix.md against the BIF \
          inventory; reports missing/stale rows and status mismatches; fast-fail gate"
+    );
+    eprintln!(
+        "  check-doc-style       enforce the double-hyphen rule on docs/ and the top-level \
+         *.md files; CLI flags, code blocks, tables and links are exempt; fast-fail gate"
     );
     eprintln!(
         "  surface-inventory     render/verify docs/rust-interop/16-surface-inventory.md; \
@@ -729,6 +743,7 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-compat-matrix"],
             None,
         ),
+        ("xtask check-doc-style", &["xtask", "check-doc-style"], None),
         (
             "xtask surface-inventory",
             &["xtask", "surface-inventory"],

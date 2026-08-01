@@ -177,20 +177,32 @@ instead). `--` appears only as part of CLI flag names (for example
 
 The rule is scoped to that tier deliberately, and the scope was
 narrowed rather than the rule dropped. It had read "prose, docs,
-comments, or bullet lists", which reaches every Rust comment in the
-workspace -- and the workspace has never followed it there: ` -- `
-appears about 14,600 times across 1,410 files under `crates/`, a
-convention the same authors used while writing this rule. The
-stewardship docs, by contrast, observe it almost exactly. A rule that
-its own tier follows and 1,410 code files ignore is two different
-rules; this says which is which rather than pretending the second one
-is enforced.
+comments, or bullet lists", which reaches every Rust comment in
+the workspace, but the workspace has never followed it there:
+` -- ` appears about 14,600 times across 1,410 files under
+`crates/`, a convention the same authors used while writing this
+rule. The stewardship docs, by contrast, observe it almost
+exactly. A rule that its own tier follows and 1,410 code files
+ignore is two different rules; this says which is which rather
+than pretending the second one is enforced.
 
 Rewording 14,600 comment sites would also be the wrong trade even if
 someone wanted it. This rule asks for rewording, not character
 substitution, so a mechanical sweep cannot satisfy it, and the value
 delivered is typographic rather than functional. Inside `crates/`,
 ` -- ` is the established em-dash substitute; leave it alone.
+
+Now that the scope is one the tier actually observes, the rule is
+checked. `cargo xtask check-doc-style` runs in `just gate` and reads
+every tracked markdown file under `docs/` plus the top-level `*.md`
+files. CLI flag names, fenced and indented code blocks, inline code
+spans (including ones that wrap across a line break), table separator
+rows, `--` table cells used as no-data markers, HTML comments, and
+link targets are all exempt, because a check that flags a command
+example teaches people to ignore it. Files still carrying violations
+are listed with a reason in `crates/xtask/doc-style-baseline.txt`, a
+ledger that only shrinks: clean a listed file and the check fails
+until its line is deleted.
 
 Do not name commit SHAs in durable docs (scope docs, ADRs, design,
 stewardship, and process, plan, or backlog material). Reference work by
