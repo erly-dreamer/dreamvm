@@ -166,7 +166,7 @@ pub fn lower(
                 let file = resolve_frame_file(&loc.file, &named_files, &module_source_default);
                 for (i, ir) in instructions.iter().enumerate().skip(before) {
                     if matches!(ir, Instruction::Line { .. }) {
-                        line_map.push(i, &file, loc.line);
+                        line_map.push(i, file, loc.line);
                     }
                 }
             }
@@ -425,18 +425,18 @@ fn lower_record_defs(
 /// We distinguish the two by membership in `named_files`: a resolved file that
 /// is one of the named strings is verbatim, anything else is the module's own
 /// source and collapses to `<module>.erl`.
-fn resolve_frame_file(
-    resolved: &str,
+fn resolve_frame_file<'a>(
+    resolved: &'a str,
     named_files: &std::collections::HashSet<&str>,
-    default: &str,
-) -> String {
+    default: &'a str,
+) -> &'a str {
     if named_files.contains(resolved) {
         // A `LineFile::Named` fname literal: emitted verbatim.
-        resolved.to_string()
+        resolved
     } else {
         // The module's own source (`LineFile::Source`), or an empty
         // `+deterministic` source: the implicit `<module>.erl`.
-        default.to_string()
+        default
     }
 }
 
@@ -2555,7 +2555,7 @@ fn lower_instruction_into(
             let ms = lower_operand(op, args, 1, "ms", atom_table)?;
             let live = require_u(op, args, 2, "live")?;
             let (size, size_all) = match get_arg(op, args, 3, "size")? {
-                DisasmOperand::Atom(Some(a)) if a.to_string() == "all" => {
+                DisasmOperand::Atom(Some(a)) if a.as_str() == "all" => {
                     // Placeholder size operand; ignored when size_all is set.
                     (owned_literal(Term::from(0i64)), true)
                 }
@@ -2941,7 +2941,7 @@ fn lower_bs_match_commands(
     let mut i = 0;
     while i < items.len() {
         let selector = match &items[i] {
-            DisasmOperand::Atom(Some(a)) => a.to_string(),
+            DisasmOperand::Atom(Some(a)) => a.as_str(),
             other => {
                 return Err(mismatch(
                     op,
@@ -2954,7 +2954,7 @@ fn lower_bs_match_commands(
             }
         };
         i += 1;
-        match selector.as_str() {
+        match selector {
             // {ensure_at_least, Size, Unit}
             "ensure_at_least" => {
                 let size = bs_u64(op, items, i, "ensure_at_least size")?;
@@ -3142,7 +3142,7 @@ fn bs_size_or_all(
     what: &'static str,
 ) -> Result<Option<u64>, IrError> {
     match items.get(idx) {
-        Some(DisasmOperand::Atom(Some(a))) if a.to_string() == "all" => Ok(None),
+        Some(DisasmOperand::Atom(Some(a))) if a.as_str() == "all" => Ok(None),
         Some(DisasmOperand::U(_)) | Some(DisasmOperand::Integer(_)) => {
             Ok(Some(bs_u64(op, items, idx, what)?))
         }
@@ -3242,7 +3242,7 @@ fn lower_bs_create_bin_segments(
             ));
         }
         let type_name = match &items[base] {
-            DisasmOperand::Atom(Some(a)) => a.to_string(),
+            DisasmOperand::Atom(Some(a)) => a.as_str(),
             other => {
                 return Err(mismatch(
                     op,
@@ -3261,7 +3261,7 @@ fn lower_bs_create_bin_segments(
         let value = lower_operand_val(op, &items[base + 4], "segment value", atom_table)?;
         // items[base + 5] = Size (a unit count, a register, or `all`/`undefined`).
 
-        let segment = match type_name.as_str() {
+        let segment = match type_name {
             "integer" => BsConstructSegment::Integer {
                 seg,
                 flags,
@@ -3336,7 +3336,7 @@ fn bs_construct_size_or_all(
     atom_table: &impl AtomLowerer,
 ) -> Result<Option<Operand>, IrError> {
     match &items[idx] {
-        DisasmOperand::Atom(Some(a)) if a.to_string() == "all" => Ok(None),
+        DisasmOperand::Atom(Some(a)) if a.as_str() == "all" => Ok(None),
         other => Ok(Some(lower_operand_val(
             op,
             other,

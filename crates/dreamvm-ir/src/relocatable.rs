@@ -34,7 +34,7 @@ impl AtomAdmissionPlan {
     pub fn new(atoms: Vec<Atom>) -> Result<Self, RelocatableCodecError> {
         let mut seen = HashSet::with_capacity(atoms.len());
         for atom in &atoms {
-            if !seen.insert(atom.as_str().to_owned()) {
+            if !seen.insert(atom.as_str()) {
                 return Err(RelocatableCodecError::DuplicateAtom(
                     atom.as_str().to_owned(),
                 ));
@@ -61,7 +61,7 @@ impl AtomAdmissionPlan {
 
 #[derive(Debug, Default)]
 struct RecordingState {
-    seen: HashSet<String>,
+    seen: HashSet<Atom>,
     atoms: Vec<Atom>,
 }
 
@@ -94,7 +94,7 @@ impl<'a, L> RecordingAtomLowerer<'a, L> {
 
     fn record(&self, atom: &Atom) {
         let mut state = self.state.lock().expect("atom-plan recorder poisoned");
-        if state.seen.insert(atom.as_str().to_owned()) {
+        if state.seen.insert(atom.clone()) {
             state.atoms.push(atom.clone());
         }
     }
@@ -619,7 +619,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
 
 struct Encoder<'a, B> {
     bytes: Vec<u8>,
-    atom_ids: HashMap<String, u32>,
+    atom_ids: HashMap<Atom, u32>,
     bifs: &'a B,
 }
 
@@ -628,7 +628,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
         let mut atom_ids = HashMap::with_capacity(plan.len());
         for (id, atom) in plan.atoms.iter().enumerate() {
             let id = u32::try_from(id).map_err(|_| RelocatableCodecError::HostSize("atom id"))?;
-            if atom_ids.insert(atom.as_str().to_owned(), id).is_some() {
+            if atom_ids.insert(atom.clone(), id).is_some() {
                 return Err(RelocatableCodecError::DuplicateAtom(
                     atom.as_str().to_owned(),
                 ));
@@ -689,12 +689,10 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
     }
 
     fn atom(&mut self, atom: &AtomIndex) -> Result<(), RelocatableCodecError> {
-        let name = atom.atom().as_str();
-        let id = self
-            .atom_ids
-            .get(name)
-            .copied()
-            .ok_or_else(|| RelocatableCodecError::AtomNotInPlan(name.to_owned()))?;
+        let id =
+            self.atom_ids.get(atom.atom()).copied().ok_or_else(|| {
+                RelocatableCodecError::AtomNotInPlan(atom.atom().as_str().to_owned())
+            })?;
         self.u32(id);
         Ok(())
     }
@@ -713,7 +711,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
     fn atom_name(&mut self, atom: &Atom) -> Result<(), RelocatableCodecError> {
         let id = self
             .atom_ids
-            .get(atom.as_str())
+            .get(atom)
             .copied()
             .ok_or_else(|| RelocatableCodecError::AtomNotInPlan(atom.as_str().to_owned()))?;
         self.u32(id);
@@ -1941,7 +1939,7 @@ struct Decoder<'a, A, B> {
     bifs: &'a B,
     limits: RelocatableDecodeLimits,
     atoms: Vec<AtomIndex>,
-    atoms_by_name: HashMap<String, AtomIndex>,
+    atoms_by_name: HashMap<Atom, AtomIndex>,
 }
 
 impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
@@ -2085,8 +2083,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                     reason: err.to_string(),
                 }
             })?;
-            self.atoms_by_name
-                .insert(atom.as_str().to_owned(), bound.clone());
+            self.atoms_by_name.insert(atom.clone(), bound.clone());
             self.atoms.push(bound);
         }
         Ok(())
@@ -2131,15 +2128,12 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         }
         let missing = std::cell::RefCell::new(None::<String>);
         let term = dreamvm_etf::etf_to_dream_with_atom(&etf, &|atom| {
-            self.atoms_by_name
-                .get(atom.as_str())
-                .cloned()
-                .ok_or_else(|| {
-                    *missing.borrow_mut() = Some(atom.as_str().to_owned());
-                    dreamvm_etf::EtfError::UnsupportedTermShape {
-                        reason: "ETF atom is absent from relocatable admission plan",
-                    }
-                })
+            self.atoms_by_name.get(atom).cloned().ok_or_else(|| {
+                *missing.borrow_mut() = Some(atom.as_str().to_owned());
+                dreamvm_etf::EtfError::UnsupportedTermShape {
+                    reason: "ETF atom is absent from relocatable admission plan",
+                }
+            })
         })
         .map_err(|err| match missing.into_inner() {
             Some(atom) => RelocatableCodecError::AtomNotInPlan(atom),
