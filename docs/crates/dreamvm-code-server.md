@@ -188,7 +188,9 @@ entry exist instead of a separate metadata probe. Splitting on components
 rather than on the rendered string means a trailing separator names the same
 entry, which is what OTP's `filename:join([Dir])` normalization guarantees
 before any entry reaches the loader. `which`, `resolve_module`,
-and `where_is_file` use the same precedence.
+and `where_is_file` use the same precedence, and all three fall back to the
+primary archive's root once the code-path entries are exhausted, because
+`escript:create/2` writes a flat archive with no `<app>/ebin` layer to prefix.
 
 A `.ez` container is read and parsed once per on-disk revision and held open
 for later lookups, shared by clones of the code path. A ZIP's central directory
@@ -203,7 +205,9 @@ call rather than once per candidate `ebin` directory.
 
 The embedded facade also exposes file reads, directory listings,
 metadata, ownership checks, and VM-owned host-path materialization for
-`erl_prim_loader` and the BEAM file APIs. Materialization is lazy, concurrent
+`erl_prim_loader` and the BEAM file APIs. A directory stored in the archive as
+its own entry lists as empty rather than absent, matching the "the listed
+directory" clause in `erl_prim_loader:prim_list_dir/2`. Materialization is lazy, concurrent
 opens of unchanged content reuse one file, and replacement content gets a new
 file so existing open handles keep their original bytes. Generated ASCII leaf
 names avoid virtual-path character and length restrictions on Windows.

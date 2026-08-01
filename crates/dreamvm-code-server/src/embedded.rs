@@ -558,10 +558,15 @@ impl EmbeddedArchive {
                 let Some(suffix) = name.strip_prefix(&prefix) else {
                     continue;
                 };
+                // The archive carries `dir` as its own entry (ZIP stores a
+                // directory as a name ending in `/`). That is proof the
+                // directory exists even when nothing is stored under it, so
+                // an explicitly empty directory answers `{ok, []}` the way
+                // `erl_prim_loader:list_dir/1` does, not `{error, enoent}`.
+                any = true;
                 if suffix.is_empty() {
                     continue;
                 }
-                any = true;
                 // The first path component under `prefix` is the immediate child
                 // (a file when it is the whole suffix, else a subdirectory).
                 // Borrowed until de-duplication, so a directory holding many
@@ -638,6 +643,40 @@ mod tests {
             w.finish().unwrap();
         }
         buf
+    }
+
+    /// An explicitly stored empty directory lists as empty, not as absent.
+    ///
+    /// `erl_prim_loader:prim_list_dir/2` folds the archive entries and its
+    /// `RevName =:= ""` clause ("the listed directory") flips the accumulator
+    /// to `ok` with whatever names it has collected, so a directory entry with
+    /// no children answers `{ok, []}`. Reporting a miss instead would surface
+    /// as `{error, enotdir}` through `file:list_dir/1`.
+    #[test]
+    fn an_explicitly_empty_directory_lists_as_empty() {
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.add_directory("lib/empty_app-1.0/ebin", opts).unwrap();
+            w.start_file("lib/kernel-11.0.1/ebin/kernel.beam", opts)
+                .unwrap();
+            w.write_all(b"K").unwrap();
+            w.finish().unwrap();
+        }
+        let otp = EmbeddedArchive::from_zip_bytes(buf, EMBEDDED_OTP_ROOT);
+
+        let empty = Path::new(EMBEDDED_OTP_ROOT).join("lib/empty_app-1.0/ebin");
+        assert_eq!(
+            otp.list_dir(&empty),
+            Some(Vec::new()),
+            "a stored empty directory exists and holds nothing"
+        );
+
+        // A path with no entry at all is still a miss.
+        let absent = Path::new(EMBEDDED_OTP_ROOT).join("lib/not_here/ebin");
+        assert_eq!(otp.list_dir(&absent), None);
     }
 
     #[test]

@@ -1230,6 +1230,15 @@ impl CodePath {
                     return Some(archive_path.join(&virtual_path));
                 }
             }
+            // Primary-archive ROOT, the `where_is_file` counterpart of `which`
+            // case 4: `escript:create/2` lays a simple archive out flat, with
+            // no `<app>/ebin/` dir, so `collect_ebin_dirs_from_names` yields
+            // nothing and the loop above never tries the entry. OTP reaches a
+            // root-level entry through `erl_prim_loader`, whose archive split
+            // leaves an empty in-archive prefix.
+            if names.contains(filename) {
+                return Some(archive_path.join(filename));
+            }
         }
         None
     }
@@ -2554,6 +2563,31 @@ mod tests {
                 .read_file_from_primary_archive(Path::new("/etc/hosts"))
                 .is_none()
         );
+    }
+
+    /// A flat escript archive keeps its resources at the ZIP root.
+    ///
+    /// `escript:create/2` writes the archive without an `<app>/ebin/` layer,
+    /// so `collect_ebin_dirs_from_names` finds nothing to prefix and the
+    /// per-ebin scan cannot see the entry. `which` already has this root
+    /// fallback (its case 4); `where_is_file` needs the same one, because
+    /// `erl_prim_loader`'s archive split leaves an empty in-archive prefix and
+    /// reads the entry name verbatim.
+    #[test]
+    fn where_is_file_resolves_a_root_level_entry_in_a_flat_primary_archive() {
+        let app_resource = b"{application,flat,[]}.";
+        let zip_bytes = make_zip_with_files(&[("flat.beam", b"BEAM"), ("flat.app", app_resource)]);
+
+        let archive_path = PathBuf::from("/fake/escript/flat");
+        let mut code_path = CodePath::new();
+        code_path.set_primary_archive(archive_path.clone(), zip_bytes);
+
+        assert_eq!(
+            code_path.where_is_file("flat.app"),
+            Some(archive_path.join("flat.app")),
+        );
+        // An absent name is still a clean miss.
+        assert!(code_path.where_is_file("ghost.app").is_none());
     }
 
     #[test]
