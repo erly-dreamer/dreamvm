@@ -24,7 +24,7 @@ Query BIFs:
   via `gen_server:call`. Internal function (`-doc false`), present since
   early OTP. When called via RPC against a peer, returns that peer's own
   node name. Returns the atom `ignored` when the gen_server is unavailable
-  (decoded as `NodeName::Ignored`).
+  (decoded as `NodenameOutcome::Ignored`).
 - `net_kernel:get_state/0` -- returns a distribution state map describing
   how distribution is running on the peer (available since OTP 25.0,
   so covered by our OTP-26+ peer floor). Returns bare atom `ignored` on a race
@@ -124,7 +124,7 @@ pub struct RpcEnvelope {
 }
 
 // Typed reply shapes.
-pub enum NodeName {
+pub enum NodenameOutcome {
     Named(Atom),  // normal node name atom
     Ignored,      // gen_server unavailable sentinel
 }
@@ -166,7 +166,7 @@ pub enum SetoptsOutcome {
 // Query decoders -- one per BIF.
 pub fn parse_nodename_reply(
     term: Term, call: &'static str,
-) -> Result<NodeName, NetKernelError>;
+) -> Result<NodenameOutcome, NetKernelError>;
 
 pub fn parse_get_state_reply(
     term: Term, call: &'static str,
@@ -208,9 +208,9 @@ root for convenience.
 OTP returns the atom stored in `State#state.node`
 (`net_kernel.erl` lines 1242-1243). This is a bare atom on the wire
 (e.g. `'peer@host'`). The decoder maps:
-- `atom("ignored")` -> `Ok(NodeName::Ignored)` (gen_server unavailable;
+- `atom("ignored")` -> `Ok(NodenameOutcome::Ignored)` (gen_server unavailable;
   `request/1` fell through to `retry_request_maybe/1`, lines 760-771).
-- `atom()` -> `Ok(NodeName::Named(a))`.
+- `atom()` -> `Ok(NodenameOutcome::Named(a))`.
 - Any other shape -> `Err(UnexpectedReply)`.
 
 **Wire ambiguity**: a real Erlang node literally named `ignored` is

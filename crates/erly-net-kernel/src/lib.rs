@@ -73,7 +73,7 @@
 //! - [`parse_set_net_ticktime_reply`], [`parse_allow_reply`],
 //!   [`parse_setopts_reply`].
 //!
-//! **Types**: [`NodeName`], [`AllowedNodes`], [`DistState`], [`StartedKind`],
+//! **Types**: [`NodenameOutcome`], [`AllowedNodes`], [`DistState`], [`StartedKind`],
 //! [`NameType`], [`NameDomain`], [`NetTicktime`], [`NetTicktimeChange`],
 //! [`AllowOutcome`], [`SetoptsOutcome`]. The `setopts` argument types
 //! ([`InetOpt`] and its sub-enums) are re-exported from
@@ -118,7 +118,7 @@ pub use encoding::{
 pub use error::{NetKernelError, TermDescription};
 pub use types::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
-    NodeName, SetoptsOutcome, StartedKind,
+    NodenameOutcome, SetoptsOutcome, StartedKind,
 };
 
 // Re-export the `setopts` argument types so callers can name the inet

@@ -1,6 +1,6 @@
 //! Typed reply shapes for the `net_kernel` BIF family.
 //!
-//! - [`NodeName`] -- the reply from `net_kernel:nodename/0`.
+//! - [`NodenameOutcome`] -- the reply from `net_kernel:nodename/0`.
 //! - [`AllowedNodes`] -- the reply from `net_kernel:allowed/0`.
 //! - [`DistState`] -- the structured reply from `net_kernel:get_state/0`.
 //! - [`StartedKind`] -- the `started` field of a `DistState`.
@@ -17,7 +17,7 @@
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
-// NodeName
+// NodenameOutcome
 // ---------------------------------------------------------------------------
 
 /// The reply from `net_kernel:nodename/0`.
@@ -32,8 +32,8 @@ use erly_symbols::Atom;
 /// The wire ambiguity mirrors OTP's own behavior: a real Erlang node
 /// literally named `ignored` is indistinguishable from the sentinel at this
 /// layer, and OTP itself collapses both cases. Callers that need to
-/// distinguish should treat `NodeName::Ignored` as a transient condition
-/// and retry.
+/// distinguish should treat `NodenameOutcome::Ignored` as a transient
+/// condition and retry.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl`:
 /// - `nodename/0` line 282
@@ -41,7 +41,7 @@ use erly_symbols::Atom;
 /// - `retry_request_maybe/1` lines 760-771
 /// - `handle_call(nodename, ...)` lines 1242-1243
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NodeName {
+pub enum NodenameOutcome {
     /// The peer returned a node name atom.
     Named(Atom),
     /// The `net_kernel` gen_server was unavailable; `request/1` fell through

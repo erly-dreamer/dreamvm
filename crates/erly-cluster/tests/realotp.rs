@@ -452,8 +452,8 @@ fn codec_delegated_session_verbs_against_real_otp() {
     // net_kernel:nodename/0 -- should return the peer's atom node name.
     let node_name = session.peer_node_name(timeout).expect("peer_node_name");
     let node_atom = match node_name {
-        erly_net_kernel::NodeName::Named(a) => a,
-        erly_net_kernel::NodeName::Ignored => {
+        erly_net_kernel::NodenameOutcome::Named(a) => a,
+        erly_net_kernel::NodenameOutcome::Ignored => {
             panic!("peer_node_name returned Ignored for a running fixture node")
         }
     };

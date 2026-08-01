@@ -120,10 +120,10 @@ pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
 pub use erly_erldist::NodeDownReason;
 pub use erly_etf::Term;
 pub use erly_global::GlobalError;
-// `net_kernel:nodename/0` has its own two-armed answer type, so it is
-// aliased the way the `-blocking` / `-tokio` siblings already alias it
-// rather than shadowing the identity `NodeName`.
-pub use erly_net_kernel::{DistState, NetKernelError, NetTicktime, NodeName as KernelNodeName};
+// `net_kernel:nodename/0` has its own two-armed answer type, named
+// `NodenameOutcome` in the codec so it does not shadow the identity
+// `NodeName` re-exported below.
+pub use erly_net_kernel::{DistState, NetKernelError, NetTicktime, NodenameOutcome};
 pub use erly_symbols::{Atom, NodeName, NodeNameError, Pid, Port, Ref};
 
 // ---------------------------------------------------------------------------
@@ -711,15 +711,15 @@ impl<'a, A: Adapter> Session<'a, A> {
 
     /// Call `net_kernel:nodename/0` and return the peer's node name.
     ///
-    /// Returns [`erly_net_kernel::NodeName::Named`] when the remote
+    /// Returns [`erly_net_kernel::NodenameOutcome::Named`] when the remote
     /// `net_kernel` gen_server is running, or
-    /// [`erly_net_kernel::NodeName::Ignored`] when it is unavailable
+    /// [`erly_net_kernel::NodenameOutcome::Ignored`] when it is unavailable
     /// (the `ignored` sentinel from `retry_request_maybe/1` --
     /// `net_kernel.erl` lines 760-771).
     pub fn peer_node_name(
         &mut self,
         timeout: Duration,
-    ) -> Result<erly_net_kernel::NodeName, SessionError<A::Error>> {
+    ) -> Result<erly_net_kernel::NodenameOutcome, SessionError<A::Error>> {
         self.drive_codec(
             erly_net_kernel::encode_nodename_call(),
             |t, label| erly_net_kernel::parse_nodename_reply(t, label).map_err(Into::into),

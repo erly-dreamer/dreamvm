@@ -946,7 +946,7 @@ where
     /// Call `net_kernel:nodename/0` and return the peer's node name.
     pub async fn peer_node_name(
         &self,
-    ) -> Result<erly_net_kernel::NodeName, ClusterTokioClientError> {
+    ) -> Result<erly_net_kernel::NodenameOutcome, ClusterTokioClientError> {
         self.drive_codec(
             erly_net_kernel::encode_nodename_call(),
             |t, label| erly_net_kernel::parse_nodename_reply(t, label).map_err(Into::into),

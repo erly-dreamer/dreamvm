@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, DFlag, DFlags, HandshakeIdentity, PeerInfo};
 use erly_net_kernel::{
-    AllowOutcome, AllowedNodes, InetOpt, NetTicktimeChange, NodeName as NetKernelNodeName, Pid,
-    SetoptsOutcome, encode_allow_call, encode_allowed_call, encode_dflag_unicode_io_call,
+    AllowOutcome, AllowedNodes, InetOpt, NetTicktimeChange, NodenameOutcome, Pid, SetoptsOutcome,
+    encode_allow_call, encode_allowed_call, encode_dflag_unicode_io_call,
     encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
     encode_set_net_ticktime_call, encode_setopts_call, parse_allow_reply, parse_allowed_reply,
     parse_dflag_unicode_io_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
@@ -113,14 +113,14 @@ impl<A: AsyncAdapter + Send + 'static> NetKernelClient<A> {
     /// Query `net_kernel:nodename/0`.
     ///
     /// Returns the atom node name of the remote peer (e.g. `'peer@host'`)
-    /// as [`NetKernelNodeName::Named`], or [`NetKernelNodeName::Ignored`]
+    /// as [`NodenameOutcome::Named`], or [`NodenameOutcome::Ignored`]
     /// when the `net_kernel` gen_server is unavailable on the remote peer
     /// (the `ignored` sentinel from `retry_request_maybe/1`).
     ///
     /// Reference: `lib/kernel/src/net_kernel.erl::nodename/0` line 282;
     /// `handle_call(nodename, ...)` lines 1242-1243;
     /// `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771.
-    pub async fn nodename(&self) -> Result<NetKernelNodeName, NetKernelClientError> {
+    pub async fn nodename(&self) -> Result<NodenameOutcome, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_nodename_call()).await?;
         parse_nodename_reply(reply, "net_kernel:nodename").map_err(Into::into)
     }

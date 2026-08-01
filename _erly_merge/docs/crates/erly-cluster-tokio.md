@@ -134,7 +134,7 @@ where A::Error: std::error::Error + Send + Sync + 'static
     pub async fn net_kernel_state(&self)
         -> Result<DistState, ClusterTokioClientError>;
     pub async fn peer_node_name(&self)
-        -> Result<KernelNodeName, ClusterTokioClientError>;  // erly_net_kernel::NodeName, re-exported as KernelNodeName
+        -> Result<NodenameOutcome, ClusterTokioClientError>;  // erly_net_kernel::NodenameOutcome
     pub async fn net_ticktime(&self)
         -> Result<NetTicktime, ClusterTokioClientError>;
 
@@ -153,11 +153,12 @@ global (2) domains.
 
 The crate re-exports the canonical identity type `erly_symbols::NodeName`
 under the unqualified name `NodeName` (returned by `nodes` /
-`nodes_filtered`). The OTP sentinel enum `erly_net_kernel::NodeName`
-(`Named(Atom) | Ignored`, returned by `peer_node_name`) is re-exported as
-`KernelNodeName` to avoid the name collision. `Term` is re-exported from
-`erly-etf` so callers of `globally_registered_names` and
-`whereis_globally` need no direct dep on `erly-etf`.
+`nodes_filtered`). The OTP sentinel enum `erly_net_kernel::NodenameOutcome`
+(`Named(Atom) | Ignored`, returned by `peer_node_name`) is re-exported
+under its own name -- distinct from `NodeName`, so there is no collision.
+`Term` is re-exported from `erly-etf` so callers of
+`globally_registered_names` and `whereis_globally` need no direct dep on
+`erly-etf`.
 
 ### Error type
 
@@ -223,7 +224,7 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
   `whereis` / `application_*`, `Pid` from `process_list` and taken by
   `process_info` / `is_alive`)
 - `erly_net_kernel::{DistState, NameDomain, NameType, NetTicktime,
-  NodeName as KernelNodeName, StartedKind}`
+  NodenameOutcome, StartedKind}`
 - `erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole,
   NodeDownReason, PeerInfo}`
 - `erly_erldist_tokio::{ConnectOptions, DistConnection, DistTokioError}`
@@ -303,8 +304,8 @@ present:
   compile-time assert.
 - All typed reply shapes re-exported at the crate level (callers need only
   one dep). Includes `WhereisTarget` (required by `whereis`) and
-  `erly_net_kernel::NodeName` (required by `peer_node_name`, `nodes`,
-  `nodes_filtered`).
+  `erly_net_kernel::NodenameOutcome` (required by `peer_node_name`) and
+  `erly_symbols::NodeName` (required by `nodes`, `nodes_filtered`).
 - Async drive loop: `Mutex<Inner<A>>` holds adapter + rpc; deadline arithmetic
   via `tokio::time::timeout` + `Instant`; `is_badrpc` check before parser;
   `take_outbound` drain after every `on_event` batch; `observe_close_reason`

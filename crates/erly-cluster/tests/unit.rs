@@ -2238,8 +2238,8 @@ mod session_codec_delegation {
             .peer_node_name(Duration::from_secs(1))
             .expect("peer_node_name");
         match name {
-            erly_net_kernel::NodeName::Named(a) => assert_eq!(a.as_str(), "peer@remotehost"),
-            erly_net_kernel::NodeName::Ignored => panic!("expected Named, got Ignored"),
+            erly_net_kernel::NodenameOutcome::Named(a) => assert_eq!(a.as_str(), "peer@remotehost"),
+            erly_net_kernel::NodenameOutcome::Ignored => panic!("expected Named, got Ignored"),
         }
     }
 

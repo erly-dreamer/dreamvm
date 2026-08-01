@@ -23,7 +23,7 @@ use erly_rpc::take_badrpc_reason;
 use crate::error::NetKernelError;
 use crate::types::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
-    NodeName, SetoptsOutcome, StartedKind,
+    NodenameOutcome, SetoptsOutcome, StartedKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -40,8 +40,8 @@ use crate::types::{
 /// under `net_sup`) and the node uses a static name, `request/1` falls
 /// through to `retry_request_maybe/1`, which returns the bare atom
 /// `ignored` (`net_kernel.erl` lines 760-771). This decoder maps that
-/// sentinel to [`NodeName::Ignored`]; any other atom maps to
-/// [`NodeName::Named`].
+/// sentinel to [`NodenameOutcome::Ignored`]; any other atom maps to
+/// [`NodenameOutcome::Named`].
 ///
 /// Returns `Err(NetKernelError::UnexpectedReply)` for any non-atom reply.
 ///
@@ -52,7 +52,7 @@ use crate::types::{
 pub fn parse_nodename_reply(
     mut term: Term,
     call: &'static str,
-) -> Result<NodeName, NetKernelError> {
+) -> Result<NodenameOutcome, NetKernelError> {
     if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(NetKernelError::BadRpc {
             call,
@@ -60,8 +60,8 @@ pub fn parse_nodename_reply(
         });
     }
     match &term {
-        Term::Atom(a) if a.as_str() == "ignored" => Ok(NodeName::Ignored),
-        Term::Atom(a) => Ok(NodeName::Named(a.clone())),
+        Term::Atom(a) if a.as_str() == "ignored" => Ok(NodenameOutcome::Ignored),
+        Term::Atom(a) => Ok(NodenameOutcome::Named(a.clone())),
         _ => Err(NetKernelError::UnexpectedReply {
             call,
             term: Box::new(term),

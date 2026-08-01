@@ -280,8 +280,8 @@ fn cluster_live_verbs_against_real_otp() {
     eprintln!("--- peer_node_name ---");
     let node_name_result = live.peer_node_name().expect("peer_node_name");
     let node_name_atom = match node_name_result {
-        erly_net_kernel::NodeName::Named(a) => a,
-        erly_net_kernel::NodeName::Ignored => {
+        erly_net_kernel::NodenameOutcome::Named(a) => a,
+        erly_net_kernel::NodenameOutcome::Ignored => {
             panic!("peer_node_name returned Ignored for a running fixture node")
         }
     };

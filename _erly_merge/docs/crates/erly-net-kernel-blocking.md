@@ -141,10 +141,10 @@ spell something they were given (enforced by
   argument; `ZeroCreation` is an error-variant payload.
 - `Atom`, `NodeName` (from `erly-symbols`) -- the identity types this
   crate's public signatures take and return.
-- The codec's `NodeName` (the `net_kernel:nodename/0` reply enum) is
-  re-exported as `NetKernelNodeName`, matching the alias `client.rs` already
-  uses internally, so the root's plain `NodeName` is the dist identity type
-  every sibling client crate means by it.
+- The codec's `NodenameOutcome` (the `net_kernel:nodename/0` reply enum)
+  is re-exported under its own name -- distinct from the root's plain
+  `NodeName`, the dist identity type every sibling client crate means
+  by it.
 
 ## Out of scope
 

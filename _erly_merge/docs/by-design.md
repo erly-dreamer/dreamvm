@@ -2152,45 +2152,38 @@ This is per-exit-signal, not per-link. The flag does NOT model
 `link/2 {priority, low}` or similar link-establishment options;
 those are a separate (currently unmodeled) OTP feature.
 
-## Why does `erly-cluster-{blocking,tokio}` alias `erly_net_kernel::NodeName` as `KernelNodeName`?
+## Why doesn't `erly-cluster-{blocking,tokio}` need to alias the `net_kernel` sentinel type anymore?
 
-The cluster client surfaces two distinct types that both want to
-be called `NodeName`:
+The cluster client surfaces two distinct types that both used to
+want to be called `NodeName`:
 
 - `erly_symbols::NodeName` -- the canonical workspace identity
   type, a validated `name@host` string. Returned by `nodes()`,
   `nodes_filtered()`, and accepted by `connect(&peer:
   &NodeName)`.
-- `erly_net_kernel::NodeName` -- a sentinel enum
+- `erly_net_kernel::NodenameOutcome` -- a sentinel enum
   (`Named(Atom) | Ignored`) that models the wire shape of
   `net_kernel:nodename/0`: a node may be running but have
   distribution explicitly disabled, in which case OTP returns the
   atom `ignored` rather than a name. Returned only by
   `peer_node_name()`.
 
-A consumer using both methods needs both types in scope. The
-sibling `-net-kernel-{blocking,tokio}` crates re-export
-`erly_net_kernel::NodeName` as the unqualified `NodeName` because
-they only surface one of the two -- the kernel sentinel. The
-cluster crates touch both, so the unqualified slot has to be
-chosen.
+Originally the codec type was also spelled `NodeName`, so a
+consumer using both methods needed a per-crate alias to
+disambiguate: the cluster crates gave the unqualified `NodeName`
+slot to the canonical identity and re-exported the codec's version
+as `KernelNodeName`; the `-net-kernel-{blocking,tokio}` crates,
+which only ever surface the kernel sentinel, aliased it in the
+other direction as `NetKernelNodeName` internally while keeping
+the root's unqualified `NodeName` for the identity type.
 
-The cluster crates give the unqualified `NodeName` slot to
-`erly_symbols::NodeName` (the canonical identity) and re-export
-`erly_net_kernel::NodeName` as `KernelNodeName`. Rationale:
-
-- The identity type is fundamental across the workspace; an
-  unqualified `NodeName` matching it follows the principle of
-  least surprise for anyone reading cluster-client code.
-- The `Named|Ignored` sentinel is specific to a single
-  net_kernel BIF and is rarely the type that flows through user
-  code -- naming it explicitly at the touch site is the smaller
-  cost.
-- The divergence from the `-net-kernel-*` convention is local:
-  the cluster crates are broader and have to disambiguate, the
-  net-kernel crates do not. The cost is one clearly-named
-  re-export per cluster crate; the benefit is that the canonical
-  identity type does not need to be qualified at every use.
+The codec type was renamed to `NodenameOutcome` (matching its
+siblings `AllowOutcome` and `SetoptsOutcome` in the same crate),
+which resolves the collision at the source instead of papering
+over it per consumer. Both aliases were deleted by that rename:
+every crate now re-exports the codec type under its own name and
+`NodeName` unambiguously means the identity type everywhere in the
+workspace.
 
 `Term` (the other dual-typed surface, from
 `globally_registered_names` and `whereis_globally`) is re-exported

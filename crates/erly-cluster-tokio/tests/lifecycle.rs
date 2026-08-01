@@ -681,8 +681,8 @@ async fn peer_node_name_happy_path_returns_named() {
         "peer_node_name should succeed with atom reply; got {result:?}"
     );
     assert!(
-        matches!(result.unwrap(), erly_net_kernel::NodeName::Named(_)),
-        "NodeName should be Named"
+        matches!(result.unwrap(), erly_net_kernel::NodenameOutcome::Named(_)),
+        "NodenameOutcome should be Named"
     );
 }
 

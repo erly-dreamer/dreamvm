@@ -28,8 +28,8 @@
 use std::time::Duration;
 
 use erly_net_kernel_blocking::{
-    AllowOutcome, AllowedNodes, NetKernelClient, NetKernelClientError, NetKernelNodeName,
-    NetTicktime, NetTicktimeChange, StartedKind,
+    AllowOutcome, AllowedNodes, NetKernelClient, NetKernelClientError, NetTicktime,
+    NetTicktimeChange, NodenameOutcome, StartedKind,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
@@ -40,10 +40,10 @@ fn connect_to_fixture(fixture: &OtpFixture) -> NetKernelClient {
             Duration::from_secs(10),
             |local, peer, cookie, opts| NetKernelClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.nodename() {
-                Ok(NetKernelNodeName::Named(_)) => SentinelStep::Ready,
+                Ok(NodenameOutcome::Named(_)) => SentinelStep::Ready,
                 // Ignored means net_kernel gen_server is momentarily unavailable;
                 // treat as transient during startup.
-                Ok(NetKernelNodeName::Ignored) => SentinelStep::Transient,
+                Ok(NodenameOutcome::Ignored) => SentinelStep::Transient,
                 Err(NetKernelClientError::UnexpectedReply { .. })
                 | Err(NetKernelClientError::NodeDown { .. })
                 | Err(NetKernelClientError::RpcTimeout { .. }) => SentinelStep::Transient,
@@ -75,8 +75,8 @@ fn net_kernel_live_against_real_otp() {
     let name = live.nodename().expect("nodename()");
 
     let name_atom = match name {
-        NetKernelNodeName::Named(a) => a,
-        NetKernelNodeName::Ignored => panic!(
+        NodenameOutcome::Named(a) => a,
+        NodenameOutcome::Ignored => panic!(
             "nodename() returned Ignored for a running fixture node; \
              the net_kernel gen_server should be available"
         ),

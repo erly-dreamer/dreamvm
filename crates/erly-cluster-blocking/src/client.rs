@@ -472,10 +472,12 @@ where
 
     /// Call `net_kernel:nodename/0` and return the peer's node name.
     ///
-    /// Returns [`erly_net_kernel::NodeName::Named`] when the remote
+    /// Returns [`erly_net_kernel::NodenameOutcome::Named`] when the remote
     /// `net_kernel` gen_server is running, or
-    /// [`erly_net_kernel::NodeName::Ignored`] when it is unavailable.
-    pub fn peer_node_name(&mut self) -> Result<erly_net_kernel::NodeName, ClusterClientError> {
+    /// [`erly_net_kernel::NodenameOutcome::Ignored`] when it is unavailable.
+    pub fn peer_node_name(
+        &mut self,
+    ) -> Result<erly_net_kernel::NodenameOutcome, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .peer_node_name(self.timeout)

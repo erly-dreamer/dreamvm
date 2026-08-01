@@ -145,9 +145,9 @@ pub use erly_symbols::{Atom, NodeName, Pid};
 pub use erly_rpc::{Rpc, ZeroCreation};
 
 // Re-export net_kernel types surfaced by net_kernel_state(), net_ticktime(),
-// and peer_node_name(). The peer-name enum (Named | Ignored) is aliased
-// to `KernelNodeName` so it does not collide with the canonical
-// `erly_symbols::NodeName` identity type above.
+// and peer_node_name(). The peer-name enum is `NodenameOutcome` in the
+// codec, distinct from the canonical `erly_symbols::NodeName` identity
+// type above.
 pub use erly_net_kernel::{
-    DistState, NameDomain, NameType, NetTicktime, NodeName as KernelNodeName, StartedKind,
+    DistState, NameDomain, NameType, NetTicktime, NodenameOutcome, StartedKind,
 };

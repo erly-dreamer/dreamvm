@@ -28,7 +28,7 @@
 use erly_etf::{BigInt, Sign, Term};
 use erly_net_kernel::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime,
-    NetTicktimeChange, NodeName, SetoptsOutcome, StartedKind, parse_allow_reply,
+    NetTicktimeChange, NodenameOutcome, SetoptsOutcome, StartedKind, parse_allow_reply,
     parse_allowed_reply, parse_dflag_unicode_io_reply, parse_get_net_ticktime_reply,
     parse_get_state_reply, parse_nodename_reply, parse_set_net_ticktime_reply, parse_setopts_reply,
 };
@@ -72,8 +72,8 @@ fn nodename_atom_reply_returns_named() {
     let reply = atom_term("peer@host");
     let result = parse_nodename_reply(reply, NODENAME).expect("nodename");
     match result {
-        NodeName::Named(a) => assert_eq!(a.as_str(), "peer@host"),
-        NodeName::Ignored => panic!("expected Named, got Ignored"),
+        NodenameOutcome::Named(a) => assert_eq!(a.as_str(), "peer@host"),
+        NodenameOutcome::Ignored => panic!("expected Named, got Ignored"),
     }
 }
 
@@ -81,12 +81,12 @@ fn nodename_atom_reply_returns_named() {
 fn nodename_ignored_atom_returns_ignored() {
     // OTP's retry_request_maybe/1 returns the bare atom `ignored` when the
     // gen_server is unavailable (net_kernel.erl:760-771). This must map to
-    // NodeName::Ignored, not NodeName::Named(Atom::known("ignored")).
+    // NodenameOutcome::Ignored, not NodenameOutcome::Named(Atom::known("ignored")).
     let reply = atom_term("ignored");
     let result = parse_nodename_reply(reply, NODENAME).expect("nodename ignored");
     assert!(
-        matches!(result, NodeName::Ignored),
-        "expected NodeName::Ignored, got {result:?}"
+        matches!(result, NodenameOutcome::Ignored),
+        "expected NodenameOutcome::Ignored, got {result:?}"
     );
 }
 

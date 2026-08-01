@@ -7,7 +7,7 @@
 //   build_term(x) -> parse_*_reply(term) == Ok(x)
 //
 // Six decoders are covered:
-//   - `nodename`:          `NodeName` (Named atom or Ignored sentinel)
+//   - `nodename`:          `NodenameOutcome` (Named atom or Ignored sentinel)
 //   - `get_net_ticktime`:  `NetTicktime` (Seconds / ChangingTo / Ignored)
 //   - `allowed`:           `AllowedNodes` (Open / Restricted / Ignored)
 //   - `get_state`:         `DistState` (No, or Started with name/type/domain)
@@ -21,8 +21,9 @@
 use erly_etf::{BigInt, Sign, Term};
 use erly_net_kernel::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
-    NodeName, StartedKind, parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply,
-    parse_get_state_reply, parse_nodename_reply, parse_set_net_ticktime_reply,
+    NodenameOutcome, StartedKind, parse_allow_reply, parse_allowed_reply,
+    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    parse_set_net_ticktime_reply,
 };
 use erly_symbols::Atom;
 use proptest::prelude::*;
@@ -47,22 +48,22 @@ fn arb_atom() -> impl Strategy<Value = Atom> {
 /// Generate a node name term: either a non-`ignored` atom (Named) or the
 /// atom `ignored` (Ignored). The named path covers any atom that is not
 /// the sentinel.
-fn arb_nodename() -> impl Strategy<Value = NodeName> {
+fn arb_nodename() -> impl Strategy<Value = NodenameOutcome> {
     prop_oneof![
         // Named: any atom that is not `ignored`.
         proptest::string::string_regex("[a-z][a-z0-9_]{0,15}")
             .expect("valid regex")
-            .prop_map(|s| NodeName::Named(s.parse::<Atom>().expect("atom"))),
+            .prop_map(|s| NodenameOutcome::Named(s.parse::<Atom>().expect("atom"))),
         // Ignored: the sentinel.
-        Just(NodeName::Ignored),
+        Just(NodenameOutcome::Ignored),
     ]
 }
 
 /// Build the Term OTP emits for `nodename/0`.
-fn build_nodename_term(name: &NodeName) -> Term {
+fn build_nodename_term(name: &NodenameOutcome) -> Term {
     match name {
-        NodeName::Named(a) => Term::Atom(a.clone()),
-        NodeName::Ignored => Term::Atom(Atom::from_utf8(b"ignored").expect("atom")),
+        NodenameOutcome::Named(a) => Term::Atom(a.clone()),
+        NodenameOutcome::Ignored => Term::Atom(Atom::from_utf8(b"ignored").expect("atom")),
     }
 }
 

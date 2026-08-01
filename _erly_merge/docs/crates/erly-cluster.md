@@ -103,7 +103,7 @@ pub use erly_erldist::{Adapter, DistEvent, DistMessage, NodeDownReason};
 pub use erly_etf::Term;
 pub use erly_global::GlobalError;
 pub use erly_net_kernel::{DistState, NetKernelError, NetTicktime,
-                          NodeName as KernelNodeName};
+                          NodenameOutcome};
 pub use erly_rpc::{PendingId, Rpc, SpawnNotNegotiated, Status};
 pub use erly_symbols::{Atom, NodeName, NodeNameError, Pid, Port, Ref};
 
@@ -112,9 +112,10 @@ pub use erly_symbols::{Atom, NodeName, NodeNameError, Pid, Port, Ref};
 // process::{Item, ProcessInfo, ...}, system::{SystemInfo, MemorySnapshot, ...}
 ```
 
-`net_kernel:nodename/0` has its own two-armed answer type, aliased
-`KernelNodeName` at the root so it does not shadow the identity
-`NodeName` -- the same alias the `-blocking` and `-tokio` siblings use.
+`net_kernel:nodename/0` has its own two-armed answer type, named
+`NodenameOutcome` in the codec so it does not shadow the identity
+`NodeName` -- the same distinction the `-blocking` and `-tokio`
+siblings preserve.
 
 Every submodule entry point follows the same pattern:
 
@@ -595,7 +596,7 @@ impl<'a, A: Adapter> Session<'a, A> {
 
     // net_kernel / global delegation (sans-io codec siblings; ADR 0017)
     pub fn net_kernel_state(&mut self, timeout: Duration) -> Result<erly_net_kernel::DistState, SessionError<A::Error>>;
-    pub fn peer_node_name(&mut self, timeout: Duration) -> Result<erly_net_kernel::NodeName, SessionError<A::Error>>;
+    pub fn peer_node_name(&mut self, timeout: Duration) -> Result<erly_net_kernel::NodenameOutcome, SessionError<A::Error>>;
     pub fn net_ticktime(&mut self, timeout: Duration) -> Result<erly_net_kernel::NetTicktime, SessionError<A::Error>>;
     pub fn globally_registered_names(&mut self, timeout: Duration) -> Result<Vec<Term>, SessionError<A::Error>>;
     pub fn whereis_globally(&mut self, name: Term, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;

@@ -15,7 +15,7 @@ use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 
 use erly_net_kernel_tokio::{
     AllowOutcome, AllowedNodes, ClosedReason, DistState, InetOpt, NetKernelClient,
-    NetKernelClientError, NetKernelNodeName, NetTicktime, NetTicktimeChange, Pid, SetoptsOutcome,
+    NetKernelClientError, NetTicktime, NetTicktimeChange, NodenameOutcome, Pid, SetoptsOutcome,
     StartedKind,
 };
 use erly_symbols::Atom;
@@ -43,27 +43,27 @@ fn make_pid() -> Pid {
 // Happy paths: each BIF round-trips end-to-end
 // ---------------------------------------------------------------------------
 
-/// `nodename` returns the bare atom node name as `NetKernelNodeName::Named`.
+/// `nodename` returns the bare atom node name as `NodenameOutcome::Named`.
 #[tokio::test]
 async fn nodename_returns_named() {
     let reply = atom_term("peer@127.0.0.1");
     let live = build_live(vec![reply]);
     let name = live.nodename().await.expect("nodename");
     match name {
-        NetKernelNodeName::Named(a) => assert_eq!(a.as_str(), "peer@127.0.0.1"),
-        NetKernelNodeName::Ignored => panic!("expected Named, got Ignored"),
+        NodenameOutcome::Named(a) => assert_eq!(a.as_str(), "peer@127.0.0.1"),
+        NodenameOutcome::Ignored => panic!("expected Named, got Ignored"),
     }
 }
 
-/// `nodename` with the `ignored` sentinel returns `NetKernelNodeName::Ignored`.
+/// `nodename` with the `ignored` sentinel returns `NodenameOutcome::Ignored`.
 #[tokio::test]
 async fn nodename_ignored_sentinel_returns_ignored() {
     let reply = atom_term("ignored");
     let live = build_live(vec![reply]);
     let name = live.nodename().await.expect("nodename ignored");
     assert!(
-        matches!(name, NetKernelNodeName::Ignored),
-        "expected NetKernelNodeName::Ignored, got {name:?}"
+        matches!(name, NodenameOutcome::Ignored),
+        "expected NodenameOutcome::Ignored, got {name:?}"
     );
 }
 

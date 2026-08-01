@@ -50,9 +50,9 @@
 use erly_etf::{Term, decode_with_prefix};
 use erly_net_kernel::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
-    NodeName, StartedKind, parse_allow_reply, parse_allowed_reply, parse_dflag_unicode_io_reply,
-    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
-    parse_set_net_ticktime_reply,
+    NodenameOutcome, StartedKind, parse_allow_reply, parse_allowed_reply,
+    parse_dflag_unicode_io_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
+    parse_nodename_reply, parse_set_net_ticktime_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/net_kernel_oracle.toml");
@@ -136,7 +136,7 @@ fn assert_nodename(entry: &Entry, reply: Term) {
         "dist_peer" => {
             // The distributed peer has a node name; expect Named.
             match result {
-                NodeName::Named(a) => {
+                NodenameOutcome::Named(a) => {
                     // The name contains '@' (it is a real node name, not a sentinel).
                     assert!(
                         a.as_str().contains('@'),
@@ -145,7 +145,7 @@ fn assert_nodename(entry: &Entry, reply: Term) {
                         a.as_str()
                     );
                 }
-                NodeName::Ignored => panic!(
+                NodenameOutcome::Ignored => panic!(
                     "{}: expected Named for distributed peer, got Ignored",
                     entry.description
                 ),
@@ -154,7 +154,7 @@ fn assert_nodename(entry: &Entry, reply: Term) {
         "nodist_peer" => {
             // net_kernel is not running on the non-distributed peer; expect Ignored.
             assert!(
-                matches!(result, NodeName::Ignored),
+                matches!(result, NodenameOutcome::Ignored),
                 "{}: expected Ignored for non-distributed peer, got Named",
                 entry.description
             );
