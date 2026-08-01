@@ -429,7 +429,11 @@ impl Scheduler {
     /// (a cross-module spawn resolved from `env.modules`, or the file-device
     /// get_until applier) reuses the instruction stream rather than deep-copying
     /// it. [`Self::spawn`] is the by-value entry that wraps once and delegates.
-    pub(crate) fn spawn_module_arc(
+    ///
+    /// An embedder that keeps its own module store, such as `dreamvm::Vm`,
+    /// spawns through this entry so starting a process does not copy every
+    /// instruction of the entry module.
+    pub fn spawn_module_arc(
         &mut self,
         module: Arc<DreamModule>,
         entry: EntryPoint,

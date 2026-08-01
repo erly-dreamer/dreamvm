@@ -73,6 +73,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 pub use dreamvm_atom_table::{AtomLimit, AtomLimitError};
 pub use dreamvm_code_server::CodePath;
@@ -381,8 +382,14 @@ impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
 }
 
 /// Stores the parsed and lowered forms of each loaded module.
+///
+/// The lowered form is held behind an `Arc` because every consumer needs one:
+/// [`Vm::call`] builds a cross-module resolution table of
+/// `Arc<DreamModule>` per call, and each scheduler construction registers one
+/// per module. Storing the value inline made both of those deep-copy every
+/// instruction vector of every loaded module.
 struct ModuleStore {
-    by_name: HashMap<AtomIndex, (dreamvm_loader::ModuleRepr, dreamvm_ir::DreamModule)>,
+    by_name: HashMap<AtomIndex, (dreamvm_loader::ModuleRepr, Arc<dreamvm_ir::DreamModule>)>,
 }
 
 impl ModuleStore {
@@ -561,7 +568,7 @@ impl SchedulerSeed {
             *sched.code_path_mut() = self.code_path.clone();
         }
         for (_, dream_mod) in self.modules.by_name.values() {
-            sched.register_module(std::sync::Arc::new(dream_mod.clone()));
+            sched.register_module(Arc::clone(dream_mod));
         }
         // ADR 0036: record the capability set on the VM so introspection
         // (`function_exported/3`) reports the gated verbs as present only here,
@@ -722,7 +729,7 @@ impl Vm {
         self.seed
             .modules
             .by_name
-            .insert(name_idx, (module_repr, dream_module));
+            .insert(name_idx, (module_repr, Arc::new(dream_module)));
         Ok(())
     }
 
@@ -745,7 +752,7 @@ impl Vm {
         self.seed
             .modules
             .by_name
-            .insert(name_idx, (module_repr, dream_module));
+            .insert(name_idx, (module_repr, Arc::new(dream_module)));
         Ok(())
     }
 
@@ -810,17 +817,15 @@ impl Vm {
     /// [`Vm::call`] path.
     ///
     /// The table is built per call because module loads can replace entries.
-    fn build_module_table(
-        &self,
-    ) -> std::sync::Arc<HashMap<AtomIndex, std::sync::Arc<dreamvm_ir::DreamModule>>> {
-        let table: HashMap<AtomIndex, std::sync::Arc<dreamvm_ir::DreamModule>> = self
+    fn build_module_table(&self) -> Arc<HashMap<AtomIndex, Arc<dreamvm_ir::DreamModule>>> {
+        let table: HashMap<AtomIndex, Arc<dreamvm_ir::DreamModule>> = self
             .seed
             .modules
             .by_name
             .iter()
-            .map(|(name, (_, dream_mod))| (name.clone(), std::sync::Arc::new(dream_mod.clone())))
+            .map(|(name, (_, dream_mod))| (name.clone(), Arc::clone(dream_mod)))
             .collect();
-        std::sync::Arc::new(table)
+        Arc::new(table)
     }
 
     /// Spawn an entry process and drive the scheduler until it exits.
@@ -881,8 +886,8 @@ impl Vm {
         // granting another copy of the configured atom allowance.
         let mut sched = self.seed.build_persistent_scheduler();
 
-        let entry_pid = sched.spawn(
-            dream_module.clone(),
+        let entry_pid = sched.spawn_module_arc(
+            Arc::clone(dream_module),
             dreamvm_sched::EntryPoint {
                 function: function_idx,
                 args: args.to_vec(),
