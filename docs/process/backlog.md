@@ -1044,7 +1044,8 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   the worktree. Two slots hit this in one pass and one grew a 25 GB
   directory before `just gate`'s isolation guard noticed -- the guard
   runs too late to prevent it. `scripts/init-worktree-cargo.sh` repairs
-  it, but the mechanism should not be losable: carry the override
+  it, but the mechanism should not be losable -- `git stash` destroys it
+  just as thoroughly, which cost a third slot 9.7 GB. Carry the override
   somewhere a checkout cannot reach (a `CARGO_TARGET_DIR` the slot's
   environment exports, or an untracked config path cargo also reads)
   rather than as an unchanged-marked edit to a tracked file.
