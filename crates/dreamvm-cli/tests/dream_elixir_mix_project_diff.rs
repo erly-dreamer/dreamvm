@@ -85,6 +85,22 @@ struct Run {
     elapsed: Duration,
 }
 
+/// Wall-clock ceiling for the DREAM leg of the otp_zoo `mix test` differential.
+///
+/// This leg compiles five Elixir modules on DREAM's own VM and then runs the
+/// project's ExUnit suite, so it is the heaviest single test in the workspace
+/// and its cost tracks Elixir's compiler rather than anything DREAM controls
+/// directly. Measured across consecutive preflight runs it took 77s and then
+/// 92s against a 120s ceiling -- under a third of headroom, and rising. The
+/// run that finally blew it did so at 123.8s with Elixir logging
+/// "it's taking more than 10s" for every one of the five files, i.e. the
+/// machine was loaded, not DREAM broken.
+///
+/// A ceiling that close to measured cost reports load as a product failure.
+/// This one is sized to fail a genuinely hung `mix test` instead: against an
+/// ~80s baseline, five minutes is hung, and anything under it is a slow host.
+const OTP_ZOO_DREAM_TIMEOUT: Duration = Duration::from_secs(300);
+
 fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
     let start = Instant::now();
     let mut child = cmd
@@ -181,7 +197,7 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("MIX_ENV", "test")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(120));
+    let dream = run_bounded(dream_cmd, OTP_ZOO_DREAM_TIMEOUT);
 
     assert!(
         !dream.timed_out,
