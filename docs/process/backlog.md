@@ -654,6 +654,38 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
+- Settle `os_mon_callback_probe`'s cached-read equality assertions. The
+  fixture sets `disk_space_check_interval` to `{second, 9}` and calls
+  `disksup:set_check_interval(9)` so it can assert the setter took effect,
+  then asserts three consecutive `get_disk_data` reads return the same
+  sample. Those two facts are in tension: a collection tick landing between
+  the reads makes them differ legitimately, in OTP as much as in DREAM, since
+  OTP's `handle_call(get_disk_data, ...)` is a pure cached read
+  (`disksup.erl:307`) refreshed by the interval timer. Observed once during a
+  parallel preflight (badmatch on a 17-mount list) and never in 25 isolated
+  runs, which is the load-proportional shape that race predicts. Two things
+  to check before choosing a fix: whether the equality block can simply run
+  under a long interval with the setter assertions moved after it, and
+  whether DREAM re-scans more eagerly than the configured interval anyway --
+  the probe's own log shows several alarm clear/set cycles inside a 1.4 s
+  run, which a nine-second timer does not explain.
+- Re-seed the Hex fixture cache as part of any Elixir bump. Bumping to 1.20.2
+  installed a fresh mise Elixir with no `.mix/archives`, so the Hex registry
+  cache went with it and `dream_plug_bandit_diff` failed on
+  `HEX_OFFLINE` with the tarball still sitting in `~/.hex/packages`: the
+  package cache and the registry cache are separate, and only the latter was
+  lost. `scripts/seed-hex-fixtures.sh` restores both, but nothing in
+  `just preflight` says so -- the justfile's `local.hex --if-missing` covers
+  only `acceptance/phoenix_app`, not the CLI fixture locks. Either widen that
+  precheck to the fixture locks or fail the stage with the seed command in
+  the message.
+- Decide what to do about `bandit` 1.11.1 in
+  `crates/dreamvm-cli/tests/fixtures/plug_bandit/mix.lock`, which Hex reports
+  as EEF-CVE-2026-65623 (HIGH, quadratic CPU blow-up reassembling fragmented
+  WebSocket messages; 1.12.0 is cached locally already). It is a test-fixture
+  dependency rather than anything DREAM ships, so this is about not pinning a
+  known-vulnerable version rather than about exposure, and the bump moves
+  oracle bytes -- it needs a fixture regeneration, not a lockfile edit.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
