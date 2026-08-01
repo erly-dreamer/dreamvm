@@ -14,6 +14,17 @@ use std::iter;
 
 /// Converts a native BEAM term to a native Rust object. See the conversion table
 /// for details about deserialization behavior.
+///
+/// # Errors
+///
+/// Returns the [`Error`] variant matching whichever shape mismatch or value
+/// constraint `T::deserialize` hits first: `Expected*` (term shape did not
+/// match what the target type visitor expected -- e.g.
+/// [`Error::ExpectedTuple`], [`Error::ExpectedMap`]), `Invalid*` (a value
+/// that has the right shape but fails to decode -- e.g.
+/// [`Error::InvalidAtom`], [`Error::InvalidNumber`]), or
+/// [`Error::DeserializationError`] for a `T`-specific `serde::de::Error::custom`
+/// failure.
 #[inline]
 pub fn from_term<'de, 'a: 'de, T>(term: Term<'a>) -> Result<T, Error>
 where

@@ -7,6 +7,15 @@ use serde::ser::{self, Serialize};
 #[inline]
 /// Converts a native Rust type into a native BEAM term. See conversion table
 /// for details about serialization behavior.
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteFloat`] for a NaN or infinite `f32`/`f64` when
+/// the serializer's non-finite-as-atom option is off, an `Invalid*` variant
+/// (e.g. [`Error::InvalidStruct`], [`Error::InvalidVariantName`]) if a
+/// nested value cannot be encoded as its target term shape, or
+/// [`Error::SerializationError`] for a `T`-specific
+/// `serde::ser::Error::custom` failure.
 pub fn to_term<T>(env: Env, value: T) -> Result<Term, Error>
 where
     T: Serialize,
