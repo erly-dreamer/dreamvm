@@ -95,9 +95,14 @@ use erly_epmd::{
 
 // Re-export wire types and negotiation helpers so callers do not need to add
 // erly-epmd as a direct dependency just to work with the typed responses.
+//
+// `NameLimitKind` is here because it is a field of
+// `EpmdError::NameLengthExceeded`: without it a caller matching that
+// variant cannot name the field it carries.
 pub use erly_epmd::{
-    EpmdError, KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, OUR_DIST_HIGH,
-    OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse, best_version,
+    EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse, NodeRegistration, NodeType,
+    OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse,
+    best_version,
 };
 
 // ---------------------------------------------------------------------------

@@ -215,7 +215,9 @@ Wraps `erly-epmd::EpmdError` for state-machine errors and
 adds I/O variants. `EpmdError` is re-exported at the crate root
 alongside the wire types already there, so a caller matching
 `EpmdBlockingError::{Encode, Decode}` can name the inner error without
-a direct `erly-epmd` dependency. No `panic!` on user input; no `unwrap` or
+a direct `erly-epmd` dependency -- as is `NameLimitKind`, the type of
+`EpmdError::NameLengthExceeded`'s `kind` field, which a caller
+matching one step further in has to be able to name too. No `panic!` on user input; no `unwrap` or
 `expect` in non-test code except for documented
 `EpmdRegistration` internal-state invariants (post-`into_inner`
 use, double-consume).

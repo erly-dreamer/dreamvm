@@ -26,9 +26,9 @@ registration.
 ```rust
 // Re-exports from erly-epmd so callers need no direct dep.
 pub use erly_epmd::{
-    EpmdError, KillResponse, NamesEntry, NamesResponse, NodeType,
-    OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol,
-    RegisterRequest, RegisterResponse, best_version,
+    EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse,
+    NodeRegistration, NodeType, OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse,
+    Protocol, RegisterRequest, RegisterResponse, best_version,
 };
 
 pub enum CloseStage { BeforeReply, MidReply }

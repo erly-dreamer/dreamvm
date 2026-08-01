@@ -94,7 +94,12 @@ pub use client::{EpmdClient, EpmdRegistration};
 pub use error::{CloseStage, EpmdTokioError, TimeoutStage};
 
 // Re-export wire types so callers do not need a direct erly-epmd dep.
+//
+// `NameLimitKind` is here because it is a field of
+// `EpmdError::NameLengthExceeded`: without it a caller matching that
+// variant cannot name the field it carries.
 pub use erly_epmd::{
-    EpmdError, KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, OUR_DIST_HIGH,
-    OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse, best_version,
+    EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse, NodeRegistration, NodeType,
+    OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse,
+    best_version,
 };
